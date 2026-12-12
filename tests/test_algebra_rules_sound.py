@@ -13,8 +13,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import sympy
-from egglog import EGraph, String, Vec, declarations as decl, i64, set_
+from egglog import EGraph, Ruleset, String, Vec, declarations as decl, i64, set_
 from jax import lax
+from sympy.core.sympify import sympify
+from sympy.functions.elementary.exponential import exp
+from sympy.simplify.simplify import simplify
 
 from dew.algebra import carry, cost, engine, rules, terms
 
@@ -60,10 +63,10 @@ MAGNITUDE = _Magnitude()
 @functools.cache
 def _unary(name: str):
     """The real function a unary equation named `name` computes, over SymPy and over NumPy."""
-    symbolic = {"exp": sympy.exp, "log": sympy.log, "log1p": lambda x: sympy.log(1 + x),
-                "expm1": lambda x: sympy.exp(x) - 1, "neg": lambda x: -x, "tanh": sympy.tanh,
+    symbolic = {"exp": exp, "log": sympy.log, "log1p": lambda x: sympy.log(1 + x),
+                "expm1": lambda x: exp(x) - 1, "neg": lambda x: -x, "tanh": sympy.tanh,
                 "abs": sympy.Abs, "sqrt": sympy.sqrt, "rsqrt": lambda x: 1 / sympy.sqrt(x),
-                "logistic": lambda x: 1 / (1 + sympy.exp(-x))}[name]
+                "logistic": lambda x: 1 / (1 + exp(-x))}[name]
     numeric = {"exp": np.exp, "log": np.log, "log1p": np.log1p, "expm1": np.expm1, "neg": np.negative,
                "tanh": np.tanh, "abs": np.abs, "sqrt": np.sqrt, "rsqrt": lambda x: 1 / np.sqrt(x),
                "logistic": lambda x: 1 / (1 + np.exp(-x))}[name]
@@ -377,8 +380,8 @@ def _free(conditions, roles: dict, matched: str) -> set[str]:
             _variables(fact.typed_expr, used)
         else:
             for side in _sides(fact):
-                if isinstance(_inner(side), decl.UnboundVarDecl):
-                    bound.add(_inner(side).name)
+                if isinstance(variable := _inner(side), decl.UnboundVarDecl):
+                    bound.add(variable.name)
                 else:
                     _variables(side, used)
     return used.keys() - bound
@@ -431,10 +434,12 @@ def _named(conditions, fact: str) -> set[str]:
     for condition in conditions:
         inner = _inner(condition.typed_expr) if isinstance(condition, decl.ExprFactDecl) else None
         named = getattr(inner.callable, "ident", None) if isinstance(inner, decl.CallDecl) else None
-        if named is not None and named.name == fact:
+        if isinstance(inner, decl.CallDecl) and named is not None and named.name == fact:
             argument = _inner(inner.args[0])
             if fact == "counting_sum" and isinstance(argument, decl.CallDecl):
                 argument = _inner(argument.args[0])
+            if not isinstance(argument, decl.UnboundVarDecl):
+                raise TypeError(f"expected a variable for {fact}, got {argument}")
             found.add(argument.name)
     return found
 
@@ -499,8 +504,8 @@ def _bound(conditions) -> dict:
             continue
         left, right = _sides(fact)
         for side, other in ((left, right), (right, left)):
-            if isinstance(_inner(side), decl.UnboundVarDecl):
-                found.setdefault(_inner(side).name, other)
+            if isinstance(variable := _inner(side), decl.UnboundVarDecl):
+                found.setdefault(variable.name, other)
                 break
     return found
 
@@ -642,7 +647,7 @@ def _magnitude(action, evaluated, matched, conditions):
 
 def _symbols(value):
     return {symbol for entry in np.asarray(value, dtype=object).flat
-            for symbol in sympy.sympify(entry).free_symbols}
+            for symbol in sympify(entry).free_symbols}
 
 
 def _check_rule(name, rule):
@@ -656,7 +661,11 @@ def _check_rule(name, rule):
     evaluated, value = witness
     if name == "carrying":
         dependency, = conditions
-        reader = _inner(_inner(_sides(dependency)[0]).args[0]).name
+        source = _inner(_sides(dependency)[0])
+        if not isinstance(source, decl.CallDecl) or not isinstance(
+                operand := _inner(source.args[0]), decl.UnboundVarDecl):
+            raise TypeError(f"no operand of {dependency}")
+        reader = operand.name
         assert _symbols(evaluated.arrays[reader]) & _symbols(value), reader
     for kind, action in actions:
         if kind == "set" and _set_name(action) == "log2_bound":
@@ -666,7 +675,7 @@ def _check_rule(name, rule):
             assert np.shape(value) == np.shape(other)
             for difference in np.asarray(value - other, dtype=object).flat:
                 if difference != 0:
-                    assert all(sympy.simplify(expr) == 0 for expr in _ordered(sympy.sympify(difference)))
+                    assert all(simplify(expr) == 0 for expr in _ordered(sympify(difference)))
 
 
 @pytest.mark.parametrize("name", SETS)
@@ -674,5 +683,8 @@ def test_each_rule_holds_at_its_admitted_shapes(name):
     """Use each declaration directly, so a layout or direction cannot hide behind its family."""
     if name == "facts":
         _dtypes()
-    for rule in SETS[name].__egg_ruleset__.rules:
+    group = SETS[name]
+    if not isinstance(group, Ruleset):
+        raise TypeError(f"{name} contains a schedule instead of rule declarations")
+    for rule in group.__egg_ruleset__.rules:
         _check_rule(name, rule)
