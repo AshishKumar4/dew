@@ -129,7 +129,8 @@ def prefill(tokenizer: HFTokenizer) -> str:
     return ("" if opened else "<think>\n") + ANSWER
 
 
-def _code_rows(fields: dict[str, object], width: int, shapes: Mapping[str, tuple[int, ...]] | None) -> None:
+def _code_rows(fields: Mapping[str, object], width: int, shapes: Mapping[str, tuple[int, ...]] | None
+               ) -> None:
     codes = len(_records.integers(fields["label_ids"], "label_ids"))
     if shapes is not None and shapes != {"weight": (codes, width)}:
         raise ValueError(f"{READOUT} holds one weight of [{codes}, {width}], got {dict(shapes)}")

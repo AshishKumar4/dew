@@ -76,7 +76,7 @@ def assert_averaged_release(runs, directory):
         assert isinstance(reloaded, Decide)
         assert reloaded.layout == task.layout and reloaded.weights == task.weights
         assert reloaded.calibration == task.calibration
-        for leaf, own in zip(jax.tree.leaves(reloaded.variables), 
+        for leaf, own in zip(jax.tree.leaves(reloaded.variables),
                              jax.tree.leaves(task.variables), strict=True):
             np.testing.assert_array_equal(np.asarray(leaf), np.asarray(own))
         for request, answers in zip(requests, expected, strict=True):

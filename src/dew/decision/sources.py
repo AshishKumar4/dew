@@ -55,7 +55,8 @@ class DecisionHeadSource(HeadComponent):
     """A released head reads its backbone's states. A standalone joint head states their width.
     Each external tensor schema binds only the fields its own weight header determines."""
 
-    bind_shapes: Callable[[dict[str, object], int, Mapping[str, tuple[int, ...]] | None], None] | None = None
+    bind_shapes: Callable[[Mapping[str, object], int, Mapping[str, tuple[int, ...]] | None],
+                          Mapping[str, int] | None] | None = None
 
     def axes(self, head: nn.Module, backbone: Pretrained) -> dict[tuple[str, ...], tuple[str | None, ...]]:
         shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), backbone.variables)
@@ -70,8 +71,8 @@ class DecisionHeadSource(HeadComponent):
             width, compute = _records.integer(stored_width, "standalone head hidden_size"), dtype
         else:
             width, compute = DecisionModel.head_size(backbone.model)
-        if self.bind_shapes is not None:
-            self.bind_shapes(fields, width, shapes)
+        if self.bind_shapes is not None and (sizes := self.bind_shapes(fields, width, shapes)):
+            fields.update(sizes)
         fields["dtype"] = None if compute is None else dtype_name(compute)
         return Head.from_record({**held, "fields": fields}, width)
 

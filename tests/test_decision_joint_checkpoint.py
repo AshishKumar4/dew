@@ -102,6 +102,7 @@ def test_a_code_release_loads_its_code_rows_and_refuses_a_different_readout(tmp_
     from safetensors.numpy import save_file
 
     from dew.data.text import HFTokenizer
+    from dew.decision.sources import PretrainedDecision
 
     for asset in BACKBONE.iterdir():
         (tmp_path / asset.name).symlink_to(asset)
@@ -116,6 +117,7 @@ def test_a_code_release_loads_its_code_rows_and_refuses_a_different_readout(tmp_
     weights = str(tmp_path / "readout.safetensors")
     save_file({"weight": rows}, weights)
     bundle = Pretrained.load(tmp_path, dtype="float32", param_dtype="float32")
+    assert isinstance(bundle, PretrainedDecision)
     np.testing.assert_array_equal(bundle.head_variables["params"]["rows"], rows)
     save_file({"weight": rows[:1]}, weights)
     with pytest.raises(ValueError):

@@ -143,18 +143,18 @@ def _one_variant(mode: str, labels: Labels) -> None:
         raise ValueError(f"the slot pointer head reads one label id a slot, and its layout's labels are "
                          f"written {len(labels.variants)} ways")
 
-def _slot_rows(fields: dict[str, object], width: int, shapes: Mapping[str, tuple[int, ...]] | None) -> None:
+def _slot_rows(fields: Mapping[str, object], width: int, shapes: Mapping[str, tuple[int, ...]] | None
+               ) -> Mapping[str, int]:
     labels = _records.integers(fields["label_ids"], "label_ids")
     if shapes is None:
-        fields["slot_rows"] = len(labels)
-        return
+        return {"slot_rows": len(labels)}
     if shapes.keys() != _PATHS.keys():
         raise ValueError("a stored slot head holds slot, q.weight and k.weight")
     slot, query, key = (shapes[name] for name in ("slot", "q.weight", "k.weight"))
     if (len(slot) != 2 or slot[1] != width or slot[0] < len(labels) or len(query) != 2
             or query[1] != width or query[0] < 1 or key != query):
         raise ValueError("a stored slot head's slots and projections must match its backbone")
-    fields.update(slot_rows=slot[0], head_dim=query[0])
+    return {"slot_rows": slot[0], "head_dim": query[0]}
 
 
 def _torch_readout(tensors: Mapping[str, np.ndarray], path: Path) -> None:
