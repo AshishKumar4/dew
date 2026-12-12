@@ -128,27 +128,36 @@ class _Unreviewed(Exception):
 
 
 @functools.cache
-def _closure_digest(roots: tuple[str, ...]) -> str:
+def _closure_digest(roots: tuple[str, ...], within: tuple[str, ...] | None = None) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
-    each by its path and contents as this process's snapshot of the tree holds them (`_digest`); raising
-    `_Unreviewed`, `_Changed` or `_Untied` where no closure bounds it."""
+    those `within` names alone where given (a package's every module beneath it), each by its path and
+    contents as this process's snapshot of the tree holds them (`_digest`); raising `_Unreviewed`,
+    `_Changed` or `_Untied` where no closure bounds it."""
     modules, sites = _kept_closure(roots)
     unreviewed = sorted(set(sites) - REVIEWED.keys())
     if unreviewed:
         raise _Unreviewed(", ".join(unreviewed))
+    if within is not None:
+        modules = [module for module in modules
+                   if any(module == name or module.startswith(f"{name}.") for name in within)]
     return _digest(modules)
 
 
 @functools.cache
-def code_digest(*roots: str) -> str:
+def code_digest(*roots: str, within: tuple[str, ...] | None = None) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
     each by its path and contents as this process's snapshot of the tree holds them (`_TREE`), the
-    release's version (`dew._version`) not read: what a record of what those modules computed keys on. The
-    whole package's (`whole_digest`) where the closure holds a dynamic import site not `REVIEWED`, which is
-    logged (its code could import any module), or where a file the walk reads is gone since the tree was
-    listed (`_Changed`): keyed by the snapshot, as the process's imports are by the tree they read."""
+    release's version (`dew._version`) not read: what a record of what those modules computed keys on.
+    `within`, where given, keeps the closure's modules it names alone (a package's every module beneath
+    it): a record whose computation runs that code alone, every other module of the closure read only as
+    values the record keys apart (a derivation, `dew.algebra.stored.key`), so an edit of one moves none of
+    it. The whole package's (`whole_digest`) where the closure holds a dynamic import site not `REVIEWED`,
+    which is logged (its code could import any module), or where a file the walk reads is gone since the
+    tree was listed (`_Changed`): keyed by the snapshot, as the process's imports are by the tree they
+    read."""
     try:
-        return _closure_digest(roots)
+        # One call shape a closure's digest is cached by (`scoped_digest`'s, `within` left out).
+        return _closure_digest(roots) if within is None else _closure_digest(roots, within)
     except _Unreviewed as unreviewed:
         _log.warning("the code of %s imports by computed names at %s, none reviewed "
                      "(dew._code.REVIEWED): its records are keyed by all of Dew's code",

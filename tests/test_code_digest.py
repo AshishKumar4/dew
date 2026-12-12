@@ -20,10 +20,12 @@ class Kept(logging.Handler):
 
 logging.getLogger("dew._code").addHandler(Kept())
 from dew._code import closure, code_digest, whole_digest
+from dew.algebra.stored import DERIVING
 print(json.dumps({name: code_digest(*roots) for name, roots in (
     ("certification", ("dew.nn.kernels.templates.report",)), ("communicators", ("dew.communicators",)),
     ("derivation", ("dew.algebra.derive",)), ("reader", ("dew._reader",)), ("computed", ("dew._computed",)))}
-    | {"whole": whole_digest(), "logged": logged, "sites": closure("dew._computed")[1]}))
+    | {"stored": code_digest("dew.algebra.derive", within=DERIVING), "whole": whole_digest(),
+       "logged": logged, "sites": closure("dew._computed")[1]}))
 """
 
 READER = '''from typing import TYPE_CHECKING
@@ -77,9 +79,11 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     and of the release's version keeps every digest; one of a module imported by a lazy table's name, a
     function's own import or a nested guard's `else` changes the digest of the code importing it, one of a GPU
     family's template (`mosaic_sm90`) the certification's, and one of the rules or the cost model a stored
-    derivation's, which a kernel's dispatch or a scan's derivation leaves (row 16118). No store's code holds
-    an unreviewed dynamic import (none is the whole package's; nothing logged); a module importing by a
-    computed name, through an alias of `import_module`, is the whole package's, its site logged."""
+    derivation's, which a kernel's dispatch or a scan's derivation leaves (row 16118), as do Dew's products
+    (`dew.nn.precision`), which a derivation reads only as the traced programs its key holds apart. No
+    store's code holds an unreviewed dynamic import (none is the whole package's; nothing logged); a module
+    importing by a computed name, through an alias of `import_module`, is the whole package's, its site
+    logged."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -105,10 +109,12 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
                         ("nn", "kernels", "templates", "cost.py"): False}.items():
         now = digests(package.joinpath(*parts))
         assert (now["derivation"] == kept["derivation"]) == read, parts
+        assert (now["stored"] == kept["stored"]) == read, parts
         assert not read or now["reader"] != kept["reader"], parts
         kept = now
     now = digests(package / "nn" / "kernels" / "templates" / "mosaic_sm90.py")
     assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
+    assert digests(package / "nn" / "precision.py")["stored"] == now["stored"]
 
 
 READ = """
