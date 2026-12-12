@@ -459,9 +459,12 @@ class View[S: Source]:
     def stated(self) -> Mapping[str, object]:
         return _uncounted(stated(self.source)) if self.rows == "selected" else {}
 
+    def _over_source(self, source: Source) -> Self:
+        return dataclasses.replace(self, source=source)
+
     def consumed(self, read: Read) -> Self:
         if self.rows in ("selected", "described"):
-            return dataclasses.replace(self, source=_consumed(self.source, read))
+            return self._over_source(_consumed(self.source, read))
         return self
 
 

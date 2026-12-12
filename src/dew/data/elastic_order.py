@@ -249,12 +249,16 @@ class _KeptIterator(pygrain.DatasetIterator):
     def __next__(self) -> Positioned:
         kept = self._kept
         while True:
-            group = list(itertools.islice(self._rows, kept.opening if self._number == 0 else kept.size))
-            if not group:
-                raise StopIteration
-            number, self._number = self._number, self._number + 1
-            if number % kept.step == kept.first:
+            rows = itertools.islice(self._rows, kept.opening if self._number == 0 else kept.size)
+            if self._number % kept.step == kept.first:
+                group = list(rows)
+                if not group:
+                    raise StopIteration
+                self._number += 1
                 return Positioned(self._grouped(group), self._rows.get_state())
+            next(rows)  # An empty skipped group ends this worker too.
+            collections.deque(rows, maxlen=0)
+            self._number += 1
 
     def get_state(self) -> Mapping[str, object]:
         return {"group": self._number, "rows": self._rows.get_state()}

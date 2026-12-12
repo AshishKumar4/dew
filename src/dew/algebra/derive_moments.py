@@ -667,7 +667,7 @@ def moment_shapes() -> list:
 
 def moment_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
     """Parameter, term, and literal facts read exclusively by `moment_walking`."""
-    int_ = _bind.int_lit
+    int_, holds = _bind.int_lit, _bind.holds
 
     def ref(term: Term) -> Term:
         return bound.get(terms.key(term), term)
@@ -675,24 +675,23 @@ def moment_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
     facts: list = []
     layouts = region.layouts
     for index, (primitive, params) in enumerate(region.params):
-        parameter = int_(index)
         if primitive is jax.lax.integer_pow_p and params.get("y") == 2:
-            facts.append(is_square(parameter))
+            facts.append(holds(is_square, index))
         elif primitive is jax.lax.broadcast_in_dim_p:
             if tuple(params["broadcast_dimensions"]) == tuple(range(len(params["shape"]))):
-                facts.append(identity_broadcast(parameter))
+                facts.append(holds(identity_broadcast, index))
             elif (inserted := terms.inserted_axis(params)) is not None:
-                facts.append(inserts_axis(parameter, int_(inserted)))
+                facts.append(holds(inserts_axis, index, inserted))
         elif primitive is jax.lax.reshape_p and params.get("dimensions") is None:
             after = tuple(params["new_sizes"])
-            facts.extend(inserts_axis(parameter, int_(axis)) for axis, size in enumerate(after)
+            facts.extend(holds(inserts_axis, index, axis) for axis, size in enumerate(after)
                          if size == 1 and layouts[index] == after[:axis] + after[axis + 1:])
     for term, _ in region.shapes:
         named = terms.key(term)
         if region.dtypes.get(named) == np.bool_:
-            facts.append(boolean(ref(term)))
+            facts.append(holds(boolean, ref(term)))
         if named in region.nonnegative:
-            facts.append(nonnegative(ref(term)))
+            facts.append(holds(nonnegative, ref(term)))
     for index, value in enumerate(region.literals):
         if terms.typed_key(value):
             continue
@@ -701,10 +700,10 @@ def moment_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
             continue
         literal = ref(Term.literal(int_(index)))
         if np.all(literal_array == 1):
-            facts.extend((unit_array(literal), positive_guard(literal)))
+            facts.extend((holds(unit_array, literal), holds(positive_guard, literal)))
         elif (literal_array.dtype != np.bool_ and np.all(np.isfinite(literal_array))
               and np.all(literal_array > 0)):
-            facts.append(positive_guard(literal))
+            facts.append(holds(positive_guard, literal))
     return facts
 
 

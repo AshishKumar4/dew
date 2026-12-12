@@ -41,17 +41,17 @@ from dew.algebra.shared_derived import (
     shared_branch_1,
     shared_branch_2,
     shared_branch_3,
-    shared_component_10,
     shared_component_12,
     shared_component_13,
     shared_component_16,
     shared_component_17,
+    shared_component_18,
     shared_component_22,
     shared_component_24,
-    shared_component_27,
-    shared_component_36,
+    shared_component_26,
+    shared_component_35,
+    shared_component_43,
     shared_component_44,
-    shared_component_45,
     shared_component_53,
     shared_component_54,
 )
@@ -275,9 +275,9 @@ def _selective_decay_1(x1, x2, x3):
 def _selective_read_0(
         x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22,
         x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34):
-    v35, v36, v37, v38, v39, v40, v41, v42 = shared_component_44(
+    v35, v36, v37, v38, v39, v40, v41, v42 = shared_component_43(
         x17, x1, x18, x2, x19, x3, x20, x4, x21, x5, x22, x6, x23, x7, x24, x8)
-    v43, v44, v45, v46, v47, v48, v49, v50 = shared_component_44(
+    v43, v44, v45, v46, v47, v48, v49, v50 = shared_component_43(
         x25, x9, x26, x10, x27, x11, x28, x12, x29, x13, x30, x14, x31, x15, x32, x16)
     v51 = _generated.bound(lax.add_p, v35, v36)
     v52 = _generated.bound(lax.add_p, v37, v38)
@@ -375,7 +375,7 @@ def _ssd_chunk_forward_0(x1, x2, x3, x4, x5):
         x4, x1, x1, x2, x3, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0))
     v152 = lax.transpose_p.bind(x5, permutation=(1, 0))
-    v159, v160, v163 = shared_component_27(
+    v159, v160, v163 = shared_component_26(
         v50, x1, x3, v152, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]), (0, 1), jnp.dtype('float32'),
         (), jnp.dtype('int32'))
     v166, = lax.switch(v163, (shared_branch_0, shared_branch_1), v89, v160, v159, v152)
@@ -392,7 +392,7 @@ def _ssd_chunk_forward_1(x1, x2, x3, x4, x5):
         x4, x1, x1, x2, x3, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0))
     v152 = lax.transpose_p.bind(x5, permutation=(1, 0))
-    v159, v160, v163 = shared_component_27(
+    v159, v160, v163 = shared_component_26(
         v50, x1, x3, v152, (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (0, 1), jnp.dtype('float32'),
         (), jnp.dtype('int32'))
     v166, = lax.switch(v163, (shared_branch_0, shared_branch_1), v89, v160, v159, v152)
@@ -407,7 +407,7 @@ def _ssd_chunk_pullback_0(x1, x2, x3, x4, x5, x6, x7):
     (
         v10, v11, v13, v44, v46, v52, v70, v76, v91, v96, v101, v116, v121, v126, v139, v143, v147, v153,
         v159, v160, v167, v174, v175, v178,
-    ) = shared_component_36(
+    ) = shared_component_35(
         x4, x1, x2, x3, x6, x7, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x1.shape[1]), (x1.shape[0], x1.shape[1]))
@@ -416,23 +416,20 @@ def _ssd_chunk_pullback_0(x1, x2, x3, x4, x5, x6, x7):
         v70, x1, v181, v121, v126, x7, v167, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]), (0, 1),
         jnp.dtype('float32'), (), (1, 0), jnp.dtype('int32'))
     v200, = lax.switch(v197, (shared_branch_0, shared_branch_1), v116, v194, v167, v193)
-    v211, v218, v227, v234, v235, v238 = shared_component_45(
+    v211, v218, v227, v234, v235, v238 = shared_component_44(
         v70, x1, v200, v121, v126, v52, x3, x6, v91, x5, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]),
         (0, 1), jnp.dtype('float32'), (), (x1.shape[0], x1.shape[1]), jnp.dtype('int32'))
     v241, = lax.switch(v238, (shared_branch_0, shared_branch_1), v91, v235, v234, x5)
-    v253, v257, v260, v262, v266, v311, v314, v315 = shared_component_10(
-        v96, v241, v101, x1, v52, x1, v153, v44, x6, v211, v160, x3, v192, x2, v218, v227, v76, x7, v139,
-        v143, v147, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]), (0, 1), jnp.dtype('float32'), (),
-        (1, 0), (56, 0), (v227.shape[0], v227.shape[1]), (48, 0), (56, v227.shape[1]), (40, 0),
-        (48, v227.shape[1]), (32, 0), (40, v227.shape[1]), (24, 0), (32, v227.shape[1]), (16, 0),
-        (24, v227.shape[1]), (8, 0), (16, v227.shape[1]), (0, 0), (8, v227.shape[1]),
-        (x1.shape[1], x1.shape[1]))
-    v316 = lax.is_finite_p.bind(v315)
-    v317 = lax.reduce_and_p.bind(v316, axes=(0, 1))
-    v318 = lax.convert_element_type_p.bind(v317, new_dtype=jnp.dtype('int32'), weak_type=False, sharding=None)
-    v321, = lax.switch(v318, (shared_branch_2, shared_branch_3), v315, v227, v266, v314)
+    v253, v257, v260, v262, v266, v272, v275, v315, v318 = shared_component_18(
+        v96, v241, v101, x1, v52, x1, v153, v44, x6, v211, v160, x3, v192, x2, v218, v76, x7, v139, v143,
+        v147, v227, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]), (0, 1), jnp.dtype('float32'), (),
+        (1, 0), (x1.shape[1], x1.shape[1]), (56, 0), (v227.shape[0], v227.shape[1]), (48, 0),
+        (56, v227.shape[1]), (40, 0), (48, v227.shape[1]), (32, 0), (40, v227.shape[1]), (24, 0),
+        (32, v227.shape[1]), (16, 0), (24, v227.shape[1]), (8, 0), (16, v227.shape[1]), (0, 0),
+        (8, v227.shape[1]), jnp.dtype('int32'))
+    v321, = lax.switch(v318, (shared_branch_2, shared_branch_3), v315, v227, v266, v275)
     v375, = shared_component_16(
-        v192, v167, v159, v153, v44, x1, v46, v11, v253, v218, v52, x1, v76, x5, v139, v311, v143, v147, v13,
+        v192, v167, v159, v153, v44, x1, v46, v11, v253, v218, v52, x1, v76, x5, v139, v272, v143, v147, v13,
         v10, (1,), jnp.dtype('float32'), (x1.shape[0], x1.shape[0]), (), jnp.dtype('int32'), 63,
         (1, x1.shape[0]), (0, 1), (x1.shape[0], 1), (0,), (x1.shape[1], x1.shape[1]), (x1.shape[0],))
     return (v257, v260, v262, v375, v321)
@@ -442,7 +439,7 @@ def _ssd_chunk_pullback_1(x1, x2, x3, x4, x5, x6, x7):
     (
         v10, v11, v13, v44, v46, v52, v70, v76, v91, v96, v101, v116, v121, v126, v139, v143, v147, v153,
         v159, v160, v167, v174, v175, v178,
-    ) = shared_component_36(
+    ) = shared_component_35(
         x4, x1, x2, x3, x6, x7, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x2.shape[1]), (x1.shape[0], x1.shape[0]))
@@ -451,23 +448,20 @@ def _ssd_chunk_pullback_1(x1, x2, x3, x4, x5, x6, x7):
         v70, x1, v181, v121, v126, x7, v167, (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (0, 1),
         jnp.dtype('float32'), (), (1, 0), jnp.dtype('int32'))
     v200, = lax.switch(v197, (shared_branch_0, shared_branch_1), v116, v194, v167, v193)
-    v211, v218, v227, v234, v235, v238 = shared_component_45(
+    v211, v218, v227, v234, v235, v238 = shared_component_44(
         v70, x1, v200, v121, v126, v52, x3, x6, v91, x5, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[0]),
         (0, 1), jnp.dtype('float32'), (), (x1.shape[0], x2.shape[1]), jnp.dtype('int32'))
     v241, = lax.switch(v238, (shared_branch_0, shared_branch_1), v91, v235, v234, x5)
-    v253, v257, v260, v262, v266, v311, v314, v315 = shared_component_10(
-        v96, v241, v101, x1, v52, x1, v153, v44, x6, v211, v160, x3, v192, x2, v218, v227, v76, x7, v139,
-        v143, v147, (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (0, 1), jnp.dtype('float32'), (),
-        (1, 0), (56, 0), (v227.shape[0], v227.shape[1]), (48, 0), (56, v227.shape[1]), (40, 0),
-        (48, v227.shape[1]), (32, 0), (40, v227.shape[1]), (24, 0), (32, v227.shape[1]), (16, 0),
-        (24, v227.shape[1]), (8, 0), (16, v227.shape[1]), (0, 0), (8, v227.shape[1]),
-        (x1.shape[0], x2.shape[1]))
-    v316 = lax.is_finite_p.bind(v315)
-    v317 = lax.reduce_and_p.bind(v316, axes=(0, 1))
-    v318 = lax.convert_element_type_p.bind(v317, new_dtype=jnp.dtype('int32'), weak_type=False, sharding=None)
-    v321, = lax.switch(v318, (shared_branch_2, shared_branch_3), v315, v227, v266, v314)
+    v253, v257, v260, v262, v266, v272, v275, v315, v318 = shared_component_18(
+        v96, v241, v101, x1, v52, x1, v153, v44, x6, v211, v160, x3, v192, x2, v218, v76, x7, v139, v143,
+        v147, v227, (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (0, 1), jnp.dtype('float32'), (),
+        (1, 0), (x1.shape[0], x2.shape[1]), (56, 0), (v227.shape[0], v227.shape[1]), (48, 0),
+        (56, v227.shape[1]), (40, 0), (48, v227.shape[1]), (32, 0), (40, v227.shape[1]), (24, 0),
+        (32, v227.shape[1]), (16, 0), (24, v227.shape[1]), (8, 0), (16, v227.shape[1]), (0, 0),
+        (8, v227.shape[1]), jnp.dtype('int32'))
+    v321, = lax.switch(v318, (shared_branch_2, shared_branch_3), v315, v227, v266, v275)
     v375, = shared_component_16(
-        v192, v167, v159, v153, v44, x1, v46, v11, v253, v218, v52, x1, v76, x5, v139, v311, v143, v147, v13,
+        v192, v167, v159, v153, v44, x1, v46, v11, v253, v218, v52, x1, v76, x5, v139, v272, v143, v147, v13,
         v10, (1,), jnp.dtype('float32'), (x1.shape[0], x1.shape[0]), (), jnp.dtype('int32'), 63,
         (1, x1.shape[0]), (0, 1), (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (x1.shape[0],))
     return (v257, v260, v262, v375, v321)

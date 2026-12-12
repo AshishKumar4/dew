@@ -103,34 +103,20 @@ and the widest keys the port takes."""
 
 
 @functools.cache
-def _config_cases(target: str) -> dict:
-    """Each declared config's case at each of `TRITON_SHAPES` `target` runs it at (`support.kernel_cases`),
-    by name."""
-    return {case.name: case for case in support.kernel_cases(target)
-            if case.name.split("/")[4] in TRITON_SHAPES}
+def _config_cases(target: str) -> tuple:
+    """Build only the selected target's real operands. Each case has its own launch name."""
+    return tuple(case for case in support.kernel_cases(target) if case.name.split("/")[4] in TRITON_SHAPES)
 
 
-CONFIG_BATCHES = [
-    (target, f"{target}-part{part + 1}", names[part::4])
-    for target in TRITON_TARGETS
-    for names in (tuple(_config_cases(target)),)
-    for part in range(min(4, len(names)))
-]
-"""Batched declared configs at each declared shape and dtype (`support.kernel_cases`, an fp32 call's keys no
-wider than `fla_gdn.WIDEST`), strided across 4 balanced batches per target to share compile setup."""
-
-
-@pytest.mark.parametrize(("target", "names"), [(target, names) for target, _, names in CONFIG_BATCHES],
-                         ids=[label for _, label, _ in CONFIG_BATCHES])
-def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block(target, names):
-    """Each declared config at each declared shape and dtype, lowered as on the GPU and compiled by XLA's
-    CUDA backend for a compile-only device on this CPU (tests/kernel_compile.py): it compiles, to no more
-    shared memory than its GPU's block holds. A kernel that does not compile (a two-result inline asm, a
-    mixed-dtype dot) fails here and never reaches a GPU."""
-    cases = _config_cases(target)
-    found = compile_kernels([cases[name] for name in names], target)
-    assert len(found) == len(names), "the compile gate must not be vacuous"
-    assert not failures(found), "\n".join(failures(found))
+@pytest.mark.parametrize(("target", "part"), [
+    pytest.param(target, part, id=f"{target}-part{part + 1}")
+    for target in TRITON_TARGETS for part in range(4)])
+def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block(target, part):
+    """Four strided batches per GPU. Compile every selected shape and dtype with XLA's CUDA backend."""
+    cases = _config_cases(target)[part::4]
+    found = compile_kernels(cases, target)
+    assert cases and len(found) == len(cases)
+    assert not (errors := failures(found)), "\n".join(errors)
 
 
 @pytest.mark.parametrize("case_index", [0, 1], ids=["kda", "kda-keys-256"])
@@ -620,28 +606,17 @@ sweep that went red went red together (the red-witness rule's one case a disting
 walk, the operands' and the output's 16-bit class, a prologue, an epilogue, a running sum, a pair)."""
 
 
-def _gated(names: tuple[str, ...]) -> list:
-    """A test each generation of `names`, holding the forms its gate compiles (`_gate_forms`) but those it
-    crosses from others (`CROSSED_FORMS`), marked as `generations` marks it: `(generation, forms)`, stated
-    without deriving a tile, so collecting the module derives nothing (row 5492: a derivation of every case
-    at import was costly for each of the gate's rows). One process a generation: each of its tests paid much
-    of its time in a process's and its gate's start."""
-    return [pytest.param(name, tuple(sorted(forms)), marks=param.marks, id=name)
-            for param in generations(*names) for name in param.values
-            if (forms := _gate_forms(name) - CROSSED_FORMS.keys())]
-
-
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "forms"), _gated(gate_generations(stated=True)))
-def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name, forms):
-    """Every distinct GEMM Mosaic GPU kernel of each form a generation runs at a real projection, at the tile
-    its launch settles on as a call, compiled through ptxas for a compile-only device: required launches spill
-    nothing under every CUDA build the gate judges and state their shared-memory model; each launch form of
-    the family contract lowers at each consumer count."""
+@pytest.mark.parametrize("generation_name", generations(*gate_generations(stated=True)))
+def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name):
+    """Compile each picked walk and consumer count under every supported CUDA toolchain.
+    Leave operand and hook construction until the selected generation actually runs."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     failed = []
-    for form in forms:
+    forms = _gate_forms(generation_name) - CROSSED_FORMS.keys()
+    assert forms, generation_name
+    for form in sorted(forms):
         # The gate's certifications refuse within its own refusals, none of them read by another test's
         # derivation, nor by another form's (`report.refusals`).
         with report.refusals():
@@ -1822,9 +1797,12 @@ def _unrun_kernels_program():
 
     shape = jax.ShapeDtypeStruct((128,), jnp.float32)
     unrun = jax.jit(triton_kernel(lambda row: row + 1, shape, "unrun_kernel"))
+    double = jax.jit(triton_kernel(lambda row: row * 2, shape, "doubled"))
+    minus = jax.jit(triton_kernel(lambda row: row - 1, shape, "decremented"))
 
     def stepped(x):
-        return jax.lax.while_loop(lambda _: False, unrun, x) * 2
+        initial = jax.lax.while_loop(lambda _: False, unrun, x)
+        return jax.lax.fori_loop(0, 3, lambda i, row: jax.lax.cond(row[0] > i, double, minus, row), initial)
 
     return lowered_for(stepped, (shape,), "sm90")
 
@@ -1833,7 +1811,15 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
         monkeypatch):
     """`compiling.xla_compiled` logs each overdue interval with all XLA-compiled kernels (including unrun
     ones) and options, and logs nothing when a compile finishes within the interval (row 15392)."""
+    from dew.nn.kernels.lowered import kernel_calls, kernel_launches, reached_calls
+
     lowered, options = _unrun_kernels_program(), {"xla_gpu_autotune_level": 0}
+    compiled = kernel_calls(lowered, unrun=True)
+    weighted = kernel_launches(lowered, unrun=True)
+    assert compiled == [call for call, _ in weighted]
+    assert {call.name for call in reached_calls(lowered)} == {"doubled", "decremented"}
+    assert {call.name: count for call, count in weighted} == {
+        "unrun_kernel": 0, "doubled": 0, "decremented": 3}
     with _watchdog_lines(2) as named:
         waited = _compile_held(monkeypatch, until=named.reached)
         with monkeypatch.context() as clock:

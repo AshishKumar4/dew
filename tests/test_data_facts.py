@@ -75,6 +75,87 @@ def test_two_stores_measured_whole_under_their_holdouts_are_read_at_once(tmp_pat
     assert min(next(loader.train(DataPartition()))["x"]) >= 15
 
 
+def test_measured_facts_follow_each_branch_over_a_shared_store():
+    source = Pipeline(Memory([{"x": 1}, {"x": 2}]))
+    measured = Configured(shifted, needs=("widest",), measures=Widest())
+    train, held = source.map(measured), source.map(Shifted(10)).map(measured)
+    data = compile(train.batch(2), validation=held.batch(2), read="memory", loading=Loading(workers=0))
+    assert data.val is not None
+    for opened, values in ((data.train, [3, 4]), (data.val, [23, 24])):
+        with contextlib.closing(opened(DataPartition())) as stream:
+            assert next(stream)["x"].tolist() == values
+
+
+def test_recompiling_a_changed_frame_reads_its_current_rows():
+    import pandas as pd
+
+    frame = pd.DataFrame({"x": [1, 2]})
+    source = Memory(frame)
+    chain = source.batch(2)
+    for values in ([1, 2], [7, 9]):
+        frame["x"] = values
+        data = compile(chain, read="memory", loading=Loading(workers=0))
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            assert next(stream)["x"].tolist() == values
+
+
+def test_a_deferred_phase_uses_the_frame_its_run_compiled():
+    import pandas as pd
+
+    from dew.data import Phase, Tokens, phases
+    from dew.data.dataset import PhasedStream
+
+    frame = pd.DataFrame({"x": list(range(8))})
+    train, _ = Memory(frame).holdout(records=1)
+    chain = phases(Phase(train, Tokens(2)), Phase(train)).batch(2)
+    loading = Loading(workers=0)
+    first = compile(chain, read="memory", loading=loading)
+    frame["x"] += 100
+    second = compile(chain, read="memory", loading=loading)
+    for data, start in ((first, 1), (second, 101)):
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            assert isinstance(stream, PhasedStream)
+            assert next(stream)["x"].tolist() == [start, start + 1]
+            stream.ending(stream.get_state())
+            assert next(stream)["x"].tolist() == [start + 2, start + 3]
+
+
+def test_a_deferred_phase_reopens_its_file_only_once(tmp_path):
+    from dew.data import Phase, Tokens, phases
+    from dew.data.dataset import PhasedStream
+
+    opened = []
+
+    class CountReads(Files):
+        def records(self, read):
+            if read == "memory":
+                opened.append(self.url)
+            return super().records(read)
+
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(json.dumps({"x": i}) + "\n" for i in range(8)))
+    store = CountReads(str(path), format="jsonl")
+    chain = phases(Phase(store, Tokens(2)), Phase(store)).batch(2)
+    data = compile(chain, read="memory", loading=Loading(workers=0))
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        assert isinstance(stream, PhasedStream)
+        assert next(stream)["x"].tolist() == [0, 1]
+        opened.clear()
+        stream.ending(stream.get_state())
+        assert next(stream)["x"].tolist() == [2, 3]
+        assert opened == [str(path)]
+
+
+def test_a_memory_source_states_the_target_rule_of_its_current_rows():
+    from dew.data.steps.text import CountTargets
+
+    rows = [{"text": [1, 2, 7]}]
+    tokens = Memory(rows)
+    assert tokens.metadata()["count_rules"] == []
+    rows[0] = CountTargets(pad_id=7).map(rows[0])
+    assert tokens.metadata()["count_rules"] == [[None, 7]]
+
+
 def test_a_seeded_streamed_mix_of_raw_parquet_stores_reads_no_schema_to_compile(tmp_path):
     """A seeded mix of raw Parquet stores read as streams compiles reading none of its members' schemas,
     whose facts its plan asks nothing of: the tokenizer contract's facts no raw store's schema states, a

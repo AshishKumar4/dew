@@ -244,16 +244,16 @@ def prepared_rows(rows: Records, stages: Sequence[Stage]) -> list[Batch | bytes]
     drawing from a record's generator, a configured or Grain step, or one that lays records out
     makes rows no measure before the run can read, and is refused; a view of the inputs changes no
     record and is passed over, so the measure reads them all."""
-    current = [(index, rows[index]) for index in range(len(rows))]
-    for stage in stages:
-        if isinstance(stage, (Shuffle, Repeat, Slice, Limit, Prefetch, Workers)):
-            continue
+    views = (Shuffle, Repeat, Slice, Limit, Prefetch, Workers)
+    steps = tuple(stage for stage in stages if not isinstance(stage, views))
+    if not steps:
+        return [value for i in range(len(rows)) if isinstance(value := rows[i], (Mapping, bytes))]
+    for stage in steps:
         if not isinstance(stage, (Map, MapWithIndex, Filter, FlatMap)):
             raise ValueError(f"a fact measured after {_identity(stage).name} reads rows that step makes "
                              "only as the run reads them; give the fact itself")
-        current = [(position, output) for position, row in current if row is not None
-                   for output in _chained((stage,), position, row) if not isinstance(output, Rejected)]
-    return [row for _, row in current if isinstance(row, (Mapping, bytes))]
+    return [output for position in range(len(rows)) for output in _chained(steps, position, rows[position])
+            if isinstance(output, (Mapping, bytes))]
 
 
 def _cache_inputs(source: Source, records: Records) -> pygrain.MapDataset:

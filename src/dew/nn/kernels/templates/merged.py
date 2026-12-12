@@ -1,5 +1,5 @@
 """A split walk's slices merged where its launch wrote them, beside an initial state where a call resumes one:
-on a CUDA GPU one shared Pallas launch (`_kernel`), its lowering the merge choice's (`_uses_mosaic`:
+on a CUDA GPU one shared Pallas launch (`_on_cuda`), its lowering the merge choice's (`_uses_mosaic`:
 Pallas Triton by default on generations in `MOSAIC_SLOWER`, Mosaic GPU elsewhere;
 `generation.chosen(merge=...)` names one), and the law's own XLA path elsewhere and under differentiation.
 
@@ -12,10 +12,10 @@ row (`slice_state`, `finished_merged`), and on non-CUDA platforms and under diff
 (`_value`), which its derivative always is (bound to `_value` via `dew.nn.derivatives.bind`).
 
 Each program merges a row's slices, a (batch, query, key head) row's, over a block of its channels
-(`_channel_block`: all of them where one block holds the row's width, else blocks of it), each forming the
+(`_planned_block`: all of them where one block holds the row's width, else blocks of it), each forming the
 law's work on the row's states (its factors, total and maximum, which no channel changes) and storing its
 block's outputs, the row's statistics stored by the first block alone. A call with an initial state merges it
-beside the slices on the law's path (`merged_split`)."""
+beside the slices on the law's path (`merged_padded`)."""
 import collections
 import dataclasses
 import functools
@@ -43,13 +43,11 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
 from dew.nn.kernels.templates import (
-    after_walk,
     attention_algebra as algebra,
     cost,
     emission,
     emitted,
     merged_mosaic,
-    mosaic,
     report,
 )
 from dew.nn.kernels.templates.attention import Initial, Kind, kept_dtype, kinds_of, output_hooked_rows
@@ -99,29 +97,18 @@ def _value(padded, stacked, *extra, units: windows.Units, queries: int, width: i
     return (ungrouped.astype(out_dtype),)
 
 
-def merged_split(spec: algebra.Forward, padded, stacked, *, queries: int, width: int,
-                 initial: Initial | None = None) -> algebra.Partial:
-    """A split walk's padded slices merged with the call's `initial` state where it has one, through
-    `merged_padded` (one launch on a GPU, normalizing `initial` inside the launch)."""
-    return merged_padded(spec, padded, stacked, queries=queries, width=width, initial=initial)
-
-
 merged_padded_p = jcore.Primitive("merged_padded")
 merged_padded_p.multiple_results = True
 
 
 @merged_padded_p.def_abstract_eval
-def _abstract(padded, stacked, *extra, units, queries, width, raw_scale=None, out_dtype=None,
-              out_heads=None, output_mod=None, output_kinds=(), merge=None, normalized=False, massless=False):
-    """The merge's result types, its value's (`_value`) as JAX types it: its shapes and dtypes, and the
-    operands' shardings and manual axes (`shard_map`'s varying ones) as the law's own rules carry them.
-    Types made fresh would drop them, causing `shard_map` manual-axis mismatches."""
-    value = functools.partial(_value, units=units, queries=queries, width=width, raw_scale=raw_scale,
-                              out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod,
-                              output_kinds=output_kinds, normalized=normalized, massless=massless)
-    operands = (padded, stacked, *extra)
+def _abstract(*operands, **params):
+    """Use the law's avals so shard_map keeps the operands' manual axes."""
+    value = functools.partial(_value, **params)
     return pe.abstract_eval_fun(value, *operands,
                                 debug_info=api_util.debug_info("merged_padded", value, operands, {}))
+
+
 merged_padded_p.def_impl(functools.partial(dispatch.apply_primitive, merged_padded_p))
 mlir.register_lowering(merged_padded_p, mlir.lower_fun(_value, multiple_results=True))
 
@@ -131,107 +118,105 @@ def _batched(args, dims, **params):
     batch folded into the splits' leading rows, `padded`'s `[N B, ...]`, `stacked`'s `[N B, 2, ...]`, any
     initial state's `[N B, ...]` and any output hook parameters, an operand the batch does not map (JAX's
     `not_mapped`) broadcast or kept shared along it; each result unfolded."""
-    padded, stacked, *extra = args
+    padded, _, *extra = args
     size = next(arg.shape[dim] for arg, dim in zip(args, dims, strict=True) if dim is not None)
 
     def lead(arg, dim):
         return jnp.broadcast_to(arg, (size, *arg.shape)) if dim is None else jnp.moveaxis(arg, dim, 0)
 
-    padded, stacked = lead(padded, dims[0]), lead(stacked, dims[1])
-    # The extents folded and unfolded by name, so a batch of no splits (`size` 0) keeps its rows' count.
-    batch = padded.shape[1]
-    output_kinds = params.get("output_kinds", ())
-    init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
-    init_dims, out_dims = merged_mosaic.split_extra(dims[2:], output_kinds)
-    if any(kind is Kind.HEAD and dim is not None for kind, dim in zip(output_kinds, out_dims, strict=True)):
-        # Keep mapped `Kind.HEAD` scalar per example (rewriting it to `Kind.QUERY` changes its rank to
-        # `[tokens, 1]` and breaks scalar-sensitive hooks).
+    batch = padded.shape[1 if dims[0] == 0 else 0]
+    kinds = params.get("output_kinds", ())
+    initial, _ = merged_mosaic.split_extra(extra, kinds)
+    roles = (None,) * (2 + len(initial)) + kinds
+    if any(kind is Kind.HEAD and dim is not None for kind, dim in zip(roles, dims, strict=True)):
+        # A mapped head side must stay scalar per example, even for rank-sensitive hooks.
         mapped = jax.vmap(functools.partial(_value, **params), in_axes=dims)(*args)
         return mapped, (0,) * len(mapped)
-    folded_extra = []
-    for arg, dim in zip(init_args, init_dims, strict=True):
-        moved = lead(arg, dim)
-        folded_extra.append(moved.reshape(size * batch, *moved.shape[2:]))
-    for arg, dim, kind in zip(out_args, out_dims, output_kinds, strict=True):
+
+    def fold(arg, dim, kind):
         if kind is Kind.HEAD or (kind is Kind.QUERY and dim is None and arg.shape[0] == 1):
-            folded_extra.append(arg)
-        else:
-            # Broadcast unmapped or size-1 leading axes across `(size, batch)` before folding.
-            moved = lead(arg, dim)
-            if kind is not Kind.QUERY or moved.shape[1] == 1:
-                moved = jnp.broadcast_to(moved, (size, batch, *moved.shape[2:]))
-            folded_extra.append(moved.reshape(size * batch, *moved.shape[2:]))
-    folded = merged_padded_p.bind(padded.reshape(size * batch, *padded.shape[2:]),
-                                  stacked.reshape(size * batch, *stacked.shape[2:]),
-                                  *folded_extra, **params)
+            return arg
+        moved = lead(arg, dim)
+        if kind is not None and moved.shape[1] == 1:
+            moved = jnp.broadcast_to(moved, (size, batch, *moved.shape[2:]))
+        return moved.reshape(size * batch, *moved.shape[2:])
+
+    folded = merged_padded_p.bind(*(fold(*row) for row in zip(args, dims, roles, strict=True)), **params)
     return tuple(merge.reshape(size, batch, *merge.shape[1:]) for merge in folded), (0,) * len(folded)
 
 
 batching.primitive_batchers[merged_padded_p] = _batched
 
 
-class MergeLaunch(NamedTuple):
-    """One `merged_padded` launch's signature (`merge_launch`), which its execution (`merged_padded`,
-    `merged_finished`) launches and its price (`priced_launch`) reads alike: its walk's units, the rows and
-    columns it keeps, the raw scale an initial state's logits take (`spec.raw`), the dtype and heads it
-    writes finished (None where it writes a state), its output hook, whether its initial state holds its
-    output (`Initial.normalized`), whether it reads a finished row of no mass NaN (`massless`), and its
-    operands' types: the initial state's `(m, total, acc)`, the slices' `padded` and `stacked`."""
-
+class _Merge(NamedTuple):
+    """Static arguments shared by the primitive, its derivative and both GPU lowerings."""
     units: windows.Units
     queries: int
     width: int
-    raw_scale: float | None
-    out_dtype: np.dtype | None
-    out_heads: int | None
-    output: Hook
-    normalized: bool
-    massless: bool
-    initial: tuple[jax.ShapeDtypeStruct, ...]
+    raw_scale: float | None = None
+    out_dtype: np.dtype | None = None
+    out_heads: int | None = None
+    output_mod: Callable | None = None
+    output_kinds: tuple[Kind, ...] = ()
+    normalized: bool = False
+    massless: bool = False
+
+    def typed(self, padded, stacked, *extra) -> "MergeLaunch":
+        initial, sides = merged_mosaic.split_extra(extra, self.output_kinds)
+        return MergeLaunch(self, _typed(padded), _typed(stacked), tuple(map(_typed, initial)),
+                           tuple(map(_typed, sides)))
+
+
+def _typed(array) -> jax.ShapeDtypeStruct:
+    return jax.ShapeDtypeStruct(array.shape, array.dtype)
+
+
+class MergeLaunch(NamedTuple):
+    """The merge and its operand signatures, including any initial state and output hook sides."""
+    call: _Merge
     padded: jax.ShapeDtypeStruct
     stacked: jax.ShapeDtypeStruct
+    initial: tuple[jax.ShapeDtypeStruct, ...] = ()
+    sides: tuple[jax.ShapeDtypeStruct, ...] = ()
 
     @property
     def native(self) -> bool:
-        """Whether a CUDA GPU merges it in one launch (`_on_cuda`), else by the law's path in XLA."""
-        return _native(self.stacked.dtype, tuple(part.dtype for part in self.initial),
-                       tuple(side.value.dtype for side in self.output.sides))
+        """Only fp32 states and non-fp64 side operands lower to the native kernels."""
+        return (self.stacked.dtype == jnp.float32 and all(x.dtype == jnp.float32 for x in self.initial)
+                and all(x.dtype != jnp.float64 for x in self.sides))
+
+    @property
+    def slices(self) -> int:
+        return self.padded.shape[1] + bool(self.initial)
 
 
-def merge_launch(spec: algebra.Forward, padded, stacked, *, queries: int, width: int,
-                 initial: Initial | None = None, out_dtype: DTypeLike | None = None,
-                 out_heads: int | None = None, output: Hook = NO_HOOK) -> MergeLaunch:
-    """A split walk's merge's launch (`MergeLaunch`) of its slices `padded` `[B, S, R, H, Dv]` and their
-    maxima and denominators `stacked` `[B, 2, H, S, R]` (arrays or their types), with an optional raw
-    `Initial` state, finished to `out_dtype` over `out_heads` through `output` where they are given: a
-    finished row of no mass NaN before `output` reads it where the call, from no initial state, reads it so
-    (`algebra.Forward.massless_nan`, `algebra.merged_massless`). A merge to a state keeps such a
-    row's zero: its step is unfinished, the row's keys others' to come."""
+def _call(spec: algebra.Forward, queries: int, width: int, initial: Initial | None,
+          out_dtype: DTypeLike | None = None, out_heads: int | None = None,
+          output: Hook = NO_HOOK) -> _Merge:
+    """A finished empty row can read NaN before its hook. An unfinished state keeps zero mass."""
     if algebra.finished_form(spec) is not spec:
         raise ValueError("a split walk's merge takes its finished form's states (`finished_form`)")
     if (reason := output_hook_refusal(output)) is not None:
         raise ValueError(reason)
 
-    def typed(x) -> jax.ShapeDtypeStruct:
-        return jax.ShapeDtypeStruct(x.shape, x.dtype)
-
-    states = () if initial is None else tuple(typed(x) for x in (initial.m, initial.total, initial.acc))
-    raw_scale = spec.scale if (initial is not None and spec.raw) else None
-    massless = spec.massless_nan and initial is None and out_dtype is not None
-    return MergeLaunch(algebra.units_of(spec), queries, width, raw_scale,
-                       None if out_dtype is None else jnp.dtype(out_dtype), out_heads, output,
-                       initial is not None and initial.normalized, massless, states, typed(padded),
-                       typed(stacked))
+    raw_scale = spec.scale if initial is not None and spec.raw else None
+    dtype = None if out_dtype is None else jnp.dtype(out_dtype)
+    return _Merge(algebra.units_of(spec), queries, width, raw_scale, dtype, out_heads, output.fn,
+                  kinds_of(output.sides), initial is not None and initial.normalized,
+                  spec.massless_nan and initial is None and out_dtype is not None)
 
 
-def _launch_merge(launch: MergeLaunch, padded: jax.Array, stacked: jax.Array,
-                  initial: Initial | None) -> tuple:
-    """`launch` run on its operands (`_merged`): its outputs, a state's three or a finished output."""
-    init_extra = () if initial is None else (initial.m, initial.total, initial.acc)
-    out_extra = tuple(side.value for side in launch.output.sides)
-    return _merged(launch.units, launch.queries, launch.width, launch.raw_scale, launch.out_dtype,
-                   launch.out_heads, launch.output.fn, kinds_of(launch.output.sides), launch.normalized,
-                   launch.massless, padded, stacked, *init_extra, *out_extra)
+def merge_launch(spec: algebra.Forward, padded, stacked, *, queries: int, width: int,
+                 initial: Initial | None = None, out_dtype: DTypeLike | None = None,
+                 out_heads: int | None = None, output: Hook = NO_HOOK) -> MergeLaunch:
+    """The operand signature of the merge priced for a decode walk."""
+    call = _call(spec, queries, width, initial, out_dtype, out_heads, output)
+    return call.typed(padded, stacked, *_extras(initial, output))
+
+
+def _extras(initial: Initial | None, output: Hook = NO_HOOK) -> tuple:
+    states = () if initial is None else (initial.m, initial.total, initial.acc)
+    return (*states, *(side.value for side in output.sides))
 
 
 def merged_padded(spec: algebra.Forward, padded: jax.Array, stacked: jax.Array, *, queries: int,
@@ -240,8 +225,8 @@ def merged_padded(spec: algebra.Forward, padded: jax.Array, stacked: jax.Array, 
     denominators stacked `[B, 2, H, S, R]`), merged with an optional raw `Initial` state (`[B, H, Q]` and
     `[B, H, Q, Dv]`, normalized inside the launch) into one finished state of their first `queries`
     rows and `width` columns (`merge_launch`)."""
-    launch = merge_launch(spec, padded, stacked, queries=queries, width=width, initial=initial)
-    return algebra.Partial(*_launch_merge(launch, padded, stacked, initial))
+    call = _call(spec, queries, width, initial)
+    return algebra.Partial(*_merged(call, padded, stacked, *_extras(initial)))
 
 
 def merged_finished(spec: algebra.Forward, padded: jax.Array, stacked: jax.Array, *, queries: int,
@@ -250,51 +235,24 @@ def merged_finished(spec: algebra.Forward, padded: jax.Array, stacked: jax.Array
     """`merged_padded` finished, ungrouped to `[B, queries // (out_heads // KV), out_heads, width]`, passed
     through an optional fused output hook (`output`), and cast to `out_dtype` inside the same
     launch, avoiding post-merge finish/transpose/hook/cast XLA fusions on a split decode step."""
-    launch = merge_launch(spec, padded, stacked, queries=queries, width=width, initial=initial,
-                          out_dtype=out_dtype, out_heads=out_heads, output=output)
-    (out,) = _launch_merge(launch, padded, stacked, initial)
+    call = _call(spec, queries, width, initial, out_dtype, out_heads, output)
+    (out,) = _merged(call, padded, stacked, *_extras(initial, output))
     return out
 
 
-def _launched(units, queries, width, raw_scale, out_dtype, out_heads, output_mod, output_kinds, normalized,
-              massless, *operands):
-    """`merged_padded_p`'s value: one launch on a GPU (`_kernel`), the law's path elsewhere, its lowering
-    the one `generation.chosen(merge=...)` names as it traces (`selection.forced`), held in its parameters
-    so a lowering outside the `dew.kernels.use(merge=...)` scope still takes it."""
-    return tuple(merged_padded_p.bind(*operands, units=units, queries=queries, width=width,
-                                      raw_scale=raw_scale, out_dtype=out_dtype, out_heads=out_heads,
-                                      output_mod=output_mod, output_kinds=output_kinds,
-                                      merge=selection.forced(generation.Choice.MERGE), normalized=normalized,
-                                      massless=massless))
+def _launched(call: _Merge, *operands):
+    """Keep the lowering selected at trace time when compiling outside the choice's scope."""
+    merge = selection.forced(generation.Choice.MERGE)
+    return tuple(merged_padded_p.bind(*operands, **call._asdict(), merge=merge))
 
 
-def _meaning(units, queries, width, raw_scale, out_dtype, out_heads, output_mod, output_kinds, normalized,
-             massless, *operands):
-    """The law's merge in `_merged`'s positional signature for `derivatives.bind`."""
-    return _value(*operands, units=units, queries=queries, width=width, raw_scale=raw_scale,
-                  out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod,
-                  output_kinds=output_kinds, normalized=normalized, massless=massless)
+def _meaning(call: _Merge, *operands):
+    return _value(*operands, **call._asdict())
 
 
 _merged = bind(
-    Statement("test_a_padded_merges_derivatives_are_the_laws", meaning=_meaning,
-              nondiff_argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)),
+    Statement("test_a_padded_merges_derivatives_are_the_laws", meaning=_meaning, nondiff_argnums=(0,)),
     Realization(_launched, kind=KernelGlue(), differentiated_meaning=True))
-
-
-def _chunks(slices: int, read: Callable[[jax.Array], tuple]) -> tuple[Callable, int]:
-    """A row's `slices` as the law reads them a chunk at a time (`means.merged_state_chunked`), `(load,
-    chunks)`: `read(start)` a chunk's outputs `[K, 1, C]`, maxima and denominators `[K, 1]` from slice
-    `start`, `K` the law's width of a row of them (`windows.chunk_width`), its slots past the count held by
-    none (`valid`)."""
-    width = windows.chunk_width(slices)
-
-    def load(c):
-        start = mosaic.step_index(c) * width
-        valid = start + jax.lax.broadcasted_iota(jnp.int32, (width, 1), 0) < slices
-        return (*read(start), valid)
-
-    return load, -(-slices // width)
 
 
 def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], element_bytes: int) -> int:
@@ -334,48 +292,34 @@ def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], element_bytes: 
     return sectors(len(stripes), 0) * SECTOR
 
 
-def _merge_block_roles(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
-                       extra_s: tuple[jax.ShapeDtypeStruct, ...], *, queries: int, width: int, block: int,
-                       channels: int, blocks: int, total_slices: int, target: targets.GpuTarget,
-                       has_initial: bool, raw_scale: float | None, out_dtype, out_heads: int | None,
-                       family: str | None, output_mod: Callable | None, output_kinds: tuple[Kind, ...],
-                       output_specs: tuple[jax.ShapeDtypeStruct, ...], normalized: bool,
-                       massless: bool) -> tuple[emitted.Role, ...]:
-    """Cached emitted body roles for `_launch_for_block`, shared across split counts of one chunk geometry."""
+def _merge_block_roles(launch: MergeLaunch, block: int, target: targets.GpuTarget,
+                       family: str | None, epilogue: str | None) -> tuple[emitted.Role, ...]:
+    """Reuse emission across split counts when the program's chunk geometry is unchanged."""
     from dew.algebra import fusion
 
+    call, padded, stacked, initial, sides = launch
     _, slices, _, heads, read_width = padded.shape
-    same_blocks = (family is None or blocks == 1
-                   or (out_dtype is not None and 2 * block <= min(width, read_width)))
-    body_chunk = (max(windows.chunk_width(total_slices), 2) if family is not None
-                  else windows.chunk_width(total_slices))
-    body_chunks = -(-total_slices // body_chunk)
-    chunk_key: bool | int = (body_chunks > 1) if algebra.fast_merge_eligible(units) else body_chunks
-    first_chunk = min(slices, body_chunk)
-    body_cols = min(width, read_width) if family is not None else min(channels, read_width)
-    with generation.as_target(target):
-        epilogue = _epilogue_programs(output_mod, output_kinds, output_specs, (block,),
-                                      mosaic=family is not None)
-    role_key = (units, body_chunk, first_chunk, chunk_key, same_blocks, block, width, body_cols,
-                padded.dtype, stacked.dtype, has_initial, raw_scale, out_dtype, out_heads, heads,
-                output_kinds, output_specs, epilogue, family, normalized, massless, target,
-                fusion.choice_context())
+    channels = 1 << (call.width - 1).bit_length()
+    same = family is None or channels == block or (
+        call.out_dtype is not None and 2 * block <= min(call.width, read_width))
+    chunk = max(windows.chunk_width(launch.slices), 2 if family is not None else 1)
+    chunks = -(-launch.slices // chunk)
+    body_cols = min(call.width if family is not None else channels, read_width)
+    role_key = (call._replace(output_mod=None), epilogue, family, target, block, same, chunk,
+                min(slices, chunk),
+                chunks > 1 if algebra.fast_merge_eligible(call.units) else chunks,
+                body_cols, heads, padded.dtype, stacked.dtype, initial, sides, fusion.choice_context())
 
     def trace_roles() -> tuple[emitted.Role, ...]:
-        target_launch = (functools.partial(merged_mosaic.launch, family=family)
-                         if family is not None else _launch)
-        launch = functools.partial(
-            target_launch, units=units, queries=queries, width=width, block=block, raw_scale=raw_scale,
-            out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod, output_kinds=output_kinds,
-            normalized=normalized, massless=massless)
+        kernel_fn = _launch if family is None else functools.partial(merged_mosaic.launch, family=family)
+        lowered = functools.partial(kernel_fn, **call._asdict(), block=block)
         with generation.as_target(target):
-            (kernel,) = (equation for equation in programs.equations(
-                jax.make_jaxpr(launch)(padded, stacked, *extra_s, *output_specs).jaxpr)
-                if programs.opaque(equation))
+            traced = jax.make_jaxpr(lowered)(padded, stacked, *initial, *sides)
+            (kernel,) = (eq for eq in programs.equations(traced.jaxpr) if programs.opaque(eq))
             body = kernel.params["jaxprs"][0] if "jaxprs" in kernel.params else kernel.params["jaxpr"]
-            forms = emission.forms_of(kernel.params.get("compiler_params"))
-            return emission.emitted(body, 1 if same_blocks else 2, "block" if family is not None else None,
-                                    device=range(len(body.invars)), forms=forms).roles
+            return emission.emitted(body, 1 if same else 2, "block" if family is not None else None,
+                                    device=range(len(body.invars)),
+                                    forms=emission.forms_of(kernel.params.get("compiler_params"))).roles
 
     return _cache.holding(_MERGE_ROLES, role_key, trace_roles, PLANNED_HELD)
 
@@ -393,24 +337,17 @@ def _merge_role_work(role: emitted.Role, chunks: int, *, fast: bool) -> cost.Wor
     return role.fixed + emission.repeated(joining_walk, chunks - 1) + emission.repeated(mean_walk, 2 * chunks)
 
 
-def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
-                      queries: int, width: int, block: int, target: targets.GpuTarget,
-                      has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
-                      out_heads: int | None = None, family: str | None = None,
-                      output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
-                      output_specs: tuple[jax.ShapeDtypeStruct, ...] = (), normalized: bool = False,
-                      massless: bool = False) -> tuple[cost.Work, int]:
-    """Full launch work and grid size at `block` channels for the selected backend (`merged_mosaic.launch`
-    when `family` is set, else Pallas Triton `_launch`) on the common one-window path
-    (`means.merged_state_chunked`): one anchor/hull joining pass plus one window's two dependent passes
-    (`_placing` and `_summing`), for a span of `3 * chunks` steps; a Triton launch's path is priced per slot
-    beside its copies' waits (`_triton_slot_span`). Device traffic charges
-    `min(width, read_width)` channels per slice on Mosaic GPU (predicated loads) and `read_width` on Triton
-    (physical ref bounds), `width` channels for output writes, initial-state reads, and `Kind.OUTPUT` hook
-    reads, scalar hook reads per block, and row-stat stores once per row (`c_block == 0`, omitted when
-    `out_dtype` finishes in-kernel)."""
+def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
+                      epilogue: str | None) -> tuple[cost.Work, int]:
+    """Expand the emitted roles over the grid, counting valid physical loads and stores.
+    Mosaic masks at the logical width. Triton reads to the physical extent of its BlockSpec.
+    """
+    call, padded, stacked, extra_s, output_specs = launch
+    units, queries, width = call.units, call.queries, call.width
+    out_dtype, output_kinds = call.out_dtype, call.output_kinds
     batch, slices, _, heads, read_width = padded.shape
-    total_slices = slices + int(has_initial)
+    total_slices = launch.slices
+
     channels = 1 << (width - 1).bit_length()
     chunks = -(-total_slices // windows.chunk_width(total_slices))
     blocks = channels // block
@@ -418,15 +355,8 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
     launched = rows * blocks
     if launched == 0:
         return cost.Work(), 0
-    extra_s = ((jax.ShapeDtypeStruct((batch, heads, queries), stacked.dtype),
-                jax.ShapeDtypeStruct((batch, heads, queries), stacked.dtype),
-                jax.ShapeDtypeStruct((batch, heads, queries, width), padded.dtype)) if has_initial else ())
-    block_roles = _merge_block_roles(
-        units, padded, stacked, extra_s, queries=queries, width=width, block=block, channels=channels,
-        blocks=blocks, total_slices=total_slices, target=target, has_initial=has_initial,
-        raw_scale=raw_scale, out_dtype=out_dtype, out_heads=out_heads, family=family,
-        output_mod=output_mod, output_kinds=output_kinds, output_specs=output_specs,
-        normalized=normalized, massless=massless)
+    block_roles = _merge_block_roles(launch, block, target, family, epilogue)
+
     fast = algebra.fast_merge_eligible(units)
     pass_count = (2 if chunks > 1 else 1) if fast else 3
     passes = pass_count * chunks
@@ -446,7 +376,7 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
     padded_pass = rows * slices * cols * padded_item
     stacked_pass = rows * slices * blocks * 2 * stacked_item
     pass_bytes = padded_pass + stacked_pass
-    initial_bytes = rows * (width * padded_item + blocks * 2 * stacked_item) if has_initial else 0
+    initial_bytes = rows * (width * padded_item + blocks * 2 * stacked_item) if extra_s else 0
     read_bytes = ((padded_pass + pass_count * stacked_pass if fast else pass_count * pass_bytes)
                   + initial_bytes)
     side_bytes = sum(rows * (width if kind is Kind.OUTPUT else blocks) * spec.dtype.itemsize
@@ -500,23 +430,11 @@ def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> floa
 
 
 def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | None:
-    """The seconds of one native merge `launch` (`merge_launch`, the signature its execution launches) at its
-    planned block (`_planned_block`), as that choice prices it (`cost.launch_seconds`: its programs' waves
-    over the multiprocessors, each wave its programs' longest path), on the lowering, block and epilogue
-    the launch takes (`_uses_mosaic`), at the lowering named where the merge traces
-    (`selection.forced`); None where a CUDA GPU merges it by the law's path in XLA (`MergeLaunch.native`),
-    which no launch's work prices."""
+    """Price a native merge with the lowering the call selected."""
     if not launch.native:
         return None
-    sides = launch.output.sides
-    specs = tuple(jax.ShapeDtypeStruct(side.value.shape, side.value.dtype) for side in sides)
-    _, work, launched = _planned_block(launch.units, launch.padded, launch.stacked, launch.queries,
-                                       launch.width, target, bool(launch.initial), launch.raw_scale,
-                                       launch.out_dtype, launch.out_heads, launch.output.fn, kinds_of(sides),
-                                       specs, launch.normalized,
-                                       merge=selection.forced(generation.Choice.MERGE),
-                                       massless=launch.massless)
-    return cost.launch_seconds(work, launched, target)
+    _, work, programs = _planned_block(launch, target, merge=selection.forced(generation.Choice.MERGE))
+    return cost.launch_seconds(work, programs, target)
 
 
 def _candidate_blocks(width: int, total_slices: int) -> tuple[int, ...]:
@@ -527,64 +445,40 @@ def _candidate_blocks(width: int, total_slices: int) -> tuple[int, ...]:
     return blocks or (channels,)
 
 
-def _planned_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
-                   queries: int, width: int, target: targets.GpuTarget, has_initial: bool = False,
-                   raw_scale: float | None = None, out_dtype=None, out_heads: int | None = None,
-                   output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
-                   output_specs: tuple[jax.ShapeDtypeStruct, ...] = (), normalized: bool = False,
-                   merge: str | None = None, massless: bool = False
+def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
                    ) -> tuple[int, cost.Work, int]:
-    """The channels a program of `_kernel` merges, that launch's total device work (`_launch_for_block`) and
-    its programs, which its choice priced it at,
-    on the lowering `merge` names (`_uses_mosaic`),
-    held through `_cache.holding` (the one owner of what a process derives once and the facts it read) by the
-    call's shapes, the target, the output hook as its epilogue computes it at each candidate
-    block (`_epilogue_programs`) and the context a kernel of Dew's is chosen in (`fusion.choice_context`), the
-    latest `PLANNED_HELD`."""
+    """Choose the fastest channel block, sharing each candidate's hook digest with role pricing."""
     from dew.algebra import fusion
 
-    total_slices = padded.shape[1] + int(has_initial)
-    blocks = _candidate_blocks(width, total_slices)
-    # Traced for the target its launch is counted for (`_launch_for_block`), whatever the ambient one.
-    mosaic = _uses_mosaic(target, merge)
+    call = launch.call
+    blocks = _candidate_blocks(call.width, launch.slices)
+    family = targets.family(target.generation) if _uses_mosaic(target, merge) else None
+    rows = 2 if family is not None else 1
+    tiles = {block: max(block, 64) if family is not None else block for block in blocks}
     with generation.as_target(target):
-        hooked = _epilogue_programs(output_mod, output_kinds, output_specs, blocks, mosaic=mosaic)
-    key = (units, padded, stacked, queries, width, target, has_initial, raw_scale, out_dtype, out_heads,
-           output_kinds, output_specs, hooked, mosaic, normalized, massless, fusion.choice_context())
+        hooks = {tile: _hook_program(call.output_mod, call.output_kinds, launch.sides, rows, tile)
+                 for tile in dict.fromkeys(tiles.values())}
+    # Hold program digests only. A hook may close over a model's arrays.
+    key = (launch._replace(call=call._replace(output_mod=None)), tuple(hooks.items()), family,
+           target, fusion.choice_context())
 
     def compute() -> tuple[int, cost.Work, int]:
-        family = targets.family(target.generation) if mosaic else None
-        candidates = {block: _launch_for_block(
-            units, padded, stacked, queries, width, block, target, has_initial, raw_scale, out_dtype,
-            out_heads, family=family, output_mod=output_mod, output_kinds=output_kinds,
-            output_specs=output_specs, normalized=normalized, massless=massless) for block in blocks}
+        candidates = {block: _launch_for_block(launch, block, target, family, hooks[tiles[block]])
+                      for block in blocks}
         chosen = min(blocks, key=lambda block: (cost.launch_seconds(*candidates[block], target), -block))
         return chosen, *candidates[chosen]
 
     return _cache.holding(_PLANNED, key, compute, PLANNED_HELD)
 
 
-def _epilogue_programs(output_mod: Callable | None, output_kinds: tuple[Kind, ...],
-                       output_specs: tuple[jax.ShapeDtypeStruct, ...], blocks: tuple[int, ...], *,
-                       mosaic: bool) -> tuple[str, ...] | None:
-    """What an output hook computes in a merge's epilogue at each of its candidate `blocks` of channels
-    (`tuning.program`), as the launch calls it: Mosaic GPU's `[2, max(block, 64)]` fragment
-    (`merged_mosaic._mgpu_load_output_param`), Pallas Triton's `[1, block]` row (`_launch`), the
-    parameters' 16-bit floats widened to fp32 in both. None where the merge has no hook."""
-    if output_mod is None:
-        return None
-    rows = 2 if mosaic else 1
-
-    def operand(kind: Kind, spec: jax.ShapeDtypeStruct, tile: int) -> jax.ShapeDtypeStruct:
-        dtype = jnp.float32 if jnp.issubdtype(spec.dtype, jnp.floating) else spec.dtype
-        return jax.ShapeDtypeStruct({Kind.HEAD: (), Kind.QUERY: (rows, 1), Kind.OUTPUT: (rows, tile)}[kind],
-                                    dtype)
-
-    tiles = sorted({max(block, 64) if mosaic else block for block in blocks})
-    return tuple(tuning.program(output_mod, jax.ShapeDtypeStruct((rows, tile), jnp.float32),
-                                *(operand(kind, spec, tile)
-                                  for kind, spec in zip(output_kinds, output_specs, strict=True)))
-                 for tile in tiles)
+def _hook_program(hook, kinds: tuple[Kind, ...], sides: tuple, rows: int, width: int) -> str | None:
+    """A merge hook at the backend's actual fragment, with floating sides read as fp32."""
+    if hook is None or isinstance(hook, str):
+        return hook
+    shapes = {Kind.HEAD: (), Kind.QUERY: (rows, 1), Kind.OUTPUT: (rows, width)}
+    params = (jax.ShapeDtypeStruct(shapes[kind], jnp.float32 if jnp.issubdtype(side.dtype, jnp.floating)
+                                   else side.dtype) for kind, side in zip(kinds, sides, strict=True))
+    return tuning.program(hook, jax.ShapeDtypeStruct((rows, width), jnp.float32), *params)
 
 
 _PLANNED: collections.OrderedDict = collections.OrderedDict()
@@ -593,35 +487,12 @@ PLANNED_HELD = 256
 """The merge blocks `_planned_block` and emitted role tuples `_launch_for_block` hold, LRU-evicted."""
 
 
-def _channel_block(units: algebra.Forward | windows.Units, padded: jax.ShapeDtypeStruct,
-                   stacked: jax.ShapeDtypeStruct, queries: int, width: int, target: targets.GpuTarget,
-                   has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
-                   out_heads: int | None = None) -> int:
-    """The channels a program of `_kernel` merges for operands `padded` and `stacked` (`_launch`): of the
-    powers of two from a row's channels down to the least whose chunk of slices holds an element a thread
-    (`merged_mosaic.THREADS`), the one whose launch the cost model prices least (`_planned_block`), splitting
-    channels across programs when a decode step has too few rows to fill the GPU."""
-    return _planned_block(algebra.units_of(units), padded, stacked, queries, width, target, has_initial,
-                          raw_scale, out_dtype, out_heads, merge=selection.forced(generation.Choice.MERGE))[0]
-
-
-def launch_work(units: algebra.Forward | windows.Units, padded: jax.ShapeDtypeStruct,
-                stacked: jax.ShapeDtypeStruct, queries: int, width: int, target: targets.GpuTarget,
-                has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
-                out_heads: int | None = None, output_mod: Callable | None = None,
-                output_kinds: tuple[Kind, ...] = (),
-                output_specs: tuple[jax.ShapeDtypeStruct, ...] = (), normalized: bool = False, *,
-                traced: bool = False, merge: str | None = None, massless: bool = False) -> cost.Work:
-    """One native `merged_padded` launch's device work at `_channel_block`'s chosen block (`_planned_block`):
-    common-path arithmetic across the grid, valid device traffic with row-stat stores counted once per row,
-    span `3 * chunks` (a Triton launch's waited path priced per slot via `_triton_slot_span`), one kernel;
-    its initial state its output where `normalized` (`template.Initial.normalized`); on the lowering `merge`
-    names where `traced` (a traced merge's own, `merged_padded_p`'s `merge`), else the one named here
-    (`selection.forced`); its row of no mass read NaN where `massless` (`merge_launch`)."""
-    return _planned_block(algebra.units_of(units), padded, stacked, queries, width, target, has_initial,
-                          raw_scale, out_dtype, out_heads, output_mod, output_kinds, output_specs,
-                          normalized, merge=merge if traced else selection.forced(generation.Choice.MERGE),
-                          massless=massless)[1]
+def launch_work(equation, target: targets.GpuTarget) -> cost.Work | None:
+    """Read a traced merge's actual operand shapes and lowering, including its state and gate."""
+    params = dict(equation.params)
+    backend = params.pop("merge")
+    launch = _Merge(**params).typed(*(arg.aval for arg in equation.invars))
+    return _planned_block(launch, target, merge=backend)[1] if launch.native else None
 
 
 MOSAIC_SLOWER = frozenset({"sm80", "sm90", "sm120"})
@@ -674,25 +545,18 @@ class MergedPadded(tuning.KernelOp):
 
     def traced(self, name: str, value: Callable | str | None) -> str | None:
         del name
-        if value is None or isinstance(value, str):
-            return value
-        layouts = {Kind.HEAD: (), Kind.QUERY: (2, 1), Kind.OUTPUT: (2, self.width)}
-        params = [jax.ShapeDtypeStruct(layouts[kind], dtype)
-                  for kind, dtype in zip(self.output_kinds, self.output_dtypes, strict=True)]
-        return tuning.program(value, jax.ShapeDtypeStruct((2, self.width), jnp.float32), *params)
+        sides = tuple(jax.ShapeDtypeStruct((), dtype) for dtype in self.output_dtypes)
+        return _hook_program(value, self.output_kinds, sides, 2, self.width)
+
+    def _call(self) -> _Merge:
+        return _Merge(self.units, self.queries, self.width, self.raw_scale, self.out_dtype, self.out_heads,
+                      self.output_mod, self.output_kinds, self.normalized, self.massless)
 
     def _get_heuristics_config(self, ba) -> MergeConfig:
-        padded, stacked = ba.arguments["padded"], ba.arguments["stacked"]
-        extra = ba.arguments.get("extra", ())
-        padded_s = jax.ShapeDtypeStruct(padded.shape, padded.dtype)
-        stacked_s = jax.ShapeDtypeStruct(stacked.shape, stacked.dtype)
-        init_args, out_args = merged_mosaic.split_extra(extra, self.output_kinds)
-        out_specs = tuple(jax.ShapeDtypeStruct(arg.shape, arg.dtype) for arg in out_args)
-        block, *_ = _planned_block(
-            self.units, padded_s, stacked_s, self.queries, self.width, generation.gpu_target(),
-            bool(init_args), self.raw_scale, self.out_dtype, self.out_heads, self.output_mod,
-            self.output_kinds, out_specs, self.normalized, merge="mosaic", massless=self.massless)
-        return MergeConfig(block)
+        launch = self._call().typed(ba.arguments["padded"], ba.arguments["stacked"],
+                                    *ba.arguments.get("extra", ()))
+        return MergeConfig(_planned_block(launch, generation.gpu_target(), merge="mosaic")[0])
+
 
     def remaining(self, ba) -> MergeConfig | None:
         target = generation.gpu_target()
@@ -724,46 +588,8 @@ class MergedPadded(tuning.KernelOp):
     def _fwd(self, padded: jax.Array, stacked: jax.Array, extra: tuple[jax.Array, ...] = (), *,
              config: MergeConfig, return_residuals: bool = False):
         del return_residuals
-        return merged_mosaic.launch(
-            padded, stacked, *extra, units=self.units, queries=self.queries, width=self.width,
-            block=config.block, raw_scale=self.raw_scale, out_dtype=self.out_dtype,
-            out_heads=self.out_heads, output_mod=self.output_mod, output_kinds=self.output_kinds,
-            family=self.family, normalized=self.normalized, massless=self.massless), None
-
-
-def _kernel(padded, stacked, *extra, units: windows.Units, queries: int, width: int,
-            raw_scale: float | None = None, out_dtype=None, out_heads: int | None = None,
-            output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
-            merge: str | None = None, normalized: bool = False, massless: bool = False):
-    """`_value` as one CUDA launch (`MergedPadded` on sm80+ Mosaic GPU families, `_launch` Triton fallback
-    on pre-Ampere CUDA GPUs), a program a row's block of channels (`_channel_block`)."""
-    batch, _, _, heads, _ = padded.shape
-    if batch == 0 or queries == 0 or heads == 0:
-        return _value(padded, stacked, *extra, units=units, queries=queries, width=width,
-                      raw_scale=raw_scale, out_dtype=out_dtype, out_heads=out_heads,
-                      output_mod=output_mod, output_kinds=output_kinds, normalized=normalized,
-                      massless=massless)
-    init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
-    target = generation.gpu_target()
-    out_specs = tuple(jax.ShapeDtypeStruct(arg.shape, arg.dtype) for arg in out_args)
-    if _uses_mosaic(target, merge):
-        dtype = None if out_dtype is None else jnp.dtype(out_dtype)
-        family = targets.family(target.generation) or "mma.sync"
-        out_dtypes = tuple(kept_dtype(arg.dtype) for arg in out_args)
-        return MergedPadded(
-            units=units, queries=queries, width=width, raw_scale=raw_scale, out_dtype=dtype,
-            out_heads=out_heads, output_mod=output_mod, output_kinds=output_kinds,
-            output_dtypes=out_dtypes, family=family, normalized=normalized, massless=massless)(
-                padded, stacked, tuple(extra))
-    padded_s, stacked_s = (jax.ShapeDtypeStruct(operand.shape, operand.dtype)
-                           for operand in (padded, stacked))
-    block, *_ = _planned_block(units, padded_s, stacked_s, queries, width, target, bool(init_args),
-                              raw_scale, out_dtype, out_heads, output_mod, output_kinds, out_specs,
-                              normalized, merge=merge, massless=massless)
-    return _launch(
-        padded, stacked, *extra, units=units, queries=queries, width=width, block=block,
-        raw_scale=raw_scale, out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod,
-        output_kinds=output_kinds, normalized=normalized, massless=massless)
+        return merged_mosaic.launch(padded, stacked, *extra, **self._call()._asdict(), block=config.block,
+                                    family=self.family), None
 
 
 def _triton_output_specs(out_args: Sequence, output_kinds: tuple[Kind, ...], *, group: int,
@@ -818,32 +644,13 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
         else:
             init_state = None
 
-        def _with_initial(start, maximum, total, out=None):
-            if init_state is None:
-                return (maximum, total) if out is None else (out, maximum, total)
-            slice_pos = start + jax.lax.broadcasted_iota(jnp.int32, (chunk, 1), 0)
-            is_init = slice_pos == slices
-            maximum = jnp.where(is_init, init_state.m, maximum)
-            total = jnp.where(is_init, init_state.total, total)
-            return (maximum, total) if out is None else (jnp.where(is_init[..., None], init_state.acc, out),
-                                                         maximum, total)
-
-        def read_stats(start):
+        def read(start, stats):
             at = pl.ds(start, chunk)
-            return _with_initial(start, maxima_ref[0, at].reshape(chunk, 1),
-                                 totals_ref[0, at].reshape(chunk, 1))
+            maximum = maxima_ref[0, at].reshape(chunk, 1)
+            total = totals_ref[0, at].reshape(chunk, 1)
+            return None if stats else out_ref[at], maximum, total
 
-        def read(start):
-            at = pl.ds(start, chunk)
-            return _with_initial(start, maxima_ref[0, at].reshape(chunk, 1),
-                                 totals_ref[0, at].reshape(chunk, 1), out_ref[at])
-
-        load_chunk, num_chunks = _chunks(total_slices, read)
-        load_stats = _chunks(total_slices, read_stats)[0]
-        state = algebra.finished_merged_chunked(
-            units, load_chunk, num_chunks, load_stats=load_stats, rare=after_walk.rare)
-        if massless:
-            state = algebra.merged_massless(state)
+        state = merged_mosaic.merge_chunks(units, slices, chunk, read, init_state, massless=massless)
         if out_dtype is not None:
             (merged_ref,) = out_refs
             acc = state.acc
@@ -876,44 +683,32 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
     if out_dtype is not None:
         assert out_heads is not None
         group = out_heads // heads
-        tokens = queries // group
         in_specs.extend(_triton_output_specs(out_args, output_kinds, group=group, block=block))
         out_specs = [pl.BlockSpec((None, None, 1, block),
                                   lambda b, q, h, c: (b, q // group, h * group + q % group, c))]
-        out_shape = [jax.ShapeDtypeStruct((batch, tokens, out_heads, width), out_dtype)]
     else:
         row = pl.BlockSpec((None, None, 1), lambda b, q, h, c: (b, q, h))
         out_specs = [pl.BlockSpec((None, None, 1, block), lambda b, q, h, c: (b, q, h, c)), row, row]
-        out_shape = [jax.ShapeDtypeStruct((*rows, width), padded.dtype),
-                     jax.ShapeDtypeStruct(rows, stacked.dtype), jax.ShapeDtypeStruct(rows, stacked.dtype)]
+    out_shape = merged_mosaic.result_shapes(padded, stacked, queries, width, out_dtype, out_heads)
     return tuple(launches.pallas_call(
         merge, name="merged_padded", grid=(*rows, channels // block),
-        in_specs=in_specs, out_specs=out_specs, out_shape=out_shape,
+        in_specs=in_specs, out_specs=out_specs, out_shape=list(out_shape),
         compiler_params=pltriton.CompilerParams(),
     )(padded, stacked, stacked, *extra))
 
 
-def _on_cuda(padded, stacked, *extra, units: windows.Units, queries: int, width: int,
-             raw_scale: float | None = None, out_dtype=None, out_heads: int | None = None,
-             output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
-             merge: str | None = None, normalized: bool = False, massless: bool = False):
-    """The merge on a CUDA GPU: one launch (`_kernel`) of fp32 states (with bf16/fp16/fp32/int output hook
-    parameters); the law's path (`_value`) of any other's, a float64 truth's among them, whose constants
-    Triton's float32 kernel holds none of."""
-    init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
-    native = _native(stacked.dtype, tuple(a.dtype for a in init_args), tuple(a.dtype for a in out_args))
-    run = _kernel if native else _value
-    return run(padded, stacked, *extra, units=units, queries=queries, width=width, raw_scale=raw_scale,
-               out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod, output_kinds=output_kinds,
-               merge=merge, normalized=normalized, massless=massless)
-
-
-def _native(stacked_dtype, initial_dtypes: tuple, output_dtypes: tuple) -> bool:
-    """Whether a CUDA GPU's merge launch takes these operands (`_on_cuda`): fp32 states and initial state,
-    output hook parameters of no float64 (a float64 truth's merge the law's path, whose constants Triton's
-    float32 kernel holds none of)."""
-    return (stacked_dtype == jnp.float32 and all(dtype == jnp.float32 for dtype in initial_dtypes)
-            and all(dtype != jnp.float64 for dtype in output_dtypes))
+def _on_cuda(padded, stacked, *extra, merge=None, **params):
+    """Lower native states through the selected backend. Empty and wide calls keep the law's path."""
+    launch = _Merge(**params).typed(padded, stacked, *extra)
+    if not launch.native or not (padded.shape[0] and launch.call.queries and padded.shape[3]):
+        return _value(padded, stacked, *extra, **params)
+    target = generation.gpu_target()
+    if _uses_mosaic(target, merge):
+        return MergedPadded(**params, family=targets.family(target.generation) or "mma.sync",
+                            output_dtypes=tuple(kept_dtype(side.dtype) for side in launch.sides))(
+                                padded, stacked, tuple(extra))
+    block = _planned_block(launch, target, merge=merge)[0]
+    return _launch(padded, stacked, *extra, **params, block=block)
 
 
 mlir.register_lowering(merged_padded_p, mlir.lower_fun(_on_cuda, multiple_results=True), platform="cuda")

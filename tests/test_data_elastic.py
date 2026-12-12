@@ -114,25 +114,27 @@ def test_an_elastic_readers_maps_after_its_last_filter_run_on_its_own_rows_alone
     other readers' rows: half the rows of a batch on each of two."""
     chain = (Pipeline(Memory(tuple({"id": np.int64(index)} for index in range(64)))).shuffle(5).repeat()
              .filter(odd).map(Counting()).batch(BATCH).elastic())
-    first = reader(chain, 0, 2)
-    Counting.calls.clear()
-    ids = [int(value) for value in np.asarray(next(first)["id"])]
-    assert sorted(Counting.calls) == sorted(ids) and len(ids) == BATCH // 2
+    with contextlib.closing(reader(chain, 0, 2)) as first:
+        Counting.calls.clear()
+        ids = np.asarray(next(first)["id"]).tolist()
+        assert sorted(Counting.calls) == sorted(ids) and len(ids) == BATCH // 2
 
 
-@pytest.mark.parametrize(("saved", "resumed"), [(2, 1), (2, 4), (4, 2)])
-def test_an_elastic_position_is_every_readers_and_resumes_on_another_count(saved, resumed):
-    """Every reader of an elastic read keeps every count-th row of the batch one reader of the chain
-    without `.elastic()` reads: its filter's survivors, their draws, keyed by their place among the rows
-    kept, and the map of each, where a per-share read deals the shuffled stream out first and filters and
-    draws each share apart. After three batches every reader holds the same position, of the kind a
-    checkpoint lets any reader count read (`position.translates`); readers of another count restored from
-    it read the batches one reader reads from there, each its share."""
-    whole = [rows(batch) for batch in itertools.islice(reader(stream(elastic=False), 0, 1), 5)]
-    apart = [rows(next(reader(stream(elastic=False), i, saved))) for i in range(saved)]
-    assert sorted(itertools.chain(*apart)) != sorted(whole[0])
-    state = check_replay(opener(stream()), whole, (saved, 0), (resumed, 0))
-    assert _position.translates(state) and _position.decode(state) is None
+def test_an_elastic_position_is_every_readers_and_resumes_on_another_count():
+    plain, elastic = opener(stream(elastic=False), None), opener(stream())
+    with contextlib.closing(plain(0, 1, 0)) as oracle:
+        whole = [rows(batch) for batch in itertools.islice(oracle, 5)]
+    for count in (2, 4):
+        apart = []
+        for i in range(count):
+            with contextlib.closing(plain(i, count, 0)) as shard:
+                apart.extend(rows(next(shard)))
+        assert sorted(apart) != sorted(whole[0])
+    for saved, resumed in (((2, 0), (1, 0)), ((2, 0), (4, 0)), ((4, 0), (2, 0)),
+                           ((2, 3), (4, 2)), ((1, 2), (2, 0))):
+        state = check_replay(elastic, whole, saved, resumed)
+        if not saved[1]:
+            assert _position.translates(state) and _position.decode(state) is None
 
 
 def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_filled():
@@ -156,18 +158,6 @@ def opener(chain, access="indexed"):
     def train(workers):
         return compile(chain, read=access, loading=dataclasses.replace(READ, workers=workers), seed=3).train
     return lambda i, n, w: train(w)(DataPartition(i, n))
-
-
-@pytest.mark.parametrize(("saved", "resumed"), [((2, 3), (4, 2)), ((1, 2), (2, 0))],
-                         ids=["2-readers-3-workers-to-4-readers-2-workers",
-                              "1-reader-2-workers-to-2-readers-none"])
-def test_an_elastic_read_in_loading_workers_reads_one_readers_order_and_resumes_on_any_count(saved, resumed):
-    """Loading workers read an elastic read's inputs in their order, a batch's count at a time, so
-    every reader's rows are those one reader reads in threads alone, whatever the count of either,
-    and the position readers of one count save in workers of one count resumes readers of another
-    in another count of workers, in the batches one reader reads from there, without `.elastic()`."""
-    whole = [rows(batch) for batch in itertools.islice(reader(stream(elastic=False), 0, 1), 5)]
-    check_replay(opener(stream()), whole, saved, resumed)
 
 
 def jsonl_ids(tmp_path, rows=96, shards=1) -> Pipeline:
@@ -673,19 +663,16 @@ def test_an_elastic_read_whose_map_rejects_records_reads_one_readers_order(count
         assert all(ident % 2 for ident, *_ in whole)
 
 
-@pytest.mark.parametrize(("saved", "resumed"), [(1, 2), (2, 4), (4, 2)])
-def test_a_ramped_elastic_read_reads_one_readers_steps_and_resumes_on_another_count(saved, resumed):
-    """A batch ramp over an elastic read hands every reader its share of the steps one reader's ramp cuts
-    from the read's one order, every count-th record of each, and its position, the read's beside the
-    ramp's, is every reader's and resumes on another count of readers there, mid-batch of the read (row
-    1913: an elastic read under a ramp was refused where the ramp opened it)."""
+def test_a_ramped_elastic_read_reads_one_readers_steps_and_resumes_on_another_count():
     ramp = Ramp(start=4, increment=4, samples=16)
 
     train = ramped(compile(stream(), loading=READ, seed=3), ramp).train
-    whole = [rows(batch) for batch in listed(train(DataPartition()), 7)]
+    with contextlib.closing(train(DataPartition())) as oracle:
+        whole = [rows(batch) for batch in itertools.islice(oracle, 7)]
     assert {len(step) for step in whole[:3]} == {4} and len(whole[-1]) == BATCH
-    state = check_replay(lambda i, n, _: train(DataPartition(i, n)), whole, (saved, 0), (resumed, 0))
-    assert _position.translates(state)
+    for saved, resumed in ((1, 2), (2, 4), (4, 2)):
+        state = check_replay(lambda i, n, _: train(DataPartition(i, n)), whole, (saved, 0), (resumed, 0))
+        assert _position.translates(state)
 
 
 @pytest.mark.parametrize("count", [2, 4])
@@ -696,12 +683,13 @@ def test_a_ramped_elastic_read_that_keeps_its_short_last_batch_cuts_it_alike_on_
     ramp was refused, each reader holding its own share of the batch's real records)."""
     ramp = Ramp(start=4, increment=4, samples=16)
 
+    chain = (Pipeline(Memory(tuple({"id": np.int64(i)} for i in range(60)))).repeat(1)
+             .filter(odd).batch(BATCH, drop_remainder=False).elastic())
+    train = ramped(compile(chain, loading=READ, seed=3), ramp).train
+
     def steps(index, readers):
-        # One pass (a training read without a repeat reads on without end) of the odd ids of 60, a filter's,
-        # so the read's position is its order's (`elastic`), no record count.
-        chain = (Pipeline(Memory(tuple({"id": np.int64(index)} for index in range(60)))).repeat(1)
-                 .filter(odd).batch(BATCH, drop_remainder=False).elastic())
-        return list(ramped(compile(chain, loading=READ, seed=3), ramp).train(DataPartition(index, readers)))
+        with contextlib.closing(train(DataPartition(index, readers))) as stream:
+            return list(stream)
 
     def places(batch):
         valid = np.asarray(batch.get(VALID_ROWS, np.ones(len(batch["id"]), bool)), bool)

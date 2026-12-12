@@ -1,5 +1,6 @@
-"""`projections.nvfp4_chain` under `projections.recipe_chain` (row 12721): the up epilogue quantizes
-at the hidden activation's delayed scale (`gemm.nvfp4_block_finished`, `quantized.nvfp4_epilogue`)."""
+"""`projections.chain` in a block-scaled recipe (row 12721): the up epilogue quantizes the hidden
+activation (`gemm.mxfp8_finished`, `gemm.nvfp4_block_finished`, `quantized.QuantizedRows`), NVFP4's at its
+delayed scale."""
 
 
 import contextlib
@@ -42,46 +43,51 @@ def _scales(x):
     return (bits.nvfp4_tensor_scale(2 * projections.nvfp4_amax(x)), jnp.float32(2.0 ** -9))
 
 
-def a_delayed_nvfp4_chain_is_its_projections_apart(gated: bool, *, interpret: bool) -> None:
-    """`projections.nvfp4_chain`'s up epilogue: sums scaled by both tensor scales, activation quantized to
-    E2M1 two a byte (row 12743), E4M3 block scales transposed as the down product reads them.
-    Apart: `nvfp4_projection`, the activation between them in XLA (row 12721)."""
+def a_block_scaled_chain_is_its_projections_apart(recipe: str, gated: bool, *, interpret: bool) -> None:
+    """`projections.chain`'s up epilogue in a block-scaled recipe: MXFP8's activation quantized to E4M3 codes
+    and E8M0 scales, NVFP4's sums scaled by both delayed tensor scales and the activation quantized to E2M1
+    two a byte (row 12743); the scales transposed as the down product reads them. Apart: the recipe's
+    projections, the activation between them in XLA (row 12721)."""
     x, matrices, down, cotangent = _operands(12731 + gated, 256, gated)
     matrices, down = [matrix[None] for matrix in matrices], down[None]
-    scales = _scales(x)
+    scales = _scales(x) if recipe == "nvfp4" else (None, None)
     activation = _swiglu if gated else jax.nn.gelu
     group_blocks = jnp.asarray([2], jnp.int32)
+    choice = projections.RECIPES[recipe].choice
 
     def chained(x, *matrices):
         *gate, up, down = matrices
-        return projections.nvfp4_chain(x, up, down, activation, out_dtype=jnp.bfloat16, tensor_scales=scales,
-                                       gate=gate[0] if gate else None, interpret_on_cpu=interpret)
+        return projections.chain(recipe, x, up, down, activation, out_dtype=jnp.bfloat16,
+                                 tensor_scales=scales if recipe == "nvfp4" else None,
+                                 gate=gate[0] if gate else None, interpret_on_cpu=interpret)
 
     def apart(x, *matrices):
         *firsts, down = matrices
 
         def projected(rows, matrix, scale):
-            return projections.nvfp4_projection(rows, matrix, group_blocks, out_dtype=jnp.bfloat16,
-                                                tensor_scale=scale, interpret_on_cpu=interpret)
+            given = {"tensor_scale": scale} if recipe == "nvfp4" else {}
+            return projections.RECIPES[recipe].projection(rows, matrix, group_blocks, out_dtype=jnp.bfloat16,
+                                                          interpret_on_cpu=interpret, **given)
 
         hidden = activation(*(projected(x, matrix, scales[0]) for matrix in firsts)).astype(jnp.bfloat16)
         return projected(hidden, down, scales[1])
 
     assumed = generation.assumed("sm100") if interpret else contextlib.nullcontext()
-    with assumed, generation.chosen(nvfp4_block="mosaic"), generation.routes() as routes:
+    with assumed, generation.chosen(**{choice: "mosaic"}), generation.routes() as routes:
         fused = jax.jit(with_gradients(chained))(x, *matrices, down, cotangent)
         separate = jax.jit(with_gradients(apart))(x, *matrices, down, cotangent)
     names = ("value", "d_x", *(f"d_{name}" for name in ("gate", "up")[2 - len(matrices):]), "d_down")
     assert_bitwise_leaves(names, fused, separate)
-    assert {route.kernel for route in routes if route.choice == "nvfp4_block"} == {"mosaic"}
+    assert {route.kernel for route in routes if route.choice == choice} == {"mosaic"}
 
 
 @INTERPRETS
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
 @pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
-def test_a_delayed_nvfp4_chain_through_the_template_is_its_projections_apart(gated):
-    """`a_delayed_nvfp4_chain_is_its_projections_apart`, interpreted as a B200's (its native run a GPU
-    tier cell, tests/test_gpu_gemm.py)."""
-    a_delayed_nvfp4_chain_is_its_projections_apart(gated, interpret=True)
+def test_a_block_scaled_chain_through_the_template_is_its_projections_apart(gated, recipe):
+    """`a_block_scaled_chain_is_its_projections_apart`, interpreted as a B200's (its native run a GPU tier
+    cell, tests/test_gpu_gemm.py)."""
+    a_block_scaled_chain_is_its_projections_apart(recipe, gated, interpret=True)
 
 
 @pytest.mark.parametrize("staged", [8, 16, 32])
@@ -91,7 +97,7 @@ def test_an_nvfp4_quantizing_epilogue_reads_its_tile_out_in_whole_blocks(staged)
     from dew.nn.kernels.templates import bundles
     from dew.nn.kernels.templates.gemm.hooks import read_out
 
-    epilogue = quantized.nvfp4_epilogue(_swiglu, jnp.bfloat16)
+    epilogue = quantized.QuantizedRows(_swiglu, recipe="nvfp4")
     with generation.assumed("sm100"):
         family = bundles.named("tcgen05", jnp.bfloat16, None)
         reading = read_out(family, (128, 128), (jnp.float32,) * 3, (), (staged, 2), epilogue)
@@ -124,13 +130,13 @@ def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
 
 def _finished_up_projection():
     """A gated MLP's NVFP4 up projection (Llama 3 8B) at delayed tensor scales, with its argument specs:
-    SwiGLU with the gate's rounded product, then quantization, fused in `quantized.nvfp4_epilogue`."""
+    SwiGLU with the gate's rounded product, then quantization, fused in `quantized.QuantizedRows`."""
     def product(x, gate, w_up):
         with generation.chosen(nvfp4_block="mosaic"):
             rows = formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -6))
             return gemm.nvfp4_block_finished(
                 rows, formats.NvFp4Block.quantized(w_up), jnp.asarray([8], jnp.int32),
-                epilogue=Hook(quantized.nvfp4_epilogue(_swiglu, jnp.bfloat16),
+                epilogue=Hook(quantized.QuantizedRows(_swiglu, recipe="nvfp4"),
                               (Side(gate, ("rows", "columns")),)),
                 out_dtypes=(jnp.bfloat16, jnp.uint8, jnp.uint8),
                 epilogue_scalars=(jnp.float32(2.0 ** -9),), dense=True,

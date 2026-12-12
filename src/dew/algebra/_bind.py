@@ -7,9 +7,20 @@ import functools
 import uuid
 from collections.abc import Callable, Hashable
 
-from egglog import BaseExpr, EGraph, String, Vec, expr_parts, i64, let
-from egglog.declarations import CallDecl, LetRefDecl, TypedExprDecl
+import numpy as np
+from egglog import Action, BaseExpr, EGraph, String, Vec, expr_parts, i64, let
+from egglog.declarations import (
+    CallableRef,
+    CallDecl,
+    Declarations,
+    ExprActionDecl,
+    JustTypeRef,
+    LetRefDecl,
+    SetDecl,
+    TypedExprDecl,
+)
 from egglog.egraph import to_runtime_expr
+from egglog.runtime import RuntimeExpr
 
 from dew.algebra import terms
 from dew.algebra.terms import Term
@@ -37,11 +48,84 @@ def shape_vec(extent: tuple[int, ...]) -> Vec[i64]:
 
 
 @functools.lru_cache(maxsize=8192)
-def fact(made: Callable[..., BaseExpr], *indices: int) -> BaseExpr:
-    """Cached `made` of `indices`, each an `i64` literal (`int_lit`): a fact of parameters' and axes' indices
-    alone (`derive._register`'s, `engine.stated`'s), one expression in every graph as a literal is, where
-    egglog's typed call takes a tenth of a millisecond each."""
-    return made(*(int_lit(int(index)) for index in indices))
+def fact(made: Callable[..., BaseExpr], *indices: int) -> Action:
+    """Cached `holds(made, *indices)`: a fact of parameters' and axes' indices alone (`derive._register`'s,
+    `engine.stated`'s), one action in every graph as a literal is."""
+    return holds(made, *(int(index) for index in indices))
+
+
+type Argument = int | np.integer | str | BaseExpr
+"""What a fact's or a lookup's call takes: an integer (an `i64`), a str (a `String`) or an expression."""
+
+
+def call[Made: BaseExpr](made: Callable[..., BaseExpr], *arguments: Argument, of: type[Made]) -> Made:
+    """`made(*arguments)` as an expression of class `of`, its declaration built directly (`_called`): a fact
+    a lookup reads (`cost.shape_of`), as the extractor asks one of each e-class it prices."""
+    made_type, called, declarations = _called(made, arguments)
+    value = RuntimeExpr.__from_values__(declarations, TypedExprDecl(made_type, called))
+    if not isinstance(value, of):
+        raise TypeError(f"{made} makes a {made_type}, no {of}")
+    return value
+
+
+def holds(made: Callable[..., BaseExpr], *arguments: Argument) -> Action:
+    """The action stating `made(*arguments)` (a relation's row, a fact a rule reads), as `graph.register`
+    takes `made(*arguments)` itself, its declaration built directly (`_called`)."""
+    made_type, called, declarations = _called(made, arguments)
+    return Action(declarations, ExprActionDecl(TypedExprDecl(made_type, called)))
+
+
+def sets(made: Callable[..., BaseExpr], *arguments: Argument, to: Argument) -> Action:
+    """The action `set_(made(*arguments)).to(to)`, its declaration built directly (`_called`): `to` an
+    expression of `made`'s result type, or a Python int or str for an `i64` or a `String`."""
+    made_type, called, declarations = _called(made, arguments)
+    value = _typed(to)
+    if value.tp != made_type:
+        raise TypeError(f"{made} makes a {made_type}, set to a {value.tp}")
+    if isinstance(value.expr, CallDecl):
+        # A value computed by calls (a power's sum or maximum) declares what it calls.
+        declarations = Declarations.create(declarations, to_runtime_expr(_expression(to)))
+    return Action(declarations, SetDecl(made_type, called, value.expr))
+
+
+def _expression(value: Argument) -> BaseExpr:
+    """`value` as an egglog expression: an integer an `i64` literal (`int_lit`), a str a `String`
+    (`str_lit`), an egglog expression itself."""
+    if isinstance(value, (int, np.integer)):
+        return int_lit(int(value))
+    if isinstance(value, str):
+        return str_lit(value)
+    return value
+
+
+def _typed(value: Argument) -> TypedExprDecl:
+    """`value`'s typed declaration (`_expression`'s)."""
+    return to_runtime_expr(_expression(value)).__egg_typed_expr__
+
+
+_CALLED: dict[tuple, tuple[CallableRef, JustTypeRef, Declarations]] = {}
+"""Each callable a fact names (`holds`, `sets`, `call`) by it and its arguments' types: its reference, its
+result's type and its declarations, read from one typed call of it (egglog's own, which infers and checks
+them)."""
+
+
+def _called(made: Callable[..., BaseExpr], arguments: tuple[Argument, ...]
+            ) -> tuple[JustTypeRef, CallDecl, Declarations]:
+    """`made(*arguments)`'s result type, its call's declaration and the declarations it needs: the callable's
+    reference and result type resolved by egglog's typed call once for these argument types (`_CALLED`),
+    each later call's declaration built from them over its arguments' own, where egglog's typed call infers
+    and checks its signature again at every call (the most of a derivation's fact registration)."""
+    typed = tuple(map(_typed, arguments))
+    key = (made, *(argument.tp for argument in typed))
+    found = _CALLED.get(key)
+    if found is None:
+        sample = to_runtime_expr(made(*map(_expression, arguments)))
+        declared = sample.__egg_typed_expr__
+        if not isinstance(declared.expr, CallDecl) or declared.expr.args != typed:
+            raise TypeError(f"{made} converts its arguments {typed}: no fact built directly")
+        found = _CALLED.setdefault(key, (declared.expr.callable, declared.tp, Declarations.create(sample)))
+    callable_ref, made_type, declarations = found
+    return made_type, CallDecl(callable_ref, typed), declarations
 
 
 class Binder:

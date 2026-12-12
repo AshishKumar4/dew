@@ -529,6 +529,20 @@ def _cycle_guard(value, kind: type, seen: set[int], *, reject_device: bool,
         seen.discard(obj_id)
 
 
+_SCALARS = frozenset({bool, int, str, type(None)})
+"""The values a structural key states as their type's name and themselves (`_parameter_key`,
+`_in_process_param_key`)."""
+
+
+def _scalars_key(value: tuple | list, kind: type) -> Hashable | None:
+    """A sequence of scalars' structural key (`_SCALARS`: a call's donated inputs, a scan's linear flags),
+    each scalar keyed as the key's recursion keys it, read without a frame of its own: they hold no part and
+    close no cycle; None for a sequence holding any other value."""
+    if not all(type(part) in _SCALARS for part in value):
+        return None
+    return "sequence", _named(kind), tuple((type(part).__name__, part) for part in value)
+
+
 def _container_param_key(value, kind: type, recurse: Callable, seen: set[int], *,
                          reject_device: bool, opaques: list[Hashable] | None = None) -> Hashable | None:
     """Cycle-safe structural key for Python containers and `functools.partial`, or None for other types."""
@@ -537,6 +551,8 @@ def _container_param_key(value, kind: type, recurse: Callable, seen: set[int], *
             "partial", recurse(value.func, opaques), recurse(value.args, opaques),
             recurse(value.keywords, opaques)))
     if isinstance(value, (tuple, list)) and not isinstance(value, jax.sharding.PartitionSpec):
+        if (scalars := _scalars_key(value, kind)) is not None:
+            return scalars
         return _cycle_guard(value, kind, seen, reject_device=reject_device, opaques=opaques, build=lambda: (
             "sequence", _named(kind), tuple(recurse(part, opaques) for part in value)))
     # Sort by the keys themselves, before assigning their positions in the opaque table.
@@ -603,6 +619,8 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     if kind is ShapedArray:
         return _abstract_key(value, _SIZED.get())
     if kind in (tuple, list):
+        if (scalars := _scalars_key(value, kind)) is not None:
+            return scalars
         active = set() if seen is None else seen
         return _cycle_guard(value, kind, active, reject_device=False, build=lambda: (
             "sequence", _named(kind), tuple(_parameter_key(part, active) for part in value)))

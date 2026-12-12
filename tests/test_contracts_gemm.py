@@ -824,42 +824,39 @@ def _recipe_plain(rows, matrices):
     return jax.lax.ragged_dot(rows, matrices, 128 * jnp.asarray(RECIPE_BLOCKS, jnp.int32))
 
 
-@pytest.mark.parametrize("chain", ["blockwise fp8", "gated blockwise fp8", "gated delayed nvfp4"])
-def test_a_recipe_chain_holds_every_reverse_order(chain):
-    """`projections.blockwise_chain`, the gate's product read by the up epilogue (rows 8547, 12689), and
-    `projections.nvfp4_chain` at this step's delayed scales (row 12721); a custom VJP: no forward order."""
-    gated = chain.startswith("gated")
+@pytest.mark.parametrize(("recipe", "gated"), [("blockwise_fp8", False), ("blockwise_fp8", True),
+                                               ("mxfp8", True), ("nvfp4", True)],
+                         ids=["blockwise fp8", "gated blockwise fp8", "gated mxfp8", "gated delayed nvfp4"])
+def test_a_recipe_chain_holds_every_reverse_order(recipe, gated):
+    """`projections.chain`: blockwise FP8's, the gate's product read by the up epilogue (rows 8547, 12689),
+    MXFP8's, and NVFP4's at this step's delayed scales (row 12721); a custom VJP: no forward order."""
     shapes = ((256, 128), *((1, 128, 256),) * (1 + gated), (1, 256, 128))
     primals = normal_draw(8547, *shapes)
     direction = normal_draw(8548, *shapes)
     (cotangent,) = normal_draw(8549, (256, 128))
     activation = _swiglu if gated else jax.nn.relu
     plain = _chained_plain(activation)
-    if chain.endswith("nvfp4"):
+    chained = _recipe_chain(recipe, activation)
+    if recipe == "nvfp4":
         # A delayed recipe's tensor scales, its draw's own.
         rows, *firsts, _ = primals
         hidden = activation(*(rows @ matrix[0] for matrix in firsts))
-        scales = tuple(projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None])
-                       for each in (rows, hidden))
-        recipe = functools.partial(_recipe_chain, projections.nvfp4_chain, activation, tensor_scales=scales)
-    else:
-        recipe = _blockwise_chain(activation)
-    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain", truth_fn=plain,
+        chained = functools.partial(chained, tensor_scales=tuple(
+            projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None]) for each in (rows, hidden)))
+    assert_contract(chained, primals, direction, cotangent, f"a {recipe} chain", truth_fn=plain,
                     plain_fn=plain, without=FORWARD_ORDERS)
 
 
-def _recipe_chain(chain, activation, rows, *matrices, **options):
-    """`chain` (`projections.blockwise_chain`, `nvfp4_chain`) of `rows` through `matrices` (a gate where
-    three, the up and the down projections) and `activation`."""
-    *gate, up, down = matrices
-    return chain(rows, up, down, activation, gate=gate[0] if gate else None, out_dtype=rows.dtype, **options)
-
-
 @functools.cache
-def _blockwise_chain(activation):
-    """The blockwise FP8 chain through `activation`, one function an activation, so its contract's programs
+def _recipe_chain(recipe, activation):
+    """`projections.chain` in `recipe` through `activation` of rows through matrices (a gate where three,
+    the up and the down projections), one function a recipe and activation, so its contract's programs
     compile once across the edges (`contract_support._mesh_program`)."""
-    return functools.partial(_recipe_chain, projections.blockwise_chain, activation)
+    def chained(rows, *matrices, **options):
+        *gate, up, down = matrices
+        return projections.chain(recipe, rows, up, down, activation, gate=gate[0] if gate else None,
+                                 out_dtype=rows.dtype, **options)
+    return chained
 
 
 @functools.cache

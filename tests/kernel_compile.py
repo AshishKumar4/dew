@@ -662,7 +662,7 @@ def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> li
         stated = reading._frontend(operation.attributes).get(OUTPUT_DIMS)
         return len(operation.results) - aliased, None if stated is None else json.loads(stated)
 
-    return [call for call, _ in reading._read_calls(lowered, read, unrun=True)]
+    return [call for call, _ in reading._read_calls(lowered, read, unrun=True, weighted=False)]
 
 
 def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool = False, tpu: bool = False,

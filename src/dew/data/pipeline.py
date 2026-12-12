@@ -1359,7 +1359,8 @@ def with_stores(pipeline: Pipeline, store: Callable[[Source], Source]) -> Pipeli
     was."""
     if isinstance(pipeline.source, Combined):
         return with_children(pipeline, functools.partial(with_stores, store=store))
-    return dataclasses.replace(pipeline, source=store(pipeline.source))
+    source = store(pipeline.source)
+    return pipeline if source is pipeline.source else dataclasses.replace(pipeline, source=source)
 
 
 class Dataset:
