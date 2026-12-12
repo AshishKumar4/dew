@@ -81,19 +81,23 @@ def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK
 
 def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):
     """The corrected values `[B, P, H, D]` of tokens padded to whole chunks (`deltaformer`'s), a `chunk` a
-    step (`_step`). Its pullback walks the steps in reverse over the final corrected values, each step's
+    step (`_rows_step`). Its pullback walks the steps in reverse over the final corrected values, each step's
     forward run again against them: a step reads only the values corrected before it, which its span holds
-    and no later step changes, so no step's values are kept apart (a scan's derivative kept the whole
-    corrected values a step); every other derivative the steps' own."""
+    and no later step changes. Forward mode and higher orders differentiate the same block solve with
+    its strict softmax formed over all keys at once. This keeps the attention launch and its residual
+    walk out of the differentiated program."""
     steps = q.shape[1] // chunk
 
-    def walked(q, k, v, beta, first):
+    def walked(q, k, v, beta, first, *, rows=_rows_step):
         def step(corrected, c):
-            return jax.lax.dynamic_update_slice_in_dim(
-                corrected, _step(q, k, v, beta, first, corrected, c, chunk=chunk, scale=scale), c * chunk,
-                axis=1), None
+            place = c * chunk
+            block = rows(*_block(q, k, v, beta, first, place, chunk), corrected, place, scale=scale)
+            return jax.lax.dynamic_update_slice_in_dim(corrected, block, place, axis=1), None
 
         return jax.lax.scan(step, jnp.zeros(v.shape, v.dtype), jnp.arange(steps))[0]
+
+    def meaning(*operands):
+        return walked(*operands, rows=_strict_step)
 
     def forward(q, k, v, beta, first):
         corrected = walked(q, k, v, beta, first)
@@ -108,13 +112,14 @@ def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):
             d_corrected, d_q, d_k, d_v, d_beta = carry
             place = c * chunk
 
-            def rows(x):
-                return jax.lax.dynamic_slice_in_dim(x, place, chunk, axis=1)
+            q_c, keys, v_c, gates, starts = _block(q, k, v, beta, first, place, chunk)
 
-            _, pull = jax.vjp(lambda q_c, k, v_c, beta_c, corrected: _rows_step(
-                q_c, k, v_c, beta_c, rows(first), corrected, place, scale=scale),
-                rows(q), k, rows(v), rows(beta), corrected)
-            d_q_c, d_keys, d_v_c, d_beta_c, d_read = pull(rows(d_corrected))
+            def local(queries, keys, values, gates, history):
+                return _rows_step(queries, keys, values, gates, starts, history, place, scale=scale)
+
+            _, pull = jax.vjp(local, q_c, keys, v_c, gates, corrected)
+            d_q_c, d_keys, d_v_c, d_beta_c, d_read = pull(
+                jax.lax.dynamic_slice_in_dim(d_corrected, place, chunk, axis=1))
 
             def placed(x, x_c):
                 return jax.lax.dynamic_update_slice_in_dim(x, x_c, place, axis=1)
@@ -127,18 +132,32 @@ def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):
         whole = (*grads, None)
         return tuple(whole[index] for index in live)
 
-    return bind(Statement("test_deltaformers_corrected_values_hold_every_order", meaning=walked),
+    return bind(Statement("test_deltaformers_corrected_values_hold_every_order", meaning=meaning),
                 Realization(walked, forward=forward, pulled=pulled))(q, k, v, beta, first)
 
 
-def _step(q, k, v, beta, first, corrected, c, *, chunk: int, scale: float):
-    """Step `c`'s corrected values `[B, C, H, D]` (`_rows_step` at its rows)."""
-    place = c * chunk
-
+def _block(q, k, v, beta, first, place, chunk):
+    """A step reads all keys and only its own rows of every other operand."""
     def rows(x):
         return jax.lax.dynamic_slice_in_dim(x, place, chunk, axis=1)
 
-    return _rows_step(rows(q), k, rows(v), rows(beta), rows(first), corrected, place, scale=scale)
+    return rows(q), k, rows(v), rows(beta), rows(first)
+
+
+def _strict_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float):
+    """One strict softmax for the step's rows. Its columns before the block weigh corrected history,
+    its diagonal block gives the strictly lower part of the system."""
+    chunk = q_c.shape[1]
+    stops = jnp.broadcast_to(place + jnp.arange(chunk), first_c.shape)
+    spans = template.KeySpans(first_c, stops, None, None, keys=k.shape[1])
+    q_c, scale, _ = template.prescaled(q_c, scale)
+    scores = template.scores(q_c, k, spans, scale=scale)
+    weights = masked_softmax(scores, template.dense(spans)[:, None])
+    history = jnp.where(jnp.arange(k.shape[1]) < place, weights, 0.0)
+    read = jnp.einsum('bhqk,bkhd->bhqd', history, corrected, precision=template.REFERENCE_PRECISION)
+    own = jax.lax.dynamic_slice_in_dim(weights, place, chunk, axis=-1)
+    gates = jnp.moveaxis(beta_c, 1, 2)[..., None]
+    return _solve(gates * own, jnp.moveaxis(v_c, 1, 2) - gates * read)
 
 
 def _rows_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float):
@@ -169,7 +188,11 @@ def _rows_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float):
     # Each row's weights over its denominator, the gate folded in; a row of no earlier token takes none.
     gates = jnp.where(normal > 0, jnp.moveaxis(beta_c, 1, 2) / jnp.where(normal > 0, normal, 1.0), 0.0)
     values = jnp.moveaxis(v_c, 1, 2) - (gates * before)[..., None] * jnp.moveaxis(read, 1, 2)
-    system = jnp.eye(chunk, dtype=values.dtype) + gates[..., None] * weights
+    return _solve(gates[..., None] * weights, values)
+
+
+def _solve(lower, values):
+    system = jnp.eye(lower.shape[-1], dtype=values.dtype) + lower
     return jnp.moveaxis(solve_triangular(system, values, lower=True, unit_diagonal=True), 1, 2)
 
 

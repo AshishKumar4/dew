@@ -157,22 +157,33 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
     """`case`'s output and every input's gradient through the template, at `tiles` where given (else the
     device's plan), on par from float64 with its reference's (`held_to`: mamba_ssm's on a GPU, the portable
     scan's interpreted), over check 1's fewest draws."""
-    shape = SHAPES[case]
-    planned = ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
-                                         "blocked": tiles.blocked, "affine": tiles.affine})
-    template = taken_scan(dtype, **planned)
+    template = taken_scan(dtype, **_schedule(tiles))
+    _check_scan(template, lambda seed: draw(dtype, seed, *SHAPES[case], packed),
+                f"the selective template, {case}{', packed' if packed else ''}")
+
+
+def _schedule(tiles):
+    return ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
+                                      "blocked": tiles.blocked, "affine": tiles.affine})
+
+
+def _check_scan(template, sample, label):
+    # Document starts are fixed structure for every draw, including each stage of the gate.
+    _, starts, _ = sample(0)
 
     def draws(seed):
-        inputs, _, dy = draw(dtype, seed, *shape, packed)
+        inputs, _, dy = sample(seed)
         return (*inputs, dy)
 
-    starts = draw(dtype, 0, *shape, packed)[1]
-    label = f"the selective template, {case}{', packed' if packed else ''}"
-    templated = jax.jit(with_gradients(scanned(template, starts)))
-    reference, drawn = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label,
-                               templated)
-    assert_as_exact(run_to_run(templated, ATOMIC), reference, drawn, label, seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(with_gradients(scanned(portable, starts))))
+    _check_gradient(scanned(template, starts), scanned(portable, starts), draws, starts, label)
+
+
+def _check_gradient(template, reference, draws, starts, label):
+    """Use the same executable for the portable comparison and the widened truth. Its argument
+    dtypes keep the two computations distinct."""
+    templated, truth = (jax.jit(with_gradients(fn)) for fn in (template, reference))
+    held, drawn = held_to(truth, draws, starts, label, templated)
+    assert_as_exact(run_to_run(templated, ATOMIC), held, drawn, label, seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
 FORKED = {
@@ -296,9 +307,7 @@ def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(for
     the portable scan's of the step formed before it (`algebra.selective_step`, check 1), on each forward it
     takes (`STEPPED`), over one row and packed documents (row 15339)."""
     tiles = STEPPED[forward]
-    planned = ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
-                                         "blocked": tiles.blocked, "affine": tiles.affine})
-    template = taken_scan(jnp.bfloat16, **planned)
+    template = taken_scan(jnp.bfloat16, **_schedule(tiles))
     starts = stepped_draw(0, packed)[1]
 
     def stepped(x, pre, a, b, c, skip, bias):
@@ -324,20 +333,9 @@ def the_template_holds_its_hardest_regime(regime: str):
     one row of a ragged chunk over two channel blocks: a backward adding B's and C's gradients through one
     buffer put B's 1.95 times the portable scan's distance with a document at every chunk
     (`selective.PARTIALS`, row 3133)."""
-    shape = SHAPES["interpreted"]
-    template = taken_scan(jnp.float32)
-
-    def draws(seed):
-        inputs, _, dy = regime_draw(regime, jnp.float32, seed, *shape)
-        return (*inputs, dy)
-
-    starts = regime_draw(regime, jnp.float32, 0, *shape)[1]
-    label = f"the selective template under {regime}"
-    templated = jax.jit(with_gradients(scanned(template, starts)))
-    reference, drawn = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label,
-                               templated)
-    assert_as_exact(run_to_run(templated, ATOMIC), reference, drawn, label, seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(with_gradients(scanned(portable, starts))))
+    _check_scan(taken_scan(jnp.float32),
+                lambda seed: regime_draw(regime, jnp.float32, seed, *SHAPES["interpreted"]),
+                f"the selective template under {regime}")
 
 
 @pytest.mark.parametrize("regime", REGIMES)
@@ -556,10 +554,7 @@ def test_the_selective_scan_through_its_dispatch_is_as_exact_as_its_reference(fo
 
     label = (f"the selective scan's dispatch, the template named, under the {forms} forms, C in "
              f"{jnp.dtype(c_dtype).name}")
-    templated = jax.jit(with_gradients(dispatched(forms, named=True, c_dtype=c_dtype)))
-    held, drawn = held_to(jax.jit(with_gradients(reference)), draws, None, label, templated)
-    assert_as_exact(run_to_run(templated, ATOMIC), held, drawn, label, seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(with_gradients(reference)))
+    _check_gradient(dispatched(forms, named=True, c_dtype=c_dtype), reference, draws, None, label)
 
 
 @pytest.mark.parametrize("states", [2, 6])

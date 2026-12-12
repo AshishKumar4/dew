@@ -108,6 +108,19 @@ def test_a_refused_keys_split_derives_its_unsplit_tiles():
         unsplit = template.MOSAIC._derive(bound, sm80, split.chunk, training=True, refused={trained})
         assert unsplit is not None and not unsplit.split_keys and unsplit.block_v == split.block_v, unsplit
 
+        # Spill the short chunk's query/key walk down to its narrowest block. A compile's refusal of
+        # every such launch does not exhaust the device's resources at the next chunk length.
+        seen = set()
+        offered = split
+        while offered is not None and offered.chunk == split.chunk:
+            assert offered not in seen, offered
+            seen.add(offered)
+            report.refuse_launch(template.MOSAIC, bound, offered, {QUERY_KEY})
+            for rung in template.MOSAIC.rungs(bound, offered):
+                report.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
+            offered = template.MOSAIC.derived(bound, sm80)
+        assert offered is not None and offered.chunk > split.chunk, seen
+
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", [pytest.param("sm80", marks=lowers("sm80"))])
