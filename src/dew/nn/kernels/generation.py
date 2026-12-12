@@ -162,6 +162,7 @@ class Choice(enum.StrEnum):
     NARROW_COPIES = 'narrow_copies'
     NVFP4 = 'nvfp4'
     NVFP4_BLOCK = 'nvfp4_block'
+    NVFP4_QUANTIZE = 'nvfp4_quantize'
     PAGED_DECODE = 'paged_decode'
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'

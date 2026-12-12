@@ -529,7 +529,12 @@ class NvFp4Block:
                   transpose: bool = False) -> "NvFp4Block":
         """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
         Only the codes and scales a transposed product reads change orientation."""
+        from dew.nn.kernels import nvfp4_quantize
+
         x = jnp.asarray(x)
+        # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes.
+        if (launched := nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose)) is not None:
+            return cls.packed(*launched)
         blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
         values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis, tensor_scale)
         values = values.reshape(x.shape)

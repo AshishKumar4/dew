@@ -46,24 +46,29 @@ class QuantizeCase:
     whole: bool
 
 
-def _blocks_fit(case: QuantizeCase) -> bool:
-    """Whether the blocks' axis holds whole blocks and neither axis is empty."""
-    along = case.rows if case.transpose else case.depth
-    return case.rows > 0 and case.depth > 0 and along % MXFP8.depth == 0
+def supports(block: int) -> tuple[Requirement[QuantizeCase], ...]:
+    """What a quantization launch of `block`-value blocks needs (this one's, `nvfp4_quantize`'s): a GPU with
+    E4M3 converts, a 16- or 32-bit float source, whole blocks along its blocks' axis (neither axis empty),
+    and the source whole."""
+    def fit(case: QuantizeCase) -> bool:
+        along = case.rows if case.transpose else case.depth
+        return case.rows > 0 and case.depth > 0 and along % block == 0
+
+    return (
+        Requirement('capability', lambda case: generation.cuda_at_least(8, 9),
+                    "the E4M3 convert needs a GPU of sm89 or later", row=INHERENT),
+        Requirement('dtype', lambda case: case.dtype in DTYPES,
+                    lambda case: f"the launch reads bf16, fp16 or fp32 sources, not {case.dtype}",
+                    row=INHERENT),
+        Requirement('blocks', fit, f"the source holds no whole {block}-value blocks along its blocks' axis",
+                    row=INHERENT),
+        Requirement('placement', lambda case: case.whole,
+                    "a mesh axis splits the source, which the launch reads whole", row='ledger 1306'),
+    )
 
 
-SUPPORTS: tuple[Requirement[QuantizeCase], ...] = (
-    Requirement('capability', lambda case: generation.cuda_at_least(8, 9),
-                "the E4M3 convert needs a GPU of sm89 or later", row=INHERENT),
-    Requirement('dtype', lambda case: case.dtype in DTYPES,
-                lambda case: f"the launch reads bf16, fp16 or fp32 sources, not {case.dtype}", row=INHERENT),
-    Requirement('blocks', _blocks_fit, "the source holds no whole 32-value blocks along its blocks' axis",
-                row=INHERENT),
-    Requirement('placement', lambda case: case.whole,
-                "a mesh axis splits the source, which the launch reads whole", row='ledger 1306'),
-)
-"""What the launch needs of a quantization: a GPU with E4M3 converts, a 16- or 32-bit float source, whole
-blocks along its blocks' axis, and the source whole."""
+SUPPORTS = supports(MXFP8.depth)
+"""What the MXFP8 launch needs of a quantization (`supports`)."""
 
 QUANTIZE: Op[QuantizeCase] = Op(
     Choice.MX_QUANTIZE, (Kernel('pallas', SUPPORTS), Kernel('xla', (), generic=True)),
@@ -76,14 +81,25 @@ def quantized(x: jax.Array, *, transpose: bool) -> tuple[jax.Array, jax.Array] |
     """`x`'s MXFP8 codes and E8M0 scales from the launch where its selector takes it, as
     `formats.MxFp8.quantized` lays them; None where XLA's arithmetic does. Its derivative is zero, a
     rounding's: the launch reads `x` past a gradient stop."""
-    rows = x.shape[-2] if transpose and x.ndim >= 2 else math.prod(x.shape[:-1])
-    case = QuantizeCase(jnp.dtype(x.dtype), rows, x.shape[-1] if x.ndim else 0, transpose,
-                        launched_whole(x))
-    if (transpose and x.ndim < 2) or select(QUANTIZE, case).kernel != 'pallas':
+    if not launched(QUANTIZE, x, transpose=transpose):
         return None
-    # Interpreted where the call is placed off a GPU (a CPU's check of an assumed B300 runs it there).
-    interpret = generation.placed_platform() != 'gpu'
-    return launch(jax.lax.stop_gradient(x), transpose=transpose, interpret=interpret)
+    return launch(jax.lax.stop_gradient(x), transpose=transpose, interpret=interpreted())
+
+
+def launched(op: Op[QuantizeCase], x: jax.Array, *, transpose: bool) -> bool:
+    """Whether `op` (`QUANTIZE`, `nvfp4_quantize.QUANTIZE`) runs its launch on `x` (blocked along its rows
+    with `transpose`, each group's), as its selector decides (`QuantizeCase`)."""
+    if transpose and x.ndim < 2:
+        return False
+    rows = x.shape[-2] if transpose else math.prod(x.shape[:-1])
+    case = QuantizeCase(jnp.dtype(x.dtype), rows, x.shape[-1] if x.ndim else 0, transpose, launched_whole(x))
+    return select(op, case).kernel == 'pallas'
+
+
+def interpreted() -> bool:
+    """Whether a quantization launch interprets: where its call is placed off a GPU (a CPU's check of an
+    assumed GPU runs it there)."""
+    return generation.placed_platform() != 'gpu'
 
 
 def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,

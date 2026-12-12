@@ -32,14 +32,14 @@ from dew.nn.precision import at_least_fp32
 DEPTH = 256
 """The product's depth: eight 32-deep scale blocks."""
 SEEDS = 8
-CHOICES = frozenset({"mxfp8", "nvfp4_block", "mx_quantize"})
+CHOICES = frozenset({"mxfp8", "nvfp4_block", "mx_quantize", "nvfp4_quantize"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run its
-format's choice `mosaic_gpu` and every choice outside `CHOICES` at XLA; an MXFP8 cell's operands quantized by
-`mx_quantize`'s launch where a receipt names its generation (`mx_quantize.RECEIVED`)."""
+format's choice `mosaic_gpu` and every choice outside `CHOICES` at XLA; a cell's operands quantized by its
+format's launch where a receipt names its generation (`mx_quantize.RECEIVED`, `nvfp4_quantize.RECEIVED`)."""
 KERNELS = {"mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}),
-           "mx_quantize": frozenset({"pallas"})}
-"""The kernels under test of each choice the cells run: the template's block-scaled products and the MXFP8
-quantization's one launch."""
+           "mx_quantize": frozenset({"pallas"}), "nvfp4_quantize": frozenset({"pallas"})}
+"""The kernels under test of each choice the cells run: the template's block-scaled products and each
+format's quantization's one launch."""
 FORMATS = {"mxfp8": ("mxfp8", formats.MxFp8, gemm.mxfp8_product, product.MXFP8.depth),
            "nvfp4": ("nvfp4_block", formats.NvFp4Block, gemm.nvfp4_block_product, product.NVFP4.depth)}
 """Each format's choice, operand form, product and the depths a scale covers."""

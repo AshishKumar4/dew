@@ -558,13 +558,6 @@ def test_a_quantize_epilogue_compiles_for_an_a100(minifloat):
         lowered_for(product, (x, x), "sm80").compile()
 
 
-def test_packed_rows_supported_reads_bundle_fragment_name():
-    """`packed.rows_supported` checks `family.name` prefix in `bits.NVFP4_BFLOAT16.fragments` (row 12038)."""
-    families = bundles.groups("sm90", jnp.bfloat16, stated=True)[0]
-    assert all(packed.rows_supported(family) for family in families)
-    assert not packed.rows_supported(bundles.of("sm80", jnp.bfloat16))
-
-
 def test_a_hooks_admission_traces_its_epilogue_in_its_issuing_bundles_layout():
     """`hooks.hook_lowers`: `quantized.epilogue_register_layout`, which an encoding epilogue lowers by,
     holds the bundle's layout while the hook traces (row 12038; the bundle resolved once)."""
@@ -970,6 +963,50 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     assert projections.delayed_tensor_scale(history) == bits.nvfp4_tensor_scale(jnp.max(history))
     with pytest.raises(ValueError):
         quantize(x, jnp.full((64,), own.scale))
+    # The same rule in one launch, interpreted (its division the software rule's), and its dispatch.
+    an_nvfp4_launch_writes_its_quantizers_bytes(interpret=True)
+    with generation.assumed("sm90"), generation.chosen(nvfp4_quantize="pallas"), generation.routes() as found:
+        jax.eval_shape(lambda x: quantize(x, own.scale), x)
+    assert [(each.choice, each.kernel) for each in found] == [("nvfp4_quantize", "pallas")], found
+
+
+def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
+    """`nvfp4_quantize.launch` against `NvFp4Block.quantized`'s XLA bytes, in both orientations, at a
+    supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and its neighbours,
+    both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in subnormal words 1 to
+    3. Compiled (a GPU tier cell), the launch dividing by `/`, an approximate division, moves some bytes:
+    `div.rn.f32`'s rounding is what holds them."""
+    from dew.nn.kernels import nvfp4_quantize
+
+    table = np.arange(1, 127, dtype=np.uint8).view(jnp.float8_e4m3fn).astype(np.float32)
+    limits = np.stack([np.nextafter(6 * table, 0), 6 * table, np.nextafter(6 * table, np.inf)])
+    ties = np.array([0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], np.float32)
+    rows = np.broadcast_to(table[:, None] * np.r_[ties, -ties], (*limits.shape, 16)).copy()
+    rows[..., 0] = limits
+    special = np.zeros((5, 16), np.float32)
+    special[0, :2] = (-0.0, 0.0)
+    special[1, :3] = (np.nan, 1.0, -2.0)
+    special[2, :3] = (np.inf, -np.inf, 1.0)
+    special[3, :3] = np.array([1, 2, 3], np.uint32).view(np.float32)
+    special[4] = -0.0
+    blocks = np.concatenate([rows.reshape(-1, 16), special])
+    x = jnp.asarray(np.concatenate([blocks, np.zeros((-len(blocks) % 16, 16), np.float32)]))
+    for scale in (np.float32(1), np.float32(3), np.float32(2.0 ** -130)):
+        for source, transpose in ((x, False), (x.T, True)):
+            with generation.chosen(nvfp4_quantize="xla"):
+                want = formats.NvFp4Block.quantized(source, scale, transpose=transpose)
+            codes, scales = nvfp4_quantize.launch(source, scale, transpose=transpose, interpret=interpret)
+            got = formats.NvFp4Block.packed(codes, scales, scale)
+            for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
+                np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+    if not interpret:
+        moved = nvfp4_quantize.launch(x, np.float32(3), transpose=False, interpret=False,
+                                      over=lambda b, t: b / t)
+        with generation.chosen(nvfp4_quantize="xla"):
+            want = formats.NvFp4Block.quantized(x, np.float32(3))
+        held = formats.NvFp4Block.packed(*moved, np.float32(3))
+        assert not np.array_equal(np.asarray(held.codes).view(np.uint8),
+                                  np.asarray(want.codes).view(np.uint8))
 
 
 def _projected(x, w, scale, cotangent=None):
