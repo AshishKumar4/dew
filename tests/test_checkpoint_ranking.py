@@ -1,7 +1,4 @@
-"""Evaluation ranks precisely the weights saved, with independent best trackers.
-
-Restoring the ranked training state is Dew's lifecycle; Orbax oracles storage and selection.
-"""
+"""Evaluation ranks the saved weights. Orbax supplies storage and checkpoint selection."""
 
 import jax
 import jax.numpy as jnp
@@ -132,7 +129,7 @@ def test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_ev
 
     local = {"local_directory": str(tmp_path / "local"), "local_every": 2}
     path = tmp_path / "run"
-    assert stopped(Checkpoints(str(path), **local), steps=3, resume="never") == 3
+    assert stopped(Checkpoints(str(path), **local), steps=2, resume="never") == 2
     copy = shutil.copytree(path, tmp_path / "persistent")
     expected = stopped(Checkpoints(str(tmp_path / "whole")), resume="never")
     assert stopped(Checkpoints(str(copy))) == stopped(Checkpoints(str(path), **local)) == expected == 4

@@ -5,6 +5,7 @@ import dataclasses
 import threading
 import time
 
+import grain.python as grain
 import jax
 import pytest
 from placement_parity import assert_same_leaf
@@ -26,6 +27,10 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
     def fitted(trainer):
         trainer.fit(data, steps=1, log_every=100, checkpoint_every=1)
         return trainer.plan
+
+    blocked = grain.MapDataset.source([0]).map(lambda _: pytest.fail("read before resume admission"))
+    with pytest.raises(ValueError):
+        run("empty", LIMIT).fit(blocked, steps=1, resume="require")
 
     own = LIMIT - fitted(run("own", LIMIT))["probes"][0]["headroom"]
     full = LIMIT - fitted(run("full", LIMIT, "full"))["probes"][0]["headroom"]

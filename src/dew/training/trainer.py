@@ -1309,19 +1309,25 @@ class Trainer(Generic[Loss, Effects]):
         ready_process()
         with (faults.recording(directory), signal_wake(),
               selecting(self.checkpoints if state is None else None) as scope):
-            # The compiled data binds the task widths used by checkpoint admission.
-            plan = self._fit_plan(dataset, startup=startup, **asked)
-            if state is None and admitted is None:
-                with startup.phase("resume", "reading the checkpoint", when=self.checkpoints is not None):
-                    admitted = Resumed(resumed_step(self, resume))
-                    if admitted.step is not None:
-                        admit_checkpoint(self, admitted.step)
-                        admitted = Resumed(admitted.step, *cursor(self, admitted.step))
+            if resume == "require" and (self.checkpoints is None or state is not None):
+                raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
+            plan = None
+            if admitted is None and (state is None or resume == "never"):
+                step = resumed_step(self, resume)
+                admitted = Resumed(step)
+                if step is not None:
+                    # A chain binds its widths when compiled. A handed stream has none and its
+                    # first batch must not be requested before the checkpoint and cursor are admitted.
+                    if isinstance(dataset, (Dataset, Loader)):
+                        plan = self._fit_plan(dataset, startup=startup, **asked)
+                    with startup.phase("resume", "reading the checkpoint"):
+                        admit_checkpoint(self, step)
+                        admitted = Resumed(step, *cursor(self, step))
+            if plan is None:
+                plan = self._fit_plan(dataset, startup=startup, **asked)
             run = FitRun(startup.began, startup)
             run.resumed = admitted
-            # Each fit plans its step as the trainer's first did, at the split it was given, so a refit's
-            # first step is keyed as that fit's was and reads the step it traced (row 6022); a state that
-            # pools a window binds its own split as it compiles (`StepCompiler.compile`).
+            # A refit starts at its original split. The restored window binds its own at compile time.
             self._planned_afresh()
             # A display of this fit's own: one before it may have run other steps.
             self._display = TrainingDisplay()
@@ -1331,7 +1337,7 @@ class Trainer(Generic[Loss, Effects]):
                 # A run handed a step compiled ahead runs every program compiled with it as compiled
                 # (`_taking`).
                 with self._taking(), streaming.noting(self):
-                    trained = self._training_loop(plan, run, profiler, profile, scope, state, resume)
+                    trained = self._training_loop(plan, run, profiler, profile, scope, state)
                 # The state a checkpoint would hold: the step rebuilds its narrow copies.
                 trained = dataclasses.replace(trained, compute=None)
                 # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
@@ -1423,7 +1429,7 @@ class Trainer(Generic[Loss, Effects]):
             suites=suites, pause=pause, keep_scores=keep_scores,
             scored_to=None if scored_to is None else os.fspath(scored_to),
             held_best=restore_best and self.checkpoints is None, restore_best=restore_best, observe=observe,
-            summaries=tuple(summaries), startup=startup, declared=declared, branches=() if cooldowns is None
+            summaries=tuple(summaries), declared=declared, branches=() if cooldowns is None
             else cooldowns.branches(steps, tokens, self.accumulation, self._shape.examples))
 
     def _horizon(self, updates: int | None) -> None:
@@ -1437,12 +1443,12 @@ class Trainer(Generic[Loss, Effects]):
         self._optimizer = declaring(self.objective.optimizer(built), _objective_axes(self.objective))
 
     def _started_fit(self, plan: FitPlan, run: FitRun, scope: contextlib.ExitStack,
-                     initial: TrainState | None, resume: Resume):
+                     initial: TrainState | None):
         """Join the state read and release its future and snapshot before the first donation."""
         with scope:
             with run.startup.phase("start", "tracing the state's start"):
                 current, position, placed, abstract, fresh = self._starting(
-                    run, plan.dataset, initial, resume, scope)
+                    run, plan.dataset, initial, scope)
             run.last_checkpoint = time.perf_counter()
             interval = self._interval(run, current, self.checkpoints, abstract)
             placed_state = self._opened(
@@ -1452,10 +1458,9 @@ class Trainer(Generic[Loss, Effects]):
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
                        profile: ProfileWindow | None, scope: contextlib.ExitStack,
-                       initial: TrainState | None, resume: Resume) -> TrainState:
+                       initial: TrainState | None) -> TrainState:
         """Dispatch the steps with a single owner of the state each step donates."""
-        interval, position, (state, shardings, complete) = self._started_fit(
-            plan, run, scope, initial, resume)
+        interval, position, (state, shardings, complete) = self._started_fit(plan, run, scope, initial)
         if complete:
             return state
         # The update's work beyond the model's, of an optimizer the objective steps its params with whole: one
@@ -1612,7 +1617,7 @@ class Trainer(Generic[Loss, Effects]):
         run.other += time.perf_counter() - paused
         return reported_outcome(self, error, run)
 
-    def _starting(self, run: FitRun, dataset: Loader, initial: TrainState | None, resume: Resume,
+    def _starting(self, run: FitRun, dataset: Loader, initial: TrainState | None,
                   scope: contextlib.ExitStack
                   ) -> tuple[int, bytes | None,
                              Callable[[Compiling | None], tuple[TrainState, Placement[TrainState]]],
@@ -1635,11 +1640,6 @@ class Trainer(Generic[Loss, Effects]):
                                       else checkpoints.training(step))
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
-        if resume == "require" and (checkpoints is None or initial is not None):
-            raise ValueError("resume='require' continues the checkpointer's latest checkpoint, which a "
-                             "trainer with no checkpointer, or a run given its state=, starts without")
-        if initial is not None and checkpoints is not None and resume == "never":
-            resumed_step(self, resume)
         if initial is not None:
             # A supplied state's trees are held as dicts too (`initial_state`), its optimizer's and
             # accumulation's mirrors of the parameters with them, each pipelined run stacked by stage. Its
