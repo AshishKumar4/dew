@@ -264,9 +264,11 @@ def batched_product(x, w):
     return x @ w
 
 
-@pytest.mark.parametrize("kept", ["an empty axis", "two meshes"])
+@pytest.mark.parametrize("kept", ["an empty axis", "two meshes", "placed rows", "placed made rows"])
 def test_a_product_no_region_holds_stays_as_written(kept):
-    """A product of an empty axis, or of operands typed on two Auto meshes of one device, stays as written."""
+    """A product of an empty axis, of operands typed on two Auto meshes of one device, or of rows held in
+    several axes whose sequence axis is placed on an Explicit mesh's axis (its operand's, or the rows it makes
+    alone: a layout's sequence parallelism), which no merge of its rows keeps, stays as written."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
@@ -274,11 +276,25 @@ def test_a_product_no_region_holds_stays_as_written(kept):
             operands = (np.zeros((2, 3, 0), jnp.bfloat16), np.zeros((0, 4), jnp.bfloat16))
             _compare(batched_product, *operands)
             return
-        typed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(
-            AbstractMesh((1,), (name,), axis_types=(AxisType.Auto,)), PartitionSpec()))
-            for shape, name in (((256, 512), "left"), ((512, 256), "right"))]
-        assert (jax.eval_shape(algebra.rewritten(batched_product, kernels=True), *typed)
-                == jax.eval_shape(batched_product, *typed))
+        if kept == "two meshes":
+            typed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(
+                AbstractMesh((1,), (name,), axis_types=(AxisType.Auto,)), PartitionSpec()))
+                for shape, name in (((256, 512), "left"), ((512, 256), "right"))]
+            assert (jax.eval_shape(algebra.rewritten(batched_product, kernels=True), *typed)
+                    == jax.eval_shape(batched_product, *typed))
+            return
+        mesh = AbstractMesh((2,), ("sequence",), axis_types=(AxisType.Explicit,))
+        placed = PartitionSpec(None, "sequence", None)
+        rows = placed if kept == "placed rows" else PartitionSpec()
+
+        def product(x, w):
+            return jax.lax.dot_general(x, w, (((2,), (0,)), ((), ())), out_sharding=placed)
+
+        typed = [jax.ShapeDtypeStruct((4, 32, 256), jnp.bfloat16, sharding=NamedSharding(mesh, rows)),
+                 jax.ShapeDtypeStruct((256, 512), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))]
+        with jax.sharding.use_abstract_mesh(mesh):
+            assert (jax.eval_shape(algebra.rewritten(product, kernels=True), *typed)
+                    == jax.eval_shape(product, *typed))
 
 
 def _normalized(x, scale):
