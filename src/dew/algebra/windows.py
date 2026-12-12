@@ -19,7 +19,7 @@ from jax.sharding import PartitionSpec
 from dew.algebra import scaled
 from dew.algebra.scaled import Scaled
 from dew.nn.float_bits import exact_power2, raw_fields, rounded_binary
-from dew.nn.precision import at_least_fp32, correctly_rounded_divide, power2, two_product, two_sum
+from dew.nn.precision import at_least_fp32, power2, two_product, two_sum
 
 
 @dataclasses.dataclass(frozen=True)
@@ -643,16 +643,16 @@ def _normal(high, low, exponent):
 
 
 def _quotient(numerator, denominator, *, normal: bool = False):
-    """A double float's quotient by another's (`_summed`'s): the high parts' correctly rounded quotient and
-    its exact residual (`two_product`) giving the low part, `(high, low, exponent)`; zero over a zero
-    denominator (a row of no mass). The denominator taken as it is where `normal` (a power past the first,
-    `_raised`'s: its normal form itself)."""
+    """A double float's quotient by another's (`_summed`'s): the high parts' quotient as the run's numerics
+    divide (`scaled.divided`: correctly rounded under the accurate forms) and its exact residual
+    (`two_product`) giving the low part, which carries whatever the high part's rounding left,
+    `(high, low, exponent)`; zero over a zero denominator (a row of no mass). The denominator taken as it is
+    where `normal` (a power past the first, `_raised`'s: its normal form itself)."""
     n_high, n_low, n_exponent = _normal(*numerator)
     d_high, d_low, d_exponent = denominator if normal else _normal(*denominator)
     none = d_high == 0
     divisor = jnp.where(none, 1.0, d_high).astype(n_high.dtype)
-    quotient = (correctly_rounded_divide(n_high, divisor) if n_high.dtype == jnp.float32
-                else n_high / divisor)
+    quotient = scaled.divided(n_high, divisor)
     product, residual = two_product(quotient, divisor)
     low = (((n_high - product) - residual) + n_low - quotient * d_low) / divisor
     return (jnp.where(none, 0.0, quotient), jnp.where(none, 0.0, low),
