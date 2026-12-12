@@ -1097,12 +1097,16 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
         raise ValueError(f"NVFP4 input width must be divisible by 16, got {x.shape}")
     values = jax.lax.stop_gradient(x)
     modelopt = spec.format == 'modelopt'
-    # The format stores fp32 quotients. A float64 reference divides at its own
-    # precision and rounds once, independently of the backend's fast fp32 divide.
+    # The format stores fp32 quotients, each NVFP4's division (`bits.nvfp4_quotient`: the backend's own by
+    # default, IEEE division's under the accurate forms, so a code on an E2M1 midpoint is the reference's). A
+    # float64 reference divides at its own precision and rounds once.
+    from dew.algebra.bits import nvfp4_quotient
+
     compute = at_least_fp32(values.dtype)
+    divide = nvfp4_quotient(jnp.float32) if compute == jnp.float32 else jnp.divide
 
     def quotient(a, b):
-        return (a.astype(compute) / b.astype(compute)).astype(jnp.float32)
+        return divide(a.astype(compute), b.astype(compute)).astype(jnp.float32)
 
     groups = (values.astype(jnp.float32) if modelopt else values).reshape(*x.shape[:-1], -1, 16)
     largest = jnp.max(jnp.abs(groups), -1).astype(jnp.float32)

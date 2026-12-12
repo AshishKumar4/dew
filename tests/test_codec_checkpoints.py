@@ -66,6 +66,8 @@ def test_a_quantized_checkpoint_computes_its_reference(name):
     """Hold logits to the format author's own CPU forward on the same files."""
     assert_arms_as_recorded(pipeline_arms(name), site(name), CODEC_SEEDS[name], f"{name} logits")
     if name == "nvfp4_qdq/unrounded":
+        from dew.nn.kernels.generation import run_precision
+        from dew.nn.numerics import ACCURATE
         from dew.quantization import InputQuantizer
 
         # Code 1 exposes the local scale directly: the backend's own division of the group's peak by six.
@@ -73,6 +75,13 @@ def test_a_quantized_checkpoint_computes_its_reference(name):
         rows = np.column_stack((peak, np.tile((peak / 6)[:, None], (1, 15))))
         quantize = jax.jit(InputQuantizer.nvfp4(1.0, e4m3_scale=False).qdq)
         np.testing.assert_array_equal(quantize(rows)[:, 1], jax.jit(lambda x: x / 6)(peak))
+        # Under the accurate forms every quotient is IEEE division's: a block of 5 and 0.625 takes the scale
+        # RN(5 / 6), over which 0.625 is past E2M1's midpoint 0.75 and codes 1, the scale itself decoded,
+        # where the backend's 5 RN(1 / 6) put it below and coded 0.5.
+        block = np.zeros((1, 16), np.float32)
+        block[0, :2] = (5.0, 0.625)
+        with run_precision(ACCURATE):
+            np.testing.assert_array_equal(quantize(block)[0, 1], np.float32(5) / np.float32(6))
 
 
 E2M1_VALUES = np.asarray([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
