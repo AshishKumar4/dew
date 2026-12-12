@@ -104,7 +104,7 @@ def main() -> None:
                     refusal = type(error).__name__
             made = super().__call__(state, batch, key, objective=objective)
             rows = shard_batch(trainer.device_mesh, made)
-            scores = jax.jit(objective.log_probs)(state.variables, rows)
+            scores = jax.jit(self.objective.log_probs)(state.variables, rows)
             measured = collective_host((scores, rows["old_log_probs"], rows["rewards"], rows["advantages"],
                                         state.variables["params"], state.ema), phase="flow policy")
             collected.append((made, measured))
