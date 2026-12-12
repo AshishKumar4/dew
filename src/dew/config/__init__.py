@@ -62,6 +62,7 @@ from dew.config.release import Release
 from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
 from dew.config.trainer import (
     PASSES,
+    SOURCE_SHAPES,
     Diagnostics as Diagnostics,
     Located,
     ResumeRead,
@@ -1377,7 +1378,12 @@ class RunConfig:
 
         prepare_process(None, self.trainer.multi_host, self.diagnostics.xla_flags,
                         self.trainer.compilation_cache_dir)
-        prepared = self.prepare()
+        # An ahead build uses abstract state. A target check still places a real step.
+        token = SOURCE_SHAPES.set(isinstance(target, AheadTarget))
+        try:
+            prepared = self.prepare()
+        finally:
+            SOURCE_SHAPES.reset(token)
         prepared.lower(prepared.run.run_name(), target)
 
     def pinned(self) -> Self:

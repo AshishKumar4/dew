@@ -33,7 +33,7 @@ from jax._src.interpreters import pxla
 from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
-from dew import _cache, _environment, _facts, _stated, algebra, communicators
+from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
 from dew._devices import deviceless, run_flag
 from dew._facts import Facts, stated
 from dew._stated import Unestablished
@@ -64,11 +64,8 @@ def compiled_with(options: Mapping[str, Option]) -> Iterator[None]:
     compiles a Dew arm it compiles itself. A program compiled before it opened keeps its own options.
     The options are the context's (a `ContextVar`): another thread, or a worker not handed this
     context, compiles without them."""
-    token = _COMPILED_WITH.set((*_COMPILED_WITH.get(), dict(options)))
-    try:
+    with _records.scoped(_COMPILED_WITH, (*_COMPILED_WITH.get(), dict(options))):
         yield
-    finally:
-        _COMPILED_WITH.reset(token)
 
 
 def compiler_options() -> dict[str, Option]:
@@ -160,34 +157,41 @@ _TAKEN: contextvars.ContextVar[Taken | None] = _cache.untraced(
     contextvars.ContextVar("dew_taken_programs", default=None))
 
 
+@dataclasses.dataclass
+class _Identity:
+    """Expensive fingerprints shared by all readers of one lowering. Never retain the lowering."""
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    text: str | None = None
+    program: Hashable | None = None
+    constants: str | None = None
+
+
+_IDENTITIES: weakref.WeakKeyDictionary[jax.stages.Lowered, _Identity] = weakref.WeakKeyDictionary()
+_KEYING = threading.Lock()
+
+
+def _identity(lowered: jax.stages.Lowered) -> _Identity:
+    with _KEYING:
+        if (held := _IDENTITIES.get(lowered)) is None:
+            held = _IDENTITIES[lowered] = _Identity()
+        return held
+
+
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
-    """A program as `lowered` holds it: its text's digest, its arguments' and results' trees as JAX holds them
-    (types by identity, data by equality), its arguments' types, and the host callbacks it calls and
-    constants JAX hoisted (`constants`), the objects themselves. Lowerings of one program over any devices
-    of one target agree; two whose texts agree only as JAX prunes an argument neither reads do not, nor
-    two of one text calling other callbacks or closing over other arrays; any tree has one, a class made
-    inside a function among its nodes. The key of every match within a process (`program_digest` that of
-    a file of programs); rendered once a lowering, which holds one program for life (`known_program_key`)."""
-    with _KEYING:
-        if (known := _PROGRAM_KEYS.get(lowered)) is not None:
-            return known
-    types = tuple((aval.shape, str(aval.dtype), aval.weak_type) for aval in jax.tree.leaves(lowered.in_avals))
-    key = (_text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered),
-           tuple(_cache.Same(constant) for constant in constants(lowered)))
-    with _KEYING:
-        _PROGRAM_KEYS[lowered] = key
-    return key
+    """The process-local program. Keep argument types and trees even where JAX prunes an argument.
+    Callbacks and hoisted constants are named only by position in the text, so keep their identities."""
+    held = _identity(lowered)
+    if held.program is None:
+        types = tuple((a.shape, str(a.dtype), a.weak_type) for a in jax.tree.leaves(lowered.in_avals))
+        held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types,
+                        host_callbacks(lowered), tuple(_cache.Same(value) for value in constants(lowered)))
+    return held.program
 
 
 def known_program_key(lowered: jax.stages.Lowered) -> Hashable | None:
-    """`lowered`'s `program_key` where one was read of it, None where none was, its text never rendered
-    here: a lowering whose key no one read keys no executable held by it."""
+    """Return only a key previously read, without rendering a program for eviction."""
     with _KEYING:
-        return _PROGRAM_KEYS.get(lowered)
-
-
-_PROGRAM_KEYS: weakref.WeakKeyDictionary[jax.stages.Lowered, Hashable] = weakref.WeakKeyDictionary()
-_KEYING = threading.Lock()
+        return held.program if (held := _IDENTITIES.get(lowered)) is not None else None
 
 
 def constants(lowered: jax.stages.Lowered) -> tuple:
@@ -204,22 +208,13 @@ def host_callbacks(lowered: jax.stages.Lowered) -> tuple:
     return tuple(lowered._lowering.compile_args.get("host_callbacks", ()))
 
 
-def _text_digest(lowered: jax.stages.Lowered) -> str:
-    """The digest of `lowered`'s program, rendered once a lowering (which holds one program for as long as
-    it lives): its process-local key (`program_key`) and every fingerprint a file of programs holds it by
-    (`program_digest`) read the one digest. Its StableHLO module as JAX prints it without debug locations
-    (`Lowered.as_text`): those hold the paths a program was traced from, another on every host that reads a
-    file of programs (its bytecode holds them)."""
-    with _KEYING:
-        if (known := _TEXT_DIGESTS.get(lowered)) is not None:
-            return known
-    digest = hashlib.sha256(lowered.as_text().encode()).hexdigest()
-    with _KEYING:
-        _TEXT_DIGESTS[lowered] = digest
-    return digest
-
-
-_TEXT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.WeakKeyDictionary()
+def text_digest(lowered: jax.stages.Lowered) -> str:
+    """Hash StableHLO once without source locations, which can differ across hosts."""
+    held = _identity(lowered)
+    with held.lock:
+        if held.text is None:
+            held.text = hashlib.sha256(lowered.as_text().encode()).hexdigest()
+        return held.text
 
 
 def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None) -> str:
@@ -232,6 +227,8 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     do not. Refused (`dew._stated.Unestablished`) where a tree holds a node no process names or the program
     calls a host callback (`host_callbacks`), which its text names by place alone: no file holds it, and each
     reader takes it as absent (`taken`) or, where it must keep it, refuses it naming why."""
+    from dew.nn.kernels.templates import compiling
+
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
@@ -243,18 +240,18 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     types = jax.tree.map(lambda aval: (aval.shape, str(aval.dtype), aval.weak_type), lowered.in_avals)
     trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
                         _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
-    stated = "" if not options else json.dumps(sorted((name, repr(value)) for name, value in options.items()))
+    stated = compiling.option_key(lowered, options)
     held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
-    return hashlib.sha256(f"{_text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
+    return hashlib.sha256(f"{text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
 
 
 def _constants_digest(lowered: jax.stages.Lowered) -> str:
     """The digest of the constants JAX hoisted out of `lowered` (`constants`) by content: each its dtype,
     shape and values (a key's, its data), read once a lowering. Refused (`dew._stated.Unestablished`)
     where one spans devices of other hosts, whose values this process cannot read."""
-    with _KEYING:
-        if (known := _CONSTANT_DIGESTS.get(lowered)) is not None:
-            return known
+    held = _identity(lowered)
+    if held.constants is not None:
+        return held.constants
     digest = hashlib.sha256()
     for constant in constants(lowered):
         if isinstance(constant, jax.Array) and not constant.is_fully_addressable:
@@ -264,19 +261,15 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
         values = np.asarray(jax.random.key_data(constant) if keyed else constant)
         digest.update(f"{constant.dtype}{values.shape}".encode())
         digest.update(np.ascontiguousarray(values).tobytes())
-    with _KEYING:
-        _CONSTANT_DIGESTS[lowered] = digest.hexdigest()
-    return digest.hexdigest()
-
-
-_CONSTANT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.WeakKeyDictionary()
+    held.constants = digest.hexdigest()
+    return held.constants
 
 
 def program_name(lowered: jax.stages.Lowered) -> str:
     """A program's one name where it is counted rather than kept (a step no device run has tuned,
     `dew.training.ahead.CompiledAhead.untuned`): its digest as a file holds it (`stated_digest`), or its
     text's where its trees state no form."""
-    return stated_digest(lowered) or _text_digest(lowered)
+    return stated_digest(lowered) or text_digest(lowered)
 
 
 def stated_digest(lowered: jax.stages.Lowered,
@@ -316,10 +309,9 @@ def placed(digest: str, devices: Sequence[int] | None) -> str:
 
 def lowered_devices(lowered: jax.stages.Lowered) -> tuple[int, ...] | None:
     """The ids of the devices `lowered` compiles for, in their order; None where it states none."""
-    from jax._src.interpreters import pxla
+    from dew.nn.kernels.templates import compiling
 
-    lowering = lowered._lowering
-    devices = lowering._device_list if isinstance(lowering, pxla.MeshComputation) else None
+    devices = compiling.devices_of(lowered)
     return None if devices is None else tuple(device.id for device in devices)
 
 
@@ -330,11 +322,8 @@ def taking(programs: Taken) -> Iterator[None]:
     its own trace and lowering what proves it the same program: a run handed its start's programs
     (`dew.training.ahead.AheadOfTime.starts`) or another's kept ones (`dew.training.ahead.kept`) compiles
     none of them on its devices; one the block holds none of compiles as without it."""
-    token = _TAKEN.set({**(_TAKEN.get() or {}), **programs})
-    try:
+    with _records.scoped(_TAKEN, {**(_TAKEN.get() or {}), **programs}):
         yield
-    finally:
-        _TAKEN.reset(token)
 
 
 type Kept = Callable[["OuterProgram", jax.stages.Lowered, jax.stages.Compiled], None]
@@ -348,11 +337,8 @@ _KEEPING: contextvars.ContextVar[tuple[Kept, ...]] = _cache.untraced(
 @contextlib.contextmanager
 def keeping(kept: Kept) -> Iterator[None]:
     """Notify listeners after a program compiles or relowers. Cached calls do not notify."""
-    token = _KEEPING.set((*_KEEPING.get(), kept))
-    try:
+    with _records.scoped(_KEEPING, (*_KEEPING.get(), kept)):
         yield
-    finally:
-        _KEEPING.reset(token)
 
 
 def _heard(program: OuterProgram, lowered: jax.stages.Lowered, executable: jax.stages.Compiled) -> None:
@@ -375,6 +361,7 @@ class Compiling:
     attempt: Future
     weak_types: tuple[bool, ...]
     """Its trace's outputs' weak types, which its lowering's `out_info` drops (`_weak_types`)."""
+    offline: bool
     taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
     refused: tuple | None = None
     """The launches refused as its trace traced (`report.refusal_snapshot`), a Dew program's; None for
@@ -436,7 +423,9 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     withdraw = stop_at_exit(thread, said, timeout=None)
     thread.start()
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
-    return Compiling(program, abstract, lowered, attempt, _weak_types(traced), refused=refused, reads=reads)
+    offline = compiling.offline(compiling.devices_of(lowered) or ())
+    return Compiling(program, abstract, lowered, attempt, _weak_types(traced), offline, refused=refused,
+                     reads=reads)
 
 
 _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
@@ -449,11 +438,8 @@ def attempting(begun: Compiling | None) -> Iterator[None]:
     its first compile from that thread (`compiling`), waiting for it there, and keeps it as one it compiled
     itself (`report.compiled`'s `first`): the same program over the same abstract inputs takes the begun
     lowering too, tracing nothing again; any other compiles as it would. None begins nothing."""
-    token = _ATTEMPTING.set(begun)
-    try:
+    with _records.scoped(_ATTEMPTING, begun):
         yield
-    finally:
-        _ATTEMPTING.reset(token)
 
 
 class _Collection(dict[str, jax.stages.Compiled]):
@@ -532,11 +518,8 @@ def collecting() -> Iterator[_Collection]:
     (`program_digest`). A run compiled ahead compiles the programs it runs on its step's results by calling
     the code that runs them as the run calls it (`dew.training.ahead.started`)."""
     collected = _Collection()
-    token = _COLLECTED.set(collected)
-    try:
+    with _records.scoped(_COLLECTED, collected):
         yield collected
-    finally:
-        _COLLECTED.reset(token)
 
 
 _LOWERING: contextvars.ContextVar[tuple[tuple[str, ...], list[tuple[str, jax.stages.Lowered]]] | None] = (
@@ -551,11 +534,8 @@ def lowering(platforms: tuple[str, ...]) -> Iterator[list[tuple[str, jax.stages.
     host is not) lowers for `platforms`, any other for its own devices' backend. The list it yields holds
     each lowering, in the order of the calls, with its program's name (`OuterProgram.called`)."""
     lowered: list[tuple[str, jax.stages.Lowered]] = []
-    token = _LOWERING.set((platforms, lowered))
-    try:
+    with _records.scoped(_LOWERING, (platforms, lowered)):
         yield lowered
-    finally:
-        _LOWERING.reset(token)
 
 
 type Around = Callable[["OuterProgram", jax.stages.Compiled, tuple, dict], contextlib.AbstractContextManager]
@@ -586,11 +566,8 @@ def running(around: Around) -> Iterator[None]:
     admission refuses it by raising as it enters, and an executable fetched to be called later
     (`OuterProgram.executable`) enters as it is handed over. Nothing else of the call changes, and a call
     within `lowering`, which runs nothing, enters none."""
-    token = _RUNNING.set((*_RUNNING.get(), around))
-    try:
+    with _records.scoped(_RUNNING, (*_RUNNING.get(), around)):
         yield
-    finally:
-        _RUNNING.reset(token)
 
 
 type Relowered = list[tuple[jax.stages.Wrapped, jax.stages.Lowered, tuple, Facts]]
@@ -650,11 +627,8 @@ def compiled_passes[Output](passes: Sequence[Callable[[], Output]], *,
     with _batched(publishing):
         for warm in passes:
             pending.append([])
-            token = _REQUESTED.set(pending[-1])
-            try:
+            with _records.scoped(_REQUESTED, pending[-1]):
                 warm()
-            finally:
-                _REQUESTED.reset(token)
     return [[resolve() for resolve in calls] for calls in pending]
 
 
@@ -677,13 +651,9 @@ def _batched(publishing: Callable) -> Iterator[None]:
     from dew.nn.kernels.templates import report
 
     lowerings: dict[tuple[int, Hashable], _Lowering] = {}
-    token = _TOGETHER.set(lowerings)
     try:
-        try:
-            with publishing():
-                yield
-        finally:
-            _TOGETHER.reset(token)
+        with _records.scoped(_TOGETHER, lowerings), publishing():
+            yield
         with publishing():
             held = [call for call in lowerings.values() if call.ahead is None]
             executables = report.compiled_at_once([
@@ -1347,19 +1317,20 @@ class OuterProgram:
         key = reserved[0]
         accepted = (key, refused)
         kept = _Kept(executable, reads, refused, accepted, outputs, weak_types=weak_types)
-        answered: Future[_Kept] = Future()
-        answered.set_result(kept)
         with self._compiling:
-            if accepted == reserved:
-                if reserved in self._compiles:
-                    self._kept_under(key, kept)
-            else:
-                if self._compiles.get(reserved) is pending:
-                    self._compiles.pop(reserved)
-                if accepted not in self._compiles:
+            # Release can retire this reservation while XLA is running. Finish for its waiters
+            # without publishing over a subsequent compile of the same signature.
+            owns = self._compiles.get(reserved) is pending
+            if owns and accepted != reserved:
+                del self._compiles[reserved]
+                owns = accepted not in self._compiles
+                if owns:
+                    answered: Future[_Kept] = Future()
+                    answered.set_result(kept)
                     self._compiles[accepted] = answered
-                    self._kept_under(key, kept)
-            self._bounded()
+            if owns:
+                self._kept_under(key, kept)
+                self._bounded()
         # Its waiters, joined on its reservation, once it is kept where it is: given it where it is kept
         # under its refusals, else sent to look up or compile under their own (`_Resettled`), so none is
         # given a program traced past refusals its scope holds none of.
@@ -1406,7 +1377,8 @@ class OuterProgram:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none."""
         with self._compiling:
-            self._compiles.pop(key, None)
+            if self._compiles.get(key) is pending:
+                del self._compiles[key]
         if not pending.done():
             pending.set_exception(failure)
 
@@ -1432,7 +1404,7 @@ class OuterProgram:
     def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict
                           ) -> tuple[jax.stages.Compiled, str | None, tuple[bool, ...], _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import compiling, report
 
         relowered: Relowered = []
         # A call whose first compile was begun in a thread of its own (`compiling`), the same program over
@@ -1451,8 +1423,9 @@ class OuterProgram:
             return ahead(), None, weak_types, _accepted([], lowered, relowered, refused, reads)
         # Its first compile from that thread, where it lowers the program begun there.
         first = None
-        if begun is not None and (lowered is begun.lowered
-                                  or program_key(begun.lowered) == program_key(lowered)):
+        if (begun is not None and begun.offline == compiling.offline(compiling.devices_of(lowered) or ())
+                and (lowered is begun.lowered or compiling.CompiledOnce.key(begun.lowered, None)
+                     == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()
         kept_from: list[jax.stages.Lowered] = []
         executable = report.compiled(lowered,
@@ -1846,12 +1819,8 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     open recording records them; None where JAX's trace cache answered it (its function not run), whose
     caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
-    token = _RAN.set(ran)
-    try:
-        with _facts.recording() as reads:
-            returned = call()
-    finally:
-        _RAN.reset(token)
+    with _records.scoped(_RAN, ran), _facts.recording() as reads:
+        returned = call()
     return returned, reads if ran else None
 
 

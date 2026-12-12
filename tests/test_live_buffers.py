@@ -94,12 +94,8 @@ def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusion
 
 
 def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
-    """An outer fusion, named, whose body reads its operand through a nested fusion (a view of it) and names
-    what it makes of that nested fusion's result, single or a tuple's element, before its own root: the value
-    is one the outer body keeps inside, made from the operand (`Assignment.made_within`: the walk returns out
-    of the nested body to its caller's readers of that result), and one the outer body returns is its
-    output's buffer, no such value."""
-    from live_buffers_support import instruction_ids, read
+    """Walk nested fusions through the output slot read by the caller."""
+    from live_buffers_support import read
 
     def made(outer: str) -> set[str]:
         module = module_bytes(
@@ -110,25 +106,28 @@ def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
             f"outer {{\n  q = f32[2]{{0}} parameter(0)\n{outer}}}\n\n"
             "ENTRY e {\n  a = f32[2]{0} parameter(0)\n"
             '  ROOT f = f32[2]{0} fusion(a), kind=kCustom, calls=outer, metadata={op_name="jit(f)/g"}\n}\n')
-        assignment, by_name = read(empty_assignment(), module), instruction_ids(module, "outer")
+        assignment = read(empty_assignment(), module)
+        by_name = {op.name: op for op in assignment.instructions.values()}
+        for name, key in (("m", "conv"), ("k", "other")):
+            if name in by_name:
+                by_name[name].frontend_attributes.map[f"checkpoint_name/0/{key}"] = ""
         return {value.name for value in assignment.made_within(by_name["q"].id)}
 
-    named = 'frontend_attributes={{checkpoint_name="{}"}}'
     # Past a nested fusion's single result.
     assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
-                f"  m = f32[2]{{0}} exponential(i), {named.format('conv')}\n"
+                "  m = f32[2]{0} exponential(i)\n"
                 "  ROOT x = f32[2]{0} negate(m)\n") == {"conv"}
     # Past its tuple result's element the operand reaches, not another's (a constant's).
     assert made("  z = f32[2]{0} constant({0, 0})\n"
                 "  i = (f32[2]{0}, f32[2]{0}) fusion(q, z), kind=kLoop, calls=paired\n"
                 "  first = f32[2]{0} get-tuple-element(i), index=0\n"
                 "  second = f32[2]{0} get-tuple-element(i), index=1\n"
-                f"  m = f32[2]{{0}} exponential(first), {named.format('conv')}\n"
-                f"  k = f32[2]{{0}} exponential(second), {named.format('other')}\n"
+                "  m = f32[2]{0} exponential(first)\n"
+                "  k = f32[2]{0} exponential(second)\n"
                 "  ROOT x = f32[2]{0} add(m, k)\n") == {"conv"}
     # The outer body's own result is its output's buffer.
     assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
-                f"  ROOT m = f32[2]{{0}} exponential(i), {named.format('conv')}\n") == set()
+                "  ROOT m = f32[2]{0} exponential(i)\n") == set()
 
 
 def layered(rows, weights):
@@ -164,41 +163,42 @@ def test_a_scans_stack_of_the_batchs_rows_scales_with_them():
 
 
 def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
-    """A sort of two results, the second named alone as JAX's name lowering records one result of several
-    (`RESULT_NAMES`, by result index): the element read of it is named, its sibling not, where the sort's
-    own `checkpoint_name` would name both (row 15751: a kernel's outputs read unnamed at no remat), each of
-    its names as written, a comma in one no second name. A call of two results so named, whose body makes
-    them unnamed, names each element read of it by its own, the call's names read before its body's. A cuBLAS
-    call naming its auxiliary result alone leaves its product unnamed, its own name never read for an
-    element its list names none (row 15883)."""
-    from live_buffers_support import instruction_ids, read
+    """A real sort's names stay on the values. Check independent call and cuBLAS tuple slots too."""
+    from live_buffers_support import read
 
     from dew.training.live_buffers import _value_named
 
+    def ordered(keys, values):
+        k, v = jax.lax.sort_key_val(keys, values)
+        return k, ad_checkpoint.checkpoint_name(ad_checkpoint.checkpoint_name(v, "values"), "rows,cols")
+
+    # Integer names are placed directly on sort results, with no floating-point precision anchor.
+    x = jax.ShapeDtypeStruct((8,), jnp.int32)
+    lowered = jax.jit(ordered).lower(x, x).compiler_ir(dialect="hlo")
+    assignment = read(empty_assignment(), lowered.as_serialized_hlo_module_proto())
+
+    def names(loaded, instruction):
+        return _value_named(instruction, loaded.instructions, loaded.computations)[0]
+
+    projected = {op.tuple_index: names(assignment, op) for op in assignment.instructions.values()
+                 if op.opcode == "get-tuple-element"}
+    assert projected == {0: (), 1: ("rows,cols", "values")}
+
     module = module_bytes(
-        "HloModule sorted\n\nless {\n  a = f32[] parameter(0)\n  b = f32[] parameter(1)\n"
-        "  c = f32[] parameter(2)\n  d = f32[] parameter(3)\n"
-        "  ROOT lt = pred[] compare(a, b), direction=LT\n}\n\n"
-        "made {\n  x = f32[8]{0} parameter(0)\n  y = f32[8]{0} parameter(1)\n"
-        "  negated = f32[8]{0} negate(x)\n  raised = f32[8]{0} exponential(y)\n"
-        "  ROOT both = (f32[8]{0}, f32[8]{0}) tuple(negated, raised)\n}\n\n"
+        "HloModule outputs\n\nmade {\n  x = f32[8]{0} parameter(0)\n  y = f32[8]{0} parameter(1)\n"
+        "  ROOT both = (f32[8]{0}, f32[8]{0}) tuple(x, y)\n}\n\n"
         "ENTRY main {\n  k = f32[8]{0} parameter(0)\n  v = f32[8]{0} parameter(1)\n"
-        "  s = (f32[8]{0}, f32[8]{0}) sort(k, v), dimensions={0}, to_apply=less, "
-        'frontend_attributes={checkpoint_result_names="[[], [\\"values\\", \\"rows,cols\\"]]"}\n'
-        "  keys = f32[8]{0} get-tuple-element(s), index=0\n"
-        "  values = f32[8]{0} get-tuple-element(s), index=1\n"
-        "  called = (f32[8]{0}, f32[8]{0}) call(k, v), to_apply=made, "
-        'frontend_attributes={checkpoint_result_names="[[\\"first\\"], [\\"second\\"]]"}\n'
+        "  called = (f32[8]{0}, f32[8]{0}) call(k, v), to_apply=made\n"
         "  first = f32[8]{0} get-tuple-element(called), index=0\n"
         "  second = f32[8]{0} get-tuple-element(called), index=1\n"
-        "  gemm = (f32[8]{0}, f32[8]{0}, s8[16]{0}) custom-call(k, v), custom_call_target=\"__cublas$gemm\", "
-        'frontend_attributes={checkpoint_name="aux",checkpoint_result_names="[[], [\\"aux\\"], []]"}\n'
+        '  gemm = (f32[8]{0}, f32[8]{0}, s8[16]{0}) custom-call(k, v), custom_call_target="__cublas$gemm"\n'
         "  product = f32[8]{0} get-tuple-element(gemm), index=0\n"
         "  aux = f32[8]{0} get-tuple-element(gemm), index=1\n"
-        "  ROOT t = (f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}) "
-        "tuple(keys, values, first, second, product, aux)\n}\n")
-    assignment, by_name = read(empty_assignment(), module), instruction_ids(module)
-    named = {element: _value_named(by_name[element], assignment.instructions, assignment.computations)[0]
-             for element in ("keys", "values", "first", "second", "product", "aux")}
-    assert named == {"keys": (), "values": ("values", "rows,cols"), "first": ("first",),
-                     "second": ("second",), "product": (), "aux": ("aux",)}, named
+        "  ROOT t = (f32[8]{0}, f32[8]{0}, f32[8]{0}, f32[8]{0}) tuple(first, second, product, aux)\n}\n")
+    loaded = read(empty_assignment(), module)
+    ops = {op.name: op for op in loaded.instructions.values()}
+    for index, key in enumerate(("first", "second")):
+        ops["called"].frontend_attributes.map[f"checkpoint_name/{index}/{key}"] = ""
+    ops["gemm"].frontend_attributes.map["checkpoint_name/1/aux"] = ""
+    assert [names(loaded, ops[key]) for key in ("first", "second", "product", "aux")] == [
+        ("first",), ("second",), (), ("aux",)]

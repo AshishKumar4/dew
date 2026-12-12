@@ -19,27 +19,35 @@ from dew.nn import programs
 from dew.nn.kernels.templates import outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
+_REGISTERING = threading.Lock()
 
-def _register_triton_lowerings() -> None:
-    """Register Dew's primitive owners' Pallas Triton lowerings on first `pallas_call` (row 9794)."""
+
+def triton_rules() -> dict:
+    """Triton's rules, including Dew's, before either hook admission or the first launch."""
+    from jax._src.pallas.triton import lowering
+
     from dew.algebra import scaled
     from dew.nn import derivatives, division
+    from dew.nn.kernels.templates.operation_work import reduced_precision
 
-    derivatives.triton_lowerings()
-    division.triton_lowerings()
-    scaled.triton_lowerings()
-
-
-_MOSAIC_GPU_REGISTERED: set[jax_core.Primitive] = set()
+    with _REGISTERING:
+        derivatives.triton_lowerings()
+        division.triton_lowerings()
+        scaled.triton_lowerings()
+        if jax.lax.reduce_precision_p not in lowering.triton_lowering_rules:
+            lowering.register_lowering(jax.lax.reduce_precision_p)(
+                lowering.lower_fun(reduced_precision, multiple_results=False))
+        return lowering.triton_lowering_rules
 
 
 def _register_mosaic_gpu(prim: jax_core.Primitive, value: Callable) -> None:
     """Register one Dew primitive's Pallas Mosaic GPU warpgroup lowering by tracing `value`: the one
     lowering-by-jaxpr adapter of every Dew primitive a Mosaic GPU kernel runs (rows 12267, 12330)."""
-    if prim in _MOSAIC_GPU_REGISTERED:
-        return
-    from jax._src.pallas.mosaic_gpu import lowering as mosaic_lowering
+    from jax._src.pallas.mosaic_gpu import core, lowering as mosaic_lowering
     from jax.experimental.mosaic import gpu as mgpu
+
+    if prim in mosaic_lowering.mosaic_lowering_rules[core.WGxWG_SEMANTICS]:
+        return
 
     def _lower(ctx, *args, **params):
         ir_args = tuple(mosaic_lowering._ensure_ir_value(v, a.dtype)
@@ -50,23 +58,22 @@ def _register_mosaic_gpu(prim: jax_core.Primitive, value: Callable) -> None:
         return out if prim.multiple_results else out[0]
 
     mosaic_lowering.register_lowering_rule(prim, mgpu.LoweringSemantics.Warpgroup)(_lower)
-    _MOSAIC_GPU_REGISTERED.add(prim)
 
 
-_MOSAIC_GPU_REGISTERING = threading.Lock()
+def mosaic_gpu_rules() -> dict:
+    """One complete registry for hook admission and launch, even on concurrent traces (row 13752)."""
+    from jax._src.pallas.mosaic_gpu import core, lowering
 
-
-def _register_mosaic_gpu_lowerings() -> None:
-    """Register Dew's primitive owners' Pallas Mosaic GPU lowerings on first `kernel`, all before any caller
-    lowers: a kernel launched on one thread while another installed a rule would read another registry
-    (row 13752)."""
     from dew.algebra import scaled
     from dew.nn import division
+    from dew.nn.kernels.templates.operation_work import reduced_precision
 
-    with _MOSAIC_GPU_REGISTERING:
+    with _REGISTERING:
+        _register_mosaic_gpu(jax.lax.reduce_precision_p, reduced_precision)
         _register_mosaic_gpu(division.correctly_rounded_divide_p, division.software_divide)
         for made, (value, _) in scaled.made().items():
             _register_mosaic_gpu(made, value)
+        return lowering.mosaic_lowering_rules[core.WGxWG_SEMANTICS]
 
 
 def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
@@ -78,7 +85,7 @@ def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
     from dew.nn.kernels.templates import report
 
     name = report.named(name)
-    _register_triton_lowerings()
+    triton_rules()
     out_shape = params.get("out_shape")
     traced = _traced(kernel, params.get("interpret"))
     held = _typed(lambda typed: pl.pallas_call(traced, name=name, **{**params, "out_shape": typed}),
@@ -97,7 +104,7 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
     """`jax.experimental.pallas.mosaic_gpu.kernel(entry, out_type=out_type, **params)` held per shard
     (`_held`), named by `name`, its body traced as a launch's (`_traced`), its scratch refs noted with their
     staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`)."""
-    _register_mosaic_gpu_lowerings()
+    mosaic_gpu_rules()
     noted = _scratch_noted(entry, params.get("scratch_types", ()))
     laid = tuple(params.get("grid_names", ())), tuple(params.get("cluster", ()))
 

@@ -399,11 +399,11 @@ class Assignment:
             for user, slot in uses.get(value, ()):
                 if index and (user.opcode != "get-tuple-element" or user.tuple_index != index[0]):
                     continue
-                held = user.frontend_attributes.map.get("checkpoint_name")
+                held = _result_name(user, ())
                 if held and not self.returned(user, inside):
                     dims = self.descended.get(user.id)
                     named.update(Fused(name, array_bytes(user.shape), user.name,
-                                       dims if isinstance(dims, tuple) else None) for name in held.split(","))
+                                       dims if isinstance(dims, tuple) else None) for name in held)
                 if user.opcode == "fusion":
                     pending.append((self.parameter(user, slot), (), (*inside, user.id)))
                 elif inside and user.id == root.id and user.opcode == "tuple":
@@ -571,7 +571,7 @@ class Assignment:
                     view = None
                 if view is None:
                     continue
-                names.update(_names(view.frontend_attributes.map.get("checkpoint_name")))
+                names.update(_result_name(view, ()))
                 pending.append((view, ()))
         return tuple(sorted(names))
 
@@ -599,8 +599,6 @@ class Assignment:
         if shape.tuple_shapes:
             return None
         metadata = instruction.metadata
-        # The defining instruction's name, where it names the element defined (`_result_name`): a tuple
-        # call's names its result alone, an op of several results each by its own (`RESULT_NAMES`).
         own = _result_name(instruction, index)
         # A loop's state element: the row its body writes into it, named and scoped as that row, and the
         # stack it is where the loop writes it alone (`_Loops.row`).
@@ -747,8 +745,7 @@ def _projected(made, index: tuple[int, ...], instructions, computations, *, ente
         elif made.opcode == "tuple" and index:
             made, index = instructions[made.operand_ids[index[0]]], index[1:]
         elif made.opcode == "get-tuple-element":
-            if namer is None and not index and (found := _names(made.frontend_attributes.map.get(
-                    "checkpoint_name"))):
+            if namer is None and not index and (found := _result_name(made, ())):
                 named, namer = found, made
             made, index = instructions[made.operand_ids[0]], (made.tuple_index, *index)
         else:
@@ -762,39 +759,13 @@ def _cublas(maker) -> bool:
     return maker.opcode == "custom-call" and call_scratch(maker.custom_call_target)
 
 
-def _names_output(maker, index: tuple[int, ...]) -> bool:
-    """Whether `maker`'s checkpoint name names its output at `index`: its whole output, or a cuBLAS call's
-    result, its tuple's first element (XLA's gemm rewriter puts an auxiliary output and the workspace after
-    it). Any other element of a tuple an instruction makes is named by none of it: a cuBLAS call's 32 MiB
-    workspace is no checkpointed value."""
-    return not index or (index == (0,) and _cublas(maker))
-
-
-RESULT_NAMES = "checkpoint_result_names"
-"""The frontend attribute naming each result of an instruction of several results (a kernel's custom call,
-a variadic sort's) by its own checkpoint names, a JSON list by result index as `output_dims` lists them,
-each entry the list of that result's names: what JAX's name lowering writes where one op makes several
-values, its one `checkpoint_name` naming them all (row 15751)."""
-
-
-def _names(attribute: str | None) -> tuple[str, ...]:
-    """The checkpoint names an instruction's `checkpoint_name` attribute states, which JAX's lowering joins
-    by commas where several name one value."""
-    return tuple(attribute.split(",")) if attribute else ()
-
-
 def _result_name(maker, index: tuple[int, ...]) -> tuple[str, ...]:
-    """The checkpoint names `maker`'s output at `index` carries: for one element of its results, that
-    result's own where the instruction lists its results' (`RESULT_NAMES`, each a name as written; none
-    where its entry lists none, never its sibling's), else its own names where they name the output
-    (`_names_output`: a cuBLAS call's workspace never); none for none."""
-    attributes = maker.frontend_attributes.map
-    listed = attributes.get(RESULT_NAMES)
-    if listed and len(index) == 1:
-        names = json.loads(listed)
-        if index[0] < len(names):
-            return tuple(names[index[0]])
-    return _names(attributes.get("checkpoint_name")) if _names_output(maker, index) else ()
+    """JAX tags each result with one key per name. Preserve punctuation and ignore names
+    belonging to siblings or a tuple that contains this result."""
+    if len(index) > 1 or (not index and maker.shape.tuple_shapes):
+        return ()
+    prefix = f"checkpoint_name/{index[0] if index else 0}/"
+    return tuple(sorted(key[len(prefix):] for key in maker.frontend_attributes.map if key.startswith(prefix)))
 
 
 def _role(maker, index: tuple[int, ...]) -> str:
@@ -925,7 +896,7 @@ def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _W
         return None
     written = module.instructions[root.operand_ids[element]]
     stacked = None if trips is None else _stacked(loop, element, written, trips, module)
-    if written.frontend_attributes.map.get("checkpoint_name"):
+    if _result_name(written, ()):
         # A named write is the element's value, its name the row's; the stack it fills, where it is a scan's,
         # still filled through its loop's values (JAX 0.12.1.post3 names an anchored residual's producer, the
         # scan's own write into its stack: a stack's buffers read no stack, row 14091).
@@ -1115,8 +1086,7 @@ def _value_named(instruction, instructions, computations) -> tuple[tuple[str, ..
     stating one, the instruction's, the naming one's, the maker's: the scope a remat rung reads it by."""
     made, within, passed, namer = _projected(instruction, (), instructions, computations,
                                              entered=frozenset({"fusion", "call"}))
-    named = (_names(instruction.frontend_attributes.map.get("checkpoint_name")) or passed
-             or _result_name(made, within))
+    named = _result_name(instruction, ()) or passed or _result_name(made, within)
     ops = (instruction, *((namer,) if namer is not None else ()), made)
     return named, next((op.metadata.op_name for op in ops if op.metadata.op_name), "")
 

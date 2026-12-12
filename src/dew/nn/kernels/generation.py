@@ -730,27 +730,26 @@ class Route:
     forced: str | None = None
 
 
+@dataclasses.dataclass(eq=False)
 class _Routes:
-    """The routes a `routes` block collected; hashed by identity, as `dew._cache.KERNEL_ROUTES` keys
-    on it."""
-
-    def __init__(self) -> None:
-        self.found: list[Route] = []
+    """JAX keys each collection by identity."""
+    found: list[Route] = dataclasses.field(default_factory=list)
 
 
 @contextlib.contextmanager
 def routes(*, alone: bool = False) -> Iterator[list[Route]]:
-    """Collect every `Route` a dispatch reports while code runs or traces in the block, in order: what
-    a step's trace within `assumed(target)` on a CPU shows of that target's kernels. Each block is a
-    fresh collection JAX keys its traces on (`dew._cache.KERNEL_ROUTES`), so a function traced before
-    traces, and reports, again; a block nested in another reports to both, unless `alone` (a decision
-    that traces a call it may not take, the compile point's, whose routes no program runs)."""
+    """Collect the decisions of this trace. A nested scope reports to its ancestors too.
+    An isolated probe keeps decisions private until its caller republishes those it uses.
+    Defer diagnostics until a trace succeeds, after any withdrawn decisions are gone."""
     from dew import _cache
 
     collected = _Routes()
     enclosing = () if alone else _cache.KERNEL_ROUTES.value
     with _cache.KERNEL_ROUTES((*enclosing, collected)):
         yield collected.found
+    if not alone and not enclosing:
+        for found in collected.found:
+            _diagnose(found)
 
 
 def route_marks() -> tuple[tuple[_Routes, int], ...]:
@@ -784,8 +783,15 @@ def _site() -> str:
     return '?' if frame is None else f"{frame.f_globals.get('__name__')}:{frame.f_code.co_qualname}"
 
 
-# Each (choice, kernel, refusal) `route` has logged in this process.
-_logged: set[tuple[str, str, str]] = set()
+@functools.cache
+def _fallback(choice: Choice, kernel: str, preferred: str, target: str, detail: str) -> None:
+    _log.info("%s selected %r on %s (preferred %r, %s)", choice, kernel, target, preferred, detail)
+
+
+def _diagnose(found: Route) -> None:
+    if found.preferred != found.kernel and _log.isEnabledFor(logging.INFO):
+        _fallback(found.choice, found.kernel, found.preferred, found.target,
+                  "" if found.refusal is None else found.refusal.detail)
 
 
 def route(choice: Choice, *, kernel: str, preferred: str | None = None, refusal: Refusal | None = None,
@@ -805,23 +811,15 @@ def routed(choice: Choice, *, kernel: str, preferred: str | None = None, refusal
 
 
 def published(found: Route) -> Route:
-    """`found`, a dispatch that runs, reported: every `routes` block open records it, and a call off its
-    preferred kernel is logged once a process for each kernel and refusal at INFO, naming both and the
-    refusal's reason; one that runs the preferred kernel logs nothing. A draw's dispatch (`drawing`) is none
-    of the run's: reported nowhere, whoever publishes it (`selection.select`, a route decided ahead of its
-    dispatch, `dew.nn.attention.dispatched_route`)."""
+    """Record a chosen route in active traces. Draws make variables and execute no kernels."""
     from dew import _cache
 
-    if draws():
-        return found
-    choice, kernel, preferred, refusal, generation = (found.choice, found.kernel, found.preferred,
-                                                      found.refusal, found.target)
-    for collected in _cache.KERNEL_ROUTES.value:
-        collected.found.append(found)
-    detail = '' if refusal is None else refusal.detail
-    if preferred != kernel and (choice, kernel, detail) not in _logged:
-        _logged.add((choice, kernel, detail))
-        _log.info("%s runs %r, not %r, on %s: %s", choice, kernel, preferred, generation, detail)
+    if not draws():
+        if scopes := _cache.KERNEL_ROUTES.value:
+            for scope in scopes:
+                scope.found.append(found)
+        else:
+            _diagnose(found)
     return found
 
 

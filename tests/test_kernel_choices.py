@@ -10,23 +10,26 @@ from dew.nn.kernels import generation
 
 
 def test_the_kernels_type_names_every_choice_with_exactly_its_kernels():
-    """`Kernels`' fields are the kernel choices (`generation.CHOICES`), each a choice among exactly the
-    kernels its op's selectors hold (`tools/kernel_choices.served`, the production modules' every
-    `selection.Op`, the generic path among them) or a site decides by name (`generation.SITE_KERNELS`), and
-    its block is the one `tools/kernel_choices.py` writes from them (row 12776): a kernel added to an op, or
-    a choice added, without its field fails here."""
+    """The CLI and programmatic overrides must dispatch every selector and site choice."""
     from tools import kernel_choices
 
     served = kernel_choices.served()
     text = kernel_choices.MODULE.read_text()
     first, last = kernel_choices.block(text)
-    wanted = kernel_choices.rendered(served, kernel_choices.keyword_only_now())
-    assert text.splitlines()[first:last + 1] == wanted
+    generated = kernel_choices.rendered(served, kernel_choices.keyword_only_now())
+    assert text.splitlines()[first:last + 1] == generated
     hints = typing.get_type_hints(kernels.Kernels)
     offered = {field.name: frozenset(value for member in typing.get_args(hints[field.name])
                                      for value in typing.get_args(member))
                for field in dataclasses.fields(kernels.Kernels)}
-    assert set(offered) == set(map(str, generation.CHOICES)) and offered == served
+    assert set(offered) == set(generation.CHOICES) and offered == served
+    for name, choices in offered.items():
+        choice = generation.Choice(name)
+        original = generation.kernel_named(choice)
+        for value in choices:
+            with kernels.use(kernels.Kernels(**{name: value})):
+                assert generation.kernel_named(choice) == value
+        assert generation.kernel_named(choice) == original
 
 
 def test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_hold():
@@ -52,17 +55,8 @@ def test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_h
 
 
 def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call():
-    """An op that names no preference runs its first kernel taking a call, its native kernels first, each
-    kernel's requirements asked once and none past the one taking it (`selection.decided`): a requirement
-    may derive a launch's plan, and the selector asked every native kernel to name the one it preferred, then
-    that one again to run it (row 15605: an ordinary grouped GEMM's Triton and CUTLASS requirements derived
-    where Mosaic GPU's took it). Where no native kernel takes the call, the first of them is the one
-    preferred, its refusal the route's, and the generic kernel runs, each kernel asked once. A declared
-    cell's kernel taking its call is the only one asked, its receipt naming the kernel the op's order
-    prefers unasked (an A100's declared CUTLASS forward asked Mosaic's and Triton's requirements for its
-    report); one refusing it is not asked again as the op's order passes it."""
+    """A measured winner can avoid planning every other arm. A rejected one is asked once."""
     import collections
-    import dataclasses
 
     from dew.nn.kernels import selection
 
@@ -103,3 +97,33 @@ def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call(
     passed = selection.decided(declaring["first"], Call(frozenset({"second"})))
     assert (passed.kernel, passed.preferred, passed.refusal) == ("second", "second", None)
     assert asked == {"first": 1, "second": 1}
+
+
+def test_only_the_retained_selector_decisions_reach_the_diagnostics(caplog):
+    """An isolated probe, a withdrawn trace and a draw must leave the eventual call observable."""
+    import logging
+
+    from dew.nn.kernels import selection
+
+    attempted = selection.Kernel("fused", (selection.Requirement(
+        "placement", lambda ready: ready, "split operands", generation.INHERENT, "handoff"),))
+    fallback = selection.Kernel("apart", (), generic=True)
+    op = selection.Op(generation.Choice.GATED_MLP, (attempted, fallback))
+    with caplog.at_level(logging.INFO, logger=generation.__name__), generation.assumed("sm103"):
+        with generation.routes() as retained:
+            with generation.routes(alone=True) as probe:
+                taken = selection.select(op, case=False)
+            assert probe == [taken] and not retained
+            marks = generation.route_marks()
+            with generation.routes() as nested:
+                generation.reported(probe)
+            assert retained == nested == probe
+            generation.withdrawn(marks)
+            with generation.drawing():
+                selection.select(op, case=False)
+            assert not retained and not [r for r in caplog.records if r.name == generation.__name__]
+            with kernels.use(gated_mlp="fused"):
+                kept = selection.select(op, case=False)
+                assert kept.kernel == "apart" and kept.forced == "fused"
+        assert retained == [kept]
+        assert len([r for r in caplog.records if r.name == generation.__name__]) == 1

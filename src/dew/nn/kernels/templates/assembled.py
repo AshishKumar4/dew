@@ -172,19 +172,9 @@ class Binary:
 
 
 def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
-    """Every Mosaic GPU and Pallas-Triton kernel binary `executable` carries, read from its thunks
-    (`executable_thunks`): XLA keeps a Mosaic kernel's cubin in its custom call's state
-    (`MosaicGpuKernelProto`) whether this compile ran ptxas for it, another thread's program compiled it
-    first (Mosaic compiles a module once a process) or the executable came from the persistent cache, and a
-    Pallas-Triton template launch's in its custom kernel's (`_custom_kernel`), its kernel naming its launch:
-    the thunk's own `binary` is its module's, in a program holding a constant that constant's module alone,
-    no kernel's code in it. Nothing is read
-    from or written to the process's environment or disk: Mosaic's dump settings are process-wide, so a
-    compile setting them hands its directory to every other thread's compile and removes it under them, and
-    they turn on every dump Mosaic has. `decoded`, each binary's SASS findings too (`sass_findings_of`),
-    each cubin disassembled from a file of its own; `spills`, each spilling binary's roles its spill stands
-    in (`Binary.spilled_in`; certification's ladder steps by them), its cubin disassembled alike."""
-    return _decode_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
+    """Read cubins from the executable, including cache hits. Decode SASS on demand, or just the
+    spilling roles needed to select a replacement configuration."""
+    return decoded_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
 
 
 def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]]:
@@ -232,7 +222,8 @@ def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: b
                                                       spills=spills))
 
 
-def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spills: bool) -> list[Binary]:
+def decoded_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool,
+                    spills: bool = False) -> list[Binary]:
     """Finish `carried_entries` into `Binary` records, decoding cubins only when requested."""
     if not decoded and not spills:
         return [binary for binary, _ in entries]
@@ -242,7 +233,7 @@ def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spill
 def carried(executable, decoded: bool = False, spills: bool = False) -> list[Binary]:
     """`binaries`' reading of an executable jaxlib compiled (a kernel's compiled alone,
     `lowered.compiled_alone`), its thunks read one at a time (`carried_thunks`)."""
-    return _decode_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
+    return decoded_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
 
 
 def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:
@@ -301,7 +292,7 @@ def _kernel_entries(message: bytes) -> tuple[list[tuple[Binary, bytes]], int]:
     it names (`MOSAIC_TARGET`). Skips messages holding neither target nor ELF."""
     if MOSAIC_TARGET not in message and ELF not in message:
         return [], 0
-    record = _record(mosaic_gpu_records.kernel_record(message))
+    record = mosaic_gpu_records.kernel_record(message)
     if record is not None and record["gpu_binary"][:4] == ELF:
         kernel = binary_of(record["kernel_name"], record["gpu_binary"], spilled=record["spilled_bytes"])
         built = dataclasses.replace(kernel, shared=record["smem_bytes"],
@@ -318,17 +309,6 @@ def _kernel_entries(message: bytes) -> tuple[list[tuple[Binary, bytes]], int]:
                 found += kernels
                 calls += named
     return found, calls
-
-
-def _record(record) -> dict | None:
-    """A Mosaic GPU kernel's record (`jax.extend.mosaic_gpu.kernel_record`) by its keys: JAX 0.12.2.post18's
-    own dict, or post17's proto (`MosaicGpuKernelProto`) read into one; None for none."""
-    if record is None or isinstance(record, dict):
-        return record
-    return {"kernel_name": record.kernel_name, "gpu_binary": record.gpu_binary,
-            "smem_bytes": record.smem_bytes,
-            "spilled_bytes": record.spilled_bytes if record.HasField("spilled_bytes") else None,
-            "assembler_notes": [(note.code, note.message) for note in record.assembler_notes]}
 
 
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,

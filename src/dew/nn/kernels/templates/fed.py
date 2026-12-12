@@ -2,12 +2,12 @@
 consumer issues every ring's loads between its own steps (`Feed`), every consumer walking them."""
 
 import dataclasses
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 
 import jax
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels.templates import handoffs, mosaic, resources
+from dew.nn.kernels.templates import handoffs, resources
 from dew.nn.kernels.templates.handoffs import Role, Schedule
 from dew.nn.kernels.templates.ring_family import RingFamily
 from dew.nn.kernels.templates.rings import Ring, drain, loaded_once, one_depth, stepped_in, unread
@@ -15,17 +15,9 @@ from dew.nn.kernels.templates.rings import Ring, drain, loaded_once, one_depth, 
 
 @dataclasses.dataclass(frozen=True)
 class Feed:
-    """A walk's steps `lo` to `hi` (its indices, `walk`'s segment bounds) as a consumer-fed walk reads them
-    (`ConsumerFed`), step `index` in the rings' slot of counter `index - first` (`walk`'s `first`, as
-    `Slots` takes it): the loading consumer (`loads`, one warpgroup's traced flag) loads each step into
-    each of `rings` from its view of `views` at `index - origin` (a plain walk's views take its own
-    indices, as a producer's `stream` gives them: `origin` 0; `persist`'s a tile's steps counted from its
-    first), the first steps before the walk (`primed`) and each later one once the slot it reuses is given
-    back
-    (`refilled`, at the given step's counter): by the walk after each step's release, or where `refills`
-    is False by the template, at a point of its own (a walk whose turns order its consumers refills past
-    the turn that lets the other finish); the loading consumer waits at the walk's end for every slot's
-    last release where it `drains` (a plain walk's; `persist` drains after a program's last tile)."""
+    """A consumer-managed ring over [lo, hi). The counter starts at lo - first.
+    Views use index - origin. The loader primes the slots and optionally refills
+    each on release. Plain walks drain here, persistent walks after the last tile."""
     rings: dict[str, Ring]
     views: dict
     lo: jax.Array
@@ -38,7 +30,7 @@ class Feed:
 
     @property
     def stages(self) -> int:
-        # A walk whose every operand is a once stream rotates no ring: one step deep, as `_walked` takes it.
+        # A walk without a step stream rotates one slot.
         # Its consumers prime and refill every ring a ring ahead at once, so every ring is one depth.
         return one_depth(min((ring.stages for ring in self.rings.values()), default=1),
                          {name: ring.stages for name, ring in self.rings.items()})
@@ -68,16 +60,9 @@ class Feed:
 
 
 class ConsumerFed[Accumulator](RingFamily[Accumulator]):
-    """A ring family's layout without a producer (`RingFamily`'s otherwise), an instruction family's bundle
-    taking it first among its bases (`mosaic_sm90.WgmmaFed`): its
-    consumers alone run, the first issuing every ring's loads between its own steps (`Feed`; Mosaic GPU
-    elects one of its threads to issue each copy), so each holds its program's entry registers, which no
-    raise moves (`resources.entry_registers`: two consumers' 255, where a producer's third warpgroup leaves
-    them 168 while the GPU's compile ignores setmaxnreg, `resources.RAISES_HONORED`). SETMAXNREG-FFI3-h100:
-    attention's dK/dV at two consumers so, 0.732 ms, against 1.588 ms with a producer at 168 registers,
-    spilling. Its streams run through `persist`, or a plain walk over a `Feed` (`fed`) every consumer walks
-    whole (no `passed`: a consumer's steps are every consumer's); it takes no cluster (a multicast ring's
-    loads are each program's producer's)."""
+    """The first consumer loads all rings. Every warpgroup walks every step, keeping
+    its entry registers. Use where a separate producer would leave too few registers
+    for the consumer. A shared multicast cluster requires a dedicated producer."""
 
     takes_pingpong = False  # its first consumer issues every ring's loads, its partner's tiles' too
     reads_settled = False  # its loads its consumer's, which waits at its start
@@ -130,25 +115,6 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
         feed.primed()
         return feed
 
-    def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
-                first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = (),
-                reads_ahead: tuple[str, ...] = (), deferred: Sequence[str] = (),
-                drain: Callable | None = None) -> tuple[C, tuple[jax.Array, ...]]:
-        if mosaic.ahead_streams(products) or reads_ahead or deferred or drain is not None:
-            raise NotImplementedError(f"{self.name} feeds its own rings: none read ahead or late")
-        if not isinstance(streams, Feed):
-            raise NotImplementedError(f"{self.name}'s consumers feed their own rings (`fed`)")
-        # The walk reads each step at the ring counter its feed loads it at, both from the feed's `lo`; each
-        # segment's last steps in flight given back at its end (`_walked`'s drain), each refilling the step a
-        # ring ahead (`Feed.refilled`), so a later segment's first steps are loaded before it waits on them.
-        first = streams.first
-        walked = self._walked(streams.rings, segments, start, shapes, interpret, first=first,
-                              in_flight=in_flight, initial=initial, unrolled=unrolled,
-                              freed=streams.refilled if streams.refills else None)
-        if streams.drains:
-            streams.drained()
-        return walked
 
     def _tile_streams(self, rings: dict[str, Ring], counter, steps, views: dict,
                       wg) -> "dict[str, Ring] | Feed":
