@@ -261,13 +261,13 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     return _binding(declaration, accurate=accurate, saturation=saturation)[0]
 
 
-def _class_of(declaration: derivation.Reduction, accurate: bool, saturation: engine.Saturation,
-              traces: collections.OrderedDict, shapes: Mapping) -> tuple[Hashable, Hashable] | None:
+def _class_of(declaration: derivation.Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
+              accurate: bool, saturation: engine.Saturation, traces: collections.OrderedDict,
+              shapes: Mapping) -> tuple[Hashable, Hashable] | None:
     """The key `shapes`' class record is held by in a walk (`derive.class_key`) beside its opaque equations'
     literals; None where the sizes are no class's."""
-    return derivation.class_key(declaration, tuple(declaration.operands), declaration.walked_axes, shapes,
-                                accurate, saturation, context=setting.context(), target=setting.target(),
-                                traces=traces)
+    return derivation.class_key(declaration, names, walked_axes, shapes, accurate, saturation,
+                                context=setting.context(), target=setting.target(), traces=traces)
 
 
 def _holds(classes: collections.OrderedDict, key: tuple[Hashable, Hashable]) -> bool:
@@ -311,7 +311,7 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
     def shaped(values):
         return {name: (value.shape, value.dtype) for name, value in values.items()}
 
-    class_of = functools.partial(_class_of, declaration, accurate, saturation, traces)
+    class_of = functools.partial(_class_of, declaration, names, walked_axes, accurate, saturation, traces)
     holds = functools.partial(_holds, classes)
 
     def init(shapes):
