@@ -1336,7 +1336,7 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
     """A program over a closure or a bound method its caller owns (`owned_program`), as a run's placement
     and its host phases compile, keeps no reference of Dew's: once the caller lets it go, the owner the
     closure holds (a trainer, its objective and their arrays) is released, as no process-wide cache holds
-    the closure; so is a launch's call of its arrays once derived (`report._identity`, once a call's making).
+    the closure, or a launch's call it derived whose hook holds the owner (`report._identity`, once a call).
     A program over a module's function (`program`) is kept for every caller alike."""
 
     class Owner:
@@ -1359,13 +1359,13 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
     np.testing.assert_array_equal(np.asarray(bound(jnp.ones(4))), np.arange(4.0))
     bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
     call = grouped_matmul.MosaicGmm().bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
-                                           out_dtype="bfloat16", trans_rhs=False, interpret=False)
+                                           out_dtype="bfloat16", trans_rhs=False, interpret=False,
+                                           hooks=Hooks(epilogue=lambda acc: acc * owner.held[1]))
     with generation.assumed("sm90"):
         assert grouped_matmul.MosaicGmm().derived(call, generation.gpu_target()) is not None
-    calls = weakref.ref(call)
     del owner, closure, bound, call
     gc.collect()
-    assert released() is None and calls() is None
+    assert released() is None
     assert program(jnp.sum) is program(jnp.sum)
 
 
