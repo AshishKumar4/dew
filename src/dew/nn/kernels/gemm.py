@@ -1472,8 +1472,10 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     same table (`_block_scaled`). `decoded`, the dtype XLA's arm decodes the values in: bfloat16 where the
     codes were quantized from 16-bit values, each exact in it (`projections.mxfp8_projection`'s), float32
     for any other operand (a least scale's subnormal codes lie below bfloat16's least subnormal)."""
-    (summed,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather, decoded=decoded)
-    return summed.astype(out_dtype)
+    # Rounded where the sums are: the launch stores `out_dtype`, no fp32 product written and read again.
+    (out,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather,
+                           dtypes=(jnp.dtype(out_dtype),), decoded=decoded)
+    return out
 
 
 class _Finishing(NamedTuple):
