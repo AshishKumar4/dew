@@ -194,10 +194,11 @@ def attend(query: jax.Array, second: jax.Array, key: jax.Array, second_key: jax.
 
     def backward(saved, operands, dout, live):
         *primals, spans = operands
-        q, r, k, k2, v = _operands(*primals, KEY_TILE)
-        cotangent = _grouped(dout.astype(q.dtype), primals[2].shape[2])
+        query, second, key, second_key, value = primals
+        q, r, k, k2, v = _operands(query, second, key, second_key, value, KEY_TILE)
+        cotangent = _grouped(dout.astype(q.dtype), key.shape[2])
         dq, dr, dk, dk2, dv = _pullback(q, r, k, k2, v, spans, saved, cotangent, scale=scale, tile=KEY_TILE)
-        keys = primals[2].shape[1]
+        keys = key.shape[1]
         grads = (_ungrouped(dq), _ungrouped(dr), dk[:, :keys], dk2[:, :keys], dv[:, :keys])
         leaves = jax.tree.leaves((*(grad.astype(x.dtype) for grad, x in zip(grads, primals, strict=True)),
                                   zero_from_primal(spans)))
