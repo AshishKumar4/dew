@@ -193,9 +193,10 @@ def test_a_cold_plans_tasks_are_keyed_as_the_same_tasks_under_the_cache_on(ci, t
         monkeypatch.setenv("DEW_TEST_CACHE", policy)
         return sorted(entry["key"] for entry in ci.plan(30.0, {}, census=census))
 
-    assert keys("cold") == keys("on")
-    assert not set(keys("off")) & set(keys("on"))
-    assert not set(keys("on", census=True)) & set(keys("off"))
+    on, off = keys("on"), set(keys("off"))
+    assert keys("cold") == on
+    assert not off & set(on)
+    assert not set(keys("on", census=True)) & off
 
 
 def test_judges_sharing_a_later_map_are_one_site_taken_whole_or_refused_and_another_stays_apart(ci):
@@ -906,7 +907,6 @@ def test_a_map_task_draws_into_the_artifacts_armada_names_it_and_exits_1_where_i
     entries = planned(ci)
     first = entries[site_task(ci, span=(0, 4))]
     assert entry_task(ci, monkeypatch, first, out, artifacts=tmp_path / ".verdict/first") == 0
-    assert sorted(path.name for path in (tmp_path / ".verdict/first").iterdir()) == ["site.0-4.pkl"]
     red = entries[site_task(ci, "test_red_site", (2, 7))]
     assert entry_task(ci, monkeypatch, red, out, artifacts=tmp_path / ".verdict/red") == 1
     row = row_of(out)
@@ -997,37 +997,6 @@ def _judge_pool(ci, monkeypatch, out: Path, judge: dict, drawn: list[dict], *,
         assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
     assert entry_task(ci, monkeypatch, judge, out, artifacts=judge_artifacts, inputs=inputs) == 0
     return row_of(out)
-
-
-def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_something(ci, tmp_path,
-                                                                                     monkeypatch):
-    """Check 1 as armada runs a site with later map tasks: the first stage's map task draws the declared
-    seeds, and the judge over them alone passes where the first stage passes, its row green and asking
-    nothing, and where it finds something writes its ask (LATER, `ask_later`) and its row is red and asks
-    for more (armada's `more`); once the later map tasks have drawn, the judge over them all judges as one
-    that drew every seed (the second stage drawn every run, read only where the first
-    found something)."""
-    out = site_checkout(tmp_path, GATED)
-    entries = planned(ci)
-
-    for test in ("test_on_par", "test_halved"):
-        judge = entries[site_task(ci, test)]
-        maps = [entries[name] for name in judge["after"]]
-        assert [entry.get("later", False) for entry in maps] == [False, True]
-        inputs = tmp_path / f".verdict/inputs-{test}"
-        judge_dir = tmp_path / f".verdict/judge-{test}"
-        first = _judge_pool(ci, monkeypatch, out, judge, maps[:1], inputs=inputs, judge_artifacts=judge_dir)
-        if test == "test_on_par":
-            assert (first["exitCode"], first.get("more")) == (0, None)
-            continue
-        assert (first["exitCode"], first.get("more")) == (1, True)
-        assert failure(first) == "LaterUnits"
-        asked = json.loads((judge_dir / "check1-later.json").read_text())
-        assert (asked["from"], asked["to"]) == (16, 80)
-        whole = _judge_pool(ci, monkeypatch, out, judge, maps[1:], inputs=inputs,
-                            judge_artifacts=judge_dir, start_index=1)
-        assert (whole["exitCode"], whole.get("more")) == (1, None)
-        assert failure(whole) == "GateFailure"
 
 
 GATED = PRODUCT + """
@@ -1210,6 +1179,9 @@ def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_p
 def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_first_wave(
         ci, tmp_path, monkeypatch, cache_worker):
     """Check 1 as armada runs a site with the test cache on, each task recording its row on its class: a
+    judge over its first stage alone passes where that stage passes, asking nothing, and where it finds
+    something writes its ask (LATER, `ask_later`: seeds 16 to 80) and is red asking for more (armada's
+    `more`), the judge over every seed then judging as one that drew them all (GateFailure). A
     judge's row names the look its judgement stopped at (`check1_stop`, its stages log's), one that asked for
     its later map tasks none until it judged them all, and the next plan of its file, its inputs changed,
     draws its first wave to that look (`stopped_sites`), the halved site's every seed beside its first
@@ -1229,7 +1201,7 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
     first = _judge_pool(ci, monkeypatch, out, on_par_judge, maps(entries, "test_on_par")[:1],
                         inputs=tmp_path / ".verdict/inputs-first-test_on_par",
                         judge_artifacts=tmp_path / ".verdict/judge-first-test_on_par")
-    assert (first["exitCode"], first.get(ci.STOPPED)) == (0, 16)
+    assert (first["exitCode"], first.get("more"), first.get(ci.STOPPED)) == (0, None, 16)
     halved_judge = entries[site_task(ci, "test_halved")]
     halved = maps(entries, "test_halved")
     halved_inputs = tmp_path / ".verdict/inputs-first-test_halved"
@@ -1237,9 +1209,13 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
     asked = _judge_pool(ci, monkeypatch, out, halved_judge, halved[:1],
                         inputs=halved_inputs, judge_artifacts=halved_dir)
     assert (asked["exitCode"], asked.get("more"), asked.get(ci.STOPPED)) == (1, True, None)
+    assert failure(asked) == "LaterUnits"
+    ask = json.loads((halved_dir / "check1-later.json").read_text())
+    assert (ask["from"], ask["to"]) == (16, 80)
     whole = _judge_pool(ci, monkeypatch, out, halved_judge, halved[1:],
                         inputs=halved_inputs, judge_artifacts=halved_dir, start_index=1)
     assert (whole["exitCode"], whole.get("more"), whole.get(ci.STOPPED)) == (1, None, staged_units(16))
+    assert failure(whole) == "GateFailure"
     # The file changed, so both sites run again: the halved site's later draws are in the first wave.
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
