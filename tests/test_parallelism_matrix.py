@@ -49,6 +49,7 @@ def accumulated_layouts():
 
     from dew.data.preferences import windows
     from dew.distributed.batches import shard_batch
+    from dew.mesh import bound_rules
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.protocols import GATHERED_COPY
     from dew.objectives.lm import LMObjective
@@ -63,7 +64,8 @@ def accumulated_layouts():
         trainer = Trainer(objective, optax.sgd(.01), key=0, accumulation=2, split=1,
                           mesh=mesh, advanced=TrainerAdvanced(layout=layout))
         state = trainer.place()[0]
-        batch = shard_batch(mesh, rows)
+        with bound_rules(layout.axis_rules):
+            batch = shard_batch(mesh, rows)
         step = trainer.compile(state, batch)
         pending = step(state, batch)[0]
         held = GATHERED_COPY in (pending.compute or {})
