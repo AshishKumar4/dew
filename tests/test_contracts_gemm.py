@@ -13,6 +13,7 @@ from contract_support import (
     BOUND_ORDERS,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
+    ORDER_SETS,
     assert_contract,
     assert_drawn_contract,
     bound_launch,
@@ -222,6 +223,16 @@ def rms_producer(lhs, scale):
 def softly_rectified(scores):
     """A score hook through a custom derivative entry by entry (jnp.logaddexp's)."""
     return jnp.logaddexp(scores, 0.5 * scores)
+
+
+FLOAT32_LARGEST = float(np.finfo(np.float32).max)
+EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
+                      "three experts": ([0.0, 0.0, -16.0], [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126]),
+                      "an expert no probability reaches": ([0.0, 0.0, -16.0, -1e4],
+                                                           [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126,
+                                                            -FLOAT32_LARGEST])}
+"""Logits and cotangents at which a softmax's pullback overflowed before its result came back in range:
+through the weighted mean, and that mean past range beside an expert no probability reaches."""
 
 
 def categorical_probabilities():
@@ -591,10 +602,10 @@ def test_a_ternary_weight_product_holds_every_order():
     x_f32 = x.astype(jnp.float32)
     peak = jnp.max(jnp.abs(x_f32), axis=-1)
     safe_peak = jnp.where(peak > 0, peak, jnp.float32(1.0))
-    x_int = jnp.clip(jnp.round((x_f32 / safe_peak[:, None]) * jnp.float32(127.0)),
+    x_int = jnp.clip(jnp.round(prec.correctly_rounded_divide(x_f32, safe_peak[:, None]) * jnp.float32(127.0)),
                      -128.0, 127.0).astype(jnp.bfloat16)
     dot_int = jax.lax.dot(x_int, w_bf16, preferred_element_type=jnp.float32)
-    prod_int = dot_int / jnp.float32(127.0)
+    prod_int = prec.correctly_rounded_divide(dot_int, jnp.float32(127.0))
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
     x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
@@ -1104,10 +1115,19 @@ def test_the_fused_router_holds_every_order():
                           without=INTERPRETED_REMAT, placement="local", taking=BOUND_ORDERS)
 
 
-def test_a_softmax_holds_every_order():
-    """`categorical.softmax_tangent`, `categorical.probabilities`'; `moe.expert_softmax` is bound to it."""
-    assert_drawn_contract(categorical_probabilities(), contract_draw(14087, ((3, 8),), (3, 8)), 1.0,
-                          "a softmax", truth_fn=_plain_softmax, plain_fn=_plain_softmax, taking=BOUND_ORDERS)
+@pytest.mark.parametrize("point", EXTREME_COTANGENTS)
+def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(point):
+    """`categorical.softmax_tangent`, `categorical.probabilities`'; `moe.expert_softmax` is bound to it.
+    A where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite
+    (row 14098)."""
+    logits, cotangent = EXTREME_COTANGENTS[point]
+    (direction,) = normal_draw(14087, (1, len(logits)))
+    args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
+            f"a softmax's pullback, {point}")
+    # Every function a module's, so each order's programs compile once across the points and both calls.
+    softmax = categorical_probabilities()
+    assert_contract(softmax, *args, truth_fn=_plain_softmax, taking=ORDER_SETS["first orders"])
+    assert_contract(softmax, *args, truth_fn=_plain_softmax, plain_fn=_plain_softmax)
 
 
 def _plain_softmax(x):
@@ -1236,6 +1256,19 @@ def test_a_window_product_holds_every_order():
         assert_contract(grouped, (x,), (dx,), cotangent, "grouped window product",
                         truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT,
                         taking=BOUND_ORDERS)
+
+
+def test_a_softmaxs_tied_class_keeps_its_share_beside_a_pivot_of_one():
+    """`categorical_probabilities`: `1 - 1.03e-9` rounded to one gave the tied class zero, the pivot twice
+    its share; differences to the pivot less the mean's, the pivot of one never rounded into the mean."""
+    logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
+    probability = np.asarray(categorical_probabilities()(logits), np.float64)
+    share = np.float32(probability[1] * probability[2] / probability.sum())
+    _, pullback = jax.vjp(categorical_probabilities(), logits)
+    (pulled,) = pullback(jnp.asarray([1.0, 1.0, 0.0], jnp.float32))
+    _, tangent = jax.jvp(categorical_probabilities(), (logits,), (jnp.asarray([0.0, 0.0, 1.0], jnp.float32),))
+    assert np.asarray(pulled)[1] == share
+    assert np.asarray(tangent)[1] == -share
 
 
 def test_a_softmaxs_derivative_over_no_rows_is_empty():

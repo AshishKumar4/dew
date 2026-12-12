@@ -59,7 +59,13 @@ from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
 from dew.nn.kernels.templates.hooks import Hook
-from dew.nn.precision import at_least_fp32, declares_fp32_products, exact_float32, float32_einsum
+from dew.nn.precision import (
+    at_least_fp32,
+    correctly_rounded_divide,
+    declares_fp32_products,
+    exact_float32,
+    float32_einsum,
+)
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import manual_map, sequence_shards
@@ -423,17 +429,18 @@ def quantize(values: jax.Array, dtype: KVDtype) -> tuple[jax.Array, jax.Array]:
     divides to codes no dequantize recovers, or flushes to zero where the
     device flushes subnormals.
 
-    The format's scale is a float32, the absmax over the format's largest value. Each code is the format's
-    rounding of the value times the scale's reciprocal: one rounded product a value, as cheap as the
-    division XLA would make of it. Each is
-    computed at the values' width (float32 for 16-bit ones, a float64 model's in float64) and rounded to
-    float32, a float32 run's own bit for bit.
+    The format's scale is a float32, the absmax over the format's largest value as IEEE division rounds it
+    (`correctly_rounded_divide`): XLA takes a division by that constant as a product by its rounded
+    reciprocal, a scale an ulp off the format's on a CPU and an H100 alike (row 6296). Each code is the
+    format's rounding of the value times the scale's reciprocal, itself IEEE division's: one rounded
+    product a value, the division one per vector. Each is computed at the values' width (float32 for
+    16-bit ones, a float64 model's in float64) and rounded to float32, a float32 run's own bit for bit.
     """
     wide = values.astype(jnp.promote_types(values.dtype, jnp.float32))
     amax = jnp.max(jnp.abs(wide), axis=-1)
-    scaled_amax = (amax / jnp.asarray(_LIMITS[dtype], amax.dtype)).astype(jnp.float32)
+    scaled_amax = correctly_rounded_divide(amax, jnp.asarray(_LIMITS[dtype], amax.dtype)).astype(jnp.float32)
     scale = jnp.where(scaled_amax >= jnp.finfo(jnp.float32).tiny, scaled_amax, 1.0)
-    inverse = jnp.ones((), wide.dtype) / scale.astype(wide.dtype)
+    inverse = correctly_rounded_divide(jnp.ones((), wide.dtype), scale.astype(wide.dtype))
     scaled = (wide * inverse[..., None]).astype(jnp.float32)
     if dtype == "int8":
         return jnp.clip(jnp.rint(scaled), -127, 127).astype(jnp.int8), scale
