@@ -41,6 +41,7 @@ from dew._records import boolean, integer, json_value, listed, record, strings, 
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, steps_through
+from dew.data.tokens import column_dtype, concatenate_columns
 from dew.data.workers import WORKER_PROCESS_BYTES, worker_start
 from dew.mesh import LayoutRefused, batch_axes
 from dew.registry import from_record, to_record
@@ -1252,7 +1253,7 @@ def _shareable(values: Sequence[object]) -> bool:
 
 
 def record_batch(rows: Sequence[Batch], *, shared: bool = False) -> Batch:
-    """Numeric and text columns stacked by Grain, with object columns (a
+    """Numeric and text columns stacked by leaf, with object columns (a
     conversation's messages, a record's tools) kept as record lists, at every
     level of a nested record: a mapping every record holds with the same fields
     is batched field by field, so an opaque field in it leaves its neighbours
@@ -1283,13 +1284,18 @@ def _stacks_any(batched: Batch) -> bool:
 
 
 def _column(values: Sequence[object], *, shared: bool):
-    """`values`, one field's across a batch's records, stacked along a new leading axis, a mapping
-    of them field by field, by Grain's own batching (`make_batch`): into Grain's shared memory with
-    `shared`, which `_shareable` gives only a numeric column."""
-    from grain._src.python.dataset.transformations.batch import make_batch
+    """Stack each leaf into its final host or Grain shared-memory array without narrowing a mixed column."""
+    def stack(*leaves):
+        if len(leaves) == 1:
+            return np.expand_dims(leaves[0], axis=0)
+        dtype = column_dtype(leaves)
+        if shared:
+            out = pygrain.SharedMemoryArray((len(leaves), *np.shape(leaves[0])), dtype=dtype)
+            return np.stack(leaves, out=out, casting="unsafe")
+        return np.stack(leaves, dtype=dtype, casting="unsafe")
 
     try:
-        return make_batch(values, output_to_shared_memory=shared)
+        return jax.tree.map(stack, *values)
     except ValueError as error:
         shapes = sorted({str(jax.tree.map(np.shape, value)) for value in values})
         raise Unstacked(f"the field's records do not stack: {'; '.join(shapes[:6])}") from error
@@ -2357,7 +2363,7 @@ def _joined(kept: Batch, new: Batch) -> Batch:
         # A field the whole step holds (`row_field`), a batch function's shared value, is the stream's own.
         if not row_field(held, rows):
             return held
-        return held + read if isinstance(held, list) else np.concatenate([held, read])
+        return held + read if isinstance(held, list) else concatenate_columns((held, read))
 
     return jax.tree.map(join, kept, new, is_leaf=lambda column: isinstance(column, list))
 
