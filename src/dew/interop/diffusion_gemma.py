@@ -34,10 +34,7 @@ from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, Route, Ta
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.streaming import WeightLayout
 from dew.interop.towers import projector_layout, tower_layout
-from dew.interop.towers.gemma4 import (
-    translate_gemma4_projector_config,
-    translate_gemma4_vision_config,
-)
+from dew.interop.towers.gemma4 import translate_gemma4_projector_config, translate_gemma4_vision_config
 from dew.interop.unread import Stored
 from dew.interop.weights import Tree, nested, placed
 from dew.nn.backbones.causal_transformer import CausalTransformer

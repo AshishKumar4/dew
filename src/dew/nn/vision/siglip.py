@@ -7,7 +7,6 @@ from __future__ import annotations
 import dataclasses
 
 import jax
-from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.dense import Dense
