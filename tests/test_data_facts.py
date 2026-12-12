@@ -6,7 +6,6 @@ import dataclasses
 import itertools
 import json
 import threading
-import time
 
 from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
@@ -120,30 +119,37 @@ def test_a_deferred_phase_uses_the_frame_its_run_compiled():
             assert next(stream)["x"].tolist() == [start + 2, start + 3]
 
 
+@dataclasses.dataclass(frozen=True)
+class CountReads(Files):
+    opened: list = dataclasses.field(default_factory=list, compare=False)
+
+    def records(self, read):
+        if read == "memory":
+            self.opened.append(self.url)
+        return super().records(read)
+
+
+def counted_file(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(json.dumps({"x": i, "text": str(i), "left": "ab"[i % 2], "right": "c"}) + "\n"
+                            for i in range(8)))
+    return CountReads(str(path), format="jsonl")
+
+
 def test_a_deferred_phase_reopens_its_file_only_once(tmp_path):
     from dew.data import Phase, Tokens, phases
     from dew.data.dataset import PhasedStream
 
-    opened = []
-
-    class CountReads(Files):
-        def records(self, read):
-            if read == "memory":
-                opened.append(self.url)
-            return super().records(read)
-
-    path = tmp_path / "rows.jsonl"
-    path.write_text("".join(json.dumps({"x": i}) + "\n" for i in range(8)))
-    store = CountReads(str(path), format="jsonl")
+    store = counted_file(tmp_path)
     chain = phases(Phase(store, Tokens(2)), Phase(store)).batch(2)
     data = compile(chain, read="memory", loading=Loading(workers=0))
     with contextlib.closing(data.train(DataPartition())) as stream:
         assert isinstance(stream, PhasedStream)
         assert next(stream)["x"].tolist() == [0, 1]
-        opened.clear()
+        store.opened.clear()
         stream.ending(stream.get_state())
         assert next(stream)["x"].tolist() == [2, 3]
-        assert opened == [str(path)]
+        assert store.opened == [store.url]
 
 
 def test_a_memory_source_states_the_target_rule_of_its_current_rows():
@@ -229,32 +235,31 @@ def test_a_position_saved_under_plan_16_of_a_store_stating_lengths_resumes_under
         assert read(resumed, 2) == [4, 5, 6, 7]
 
 
-@dataclasses.dataclass(frozen=True)
-class Counted(Memory):
-    """Records whose memory reads count how many run at once (`reading`), the most in `most`."""
-
-    reading: list = dataclasses.field(default_factory=lambda: [0], compare=False)
-    most: list = dataclasses.field(default_factory=lambda: [0], compare=False)
-
-    def records(self, read):
-        if read != "memory":
-            return super().records(read)
-        self.reading[0] += 1
-        self.most[0] = max(self.most[0], self.reading[0])
-        try:
-            time.sleep(0.5)
-            return super().records(read)
-        finally:
-            self.reading[0] -= 1
-
-
-def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time():
-    """A memory read compiling a mix of the held-out parts of two concatenations sharing a store (A + B and
-    A + C) measures each whole, reading the shared store one read at a time, where reads of other stores run
-    beside each other (the review of row 15391: grouped by each concatenation, the two read A at once)."""
-    shared = Counted([{"x": index} for index in range(6)], identity="a")
+def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time(tmp_path):
+    shared = counted_file(tmp_path)
     parts = [Pipeline(Concatenate((shared, Memory([{"x": 10 + index} for index in range(6)], identity=name))))
              .holdout(records=2)[0] for name in ("b", "c")]
     pipeline = mix(parts, seed=0).map(Configured(shifted, needs=("widest",), measures=Widest())).batch(2)
-    compile(pipeline, read="memory", loading=Loading(workers=0))
-    assert shared.most[0] == 1
+    data = compile(pipeline, read="memory", loading=Loading(workers=0))
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        assert min(next(stream)["x"]) >= 17
+    assert shared.opened == [shared.url]
+
+
+def test_decision_tables_over_one_file_share_rows_but_infer_their_own_options(tmp_path):
+    from dew.decision.data import decisions
+
+    shared = counted_file(tmp_path)
+
+    def classified(row):
+        example = row["example"]
+        question = example.questions["label"]
+        return {"options": len(question.options), "answer": question.index(example.answers["label"])}
+
+    left, right = (decisions(shared, label=key).map(classified).batch(2) for key in ("left", "right"))
+    data = compile(left, validation=right, read="memory", loading=Loading(workers=0))
+    for reader, options, answers in ((data.train, [2, 2], [0, 1]), (data.val, [1, 1], [0, 0])):
+        with contextlib.closing(reader(DataPartition())) as stream:
+            batch = next(stream)
+            assert batch["options"].tolist() == options and batch["answer"].tolist() == answers
+    assert shared.opened == [shared.url]
