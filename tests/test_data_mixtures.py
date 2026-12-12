@@ -29,6 +29,7 @@ import optax
 import pytest
 from affine_run import FEATURES, Affine
 from recording import RecordingTracker, finite
+from resumed_support import resumed_pass
 from token_support import write_token_corpus
 
 from dew import _position
@@ -1836,79 +1837,46 @@ def test_a_corpus_a_phase_shuffled_after_its_mix_continues_in_the_next_with_each
     what the read never stopped reads. Its batches shuffled after its batch, the same."""
     first, second = REORDERED[case]()
     loader = compile(phases(Phase(first, Steps(3)), Phase(second)), read=read, loading=READ)
-    steps = taken(loader.train(DataPartition()), 12)
+    steps = resumed_pass(loader, 12, (2, 5), lambda batch: np.asarray(batch["id"]).tolist())
     before, after = _trained_across(steps, 3)
     assert before != sorted(before), "the first phase trains its draws out of order"
     assert len(set(before + after)) == len(before) + len(after)
-    left = [place for place in range(len(before) + len(after) + 400) if place not in set(before)]
+    trained = set(before)
+    left = [place for place in range(len(before) + len(after) + 400) if place not in trained]
     assert sorted(after) == left[:len(after)]
-    for stop in (2, 5):
-        stopped = loader.train(DataPartition())
-        head = taken(stopped, stop)
-        state = stopped.get_state()
-        stopped.close()
-        resumed = loader.train(DataPartition())
-        resumed.set_state(state)
-        assert head + taken(resumed, 12 - stop) == steps, stop
-        resumed.close()
 
+@pytest.mark.parametrize("switches", [(3,), (2, 5)], ids=["opening-shuffled", "middle-shuffled"])
+def test_a_schedules_stage_shuffled_after_its_mix_continues_its_corpus_where_the_run_ended_it(switches):
+    """A manual token boundary inside a shuffled mix window must continue the same records as the
+    corresponding step curriculum, including when an earlier phase has already trained some rows."""
+    chains = []
+    for phase in range(len(switches) + 1):
+        chain = mix([_ided(1, text=True), _ided(phase + 2, text=True)])
+        if phase == len(switches) - 1:
+            chain = chain.shuffle(5, window=16)
+        chains.append(chain.batch(8))
+    def loader(ends):
+        return compile(phases(*(Phase(chain, end) for chain, end in zip(chains, ends, strict=True))),
+                       read="memory", loading=READ)
 
-def test_a_schedules_stage_shuffled_after_its_mix_continues_its_corpus_where_the_run_ended_it():
-    """The token clock (row 5522): a stage that shuffles its mix's draws within windows, ended by the run
-    where its commits reached its tokens, three steps in, through a window: the next stage continues the
-    corpus they share from the first record it left, drawing past those it trained, as phases ending at that
-    step do."""
-    def stages(ending):
-        first = mix([_ided(1, text=True), _ided(2, text=True)]).shuffle(5, window=16).batch(8)
-        return ending(first, mix([_ided(1, text=True), _ided(3, text=True)]).batch(8))
-
-    by_steps = taken(compile(stages(lambda first, second: phases(Phase(first, Steps(3)), Phase(second))),
-                             read="memory",
-                             loading=READ).train(DataPartition()), 12)
-    loader = compile(stages(lambda first, second: phases(Phase(first, Tokens(1000000000.0)), Phase(second))),
-                     read="memory",
-                     loading=READ)
-    stream = loader.train(DataPartition())
-    assert isinstance(stream, PhasedStream)
-    head = taken(stream, 3)
-    ended = stream.ending(stream.get_state())
-    stream.close()
-    resumed = loader.train(DataPartition())
-    resumed.set_state(ended)
-    assert head + taken(resumed, 9) == by_steps
-    resumed.close()
-    before, after = _trained_across(by_steps, 3)
-    assert len(set(before + after)) == len(before) + len(after) and before != sorted(before)
-
-
-def test_a_schedules_third_stage_continues_its_corpus_past_what_a_shuffled_second_trained():
-    """Three stages sharing a corpus on the token clock, the second shuffling its mix's draws within windows
-    the run's end cuts through: the third continues the corpus past what the second trained, from where the
-    first left it, as phases ending at those steps do, each record trained once."""
-    def stages(ending):
-        return ending(mix([_ided(1, text=True), _ided(2, text=True)]).batch(8),
-                      mix([_ided(1, text=True), _ided(3, text=True)]).shuffle(5, window=16).batch(8),
-                      mix([_ided(1, text=True), _ided(4, text=True)]).batch(8))
-
-    by_steps = taken(compile(stages(lambda *chains: phases(*(
-        Phase(data, None if end is None else Steps(end)) for data, end in zip(chains, (2, 5, None),
-                                                                              strict=True)))),
-                             read="memory", loading=READ).train(DataPartition()), 12)
-    loader = compile(stages(lambda *chains: phases(*token_phases(list(zip(chains, (1e9, 1e9, None),
-                                                                          strict=True))))),
-                     read="memory", loading=READ)
-    read: list[list[int]] = []
-    state = None
-    for steps in (2, 3, 7):
-        stream = loader.train(DataPartition())
-        if state is not None:
-            stream.set_state(state)
-        read += taken(stream, steps)
-        state = stream.ending(stream.get_state()) if len(read) < 12 else None
-        stream.close()
-    assert read == by_steps
-    ones = [value % 1000 for step in by_steps for value in step if value // 1000 == 1]
-    assert len(ones) == len(set(ones))
+    step_clock = loader([*(Steps(end) for end in switches), None])
+    with contextlib.closing(step_clock.train(DataPartition())) as stream:
+        expected = taken(stream, 12)
+    token_clock = loader([*(Tokens((i + 1) * 10**9) for i in range(len(switches))), None])
+    drawn, position = [], None
+    for until in (*switches, len(expected)):
+        with contextlib.closing(token_clock.train(DataPartition())) as stream:
+            assert isinstance(stream, PhasedStream)
+            if position is not None:
+                stream.set_state(position)
+            drawn.extend(taken(stream, until - len(drawn)))
+            if until != len(expected):
+                position = stream.ending(stream.get_state())
+    assert drawn == expected
+    start = 0 if len(switches) == 1 else switches[-2]
+    middle, _ = _trained_across(drawn[start:], switches[-1] - start)
+    first, rest = _trained_across(drawn, switches[-1])
+    assert middle != sorted(middle) and len(set(first + rest)) == len(first) + len(rest)
 
 
 @pytest.mark.parametrize("weights, lengths", [((1, 10, 15), (300, 40, 900)), ((0.3, 0.7), (300, 300)),

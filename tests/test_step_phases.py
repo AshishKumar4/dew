@@ -19,6 +19,7 @@ import optax
 import phase_device_worker
 import pytest
 from affine_run import FEATURES, Affine
+from resumed_support import resumed_pass
 from test_chain_compile import Tokens
 from test_data_mixtures import (
     READ,
@@ -61,25 +62,14 @@ def chain(*ends):
     return phases(DataPhase(source(1), Steps(ends[0])), DataPhase(source(2)))
 
 
-def resumed_pass(loader, steps, stops):
-    """Save every requested cursor from a single uninterrupted pass, then compare *all* later batches."""
-    whole, positions = [], {}
-    with contextlib.closing(loader.train(DataPartition())) as stream:
-        for at in (*stops, steps):
-            whole.extend(read(loader, at - len(whole), stream)[0])
-            if at != steps:
-                positions[at] = stream.get_state()
-    for at, state in positions.items():
-        with contextlib.closing(loader.train(DataPartition())) as resumed:
-            resumed.set_state(state)
-            assert read(loader, steps - at, resumed)[0] == whole[at:], at
-    return whole
+def phase_batch(batch):
+    return _ids(batch), batch[PHASE]
 
 
 def read(loader, steps: int, stream=None):
     """`steps` batches of `loader`'s training read, each its real rows' ids and its phase; and the stream."""
     stream = stream if stream is not None else loader.train(DataPartition())
-    return [(_ids(batch), batch[PHASE]) for batch in itertools.islice(stream, steps)], stream
+    return [phase_batch(batch) for batch in itertools.islice(stream, steps)], stream
 
 
 @pytest.mark.parametrize("read_as", ["indexed", "streamed"])
@@ -89,7 +79,7 @@ def test_phases_over_reads_cut_per_share_each_read_their_own_rows_and_resume_as_
     at any step, inside either phase or at their boundary, resumed reads what the read never stopped
     reads."""
     loader = compile(chain(3), read=read_as, loading=READ)
-    whole = resumed_pass(loader, 7, range(1, 7))
+    whole = resumed_pass(loader, 7, range(1, 7), phase_batch)
     assert [phase for _, phase in whole] == [Phase(0)] * 3 + [Phase(1)] * 4
     assert all(ids and {row // 1000 for row in ids} == {phase.index + 1} for ids, phase in whole)
 
@@ -163,7 +153,7 @@ def test_phases_that_share_a_corpus_train_each_of_its_records_once_across_their_
     second, until its mix reads it again; and a read stopped at any step, in either phase or at their
     boundary, resumed reads what the read never stopped reads."""
     loader = compile(shared_phases(), read=read_as, loading=READ)
-    whole = resumed_pass(loader, 24, (2, 3, 4, 6))
+    whole = resumed_pass(loader, 24, (2, 3, 4, 6), phase_batch)
     first, second = shared_ids(first_pass(whole, len(KEPT)))
     assert first and second and not set(first) & set(second)
     trained = sorted(first + second)
@@ -186,7 +176,7 @@ def test_phases_that_share_a_concat_continue_its_join_across_their_boundary(read
     loader = compile(phases(DataPhase(first.batch(tokens=128), Steps(3)),
                             DataPhase(second.batch(tokens=64))), read=read_as,
                      loading=READ)
-    whole = resumed_pass(loader, 24, (2, 3, 4, 6))
+    whole = resumed_pass(loader, 24, (2, 3, 4, 6), phase_batch)
     by_phase: tuple[list[int], list[int]] = ([], [])
     for ids, phase in whole:
         by_phase[phase.index].extend(row for row in ids if row // 1000 in (1, 4))
@@ -207,7 +197,7 @@ def test_three_phases_sharing_a_corpus_through_a_short_shuffled_middle_train_eac
     last = mix([SHARED, member(3, endless=True)], weights=(0.25, 0.75)).batch(tokens=64)
     loader = compile(phases(DataPhase(first, Steps(3)), DataPhase(middle, Steps(4)), DataPhase(last)),
                      read="indexed", loading=READ)
-    whole = resumed_pass(loader, 24, (3, 4, 5))
+    whole = resumed_pass(loader, 24, (3, 4, 5), phase_batch)
     passed = first_pass(whole, len(KEPT))
     trained = [row for ids, _ in passed for row in ids if row // 1000 == 1]
     assert {phase.index for _, phase in passed} == {0, 1, 2}
@@ -240,7 +230,7 @@ def test_phases_that_read_a_corpus_alone_continue_it_across_their_boundary(read_
     alone = phases(DataPhase(SHARED.repeat().batch(tokens=128), Steps(3)),
                    DataPhase(SHARED.repeat().batch(tokens=64)))
     loader = compile(alone, read=read_as, loading=READ)
-    whole = resumed_pass(loader, 24, (2, 3, 4, 6))
+    whole = resumed_pass(loader, 24, (2, 3, 4, 6), phase_batch)
     first, second = shared_ids(first_pass(whole, len(KEPT)))
     assert first and second
     assert first + second == KEPT[:len(first) + len(second)]
