@@ -19,7 +19,6 @@ from dew.nn import programs
 from dew.nn.kernels.templates import outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
-
 _REGISTERING = threading.Lock()
 
 
