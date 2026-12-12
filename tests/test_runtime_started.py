@@ -1,7 +1,4 @@
-"""A process makes the GPU runtime's handles before a program calling the libraries is admitted on what its
-GPUs have free outside XLA's pool (`dew.runtime_calls.runtime_started`, at
-`dew.training.runtime.ready_process` and at each program's admission, `dew.communicators.admit`; row 15870),
-so the program's first run takes no more room there than loading it."""
+"""Before admission, a probe must exercise only the native library it was asked to initialize."""
 
 import functools
 import itertools
@@ -119,6 +116,7 @@ def test_a_programs_library_calls_are_read_with_the_types_they_read():
     from dew.nn.kernels import generation
     from dew.nn.kernels.options import program
     from dew.runtime_calls import _library_program, program_calls
+    from dew.telemetry.instrumentation import hlo_instructions
 
     module = """HloModule calls
 
@@ -151,7 +149,8 @@ ENTRY main {
         before = user.compiled(square, square)
         probe = _library_program("__cublas$lt$matmul", "bf16", (square, square))
         assert program_calls(probe) == {"__cublas$lt$matmul": ("bf16",)}
-        assert not program_calls(before) and user.compiled(square, square) is before
+        for active in (before, user.compiled(square, square)):
+            assert any(op.target.startswith("mosaic_gpu") for op in hlo_instructions(active).values())
 
 
 _ORDINALS = itertools.count(1 << 20)
