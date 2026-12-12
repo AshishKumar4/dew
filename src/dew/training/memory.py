@@ -1028,16 +1028,14 @@ class LiveProfile:
 
     @staticmethod
     def of(intervals: Sequence[LiveInterval], rows: frozenset[tuple[int, int]]) -> LiveProfile | None:
-        """The profile of a compile's `intervals` (`dew.training.live_buffers.live_intervals`), `rows` the
-        (argument, axis) pairs of the batch's rows: its buffers not an argument's over the whole module's
-        simulation, each a residual where the forward made it and a backward reads it (`LiveInterval.uses`: a
-        replayed forward's value its own pullback reads after an earlier backward's among them), every read of
-        it placed in the trace; a value read where no position is stated stays charged whole. None where no
-        interval is of a whole module's simulation (a CPU states none), or where they lie on more than one
-        timeline (`LiveInterval.timeline`): heaps XLA simulates apart, whose positions no common clock orders,
-        so no peak of them together is read."""
+        """Build a profile only if the whole execution shares one clock. A set of independently
+        scheduled heaps cannot establish the incremental peak of a gathered loop."""
         whole = [interval for interval in intervals if interval.whole and interval.kind != "parameter"]
-        if not whole or len({interval.timeline for interval in whole}) > 1:
+        timelines = {interval.timeline for interval in whole}
+        if len(timelines) != 1:
+            _log.info("no joint memory schedule: %d intervals, %d non-argument module intervals, "
+                      "%d independent timelines, %d allocations", len(intervals), len(whole),
+                      len(timelines), len({interval.allocation for interval in intervals}))
             return None
         backward = min((interval.start for interval in whole if backward_made(interval.op_name)),
                        default=None)

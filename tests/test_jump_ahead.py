@@ -149,9 +149,12 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
                 for leaf in jax.tree.leaves(shapes["params"][name]))
     room = ROOMY - sharded["headroom"] + block // 8
     snug, kept = reducing(*looped_decoder(room))
+    roomy.keep()
+    warm, stated = reducing(*looped_decoder(ROOMY))
+    assert read(record(warm.compiled.plan, "plan")) == [(True, True)]
     resume, text = looped_decoder(ROOMY)
     resume._compiler.resume_rung(roomy.planned.rung)
-    continued, stated = reducing(resume, text)
+    continued, resumed = reducing(resume, text)
     assert continued.probes()[0][0].get("loop_gathered")
     # A later gathered sibling must not supply headroom to the sharded plan.
     small = record(snug.compiled.plan, "plan")
@@ -159,7 +162,7 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
     replay = dataclasses.replace(snug.compiled, plan={**small, "probes": [*small["probes"], *probes]})
     assert snug._replace(compiled=replay).probes()[1] == 1
     _, explicit = reducing(*looped_decoder(ROOMY, gathered=True))
-    assert chosen == stated == explicit < kept, (chosen, stated, explicit, kept)
+    assert chosen == stated == resumed == explicit < kept, (chosen, stated, resumed, explicit, kept)
 
 
 def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy(
@@ -221,10 +224,7 @@ def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gathe
 
 def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it(
         tmp_path, monkeypatch):
-    """The looped decoder on H100s holding what its step needs recomputing as `minimal` states and half its
-    block's gathered copy beside it: its start misses, and its second compile is the place its schedule
-    reads as fitting, read gathered, as what that place clears the start's shortfall by holds the copy on
-    every process; it fits, the gathered jump its plan (row 15418: within the search's two compiles)."""
+    """A tight initial miss still fits the gathered candidate on its next compile."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     sharded, gathered = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"]))["probes"]
     room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
