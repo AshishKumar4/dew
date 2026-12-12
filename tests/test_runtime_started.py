@@ -1,8 +1,6 @@
-"""A process makes the GPU runtime's handles before a program calling the libraries is admitted on what its
-GPUs have free outside XLA's pool (`dew.runtime_calls.runtime_started`, at
-`dew.training.runtime.ready_process` and at each program's admission, `dew.communicators.admit`; row 15870),
-so the program's first run takes no more room there than loading it."""
+"""Before admission, a probe must exercise only the native library it was asked to initialize."""
 
+import functools
 import itertools
 import json
 import subprocess
@@ -29,18 +27,23 @@ rows = jax.device_put(jnp.ones((384, 640), jnp.bfloat16), device)
 wide = jax.device_put(jnp.ones((384, 640), jnp.float32), device)
 image = jax.device_put(jnp.ones((2, 4, 24, 24), jnp.float32), device)
 kernel = jax.device_put(jnp.ones((4, 4, 5, 5), jnp.float32), device)
-compiled = [program(lambda rows: rows @ rows.T, step={"xla_gpu_enable_triton_gemm": False,
-                                                      "xla_gpu_enable_cublaslt": True}).compiled(rows),
-            program(lambda rows: rows.T @ rows, step={"xla_gpu_enable_triton_gemm": False,
-                                                      "xla_gpu_enable_cublaslt": False}).compiled(rows),
-            program(lambda wide: wide.T @ wide, step={"xla_gpu_enable_triton_gemm": False,
-                                                      "xla_gpu_enable_cublaslt": False}).compiled(wide),
-            program(lambda image, kernel: jax.lax.conv(image, kernel, (1, 1), "SAME")).compiled(
-                image, kernel)]
-from dew.telemetry.hlo import instructions
-targets = {instruction.custom_call_target for each in compiled
-           for module in each.runtime_executable().hlo_modules() for instruction in instructions(module)}
-calls = sorted(targets & {"__cublas$gemm", "__cublas$lt$matmul", "__cudnn$conv"})
+from dew import communicators
+from dew.communicators import Needs, Sizing
+gpu = communicators.ordinal(device)
+roomy = Needs(collective={}, exchanged={}, permuted={}, connections={}, runtime={gpu: 0}, seconds=1.0)
+communicators.hold(Sizing(roomy, 0.95, 0.9, {gpu: 0}, {gpu: 1 << 40}))
+def build(fn, *args, lt=True):
+    return jax.jit(fn).lower(*args).compile(
+        {"xla_gpu_enable_triton_gemm": False, "xla_gpu_enable_cublaslt": lt})
+
+compiled = [build(lambda rows: rows @ rows.T, rows),
+            build(lambda rows: rows.T @ rows, rows, lt=False),
+            build(lambda wide: wide.T @ wide, wide, lt=False),
+            program(lambda x, w: jax.lax.conv(x, w, (1, 1), "SAME")).compiled(image, kernel)]
+for executable in compiled:
+    communicators.admit(executable)
+from dew.runtime_calls import program_calls
+calls = sorted({name for executable in compiled for name in program_calls(executable)})
 before = gpu_free_bytes(device.local_hardware_id)
 jax.block_until_ready([compiled[0](rows), compiled[1](rows), compiled[2](wide), compiled[3](image, kernel)])
 print(json.dumps({"calls": calls, "before": before, "after": gpu_free_bytes(device.local_hardware_id)}))
@@ -49,14 +52,8 @@ print(json.dumps({"calls": calls, "before": before, "after": gpu_free_bytes(devi
 
 @pytest.mark.gpu(reason="the runtime's handles are a GPU's")
 def test_a_programs_first_library_call_takes_no_more_room_than_loading_it():
-    """In a process readied under a trace, whose arrays are tracers and which makes no handle there, programs
-    of bfloat16 products with cuBLASLt on and off, of a float32 one with it off and of a convolution,
-    admitted as Dew compiles them, calling cuBLASLt and cuDNN (and cuBLAS, where the GPU's XLA lowers a
-    product to it), first run in no more bytes outside XLA's pool than a program's load is charged before
-    any first run measured one (`dew.communicators.PROGRAM_FLOOR`, four programs here): their admissions,
-    each probing a call in its own program's types (`program_calls`), made the handles and their
-    workspaces, which the reading of free memory before the runs then counts (row 15870: a step's first run
-    made cuBLASLt's handle past the check that admitted it, and failed)."""
+    """On a sized runtime, probe all actual library families before reading free bytes.
+    The first dispatch of the real programs should then need only their charged load."""
     from dew.communicators import PROGRAM_FLOOR
 
     ran = subprocess.run([sys.executable, "-c", FIRST_RUN], capture_output=True, text=True, check=True)
@@ -107,11 +104,7 @@ print(json.dumps({"unmade": {str(gpu): sorted(calls) for gpu, calls in unmade.it
 
 @pytest.mark.gpu(reason="the runtime's handles are a GPU's")
 def test_a_program_calling_a_library_its_runtime_could_not_make_ahead_is_refused():
-    """A process whose probe for cuBLASLt lowers to no library call cannot make cuBLASLt's handle ahead: it
-    says so (`runtime_started` returns the call unmade), and a program calling cuBLASLt is refused at an
-    admission holding a sizing (`RuntimeUnmade`) rather than admitted on room it reads before its first run
-    makes the handle, so a missed probe never fails open (row 15870); a process holding none, whose
-    admission reads no room, admits it, so a run sized by nothing is never refused there."""
+    """Never rely on an unverified probe when admitting against a measured budget."""
     ran = subprocess.run([sys.executable, "-c", REFUSED], capture_output=True, text=True, check=True)
     read = json.loads(ran.stdout.strip().splitlines()[-1])
     unmade = {str(read["device"]): ["__cublas$lt$matmul"]}
@@ -119,14 +112,11 @@ def test_a_program_calling_a_library_its_runtime_could_not_make_ahead_is_refused
 
 
 def test_a_programs_library_calls_are_read_with_the_types_they_read():
-    """A program's library calls (`program_calls`), read off its module's instructions as XLA holds them: each
-    target's handle (`runtime_call`: a cuBLASLt call's every variant, an FP8 product's among them, a cuDNN
-    convolution's, a triangular solve's cuBLAS's), with the element types its calls read in the order they
-    first appear (each call's first
-    operand's), the types a probe of the call is tried in first: a float32 product's cuBLAS call is probed
-    in float32, whatever product the GPU's XLA lowers a bfloat16 one to (a bfloat16 probe can leave
-    cuBLAS's handle unmade where a float32 program calls it); a kernel's own call none."""
-    from dew.runtime_calls import program_calls
+    """Read the actual library targets and operand types, including variant spellings."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.options import program
+    from dew.runtime_calls import _library_program, program_calls
+    from dew.telemetry.instrumentation import hlo_instructions
 
     module = """HloModule calls
 
@@ -149,6 +139,19 @@ ENTRY main {
     assert program_calls(module) == {"__cublas$gemm": ("f32", "f64"),
                                      "__cublas$lt$matmul": ("bf16", "f8e4m3fn"), "__cudnn$conv": ("f32",)}
 
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103"), ("data",))
+    square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16,
+                                 sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+    product = functools.partial(jax.numpy.matmul, preferred_element_type=None)
+    options = {"xla_gpu_enable_triton_gemm": False, "xla_gpu_enable_cublaslt": True}
+    with generation.assumed("sm103"), jax.set_mesh(mesh), generation.chosen(grouped_matmul="mosaic"):
+        user = program(product, step=options)
+        before = user.compiled(square, square)
+        probe = _library_program("__cublas$lt$matmul", "bf16", (square, square))
+        assert program_calls(probe) == {"__cublas$lt$matmul": ("bf16",)}
+        for active in (before, user.compiled(square, square)):
+            assert any(op.target.startswith("mosaic_gpu") for op in hlo_instructions(active).values())
+
 
 _ORDINALS = itertools.count(1 << 20)
 """GPU ordinals, and device ids, no device of the process has: one a call of `_probed`, so neither the
@@ -157,12 +160,7 @@ process's admission ledger nor its record of the handles made holds anything of 
 
 def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul",
             ) -> tuple[dict, list[str], list[int], int]:
-    """`runtime_started` on a GPU of this process whose handles none were made, asked for `call`'s under its
-    caller's mesh (a scoring server's), each probe a program of the element type whose module calls each of
-    `lowered[element]` (no library where none), compiled outside that mesh as one GPU's, and admitted as
-    Dew's compile point admits a program on a GPU (`Resident.admit`) into the process's ledger: the calls it
-    left unmade, the element types whose probes ran, the load every other program admitted and not run
-    charged each probe's admission on its GPU, and what one after them all is charged there."""
+    """Record which probes executed outside the caller's mesh, and what each left charged."""
     from dew import communicators
     from dew.communicators import Collectives, Loaded, Needs
     from dew.runtime_calls import runtime_started
@@ -214,10 +212,7 @@ def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul
     ("__cublas$lt$matmul", {"bf16": (), "f32": ("__cublas$lt$matmul",)})],
     ids=["another", "beside", "none"])
 def test_a_probe_calling_any_library_but_the_one_asked_alone_is_never_run(call, lowered):
-    """A probe for a handle whose bfloat16 program XLA lowered to another library's call (cuBLASLt's to
-    cuBLAS's) or to another's beside it (cuBLAS's product beside a triangular solve, row 15997) never runs, so
-    it makes no handle no program asked for; the float32 one, which calls the one asked alone, runs and makes
-    its handle (`runtime_started` reads each probe's calls before it runs it)."""
+    """A mixed, empty or wrong-family probe must never run."""
     unmade, runs, charged, after = _probed(lowered, call)
     assert (unmade, runs) == ({}, ["f32"])
     # Each probe releases its charge before the next program's admission, including a probe never run.

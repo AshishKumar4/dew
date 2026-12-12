@@ -3,6 +3,7 @@
 import collections
 import contextlib
 import dataclasses
+import itertools
 from dataclasses import dataclass
 
 import grain.python as grain
@@ -305,6 +306,13 @@ def test_a_nested_records_numbers_stack_beside_its_opaque_messages():
     assert batch["meta"]["id"].tolist() == [0, 1, 2] and batch["meta"]["lang"].tolist() == ["en"] * 3
     assert batch["meta"]["messages"] == [row["meta"]["messages"] for row in rows]
 
+    # A numeric column crossing a loading-worker boundary is written in place. Its first row's
+    # storage cannot narrow later rows, even when no single signed dtype covers the input types.
+    ids = np.full(8192, 2**63 + 7, np.uint64)
+    values = record_batch([{"ids": ids}, {"ids": np.ones(ids.shape, np.int32)}], shared=True)["ids"]
+    values.unlink_on_del()
+    assert int(values[0, -1]) == 2**63 + 7 and int(values[1, -1]) == 1
+
 
 def test_a_token_holdouts_spans_are_resolved_by_one_scan_of_its_order():
     """A token holdout's spans are resolved once, by one scan of the order before it, which the plan's
@@ -392,6 +400,12 @@ def group_firsts(columns: dict[str, list]) -> dict[str, list]:
     return {"group": [columns["i"][0]] * len(columns["i"])}
 
 
+def group_rows(loader, partition=None):
+    with contextlib.closing(loader.train(partition or DataPartition())) as reader:
+        return [(int(i), int(group)) for batch in itertools.islice(reader, 12)
+                for i, group in zip(np.ravel(batch["i"]), np.ravel(batch["group"]), strict=True)]
+
+
 @pytest.mark.parametrize("read", ["indexed", "memory"])
 def test_a_batched_map_that_keeps_its_rows_groups_the_order_whatever_reads_it(read):
     """A batched map that keeps its rows groups the order's own consecutive records, so its rows are the
@@ -400,23 +414,12 @@ def test_a_batched_map_that_keeps_its_rows_groups_the_order_whatever_reads_it(re
     was cut per share)."""
     chain = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4).batch(2)
 
-    def read_by(partition: DataPartition) -> list[tuple[int, int]]:
-        data = compile(chain, read=read, loading=READ)
-        assert data.plan is not None and data.plan.lowering == "global"
-        with contextlib.closing(data.train(partition)) as reader:
-            # An epoch's twelve steps, each share's part of each step's two rows.
-            batches = [next(reader) for _ in range(24 // 2)]
-        ids = [int(i) for batch in batches for i in np.asarray(batch["i"]).ravel()]
-        groups = [int(group) for batch in batches for group in np.asarray(batch["group"]).ravel()]
-        assert len(ids) == len(groups) == 24 // partition.count, (len(ids), np.shape(batches[0]["i"]))
-        return list(zip(ids, groups, strict=True))
-
-    whole = read_by(DataPartition())
-    grouped = whole == [(index, index // 4 * 4) for index in range(24)]
-    assert grouped, (len(whole), [pair for pair in whole if pair[1] != pair[0] // 4 * 4][:4])
-    shares = sorted(read_by(DataPartition(0, 2)) + read_by(DataPartition(1, 2)))
-    alike = shares == whole
-    assert alike, (len(shares), [pair for pair in shares if pair not in whole][:4])
+    loader = compile(chain, read=read, loading=READ)
+    assert loader.plan is not None and loader.plan.lowering == "global"
+    whole = group_rows(loader)
+    assert whole == [(index, index // 4 * 4) for index in range(24)]
+    parts = [group_rows(loader, DataPartition(rank, 2)) for rank in range(2)]
+    assert all(len(part) == 12 for part in parts) and sorted(parts[0] + parts[1]) == whole
 
 
 @pytest.mark.parametrize("workers", [1, 2])
@@ -427,17 +430,9 @@ def test_a_batched_map_that_keeps_its_rows_reads_alike_through_a_worker_process(
     the groups' lock and cached futures failed to pickle before the first batch)."""
     chain = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4).batch(2)
 
-    def read_with(loading: Loading) -> list[tuple[int, int]]:
-        reader = compile(chain, read="indexed", loading=loading).train(DataPartition())
-        try:
-            batches = [next(reader) for _ in range(24 // 2)]
-        finally:
-            reader.close()
-        return [(int(i), int(group)) for batch in batches
-                for i, group in zip(np.asarray(batch["i"]).ravel(), np.asarray(batch["group"]).ravel(),
-                                    strict=True)]
-
-    assert read_with(Loading(workers=workers, threads=1, read_buffer=1)) == read_with(READ)
+    threaded = compile(chain, read="indexed", loading=READ)
+    worker = compile(chain, read="indexed", loading=Loading(workers=workers, threads=1, read_buffer=1))
+    assert group_rows(worker) == group_rows(threaded)
 
 
 GROUPS_MADE: list[int] = []
@@ -460,11 +455,7 @@ def test_a_batched_map_that_keeps_its_rows_makes_each_group_once_however_its_row
     def read(chain) -> list[tuple[int, int]]:
         GROUPS_MADE.clear()
         data = compile(chain, read="indexed", loading=dataclasses.replace(READ, threads=threads))
-        with contextlib.closing(data.train(DataPartition())) as reader:
-            batches = [next(reader) for _ in range(24 // 2)]
-        return [(int(i), int(group)) for batch in batches
-                for i, group in zip(np.asarray(batch["i"]).ravel(), np.asarray(batch["group"]).ravel(),
-                                    strict=True)]
+        return group_rows(data)
 
     grouped = Memory(rows("a", 24)).map(counted_group_firsts, batched=True, batch_size=4)
     ordered = read(grouped.batch(2))
@@ -492,15 +483,7 @@ def test_a_batched_map_that_keeps_its_rows_groups_alike_at_any_share_count_under
     records, and a global one was refused)."""
     chain = Memory(rows("a", 24)).map(group_firsts, batched=True, batch_size=4).shuffle(seed=1, window=window)
 
-    def read_by(partition: DataPartition) -> list[tuple[int, int]]:
-        data = compile(chain.batch(2), read=read, loading=READ)
-        with contextlib.closing(data.train(partition)) as reader:
-            batches = [next(reader) for _ in range(24 // 2)]
-        return [(int(i), int(group)) for batch in batches
-                for i, group in zip(np.asarray(batch["i"]).ravel(), np.asarray(batch["group"]).ravel(),
-                                    strict=True)]
-
-    whole = read_by(DataPartition())
-    assert sorted(whole) == [(index, index // 4 * 4) for index in range(24)], whole
-    shares = read_by(DataPartition(0, 2)) + read_by(DataPartition(1, 2))
-    assert sorted(shares) == sorted(whole), shares
+    loader = compile(chain.batch(2), read=read, loading=READ)
+    whole = sorted(group_rows(loader))
+    assert whole == [(index, index // 4 * 4) for index in range(24)]
+    assert sorted(group_rows(loader, DataPartition(0, 2)) + group_rows(loader, DataPartition(1, 2))) == whole

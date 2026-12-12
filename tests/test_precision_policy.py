@@ -1102,9 +1102,7 @@ def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
 
 
 def test_a_correctly_rounded_division_of_subnormal_operands_is_their_values_quotient():
-    """A subnormal operand divides as its value, which XLA's division on a flushing CPU reads as zero:
-    `2^-149 / 2^-126` is `2^-23` and `2^-126 / 2^-149` is `2^23`, `3 * 2^-149 / 2^-148` is `1.5`, bit for bit,
-    where the division gave 0, an infinity and 0 (row 13163)."""
+    """Exact powers of two expose a flushed operand on either side of the quotient."""
     from dew.nn.precision import correctly_rounded_divide
 
     numerator = np.float32([2.0 ** -149, 2.0 ** -126, 3 * 2.0 ** -149])
@@ -1122,10 +1120,7 @@ def test_a_correctly_rounded_division_of_subnormal_operands_is_their_values_quot
         "its-quotient-overflows-under-a-subnormal-seed", "its-quotient-underflows-under-a-large-seed"])
 def test_a_correctly_rounded_divisions_denominator_derivative_is_finite_where_its_value_is(
         numerator, denominator, tangent, cotangent, moved, pulled):
-    """The derivative of `n / d` in `d`, `-t n / d^2`, where `(n / d) / d` overflows: a tangent and a
-    cotangent are moved and pulled back to their exact values, `-2^80` (`2^20 / 2^-60` under `2^-60`) and,
-    for `2^-149 / 2^-140`, `-2^119` under `2^-12` and `-2^-14` under `2^-145`, where `t / d` overflowed one
-    way and `t q` flushed the other (row 13163)."""
+    """Carry the seed through the denominator even when an intermediate overflows or flushes."""
     from dew.nn.precision import divided
 
     numerator, denominator = np.float32(numerator), np.float32(denominator)
@@ -1136,11 +1131,7 @@ def test_a_correctly_rounded_divisions_denominator_derivative_is_finite_where_it
 
 
 def test_a_balanced_denominator_derivative_keeps_its_mixed_derivatives():
-    """`2^-100 / d` at `d = 2^30` under a denominator seed `2^100`, whose tangent `-2^-60` the balanced order
-    computes (PyTorch's coefficient `2^-160` flushes): its derivative in the numerator is `-2^40`, bit for
-    bit, forward over forward and reverse over forward, jitted, as PyTorch's order differentiates it through
-    its normal `2^-30` and `2^-60`, where the balanced order held its operands constant and gave 0 (row
-    13261)."""
+    """Both differentiation orders must retain the numerator dependence after rebalancing."""
     from dew.nn.precision import divided
 
     fixed, denominator = np.float32(2.0 ** 100), np.float32(2.0 ** 30)
@@ -1155,8 +1146,7 @@ def test_a_balanced_denominator_derivative_keeps_its_mixed_derivatives():
 
 
 def test_a_correctly_rounded_divisions_denominator_derivative_of_a_special_is_ieees():
-    """`0 / 0`'s tangent in its denominator is IEEE's NaN, both ways, not a finite value of the operands' bits
-    (row 13163's review)."""
+    """An indeterminate quotient keeps its IEEE derivative in both modes."""
     from dew.nn.precision import divided
 
     zero = np.float32(0)
@@ -1164,9 +1154,27 @@ def test_a_correctly_rounded_divisions_denominator_derivative_of_a_special_is_ie
     assert np.isnan(float(jax.vjp(lambda d: divided(zero, d), zero)[1](np.float32(1))[0]))
 
 
+def test_two_scales_preserve_normal_results_and_the_chosen_gradient():
+    from dew.nn.precision import twice_scaled
+
+    tiny = np.finfo(np.float32).tiny
+    left = (1 + 2.0 ** -9) * tiny
+    peak, small = 2.0 ** 100, 33 / 32768
+    product, first, second = np.array([
+        (small, left, peak), (-small, peak, left), (small, tiny * (85 / 84), peak),
+        (-0.0, peak, -left), (2.0 ** 120, peak, 1 / peak), (3.5, 1.25, -2.0),
+        (peak, -0.0, peak),
+    ], np.float32).T
+    value, reverse = jax.vjp(jax.jit(twice_scaled), product, first, second)
+    expected = (product.astype(np.float64) * first * second).astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(value).view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(reverse(jnp.ones_like(value))[0], first * second)
+    for grad in reverse(jnp.zeros_like(value)):
+        np.testing.assert_array_equal(grad, np.zeros_like(product))
+
+
 def test_a_correctly_rounded_divisions_zero_seed_is_zero_beside_an_overflowing_coefficient():
-    """Differentiating only the second of `[2^20, 1] / [2^-60, 1]` leaves the first denominator's gradient
-    zero, not the NaN of `0` times an infinite `(n / d) / d` (row 13163's review)."""
+    """An overflowing coefficient on an unchosen entry must receive zero gradient."""
     from dew.nn.precision import divided
 
     gradient = jax.grad(lambda d: divided(np.float32([2.0 ** 20, 1]), d)[1])(np.float32([2.0 ** -60, 1]))
@@ -1174,10 +1182,7 @@ def test_a_correctly_rounded_divisions_zero_seed_is_zero_beside_an_overflowing_c
 
 
 def test_a_correctly_rounded_divisions_denominator_derivative_keeps_its_derivative_in_the_numerator():
-    """`n / 16` at `n = 2^-126`, its quotient subnormal and its tangent in the denominator under `2^40`
-    normal (`2^-94`): that tangent's derivative in the numerator is `-2^40 / 16^2 = -2^32`, bit for bit,
-    forward over forward and reverse over forward, as PyTorch's order differentiates it, where the
-    balanced order, holding its operands constant, gave 0 (row 13247)."""
+    """A subnormal quotient can still have normal first and mixed derivatives."""
     from dew.nn.precision import divided
 
     fixed, denominator = np.float32(2.0 ** 40), np.float32(16)
@@ -1207,12 +1212,7 @@ def test_a_correctly_rounded_divisions_denominator_derivative_keeps_its_derivati
 
 
 def test_a_correctly_rounded_divisions_denominator_derivative_holds_its_second_order_across_the_range():
-    """`2^-128 / d`'s tangent in `d` under a seed `2^-149`, `-t n / d^2`, at `d = 2^-128` (`-2^-21`): its
-    derivative in `d`, `2 t n / d^3`, is `2^108` forward over forward and pulls a cotangent `2^-135` back to
-    `2^-27` reverse over forward, bit for bit, jitted, where the quotient's own tangent `-2^128` overflowed
-    before the seed brought it back (row 13232's (a) and (b)); and `2^-149 / d`'s tangent under `2^-149` at
-    `d = 2^-149`, moved along `(2, 1)` in its numerator and denominator, is zero, its terms `-2^150` and
-    `2^150` landed in one sum where each overflowed apart (its (c))."""
+    """Check the second derivative when the balanced first derivative is the only finite order."""
     from dew.nn.precision import divided
 
     seed = np.float32(2.0 ** -149)
@@ -1234,10 +1234,7 @@ def test_a_correctly_rounded_divisions_denominator_derivative_holds_its_second_o
 
 
 def test_a_balanced_denominator_derivative_rounds_once_at_the_largest():
-    """`n / d`'s tangent in `d`, `-t n / d^2`, at `n = 4 (1.5 - a)` and `d = 1.5 2^-64` under `t = (1.5 + a) /
-    4`, `a = 5 2^-14`, where PyTorch's `(n / d) / d` overflows: `(1 - a^2 / 2.25) 2^128`, below fp32's largest
-    by less than half its ulp, is fp32's largest both ways, rounded once, where the significands' product
-    `2.25 - a^2` rounded to `2.25` before its quotients carried it to the infinity (row 13232's (e))."""
+    """Rounding the coefficient early can take a finite derivative over the overflow threshold."""
     from dew.nn.precision import divided
 
     a = 5 * 2.0 ** -14
@@ -1256,10 +1253,7 @@ def test_a_balanced_denominator_derivative_rounds_once_at_the_largest():
 
 @pytest.mark.parametrize("lowered", [0, 3], ids=["plain", "lowered"])
 def test_a_subnormal_beside_a_special_divides_as_ieee_division(lowered):
-    """A subnormal operand beside a zero, an infinity or a NaN gives IEEE division's result, either order
-    and sign, lowered or not: `-0 / 2^-149` is -0, `2^-149 / -0` is -inf, `-2^-149 / inf` is -0, `inf /
-    -2^-149` is -inf, a NaN's is NaN, where a flushing division read the subnormal as zero, 0 / 0 (row
-    13163's review)."""
+    """A subnormal operand must keep its sign and nonzero value beside an IEEE special."""
     from dew.nn.precision import lowered_divide
 
     tiny = np.float32(2.0 ** -149)

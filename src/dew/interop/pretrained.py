@@ -76,7 +76,6 @@ from dew.interop.routes import (
     WrapperRoute,
     lazy_route,
     media_wrapper,
-    native_config,
     routed_source,
     unread_overrides,
 )
@@ -105,15 +104,7 @@ from dew.nn.numerics import Numerics, numerics_of
 from dew.nn.protocols import MediaWrapper
 from dew.nn.sharding import boxed, current_boxes
 from dew.objectives.base import SavedTask
-from dew.registry import (
-    ModelConfig,
-    from_record,
-    projectors,
-    record_fields,
-    resolve_dtype,
-    towers,
-    trusts_source,
-)
+from dew.registry import ModelConfig, from_record, projectors, record_fields, resolve_dtype, towers
 from dew.sampling.text import Sampling
 
 if TYPE_CHECKING:
@@ -559,13 +550,10 @@ class Pretrained(decoders.ReleaseRecord):
         `subfolder` selects a folder within the resolved snapshot; decision releases
         are assembled from their declared backbone and head components.
 
-        `trust_remote_code=True` lets tier 2 run the repository's own modeling code (its
-        `auto_map`) for a model_type transformers has no class for (`dew.interop.verify`), and a media
-        processor its own processor code (LFM3-VL's), and `save` writes it beside the weights (`code`);
-        the process then trusts the source (`dew.registry.trusts_source`), so a processor reloaded from its
-        record runs that code too (`load_processor`). None, the default, runs it where the process
-        already trusts the source: a task or run loaded with `trust=(name,)` or `--trust name`
-        (`dew.inference.load`, `dew train`). False never runs it.
+        `trust_remote_code=True` allows custom modeling, tokenizer and processor code. Where
+        `tokenizer-compat/` provides a standard tokenizer, it takes precedence without running code.
+        True also grants the source trust on subsequent loads in this process. None, the default,
+        follows the process's grants (`trust=(name,)` or `--trust name`). False never runs it.
 
         Called on a specific kind (`PretrainedDecoder.load`), it refuses a source of
         another kind and names that kind.
@@ -1533,70 +1521,62 @@ def source_processor(directory: Path, config: Mapping[str, object], record: Mapp
                       ) -> Processor | None:
     """Build the host preprocessing a source ships, or None where it ships none.
 
-    Only a media source, a wrapper whose config names towers beside its
-    decoder (`media_wrapper`), reads images or audio, and only through the
-    processor its repo ships; a text decoder takes its tokenizer whatever
-    processor files sit beside it (DiffusionGemma publishes a Gemma 4
-    processor config beside a text-only model), and a tiny multimodal
-    fixture without processor files tokenizes text only.
-
-    `source` records the directory or Hub repository, commit and selected folder
-    the loader resolved, the identity a run records to reload the processor
-    (`load_processor`). A GGUF file's text processor keeps none, since the
-    source alone does not name the file it read. Only the media branch reads media
-    files from its directory and keeps the wrapper's translated `record`, and runs
-    the source's own processor code where the load ran its code
-    (`SourceReference.remote_code`).
+    Prefer a complete standard tokenizer shipped beside custom code. Its files can live
+    below the source, but the media processor and the recorded source stay at the root.
     """
     # A bundle may state its processing in its own config instead (MiMo-V2.6's `processor_config`).
     processor_files = config.get("processor_config") is not None or any(
         (directory / name).exists() for name in ("processor_config.json", "preprocessor_config.json"))
     # A bundle's language model alone (`text_only`) translates to a decoder's record, which reads no media.
     media = media_wrapper(config) and processor_files and "tower" in record
-    if media or (directory / "tokenizer_config.json").exists() or gguf_path is not None:
+    standard = directory / "tokenizer-compat"
+    portable = all((standard / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
+    tokenizer_source = None
+    if portable or (directory / "tokenizer_config.json").is_file() or (media and gguf_path is None):
         from dew.data.text import load_tokenizer
-        # A GGUF repo ships none; the file carries its tokenizer.
-        tokenizer = (gguf.tokenizer(gguf_path) if gguf_path is not None
-                     and not (directory / "tokenizer_config.json").exists()
-                     else load_tokenizer(str(directory), local_files_only=True))
-        if not hosts(tokenizer):
-            raise TypeError(f"the tokenizer in {directory} lacks a host processor operation")
-        return Processor(tokenizer, config, record if media else {}, model.vocab_size,
-                         source=source if media or gguf_path is None else None,
-                         directory=directory if media else None)
-    return None
+
+        tokenizer_source = (replace(source.component(standard.name), remote_code=False)
+                            if portable else source)
+        tokenizer = load_tokenizer(str(standard if portable else directory), local_files_only=True,
+                                   trust_remote_code=tokenizer_source.remote_code)
+    elif gguf_path is not None:
+        tokenizer = gguf.tokenizer(gguf_path)
+    else:
+        return None
+    if not hosts(tokenizer):
+        raise TypeError(f"the tokenizer in {directory} lacks a host processor operation")
+    return Processor(tokenizer, config, record if media else {}, model.vocab_size,
+                     source=source if media or gguf_path is None else None,
+                     directory=directory if media else None, tokenizer_source=tokenizer_source)
 
 
-def load_processor(source: sources.SourceReference, model: nn.Module) -> Processor | None:
-    """Reload the recorded processor from its source, beside `model`.
+def load_processor(source: sources.SourceReference, model: nn.Module, *, run: str | None = None,
+                   files: Mapping[str, str] | None = None) -> Processor | None:
+    """Reload the original processor or its authorized copy without loading model weights."""
+    from dew.data.text import held_copy
 
-    A saved task keeps the source's directory/repository, commit and subfolder
-    as a typed record, not its translated fields. Reading that source's config
-    and translating its wrapper derives a media processor's geometry again
-    without loading the model's weights. A composite's metadata codec selects
-    the native component's config, as it does for the initial load. A record whose
-    load ran the source's own code (`SourceReference.remote_code`) runs it again
-    only where the process trusts the source (`dew.registry.trusts_source`): a record
-    arrives from the Hub, and its flag alone never runs code.
-    """
-    if source.remote_code and not trusts_source(source.name):
-        raise ValueError(f"{source.name}'s processor runs the source's own code, which this process does not "
-                         f"trust: load with trust=({source.name!r},) or --trust {source.name}")
-    directory = source.metadata()
-    if source.remote_code:
-        # The source's own modules beside its files, as its load ran them (`sources.remote_code`).
-        sources.remote_code(source.name, sources.snapshot(source.name, source.revision, weights=False))
+    required = (source.name, source.revision) if source.remote_code else None
+    copied = held_copy(run, files, executable_for=required)
+    if copied is None:
+        root = sources.snapshot(source.name, source.revision, weights=False)
+        if source.remote_code:
+            sources.remote_code(source.name, root)
+    else:
+        root = Path(copied)
+    directory = source.directory(root)
     description = _composite_description(directory)
     component = None if description is None else description.backbone
     if component is None:
         config, _ = _source_config(source.name, directory, source.revision, None)
         # The folders' configs beside it, which its media read (`_with_folders`).
-        config = _with_folders(config, source, sources.snapshot(source.name, source.revision, weights=False))
+        config = _with_folders(config, source if copied is None else replace(
+            source, name=copied, revision=None), root)
     else:
         config = component.config
         directory = directory / component.config_folder
     record = decoders.translate_wrapper_config(config) if media_wrapper(config) else {}
-    return source_processor(directory, config, record, model, source=source)
+    loaded = source_processor(directory, config, record, model, source=source)
+    return replace(loaded, files=files) if copied is not None and loaded is not None else loaded
 
 
 def _pipeline_source(source: sources.SourceReference, root: Path, single_file: str | None,
@@ -2110,7 +2090,7 @@ def _load_composite_source(source: sources.SourceReference, root: Path,
     if component is not None:
         pinned = source.component(component.config_folder)
         remote = None if code is None else pinned.directory(code)
-        routed = routed_source(native_config(component.config, overrides), remote=remote, pinned=pinned,
+        routed = routed_source(component.config, remote=remote, pinned=pinned,
                                text_only=False, overrides=overrides, prediction_depths=prediction_depths)
         forwarded = isinstance(routed.route, TorchRoute)
         reads_shared = not forwarded or bool(head_source.weight_file is None and component.tensor_prefix)
@@ -2360,9 +2340,6 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
         config = component.config
         directory = configured.directory(root)
     mamba_ssm = mamba2.is_mamba_ssm(config)
-    config = native_config(config, overrides)
-    # A bundle's folders' configs beside its own, which its media read (`DecoderFamily.wrapper_folders`).
-    config = _with_folders(config, configured, root)
     family = config.get("model_type")
     if routed is None:
         listed = tensors
@@ -2372,7 +2349,8 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
             return None if held is None else held.keys()
 
         routed = routed_source(config, remote=remote, pinned=pinned, text_only=text_only,
-                               overrides=overrides, prediction_depths=prediction_depths, inventory=inventory)
+                               overrides=overrides, prediction_depths=prediction_depths, inventory=inventory,
+                               folders=lambda raw: _with_folders(raw, configured, root))
     config, route, language, released = routed
     if isinstance(route, TorchRoute):
         from dew.interop import torchax_fallback
