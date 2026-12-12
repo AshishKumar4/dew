@@ -283,13 +283,11 @@ def elementwise(function, shape: tuple[int, ...]) -> bool:
     value it derives from the shape (`y / y.shape[-1]`) is a literal of the logical shape in that graph,
     which the tile then reads. A callable that does not trace on an array (TypeError,
     ValueError) is none."""
-    from jax._src.pallas.triton import lowering
-
     try:
         closed = _traced(function, tuple(shape))
     except (TypeError, ValueError):
         return False
-    lowered = set(lowering.triton_lowering_rules)
+    lowered = launches.triton_rules()
 
     def mapped(jaxpr: core.Jaxpr) -> bool:
         # An array it closes over, at any depth, is read by position: a scalar alone is every element's (a
