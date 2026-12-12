@@ -266,7 +266,7 @@ LOOK_CHUNK = 2000
 """Resamples a look's intervals draw at once (`_look_intervals`), bounding their counts' memory."""
 SCALED_SPAN = 700.0
 """The span of a leaf's log squared errors past which a resample's sum is taken by its logs
-(`_resampled_logs`): scaled by its largest, an error 708 below it is a subnormal float64, its digits lost,
+(`_Resampled`): scaled by its largest, an error 708 below it is a subnormal float64, its digits lost,
 and one 745 below it nothing."""
 
 
@@ -274,7 +274,7 @@ def _look_intervals(draws: "_Draws", tails: tuple[float, float]) -> list[tuple[f
     """Each leaf's pooled ratio and its interval over `draws` (`_judged`'s, its `tails` left out), every leaf
     resampled by the same LOOK_RESAMPLES resamples of the seeds, each a count of every seed in it: an arm's
     resampled sum of squared errors is the counts' product with its errors, each leaf's scaled by its largest
-    so float64 holds the sum (`_resampled_logs`), at a look's cost of one product for every leaf. A leaf with
+    so float64 holds the sum (`_Resampled`), at a look's cost of one product for every leaf. A leaf with
     a value not finite has none (NaN), which its rule fails without a ratio (`_judgement`)."""
     mine, theirs = np.asarray(draws.mine, np.float64), np.asarray(draws.theirs, np.float64)
     # An error past float64 (+inf, a value not finite's) or none (NaN) resampled as an exact one, its leaf's
@@ -282,11 +282,14 @@ def _look_intervals(draws: "_Draws", tails: tuple[float, float]) -> list[tuple[f
     unread = np.any(np.isnan(mine) | (mine == np.inf) | np.isnan(theirs) | (theirs == np.inf), axis=0)
     mine, theirs = np.where(unread, -np.inf, mine), np.where(unread, -np.inf, theirs)
     count, rng, ratios = len(mine), np.random.default_rng(0), []
+    # Each arm's errors scaled once for the look, every chunk's product taking them as they are.
+    arms = _Resampled(mine), _Resampled(theirs)
     for start in range(0, LOOK_RESAMPLES, LOOK_CHUNK):
         rows = min(LOOK_CHUNK, LOOK_RESAMPLES - start)
         picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
         counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count).astype(np.float64)
-        ratios.append(_ratio_of_logs(_resampled_logs(counts, mine), _resampled_logs(counts, theirs)))
+        logged = functools.cache(lambda counts=counts: _logs_of(counts))
+        ratios.append(_ratio_of_logs(*(arm.summed(counts, logged) for arm in arms)))
     held = np.concatenate(ratios)
     nothing = (float("nan"), float("nan"), float("nan"))
     return [nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
@@ -294,28 +297,38 @@ def _look_intervals(draws: "_Draws", tails: tuple[float, float]) -> list[tuple[f
             for leaf in range(mine.shape[1])]
 
 
-def _resampled_logs(counts: np.ndarray, logs: np.ndarray) -> np.ndarray:
-    """The log of each resample's sum (rows of `counts`, each seed's count in it) of the squared errors whose
-    logs are `logs` (seed by leaf), -inf where every seed it holds is exact: the counts' product with each
-    leaf's errors scaled by its largest, which float64 holds whole where its errors span less than
-    SCALED_SPAN of a log; a leaf whose errors span more, some scaled into float64's subnormals or past them,
-    summed by its logs (SciPy's log-sum-exp), every resample of it."""
-    from scipy.special import logsumexp
+def _logs_of(counts: np.ndarray) -> np.ndarray:
+    """The counts' logs, -inf for a seed a resample does not hold."""
+    with np.errstate(divide="ignore"):
+        return np.log(counts)
 
-    top = np.max(logs, axis=0)
-    shift = np.where(top > -np.inf, top, 0.0)
-    with np.errstate(under="ignore", divide="ignore"):
-        summed = np.log(counts @ np.exp(logs - shift)) + shift
-    least = np.min(np.where(logs > -np.inf, logs, np.inf), axis=0)
-    wide = np.nonzero(top - least > SCALED_SPAN)[0]
-    if len(wide):
-        # The counts' logs only where a leaf is summed by its logs: they cost more than the product itself
-        # (a look of 2,560 seeds: 37 ms against its 24 ms), every resample chunk of every look.
-        with np.errstate(divide="ignore"):
-            held = np.log(counts)
-        for leaf in wide:
-            summed[:, leaf] = logsumexp(logs[:, leaf] + held, axis=1)
-    return summed
+
+class _Resampled:
+    """An arm's errors, their logs `logs` (seed by leaf), as each resample chunk of a look sums them
+    (`summed`), scaled once a look: each leaf's errors scaled by its largest, which float64 holds whole where
+    they span less than SCALED_SPAN of a log, and the leaves whose errors span more (`wide`), some scaled into
+    float64's subnormals or past them, which are summed by their logs (SciPy's log-sum-exp)."""
+
+    def __init__(self, logs: np.ndarray):
+        top = np.max(logs, axis=0)
+        self.logs, self.shift = logs, np.where(top > -np.inf, top, 0.0)
+        with np.errstate(under="ignore"):
+            self.scaled = np.exp(logs - self.shift)
+        least = np.min(np.where(logs > -np.inf, logs, np.inf), axis=0)
+        self.wide = np.nonzero(top - least > SCALED_SPAN)[0]
+
+    def summed(self, counts: np.ndarray, logged: Callable[[], np.ndarray]) -> np.ndarray:
+        """The log of each resample's sum (rows of `counts`, each seed's count in it) of the arm's squared
+        errors, -inf where every seed it holds is exact: the counts' product with the scaled errors, a wide
+        leaf's by its logs over the counts' logs (`logged`, found once a chunk for every arm that asks: they
+        cost more than the product itself, a look of 2,560 seeds 37 ms against its 24 ms)."""
+        from scipy.special import logsumexp
+
+        with np.errstate(under="ignore", divide="ignore"):
+            summed = np.log(counts @ self.scaled) + self.shift
+        for leaf in self.wide:
+            summed[:, leaf] = logsumexp(self.logs[:, leaf] + logged(), axis=1)
+        return summed
 
 
 def _control_interval(mine: np.ndarray, control: np.ndarray,
