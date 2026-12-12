@@ -34,6 +34,7 @@ def _operand(value) -> Hashable:
     """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
     never to the process's effect objects. Unknown parameters keep a kernel local."""
     from jax._src.named_sharding import UNSPECIFIED
+    from jax._src.pallas import core as pallas
     from jax._src.pallas.mosaic_gpu import core as gpu
     from jax._src.state import types as state
 
@@ -51,6 +52,8 @@ def _operand(value) -> Hashable:
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
         # The owning equation records the operand positions below in canonical order.
         return ()
+    if type(value) is pallas.AbstractRefUnion:
+        return structural((value.refs, value.kind))
     if type(value) in (state.AbstractRef, gpu.WGMMAAbstractAccumulatorRef, gpu.AbstractTMEMRef):
         placement = (value.layout, value.collective) if isinstance(value, gpu.AbstractTMEMRef) else ()
         return structural((value.inner_aval, value.memory_space, value.kind, placement))
