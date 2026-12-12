@@ -101,10 +101,23 @@ def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
 
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     """Compare phase offsets with the first dispatch and with the first result before warming."""
+    from threading import Barrier
+
+    together, first_pass = Barrier(2, timeout=60), iter([True])
+
+    def train():
+        together.wait()
+        yield from Counting()
+
+    def validate():
+        if next(first_pass, False):
+            together.wait()
+        yield from val_batches(3)()
+
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
     tracker = RecordingTracker()
     trainer = make_trainer(objective=Features(), tracker=tracker)
-    trainer.fit(dataset(val=val_batches(3)), steps=3, log_every=1, eval_every=2)
+    trainer.fit(dataset(train=train, val=validate), steps=3, log_every=1, eval_every=2)
     reports = [{name.removeprefix("startup/"): value for name, value in scalars.items()
                 if name.startswith("startup/")} for _, scalars in tracker.scalars]
     first = reports[0]

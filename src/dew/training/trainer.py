@@ -1770,12 +1770,7 @@ class Trainer(Generic[Loss, Effects]):
             run.train = self._prefetched(plan, run, opened, None if ahead is not None else position, ahead)
             run.source = None  # Lifetime transferred to the prefetch worker.
             # The first training read can run during admission and the initial state's lowering.
-            if plan.suites:
-                with run.startup.phase("admit", "checking the validation inputs"):
-                    self._evaluator().admitted(plan)
-            if fresh is not None and fresh.resume is None and self.rollout is None:
-                with run.startup.phase("initialize", "lowering the initial state"):
-                    begun = self._start_compiling(run, fresh)
+            self._overlap_read(plan, run, fresh)
             if self.rollout is None:
                 # Read on the host before the state is placed, and agreed: a process whose read failed
                 # stops its peers before any of them places one. The prefetcher places it at the first step.
@@ -1843,6 +1838,19 @@ class Trainer(Generic[Loss, Effects]):
             batch=plan.dataset.batch, precision=precision, shown=shown,
             averaged=self.objective.ema is not None and not self.objective.ema_is_reference))
         return state, shardings, False
+
+    def _overlap_read(self, plan: FitPlan, run: FitRun, fresh: Start | None) -> None:
+        """Read on the prefetch worker while admitting the suites and lowering the initial state.
+        The worker still waits for the loop to enable placement after validation and planning."""
+        assert run.train is not None
+        if self.rollout is None:
+            agreed("training read", run.train.begin)
+        if plan.suites:
+            with run.startup.phase("admit", "checking the validation inputs"):
+                self._evaluator().admitted(plan)
+        if fresh is not None and fresh.resume is None and self.rollout is None:
+            with run.startup.phase("initialize", "lowering the initial state"):
+                self._start_compiling(run, fresh)
 
     def _compiled_fresh(self, run: FitRun, fresh: Start, placed: Batch) -> Compiling | None:
         """A fresh start's first step compiled over `placed`, its first batch's shapes, at its phase

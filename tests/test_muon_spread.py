@@ -98,13 +98,10 @@ def test_a_two_host_pools_muon_update_moves_no_matrix_between_its_hosts_and_is_o
         spread, unplaced = found["products"]
         assert spread and unplaced, found
         if layout == "layers":
-            # Held alike by each host's replica, iterated within it: no collective spans both hosts, and
-            # each device iterates twice the matrices a spread over all sixteen gives it (28 of 32 lanes
-            # over 8 against over 16).
+            # Each host repeats the same stack, so every device has twice the work.
             assert not found["crossing"] and spread == 2 * unplaced, found
         else:
-            # Split over the replicas (stacks by a direct call, rows by where they lie): spread as no
-            # placement tells, the stacks within each replica, the rows over every device.
+            # Only a matrix whose rows span hosts must cross between them.
             assert spread == unplaced and bool(found["crossing"]) == (layout == "rows"), found
 
 
