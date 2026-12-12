@@ -70,6 +70,8 @@ def token_by_token(x, g, state, starts):
         h = jnp.where(first[:, None], x_t, jnp.exp(g_t) * h + x_t)
         return h, h
 
+    if starts is None:
+        starts = jnp.zeros(x.shape[:2], bool)
     final, out = jax.lax.scan(step, state, (jnp.moveaxis(x, 1, 0), jnp.moveaxis(g, 1, 0), starts.T))
     return jnp.moveaxis(out, 0, 1), final
 

@@ -225,14 +225,18 @@ class Tiles:
     def output_block(self) -> int:
         return self.block_v if self.block_o is None else self.block_o
 
+    def product(self, training: bool) -> "Tiles":
+        """Only the tiles this product runs. Its other product cannot change its launch or price."""
+        if self.forward is None:
+            return self
+        return dataclasses.replace(self, forward=None) if training else self.forward
+
     def at(self, kernels: Collection[str]) -> "Tiles":
-        """What a launch building `kernels` is given of them: all of them but the other launches' producers
-        and residents, its kernels' caps alone at each level (the call's tiles and its forward's), so a
-        producer's raise or a launch's program fewer leaves every other launch given what it was
-        (`template.Mosaic.emitted`, `tuning.lowered_once`)."""
-        return dataclasses.replace(self, producers=self.producers.only(kernels),
-                                   residents=self.residents.only(kernels), keys=self.keys.only(kernels),
-                                   forward=None if self.forward is None else self.forward.at(kernels))
+        """A launch sees only its product and its own limits, so a change to another launch leaves
+        its lowering intact (`template.Mosaic.emitted`, `tuning.lowered_once`)."""
+        tiles = self.product(training=not all(map(ran_alone, kernels)))
+        return dataclasses.replace(tiles, producers=tiles.producers.only(kernels),
+                                   residents=tiles.residents.only(kernels), keys=tiles.keys.only(kernels))
 
 
 def per_key_refusal(dtype, *, rounded: bool) -> str | None:

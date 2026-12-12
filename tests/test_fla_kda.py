@@ -37,12 +37,7 @@ the float64 recurrence (2026-10-21, on armada, where this test runs: a GPU skips
 
 
 @ON_A_GPU
-@pytest.mark.parametrize("key_heads, value_heads, width, columns, length", [
-    (1, 2, 64, 64, 128),    # value heads sharing a key head, two whole chunks
-    (2, 2, 64, 64, 100),    # a length off the chunk grid
-    (1, 1, 32, 96, 70),     # keys narrower than a block, values no whole number of them
-    (1, 1, 128, 128, 64),   # one chunk at the widest fp32 keys
-])
+@pytest.mark.parametrize("key_heads, value_heads, width, columns, length", list(SEEDS))
 def test_the_rule_on_the_port_is_as_exact_as_the_math(key_heads, value_heads, width, columns, length):
     """`fla_rule` with a decay per key dimension, the port as a GPU runs it: padded to the kernels'
     blocks, through every kernel and the custom VJP, its output, final memory and six gradients on

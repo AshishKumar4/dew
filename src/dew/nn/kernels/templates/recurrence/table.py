@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 TURN_LOAD_SCALE = 4.0
 """Power-of-two scale carried out of a turned forked load (`Taking.before`) until each consumer applies its
-decay: scaling by `1 / 4` before rotating keeps the rotated sum and any entry write within fp32 (`<= (sqrt(2)
+decay: scaling by `1 / 4` before rotating keeps two slots and any entry write within fp32 (`<= (2 sqrt(2)
 + 1) / 4 * FLT_MAX`), and multiplying each chunk's decay by `4` restores the exact value without touching
 unturned calls."""
 

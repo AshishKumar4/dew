@@ -28,14 +28,12 @@ infinite state times zero was NaN in the next.
 
 import jax.numpy as jnp
 from jax import lax
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import tuning
-from dew.nn.kernels.templates import mosaic, scan
+from dew.nn.kernels.templates import mosaic
 from dew.nn.kernels.templates.recurrence import conv, walks
 from dew.nn.kernels.templates.recurrence.walks import (
-    TURN,
     Program,
     Walk,
     added,
@@ -72,6 +70,12 @@ def _gate(program: Program, g_ref, token):
     return a, program.first(token, a)
 
 
+def _writes(program, tokens, x_ref, g_ref):
+    xs = [program.channels(x_ref, t) for t in tokens]
+    gates = [_gate(program, g_ref, t) for t in tokens]
+    return zip(tokens, xs, gates, strict=True)
+
+
 def _decayed(decay, a_t, first):
     """A span's decay, `(mantissa, exponent)`, past one more token's `a_t`: the mantissa times it (zero from a
     document's first token on, selected), raised back to `[1, 2)` (`walks.normalised`)."""
@@ -93,9 +97,7 @@ def summaries(x, g, starts, *, shape: Walk):
 
         def body(_, tokens, carried):
             decay, h = carried
-            xs = [program.channels(x_ref, t) for t in tokens]
-            gates = [_gate(program, g_ref, t) for t in tokens]
-            for x_t, (a_t, first) in zip(xs, gates, strict=True):
+            for _, x_t, (a_t, first) in _writes(program, tokens, x_ref, g_ref):
                 decay = _decayed(decay, a_t, first)
                 h = summed_on(h, a_t, x_t, first)
             return decay, h
@@ -120,9 +122,7 @@ def walked(x, g, starts, entering, *, shape: Walk):
         program = Program(shape, starts_ref)
 
         def body(_, tokens, h):
-            xs = [program.channels(x_ref, t) for t in tokens]
-            gates = [_gate(program, g_ref, t) for t in tokens]
-            for t, x_t, (a_t, first) in zip(tokens, xs, gates, strict=True):
+            for t, x_t, (a_t, first) in _writes(program, tokens, x_ref, g_ref):
                 h = cut(first, a_t * h + x_t, x_t)
                 program.stored(out_ref, t, h)
             return h
@@ -170,46 +170,36 @@ def walked_back(x, g, starts, dy, entering, later, *, shape: Walk):
     fp32. A walk forward keeps each turn's entering state in shared memory; the walk back recomputes a
     turn's states from it."""
     operands = (x, g, starts, dy, entering, later)
-    kept = plgpu.SMEM((shape.span // TURN, shape.lanes), jnp.float32)
 
     def entry(*refs):
         given, made = refs_of(refs, operands)
         x_ref, g_ref, starts_ref, dy_ref, entering_ref, later_ref = given
         dx_ref, dg_ref, leaving_ref, kept_ref = made
         program = Program(shape, starts_ref)
-        layout = scan.blocked(shape.lanes)
         zero = jnp.zeros((shape.lanes,), jnp.float32)
 
-        def forward(turn, tokens, h):
-            plgpu.store(kept_ref.at[turn], h, optimized=False)
-            xs = [program.channels(x_ref, t) for t in tokens]
-            gates = [_gate(program, g_ref, t) for t in tokens]
-            for x_t, (a_t, first) in zip(xs, gates, strict=True):
-                h = cut(first, a_t * h + x_t, x_t)
-            return h
+        def inputs(tokens):
+            return _writes(program, tokens, x_ref, g_ref)
 
-        program.turns(forward, program.summary(entering_ref))
+        def advance(_, carry, x_t, gate):
+            a_t, first = gate
+            h, = carry
+            return h, (cut(first, a_t * h + x_t, x_t),)
 
-        def back(turn, tokens, c):
-            xs = [program.channels(x_ref, t) for t in tokens]
-            gates = [_gate(program, g_ref, t) for t in tokens]
-            dys = [program.channels(dy_ref, t) for t in tokens]
-            h, before = plgpu.load(kept_ref.at[turn], layout=layout, optimized=False), []
-            for x_t, (a_t, first) in zip(xs, gates, strict=True):
-                before.append(h)
-                h = cut(first, a_t * h + x_t, x_t)
-            walked = list(zip(tokens, gates, dys, before, strict=True))
-            for t, (a_t, first), dy_t, h_t in reversed(walked):
-                q = dy_t + c
-                program.stored(dx_ref, t, q)
-                program.stored(dg_ref, t, cut(first, (q * h_t) * a_t, zero))
-                c = cut(first, a_t * q, zero)
-            return c
+        def adjoint(c, token, h, dy_t, _, gate):
+            a_t, first = gate
+            q = dy_t + c
+            program.stored(dx_ref, token, q)
+            program.stored(dg_ref, token, cut(first, (q * h) * a_t, zero))
+            return cut(first, a_t * q, zero)
 
-        program.summarised(leaving_ref, program.turns(back, program.summary(later_ref), reverse=True))
+        before = program.replay(kept_ref, (program.summary(entering_ref),), program.summary(later_ref),
+                                dy_ref, inputs, advance, adjoint)
+        program.summarised(leaving_ref, before)
 
     out_type = (per_token(x, x.dtype), per_token(g, g.dtype), per_span(x, shape))
-    return launch(entry, shape, "diagonal_walk_backward", out_type, operands, scratch=(kept,))
+    return launch(entry, shape, "diagonal_walk_backward", out_type, operands,
+                  scratch=(shape.checkpoints(1),))
 
 
 def _composed(first, then):

@@ -1091,45 +1091,32 @@ def chunk_fwd_o(q, k, v, h, g, *, scale: float, g_lo, chunk: int = 64, spans: Se
                    scale=scale, interpret=interpret, wide=wide)
 
 
-def _rule(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool, keep: bool = True,
-          wide: bool = False):
-    return _rule_fwd(q, k, v, g, beta, h0, cu_seqlens, scale, chunk, interpret, keep, wide)[0]
+def bind_port(cumulated, backward):
+    """Bind the scalar and per-key FLA schedules to the same packed prefix and remat policy.
+    Separate the compensated prefix into an integer and a fraction before taking differences.
+    A steep token's rounded prefix otherwise loses the mild decays after it."""
+    def forward(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool,
+                keep: bool = True, wide: bool = False):
+        spans = sequences(q.shape[0], q.shape[1], cu_seqlens, chunk=chunk)
+        prefix = recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans, compensated=True,
+                                      interpret=interpret)
+        prefix = algebra.separated(*checkpoint_name(prefix, Residual.DELTA_DECAY))
+        return cumulated(q, k, v, prefix, beta, h0, spans, scale, chunk, interpret, keep, wide)
 
+    def primal(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool,
+               keep: bool = True, wide: bool = False):
+        return forward(q, k, v, g, beta, h0, cu_seqlens, scale, chunk, interpret, keep, wide)[0]
 
-def _rule_fwd(q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool, keep: bool = True,
-              wide: bool = False):
-    """fla's `chunk_gated_delta_rule_fwd` (fla/ops/gated_delta_rule/chunk.py:33-123): the decay
-    cumulated in base 2, the inverse, `w` and `u`, the memory across chunks, then the output. Saves
-    the cumulated decay and the inverse, as fla does, and where
-    `keep` its memory: `w`, the memory each chunk enters and the corrected values, which fla
-    recomputes in its backward from the initial memory, as the rule does without `keep` (a remat rung
-    recomputing 'delta_memory', `dew.nn.backbones.decoder_block.RematPolicy.recompute`). Each is
-    named for a block's remat policy, which keeps or recomputes it."""
-    return prefixed_fwd(cumulated_fwd, q, k, v, g, beta, h0, cu_seqlens, scale, chunk, interpret, keep, wide)
-
-
-def prefixed_fwd(cumulated, q, k, v, g, beta, h0, cu_seqlens, scale: float, chunk: int, interpret: bool,
-                 keep: bool, wide: bool):
-    """A port's forward from the natural log decay: the sequences `cu_seqlens` describes, the decay
-    cumulated in base 2 within each chunk (`recurrence.cumulated`, compensated: its `(hi, lo)` halves,
-    separated into the prefix's whole part and fraction, `algebra.separated`, whose differences every
-    decay takes exactly), named 'delta_decay' for a block's remat policy, then the port's `cumulated`
-    forward on it (this module's `cumulated_fwd`, or `fla_kda`'s)."""
-    spans = sequences(q.shape[0], q.shape[1], cu_seqlens, chunk=chunk)
-    g = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans, compensated=True,
-                                             interpret=interpret),
-                        Residual.DELTA_DECAY)
-    return cumulated(q, k, v, algebra.separated(*g), beta, h0, spans, scale, chunk, interpret, keep, wide)
+    return derivatives.bind(
+        derivatives.Statement("test_the_delta_rule_ports_hold_their_orders",
+                              law=derivatives.Reverse(forward, backward), nondiff_argnums=(7, 8, 9, 10, 11)),
+        derivatives.Realization(primal, kind=derivative_kinds.KernelGlue()))
 
 
 def cumulated_fwd(q, k, v, g, beta, h0, spans: Sequences, scale: float, chunk: int, interpret: bool,
                   keep: bool = True, wide: bool = False):
-    """`_rule_fwd` from the decay cumulated in base 2 within each chunk (`recurrence.cumulated`), separated
-    into its whole part and fraction `g` (`algebra.separated`), which is all the rest of the rule reads of
-    it: the inverse, `w` and `u`, the memory across chunks, then the output, and what the backward saves.
-    Every decay takes both (`algebra.between`, `algebra.raised`): from the rounded prefix alone a steep
-    token's rounding takes every mild one after it (ledger 2098). The prefix is a value the port rounds and
-    holds, and this the port's arithmetic on it."""
+    """FLA's scalar decay schedule (gated_delta_rule/chunk.py). Save the inverse and optionally the
+    weighted keys, entering states and corrected values for the backward."""
     kernels = {"chunk": chunk, "spans": spans, "interpret": interpret}
     prefix, (g, g_lo) = g, g
     a = checkpoint_name(kkt_solve(k, g, beta, g_lo=g_lo, **kernels), Residual.DELTA_INVERSE)
@@ -1171,16 +1158,13 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
     return dq, dk, dv, dg.astype(jnp.float32), db, dh0, None
 
 
-chunk_gated_delta_rule = derivatives.bind(
-    derivatives.Statement("test_the_delta_rule_ports_hold_their_orders",
-                          law=derivatives.Reverse(_rule_fwd, _rule_bwd), nondiff_argnums=(7, 8, 9, 10, 11)),
-    derivatives.Realization(_rule, kind=derivative_kinds.KernelGlue()))
+chunk_gated_delta_rule = bind_port(cumulated_fwd, _rule_bwd)
 """fla's chunked gated delta rule on the ported kernels: `(o, final)` for `q`, `k` `[B, T, H, K]`
 (normalized as the caller wants them), `v` `[B, T, HV, V]`, the per-token natural log decay `g`
 `[B, T, HV]` fp32, `beta` `[B, T, HV]` and each row's initial memory `h0` `[B, HV, K, V]` fp32, the
 final one each row's. `cu_seqlens` (`[N + 1]` int32 over the `B * T` tokens, fla's varlen) splits the
 rows into sequences, the memory starting from zero at each one a row does not begin with; None runs
 each row as one. `keep` keeps the rule's memory for the backward, which otherwise recomputes it, as
-fla's does (`_rule_fwd`). Its numbers are fla's: bf16 operands store `A`, `w`, `u`, `h` and the
+fla's does. Its numbers are fla's: bf16 operands store `A`, `w`, `u`, `h` and the
 corrected values in bf16, with fp32 accumulation and fp32 decay, the memory fp32 across chunks; the
 output in the values' dtype, or fp32 where `wide`, for an epilogue to read unrounded."""

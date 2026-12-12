@@ -26,7 +26,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.algebra import scaled
 from dew.nn import derivative_kinds, derivatives
@@ -34,7 +33,6 @@ from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import mosaic, outputs, scan
 from dew.nn.kernels.templates.recurrence import walks
 from dew.nn.kernels.templates.recurrence.walks import (
-    TURN,
     Program,
     Walk,
     added,
@@ -121,6 +119,13 @@ def _stepped(program: Program, token, carry: tuple, k, v, w) -> tuple:
     return read, _held(program.inside(token, k), _aged(read, k, v, w), carry)
 
 
+def _pairs(program, tokens, k_ref, v_ref):
+    """Issue a turn's keys and values together before its first serial update."""
+    ks = [program.channels(k_ref, t) for t in tokens]
+    vs = [program.channels(v_ref, t) for t in tokens]
+    return zip(tokens, ks, vs, strict=True)
+
+
 @tuning.lowered_once(("shape",))
 def summaries(k, v, w, starts, *, shape: Walk):
     """Each span's carry from an empty past, `(alpha, alpha scale, beta, eps)` `[B, spans, D]` fp32, its
@@ -133,9 +138,7 @@ def summaries(k, v, w, starts, *, shape: Walk):
         decay = program.parameter(w_ref)
 
         def body(_, tokens, carry):
-            ks = [program.channels(k_ref, t) for t in tokens]
-            vs = [program.channels(v_ref, t) for t in tokens]
-            for t, k_t, v_t in zip(tokens, ks, vs, strict=True):
+            for t, k_t, v_t in _pairs(program, tokens, k_ref, v_ref):
                 (numerator, scale), beta, eps = carry
                 first = program.first(t, k_t)
                 zero = jnp.zeros_like(k_t)
@@ -157,7 +160,7 @@ def summaries(k, v, w, starts, *, shape: Walk):
 @tuning.lowered_once(("shape",))
 def walked(k, v, w, u, starts, alpha, beta, eps, *, shape: Walk):
     """Each token's output from its span's entering carry (`alpha`, `beta`, `eps` `[B, spans, D]` fp32),
-    `[B, T, D]` in `k`'s dtype, and each span's last carry."""
+    `[B, T, D]` in the common dtype of the keys and values, and each span's last carry."""
     operands = (k, v, w, u, starts, alpha, beta, eps)
 
     def entry(*refs):
@@ -166,9 +169,7 @@ def walked(k, v, w, u, starts, alpha, beta, eps, *, shape: Walk):
         decay, bonus = program.parameter(w_ref), program.parameter(u_ref)
 
         def body(_, tokens, carry):
-            ks = [program.channels(k_ref, t) for t in tokens]
-            vs = [program.channels(v_ref, t) for t in tokens]
-            for t, k_t, v_t in zip(tokens, ks, vs, strict=True):
+            for t, k_t, v_t in _pairs(program, tokens, k_ref, v_ref):
                 read, carry = _stepped(program, t, carry, k_t, v_t, decay)
                 program.stored(out_ref, t, _read(read, k_t, v_t, bonus)[0])
             return carry
@@ -177,46 +178,8 @@ def walked(k, v, w, u, starts, alpha, beta, eps, *, shape: Walk):
         for ref, value in zip(last_refs, carry, strict=True):
             program.summarised(ref, value)
 
-    out_type = (per_token(k, k.dtype), *(per_span(k, shape) for _ in range(3)))
+    out_type = (per_token(k, jnp.result_type(k, v)), *(per_span(k, shape) for _ in range(3)))
     return launch(entry, shape, "wkv4_walk", out_type, operands)
-
-
-def _back(program: Program, refs: tuple, shape: Walk, kept_ref, carried, emit):
-    """A span's walk back: the forward recomputed from its entering carry, each turn's carry kept in shared
-    memory (`kept_ref`), then each turn's tokens from its last, each token handed to `emit(t, k, v, dy, read,
-    terms, decay, carried)` (`read` the carry it reads, `terms` `_read`'s), which returns the reverse carry
-    before it."""
-    k_ref, v_ref, w_ref, u_ref, dy_ref, entering = refs
-    decay, bonus = program.parameter(w_ref), program.parameter(u_ref)
-    layout = scan.blocked(shape.lanes)
-
-    def forward(turn, tokens, carry):
-        for slot, value in enumerate(carry):
-            plgpu.store(kept_ref.at[turn, slot], value, optimized=False)
-        ks = [program.channels(k_ref, t) for t in tokens]
-        vs = [program.channels(v_ref, t) for t in tokens]
-        for t, k_t, v_t in zip(tokens, ks, vs, strict=True):
-            carry = _stepped(program, t, carry, k_t, v_t, decay)[1]
-        return carry
-
-    program.turns(forward, tuple(program.summary(ref) for ref in entering))
-
-    def back(turn, tokens, carried):
-        ks = [program.channels(k_ref, t) for t in tokens]
-        vs = [program.channels(v_ref, t) for t in tokens]
-        dys = [program.channels(dy_ref, t) for t in tokens]
-        carry = tuple(plgpu.load(kept_ref.at[turn, slot], layout=layout, optimized=False)
-                      for slot in range(3))
-        reads = []
-        for t, k_t, v_t in zip(tokens, ks, vs, strict=True):
-            read, carry = _stepped(program, t, carry, k_t, v_t, decay)
-            reads.append(read)
-        walked = list(zip(tokens, ks, vs, dys, reads, strict=True))
-        for t, k_t, v_t, dy_t, read in reversed(walked):
-            carried = emit(t, k_t, v_t, dy_t, read, _read(read, k_t, v_t, bonus), decay, carried)
-        return carried
-
-    return program.turns(back, carried, reverse=True)
 
 
 def _token_back(program: Program, t, k_t, v_t, dy_t, read, terms, decay, after):
@@ -240,10 +203,8 @@ def _token_back(program: Program, t, k_t, v_t, dy_t, read, terms, decay, after):
     du = _finite_or(by_present * (v_t - out), lambda: by_present * v_t - by_present * out)
     weighted = by_past * (present / denominator)
     eps_read = _finite_or(weighted * (alpha - v_t * beta), lambda: weighted * alpha - (weighted * v_t) * beta)
-    aged = decay + eps
-    won = _won(k_t, aged)
-    top = jnp.where(won, k_t, aged)
-    kept, added = jnp.exp(aged - top), jnp.exp(k_t - top)
+    won = _won(k_t, decay + eps)
+    kept, added, _ = _weights(eps, k_t, decay)
     # Each share in the reverse mode's grouping (the recurrence's, `rwkv4.recurrent_wkv4`'s), weighted first
     # where that parts past float32's range; the maximum's cotangent net of them, never added and taken back.
     # A share whose step's factor is zero (the past's at a document's first token) is none, selected: an
@@ -275,11 +236,6 @@ def _contracted(factor, g_alpha, alpha, g_beta, beta):
     return (factor * g_alpha) * alpha + (factor * g_beta) * beta
 
 
-def _kept(shape: Walk):
-    """A backward's shared memory: each turn's carry, three values of its channels."""
-    return plgpu.SMEM((shape.span // TURN, 3, shape.lanes), jnp.float32)
-
-
 @tuning.lowered_once(("shape",))
 def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_beta, final_eps, *, shape: Walk):
     """The gradients of `k` and `v` (`[B, T, D]` in their dtype), each span's of `w` and `u` (`[B, spans, D]`
@@ -289,7 +245,7 @@ def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_bet
     back in turn from its last (fla's fused recurrent backward's parallelism), each span's forward recomputed
     from its entering carry. Its spans' maps composed apart from their own, each rounding its own way, a
     walk's cotangent was lost where the forward's frame rounded a decay away and a span's own constant passed
-    float32's range where the walk's did not (ReviewRecurrenceBatch)."""
+    float32's range where the walk's did not."""
     operands = (k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_beta, final_eps)
 
     def entry(*refs):
@@ -301,20 +257,27 @@ def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_bet
 
         def span(i, after):
             program = Program(shape, starts_ref, block=shape.spans - 1 - i)
+            decay, bonus = program.parameter(w_ref), program.parameter(u_ref)
 
-            def emit(t, k_t, v_t, dy_t, read, terms, decay, carried):
+            def inputs(tokens):
+                return _pairs(program, tokens, k_ref, v_ref)
+
+            def advance(t, carry, k_t, v_t):
+                return _stepped(program, t, carry, k_t, v_t, decay)
+
+            def adjoint(carried, t, read, dy_t, k_t, v_t):
                 after, (dw_sum, du_sum) = carried
+                terms = _read(read, k_t, v_t, bonus)
                 before, grads = _token_back(program, t, k_t, v_t, dy_t, read, terms, decay, after)
                 dk, dv, dw, du = grads
                 program.stored(dk_ref, t, dk)
                 program.stored(dv_ref, t, dv)
                 return before, (compensated_add(dw_sum, (dw, zero)), compensated_add(du_sum, (du, zero)))
 
-            given_refs = (k_ref, v_ref, w_ref, u_ref, dy_ref, carries)
-            before, sums = _back(program, given_refs, shape, kept_ref, (after, ((zero, zero), (zero, zero))),
-                                 emit)
-            # Each span's own partial sums, XLA's to sum: a row's summed through would pass float32's range
-            # where its spans' did not (2^127 + 2^127 before -2^127, ReviewRecurrenceBatch).
+            entering = tuple(program.summary(ref) for ref in carries)
+            before, sums = program.replay(kept_ref, entering, (after, ((zero, zero), (zero, zero))),
+                                          dy_ref, inputs, advance, adjoint)
+            # Each span contributes its own partial sums to XLA.
             for ref, (high, low) in zip((dw_ref, du_ref), sums, strict=True):
                 program.summarised(ref, high + low)
             return before
@@ -327,7 +290,8 @@ def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_bet
     once = outputs.output(jnp.float32, outputs.axis(k, 0), 1, outputs.axis(k, 2))
     out_type = (per_token(k, k.dtype), per_token(v, v.dtype), per_span(k, shape), per_span(k, shape),
                 *(once for _ in range(3)))
-    return launch(entry, shape, "wkv4_walk_backward", out_type, operands, scratch=(_kept(shape),), whole=True)
+    return launch(entry, shape, "wkv4_walk_backward", out_type, operands, scratch=(shape.checkpoints(3),),
+                  whole=True)
 
 
 def _spans(shape: Walk, starts, like):
@@ -409,9 +373,9 @@ _scan = derivatives.bind(
 
 def wkv4(w, u, k, v, state, starts, *, family: mosaic.Family, interpret: bool = False):
     """`kernels.rwkv4.wkv4` on the kernels: the decay `w` and bonus `u` `[D]` fp32, keys and values `[B, T,
-    D]` in one dtype (`D` whole warpgroups of channels), the carry entering `state` `[B, 3, D]` fp32,
-    `starts` `[B, T]` packed documents' first tokens or None; `(out [B, T, D] in the keys' dtype, final carry
-    [B, 3, D] fp32)`."""
+    D]` (`D` whole warpgroups of channels), the carry entering `state` `[B, 3, D]` fp32,
+    `starts` `[B, T]` packed documents' first tokens or None. The output takes the common dtype of
+    the keys and values. The final carry is `[B, 3, D]` fp32."""
     rows, length, channels = k.shape
     shape = walk(rows, length, channels, family, interpret)
     flags = None if starts is None else jnp.asarray(starts, jnp.int8)
