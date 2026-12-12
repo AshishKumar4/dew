@@ -23,10 +23,9 @@ from filelock import FileLock
 from dew._builds import dew_cache_dir
 from dew._files import published
 from dew.batch import Batch
-from dew.data.pipeline import Dataset
 
 from ..dataset import Records
-from .base import Read, ShardManifest, _indexed_manifest, preparing, source_record
+from .base import Provider, Read, ShardManifest, _indexed_manifest, preparing, source_record
 
 if TYPE_CHECKING:  # tensorflow_datasets is imported on use, not at import
     from tensorflow_datasets import DecoderTree
@@ -233,7 +232,7 @@ def read_only_builder(path: str, *, name: str | None, config: str | None, versio
 
 
 @dataclasses.dataclass(frozen=True)
-class TFDS(Dataset):
+class TFDS(Provider):
     """A prepared TFDS split, read with TFDS's native ArrayRecord data source."""
 
     name: str
@@ -440,7 +439,7 @@ class TFDS(Dataset):
         if texts:
             # TFDS hands its text features over as utf-8 bytes; a record holds them as text.
             indexed = indexed.map(_Texts(texts))
-        return tuple(indexed[index] for index in range(len(indexed))) if read == "memory" else indexed
+        return self._held_rows(indexed, read)
 
     def manifest(self) -> ShardManifest:
         return _indexed_manifest(self, str(self.builder.data_path), self.shard_rows)
@@ -488,6 +487,3 @@ class TFDS(Dataset):
             "rows": len(self.builder.as_data_source(self.split)),
             "class_names": class_names,
         }
-
-    def lengths(self):
-        return None

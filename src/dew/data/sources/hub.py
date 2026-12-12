@@ -8,13 +8,10 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 
-import numpy as np
-
 from dew._cache import HubAnswer, hub_answer, hub_commit, recorded_hub_answer
 from dew.data.dataset import Records
-from dew.data.pipeline import Dataset
 
-from .base import Read, ShardManifest, Source, preparing
+from .base import Provider, Read, ShardManifest, Source, preparing
 from .files import Files, Format, inferred_format
 from .hf import arrow_rows, class_names
 
@@ -88,7 +85,7 @@ def conversion_layout(paths: Sequence[str]) -> bool:
 
 
 @dataclass(frozen=True)
-class Hub(Dataset):
+class Hub(Provider):
     """A pinned split of a Hub dataset: `name` is its configuration, as
     `datasets.load_dataset(repo, name=)` takes it, and `columns` the fields
     each record keeps (all where None). Read whole or by index from the
@@ -409,6 +406,3 @@ class Hub(Dataset):
             {"rows": splits[self.split].num_examples} if splits is not None and self.split in splits else {}
         )
         return {"class_names": class_names(self.builder.info.features), **rows}
-
-    def lengths(self) -> np.ndarray | None:
-        return None

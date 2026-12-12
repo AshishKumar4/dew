@@ -222,7 +222,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     def reads_pass_counts(self) -> bool:
         """Its loss runs its backbone at a microbatch's count: its option scoring, its exits and its rows'
         own next-token term (`loop_passes_given`)."""
-        return self.refinement is None or not self.refinement.targeted
+        return self.refinement is None or not self.refinement.needs_fixed_count
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads its backbone by (`HeadedModel.states_method`); its head runs no loop."""
@@ -540,9 +540,10 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                       else {"context": self.model.context_condition(self.layout.spans_in_context)})
         self.inputs = InputSpec(sample=Field.indexing("tokens", (self.layout.max_len,), self.model),
                                 conditions=conditions)
-        self.pass_weights = self._passes_weighed(PassWeights.of(pass_weights))
+        score_first = refinement is not None and refinement.target == "endpoints"
+        self.pass_weights = self._passes_weighed(PassWeights.of(pass_weights, score_first=score_first))
         self.exit_entropy = self._exit_weighed(exit_entropy)
-        if refinement is not None and refinement.target == "best":
+        if refinement is not None and refinement.target != "last":
             refinement.require_scores(self._exits(self.model) is not self.model, self.model.backbone.loop)
 
     def program_key(self) -> tuple[ProgramModule, ...]:
@@ -619,14 +620,10 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         otherwise."""
         return self._shared
 
-    def _bounds(self, layout: Layout) -> Bounds:
-        """The most rows, questions and options a window of `layout`'s rows packs (`Layout.bounds`)."""
-        return layout.bounds(self.tokenizer, self.specials, self.context_length, self.segments,
-                             self.context_window)
-
     @functools.cached_property
     def _shared_bounds(self) -> Bounds:
-        return self._bounds(self._shared)
+        return self.layout.bounds(self.tokenizer, self.specials, self.context_length, self.segments,
+                                  self.context_window)
 
     @property
     def bounds(self) -> Bounds:
@@ -694,7 +691,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         owned = owners(rows, documents, scored if inputs.question_rows is None else inputs.question_rows)
         masses = owned_masses(scored, owned, rows if documents is None else rows * documents.shape[1])
         best = (term.best([loss for loss, _ in charged], scored, owned, masses)
-                if term.target == "best" else None)
+                if term.target != "last" else None)
         terms = refinement_terms(query, walks(sown), step, rows=rows, documents=documents, segments=segments,
                                  real=inputs.segments > 0, term=term, model=self.model.backbone, best=best)
         refined = mass_weighted(terms, masses)
@@ -1011,7 +1008,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         if tokenizer not in (None, self.tokenizer):
             raise ValueError("a decision objective lays its rows out with its own tokenizer; "
                              "pass tokenizer= when building it")
-        return self._data(self._shared, self._shared_bounds)
+        return self._data(self.layout, self.bounds)
 
     def _data(self, layout: Layout, bounds: Bounds) -> ObjectiveData:
         """`data` as `layout` lays rows out within `bounds`."""

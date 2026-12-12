@@ -37,10 +37,10 @@ def trained_flops(decoder: CausalTransformer, lengths) -> float:
     """Learned matrices' work, apart from attention's and a state's that no parameter does."""
     return (_layer_flops(decoder, lengths, parameter_flops)
             + _root_flops(decoder, lengths, DepthAttention.depth_parameter_flops)
-            + _message_flops(decoder, lengths, trained=True) + _walked_reads(decoder, lengths))
+            + _message_flops(decoder, lengths, trained=True) + _walked_reads(decoder, lengths, trained=True))
 
 
-def read_flops(model, lengths, evaluations: int, features: int | None = None) -> float:
+def read_flops(model, lengths, evaluations: int, features: int | None = None, *, trained=False) -> float:
     """`evaluations` later evaluations' residual reads (`pass_rules.ResidualReads`) of a looped `model` (a
     decoder, a DiT, a U-Net's middle stage): each layer's scores of its sources against its query, a
     `features`-wide product a source (the model's `emb_features` where None), as a depth read's are counted
@@ -49,8 +49,15 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None) ->
     if loop is None or not isinstance(loop.rule, ResidualReads) or evaluations < 1:
         return 0.0
     span, width = loop.span(model.num_layers), model.emb_features if features is None else features
-    return evaluations * sum(projection_flops(lengths, width, loop.rule.sources(span, layer))
-                             for layer in range(*span))
+    reads = loop.rule
+    columns = sum(reads.sources(span, layer) for layer in range(*span))
+    columns += 2 * len(range(*span)) * reads.read_at.rows * reads.adapter_rank
+    lanes = reads.memory_lanes
+    # Input and update gate, then lane readout, write rates and mixing logits.
+    columns += 2 * reads.step_gate + lanes * (2 + lanes)
+    if not trained:
+        columns += lanes * (1 + lanes)  # read and mix values using the computed weights
+    return evaluations * projection_flops(lengths, width, columns)
 
 
 def refined_flops(decoder: CausalTransformer, lengths) -> float:
@@ -62,9 +69,10 @@ def refined_flops(decoder: CausalTransformer, lengths) -> float:
         decoder, lengths, 1)
 
 
-def _walked_reads(decoder: CausalTransformer, lengths) -> float:
+def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> float:
     """A residual-read loop's later evaluations' reads in its walk, every evaluation past the first pass."""
-    return 0.0 if decoder.loop is None else read_flops(decoder, lengths, decoder.loop.steps - 1)
+    return (0.0 if decoder.loop is None else
+            read_flops(decoder, lengths, decoder.loop.steps - 1, trained=trained))
 
 
 def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> float:

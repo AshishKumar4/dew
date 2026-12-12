@@ -2,6 +2,7 @@
 field at a drawn point of the walk the objective's own forward ran, each document's time drawn once by its id,
 its term joined to the task's prediction by the mass the task scores it with."""
 
+import dataclasses
 import itertools
 from pathlib import Path
 
@@ -598,6 +599,162 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False, sibli
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
+@pytest.mark.parametrize("share", [0., 0.25])
+def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(share):
+    from dew.batch import LOOP_PASSES
+
+    loop = Loop(4, horizon=6, step_norm=False, sampler="spread",
+                rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2))
+    model = decoder(loop)
+    refining = LMObjective(model, 6, refinement=RefinementLoss(0.5, target="endpoints"),
+                           pass_weights={"first": share}, token_accuracy=False)
+    variables = moved_reads(refining.init(jax.random.key(0)), 7)
+    tokens = {TEXT_KEY: ids(2, 7, seed=5)}
+    at = step(2)
+
+    def label(count):
+        only = LMObjective(model.with_passes(count, exits=False), 6, token_accuracy=False)
+        return ratio(only.loss(variables, tokens, at)[0]).total
+
+    first = label(1)
+    for count in (1, 3, 4):
+        stats, aux = refining.loss(variables, {**tokens, LOOP_PASSES: jnp.int32(count)}, at)
+        penalty = reported(aux)
+        want = share * first + (1 - share) * label(count) + 0.5 * penalty.total
+        assert_fp32_reduction_bound(float(ratio(stats).total), float(want), float(want), 2 * 6)
+        if count == 1:
+            assert float(penalty.total) == 0
+
+
+@pytest.mark.parametrize("share", [0.25, 0.9])
+def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
+    from dew.objectives.passes import PassWeights, weighed
+
+    weights = PassWeights.of({"first": share})
+    values = jnp.asarray([2., 11., 17., 31.])
+
+    def loss(x, count):
+        ran = tuple(j < count - 1 for j in range(len(x) - 1))
+        exits = (*(jnp.where(active, x[j], -9.) for j, active in enumerate(ran)), x[count - 1])
+        return weighed(weights.ran(ran, x.dtype), exits)
+
+    score = jax.jit(jax.value_and_grad(loss))
+    for count in (1, 2, 3, 4):
+        grad = np.zeros(4, np.float32)
+        if count == 1:
+            grad[0] = 1
+        else:
+            grad[0], grad[count - 1] = share, 1 - share
+        got, slopes = score(values, jnp.int32(count))
+        np.testing.assert_array_equal(slopes, grad)
+        expected = float(np.dot(np.asarray(values, np.float64), grad))
+        assert_fp32_reduction_bound(float(got), expected, expected, 4)
+        static = weights.over(count)
+        if count == 1:
+            assert static is None
+        else:
+            np.testing.assert_array_equal(np.asarray(static, np.float32), grad[:count])
+
+
+@pytest.mark.parametrize("sampler, mid_time", [("fixed", 1.), ("spread", 0.25), ("heun", 0.5)])
+def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory(sampler, mid_time):
+    from dew.nn.pass_rules import MemoryBank
+    from dew.objectives.refinement import refinement_sums, walks
+
+    # One window, four documents: first half, second half, ordinary chord, and a halted endpoint.
+    docs = jnp.asarray(halves(31, 7, 12, 4)[None])
+    segments = jnp.arange(1, 5)[None]
+    at = jnp.asarray([[0., 0.25, 0.75, 0.25, 0.75]])
+    run = dataclasses.replace(step(1), tape={
+        "refinement shortcut mode": jnp.asarray([[True, True, False, True]])})
+    model = decoder(Loop(5, horizon=6 if sampler == "spread" else None, step_norm=False, sampler=sampler,
+                         rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=1)))
+    term = RefinementLoss(1., target="endpoints")
+    first = jnp.ones((1, 1, 4, 1), jnp.float32)
+
+    def sums(scale, midpoint):
+        held = {"anchor": first[0] * 0, "first": first, "last": first * 9,
+                "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2),
+                "mid_time": jnp.float32(mid_time),
+                "total_passes": jnp.int32(5), "lanes_last": (first * 5).astype(jnp.bfloat16),
+                "lanes_mid": (midpoint + 1).astype(jnp.bfloat16)}
+        captured = walks({k: (v,) for k, v in held.items()})
+
+        def query(site, anchor, bank, when):
+            predicted = scale * (bank.point + bank.lanes + (when.tau + when.step)[None, ..., None])
+            return MemoryBank(predicted, bank.lanes)
+
+        return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments,
+                               query_times=at, term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
+
+    g = np.asarray([2.5, 7.5 + mid_time, 6.25, 3.75], np.float32)
+    residual = g - np.asarray([3., 9., 9., 1.])
+    np.testing.assert_array_equal(sums(1., first * 3), residual**2)
+    slope, teacher = jax.grad(lambda s, m: jnp.sum(sums(s, m)), argnums=(0, 1))(1., first * 3)
+    assert float(slope) == float(np.sum(2 * g * residual))
+    np.testing.assert_array_equal(teacher, np.zeros_like(first))
+
+
+def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
+    from test_residual_reads import _unet
+
+    from dew.nn.inputs import DenoisingCondition
+    from dew.nn.pass_rules import MemoryBank
+    from dew.nn.protocols import REFINEMENT
+    from dew.objectives.refinement import refinement_sums, walks
+
+    root = _unet(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3), memory_lanes=2)))
+    key = jax.random.key(4)
+    images, noise = jax.random.normal(key, (1, 4, 4, 4)), jnp.asarray([0.4])
+    condition = DenoisingCondition(context=jax.random.normal(jax.random.key(9), (1, 3, 16)))
+    variables = moved_reads(root.init(key, images, noise, conditioning=condition), 2)
+    _, sown = root.apply(variables, images, noise, conditioning=condition, mutable=[REFINEMENT])
+    ends = walks(sown)
+
+    def query(site, anchor, z, tau):
+        return root.apply(variables, anchor, z, tau, condition.context, site=site, method="refined")
+
+    time = jnp.asarray([0.5])
+    for target, pick in (("last", None), ("best", jnp.array([1]))):
+        stats = refinement_sums(query, ends, step(1), rows=1, query_times=time, model=root,
+                                term=RefinementLoss(1., target=target), best=pick)
+        expected = 0.0
+        for site, walk in ends.items():
+            z = walk.last if pick is None else walk.estimates[0]
+            lanes = walk.lanes_last if pick is None else walk.lanes_history[0]
+            initial = jnp.sum(walk.first, axis=0).astype(lanes.dtype)
+            bank = MemoryBank(walk.first + 0.5 * (z - walk.first), initial + 0.5 * (lanes - initial))
+            predicted = query(site, walk.anchor, bank, time)
+            assert isinstance(predicted, MemoryBank)
+            error = np.asarray(predicted.point, np.float64) - np.asarray(z, np.float64)
+            expected += np.sum(np.square(error))
+        assert expected > 0
+        assert_fp32_reduction_bound(float(stats.errors[0]), float(expected), float(expected),
+                                    sum(walk.first.size for walk in ends.values()))
+
+
+def test_refinement_on_a_memory_mixture_keeps_stable_rows_through_exact_resume():
+    from contextlib import closing
+
+    from dew.data import Memory, mix
+    from dew.decision import Choice, Example, decisions
+
+    objective = decision_objective(RefinementLoss(0.5))
+    examples = [Example(f"ticket {i}", {"team": Choice("Which?", ["a", "b"])}, {"team": i % 2})
+                for i in range(12)]
+    members = [Memory([{"example": ex} for ex in part]).pipe(decisions)
+               for part in (examples[:6], examples[6:])]
+    chain = mix(members, seed=1).batch(2)
+    data = compile(chain, objective=objective.data(), read="memory", loading=READ, resume="exact")
+    with closing(data.train(DataPartition())) as original, closing(data.train(DataPartition())) as restored:
+        batch = next(original)
+        restored.set_state(original.get_state())
+        np.testing.assert_array_equal(next(restored)[DOCUMENTS_FIELD], next(original)[DOCUMENTS_FIELD])
+    variables = moved_reads(objective.init(jax.random.key(0)), 15)
+    result = reported(objective.loss(variables, batch, step(2))[1])
+    assert float(result.mass) > 0 and np.isfinite(float(result.total))
+
+
 def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
     """An ordinary example and two siblings from one record take distinct IDs before their options shuffle."""
     from decision_support import decision_rows
@@ -616,7 +773,8 @@ def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
     assert len(set(ids[0])) == 3 and all(named == ids[0] for named in ids)
 
 
-def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass():
+@pytest.mark.parametrize("target_mode", ["best", "endpoints"])
+def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass(target_mode):
     """A decision objective that refines numbers its windows' rows (its pack and `PackedRows`), so each row
     draws its own time; its rows' terms join the label loss at the questions' mass, the label loss's
     numerator its own plus the weight times the rows' question-weighted term."""
@@ -630,7 +788,11 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     questions = {k: Choice("Team?", ["bill", "tech"]).wire() for k in ("team", "route")}
     examples = [{"state": f"ticket {i}", "questions": questions, "answers": {"team": i % 2, "route": 1}}
                 for i in range(16)]
-    refined = decision_objective(RefinementLoss(0.5, target_passes=3, target="best"), scored=True)
+    from dew.batch import LOOP_PASSES
+
+    counted = target_mode == "endpoints"
+    refinement = RefinementLoss(0.5, target_passes=None if counted else 3, target=target_mode)
+    refined = decision_objective(refinement, scored=True)
     plain = decision_objective(None, scored=True)
     members = [Memory(examples, identity=name, shard_rows=4).map(ParseExample()).named(name).repeat()
                for name in ("first", "second")]
@@ -655,8 +817,13 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     assert names[0] and names[1] and names[0].isdisjoint(names[1])
     variables = moved_reads(plain.init(jax.random.key(0)), 15)
     at, inputs = step(2), refined._laid_out(batch)
-    passes, _, _, captured = refined._pass_logits(variables, inputs, train=True, opened=[REFINEMENT])
+    if counted:
+        batch = {**batch, LOOP_PASSES: jnp.int32(2)}
+    passes, _, _, captured = refined._pass_logits(variables, inputs, train=True, opened=[REFINEMENT],
+                                                   loop_passes=batch.get(LOOP_PASSES))
     [walk] = walks(captured).values()
+    if counted:
+        assert walk.estimates is None
     def query(offset, tau):
         return refined.model.refined(variables, walk.anchor, offset, tau, inputs, train=True,
                                      rngs=query_rngs(at.key), progress=refined.progress(at))
@@ -676,7 +843,7 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     stats, aux = refined.loss(variables, {**batch, "targets": gold, "labels": gold.argmax(-1)}, at)
     winners = wins[asks[:, 0], np.asarray(batch["question_rows"])[tuple(asks.T)]]
     assert winners.any() and not winners.all()
-    reach = query(walk.last, jnp.float32(1))
+    reach = walk.last if counted else query(walk.last, jnp.float32(1))
     segment = np.asarray(inputs.segments)
     target = np.where(np.take_along_axis(wins, segment, axis=1)[None, ..., None], walk.first, reach)
     tau = times(at, 2, docs)[0]

@@ -99,14 +99,58 @@ def earlier_readers(stages: Sequence[Stage],
     return tuple(held.values())
 
 
+def _former_steps(raw: Mapping[str, object], saved: Mapping[str, object]) -> list[tuple[str, str, str]]:
+    """Name, normalized config and prior config, in the order the saved manifest attests."""
+    before, after = (record(plan["manifest"], "saved manifest") for plan in (raw, saved))
+    entries = [(str(b["name"]), str(b["config"]), str(a["config"])) for field in ("ran", "steps")
+               for a, b in zip(_identities(before.get(field, [])),
+                               _identities(after.get(field, [])), strict=True)]
+    changed = {(n, config) for n, config, old in entries if config != old and "jax.numpy." in old}
+    return [entry for entry in entries if entry[:2] in changed]
+
+
+def _former_member(member: Mapping[str, object], digest: str,
+                   spellings: Sequence[tuple[str, str, str]]) -> bool:
+    """Verify the complete live member at spellings attested in the saved manifest's order."""
+    steps = _identities(member["steps"])
+    named = {(name, config) for name, config, _ in spellings}
+    places = [(i, str(s["name"]), str(s["config"])) for i, s in enumerate(steps)
+              if (str(s["name"]), str(s["config"])) in named]
+    if not places:
+        return False
+    # Equal canonical steps can have different historical spellings, within or between members.
+    # Check only sequences seen in the manifest, never a product of hypothetical substitutions.
+    for start in range(len(spellings) - len(places) + 1):
+        old = spellings[start:start + len(places)]
+        if all((name, config) == pair[:2] for (_, name, config), pair in zip(places, old, strict=True)):
+            for (i, _, _), (_, _, written) in zip(places, old, strict=True):
+                steps[i]["config"] = written
+            if fingerprint({**member, "steps": steps}) == digest:
+                return True
+    return False
+
+
+def _dtype_class(named: str) -> dict[str, JSON] | None:
+    """Dtype of an exported JAX scalar class; ordinary classes carrying a dtype remain classes."""
+    if named.startswith("jax.numpy."):
+        scalar = vars(jax.numpy).get(named.removeprefix("jax.numpy."))
+        dtype = getattr(scalar, "dtype", None)
+        if isinstance(scalar, type(jax.numpy.float32)) and isinstance(dtype, np.dtype):
+            return {"dtype": str(dtype)}
+    return None
+
+
+def _earlier_fields(value: JSON) -> JSON:
+    return earlier_described_fields(moved_paths(value), scalar_class=("jax.numpy.", _dtype_class))
+
+
 def _read_saved(saved: Mapping[str, object],
                 earlier: Sequence[Callable[[JSON], JSON]] = ()) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
     (`moved_paths`, row 5996), their descriptions without the fields their classes lost since
     (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
     they are now (`earlier`, `ReadsEarlier`, row 6140)."""
-    read = record(earlier_described_fields(moved_paths(json_value(saved, "saved data plan"))),
-                  "saved data plan")
+    read = record(_earlier_fields(json_value(saved, "saved data plan")), "saved data plan")
     for reader in earlier:
         read = record(reader(json_value(read, "saved data plan")), "saved data plan")
     return read
@@ -564,7 +608,8 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
         case np.dtype():
             return {"dtype": str(value)}, True
     if isinstance(value, type):
-        return {"class": f"{value.__module__}.{value.__qualname__}"}, True
+        named = f"{value.__module__}.{value.__qualname__}"
+        return _dtype_class(named) or {"class": named}, True
     if inspect.ismethod(value):
         # A bound method computes what its object's configuration says.
         of, alone = _described(value.__self__, walking)
@@ -627,6 +672,7 @@ def _semantic(recorded: Mapping[str, object]) -> dict[str, JSON]:
     """What the rows a manifest's record (`Manifest.record`) names are, on
     any host: the pinned sources, each step's identity and dependencies
     (`StepIdentity.semantic`), the tokenizers and the fill."""
+    recorded = record(_earlier_fields(json_value(recorded, "generation dependency")), "generation dependency")
     return {
         name: [{key: entry for key, entry in step.items() if key != "modules"} for step in _identities(value)]
         if name == "steps" else json_value(value, name)
@@ -806,7 +852,7 @@ def same_order(saved: str, current: str) -> bool:
     pool compares its processes' orders (`Plan.identity`)."""
     if saved == current:
         return True
-    earlier = earlier_described_fields(moved_paths(json.loads(saved)))
+    earlier = _earlier_fields(json.loads(saved))
     return unplaced(earlier) == unplaced(json.loads(current))
 
 
@@ -1061,6 +1107,8 @@ class Plan:
     """The rules deciding which rows come next that its read reads by, by name, each its owner's value
     (`dew.data.lowering._Build.rules`, and `grain` for a per-share read's Grain-owned state,
     `dew.data.readers.GRAIN`), compared by name where a position resumes (`check`)."""
+    member_records: Callable[[], Mapping[str, Mapping[str, object]]] | None = dataclasses.field(
+        default=None, compare=False, repr=False, kw_only=True)
     earlier: tuple[Callable[[JSON], JSON], ...] = dataclasses.field(default=(), compare=False, repr=False)
     """The readers of earlier descriptions its live steps hold (`earlier_readers`), which a saved plan it
     compares is read by (`_read_saved`); no part of what the plan records."""
@@ -1189,6 +1237,7 @@ class Plan:
     def _compared(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
         """`check` of all but the version and the rules, the changed environment and members returned; the
         saved plan's classes by the paths they have now (`moved_paths`, row 5996)."""
+        raw_saved = saved
         saved = _read_saved(saved, self.earlier)
         if (not self.manifest.exact or not saved.get("exact", False)) and resume != "relaxed":
             raise PlanChanged(
@@ -1202,7 +1251,7 @@ class Plan:
         # The saved order described, as this plan's is (`spelled_order`), whichever version recorded it.
         saved_order = _resolved(json_value(saved.get("order"), "saved order"), saved_steps)
         order = self.spelled_order()
-        edited = self._edited_members(saved, saved_order)
+        edited = self._edited_members(saved, saved_order, raw_saved)
         # A mix whose members changed is compared member by member (`_edited_members`): each kept
         # member's order, sources, steps, facts and caches are its digest's, and the rest is the
         # mixture's.
@@ -1325,7 +1374,8 @@ class Plan:
                               f"the saved data position read by other rules ({read}), which decide other "
                               f"rows next (docs/design/data.md, the rules): {_RESUMED}")
 
-    def _edited_members(self, saved: Mapping[str, object], order: JSON) -> tuple[str, ...] | None:
+    def _edited_members(self, saved: Mapping[str, object], order: JSON, raw: Mapping[str, object]
+                        ) -> tuple[str, ...] | None:
         """How a streamed mix's members changed from `saved`'s, its order `order` (described), which a
         resume takes: members that
         joined, which start, members that left, which are dropped, and weights that changed; None
@@ -1337,6 +1387,12 @@ class Plan:
         before = {name: str(value) for name, value in members.items()}
         if self.lowering != "per-share" or not before or not self.members:
             return None
+        if (self.member_records is not None and before != self.members
+                and (former := _former_steps(raw, saved))):
+            current = self.member_records()
+            for key in self.members.keys() & before.keys():
+                if self.members[key] != before[key] and _former_member(current[key], before[key], former):
+                    before[key] = self.members[key]
         match order:
             case {"weights": weights} if before != self.members or weights != self.order.get("weights"):
                 pass

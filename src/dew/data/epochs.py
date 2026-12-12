@@ -10,11 +10,11 @@ import dataclasses
 import grain.python as pygrain
 
 from dew._records import integer
-from dew.data.analysis import _until, ends
+from dew.data.analysis import ends
 from dew.data.dataset import DataPartition, Tail
 from dew.data.lowering import _Build, _closing
 from dew.data.mixing import Proportions
-from dew.data.pipeline import BatchStage, Mixture, Pipeline, Repeat, TokenBudget
+from dew.data.pipeline import BatchStage, Mixture, Pipeline, Repeat
 
 
 def held_records(pipeline: Pipeline, build: _Build) -> int | None:
@@ -69,7 +69,8 @@ def epoch_records(train: Pipeline, build: _Build) -> int | None:
         once (`covered`); a corpus's pass."""
         source = pipeline.source
         if not isinstance(source, Mixture):
-            return prefix(pipeline, build, _until(pipeline.stages, (Repeat,)))
+            at = pipeline.repeat_at
+            return prefix(pipeline, build, len(pipeline.stages) if at is None else at)
         known = []
         for index, child in enumerate(source.pipelines):
             size = covered(child, build.child(index))
@@ -87,7 +88,8 @@ def epoch_records(train: Pipeline, build: _Build) -> int | None:
             return covering(pipeline, build)
         return prefix(pipeline, build, at)
 
-    repeated, batched = _until(train.stages, (Repeat,)), _until(train.stages, (BatchStage, TokenBudget))
+    repeated = train.repeat_at if train.repeat_at is not None else len(train.stages)
+    batched = train.batch_at
     order = dataclasses.replace(train, stages=train.stages[:batched])
     # Whether its records never end, and whether they are read on past an end on the way: by a repeat
     # without a count, or as a mix of parts that never end.
@@ -113,7 +115,7 @@ def epoch_records(train: Pipeline, build: _Build) -> int | None:
 def _order_length(train: Pipeline, build: _Build) -> int | None:
     """The records `train`'s order holds before its batch, all its passes, as the lowering builds
     them; None where its read counts none ahead."""
-    order = dataclasses.replace(train, stages=train.stages[:_until(train.stages, (BatchStage, TokenBudget))])
+    order = dataclasses.replace(train, stages=train.stages[:train.batch_at])
     with _closing(build.records(order, DataPartition())) as rows:
         return len(rows) if isinstance(rows, pygrain.MapDataset) else None
 
@@ -125,8 +127,9 @@ def order_records(train: Pipeline, build: _Build) -> int | None:
     the order with its filled rows, which it marks, and the order's last batch with its real rows
     alone; None where it never ends or its read counts none ahead. The batches' sizes are what the
     stages place, so no record is read."""
-    stage = next((stage for stage in train.stages if isinstance(stage, BatchStage)), None)
-    if not build.global_order or build.lowering.endless or build.lowering.records_unending or stage is None:
+    stage = train.batching
+    if not (build.global_order and not build.lowering.endless and not build.lowering.records_unending
+            and isinstance(stage, BatchStage)):
         return None
     length = _order_length(train, build)
     if length is None:
@@ -136,9 +139,8 @@ def order_records(train: Pipeline, build: _Build) -> int | None:
     if not count:
         # No batch to place: the read refuses an order of none, as it reads.
         return 0
-    after = tuple(range(train.stages.index(stage) + 1, len(train.stages)))
     sizes = pygrain.MapDataset.range(count).map(lambda index: stage.size if index < whole else short)
-    placed = build.placed(sizes, train, DataPartition(), after)
+    placed = build.placed(sizes, train, DataPartition(), train.after_batch)
     if not len(placed):
         return 0
     return (len(placed) - 1) * stage.size + integer(placed[len(placed) - 1], "a batch's size")
@@ -149,6 +151,7 @@ def tail(train: Pipeline, build: _Build) -> Tail:
     them, where its records never end (`_Lowering.records_unending`) or the read repeats them at its root
     (`_Build.batched`), so they lead the next epoch's batch, or where its batch keeps a short one;
     drops them where its order ends and its batch drops it."""
-    drops = next((stage.drop_remainder for stage in train.stages if isinstance(stage, BatchStage)), True)
-    rooted = build.training and build.lowering.rooted
-    return "read" if build.lowering.records_unending or rooted or not drops else "dropped"
+    stage = train.batching
+    kept = isinstance(stage, BatchStage) and not stage.drop_remainder
+    reads_tail = build.lowering.records_unending or (build.training and build.lowering.rooted) or kept
+    return "read" if reads_tail else "dropped"

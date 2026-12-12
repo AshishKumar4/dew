@@ -13,12 +13,11 @@ import json
 from collections.abc import Callable, Iterator, Mapping
 
 from dew._records import JSON, json_value
-from dew.data.analysis import _drops, _member_keys, _members, _name, _until, same_stage
+from dew.data.analysis import _drops, _member_keys, _members, _name, same_stage
 from dew.data.lowering import _member_key
 from dew.data.mixing import Proportions, target_draws
-from dew.data.ordering import Places, place_of
+from dew.data.ordering import Places
 from dew.data.pipeline import (
-    BatchStage,
     Combined,
     Interleave,
     Limit,
@@ -29,7 +28,6 @@ from dew.data.pipeline import (
     Shuffle,
     Slice,
     Stage,
-    TokenBudget,
     TokenSplit,
     with_children,
 )
@@ -259,8 +257,7 @@ def _placing(chain: Pipeline) -> int:
     """Where `chain` places its records for the phases that continue it: at its first repeat
     (`dew.data.ordering.place_of`), else where a repeat its continuation writes goes, before its batch (a
     repeat after a batch would read on in batches)."""
-    repeat = place_of(chain)
-    return _until(chain.stages, (BatchStage, TokenBudget)) if repeat is None else repeat
+    return chain.batch_at if chain.repeat_at is None else chain.repeat_at
 
 
 def _shared_streams(phases: Phases) -> tuple[Phases, tuple[dict[str, str], ...]]:
@@ -292,7 +289,7 @@ def _shared_streams(phases: Phases) -> tuple[Phases, tuple[dict[str, str], ...]]
         previous = None
         for i, chain in occurrences:
             if chain is chains[i] and not isinstance(chain.source, Combined):
-                at = _until(chain.stages, (BatchStage, TokenBudget))
+                at = chain.batch_at
                 member = Pipeline(chain.source, chain.stages[:at], chain.name)
                 chains[i] = dataclasses.replace(chain, source=Mixture((member,), (1.0,)),
                                                 stages=chain.stages[at:])
@@ -390,7 +387,7 @@ def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained], key: _Order
     offset = trained.low
     if not offset and not trained.past:
         return pipeline
-    repeat = place_of(pipeline)
+    repeat = pipeline.repeat_at
     if repeat is None:
         # A chain that repeats nothing read on past its end, its records repeated before its batch.
         repeat = _placing(pipeline)
@@ -432,5 +429,5 @@ def _reorders(pipeline: Pipeline) -> bool:
     if isinstance(source, Mixture):
         return (any(isinstance(stage, (Shuffle, Slice, Limit, Repeat)) for stage in pipeline.stages)
                 or any(_reorders(child) for child in source.pipelines))
-    repeat = place_of(pipeline)
+    repeat = pipeline.repeat_at
     return repeat is not None and any(isinstance(stage, Shuffle) for stage in pipeline.stages[repeat + 1:])

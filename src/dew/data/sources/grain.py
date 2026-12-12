@@ -6,16 +6,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import grain.python as grain
-import numpy as np
 
 from dew.data.dataset import Records
-from dew.data.pipeline import Dataset
 
-from .base import Read, Shard, ShardManifest, _single_indexed_manifest, source_record, unnamed
+from .base import Provider, Read, Shard, ShardManifest, _single_indexed_manifest, source_record, unnamed
 
 
 @dataclass(frozen=True, eq=False)
-class Grain(Dataset):
+class Grain(Provider):
     """A Grain `MapDataset`, read by index or as one stream, or an
     `IterDataset`, read as one stream whose position Grain checkpoints. Grain
     states no store of its own, so `identity` declares its content version in a
@@ -45,8 +43,7 @@ class Grain(Dataset):
     def records(self, read: Read) -> Records:
         if not isinstance(self.dataset, grain.MapDataset):
             raise ValueError(f"{self.describe()} is a Grain IterDataset, read only as a stream")
-        rows = self.dataset.map(source_record)
-        return tuple(rows[index] for index in range(len(rows))) if read == "memory" else rows
+        return self._held_rows(self.dataset.map(source_record), read)
 
     def manifest(self) -> ShardManifest:
         if isinstance(self.dataset, grain.MapDataset):
@@ -59,9 +56,6 @@ class Grain(Dataset):
 
     def metadata(self) -> Mapping[str, object]:
         return {"rows": len(self.dataset)} if isinstance(self.dataset, grain.MapDataset) else {}
-
-    def lengths(self) -> np.ndarray | None:
-        return None
 
 
 def from_grain(dataset: grain.MapDataset | grain.IterDataset, identity: str | None = None) -> Grain:

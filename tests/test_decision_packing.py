@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
 from attention_oracle import traced_attention_terms
-from decision_support import decision_rows
+from decision_support import decision_rows, decision_windows
 from float64_terms import float64_terms
 from optim_support import in_float64
 from reference_error import as_given, assert_as_exact, dew_path
@@ -121,9 +121,7 @@ def objective_for(arm: str) -> DecisionObjective:
 
 def windows(objective, rows: int, examples=EXAMPLES) -> dict:
     """A batch of `rows` packed windows of `examples`, as the run reads it."""
-    data = decision_rows(examples, rows, examples, objective=objective.data())
-    with contextlib.closing(data.val(DataPartition())) as reader:
-        batch = next(reader)
+    (batch,) = decision_windows(objective, examples, batch=rows, count=1)
     return jax.tree.map(np.asarray, {name: value for name, value in batch.items() if name != VALID_ROWS})
 
 

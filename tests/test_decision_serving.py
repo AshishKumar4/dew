@@ -317,51 +317,34 @@ def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_what
 
 @attending("xla")
 def test_a_row_its_pass_refuses_leaves_the_rows_it_took_to_run_as_placed(decide):
-    """Two bodies of one row filling a window each, over a budget of one window: the plan takes the first and
-    refuses the second (`PassPlan.add`), still holding the first as it placed it, so a warm-up and a server's
-    steps run it in a pass of its own and the second in the next, each body answered as a server of it alone
-    answers it (row 15824)."""
-    from dataclasses import replace
-
-    task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1,)))
-    length, bodies, _ = full_window_requests(task, ["Is the site down?", "We were billed twice."])
-    (warm, variables), (stepping, again) = task.scoring(), task.scoring()
-    warmed, stepped = ScoringServer(warm, variables), ScoringServer(stepping, again)
-    futures = [[server.submit(body) for body in bodies] for server in (warmed, stepped)]
-    warmed.compile_waiting()
-    for server in (warmed, stepped):
-        server.run()
-    assert warm.passes.shapes[(1, length)].passes == stepping.passes.shapes[(1, length)].passes == 2
-    expected = served_alone(task, bodies)
-    assert [[future.result() for future in each] for each in futures] == [expected, expected]
-
-
-@attending("xla")
-def test_a_pass_its_plan_cuts_short_runs_its_first_rows_at_their_narrower_shape_as_placed(decide):
-    """Three bodies of one row a window each, over a budget of one, two or eight windows: the three would
-    take a pass of eight, so the plan runs the first two in a pass of two and the last after in a pass of its
-    own (`PassPlan.taken`, row 3330), each pass placed once and run and warmed as placed (`PlannedPass`, row
-    15824): the server's passes are those two shapes, a warm-up compiles each program its passes run so
-    serving compiles nothing, and each body is answered as a server of it alone answers it. A plan of the
-    three asked for the pass of its first two before how many it takes (`PassPlan.final`, then `taken`)
-    places them at that narrower shape all the same."""
+    """Warm-up and live admission retain the same prefix when a window fills or the ladder cuts a pass."""
     from dataclasses import replace
 
     from dew.decision.task import PassPlan
     from dew.telemetry.compiles import Compiles
 
-    task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 2, 8)))
-    length, bodies, rows = full_window_requests(task, ["Is the site down?", "We were billed twice.",
-                                                       "Cancel my plan."])
-    plan = PassPlan.holding(task, rows)
-    cut = plan.final(rows[:2])
-    assert (cut.shape.rows, cut.shape.length, plan.taken()) == (2, length, 2), cut.shape
-    scored, variables = task.scoring()
-    server = ScoringServer(scored, variables)
-    futures = [server.submit(body) for body in bodies]
-    server.compile_waiting()
-    with Compiles(None) as compiles:
-        server.run()
-    assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
-    assert set(scored.passes.shapes) == {(2, length), (1, length)}, scored.passes.shapes
-    assert [future.result() for future in futures] == served_alone(task, bodies)
+    requests = ["Is the site down?", "We were billed twice.", "Cancel my plan."]
+    for counts, n in (((1, 2, 8), 3), ((1,), 2)):
+        task = replace(decide, budget=replace(decide.budget, lengths=1, counts=counts))
+        length, bodies, rows = full_window_requests(task, requests[:n])
+        answered = []
+        if n == 3:
+            plan = PassPlan.holding(task, rows)
+            cut = plan.final(rows[:2])
+            assert (cut.shape.rows, cut.shape.length, plan.taken()) == (2, length, 2)
+        for warm in ((True, False) if n == 2 else (True,)):
+            scoring, variables = task.scoring()
+            server = ScoringServer(scoring, variables)
+            futures = [server.submit(body) for body in bodies]
+            if warm:
+                server.compile_waiting()
+            with Compiles(None) as compiles:
+                server.run()
+            if n == 2:
+                assert scoring.passes.shapes[(1, length)].passes == 2
+            else:
+                assert not [p for p in compiles.programs if p.kind == "compiled"]
+                assert set(scoring.passes.shapes) == {(2, length), (1, length)}
+            answered.append([future.result() for future in futures])
+        expected = served_alone(task, bodies)
+        assert all(result == expected for result in answered)

@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Literal, TypedDict, overload
+from typing import Literal, TypedDict
 
 import grain.python as grain
 import numpy as np
@@ -27,7 +27,7 @@ from dew import _environment
 from dew._builds import dew_cache_dir
 from dew._records import integer
 from dew.data.concurrent import Concurrently, Pool
-from dew.data.dataset import Loading, Ranges
+from dew.data.dataset import IndexedRows, Loading, Ranges
 from dew.data.declared import Declared
 from dew.data.generation import (
     GENERATION_SCHEMA,
@@ -782,7 +782,7 @@ class _Writer:
         self._release()
         self._completed()
 
-class _Mapped(_Reading, grain.MapDataset[CachedValue]):
+class _Mapped(_Reading, IndexedRows[CachedValue]):
     """An indexed cache read, with no fill for a volatile prefix."""
 
     def __init__(self, parent: grain.MapDataset):
@@ -791,15 +791,6 @@ class _Mapped(_Reading, grain.MapDataset[CachedValue]):
 
     def __len__(self) -> int:
         return len(self.input_parent)
-
-    @overload
-    def __getitem__(self, index: slice) -> grain.MapDataset[CachedValue]: ...
-
-    @overload
-    def __getitem__(self, index: int) -> CachedValue: ...
-
-    def __getitem__(self, index):
-        return self.slice(index) if isinstance(index, slice) else self.record(index)
 
     def record(self, index: int) -> CachedValue:
         return self.input_parent[index]

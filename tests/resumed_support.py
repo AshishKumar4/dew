@@ -5,38 +5,41 @@ import contextlib
 import itertools
 from collections.abc import Callable
 
-from dew.data.dataset import DataPartition
+from dew.data.dataset import DataPartition, Loader
 
 Batches = list[list[int]]
+
+@contextlib.contextmanager
+def positioned(build, partition=None, *, state=None):
+    """Own one share's read, optionally restoring its position before yielding it."""
+    with contextlib.closing(build(DataPartition() if partition is None else partition)) as stream:
+        if state is not None:
+            stream.set_state(state)
+        yield stream
 
 
 def resumed_pass(loader, steps, stops, batch_value):
     """Capture each stop on one uninterrupted pass. Every restored reader must yield the entire suffix."""
     all_steps, states = [], {}
-    with contextlib.closing(loader.train(DataPartition())) as stream:
+    with positioned(loader.train) as stream:
         for at in (*stops, steps):
             all_steps.extend(batch_value(batch) for batch in itertools.islice(stream, at - len(all_steps)))
             if at < steps:
                 states[at] = stream.get_state()
     for at, state in states.items():
-        with contextlib.closing(loader.train(DataPartition())) as resumed:
-            resumed.set_state(state)
+        with positioned(loader.train, state=state) as resumed:
             suffix = [batch_value(batch) for batch in itertools.islice(resumed, steps - at)]
             assert suffix == all_steps[at:], at
     return all_steps
 
 
-def resumed_as_read(open_loader: Callable[[], object], steps: int, saved: bytes,
+def resumed_as_read(open_loader: Callable[[], Loader], steps: int, saved: bytes,
                     ids: Callable[[dict], list[int]], batches: int) -> tuple[Batches, Batches]:
     """The `batches` (each its `ids`) a read of `open_loader`'s loader stopped after `steps` reads next, and
     those a read of it restored to the position `saved` reads next."""
-    streams = [open_loader().train(DataPartition()) for _ in range(2)]
-    try:
-        list(itertools.islice(streams[0], steps))
-        streams[1].set_state(saved)
-        stopped, restored = ([ids(batch) for batch in itertools.islice(stream, batches)]
-                             for stream in streams)
-    finally:
-        for stream in streams:
-            stream.close()
-    return stopped, restored
+    with positioned(open_loader().train) as first, positioned(open_loader().train) as again:
+        for _ in itertools.islice(first, steps):
+            pass
+        again.set_state(saved)
+        return ([ids(batch) for batch in itertools.islice(first, batches)],
+                [ids(batch) for batch in itertools.islice(again, batches)])

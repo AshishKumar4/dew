@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, overload, runtime_checkable
 
 import grain.python as pygrain
 import jax
@@ -236,6 +236,21 @@ class Records(Protocol):
     def __len__(self) -> int: ...
 
     def __getitem__(self, index: int, /) -> Batch | bytes | None: ...
+
+
+class IndexedRows[Row](pygrain.MapDataset[Row]):
+    """A Grain map whose integer access is owned by the transform. Grain owns slicing and repetition;
+    the raw index may include an epoch, so only a transform that repeats identical rows reduces it."""
+
+    @abc.abstractmethod
+    def record(self, index: int) -> Row | None: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> pygrain.MapDataset[Row]: ...
+    @overload
+    def __getitem__(self, index: int) -> Row | None: ...
+    def __getitem__(self, index: int | slice) -> Row | pygrain.MapDataset[Row] | None:
+        return self.slice(index) if isinstance(index, slice) else self.record(index)
 
 
 type Indexed = Records | Sequence[Batch]

@@ -17,6 +17,7 @@ at times on [0, 1] (`TimeReads`), which a sampler then walks (`evaluation_plan`)
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
@@ -28,6 +29,10 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
+from .._records import ADDED
+from .activations import logistic
+from .norms import unweighted_rmsnorm
+from .precision import at_least_fp32
 from .sharding import constrained
 
 
@@ -163,15 +168,19 @@ class TimeReads:
 
     knots: int = 5
     anchor_shift: bool = False
+    shortcut: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Hold a pair of rows per knot for the iterative read and a full jump. A query
+    interpolates between them by its requested step length."""
 
     def __post_init__(self):
         _refuse_under_two(self.knots, "time reads hold their parameters at evenly spaced times on [0, 1], "
                                       "at least 2")
+        if not isinstance(self.shortcut, bool):
+            raise TypeError("shortcut must be a boolean")
 
     @property
     def rows(self) -> int:
-        """The rows each read's parameters hold: one a knot."""
-        return self.knots
+        return self.knots * (2 if self.shortcut else 1)
 
 
 class AnchorShift(nn.Module):
@@ -190,12 +199,129 @@ class AnchorShift(nn.Module):
         return jnp.einsum('...r,rd->...d', jnp.asarray(weights, jnp.float32), shift)
 
 
+class TimedStep(NamedTuple):
+    """A query's time and step length, scalar, per row or per token."""
+
+    tau: jax.Array | float
+    step: jax.Array | float
+
+
+class MemoryBank(NamedTuple):
+    """Offsets and memory share the token axes. Blocks and lanes occupy axis zero."""
+
+    point: jax.Array
+    lanes: jax.Array
+
+
+def bank_point(bank):
+    return bank.point if isinstance(bank, MemoryBank) else bank
+
+
+def bank_lanes(bank):
+    return bank.lanes if isinstance(bank, MemoryBank) else None
+
+
+def _vectors(module, name, count, width, init=nn.initializers.zeros):
+    """Declare independent vectors so an optimizer never treats the row axis as a matrix axis."""
+    return tuple(module.param(f"{name}_{i}", init, (width,), jnp.float32) for i in range(count))
+
+
+def _whole(vectors):
+    return constrained(jnp.stack(vectors), jax.sharding.PartitionSpec())
+
+
+def _normalized(x, eps):
+    wide = x.astype(at_least_fp32(x.dtype))
+    return unweighted_rmsnorm(wide, eps, implementation='xla')
+
+
+class StepGate(nn.Module):
+    """A scalar per token from the normalized block input and proposed change.
+    The two queries start at zero, giving every token the same initial logit of two."""
+
+    rows: int
+    features: int
+    norm_eps: float = 1e-6
+
+    @nn.compact
+    def __call__(self, entered, delta, weights):
+        wi = _whole(_vectors(self, "gate_in", self.rows, self.features))
+        ws = _whole(_vectors(self, "gate_step", self.rows, self.features))
+        b = self.param("gate_bias", nn.initializers.constant(2.0), (self.rows,), jnp.float32)
+        return _gate(entered, delta, weights, wi, ws, constrained(b, jax.sharding.PartitionSpec()),
+                     self.norm_eps)
+
+
+@functools.partial(jax.checkpoint, static_argnums=(6,))
+def _gate(entered, delta, weights, wi, ws, bias, eps):
+    def score(x, query):
+        return jnp.sum(_normalized(x, eps) * jnp.einsum('...r,rd->...d', weights, query), axis=-1)
+
+    logits = (score(entered, wi) + score(delta, ws)) * (entered.shape[-1] ** -0.5)
+    return logistic(logits + jnp.einsum('...r,r->...', weights, bias))[..., None].astype(delta.dtype)
+
+
+class CrossPassMemory(nn.Module):
+    """Read one summary of the previous lanes. Mix them by Sinkhorn normalization,
+    then write the current offset sum into each lane at a learned rate."""
+
+    rows: int
+    lanes: int
+    features: int
+    norm_eps: float = 1e-6
+    sinkhorn_iters: int = 10
+
+    def setup(self):
+        count = self.lanes
+        self.pre = _vectors(self, "q_pre", count, self.features)
+        self.beta = _vectors(self, "q_beta", count, self.features)
+        self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
+        self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
+        # Start fast and slow lanes at distinct rates, and the mixer near the identity.
+        rates = np.linspace(1.73, -2.20, count, dtype=np.float32) if count > 1 else np.zeros(1, np.float32)
+        self.beta_bias = _vectors(self, "beta_bias", self.rows, count, nn.initializers.constant(rates))
+        self.mix_bias = tuple(tuple(self.param(
+            f"mix_bias_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
+            for i, row in enumerate(2 * np.eye(count, dtype=np.float32))) for r in range(self.rows))
+
+    def read(self, lanes, weights):
+        return _memory_read(lanes, weights, _whole(self.pre), _whole(self.pre_bias), self.norm_eps)
+
+    def update(self, lanes, total, weights):
+        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.beta_bias),
+                              _whole(tuple(map(_whole, self.mix))), _whole(tuple(map(_whole, self.mix_bias))),
+                              self.norm_eps, self.sinkhorn_iters)
+
+
+def _memory_logits(unit, weights, query, bias):
+    return (jnp.einsum('h...d,hd->...h', unit, query) * unit.shape[-1] ** -0.5
+            + jnp.einsum('...r,rh->...h', weights, bias))
+
+
+@functools.partial(jax.checkpoint, static_argnums=(4,))
+def _memory_read(lanes, weights, query, bias, eps):
+    logits = _memory_logits(_normalized(lanes, eps), weights, query, bias)
+    return jnp.einsum('...h,h...d->...d', jax.nn.softmax(logits), lanes).astype(lanes.dtype)
+
+
+@functools.partial(jax.checkpoint, static_argnums=(7, 8))
+def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
+    from .hyper_connections import sinkhorn
+
+    unit = _normalized(lanes, eps)
+    rate = logistic(_memory_logits(unit, weights, qb, bb))
+    logits = (jnp.einsum('h...d,hjd->...hj', unit, qm) * unit.shape[-1] ** -0.5
+              + jnp.einsum('...r,rhj->...hj', weights, bm))
+    mixing = sinkhorn(jax.nn.softmax(logits) + 1e-6, iters=iterations, eps=1e-6)
+    mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
+    beta = jnp.moveaxis(rate, -1, 0)[..., None]
+    return ((1 - beta) * mixed + beta * total[None]).astype(lanes.dtype)
+
+
 def knot_weights(tau, knots: int) -> jax.Array:
     """Each of `knots` evenly spaced times' weight at `tau` (a scalar or any array, `[..., knots]`, in at
     least float32, a wider time's own, a float64 twin's): linear between the two knots around it, a knot
     alone at itself (0 and 1 among them)."""
-    from .precision import at_least_fp32
-
     held = jnp.asarray(tau)
     dtype = at_least_fp32(held.dtype) if jnp.issubdtype(held.dtype, jnp.floating) else jnp.float32
     grid = jnp.arange(knots, dtype=dtype)
@@ -226,6 +352,12 @@ class ResidualReads:
     block_size: int
     read_at: PassReads | TimeReads
     previous_weight: float = 0.0
+    adapter_rank: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
+    """Rank of each row's low-rank update to a layer's input, zero to omit it."""
+    step_gate: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Blend the proposed offsets with the incoming point by a learned per-token step."""
+    memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
+    """Number of persistent summaries of earlier passes, zero to keep only the current point."""
 
     def __post_init__(self):
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 1:
@@ -234,6 +366,11 @@ class ResidualReads:
         if not isinstance(self.read_at, PassReads | TimeReads):
             raise TypeError(f"a residual read reads by pass (PassReads) or by time (TimeReads), got "
                             f"{type(self.read_at).__name__}")
+        for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes)):
+            if type(size) is not int or size < 0:
+                raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
+        if not isinstance(self.step_gate, bool):
+            raise TypeError("step_gate must be a boolean")
         if not math.isfinite(self.previous_weight):
             raise ValueError(f"previous_weight weighs the last estimate's offsets, finite, got "
                              f"{self.previous_weight}")
@@ -252,19 +389,31 @@ class ResidualReads:
         layer."""
         first, _ = span
         block, place = divmod(layer - first, self.block_size)
-        return 1 + len(self.sub_blocks(span)) + block + (place > 0)
+        return 1 + len(self.sub_blocks(span)) + bool(self.memory_lanes) + block + (place > 0)
 
     def starts(self, span: tuple[int, int], layer: int) -> tuple[float, ...]:
         """The weight `ω` the stream gives each of `layer`'s sources (`sources`), in their order."""
         blocks, count = len(self.sub_blocks(span)), self.sources(span, layer)
-        return (1.0, *(float(self.previous_weight),) * blocks, *(1.0,) * (count - 1 - blocks))
+        previous = (1.0, *(float(self.previous_weight),) * blocks)
+        if self.memory_lanes:
+            previous += (0.0,)
+        return previous + (1.0,) * (count - len(previous))
 
-    def row_weights(self, *, index=None, tau=None) -> jax.Array:
+    @property
+    def shortcut(self) -> bool:
+        return isinstance(self.read_at, TimeReads) and self.read_at.shortcut
+
+    def row_weights(self, *, index=None, tau=None, step=None) -> jax.Array:
         """An evaluation's weights over the reads' rows `[..., rows]`: by pass, the one-hot of later pass
         `index` (from 0, the second pass), static or traced, float32; by time, `knot_weights` at `tau`."""
         if isinstance(self.read_at, PassReads):
             return jax.nn.one_hot(index, self.read_at.rows, dtype=jnp.float32)
-        return knot_weights(tau, self.read_at.knots)
+        time = knot_weights(tau, self.read_at.knots)
+        if not self.read_at.shortcut:
+            return time
+        length = knot_weights(0.0 if step is None else step, 2)
+        grid = time[..., :, None] * length[..., None, :]
+        return grid.reshape((*grid.shape[:-2], self.read_at.rows))
 
 
 def answers_refined(loop) -> bool:
@@ -332,6 +481,8 @@ def walked_point(row: Steps, first, latest, slope):
     """The point evaluation `row` (one row of `Steps`, static or traced) reads: the latest estimate or state,
     the chord `(1 - τ) X + τ latest` from the first pass's offsets `first`, or a Heun step's trial point
     `latest + h v`, its first stage's slope `v`."""
+    if isinstance(latest, MemoryBank):
+        return MemoryBank(walked_point(row, first.point, latest.point, slope), latest.lanes)
     where = _namespace(first, latest, slope).where
     chord = row.chord_first * first + row.chord_latest * latest
     return where(row.chord, chord, where(row.stage, latest + row.step * slope, latest))
@@ -340,6 +491,9 @@ def walked_point(row: Steps, first, latest, slope):
 def walked_moved(row: Steps, first, latest, slope, offsets):
     """The walk `(latest, slope)` moved by evaluation `row`'s offsets `G`: the new estimate; an Euler step
     `latest + h (G - X)`; a Heun step's slope `v = G - X`, then `latest + h/2 (v + G - X)`."""
+    if isinstance(latest, MemoryBank):
+        point, slope = walked_moved(row, first.point, latest.point, slope, offsets.point)
+        return MemoryBank(point, offsets.lanes), slope
     where = _namespace(first, latest, slope, offsets).where
     moved = offsets - first
     heun = latest + row.half_step * (slope + moved)
@@ -355,19 +509,21 @@ def _namespace(*values):
 
 
 def walk(plan: tuple[Evaluation, ...], first, evaluate: Callable, *, start: int = 0, walked=None,
-         rows: Steps | None = None):
+         rows: Steps | None = None, observe: Callable | None = None):
     """Walk `plan` (`evaluation_plan`) from the first pass's offsets `first`, each evaluation from `start`
     traced alone, from the walk `(latest, slope)` so far (`walked`; `first` twice where None, a walk's
     start): each reads its point (`walked_point`) through `evaluate(index, evaluation, point)`, which
     returns its offsets `G`, and moves the walk by them (`walked_moved`), as a scan of the evaluations does
     a row of `plan_steps` at a time (`rows`, built here where None). The walk's end: its last estimate, or
     its integration's endpoint."""
-    steps = plan_steps(plan, first.dtype) if rows is None else rows
-    latest, slope = (first, first) if walked is None else walked
+    steps = plan_steps(plan, bank_point(first).dtype) if rows is None else rows
+    latest, slope = (first, bank_point(first)) if walked is None else walked
     for index, evaluation in enumerate(plan[start:], start):
         row = jax.tree.map(lambda column, index=index: column[index], steps)
         offsets = evaluate(index, evaluation, walked_point(row, first, latest, slope))
         latest, slope = walked_moved(row, first, latest, slope, offsets)
+        if observe is not None:
+            observe(latest, index + 1)
     return latest
 
 

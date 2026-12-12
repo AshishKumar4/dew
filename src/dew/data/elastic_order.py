@@ -8,12 +8,13 @@ from __future__ import annotations
 import collections
 import itertools
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple, overload
+from typing import TYPE_CHECKING, NamedTuple
 
 import grain.python as pygrain
 
 from dew._records import integer, record
 from dew.batch import Batch
+from dew.data.dataset import IndexedRows
 from dew.data.storage import MIRRORS, carried_mirrors
 
 if TYPE_CHECKING:
@@ -31,7 +32,7 @@ type Grouping = Callable[[], Callable[[Sequence], Packet]]
 """What makes a worker's group of inputs one element (`handoff._Grouped`): called once a read opens."""
 
 
-class _Gathered(pygrain.MapDataset):
+class _Gathered(IndexedRows["Packet"]):
     """`rows`' inputs from `start` on in groups of `size` consecutive ones, each gathered by index and
     grouped (`grouping`), the last group the inputs that remain: Grain's batch of a map, which a Grain
     step that drops inputs (a filter's, read as None) refuses to follow, read input by input. An endless
@@ -46,15 +47,7 @@ class _Gathered(pygrain.MapDataset):
     def __len__(self) -> int:
         return self._groups
 
-    @overload
-    def __getitem__(self, index: slice) -> pygrain.MapDataset: ...
-
-    @overload
-    def __getitem__(self, index: int) -> Packet: ...
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return self.slice(index)
+    def record(self, index: int) -> Packet:
         first = self._start + index * self._size
         last = min(first + self._size, len(self._rows))
         return self._grouping([self._rows[at] for at in range(first, last)])

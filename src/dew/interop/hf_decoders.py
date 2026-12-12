@@ -48,7 +48,6 @@ from dew.interop.decoder_families import ENTRIES
 from dew.interop.decoder_parts import (
     NO_AUDIO,
     ROPE_SPELLINGS,
-    SLICED,
     AudioFields,
     DecoderFamily,
     DecoderFields,
@@ -61,11 +60,11 @@ from dew.interop.decoder_parts import (
     folder_config,
     held_parts,
     modeling_overrides,
-    part_plan,
     record_float,
     record_int,
     refuse,
     refuse_drafter,
+    stored_order,
     translated,
 )
 from dew.interop.layouts import ConfigField, ConfigLayout
@@ -1314,52 +1313,15 @@ def read_wrapper(
     return variables, readings, media, language_names
 
 
-def _stack_experts(params: LazyTree) -> None:
-    """Stack per-expert `experts/K/projection` dicts, and a table's `shards/K/table` row shards, into
-    `[E, ...]` leaves (`decoder_parts.expert_slot`).
-
-    A checkpoint names one tensor per expert while the tree keeps one leaf
-    per projection stacked on an expert dimension, so after the flat map
-    each sparse layer's digit-keyed dicts stack in expert order. A layer
-    whose experts do not form a dense `0..E-1` run refuses.
-    """
-    blocks = [(layer, block) for layer, block in params.items()
-              if isinstance(block, dict) and layer.startswith('layers_')]
-    # An MTP depth's block routes like the layer before it.
-    for depth, block in params.items():
-        nested = block.get('block') if isinstance(block, dict) else None
-        if depth.startswith(('mtp_', 'dspark_')) and isinstance(nested, dict):
-            blocks.append((depth, nested))
-    slots = [(f'{layer}.{name}', slot, sliced) for layer, block in blocks for name, slot in block.items()
-             if name in ('mlp', 'self_attn', 'engram') and isinstance(slot, dict) for sliced in SLICED]
-    for layer, mlp, sliced in slots:
-        experts = mlp.get(sliced)
-        if not isinstance(experts, dict):
-            continue
-        if not any(index.isdigit() for index in experts):
-            continue
-        # The value experts' router sits beside their digit-keyed projections (`RoutedValues`).
-        indices = sorted((index for index in experts if index.isdigit()), key=int)
-        if ([int(index) for index in indices]
-                != list(range(len(indices)))):
-            raise ValueError(
-                f"{layer} experts {indices} are not a dense 0..E-1 run")
-        stacked: LazyTree = {}
-        first = experts[indices[0]]
-        if not isinstance(first, dict):
-            raise ValueError(f"{layer} expert {indices[0]} is a tensor, not projections")
-        kind = 'kernel' if sliced == 'experts' else 'embedding'
-        for projection in first:
-            leaves = []
-            for index in indices:
-                expert = experts[index]
-                node = expert.get(projection) if isinstance(expert, dict) else None
-                leaf = node.get(kind) if isinstance(node, dict) else None
-                if not isinstance(leaf, SourceLeaf):
-                    raise ValueError(f"{layer} {sliced} {index} has no {projection} {kind}")
-                leaves.append(leaf)
-            stacked[projection] = {kind: SourceLeaf.stack(leaves, f"{layer} {sliced}' {projection}")}
-        mlp[sliced] = {**{name: node for name, node in experts.items() if not name.isdigit()}, **stacked}
+def _stack_experts(variables: LazyTree, groups: dict[tuple[str, ...], dict[int, SourceLeaf]]) -> None:
+    """Each projection of a bank must hold the same dense range of experts or table shards."""
+    counts: dict[tuple[str, ...], int] = {}
+    for path, rows in groups.items():
+        count = counts.setdefault(path[:-2], len(rows))
+        name = '/'.join(path)
+        if len(rows) != count or max(rows) != count - 1:
+            raise ValueError(f"{name} slices {sorted(rows)} are not a dense 0..{count - 1} run")
+        insert(variables, path, SourceLeaf.stack([rows[index] for index in range(count)], name), name)
 
 
 def held_depths(fields: dict, params: Mapping[str, object]) -> None:
@@ -1442,21 +1404,24 @@ def read_decoder(
     readings = family.readings(hf_tensors, config)
     # params is always a collection, mapped tensors or not. A checkpoint
     # whose every tensor maps to nothing is an empty tree.
-    params: LazyTree = {}
-    variables: LazyTree = {'params': params}
+    variables: LazyTree = {'params': {}}
+    groups: dict[tuple[str, ...], dict[int, SourceLeaf]] = {}
     for name, part in held_parts(readings).items():
         path = part.path
         if path is None or name in copies:
             continue
         stored = held(part.tensor)
         dtype = checkpoint_dtype(stored.dtype, param_dtype if path[0] == "params" else "float32", path=path)
-        # The part's plan (`part_plan`): torch Linear holds [out, in]; a stacked expert kernel arrives
-        # [E, in, out], which is the layout dew keeps. Each expert's slice goes in at its own path
-        # until `_stack_experts` stacks them.
-        plan = part_plan(part, stored, family)
-        transposed = plan is not None and plan.order is not None
-        insert(variables, path, SourceLeaf((stored,), dtype, transposed=transposed), name)
-    _stack_experts(params)
+        order = stored_order(path, stored.ndim, stored.ndim)
+        leaf = SourceLeaf((stored,), dtype, transposed=order is not None)
+        if part.expert is None:
+            insert(variables, path, leaf, name)
+        else:
+            rows = groups.setdefault(path, {})
+            if part.expert in rows:
+                raise ValueError(f"{name} repeats slice {part.expert} of {'/'.join(path)}")
+            rows[part.expert] = leaf
+    _stack_experts(variables, groups)
     return (variables if lazy else materialize(variables)), readings
 
 

@@ -40,7 +40,6 @@ from dew.interop.conditioners import (
     T5Segment,
     WanConditioner,
 )
-from dew.interop.decoder_bindings import decoder_layouts
 from dew.interop.safetensors_io import LazyTensors
 from dew.interop.sources import StoredWeights
 from dew.interop.streaming import LazyTree, WeightLayout
@@ -886,8 +885,8 @@ def _bind_language_model[C: ConditionEncoder](
         variables, readings = decoders.read_decoder(
             {local: tensors[names[0]] for local, names in aliases.items()}, record, family,
             param_dtype=param_dtype, lazy=lazy)
-        layouts, kept = decoder_layouts(readings, record, family, variables,
-                                        place=lambda path: (*_TEXT_ENCODER, *path))
+        layouts, kept = decoder_parts.decoder_layouts(
+            readings, record, decoders.family_entry(family), place=lambda path: (*_TEXT_ENCODER, *path))
         bound = tuple(replace(layout, name=f"text_encoder/{name}")
                       for layout in layouts for name in aliases[layout.name])
         return variables, bound, [name for local in kept for name in aliases[local]] + [

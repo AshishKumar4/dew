@@ -509,16 +509,16 @@ class Layout:
         """The tokens of the row `bounds` counts by, one one-option question about an empty state laid
         out with room to spare, and its context's (its schema where the row reads it there): no window
         shorter, nor a context, holds its bounds."""
-        return self._laid_size(encoder, specials, 1, empty=self.state(encoder, specials, ""))
+        roomy = dataclasses.replace(self, max_len=1 << 30)
+        return roomy._laid_size(encoder, specials, 1, empty=self.state(encoder, specials, ""))
 
     def _laid_size(self, encoder: Tokenizer, specials: Specials, *options: int,
                    empty: Sequence[int]) -> tuple[int, int]:
         """A row's tokens and its context's, of a question of each of `options` one-option questions about
         an empty state, its tokens `empty`, laid out with room to spare (`bounds`)."""
-        roomy = dataclasses.replace(self, max_len=1 << 30)
         asked = {f"q{index}": Choice("x", [str(option) for option in range(count)])
                  for index, count in enumerate(options)}
-        laid = roomy.rows(encoder, specials, "", asked, tokens=empty)
+        laid = self.rows(encoder, specials, "", asked, tokens=empty)
         return sum(len(row.tokens) for row in laid), sum(len(row.context or ()) for row in laid)
 
     def row_questions(self, questions: int) -> int:
@@ -540,26 +540,10 @@ class Layout:
 
     def bounds(self, encoder: Tokenizer, specials: Specials, context_length: int | None = None,
                segments: int | None = None, context_window: int | None = None) -> Bounds:
-        """The most rows, at most `segments`, questions and options a window of `max_len` tokens
-        packs, from the fewest tokens each takes in this layout: a row of one
-        one-option question about an empty state, and what one more option or
-        one more one-option question adds to it, laid out with room to spare
-        so that nothing is cut. A window of m rows then holds at most m
-        questions and m options in m rows' tokens, and each further question
-        or option takes its own. The packer holds every window to these
-        bounds, so a row shorter still starts a new window rather than
-        outgrowing one. Where the questions are laid out in the row's context
-        (`Encoded.spans_in_context`), each row reads a context of its own of at most `context_length`
-        tokens (`DecisionInputs.context_segments`), the window's contexts at most `context_window` (one
-        row's where none is given): a window holds as many rows as its tokens hold, and as many questions
-        and options as its contexts do, a context's schema of one question taking the place a row's
-        tokens take along them.
-
-        A packed joint row (`SegmentLayout.packed`) writes each question's place and its options' labels in
-        its text, which a vocabulary can merge at any question, so no question's tokens say what a later
-        one's take: its questions are bounded by what holds of every row, each read at a token of its own
-        (`Laid.readout`, its cue's last), so a window holds no more questions than tokens; its options lie
-        on each question's grid, as a question row's do, which no window compacts (`options` None)."""
+        """Bound rows, questions and options from an uncut one-question row and the marginal tokens of
+        another question or option. Context schemas spend context tokens, independently of row tokens.
+        A packed joint row can merge token boundaries between questions: bound by one readout per token
+        instead, leaving its per-question option grid uncompacted."""
         roomy = dataclasses.replace(self, max_len=1 << 30)
         empty = self.state(encoder, specials, "")
         probe = roomy.rows(encoder, specials, "", {"q": Choice("x", ["0"])}, tokens=empty)
@@ -569,7 +553,7 @@ class Layout:
                              "context's length; give its context_length")
 
         def size(*options: int) -> tuple[int, int]:
-            return self._laid_size(encoder, specials, *options, empty=empty)
+            return roomy._laid_size(encoder, specials, *options, empty=empty)
 
         row, held = size(1)
         if row > self.max_len:
@@ -578,22 +562,25 @@ class Layout:
         most = self.max_len // row if segments is None else min(segments, self.max_len // row)
         if self.packed:
             return Bounds(most, self.max_len, None)
+        axis = int(in_context)
+        budget = self.max_len
         if in_context:
             assert context_length is not None
             if held > context_length:
                 raise ValueError(f"context_length={context_length} holds no row's schema of a "
                                  f"{type(self).__name__}, whose shortest is {held} tokens")
-            # Its questions and options stand along the window's contexts, each row's schema its own.
             budget, row = context_window or context_length, held
-            question, option = size(1, 1)[1] - held, size(2)[1] - held
-        else:
-            budget = self.max_len
-            question, option = size(1, 1)[0] - row, size(2)[0] - row
-        rows = range(1, min(most, budget // row) + 1)
-        each = min(option, question)
-        options = None if each <= 0 else max(count + int((budget - count * row) // each) for count in rows)
-        # Its rows are as many as its tokens hold; their questions and options, those their stream holds.
-        return Bounds(most, max(count + (budget - count * row) // question for count in rows), options)
+        question = size(1, 1)[axis] - row
+        each = min(size(2)[axis] - row, question)
+        last = min(most, budget // row)
+        if last < 1:
+            raise ValueError("the window must hold at least one decision row and its schema")
+
+        def capacity(cost: int) -> int:
+            # n + floor((budget - n*row)/cost) is monotone, so an endpoint attains its maximum.
+            return max(1 + (budget - row) // cost, last + (budget - last * row) // cost)
+
+        return Bounds(most, capacity(question), capacity(each) if each > 0 else None)
 
 
 LETTERS = tuple(chr(ord("A") + index) for index in range(26))
@@ -902,7 +889,7 @@ class SegmentLayout(Layout):
         the packed joint row (`joint_row`)."""
         return self.joint and any(isinstance(segment, OptionLines) for segment in self.segments or ())
 
-    @property
+    @functools.cached_property
     def written(self) -> "tuple[RowSegment, ...]":
         """The row's parts in order: its own `segments`, which its checks hold to its row's parts
         (`QUESTION_KINDS`, `JOINT_KINDS`, `__post_init__`), or the layout's built-in row (`built_in`)."""
@@ -974,14 +961,11 @@ class SegmentLayout(Layout):
         if tokens is None and self._unit == "pieces":
             # The request's questions share its state, encoded once for them all.
             tokens = self.state(encoder, specials, state)
-        # Its rows' groups of questions: every question in the one joint row, which its schema writes, else
-        # each in a row of its own, which its question segments write.
-        groups = ([dict(questions)] if self.joint
-                  else [{name: question} for name, question in questions.items()])
-        asking = questions if request is None else request
-        own = [self._written(encoder, specials, group, orders or {}, state=state, tokens=tokens,
-                             conversation=_conversation(state), request=asking, media=media)
-               for group in groups]
+        groups = (questions,) if self.joint else ({name: q} for name, q in questions.items())
+        asking, slots = questions if request is None else request, orders or {}
+        conversation = _conversation(state)
+        own = [self._written(encoder, specials, group, slots, state=state, tokens=tokens,
+                             conversation=conversation, request=asking, media=media) for group in groups]
         from dew.decision.shared_state import over_one_state
 
         return over_one_state(own, self)

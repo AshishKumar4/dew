@@ -62,9 +62,15 @@ from ..kv_cache import row_axis
 from ..nested import nested
 from ..pass_rules import (
     AnchorShift,
+    CrossPassMemory,
+    MemoryBank,
     ResidualReads,
+    StepGate,
+    TimedStep,
     TimeReads,
     answers_refined,
+    bank_lanes,
+    bank_point,
     evaluation_plan,
     latest_time,
     plan_steps,
@@ -449,10 +455,19 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
             opened = state
             state = stack(state, span=(start, end))
             offsets.append(_offset(state, opened))
-        return state, jnp.stack(offsets), store
+        point = jnp.stack(offsets)
+        return state, initial_bank(reads, point, _stream_dtype(module, x)), store
     point, weights = bank
     state, offsets = _evaluated(module, reads, x, point, weights, span, stack)
     return state, offsets, store
+
+
+def initial_bank(reads: ResidualReads, point: jax.Array, stream):
+    """Initialize each memory lane with the total offset, leaving a memory-free point alone."""
+    if not reads.memory_lanes:
+        return point
+    total = jnp.sum(point, axis=0).astype(stream)
+    return MemoryBank(point, jnp.broadcast_to(total, (reads.memory_lanes, *total.shape)))
 
 
 def _scan_reads(module) -> bool:
@@ -466,7 +481,7 @@ def _scan_reads(module) -> bool:
             and not any(watched_or_owned(site) for site in module.loop_reads))
 
 
-def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int, int], stack):
+def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack):
     """One later evaluation of the block `span` from its input `a` at the point `point` (`[blocks, B, S, D]`,
     a pass's offsets) under the reads' row `weights`: the stream starts at the anchor (`a`, moved by its
     shift where the reads hold one, `TimeReads.anchor_shift`) plus `previous_weight` times the point's sum,
@@ -476,6 +491,9 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
     float32."""
     first, _ = span
     stream = _stream_dtype(module, a)
+    point, lanes = bank_point(incoming), bank_lanes(incoming)
+    if reads.memory_lanes and lanes is None:
+        lanes = bank_lanes(initial_bank(reads, point, stream))
     anchor = a.astype(stream)
     shifted_anchor = anchor
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
@@ -483,6 +501,8 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
     # The weight the stream gives the point, as the stream's dtype holds it, as each read weighs it.
     held = jnp.asarray(np.asarray(reads.previous_weight, stream), stream)
     last = tuple(point[index].astype(stream) for index in range(point.shape[0]))
+    if lanes is not None:
+        last += (module.loop_memory.read(lanes, weights).astype(stream),)
     entered = shifted_anchor + held * jnp.sum(point, axis=0).astype(stream)
     layers = module.loop_reads
     grouped = (reads.block_size > 2 and stack.keywords["train"] and not stack.keywords["decode"]
@@ -503,7 +523,22 @@ def _evaluated(module, reads: ResidualReads, a, point, weights, span: tuple[int,
             state = stack(state, span=(start + 1, end), prior_bank=bank)
         finished.append(state - opened)
         written.append(_offset(state, opened))
-    return state + (anchor - entered).astype(state.dtype), jnp.stack(written)
+    return _write_offsets(module, reads, point, lanes, anchor, entered, state, jnp.stack(written), weights)
+
+
+def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
+    """The gate moves the point before the memory sees this evaluation's update."""
+    if reads.step_gate:
+        change = offsets - point
+        gate = module.loop_step_gate(entered, jnp.sum(change, axis=0), weights)
+        offsets = point + gate[None] * change
+        state = (anchor + jnp.sum(offsets, axis=0).astype(anchor.dtype)).astype(state.dtype)
+    else:
+        state = state + (anchor - entered).astype(state.dtype)
+    if lanes is not None:
+        lanes = module.loop_memory.update(lanes, jnp.sum(offsets, axis=0), weights)
+        return state, MemoryBank(offsets, lanes)
+    return state, offsets
 
 
 def _offset(state, opened) -> jax.Array:
@@ -519,6 +554,13 @@ def _read_weights_at(reads: ResidualReads, tau, segments) -> jax.Array:
     is its slot's selected by a one-hot over the row's few slots, exact and local to its row: no gather,
     which a partitioner lowers to an all-to-all where the times and the tokens are placed apart. The times in
     at least float32, a wider time's own (a float64 twin's)."""
+    if isinstance(tau, TimedStep):
+        # A shortcut already names tokens. Give row coordinates a singleton token
+        # axis before broadcasting a row time against a token step or vice versa.
+        def token(value):
+            value = jnp.asarray(value)
+            return value[:, None] if value.ndim == 1 else value
+        return reads.row_weights(tau=token(tau.tau), step=token(tau.step))
     tau = jnp.asarray(tau)
     tau = tau.astype(at_least_fp32(tau.dtype) if jnp.issubdtype(tau.dtype, jnp.floating) else jnp.float32)
     if tau.ndim == 2:
@@ -548,7 +590,7 @@ def refined_point(first: jax.Array, last: jax.Array, at: jax.Array) -> jax.Array
     return first + tau * (last - first)
 
 
-def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, **inputs) -> jax.Array:
+def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, **inputs):
     """Evaluate the residual block at the given offsets and time. The offsets carry
     a leading block dimension. Times may be global, per row, or per packed document.
     A training query reads the same placement as the pass that produced its anchor."""
@@ -567,10 +609,12 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
             # Each offset has the same token placement as the anchor. Replicating it
             # like a scalar query time would copy the entire trajectory to every shard.
             spec = jax.typeof(x).sharding.spec
-            point = jax.sharding.reshard(offsets, jax.sharding.PartitionSpec(None, *spec.partitions))
+            placed = jax.sharding.PartitionSpec(None, *spec.partitions)
+            point = jax.tree.map(lambda leaf: jax.sharding.reshard(leaf, placed), offsets)
         weights = _read_weights_at(reads, tau, segments)
         stack = functools.partial(module.stack, train=train, decode=False, kv_store=None, **inputs)
-        return _evaluated(module, reads, x, point, weights, loop.span(module.num_layers), stack)[1]
+        written = _evaluated(module, reads, x, point, weights, loop.span(module.num_layers), stack)[1]
+        return written if isinstance(point, MemoryBank) else bank_point(written)
 
     return _placed_passes(model, query, anchor, inputs, (tau, segments), held)
 
@@ -585,23 +629,24 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
                          "no exits, exit_gate or gathered")
 
 
-def read_modules(loop: Loop | None, num_layers: int, features: int, norm_eps: float, stream
-                 ) -> tuple[list[DepthAttention], AnchorShift | None]:
-    """A residual-read loop's reads (`ResidualReads`), declared in a looped model's `setup`: one anchored
-    depth read at each layer of its block over `num_layers` layers of `features` channels
-    (`loop_read_<layer>`), the weight each gives its sources as the block's `stream` dtype holds them
-    (`_evaluated`), and its anchor shift where its reads by time hold one (`loop_shift`, else None)."""
+def read_modules(model, num_layers: int, features: int, norm_eps: float, stream) -> None:
+    """Declare the reads and optional pass controls in the looped module's own scope."""
+    loop = model.loop
     reads = residual_reads(loop)
     assert loop is not None and reads is not None
     span = loop.span(num_layers)
-    sites = [DepthAttention(emb_features=features, norm_eps=norm_eps, sources=reads.sources(span, layer),
-                            rows=reads.read_at.rows, name=f'loop_read_{layer}',
-                            anchored=tuple(float(np.asarray(start, stream))
-                                           for start in reads.starts(span, layer)))
-             for layer in range(*span)]
-    shift = (AnchorShift(reads.read_at.knots, features, name='loop_shift')
-             if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift else None)
-    return sites, shift
+    rows = reads.read_at.rows
+    model.loop_reads = [
+        DepthAttention(emb_features=features, norm_eps=norm_eps, sources=reads.sources(span, layer),
+                       rows=rows, name=f'loop_read_{layer}', adapter_rank=reads.adapter_rank,
+                       anchored=tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer)))
+        for layer in range(*span)]
+    if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
+        model.loop_shift = AnchorShift(rows, features, name='loop_shift')
+    if reads.step_gate:
+        model.loop_step_gate = StepGate(rows, features, norm_eps, name='loop_step_gate')
+    if reads.memory_lanes:
+        model.loop_memory = CrossPassMemory(rows, reads.memory_lanes, features, norm_eps, name='loop_memory')
 
 
 def draw_reads(model, x) -> None:
@@ -616,6 +661,10 @@ def draw_reads(model, x) -> None:
         read((x,) * reads.sources(span, layer), rows)
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
         model.loop_shift(rows)
+    if reads.step_gate:
+        model.loop_step_gate(x, x, rows)
+    if reads.memory_lanes:
+        model.loop_memory.read(jnp.broadcast_to(x, (reads.memory_lanes, *x.shape)), rows)
 
 
 def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, **inputs):
@@ -780,7 +829,7 @@ class PassCarry(NamedTuple):
     injected: jax.Array
     store: dict | None
     left: dict | None
-    first: jax.Array | None
+    first: jax.Array | MemoryBank | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -947,7 +996,8 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
 def _read_leaf(loop: Loop, own: str) -> bool:
     """Whether the decoder's own subtree `own` is a residual read's (`read_modules`: `loop_read_<layer>`,
     `loop_shift`)."""
-    return residual_reads(loop) is not None and (own.startswith("loop_read_") or own == "loop_shift")
+    return residual_reads(loop) is not None and (
+        own.startswith("loop_read_") or own in ("loop_shift", "loop_step_gate", "loop_memory"))
 
 
 def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
@@ -1145,13 +1195,15 @@ class _Passes:
     pass then draws from too."""
     driven: Driven | None = None
     """A caller's own passes (`Loop.drive`), run in place of the block's, each later one traced alone."""
-    first_offsets: jax.Array | None = None
+    first_offsets: jax.Array | MemoryBank | None = None
     """A residual-read loop's first pass's sub-blocks' offsets (`_read_pass`), which a sampler reads beside
     each estimate and the walk's ends sow (`REFINEMENT`, a loop answering a refined query alone:
     `answers_refined`); None for any other loop."""
     refining: jax.Array | None = None
     """The times of the refined query the call asks after the walk (`run_loop`'s, `queried`), None where it
     asks none."""
+    mid_step: int | jax.Array | None = None
+    mid: jax.Array | MemoryBank | None = None
     estimates: list | None = None
     """Every later pass's estimate of a walk from the last estimate whose ends are sown, in pass order, each
     a chunk of passes `[n, ...]` cut from the gradient (`REFINEMENT`'s `estimates`); None where none is
@@ -1290,6 +1342,14 @@ class _Passes:
                 and not module.is_initializing())
         if sows and loop.walk.latest and passes is None and not self.stops:
             self.estimates = []
+        if sows and reads is not None and reads.shortcut:
+            # Keep exactly the same point as a shorter prefix. Only the memory
+            # lanes live in stream precision, even when the stream is bfloat16.
+            self.mid = jax.lax.stop_gradient(bank)
+            if passes is None:
+                self.mid_step = max(1, (loop.steps - 1) // 2) if loop.steps > 1 else 0
+            else:
+                self.mid_step = jnp.where(passes > 1, jnp.maximum(1, (passes - 1) // 2), 0)
         if reads is not None and not loop.walk.latest:
             x, bank = self.sampled(module, x, bank)
         else:
@@ -1298,19 +1358,42 @@ class _Passes:
             x, bank = (self.fixed(x, bank) if passes is None else self.scanned(
                 x, bank, range(1, loop.steps), exit_stop=False, enter_stop=False, passes=passes))
         if sows and bank is not None:
-            # The walk's ends, cut from the gradient: what an objective reads of the forward it ran, sown
-            # where a refined query answers it (`answers_refined`), a loop by pass sowing none; beside them
-            # every later pass's estimate where a walk from the last estimate collects them.
-            estimates = jnp.concatenate(self.estimates) if self.estimates else None
-            before = None if estimates is None else (
-                self.first_offsets if len(estimates) == 1 else estimates[-2])
-            for name, value in (("anchor", self.injected), ("first", self.first_offsets), ("last", bank),
-                                *((("before", before),) if before is not None else ()),
-                                *((("estimates", estimates),) if estimates is not None else ())):
-                module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
+            self.sow_walk(module, bank, passes)
         if self.refining is not None and not module.is_initializing():
             module.sow(REFINEMENT, "estimate", self.queried(module, bank))
         return x
+
+    def sow_walk(self, module, bank, passes):
+        """Publish detached offsets. Counted walks keep at most one intermediate bank."""
+        def keep(name, value):
+            if value is not None:
+                module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
+
+        first = bank_point(self.first_offsets)
+        keep("anchor", self.injected)
+        keep("first", first)
+        keep("last", bank_point(bank))
+        keep("lanes_last", bank_lanes(bank))
+        if self.estimates:
+            history = jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates)
+            estimates = bank_point(history)
+            keep("before", first if len(estimates) == 1 else estimates[-2])
+            keep("estimates", estimates)
+            keep("lanes_history", bank_lanes(history))
+        if self.mid is not None:
+            plan = evaluation_plan(self.loop.sampler, self.loop.steps, self.loop.horizon)
+            times = jnp.asarray([0.0, *(row.tau for row in plan)], jnp.float32)
+            keep("mid", bank_point(self.mid))
+            keep("lanes_mid", bank_lanes(self.mid))
+            keep("mid_time", times[self.mid_step])
+            keep("mid_step", jnp.asarray(self.mid_step, jnp.int32))
+            keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
+
+    def remember(self, bank, step):
+        if self.estimates is not None:
+            self.estimates.append(jax.tree.map(lambda leaf: jax.lax.stop_gradient(leaf)[None], bank))
+        if self.mid_step is not None and step == self.mid_step:
+            self.mid = jax.lax.stop_gradient(bank)
 
     def opened(self, module, x):
         """The block's first pass over its input `x` (`injected`): the block's own (`run_block`, through the
@@ -1370,14 +1453,15 @@ class _Passes:
         reads = residual_reads(self.loop)
         assert reads is not None and self.first_offsets is not None and self.injected is not None
         anchor = jax.lax.stop_gradient(self.injected)
-        point = refined_point(self.first_offsets, last, token_times(self.refining, anchor.shape[:-1]))
+        times = token_times(self.refining, anchor.shape[:-1])
+        point = jax.tree.map(lambda first, end: refined_point(first, end, times), self.first_offsets, last)
         # The reads' weights at the times as `refined` forms them: one scalar's `[knots]`, a row's
         # `[B, 1, knots]`, a token's `[B, S, knots]`.
         weights = reads.row_weights(tau=jnp.asarray(self.refining, jnp.float32))
         weights = weights[:, None] if weights.ndim == 2 else weights
         unwritten = nn.map_variables(self.run_block, mapped_collections=True, init=False, mutable=False)
         _, estimate, _ = unwritten(module, anchor, (point, weights), **self.inputs)
-        return estimate
+        return bank_point(estimate)
 
     def sampled(self, module, x, first):
         """A residual-read loop's later evaluations by its sampler (`Loop.sampler`, `evaluation_plan`), its
@@ -1402,9 +1486,9 @@ class _Passes:
             raise ValueError(f"under the {loop.sampler!r} sampler the coda reads the integration's endpoint, "
                              "which no evaluation of the block published: a coda reading what the block's "
                              "layers publish runs under the fixed or rising sampler")
-        rows = plan_steps(plan, first.dtype)
+        rows = plan_steps(plan, bank_point(first).dtype)
         scanned = range(1, len(plan) + 1 - self.last_apart)
-        latest = slope = first
+        latest, slope = first, bank_point(first)
         if not self.train and self.form(scanned) == "scanned":
             x, (latest, slope) = self.scanned(x, None, scanned, exit_stop=False, enter_stop=False,
                                               walk=(first, rows, latest, slope))
@@ -1420,7 +1504,8 @@ class _Passes:
                                        enter_stop=False, theta=weights)
             return offsets
         # The walk finished before its state is read: each evaluation moves it (`evaluate`).
-        latest = walk(plan, first, evaluate, start=len(scanned), walked=(latest, slope), rows=rows)
+        latest = walk(plan, first, evaluate, start=len(scanned), walked=(latest, slope), rows=rows,
+                      observe=self.remember if self.mid is not None else None)
         return self.integrated(module, x, latest, len(plan))
 
     def integrated(self, module, x, latest, evaluations: int):
@@ -1432,7 +1517,7 @@ class _Passes:
         if loop.walk.integrates and evaluations > 1:
             wide = at_least_fp32(x.dtype)
             assert self.injected is not None
-            endpoint = self.injected.astype(wide) + jnp.sum(latest, axis=0)
+            endpoint = self.injected.astype(wide) + jnp.sum(bank_point(latest), axis=0)
             x = endpoint.astype(_stream_dtype(module, self.injected))
         return x, latest
 
@@ -1696,8 +1781,8 @@ class _Passes:
             normed = output if end == model.num_layers and model.normed_output else None
         (x, bank), _, self.left = self.stepped(model, (x, bank), theta, step=step, view=view, normed=normed,
                                                enter_stop=enter_stop, exits=False)
-        if self.estimates is not None:
-            self.estimates.append(jax.lax.stop_gradient(bank)[None])
+        if self.loop.walk.latest:
+            self.remember(bank, step)
         return x, bank
 
     def stepped(self, module, carry, theta=None, *, step=None, view=None, normed=None, exit_stop=False,
@@ -1785,8 +1870,7 @@ class _Passes:
                                    trans_out_fn=view.outside, mutable=True)
             (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
             exits.append(exited)
-            if self.estimates is not None:
-                self.estimates.append(jax.lax.stop_gradient(bank)[None])
+            self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
         # that pass's states alone: a stack of every pass's, as a scan's outputs are, sets a pass axis
         # before a batch split over a mesh, whose rows the gate's projection cannot merge with it.
@@ -1836,13 +1920,20 @@ class _Passes:
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
         xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
-        if self.estimates is not None:
-            # The estimate before the last is already in this history. Carry only the current offsets.
+        if self.estimates is not None or self.mid is not None:
+            # Carry the midpoint only for a shortcut query. The optional static
+            # history contains the points that a best-pass target compares.
             def keeping(module, carry, step_inputs):
-                ran, exits = later(module, carry, step_inputs)
-                return ran, (exits, jax.lax.stop_gradient(ran[1]))
-            (x, bank), (exits, estimates) = self.scan(keeping, steps, (x, bank), xs)
-            self.estimates.append(estimates)
+                state, mid = carry
+                ran, exits = later(module, state, step_inputs)
+                current = jax.lax.stop_gradient(ran[1] if walk is None else ran[1][0])
+                if mid is not None:
+                    take = step_inputs[1] == self.mid_step
+                    mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
+                return (ran, mid), (exits, current if self.estimates is not None else None)
+            ((x, bank), self.mid), (exits, estimates) = self.scan(keeping, steps, ((x, bank), self.mid), xs)
+            if self.estimates is not None:
+                self.estimates.append(estimates)
             leavings, outputs, gated = exits
         else:
             (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), xs)

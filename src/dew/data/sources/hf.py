@@ -8,14 +8,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import grain.python as grain
-import numpy as np
 
 from dew._records import record
 from dew.batch import Batch
 from dew.data.dataset import Closeable, Records
-from dew.data.pipeline import Dataset
 
-from .base import Read, Shard, ShardManifest, _single_indexed_manifest, source_record
+from .base import Provider, Read, Shard, ShardManifest, _single_indexed_manifest, source_record
 from .codec import Value
 from .iterator import _Stream, _StreamIterator
 
@@ -33,7 +31,7 @@ class _HFShard(Shard):
 
 
 @dataclass(frozen=True, eq=False)
-class HF(Dataset):
+class HF(Provider):
     """A `datasets.Dataset`, read by index from its Arrow table or as one
     stream of it, or an `IterableDataset`, read over its shards whose
     positions its own `state_dict` checkpoints; the `.map()`s it holds are already applied. An
@@ -59,7 +57,7 @@ class HF(Dataset):
 
         if not isinstance(self.dataset, IterableDataset):
             return
-        if self.identity is None:
+        if not self.identity:
             raise ValueError("an IterableDataset has no fingerprint of its content; give its identity, with "
                              "its version, so a resume can tell it from another stream: "
                              "from_hf(dataset, identity=)")
@@ -96,8 +94,7 @@ class HF(Dataset):
 
         if not isinstance(self.dataset, Arrow):
             raise ValueError(f"{self.describe()} is an IterableDataset, read only as a stream")
-        rows = arrow_rows(self.dataset)
-        return tuple(rows[index] for index in range(len(rows))) if read == "memory" else rows
+        return self._held_rows(arrow_rows(self.dataset), read)
 
     def manifest(self) -> ShardManifest:
         from datasets import Dataset as Arrow
@@ -125,9 +122,6 @@ class HF(Dataset):
 
         rows = {"rows": len(self.dataset)} if isinstance(self.dataset, Arrow) else {}
         return {"class_names": class_names(self.dataset.features), **rows}
-
-    def lengths(self) -> np.ndarray | None:
-        return None
 
 
 def arrow_rows(dataset: datasets.Dataset) -> grain.MapDataset:

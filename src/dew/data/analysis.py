@@ -34,6 +34,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import JSON, json_value, record
+from dew.data.compilation import once
 from dew.data.completion import cuts
 from dew.data.pipeline import (
     TOKEN_FIELDS,
@@ -80,7 +81,15 @@ from dew.data.pipeline import (
     runs,
     with_children,
 )
-from dew.data.plan import Manifest, StepIdentity, _changed, _semantic, identified, streams_parquet
+from dew.data.plan import (
+    Manifest,
+    StepIdentity,
+    _changed,
+    _semantic,
+    identified,
+    rule_in_force,
+    streams_parquet,
+)
 from dew.data.sources.base import (
     READS,
     SAME_ROWS,
@@ -109,6 +118,7 @@ def _store(source: Source) -> Source:
     return store
 
 
+@once
 def _opened(store: Source) -> set[int]:
     """The stores a whole read of `store` opens, by identity: those its fields hold (a concatenation's, a
     view's source), each in turn, else itself (`dew.data.compile._pin_sources` reads apart only stores no
@@ -333,7 +343,8 @@ def _promoted(pipeline: Pipeline) -> Pipeline:
         # A token store's own stream, cut where the windows are written: read by index.
         stride = first.seq_len if first.stride is None else first.stride
         source, stages = WindowSource(source, source.tokens, first.seq_len, stride), stages[1:]
-    return dataclasses.replace(pipeline, source=source, stages=stages)
+    return pipeline if source is pipeline.source and stages is pipeline.stages else dataclasses.replace(
+        pipeline, source=source, stages=stages)
 
 
 def _none_empty(source: Source) -> bool:
@@ -415,10 +426,12 @@ def _lowers(pipelines: Sequence[Pipeline], read: Read) -> bool:
 
 def _unsupported(pipelines: Sequence[Pipeline], read: Read) -> list[Source]:
     """The sources under `pipelines` that cannot take `read`, asked together."""
-    sources = [source for pipeline in pipelines for _, source in _leaves(pipeline)]
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(sources)))) as readers:
-        supported = tuple(readers.map(lambda source: source.supports(read), sources))
-    return [source for source, available in zip(sources, supported, strict=True) if not available]
+    sources = list({id(source): source for branch in pipelines for _, source in _leaves(branch)}.values())
+    if len(sources) < 2:
+        return [source for source in sources if not source.supports(read)]
+    with ThreadPoolExecutor(max_workers=min(8, len(sources))) as readers:
+        supported = readers.map(lambda source: source.supports(read), sources)
+        return [source for source, ok in zip(sources, supported, strict=True) if not ok]
 
 
 def _at(stages: Sequence[Stage], kinds: type | tuple[type, ...]) -> int | None:
@@ -588,21 +601,24 @@ def _configured(
     the run's (`shared`)."""
     pipeline = with_children(pipeline, functools.partial(_configured, shared=shared, scope=scope))
     source = pipeline.source
-    local = shared if isinstance(source, Combined) else source.metadata() if stated is None else stated
-    stages: list[Stage] = []
-    for stage in pipeline.stages:
+    local = shared if isinstance(source, Combined) else stated
+    changed: list[Stage] | None = None
+    for at, stage in enumerate(pipeline.stages):
         if not isinstance(stage, Configured) or (scope is not None and stage.scope != scope):
-            stages.append(stage)
             continue
-        metadata = shared if stage.scope == "run" else local
+        if local is None and not isinstance(source, Combined) and stage.scope == "source":
+            local = source.metadata()
+        metadata = shared if stage.scope == "run" or local is None else local
         missing = sorted(set(stage.needs) - metadata.keys())
         if missing:
             raise ValueError(
                 f"{_name(pipeline)} step {_identity(stage).name} needs metadata {missing}; "
                 "provide producer metadata, the step's settings or read='memory'"
             )
-        stages.append(_bind(stage, metadata))
-    return dataclasses.replace(pipeline, source=source, stages=tuple(stages))
+        if changed is None:
+            changed = list(pipeline.stages)
+        changed[at] = _bind(stage, metadata)
+    return pipeline if changed is None else dataclasses.replace(pipeline, stages=tuple(changed))
 
 
 def _bind(stage: Configured, metadata: Mapping[str, object]) -> Map | RandomMap | FlatMap | MapWithIndex:
@@ -985,8 +1001,13 @@ def _analyzed(
     pipeline: Pipeline, read: Read, *, validation: bool = False, promotion: bool = False, bound: bool = False,
     sealing: bool = False,
 ) -> _Lowering:
-    """The analysis of `pipeline` at `read`, a scored branch with
-    `validation`. A token split in a training order cut per share is refused
+    return _lowering(pipeline, read, validation, promotion, bound, sealing, rule_in_force())
+
+
+@once
+def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool, bound: bool,
+              sealing: bool, _version: int) -> _Lowering:
+    """Analyze one chain under this plan version. A training token split in a per-share order is refused
     once the steps are bound, since an unbound configured step may still be
     one a memory read runs eagerly; a scored branch reads its whole order in
     one canonical pass, so its split is whole. With `bound`, a cache after
@@ -1059,7 +1080,8 @@ def _analyzed(
     repeats = [stage.epochs for stage in steps if isinstance(stage, Repeat)]
     parts_unending, unending, records_unending, onward = _finiteness(
         stages, () if joined else lowered, per_share and not validation and not repeats)
-    written = next(((index, stage) for index, stage in enumerate(stages) if isinstance(stage, Repeat)), None)
+    repeat = pipeline.repeat_at
+    written = None if repeat is None else (repeat, stages[repeat])
     # A concatenation's repeat stays where it is written: its root is a join, which no shard reader repeats.
     absorbed = (
         written
@@ -1069,7 +1091,8 @@ def _analyzed(
         and all(isinstance(stage, _ROOTED) and not _random(stage) for stage in stages[: written[0]])
         else None
     )
-    epochs = None if written is None else 1 if absorbed is None else absorbed[1].epochs
+    repeated_stage = None if absorbed is None else absorbed[1]
+    epochs = None if written is None else repeated_stage.epochs if isinstance(repeated_stage, Repeat) else 1
     lowering = _Lowering(
         per_share,
         lowered,

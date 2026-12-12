@@ -54,7 +54,6 @@ from dew.data.analysis import (
     _member_keys,
     _name,
     _steps,
-    _until,
     _volatile,
     _written,
     groups_held,
@@ -68,6 +67,7 @@ from dew.data.dataset import (
     SHARED_BYTES,
     DataPartition,
     FilledBatch,
+    IndexedRows,
     Loading,
     Ranges,
     Records,
@@ -103,7 +103,7 @@ from dew.data.mixing import (
     TokenDeficit,
     mixed_indexed,
 )
-from dew.data.ordering import Places, Skipping, place_of
+from dew.data.ordering import Places, Skipping
 from dew.data.passes import Passes, barren_bound, varies
 from dew.data.pipeline import (
     ACCOUNTS,
@@ -166,7 +166,6 @@ from dew.data.sources import base
 from dew.data.sources.base import Read, Shard, ShardManifest, ShardOpener, Source, materialized, records_of
 from dew.data.steps.text import LayoutRule, ValidTargets, counted_window, recounted
 from dew.data.text import Chunks
-from dew.data.tokens import _WrappingDataset
 
 if TYPE_CHECKING:
     from dew.data.cache import Cache
@@ -194,7 +193,7 @@ def _dropping(pipeline: Pipeline, lowering: _Lowering) -> bool:
     if any(_dropping(child, analyzed)
            for child, analyzed in zip(children(pipeline), lowering.children, strict=True)):
         return True
-    batched = _until(pipeline.stages, (BatchStage,))
+    batched = pipeline.batch_at
     return any(_drops(stage) or isinstance(stage, Native) for stage in pipeline.stages[:batched])
 
 
@@ -209,11 +208,11 @@ def _streamed_take(pipeline: Pipeline, read: str) -> bool:
     if any(_streamed_take(child, read) for child in children(pipeline)):
         return True
     bound = examples_limit(pipeline.stages)
-    batched = _until(pipeline.stages, (BatchStage,))
+    batched = pipeline.batch_at
     return any(isinstance(stage, Limit) and at != bound for at, stage in enumerate(pipeline.stages[:batched]))
 
 
-class _Marked(pygrain.MapDataset):
+class _Marked(IndexedRows[Record]):
     """Indexed records with a marker (`Rejected(reason)`) in place of each that reads as None, a
     store's missing input or one a Grain step dropped, which Grain would pass over unseen: a loading
     worker whose inputs are all None still hands one on for each (`_Build.pooled`)."""
@@ -225,15 +224,7 @@ class _Marked(pygrain.MapDataset):
     def __len__(self) -> int:
         return len(self._records)
 
-    @overload
-    def __getitem__(self, index: slice) -> pygrain.MapDataset: ...
-
-    @overload
-    def __getitem__(self, index: int) -> Record: ...
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return self.slice(index)
+    def record(self, index: int) -> Record:
         value = self._records[index]
         return Rejected(self._reason) if value is None else value
 
@@ -721,7 +712,7 @@ def _token_spans(documents: Iterable[Record], split: TokenSplit) -> list[tuple[i
     return spans
 
 
-class _GroupedRows(_WrappingDataset):
+class _GroupedRows(IndexedRows[Batch]):
     """A same-rows batched step over an indexed order: each record as its group of `size` consecutive
     records makes it (`BatchedGroups`; 9007), at most `held` kept (`groups_held`), each made once (9711)."""
 
@@ -742,6 +733,7 @@ class _GroupedRows(_WrappingDataset):
         return len(self._parent)
 
     def record(self, index: int) -> Batch:
+        index %= len(self)
         group = index // self._size
         with self._lock:
             made = self._made.get(group)
@@ -766,7 +758,7 @@ class _GroupedRows(_WrappingDataset):
         return record(made.result()[index % self._size], "batched row")
 
 
-class _TokenSplit(_WrappingDataset):
+class _TokenSplit(IndexedRows[Batch]):
     """A token split of a finite indexed order: the spans `_token_spans` keeps, or those resolved already."""
 
     def __init__(self, parent: pygrain.MapDataset, split: TokenSplit,
@@ -780,7 +772,7 @@ class _TokenSplit(_WrappingDataset):
         return len(self.spans)
 
     def record(self, index: int) -> Batch:
-        document, first, last = self.spans[index]
+        document, first, last = self.spans[index % len(self)]
         return {
             key: np.asarray(column)[first:last] if key in self._split.fields else column
             for key, column in record(self._parent[document], "token split document").items()
@@ -869,7 +861,7 @@ class _FilledIterator(pygrain.DatasetIterator):
             fill.close()
 
 
-class _Inputs(pygrain.MapDataset):
+class _Inputs(IndexedRows[Record | tuple[Record, ...]]):
     """A cache read by input, as the source's rows are: by index, at `positions` (the inputs a store
     holds, those it misses skipped, as an uncached read skips them), each input's outputs, or the
     one output of each where the cache holds one record for each input (`single`). The cache writes
@@ -882,15 +874,7 @@ class _Inputs(pygrain.MapDataset):
     def __len__(self) -> int:
         return len(self._cached) if self._positions is None else len(self._positions)
 
-    @overload
-    def __getitem__(self, index: slice) -> pygrain.MapDataset: ...
-
-    @overload
-    def __getitem__(self, index: int) -> Record | tuple[Record, ...]: ...
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return self.slice(index)
+    def record(self, index: int) -> Record | tuple[Record, ...]:
         position = index if self._positions is None else int(self._positions[index % len(self)])
         outputs = self._cached[position]
         return outputs[0] if self._single and isinstance(outputs, tuple) else outputs
@@ -1398,7 +1382,7 @@ class _Build:
         A stage after the batch draws for this share's part of each batch, which other shares'
         parts must not repeat, so its seed adds the share where there is more than one."""
         drawn = sum(isinstance(stage, (RandomMap, Native)) for stage in pipeline.stages[:at])
-        batched = any(isinstance(stage, BatchStage) for stage in pipeline.stages[:at])
+        batched = pipeline.batch_at < at
         share = (partition.index, partition.count) if batched and partition.count > 1 else ()
         key = (self.seed, *self.corpus, drawn, *share)
         return int(np.random.SeedSequence(key).generate_state(1, np.uint32)[0])
@@ -1850,7 +1834,7 @@ class _Build:
         """`rows` at `pipeline`'s stage `at`, past the places of its corpus the run trained already where the
         stage is the slice a phase continues it from (`skipped`, written after its first repeat)."""
         skips = self.skipped.get(self.corpus)
-        repeat = None if skips is None else place_of(pipeline)
+        repeat = None if skips is None else pipeline.repeat_at
         return rows if skips is None or repeat is None or at != repeat + 1 else Skipping(rows, *skips)
 
     def hand_off(self, pipeline: Pipeline, consumed: int, carried: int, rows: Rows, *,
@@ -2179,10 +2163,8 @@ class _Build:
         (`pass_batches`). Each worker past the last batch reads nothing, yet starts a process that imports
         the program and keeps about six pipes open until the reader is collected."""
         loading = self.loading
-        # Read in turn, no thread reading ahead, so a batch's time is the work that makes it.
-        bare = dataclasses.replace(self, loading=dataclasses.replace(loading, workers=0, threads=0,
-                                                                     read_buffer=0))
-        size = next(stage for stage in pipeline.stages if isinstance(stage, BatchStage)).size
+        if loading.workers != "auto" and not loading.worker_count:
+            return self
         if loading.workers == "auto" and not (self.global_order or self.in_order):
             # A read whose rows are its workers' count's (`in_order`) reads in the process, so its rows and
             # its position are one host's and another's alike.
@@ -2191,22 +2173,23 @@ class _Build:
             # A global order is read by the batch, as an elastic read is, a batch's count of its inputs a
             # group (`_InputOrder`, `_StreamOrder`); any other order by the record (`batch_order`).
             grouped = self.global_order or self.elastic
-            with _closing(bare.batched(pipeline, DataPartition())[0]) as sampled:
-                loading = loading.resolved(sampled, reads=1 if grouped else size, batches=batches)
+            with _closing(self._serial().batched(pipeline, DataPartition())[0]) as sampled:
+                loading = loading.resolved(sampled, reads=1 if grouped else self.batch, batches=batches)
         if loading.worker_count and (passed := self.pass_batches(pipeline)) is not None:
             loading = dataclasses.replace(loading, workers=min(loading.worker_count, passed))
-        return dataclasses.replace(self, loading=loading)
+        return self if loading is self.loading else dataclasses.replace(self, loading=loading)
+
+    def _serial(self) -> _Build:
+        return dataclasses.replace(self, loading=dataclasses.replace(self.loading, workers=0, threads=0,
+                                                                     read_buffer=0))
 
     def pass_batches(self, pipeline: Pipeline) -> int | None:
         """The batches one pass over `pipeline` reads, where it ends (a pass that is no endless training
         order's) and its rows are indexed; None otherwise."""
         if self.training and self.lowering.endless:
             return None
-        size = next(stage for stage in pipeline.stages if isinstance(stage, BatchStage)).size
-        bare = dataclasses.replace(self, loading=dataclasses.replace(self.loading, workers=0, threads=0,
-                                                                     read_buffer=0))
-        with _closing(bare.records(pipeline, DataPartition())) as rows:
-            return -(-len(rows) // size) if isinstance(rows, pygrain.MapDataset) else None
+        with _closing(self._serial().records(pipeline, DataPartition())) as rows:
+            return -(-len(rows) // self.batch) if isinstance(rows, pygrain.MapDataset) else None
 
     def batched(
         self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
@@ -2218,8 +2201,7 @@ class _Build:
         if not isinstance(batches, pygrain.MapDataset):
             return batches, after
         stream = _as_iter(batches, self.loading)
-        batched_at = next(at for at, stage in enumerate(pipeline.stages) if isinstance(stage, BatchStage))
-        for at, stage in enumerate(pipeline.stages[:batched_at]):
+        for at, stage in enumerate(pipeline.stages[:pipeline.batch_at]):
             if isinstance(stage, Prefetch):
                 stream = _as_iter(self.stage(stream, stage, pipeline, partition, at), self.loading)
         return stream, after
@@ -2243,11 +2225,10 @@ class _Build:
             return self.elastic_batches(pipeline, partition, fill=fill)
         canonical = not self.training and not self.global_order
         rows = self.records(pipeline, DataPartition() if canonical else partition)
-        batch_stage = next(stage for stage in pipeline.stages if isinstance(stage, BatchStage))
+        batch_stage = pipeline.fixed_batch
         size = batch_stage.size if canonical else partition.rows(batch_stage.size)
         drop = batch_stage.drop_remainder if self.training else False
-        batched_at = pipeline.stages.index(batch_stage)
-        after = tuple(range(batched_at + 1, len(pipeline.stages)))
+        after = pipeline.after_batch
         if not isinstance(rows, pygrain.MapDataset):
             stream = _as_iter(rows, self.loading).batch(
                 size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn)
@@ -2294,8 +2275,7 @@ class _Build:
         rows there are, what they draw or what their place gives them (`_elastic_cut`), and keeps its
         share of each batch's rows, every count-th (`DataPartition.cut`), as a validation pass keeps
         them; the maps written after that step run on those rows alone (`_ElasticBatches`)."""
-        batch_stage = next(stage for stage in pipeline.stages if isinstance(stage, BatchStage))
-        batched_at = pipeline.stages.index(batch_stage)
+        batch_stage, batched_at = pipeline.fixed_batch, pipeline.batch_at
         cut = _elastic_cut(pipeline.stages[:batched_at])
         rows = self.records(dataclasses.replace(pipeline, stages=pipeline.stages[:cut]), DataPartition())
         maps = tuple(stage for stage in pipeline.stages[cut:batched_at] if isinstance(stage, Map))
@@ -2303,7 +2283,7 @@ class _Build:
         stream = _ElasticBatches(_as_iter(rows, self.loading), maps, partition, batch_stage.size, drop=drop,
                                  fill=fill and not drop, batch_fn=_Batched(batch_stage.batch_fn),
                                  threads=self.loading.threads)
-        return stream, tuple(range(batched_at + 1, len(pipeline.stages)))
+        return stream, pipeline.after_batch
 
     def placed[Item](self, batches: pygrain.MapDataset[Item], pipeline: Pipeline, partition: DataPartition,
                      after: tuple[int, ...]) -> pygrain.MapDataset[Item]:

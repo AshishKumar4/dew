@@ -9,13 +9,14 @@ from collections.abc import Callable
 from dew import _checkout
 
 
-def _by_owner[Owner, Result](function: Callable[[Owner], Result]) -> Callable[[Owner], Result]:
-    readings: dict[int, tuple[Owner, Result]] = {}
+def _by_owner[Owner, *Keys, Result](function: Callable[[Owner, *Keys], Result]
+                                    ) -> Callable[[Owner, *Keys], Result]:
+    readings: dict[int | tuple[object, ...], tuple[Owner, Result]] = {}
 
-    def read(owner: Owner) -> Result:
-        key = id(owner)
+    def read(owner: Owner, *keys: *Keys) -> Result:
+        key = (id(owner), *keys) if keys else id(owner)
         if key not in readings:
-            readings[key] = owner, function(owner)
+            readings[key] = owner, function(owner, *keys)
         return readings[key][1]
 
     return read
@@ -55,12 +56,13 @@ def within[Result](function: Callable[[], Result]) -> Callable[[], Result]:
     return lambda: context.copy().run(function)
 
 
-def once[Owner, Result](function: Callable[[Owner], Result]) -> Callable[[Owner], Result]:
-    """Read an object's value once in this compilation. Keep the owner alive with the cached result."""
+def once[Owner, *Keys, Result](function: Callable[[Owner, *Keys], Result]
+                              ) -> Callable[[Owner, *Keys], Result]:
+    """One value per owner identity and immutable option tuple in the current compilation."""
     @functools.wraps(function)
-    def read(owner: Owner) -> Result:
+    def read(owner: Owner, *keys: *Keys) -> Result:
         scope = _COMPILING.get()
-        return function(owner) if scope is None else scope.reading(function)(owner)
+        return function(owner, *keys) if scope is None else scope.reading(function)(owner, *keys)
 
     return read
 

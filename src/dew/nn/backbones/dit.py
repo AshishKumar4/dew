@@ -127,9 +127,8 @@ class SimpleDiT(_DiTStackOptions):
         self.output = self._output(self.patch_size, self.output_channels)
         if self.loop is not None:
             self._refuse_loop()
-            self.loop_reads, self.loop_shift = read_modules(
-                self.loop, self.num_layers, self.emb_features, self.norm_epsilon,
-                jnp.dtype(self.dtype or jnp.float32))
+            read_modules(self, self.num_layers, self.emb_features, self.norm_epsilon,
+                         jnp.dtype(self.dtype or jnp.float32))
 
     @nn.nowrap
     def _refuse_loop(self) -> None:

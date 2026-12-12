@@ -546,7 +546,8 @@ def earlier_fields(value: JSON) -> JSON:
     return class_records(value, without_removed)
 
 
-def earlier_described_fields(value: JSON) -> JSON:
+def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None
+                             ) -> JSON:
     """`value`, a data plan an earlier Dew saved, with each step description's fields its class lost since
     (`REMOVED_FIELDS`) left out: a description names its class by its dotted path beside its fields
     (`dew.data.plan.structured`), wherever it nests, a plan's step's configuration (`StepIdentity.config`,
@@ -568,6 +569,12 @@ def earlier_described_fields(value: JSON) -> JSON:
         if isinstance(held, list):
             return [described(entry) for entry in held]
         if isinstance(held, Mapping):
+            if (scalar_class is not None and len(held) == 1 and isinstance(name := held.get("class"), str)
+                    and (replacement := scalar_class[1](name)) is not None):
+                return replacement
+            if set(held) == {"step", "configured"} and isinstance(binding := held["configured"], Mapping):
+                return {"step": described(held["step"]), "configured": {
+                    k: identity(v) if k == "factory" else v for k, v in binding.items()}}
             return {key: described(entry) for key, entry in kept(held).items()}
         return held
 
@@ -576,7 +583,9 @@ def earlier_described_fields(value: JSON) -> JSON:
         if isinstance(held, list):
             return [planned(entry) for entry in held]
         if isinstance(held, Mapping):
-            return {key: ([identity(step) for step in entry] if key == "steps" and isinstance(entry, list)
+            return {key: ([identity(step) for step in entry]
+                          if key in ("steps", "ran") and isinstance(entry, list)
+                          else described(entry) if key == "stages" and isinstance(entry, list)
                           else planned(entry)) for key, entry in kept(held).items()}
         return held
 
@@ -589,8 +598,10 @@ def earlier_described_fields(value: JSON) -> JSON:
         config = step.get("config")
         # A declared identity (`StepIdentity.declared`, which a step's configuration then is too) is opaque,
         # whatever it spells (the API02 review: an identity naming a retired field read as JSON raised).
-        if (not (isinstance(config, str) and config.startswith("{")
-                 and any(f'"{field}"' in config for field in named)) or config == step.get("declared")):
+        if not isinstance(config, str) or not config.startswith("{") or config == step.get("declared"):
+            return planned(step)
+        mentioned = any(f'"{field}"' in config for field in named)
+        if not mentioned and not (scalar_class and scalar_class[0] in config):
             return planned(step)
         return {key: json.dumps(described(json.loads(config)), sort_keys=True) if key == "config"
                 else planned(entry) for key, entry in kept(step).items()}

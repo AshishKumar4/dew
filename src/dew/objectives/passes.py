@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -24,9 +24,8 @@ from dew.artifacts import Artifacts
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Ratio, Weighted
 
-PassWeighting = Literal["mean"] | Sequence[float]
-"""How a loss weighs a looped model's passes as a caller states it: "mean", every pass alike, or one weight a
-pass in order, the last pass's last, summed to one."""
+PassWeighting = Literal["mean"] | Sequence[float] | Mapping[str, float]
+"""Equal shares, a fixed vector, or {"first": w}: pass one at w and the actual output at 1-w."""
 
 
 @dataclass(frozen=True)
@@ -46,34 +45,47 @@ class PassWeights:
     it scores any model's (`over`).
     """
 
-    stated: Literal["mean"] | tuple[float, ...]
+    stated: Literal["mean"] | tuple[float, ...] | float
+    score_first: bool = False
 
     @classmethod
-    def of(cls, stated: PassWeighting | None) -> PassWeights | None:
+    def of(cls, stated: PassWeighting | None, *, score_first: bool = False) -> PassWeights | None:
         """`stated` checked (`PassWeighting`), None where it is None: the last pass alone."""
         if stated is None:
             return None
+        if isinstance(stated, Mapping):
+            first = stated.get("first")
+            if (set(stated) != {"first"} or isinstance(first, bool) or not isinstance(first, (float, int))
+                    or not 0 <= first < 1):
+                raise ValueError("pass_weights={'first': w} requires one finite share 0 <= w < 1")
+            return cls(float(first), score_first)
         if isinstance(stated, str):
             if stated != "mean":
                 raise ValueError(f"pass_weights is 'mean' or one weight a pass, got {stated!r}")
-            return cls("mean")
+            return cls("mean", score_first)
         weights = tuple(float(weight) for weight in stated)
         if not weights or not all(0.0 <= weight <= 1.0 for weight in weights):
             raise ValueError(f"pass_weights weighs each pass by a share in [0, 1], got {list(weights)}")
         if abs(math.fsum(weights) - 1.0) > len(weights) * 2.0 ** -53:
             raise ValueError(f"pass_weights' shares sum to one, got {list(weights)} "
                              f"(summing to {math.fsum(weights)!r})")
-        return cls(weights)
+        return cls(weights, score_first)
 
     def over(self, steps: int) -> tuple[float, ...] | None:
         """Each of `steps` passes' weight in order, None where every weight is the last pass's: the loss of
         the last pass alone, which no pass's exit needs. Stated weights are refused for another count."""
         if self.stated == "mean":
             weights = (1.0 / steps,) * steps
+        elif isinstance(self.stated, (int, float)):
+            if steps == 1:
+                return None
+            weights = (self.stated, *(0.0,) * (steps - 2), 1.0 - self.stated)
         elif len(self.stated) != steps:
             raise ValueError(f"pass_weights weighs {len(self.stated)} passes, and the loop runs {steps}")
         else:
             weights = self.stated
+        if len(weights) > 1 and self.score_first:
+            return weights
         return None if all(weight == 0.0 for weight in weights[:-1]) else weights
 
     def ran(self, ran: Sequence[jax.Array | bool], dtype: jax.typing.DTypeLike = jax.numpy.float32
@@ -83,9 +95,16 @@ class PassWeights:
         the passes that ran alike, `1/c` over the `c` of them, and a skipped pass none, as a loop of `c`
         passes weighs its own, each in `dtype`, the terms' (a float64 loss's shares its own); stated weights,
         one a pass of one count, are refused, as `over` refuses them for another."""
+        if isinstance(self.stated, (int, float)):
+            one = jax.numpy.ones((), dtype)
+            if not ran:
+                return (one,)
+            first = jax.numpy.where(ran[0], jax.numpy.asarray(self.stated, dtype), 0)
+            last = jax.numpy.where(ran[0], jax.numpy.asarray(1.0 - self.stated, dtype), one)
+            return (first, *(jax.numpy.zeros((), dtype),) * (len(ran) - 1), last)
         if self.stated != "mean":
-            raise ValueError("pass_weights' stated shares weigh one count of passes; a count given per call "
-                             "weighs the passes that ran alike: pass_weights='mean'")
+            raise ValueError("a sampled pass count takes pass_weights='mean' or {'first': w}, "
+                             "not a fixed vector of shares")
         held = [jax.numpy.asarray(each, dtype) for each in ran]
         count = 1.0 + functools.reduce(lambda total, each: total + each, held, jax.numpy.zeros((), dtype))
         return (*(each / count for each in held), 1.0 / count)
