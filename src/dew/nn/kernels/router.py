@@ -1,6 +1,6 @@
 """The MoE router's choice and weights in one Mosaic GPU launch a layer (`ROUTER`): a token's gate logits,
 XLA's float32 product (`dew.nn.moe.Router.logits`), through the experts' softmax (`moe.expert_softmax`: the
-largest logit off, each exponential over their sum rounded once, divided as IEEE divides), its `top_k` on the
+largest logit off, each exponential over their sum), its `top_k` on the
 scores, ties going to the lower expert as `lax.top_k` takes them, and the chosen experts' weights: their
 logits' own softmax (`moe.renormalized_softmax`), or their scores as they are where the router does not
 renormalize. XLA's router spent 13 launches a layer on these at an MoE decode step (row 14176: the softmax's
@@ -9,11 +9,11 @@ glue.
 
 A program a token row, one warpgroup, the experts spread over its threads (`scan.blocked`), a row of experts
 not a whole number of warpgroups' padded with -inf logits, which score zero after every expert: the largest
-logit and each choice are the warpgroup's reductions, and a compensated sum's pairs are added a block of the
-warpgroup's lanes at a time, then halved down its lanes through shared memory (`_total`), rounded once as
-`precision.compensated_sum`'s is; interpreted, it is that sum. Differentiated as XLA's router is, at the
-kernel's own choices: the scores' and the chosen weights' a softmax's (`categorical.probabilities`),
-whatever order asks.
+logit and each choice are the warpgroup's reductions, and the exponentials' sum is added a block of the
+warpgroup's lanes at a time, then halved down its lanes through shared memory (`_total`), a tree as XLA's
+reduction and torch's vectorized sum add; interpreted, it is `precision.fp32_sum`. Differentiated as XLA's
+router is, at the kernel's own choices: the scores' and the chosen weights' a softmax's
+(`categorical.probabilities`), whatever order asks.
 """
 
 import dataclasses
@@ -30,7 +30,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.precision import compensated_sum, divided, renormalized_sum
+from dew.nn.precision import fp32_sum
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -160,7 +160,7 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
         row = lax.axis_index("rows")
         x = plgpu.load(logits_ref.at[row], layout=layout, optimized=False)
         shifted = jnp.exp(x - jnp.max(x))
-        scores = divided(shifted, _total(shifted, held, interpret))
+        scores = shifted / _total(shifted, held, interpret)
         plgpu.store(scores_ref.at[row], scores, optimized=False)
         at = _laid(lax.broadcasted_iota(jnp.int32, (width,), 0), layout, interpret)
         slot_at = _laid(lax.broadcasted_iota(jnp.int32, (SLOTS,), 0), slots, interpret)
@@ -188,7 +188,7 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
         chosen, kept, _, tally = lax.fori_loop(0, top_k, chose, (*empty, scores, tally))
         if normalized:
             exponentials = jnp.exp(kept - jnp.max(kept))
-            kept = divided(exponentials, _total(exponentials, held, interpret))
+            kept = exponentials / _total(exponentials, held, interpret)
         plgpu.store(weights_ref.at[row], kept, optimized=False)
         plgpu.store(indices_ref.at[row], chosen, optimized=False)
         for held_counts in counts_ref:
@@ -203,7 +203,7 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
     launched = mosaic.kernel(entry, out_type=out_type, grid=(rows,), grid_names=("rows",), warpgroups=1,
                              interpret=interpret, family=family.name,
                              compiled=mosaic.compiler_params(reduction_scratch=4 * LANES), name="router",
-                             scratch=(plgpu.SMEM((2, max(width, 2 * LANES)), jnp.float32),))
+                             scratch=(plgpu.SMEM((1, max(width, 2 * LANES)), jnp.float32),))
     return tuple(launched(logits))
 
 
@@ -214,40 +214,36 @@ def _laid(values: jax.Array, layout, interpret: bool) -> jax.Array:
 
 
 HALVINGS = tuple(LANES >> step for step in range(1, LANES.bit_length()))
-"""The lanes a compensated sum's halving adds in (`_total`), from half the warpgroup's down to one."""
+"""The lanes the exponentials' sum halves through (`_total`), from half the warpgroup's down to one."""
 
 
 def _total(values: jax.Array, held, interpret: bool) -> jax.Array:
-    """The sum of `values`, a warpgroup's fp32 `[N]` (`scan.blocked`), rounded once as
-    `precision.compensated_sum`'s is, every thread holding it: stored to `held` (shared memory, `[2, at least
-    2 LANES]`), each lane's values a block of the warpgroup's lanes apart added as double-float pairs
-    (`precision.renormalized_sum`, the arithmetic a compensated sum's pairs combine by), then the lanes' pairs
-    halved through `held`'s two rows (`HALVINGS`: the first lanes each adding the pair as many lanes on, a
-    lane past them zero), the first lane's pair rounded once and the warpgroup's sum of it alone. The
+    """The sum of `values`, a warpgroup's fp32 `[N]` (`scan.blocked`), every thread holding it: stored to
+    `held` (shared memory, `[1, at least 2 LANES]`), each lane's values a block of the warpgroup's lanes apart
+    added, then the lanes' sums halved through `held`'s first row (`HALVINGS`: the first lanes each adding the
+    sum as many lanes on, a lane past them zero), the first lane's the warpgroup's sum of it alone. The
     warpgroup meets before each store, which a read of the last precedes, and after it. Interpreted,
-    `compensated_sum` itself."""
+    `precision.fp32_sum`."""
     from dew.nn.kernels.templates import mosaic, scan
 
     if interpret:
-        return compensated_sum(values, (0,))
+        return fp32_sum(values, (0,))
     lanes = scan.blocked(LANES)
     lane = _laid(lax.broadcasted_iota(jnp.int32, (LANES,), 0), lanes, interpret)
     zero = _laid(jnp.zeros((LANES,), jnp.float32), lanes, interpret)
 
-    def read(half: int, first: int) -> jax.Array:
-        return plgpu.load(held.at[half, pl.ds(first, LANES)], layout=lanes, optimized=False)
+    def read(first: int) -> jax.Array:
+        return plgpu.load(held.at[0, pl.ds(first, LANES)], layout=lanes, optimized=False)
 
     mosaic.synced(interpret)
     plgpu.store(held.at[0, pl.ds(0, values.shape[0])], values, optimized=False)
     mosaic.synced(interpret)
-    pair = (read(0, 0), zero)
+    total = read(0)
     for block in range(1, values.shape[0] // LANES):
-        pair = renormalized_sum(pair, (read(0, block * LANES), zero))
+        total = total + read(block * LANES)
     for lanes_on in HALVINGS:
         mosaic.synced(interpret)
-        for half, limb in enumerate(pair):
-            plgpu.store(held.at[half, pl.ds(0, LANES)], limb, optimized=False)
+        plgpu.store(held.at[0, pl.ds(0, LANES)], total, optimized=False)
         mosaic.synced(interpret)
-        pair = renormalized_sum(pair, (jnp.where(lane < lanes_on, read(0, lanes_on), zero),
-                                       jnp.where(lane < lanes_on, read(1, lanes_on), zero)))
-    return jnp.sum(jnp.where(lane == 0, pair[0] + pair[1], zero))
+        total = total + jnp.where(lane < lanes_on, read(lanes_on), zero)
+    return jnp.sum(jnp.where(lane == 0, total, zero))

@@ -39,7 +39,7 @@ def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     x_f32 = x.astype(jnp.float32)
     peak = jnp.max(jnp.abs(x_f32), axis=-1, initial=0.0)
     safe_peak = jnp.where(peak > 0, peak, jnp.float32(1.0))
-    normalized = precision.divided(x_f32, safe_peak[..., None])
+    normalized = x_f32 / safe_peak[..., None]
     quantized = jnp.clip(jnp.round(normalized * jnp.float32(127.0)), jnp.float32(-128.0), jnp.float32(127.0))
     return quantized.astype(jnp.bfloat16), peak
 
@@ -87,7 +87,7 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
 
     def ste_value(a: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
         x_q, peak = _quantize_activations_peak(a)
-        prod = precision.divided(run(x_q, *operands), jnp.float32(127.0))
+        prod = run(x_q, *operands) / jnp.float32(127.0)
         factor = jnp.broadcast_to(factor_of(s), prod.shape)
         return precision.twice_scaled(prod, peak[:, None], factor), prod
 

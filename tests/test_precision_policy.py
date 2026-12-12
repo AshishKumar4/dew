@@ -42,7 +42,6 @@ from dew.nn.precision import (
     compensated_add,
     compensated_difference,
     correctly_rounded_divide,
-    divided,
     exact_products,
     fp32_result_dot_general,
     power2,
@@ -667,26 +666,6 @@ def test_any_einsum_at_the_bf16_algorithm_multiplies_bf16_operands(subscripts, s
         np.testing.assert_array_equal(np.asarray(grad), np.asarray(wanted, np.float32))
 
 
-def the_gpu_divides_fp32_to_the_nearest_float():
-    """A division a program asks the GPU to round to nearest (`dew.nn.division.divided_exactly`) on XLA:GPU:
-    over 2^20 quotients of operands from 1e-4 to 10 apart, each is the float64 quotient rounded to fp32, as
-    a CPU's and the references' are, where the same program's plain division (XLA's own `div.full`, up to 2
-    ulps off) leaves some off: the program compiles with fp32 division rounded to nearest alone."""
-    from reference_error import ahead_arm
-
-    from dew.nn.division import divided_exactly
-    from dew.nn.kernels.options import owned_program
-
-    rng = np.random.default_rng(0)
-    numerator, denominator = (rng.uniform(1e-4, 10, 1 << 20).astype(np.float32) for _ in range(2))
-    # Programs with no check-1 site, prepared as an arm is in a GPU tier part (`ahead_arm`).
-    exact = ahead_arm(owned_program(divided_exactly), "the GPU's fp32 division, rounded to nearest")
-    plain = ahead_arm(owned_program(jnp.divide), "the GPU's fp32 division, its own")
-    nearest = (numerator.astype(np.float64) / denominator.astype(np.float64)).astype(np.float32)
-    np.testing.assert_array_equal(np.asarray(exact(numerator, denominator)), nearest)
-    assert (np.asarray(plain(numerator, denominator)) != nearest).any()
-
-
 def division_edges() -> tuple[np.ndarray, np.ndarray]:
     """Float32 numerators and denominators at division's edges: normal operands of every exponent, whose
     quotients overflow, fall to the subnormal grid or below it; powers of two; the largest and least normal
@@ -779,154 +758,8 @@ def divides_as_ieee_division_at_its_edges(divider: str = "", divide=None):
                                       err_msg=hex(divisor.view(np.uint32)))
 
 
-def _exactly_divided_inner(x, y):
-    from dew.nn.division import divided_exactly
-
-    return divided_exactly(x, y)
-
-
-_EXACTLY_DIVIDED_INNER = jax.jit(_exactly_divided_inner)
-
-
-def _exactly_divided_forms():
-    from dew.nn.division import divided_exactly
-
-    return {
-        "jit": divided_exactly,
-        # Its nested jit's trace taken before the program's (`test_..._stated_through_every_transformation`),
-        # which JAX's cache answers without running its Python again.
-        "nested jit traced before": lambda x, y: _EXACTLY_DIVIDED_INNER(x, y) * 2.0,
-        "grad": lambda x, y: jax.grad(lambda each: divided_exactly(each, y).sum())(x),
-        "vmap": jax.vmap(divided_exactly),
-        "scan": lambda x, y: jax.lax.scan(lambda total, pair: (total + divided_exactly(*pair).sum(), None),
-                                          0.0, (x, y))[0],
-        "remat": lambda x, y: jax.checkpoint(lambda each: divided_exactly(each, y))(x),
-    }
-
-
-@pytest.mark.parametrize("form", ["jit", "nested jit traced before", "grad", "vmap", "scan", "remat"])
-def test_a_division_asked_to_round_to_nearest_is_stated_through_every_transformation(form):
-    """A division a program asks the GPU to round to nearest (`divided_exactly`) is stated in its lowered
-    program (`compiling.exactly_divided`, its StableHLO division marked), whichever transformation holds it:
-    a nested jit whose trace JAX's cache answers without running its Python, a derivative, a batching, a
-    scan's body, a rematerialization. A flag its trace set would be dropped where the cache answers it; a
-    program's plain division states none."""
-    from dew.nn.kernels.templates import compiling
-
-    x = jax.random.uniform(jax.random.key(1), (4, 8), jnp.float32, 1.0, 2.0)
-    y = jax.random.uniform(jax.random.key(2), (4, 8), jnp.float32, 1.0, 2.0)
-    _EXACTLY_DIVIDED_INNER.trace(x, y)
-    assert compiling.exactly_divided(jax.jit(_exactly_divided_forms()[form]).trace(x, y).lower())
-    assert not compiling.exactly_divided(jax.jit(jnp.divide).trace(x, y).lower())
-
-
-ROUNDED_SITES_COMPILE = """
-import json, os, pathlib, re, sys
-import jax
-jax.devices()
-import jax.numpy as jnp
-import numpy as np
-from kernel_compile import compiling_for, lowered_for
-from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
-from dew.diffusion.schedules import DiscreteNoiseScheduler
-from dew.nn.division import divided_exactly
-from dew.nn.kernels import formats, generation, options
-from dew.nn.kernels.templates import compiling
-from dew.nn.numerics import NVFP4
-from dew.sampling.guidance import _clipped, _projected_components
-
-process = Process(DiscreteNoiseScheduler(np.linspace(1e-4, 0.02, 1000)), EpsilonPredictionTransform(),
-                  weighting=MinSNR(5.0))
-
-def plainly(x, y):
-    return x / y
-
-def apg_projection(direction, output):
-    return _projected_components(direction, output)
-def apg_clip(vector):
-    return _clipped(vector, 2.5)
-
-def min_snr_weight(t):
-    return process.weight(t)
-
-def schedule_snr(t):
-    return process.schedule.snr(t)
-
-def divided_gradient(x, y):
-    return jax.grad(lambda x, y: divided_exactly(x, y).sum(), argnums=(0, 1))(x, y)
-
-image = jax.ShapeDtypeStruct((2, 4, 8, 8), jnp.float32)
-steps = jax.ShapeDtypeStruct((16,), jnp.int32)
-rows = jax.ShapeDtypeStruct((8, 128), jnp.float32)
-
-@jax.jit
-def quantize(x):
-    return formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -127))
-
-mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90"), ("data",))
-with compiling_for("sm90", mesh), generation.run_precision(NVFP4):
-    inputs = rows.update(sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
-    program = options.jit(quantize)
-    assert not compiling.exactly_divided(program.lower(inputs))
-    program.compiled(inputs)
-    flags = os.environ["XLA_FLAGS"]
-    os.environ["XLA_FLAGS"] = flags + " --xla_backend_extra_options=-nvptx-prec-divf32=2"
-    for override in ({"xla_gpu_ftz": True}, {options.BACKEND_OPTIONS: "-nvptx-prec-divf32=1"}):
-        call = options.owned_program(quantize, step=override)
-        assert not compiling.exactly_divided(call._targeted_trace(inputs).lower())
-    os.environ["XLA_FLAGS"] = flags
-sites = {divided_exactly: (rows, rows), plainly: (rows, rows), apg_projection: (image, image),
-         apg_clip: (image,), min_snr_weight: (steps,), schedule_snr: (steps,), divided_gradient: (rows, rows)}
-found = {}
-for site, specs in sites.items():
-    lowered = lowered_for(site, specs, "sm90")
-    compiling.xla_compiled(lowered, None)
-    if site in (divided_exactly, plainly):
-        targeted = compiling.targeted(lowered, {options.BACKEND_OPTIONS: "-held=1"})
-        found[site.__name__ + "_options"] = targeted[options.BACKEND_OPTIONS]
-files = list(pathlib.Path(sys.argv[1]).rglob("*.ptx"))
-for site in (*sites, quantize):
-    ptx = "".join(path.read_text() for path in files if f"jit_{site.__name__}" in path.name)
-    instructions = re.findall(r"\\b(?:div|rcp|r?sqrt)\\.[a-z.]*f(?:32|64)\\b", ptx)
-    found[site.__name__] = sorted(set(instructions))
-print(json.dumps(found))
-"""
-
-
-def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_path):
-    """One CUDA process checks both lowering choices, the gradient and all users.
-    A marked division must preserve unrelated options and leave the next program alone."""
-    from process_support import fresh
-
-    dumped = tmp_path / "dumped"
-    found = fresh(ROUNDED_SITES_COMPILE, str(dumped), cache_dir=tmp_path / "cache",
-                  flags=f"--xla_dump_to={dumped} --xla_dump_emitter_re=ptx")
-    rounded = ["div.rn.f32"]
-    assert found == {"divided_exactly": rounded, "plainly": ["div.full.f32"],
-                     "divided_exactly_options": "-held=1,-nvptx-prec-divf32=2", "plainly_options": "-held=1",
-                     "apg_projection": rounded, "apg_clip": [*rounded, "sqrt.rn.f64"],
-                     "min_snr_weight": rounded, "schedule_snr": rounded,
-                     "divided_gradient": [*rounded, "rcp.rn.f32"], "quantize": rounded}
-
-
-def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_division():
-    """A division asked to round to nearest (`divided_exactly`) takes JAX's own division's tangent, `(dn - q
-    dd) / d`, one division both tangents share: at 2^-126 over 2^-126 with tangents of 8 each its tangent
-    is 0 (each tangent divided apart, an infinity less an infinity, NaN); in its denominator alone, at 2^127
-    over 2^63 with a tangent of 2^90, -2^91, the denominator dividing its tangent before the quotient
-    multiplies it (the quotient's product first, past fp32's range)."""
-    from dew.nn.division import divided_exactly
-
-    tiny, eight = jnp.float32(2.0**-126), jnp.float32(8.0)
-    _, both = jax.jvp(divided_exactly, (tiny, tiny), (eight, eight))
-    _, alone = jax.jvp(lambda denominator: divided_exactly(jnp.float32(2.0**127), denominator),
-                       (jnp.float32(2.0**63),), (jnp.float32(2.0**90),))
-    assert (float(both), float(alone)) == (0.0, -2.0**91), (both, alone)
-
-
 APPROXIMATE = "--xla_backend_extra_options=-nvptx-prec-divf32=1"
-"""XLA:GPU's own fp32 division, approximate (`div.full`), named: a run naming the backend option keeps it
-for every program, one asking exact division among them (`compiling.targeted`)."""
+"""XLA:GPU's own fp32 division, approximate (`div.full`), named."""
 
 
 APPROXIMATELY = ", on an approximate divider"
@@ -1034,31 +867,26 @@ def test_quantizer_division_rounds_midpoint_neighbours_as_ieee_division():
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
-def test_the_runs_division_is_the_backends_by_default_and_ieee_under_the_accurate_forms():
-    """The run's division (`precision.divided`) is the backend's own under the fast forms, the default: a
-    quotient by a constant `jnp.divide`'s bit for bit under jit, the correctly rounded one paid nowhere.
-    Under the accurate forms it and its derivatives divide correctly rounded, as PyTorch's backward divides:
-    a cotangent or a tangent over a constant divisor is its IEEE quotient, where XLA's own division by a
-    constant multiplies by the constant's rounded reciprocal (an ulp off on a third of entries, row 5277),
-    and the gradient in the denominator is `-g * ((n / d) / d)`, each quotient rounded once."""
+def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
+    """The derivatives of a correctly rounded division divide correctly rounded too, as PyTorch's backward
+    divides: a cotangent or a tangent over a constant divisor is its IEEE quotient, where XLA's own division
+    by a constant multiplies by the constant's rounded reciprocal (an ulp off on a third of entries, row
+    5277), and the gradient in the denominator is `-g * ((n / d) / d)`, each quotient rounded once."""
     rng = np.random.default_rng(5277)
     numerator, weights = (rng.uniform(-8, 8, (4096,)).astype(np.float32) for _ in range(2))
     denominator = rng.uniform(0.5, 8, (4096,)).astype(np.float32)
     six = np.float32(6)
-    np.testing.assert_array_equal(np.asarray(jax.jit(lambda x: divided(x, 6.0))(numerator)),
-                                  np.asarray(jax.jit(lambda x: x / 6.0)(numerator)))
-    with generation.run_precision(ACCURATE):
-        gradient = jax.jit(jax.grad(lambda x: jnp.sum(divided(x, 6.0) * weights)))(numerator)
-        tangent = jax.jit(lambda x, direction: jax.jvp(lambda x: divided(x, 6.0), (x,), (direction,))[1])(
-            numerator, weights)
-        pulled = jax.jit(jax.grad(lambda d: jnp.sum(divided(numerator, d) * weights)))(denominator)
-        batched = jax.jit(jax.vmap(jax.grad(lambda x, w: jnp.sum(divided(x, 6.0) * w))))(
-            numerator.reshape(64, 64), weights.reshape(64, 64))
-        # A divisor batched beside a numerator that is not: the division broadcasts the one over the other,
-        # and the numerator's gradient is the sum of the cotangent's quotients over the divisors.
-        first, second = denominator[:2]
-        over_both = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(lambda d: divided(x, d))(
-            denominator[:2]))))(six)
+    divided = correctly_rounded_divide
+    gradient = jax.jit(jax.grad(lambda x: jnp.sum(divided(x, six) * weights)))(numerator)
+    tangent = jax.jit(lambda x, direction: jax.jvp(lambda x: divided(x, six), (x,), (direction,))[1])(
+        numerator, weights)
+    pulled = jax.jit(jax.grad(lambda d: jnp.sum(divided(numerator, d) * weights)))(denominator)
+    batched = jax.jit(jax.vmap(jax.grad(lambda x, w: jnp.sum(divided(x, six) * w))))(
+        numerator.reshape(64, 64), weights.reshape(64, 64))
+    # A divisor batched beside a numerator that is not: the division broadcasts the one over the other, and
+    # the numerator's gradient is the sum of the cotangent's quotients over the divisors.
+    first, second = denominator[:2]
+    over_both = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(lambda d: divided(x, d))(denominator[:2]))))(six)
     np.testing.assert_array_equal(np.asarray(gradient), weights / six)
     np.testing.assert_array_equal(np.asarray(tangent), weights / six)
     np.testing.assert_array_equal(np.asarray(pulled), -(weights * ((numerator / denominator) / denominator)))
@@ -1128,17 +956,19 @@ def test_a_correctly_rounded_division_keeps_an_explicit_axis_through_its_gradien
 
 
 HIGHEST = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+HIGH = (jax.lax.Precision.HIGH, jax.lax.Precision.HIGH)
 
 
 def assert_configured_products(precisions, vocab: int | None = None) -> None:
     """Every product at JAX's configured precision (`jax_default_matmul_precision`, ledger 2500), none
     pinned at HIGHEST, which JAX's default runs on a GPU in TF32 at 2.8 times the speed, but a float32
-    vocabulary head's, over an operand `vocab` wide, which states IEEE float32
-    (`dew.nn.precision.exact_float32`). A product stating its own dot algorithm (a bf16 head's) is its
-    own."""
+    vocabulary head's, over an operand `vocab` wide, which states HIGH (`dew.nn.precision.exact_float32`:
+    TF32 on a GPU, three bf16 passes on a TPU). A product stating its own dot algorithm (a bf16 head's) is
+    its own."""
     assert precisions
     off = [(precision, dtype, shapes) for precision, dtype, shapes in precisions
-           if (precision == HIGHEST) != (dtype == jnp.float32 and any(vocab in shape for shape in shapes))]
+           if precision == HIGHEST
+           or (precision == HIGH) != (dtype == jnp.float32 and any(vocab in shape for shape in shapes))]
     assert not off, off
 
 
@@ -1170,7 +1000,7 @@ NUMERICS = {"default": Numerics(), "accurate": ACCURATE}
 def test_a_runs_precision_policy_sets_every_product_that_states_none(policy):
     """Under a run's ACCURATE numerics (`generation.run_precision`, ledger 2500) every product of a float32
     decoder multiplies at HIGHEST, IEEE float32, and the attention template takes its accurate form;
-    under the default each takes JAX's default but the vocabulary head's, which states IEEE float32
+    under the default each takes JAX's default but the vocabulary head's, which states HIGH
     (`dew.nn.precision.exact_float32`)."""
     model = LAYERS["packed"](dtype=jnp.float32)
     tokens = jnp.arange(16, dtype=jnp.int32).reshape(1, 16) % 64
@@ -1331,9 +1161,9 @@ def test_a_weighted_total_rounds_once_and_keeps_excluded_values_out(axis):
 @pytest.mark.parametrize("span", [(-88.0, -20.0), (-20.0, -1e-3), (-1e-3, 1e-3), (1e-3, 20.0), (20.0, 88.0)],
                          ids=str)
 def test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range(name, dtype, span):
-    """`dew.nn.precision.softplus` (its log1p by its own series) and `accurate_exp` (`e^x` and `2^x` by its
-    own sum) as a TPU takes them (traced for an assumed v5e), and `silu` (`x / (1 + e^-x)`, no logistic),
-    each past the backend's own (row 7062), and their
+    """`dew.nn.precision.softplus` under the accurate forms (its log1p by its own series) and `accurate_exp`
+    (`e^x` and `2^x` by its own sum) as a TPU takes them (traced for an assumed v5e), and `silu` (`x / (1 +
+    e^-x)`, no logistic), each past the backend's own (row 7062), and their
     derivatives on par with JAX's from float64 on this backend over each span of their range, large negative
     to large positive and near zero, their input in fp32 and bf16 (check 1)."""
     from contract_support import on_a_tpu
@@ -1344,34 +1174,17 @@ def test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range(name, 
         x = np.random.default_rng(seed).uniform(*span, 4096).astype(np.float32)
         return (jnp.asarray(x, dtype),)
 
-    ours, theirs = {"softplus": (on_a_tpu(precision.softplus), jax.nn.softplus),
+    def accurate_softplus(x):
+        with generation.run_precision(ACCURATE):
+            return precision.softplus(x)
+
+    ours, theirs = {"softplus": (on_a_tpu(accurate_softplus), jax.nn.softplus),
                     "silu": (activations.silu, jax.nn.silu),
                     "exp": (on_a_tpu(precision.accurate_exp), jnp.exp),
                     "exp2": (on_a_tpu(functools.partial(precision.accurate_exp, base2=True)), jnp.exp2)}[name]
     for part, mine, jaxs in (("value", ours, theirs),
                              ("slope", jax.vmap(jax.grad(ours)), jax.vmap(jax.grad(theirs)))):
         assert_as_exact(jax.jit(mine), jax.jit(jaxs), draw, f"{name}'s {part} {span} {dtype}", seeds=8)
-
-
-@pytest.mark.tpu(reason="a TPU flushes subnormal floats, which a CPU keeps")
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=str)
-def test_softplus_keeps_its_tail_on_a_tpu(dtype):
-    """Dew's softplus near x = -87 on a TPU, which flushes subnormals: `y = e^x` is a normal float there and
-    half of it is not, so a series whose leading term doubled `y / (2 + y)` was zero where float64's softplus
-    is a normal float (5895 of 65536 fp32 points over [-87.3, -80] on a v5e, a tail review); its
-    leading term `y / (1 + y / 2)` is never zero there, and the softplus is on par with JAX's from float64
-    (check 1)."""
-    from dew.nn import precision
-
-    def draw(seed):
-        x = np.random.default_rng(seed).uniform(-87.3, -80.0, 4096).astype(np.float32)
-        return (jnp.asarray(x, dtype),)
-
-    (x,) = draw(0)
-    normal = np.log1p(np.exp(np.asarray(x, np.float64))) >= float(jnp.finfo(dtype).tiny)
-    assert not np.any(np.asarray(jax.jit(precision.softplus)(x))[normal] == 0)
-    assert_as_exact(jax.jit(precision.softplus), jax.jit(jax.nn.softplus), draw, f"softplus's tail {dtype}",
-                    seeds=8)
 
 
 def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_states_none():

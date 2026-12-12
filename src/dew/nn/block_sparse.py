@@ -41,7 +41,7 @@ from dew.nn.kv_cache import cached_validity
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention, gated
 from dew.nn.mla import indexer_log_target, sow_selection
-from dew.nn.precision import at_least_fp32, compensated_sum, float32_einsum
+from dew.nn.precision import at_least_fp32, float32_einsum, fp32_sum
 from dew.nn.residuals import Residual
 from dew.nn.sparse_selection import (
     SELECTING,
@@ -351,7 +351,7 @@ def msa_query_kls(index_scores: jax.Array, query: jax.Array, key: jax.Array, sel
         top = jnp.max(logged, axis=-1, keepdims=True)
         top = jnp.where(jnp.isfinite(top), top, 0)
         shares = jnp.exp(logged - top)
-        total = compensated_sum(shares, (shares.ndim - 1,))[..., None]
+        total = fp32_sum(shares, (shares.ndim - 1,))[..., None]
         # A row of no mass none; a NaN total (an invalid teacher) propagates.
         log_target = jnp.where(total == 0, -jnp.inf, logged - top - jnp.log(jnp.where(total == 0, 1, total)))
         # A key of the teacher's mass, a NaN's too (a teacher's invalid logit surfaces, never read as none).
@@ -401,12 +401,12 @@ def msa_query_kls(index_scores: jax.Array, query: jax.Array, key: jax.Array, sel
         # and student cancel where a flushed weight dropped one side.
         logged_safe = jnp.where(taken, log_target, 0)
         entropy = jnp.where(taken, jnp.where(tiny, scaled(logged_safe), target * logged_safe / groups), 0)
-        divergence = compensated_sum(gaps, (gaps.ndim - 1,)) + spread / groups + compensated_sum(
+        divergence = fp32_sum(gaps, (gaps.ndim - 1,)) + spread / groups + fp32_sum(
             entropy, (entropy.ndim - 1,))
         return jnp.where(jnp.any(keep, axis=-1), divergence, 0)
 
     # The groups' mean: each group's KL already at its share (`kl`'s `weight`), summed.
-    return compensated_sum(jnp.stack([kl(group) for group in range(groups)]), (0,))
+    return fp32_sum(jnp.stack([kl(group) for group in range(groups)]), (0,))
 
 
 INFLLM_STRIDE = 16

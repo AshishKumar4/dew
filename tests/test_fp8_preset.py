@@ -704,8 +704,9 @@ def _summed_recording(module, held, *args):
 
 
 def test_a_delayed_nvfp4_models_every_taken_projection_reads_its_own_history():
-    """Delayed-scaling NVFP4 (row 12721): `joined._recipe_differs` refuses a join the recipe would take,
-    and the recipe chain declines a delayed recipe for the MLPs, each projection then its own."""
+    """Delayed-scaling NVFP4 (row 12721): every projection the recipe takes holds its own history and
+    records its input there, one joined product of several (`joined._one_product`) recording the one input
+    in each member's."""
     model = mixed()
     tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 64)), jnp.int32)
     with generation.run_precision(_delayed_nvfp4()):
@@ -721,7 +722,7 @@ def test_a_delayed_nvfp4_models_every_taken_projection_reads_its_own_history():
     histories = jax.tree_util.tree_flatten_with_path(held[NVFP4_HISTORY])[0]
     recorded = jax.tree_util.tree_flatten_with_path(sown[NVFP4_AMAX],
                                                     is_leaf=lambda leaf: isinstance(leaf, tuple))[0]
-    assert histories and len(histories) == len(taken), (len(histories), len(taken))
+    assert histories and taken and len(taken) <= len(histories), (len(histories), len(taken))
     assert [path for path, _ in histories] == [path for path, _ in recorded]
 
 

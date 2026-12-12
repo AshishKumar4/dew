@@ -1036,10 +1036,8 @@ def fp8_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     tensor_quant.py:_fp8_eager widens before scaling and returns the input
     dtype. The reference reconstructs amax from the file's amax/448,
     computes 448/amax and its reciprocal in fp32, casts directly to E4M3
-    RN, and dequantizes by that reciprocal. Both divisions follow the run's
-    arithmetic, native by default and correctly rounded with accurate forms.
+    RN, and dequantizes by that reciprocal. Both divisions are the backend's.
     """
-    from dew.nn.division import divided
 
     qwix = _qwix()
     # A float64 reference still rounds the stored scale and dequantized product to float32.
@@ -1049,7 +1047,7 @@ def fp8_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
         return value.astype(jnp.float32).astype(wide)
 
     def reciprocal(value):
-        return declared(divided(jnp.asarray(1, wide), value))
+        return declared(jnp.asarray(1, wide) / value)
 
     values = jax.lax.stop_gradient(x).astype(wide)
     amax = declared(jnp.asarray(spec.scale, jnp.float32).astype(wide) * E4M3_MAX)
@@ -1092,7 +1090,6 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     the local scale to the input dtype before global scaling and optionally stores
     the result in E4M3. The order matters at E2M1 midpoints.
     """
-    from dew.nn.division import divided
     from dew.nn.precision import rounded_operand
 
     qwix = _qwix()
@@ -1105,7 +1102,7 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     compute = at_least_fp32(values.dtype)
 
     def quotient(a, b):
-        return divided(a.astype(compute), b.astype(compute)).astype(jnp.float32)
+        return (a.astype(compute) / b.astype(compute)).astype(jnp.float32)
 
     groups = (values.astype(jnp.float32) if modelopt else values).reshape(*x.shape[:-1], -1, 16)
     largest = jnp.max(jnp.abs(groups), -1).astype(jnp.float32)

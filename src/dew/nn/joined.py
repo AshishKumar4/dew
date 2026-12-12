@@ -39,8 +39,10 @@ from dew.nn.dense import (
     _promoted,
     _rounds_once,
     column_product,
+    history_scale,
     intercepting,
     observed,
+    recorded,
 )
 from dew.nn.precision import biased, float32_dot_general
 from dew.nn.protocols import ProjectionGroup
@@ -60,9 +62,9 @@ class Projections:
     (`dot_general`), whether a wrapper intercepts their own calls (`intercepted`), whether each holds
     its kernel and bias as its own call declares them (`held`, `_held`), whether the run's low-precision
     recipe takes any one's product apart or their joined product (`recipe`: `projections.recipe_takes`),
-    each quantized as its own, which a join of them would not be, and whether a caller reads any one's own
-    call (`observed`, `dense.observed`); `leaves` the held leaves, the one read of them a join's operands are
-    prepared from (`prepared`), None where any is not held."""
+    and whether it takes some of those and not others (`recipe_split`), and whether a caller reads any one's
+    own call (`observed`, `dense.observed`); `leaves` the held leaves, the one read of them a join's operands
+    are prepared from (`prepared`), None where any is not held."""
 
     dense: bool
     dot_general: bool
@@ -70,6 +72,7 @@ class Projections:
     held: bool
     recipe: bool
     observed: bool
+    recipe_split: bool = False
     leaves: "Leaves | None" = dataclasses.field(default=None, compare=False)
 
 
@@ -97,12 +100,13 @@ def projections_of(projections: Sequence[nn.Module], depth: int | None = None) -
         return Projections(dense=False, dot_general=False, intercepted=False, held=False, recipe=False,
                            observed=False)
     leaves = _leaves(projections, depth)
+    takes = set() if leaves is None else set(_recipe_takes(leaves.kernels))
     return Projections(
         dense=True,
         dot_general=all(projection.dot_general in (None, float32_dot_general)
                         and projection.dot_general_cls is None for projection in projections),
         intercepted=any(intercepting(projection) or projection.product_owned() for projection in projections),
-        held=leaves is not None, recipe=leaves is not None and _recipe_differs(leaves.kernels),
+        held=leaves is not None, recipe=True in takes, recipe_split=len(takes) > 1,
         observed=any(observed(projection) for projection in projections), leaves=leaves)
 
 
@@ -127,21 +131,27 @@ def _leaves(projections: Sequence[Dense], depth: int | None) -> Leaves | None:
     return Leaves(tuple(kernels), tuple(stored))
 
 
-def _recipe_differs(kernels: Sequence[jax.Array]) -> bool:
-    """Whether the run's low-precision recipe takes any of projections' `kernels` apart or their joined
+def _recipe_takes(kernels: Sequence[jax.Array]) -> tuple[bool, ...]:
+    """Whether the run's low-precision recipe takes each of projections' `kernels` apart and their joined
     product (`projections.recipe_takes`, the one decision `recipe_projection` reads, of each kernel's `[depth,
-    width]` and of the joined `[depth, their widths' sum]` the join multiplies by): either way one GEMM of
-    them would not be quantized as they are apart (train 928 F1: two 16-wide gates no MXFP8 block takes,
-    joined 32 wide, which one does)."""
+    width]` and of the joined `[depth, their widths' sum]` the join multiplies by). Taken alike, one recipe
+    product of them quantizes their input once and each block of their columns as apart (the recipe's blocks
+    run along the depth, and each width whole blocks along the width), its tensor scale the joined matrix's
+    as Transformer Engine's fused projections take it; taken unalike, one GEMM of them would not be quantized
+    as they are apart (train 928 F1: two 16-wide gates no MXFP8 block takes, joined 32 wide, which one
+    does)."""
     shapes = [kernel.shape[-2:] for kernel in kernels]
     joined = (shapes[0][0], sum(width for _, width in shapes))
-    return any(recipe_takes(*shape) for shape in (*shapes, joined))
+    return tuple(recipe_takes(*shape) for shape in (*shapes, joined))
 
 
-def projection_requirements[C](of: Callable[[C], Projections], stands_in: str) -> tuple[Requirement[C], ...]:
+def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *,
+                               quantizes: bool = False) -> tuple[Requirement[C], ...]:
     """What a kernel that `stands_in` for projections' own calls needs of them (`of(case)`'s
     `Projections`): each a handoff, so a call outside them runs its projections apart even where the kernel
-    is chosen, as a wrapped model's projections keep their own calls (`selection.Requirement`)."""
+    is chosen, as a wrapped model's projections keep their own calls (`selection.Requirement`). One that
+    `quantizes` as their own calls do (a product through a Dense's own dispatch, the run's recipe's) needs
+    the recipe to take them alike (`Projections.recipe_split`), any other no recipe of them."""
     return (
         Requirement('dense', lambda case: of(case).dense,
                     f"a projection is not a plain Dense, whose call {stands_in} reproduces", row=INHERENT,
@@ -159,10 +169,14 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str) -
                     f"a caller reads a projection's own output as Flax captures it "
                     f"(`capture_intermediates`), which {stands_in} does not make", row=INHERENT,
                     kind='handoff'),
-        Requirement('recipe', lambda case: not of(case).recipe,
-                    f"the run's low-precision recipe takes the projections' products (`projections."
-                    f"recipe_projection`), each quantized as its own, which {stands_in} does not",
-                    row=INHERENT, kind='handoff'),
+        (Requirement('recipe', lambda case: not of(case).recipe_split,
+                     "the run's low-precision recipe takes some of the projections' products and not others "
+                     "(`projections.recipe_projection`), which one product of them does not quantize alike",
+                     row=INHERENT, kind='handoff') if quantizes else
+         Requirement('recipe', lambda case: not of(case).recipe,
+                     f"the run's low-precision recipe takes the projections' products (`projections."
+                     f"recipe_projection`), each quantized as its own, which {stands_in} does not",
+                     row=INHERENT, kind='handoff')),
     )
 
 
@@ -179,7 +193,7 @@ class JoinCase:
 
 
 JOIN_SUPPORTS: tuple[Requirement[JoinCase], ...] = (
-    *projection_requirements(lambda case: case.projections, "the join"),
+    *projection_requirements(lambda case: case.projections, "the join", quantizes=True),
     Requirement('uniform', lambda case: case.uniform,
                 "the projections differ in width, bias, dtype, precision, promotion or product", row=INHERENT,
                 kind='handoff'),
@@ -292,26 +306,55 @@ def _mapped[R](product: Callable[..., R], inputs: jax.Array, kernels: tuple,
 
 def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> jax.Array:
     """`projections`' outputs of `x` from one GEMM, stacked on output axis `axis`: -2 gives
-    `[..., n, features]`, -1 `[..., features, n]`. Each kernel and bias is read and cast as its
-    own call casts it (`prepared`), and the product taken and biased by a Dense's own arithmetic
-    (`dense._biased`: a 16-bit product with an fp32-stored bias rounded once with it, as each projection
-    apart rounds its own); `joins` says when the result is theirs."""
+    `[..., n, features]`, -1 `[..., features, n]` (`_one_product`); `joins` says when the result is
+    theirs."""
     if axis not in (-2, -1):
         raise ValueError(f"the projections stack on output axis -2 or -1, not {axis}")
-    if x.size == 0:
-        # An empty product joins nothing: each projection's own call, its plain dot and bias (row 13328).
+
+    def stacked(parts: tuple) -> jax.Array:
+        # A kernel is [inputs, features]; the stacked axis sits beside its features as it will in the
+        # output, and the biases beside theirs, so each output column pairs with its own bias.
+        return jnp.stack(parts, axis=axis + parts[0].ndim + 1).reshape(*parts[0].shape[:-1], -1)
+
+    y = _one_product(x, projections, stacked)
+    if y is None:
         return jnp.stack([projection(x) for projection in projections], axis=axis)
+    width = projections[0].features
+    return y.reshape(*y.shape[:-1], *((len(projections), width) if axis == -2 else (width, len(projections))))
+
+
+def concatenated_dense(x: jax.Array, projections: Sequence[Dense]) -> tuple[jax.Array, ...]:
+    """`projections`' outputs of `x`, each its own width, from one GEMM of their kernels side by side
+    (`_one_product`): a recipe's product of them quantizing `x` once (`side_by_side`'s, under a run's
+    recipe that takes them alike), else each its own call."""
+    y = _one_product(x, projections, lambda parts: jnp.concatenate(parts, axis=-1))
+    if y is None:
+        return tuple(projection(x) for projection in projections)
+    edges = list(itertools.accumulate(projection.features for projection in projections))[:-1]
+    return tuple(jnp.split(y, edges, axis=-1))
+
+
+def _one_product(x: jax.Array, projections: Sequence[Dense],
+                 arranged: Callable[[tuple], jax.Array]) -> jax.Array | None:
+    """`projections`' product of `x` as one matrix product of their kernels `arranged` into one matrix (and
+    their biases alike into one), each kernel and bias read and cast as its own call casts it (`prepared`),
+    the product taken and biased by the first's Dense arithmetic (`dense._biased`: a 16-bit product with an
+    fp32-stored bias rounded once with it, as each projection apart rounds its own; the run's recipe's
+    product where it takes them, under delayed scaling at the first's amax history's scale, every one's
+    history recording the one input). None where their biases round otherwise (an fp32-stored one once with
+    its product, a bfloat16-stored one after it): each its own call then. An empty product joins nothing:
+    each projection's own call, its plain dot and bias (row 13328)."""
+    if x.size == 0:
+        return None
     leaves = _leaves(projections, x.shape[-1])
     if leaves is None:
         raise ValueError("the joined projections hold no kernel or bias of the shapes their calls declare: "
                          "`joins` takes none such")
     first, operands = projections[0], prepared(x, projections, leaves)
     inputs, kernels = operands.inputs[0], operands.kernels
-    # A kernel is [inputs, features]; the stacked axis sits beside its features as it will in the output,
-    # and the biases beside theirs, so the kernels side by side and the biases flattened alike pair each
-    # output column with its own bias.
+
     def flat(biases: tuple) -> jax.Array | None:
-        return None if biases[0] is None else jnp.stack(biases, axis=axis + 2).reshape(-1)
+        return None if biases[0] is None else arranged(biases)
 
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
     # Where a launch takes a device's rows' product (`projections.mapped_shards`), each device's rows are
@@ -322,27 +365,27 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
     rules = {first.use_bias and _rounds_once(projection, inputs, kernel, bias, stored)
              for projection, kernel, bias, stored in each}
     if len(rules) != 1:
-        # One GEMM rounds its columns alike: projections whose biases round differently (an fp32-stored one
-        # once with its product, a bfloat16-stored one after it) are each their own call.
-        return jnp.stack([projection(x) for projection in projections], axis=axis)
+        return None
     (widened,) = rules
     paths = tuple(map(kernel_path, projections))
     shards = None if widened else mapped_shards(inputs, kernels, paths, inputs.dtype, first.precision)
     if shards is None:
         # The partitioner's product, its kernels gathered whole before it where the step keeps them.
         kernels = held_whole(inputs, kernels, paths)
+    # Under a delayed-scaling NVFP4 recipe that takes them, the one input's scale the first's history's, every
+    # projection's history recording it, as each one's own call would.
+    scales = [history_scale(projection, 'amax_history', kernel.shape)
+              for projection, kernel in zip(projections, operands.kernels, strict=True)]
+    if scales[0] is not None:
+        for projection in projections:
+            recorded(projection, 'amax_history', inputs)
 
     def taken(product):
-        # One matrix product of the kernels side by side, as a Dense takes its own (`dense._biased`).
-        def joined(inputs, *held):
-            return product(inputs, jnp.stack(held, axis=axis + 3).reshape(inputs.shape[-1], -1))
+        # One matrix product of the kernels arranged, as a Dense takes its own (`dense._biased`).
+        return _mapped(lambda inputs, *held: product(inputs, arranged(held)), inputs, kernels, shards)
 
-        return _mapped(joined, inputs, kernels, shards)
-
-    y = _biased(first, inputs, kernels[0], dimensions, flat(operands.biases), lambda bias: bias,
-                flat(operands.stored), taken=taken)
-    stacked = (len(kernels), kernels[0].shape[1]) if axis == -2 else (kernels[0].shape[1], len(kernels))
-    return y.reshape(*y.shape[:-1], *stacked)
+    return _biased(first, inputs, kernels[0], dimensions, flat(operands.biases), lambda bias: bias,
+                   flat(operands.stored), taken=taken, tensor_scale=scales[0])
 
 
 def members_apart(packed: nn.Module, group: ProjectionGroup,
@@ -486,8 +529,7 @@ class BesideCase:
                 return None
 
 
-BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
-    *projection_requirements(lambda case: case.found, "the side-by-side product"),
+_SHARED_COLUMNS: tuple[Requirement[BesideCase], ...] = (
     Requirement('agreed', lambda case: case.agreed,
                 "the projections differ in bias, dtype, precision, promotion or product, or promote other "
                 "than by dtype", row=INHERENT, kind='handoff'),
@@ -497,6 +539,17 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
     Requirement('kept', lambda case: case.kept,
                 "the projections' calls cast their input, each one's cotangent widened back before they sum",
                 row=INHERENT, kind='handoff'),
+)
+"""What one product's columns side by side share of the projections' calls."""
+
+RECIPE_BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
+    *projection_requirements(lambda case: case.found, "one recipe product", quantizes=True), *_SHARED_COLUMNS)
+"""What one product of the projections' kernels side by side through the run's recipe needs
+(`concatenated_dense`): their calls' structure, the recipe taking them alike, and their columns' share."""
+
+BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
+    *projection_requirements(lambda case: case.found, "the side-by-side product"),
+    *_SHARED_COLUMNS,
     Requirement('widened', lambda case: not case.widened,
                 "a 16-bit product rounds once with its fp32 bias, XLA's widened product", row=INHERENT,
                 kind='handoff'),
@@ -519,13 +572,18 @@ BESIDE = Op(Choice.QKV, (Kernel[BesideCase]('joined', BESIDE_SUPPORTS), Kernel('
 taking that product the last (`BesideCase.route`), else each its own call."""
 
 
-def side_by_side(projections: Sequence[nn.Module], x: jax.Array) -> BesidePlan | None:
+def side_by_side(projections: Sequence[nn.Module], x: jax.Array
+                 ) -> BesidePlan | Callable[[], tuple[jax.Array, ...]] | None:
     """Several projections of `x` side by side as `BESIDE` admits them (`BesidePlan`: called, their
     outputs), else None, each its own call: one projection, or initialization, which creates each one's
-    parameters through its own call, takes none."""
+    parameters through its own call, takes none. Where the run's low-precision recipe takes them alike
+    (`RECIPE_BESIDE_SUPPORTS`), one recipe product of their kernels side by side (`concatenated_dense`),
+    their input quantized once where each call apart quantized it again."""
     if len(projections) < 2 or projections[0].is_initializing() or not plain_denses(projections):
         return None
     case = BesideCase(projections, x)
+    if case.found.recipe and all(requirement.holds(case) for requirement in RECIPE_BESIDE_SUPPORTS):
+        return functools.partial(concatenated_dense, x, projections)
     if select(BESIDE, case).kernel != 'joined':
         return None
     return dataclasses.replace(case.plan, forward=case.route)

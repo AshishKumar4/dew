@@ -22,8 +22,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew import _cache
-from dew.nn.division import divided, divided_exactly
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, e2m1_quotient, fp8_codes, largest_peak
 from dew.nn.float_bits import narrowed_float32, quiet_nan, raised_exactly, raw_fields, widened_exactly
 from dew.nn.kernels.templates.cost import Work
@@ -995,10 +993,10 @@ def nvfp4_quantized(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
 def nvfp4_tensor_scale(largest: jax.Array, quotient=None) -> jax.Array:
     """NVFP4's tensor scale of a tensor whose largest magnitude is `largest` (`nvfp4_coded`'s rule): it over
     6 * 448, at least fp32's least normal, 1 where it is zero, each quotient the run's numerics' division
-    (`division.divided`: IEEE fp32 division's under the accurate forms) or `quotient`'s. A delayed-scaling
+    (the backend's `/`) or `quotient`'s. A delayed-scaling
     recipe's scale of the largest magnitude its amax history holds
     (`dew.nn.kernels.projections.delayed_tensor_scale`, row 12721)."""
-    quotient = divided if quotient is None else quotient
+    quotient = jnp.divide if quotient is None else quotient
     least_normal = np.float32(np.finfo(np.float32).tiny)
     over = quotient(largest, np.float32(E2M1_MAX * E4M3_MAX))
     held, _, _, _ = raw_fields(largest)
@@ -1017,15 +1015,13 @@ def nvfp4_given_scale(tensor) -> jax.Array:
 
 
 def _quotient_at(dtype):
-    """`nvfp4_coded`'s division of values of `dtype` to fp32: the run's numerics' division
-    (`division.divided`: the backend's own by default, IEEE fp32 division's under the accurate forms); at a
-    float64 truth's width, the float32 values' float64 quotient rounded once to fp32, each operand widened
-    and the quotient narrowed
-    on their bits (`widened_exactly`, `narrowed_float32`: a subnormal kept, which a flushing convert drops;
-    row 14083), the same value (a quotient of 24-bit operands rounded to 53 bits, then to 24, rounds as
-    once: 53 >= 2 x 24 + 2)."""
+    """`nvfp4_coded`'s division of values of `dtype` to fp32: the backend's own `/`, as JAX's and Transformer
+    Engine's quantizers divide; at a float64 truth's width, the float32 values' float64 quotient rounded once
+    to fp32, each operand widened and the quotient narrowed on their bits (`widened_exactly`,
+    `narrowed_float32`: a subnormal kept, which a flushing convert drops; row 14083), the same value (a
+    quotient of 24-bit operands rounded to 53 bits, then to 24, rounds as once: 53 >= 2 x 24 + 2)."""
     if dtype == jnp.float32:
-        return divided
+        return jnp.divide
 
     def quotient(numerator, denominator):
         # The float32 operand widened from its bits, which a flushing convert would zero (a subnormal scale).
@@ -1059,15 +1055,7 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     quotient = _quotient_at(blocks.dtype)
     tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), quotient) if tensor is None
               else nvfp4_given_scale(tensor))
-    if over is not None:
-        quotients = over(blocks, tensor)
-    elif _cache.TARGETED_DIVISION.value and blocks.dtype == jnp.float32:
-        # Only the per-element quotient has a dynamic divisor. Keep the scalar
-        # scale calculation exact even if XLA rewrites division by a constant.
-        quotients = jax.lax.platform_dependent(blocks, jax.lax.optimization_barrier(tensor),
-                                               cuda=divided_exactly, default=quotient)
-    else:
-        quotients = quotient(blocks, tensor)
+    quotients = quotient(blocks, tensor) if over is None else over(blocks, tensor)
     # Keep subnormal maxima on flushing backends. A finite value yielding NaN does
     # not set a block peak (zero over zero beside a nonzero value, for example).
     word = jnp.uint32

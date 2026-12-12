@@ -257,6 +257,9 @@ class Loop:
     coda and final norm as the last pass's, sown as its `states` where the
     caller opens `exits`, as a loss that weighs every pass reads them
     (`dew.objectives.passes.PassWeights`); a gate implies it (`exiting`).
+    A tuple of earlier passes (from 0, in order) gives those alone theirs,
+    the passes a loss scores (`exits_at`): an earlier pass it weighs at zero
+    runs no coda, its layers' work and memory none.
     `exit_at` places the gate: on each pass's exit state after the coda
     (`'coda'`, Ouro's), or on the block's own output, normed as the stack's
     output is (`CausalTransformer.exit_states`: under attention residuals
@@ -375,7 +378,7 @@ class Loop:
     shared_cache: bool = False
     implicit: bool = False
     exit_threshold: float | None = None
-    exits: bool = False
+    exits: bool | tuple[int, ...] = False
     theta_passes: int | None = None
     messages: CrossPass | None = None
     gathered: bool = False
@@ -469,9 +472,14 @@ class Loop:
 
     @property
     def exiting(self) -> bool:
-        """Whether every pass leaves through the coda and the final norm as the last does: under an exit
-        gate, which weighs each, or `exits`."""
-        return self.exit_gate or self.exits
+        """Whether a pass before the last leaves through the coda and the final norm as the last does:
+        under an exit gate, which weighs each, or `exits`."""
+        return self.exit_gate or bool(self.exits)
+
+    def exits_at(self, step: int) -> bool:
+        """Whether earlier pass `step` (from 0) leaves as the last does (`exiting`): every one under an exit
+        gate or `exits=True`, else those `exits` names."""
+        return self.exit_gate or self.exits is True or (isinstance(self.exits, tuple) and step in self.exits)
 
     def drive(self, model: nn.Module, x: jax.Array, stack: Mapping[str, object], *, first: Callable,
               later: Callable, state: Callable | None = None, piece: "LoopPiece | None" = None):
@@ -537,6 +545,15 @@ class Loop:
             # The walk's times fixed at the count it is made at, whatever count a run later sets; a walk of
             # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
+        if isinstance(self.exits, (tuple, list)):
+            named = tuple(int(step) for step in self.exits)
+            if list(named) != sorted(set(named)) or not all(0 <= step < self.steps - 1 for step in named):
+                raise ValueError(f"exits names earlier passes, each once, in order, from 0 to "
+                                 f"{self.steps - 2}: got {self.exits} for a loop of {self.steps} passes")
+            if named and self.exit_gate:
+                raise ValueError("an exit gate weighs every pass's exit (exits=True), not some of them: "
+                                 f"got exits={named}")
+            object.__setattr__(self, "exits", named or False)
         if self.reinject and (not self.step_norm or self.exiting):
             raise ValueError("a reinjecting loop norms each pass's state (step_norm) and exits at "
                              "the last pass")

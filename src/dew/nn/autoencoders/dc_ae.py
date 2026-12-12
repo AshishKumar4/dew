@@ -29,9 +29,9 @@ from ..norms import rms_normalized
 from ..precision import (
     at_least_fp32,
     broadcast_summed,
-    compensated_sum,
     float32_dot_general,
     float32_einsum,
+    fp32_sum,
     sums_in_float64,
 )
 from ..scan_orders import pixel_shuffle, pixel_unshuffle
@@ -162,7 +162,7 @@ def _grouped(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.Array:
     def grouped(array: jax.Array) -> jax.Array:
         return jnp.pad(array, padding).reshape(batch, groups, -1, heads, array.shape[-1])
 
-    products = compensated_sum(float32_einsum("btngd,btnge->btgde", grouped(value), grouped(key)), (1,))
+    products = fp32_sum(float32_einsum("btngd,btnge->btgde", grouped(value), grouped(key)), (1,))
     spread_products = broadcast_summed(products, (batch, groups, *products.shape[1:]), (0, 2, 3, 4))
     attended = float32_einsum("btgde,btnge->btngd", spread_products, grouped(query))
     attended = attended.reshape(batch, -1, heads, width + 1)[:, :positions]

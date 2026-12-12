@@ -28,7 +28,7 @@ from dew.nn.nested import nested
 from dew.nn.precision import (
     EXACT_FLOAT32,
     at_least_fp32,
-    compensated_spread,
+    broadcast_summed,
     float32_einsum,
     lowered_divide,
     power2,
@@ -698,7 +698,7 @@ def walked_initial(initial: "Initial | None") -> "Initial | None":
 def sinks(values: jax.Array, batch: int, queries: int, width: int) -> Initial:
     """Build a valueless `Initial` from per-head `[H]` or per-query `[B, Q, H]` sink logits."""
     wide = at_least_fp32(values.dtype)
-    m = (compensated_spread(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
+    m = (broadcast_summed(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
          else jnp.swapaxes(values, -1, -2).astype(wide))
     return Initial(m, jnp.ones_like(m), jnp.zeros((*m.shape, width), wide), valueless=True)
 

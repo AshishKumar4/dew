@@ -875,7 +875,7 @@ class Looping(Protocol):
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
                     backprop_steps: int | None = None, remat: bool | None = None,
                     implicit: bool | None = None, exit_gate: bool | None = None,
-                    exit_threshold: float | None = None, exits: bool | None = None,
+                    exit_threshold: float | None = None, exits: bool | tuple[int, ...] | None = None,
                     theta_passes: int | None = None, messages: CrossPass | None = None) -> Self | None: ...
 
     def with_loop(self, loop: Loop | None) -> Self:

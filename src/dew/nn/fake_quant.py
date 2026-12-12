@@ -20,7 +20,7 @@ from flax import linen as nn
 from dew.algebra import tangents
 from dew.nn.derivatives import contracted, straight_through
 from dew.nn.float_bits import exact_power2, largest_magnitude, raw_fields
-from dew.nn.precision import at_least_fp32, correctly_rounded_divide, divided
+from dew.nn.precision import at_least_fp32, correctly_rounded_divide
 
 E2M1 = np.arange(16, dtype=np.uint8).view(ml_dtypes.float4_e2m1fn).astype(np.float32)
 """Each E2M1 code's value in code order (ml_dtypes' float4_e2m1fn): 0 to 6
@@ -202,11 +202,8 @@ def fp4_scaled_blocks(x, block: int, e4m3_scale: bool):
     if e4m3_scale:
         # the kernel's cast saturates at E4M3's 448 (cvt.rn.satfinite)
         floored = jnp.maximum(amax, E2M1_MAX * 2 ** -9)
-        # amax / 6 as fp32's correctly rounded quotient, as the kernel's division is: a plain `/` by the
-        # constant compiles on the CPU to a multiply by RN(1/6), off by an ulp in a quarter of blocks
-        # (ledger 1402). At a float64 truth's width, the float64 quotient rounded once to fp32, IEEE's
-        # (53 >= 2 x 24 + 2), then rounded to E4M3 at that width, exactly.
-        quotient = divided(floored, jnp.asarray(E2M1_MAX, wide)).astype(jnp.float32).astype(wide)
+        # amax / 6 rounded to fp32 (a float64 truth's float64 quotient rounded once to fp32), then to E4M3.
+        quotient = (floored / jnp.asarray(E2M1_MAX, wide)).astype(jnp.float32).astype(wide)
         return blocks, _round_e4m3fn(jnp.minimum(quotient, E4M3_MAX))
     return blocks, _power_of_two_ceil(jnp.maximum(amax, E2M1_MAX * 2 ** -126) * jnp.float32(1 / E2M1_MAX))
 

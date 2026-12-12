@@ -10,7 +10,7 @@ from dew.diffusion.schedules import RectifiedFlow, expand
 from dew.diffusion.schedules.common import ancestral_step
 from dew.nn.derivatives import straight_through
 from dew.nn.kernels.generation import linear_map
-from dew.nn.precision import divided, summed_once, two_sum
+from dew.nn.precision import summed_once, two_sum
 from dew.nn.programs import on_host
 from dew.nn.sharding import summed_like
 
@@ -49,7 +49,7 @@ def _flowed_value(x, coefficient, denoised, dt, sigma_t):
                       jnp.where(magnitude < 2.0 ** (float_format.minexp + float_format.nmant + 1), up,
                                 jnp.asarray(1.0, x.dtype)))
     high, low = two_sum(scale * x, -(scale * coefficient) * denoised)
-    fraction = divided(dt, sigma_t)
+    fraction = dt / sigma_t
     return (scale * x + high * fraction + low * fraction) / scale
 
 
@@ -79,15 +79,15 @@ def _flowed_applied(level, moving):
     formed = jnp.isfinite(whole)
     held = jnp.where(formed, whole, 0)
     half = 0.5 * jnp.where(formed, 0, x) - (0.5 * coefficient) * jnp.where(formed, 0, denoised)
-    halved = divided(half, sigma_t) * dt
-    return x + jnp.where(formed, divided(held, sigma_t) * dt, halved + halved)
+    halved = half / sigma_t * dt
+    return x + jnp.where(formed, held / sigma_t * dt, halved + halved)
 
 
 def _flowed_pulled(level, cotangent):
     coefficient, dt, sigma_t, x, denoised = level
     # The transpose's own order, the interval first (a cotangent of 2^127 over sigma 1/2 passes the range,
     # under the interval -1/8 first it does not).
-    moved = divided(cotangent * dt, sigma_t)
+    moved = cotangent * dt / sigma_t
     return summed_like(cotangent + moved, x), summed_like(-(coefficient * moved), denoised)
 
 
@@ -108,14 +108,14 @@ def _euler_step(x, denoised, source, target, *, flow: bool = False):
     # (`divided`): inside a walk's scan XLA takes the interval as a constant and multiplies by its rounded
     # reciprocal.
     x_0_coeff = (jnp.ones_like(dt) if flow
-                 else divided(alpha_t * sigma_s - alpha_s * sigma_t, jnp.where(dt == 0, 1, dt)))
-    derivative = divided(x - x_0_coeff * denoised, sigma_t)
+                 else (alpha_t * sigma_s - alpha_s * sigma_t) / jnp.where(dt == 0, 1, dt))
+    derivative = (x - x_0_coeff * denoised) / sigma_t
     # The source's x + derivative dt, summed as alpha_s x_0 + sigma_s eps, DDIM's form of it: from a
     # large sigma the source's sum cancels two terms of x's size (x is 4e4 at a zero-SNR sigma of
     # 4096) and keeps dt's rounding times the derivative, and near pure noise on a VP schedule the
     # secant coefficient is in the thousands; this form has neither, and a step to sigma 0 lands on
     # the clean prediction itself. A step of no length leaves x exactly as it is.
-    stepped = alpha_s * denoised + divided(x - alpha_t * denoised, sigma_t) * sigma_s
+    stepped = alpha_s * denoised + (x - alpha_t * denoised) / sigma_t * sigma_s
     # Between near sigmas of a constant signal (2 sigma_s >= sigma_t, a variance-exploding walk's high
     # steps), the source's x + derivative dt cancels nothing, where the form above sums its clean and
     # noise parts, each of x's size, back to x's small step (ledger 2541); a long step from a zero-SNR
@@ -275,7 +275,7 @@ class RK4(Stateless):
         k2 = derivative(x + 0.5 * k1 * dt, sigma_t + 0.5 * dt)
         k3 = derivative(x + 0.5 * k2 * dt, sigma_t + 0.5 * dt)
         k4 = derivative(x + k3 * dt, sigma_t + dt)
-        return x + divided((k1 + 2 * k2 + 2 * k3 + k4) * dt, 6), state
+        return x + (k1 + 2 * k2 + 2 * k3 + k4) * dt / 6, state
 
 
 @struct.dataclass
@@ -364,7 +364,7 @@ class MultiStepDPM:
             # `x + eps * dt + 0.5 * dx_2 * dt ** 2 + dx_3 * dt ** 3 / 6` rounded once (`summed_once`), as
             # near its exact value as FlaxDiff's sum with its products contracted into its additions, whatever
             # `divided`'s lowering leaves XLA to fuse around it (row 7979).
-            return summed_once((x, divided(dx_3 * dt ** 3, 6)), ((eps, dt), (0.5 * dx_2, dt ** 2)))
+            return summed_once((x, dx_3 * dt ** 3 / 6), ((eps, dt), (0.5 * dx_2, dt ** 2)))
 
         next_x = lax.switch(jnp.minimum(count, 2), [first, second, third], None)
         return next_x, (eps, sigma_t, last_eps, last_sigma, count + 1)
