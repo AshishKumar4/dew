@@ -93,12 +93,15 @@ def test_a_source_whose_loop_changed_is_refused_its_save():
     """An unchanged release exports all its tensors, but a different loop needs a new layout."""
     import dataclasses
 
+    from safetensors.numpy import load_file
+
     from dew.interop.decoder_parts import ExportRefused
     from dew.interop.sources import load_shards
 
     loaded = load('inkling2-tiny')
     original, written = load_shards(TINY), loaded.export()
-    assert written.keys() == original.keys()
+    original.update({'mtp.' + name: value for name, value in load_file(TINY / 'mtp.safetensors').items()})
+    assert set(written) == set(original)
     for name in written:
         np.testing.assert_array_equal(written[name], original[name], err_msg=name)
     loop = loaded.model.loop
