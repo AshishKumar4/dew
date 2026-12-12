@@ -20,7 +20,8 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
     programs.save(tmp_path / "kept.programs")
     with kept(tmp_path / "kept.programs"):
         for device in (first, second):
-            with Costs() as costs:
+            costs = Costs()
+            with costs:
                 answer = owned_program(lambda held: held * 3)(jax.device_put(values, device))
             assert answer.devices() == {device}
             np.testing.assert_array_equal(np.asarray(answer), np.asarray(values) * 3)
