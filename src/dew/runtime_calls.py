@@ -161,32 +161,29 @@ def _solved(left, right):
 
 def runtime_probe(call: str, device: Device, element: str
                   ) -> tuple[jax.stages.Compiled, tuple[jax.Array, ...]]:
-    """A program on `device` that calls `call` (`RUNTIME_CALLS`) over operands of `element` (XLA's name of
-    their type, `PROBED_TYPES` or a program's own, `program_calls`), compiled through Dew's compile point,
-    and the operands it runs on: a matrix product, XLA's Triton GEMMs off so it calls the library, cuBLASLt
-    on for its own call and off for cuBLAS's (an int8 one summed in int32), cuBLAS's a triangular solve
-    alone for a float type (cuBLAS's own call wherever a product is cuBLASLt's: a GH200's every product is,
-    with it off, row 15870, where a step solving a triangular system calls cuBLAS); or a convolution. Which
-    call XLA lowers each to is its own choice of the type and the GPU: a probe that calls none of `call`'s
-    family (`runtime_call`), or another family beside it, is never run (`runtime_started`), as it would make
-    none of its handle, or another's."""
+    """Compile a library call on one GPU before admission. Force the requested product family
+    through XLA. A floating-point triangular solve additionally covers ordinary cuBLAS on GPUs
+    whose products always use Lt. The caller checks the actual family before dispatch."""
     import contextlib
 
     import jax
     import jax.numpy as jnp
 
+    from dew.algebra.program import passes
     from dew.nn.kernels.options import program
 
-    if call == "__cudnn$conv":
-        operands = (jax.device_put(jnp.ones((1, 8, 32, 32), jnp.float32), device),
-                    jax.device_put(jnp.ones((8, 8, 3, 3), jnp.float32), device))
-        return program(_convolved).compiled(*operands), operands
+    # A probe must exercise XLA's library call. Replacing its product with a custom kernel
+    # would make no handle, even with cuBLASLt explicitly enabled.
     dtype = jnp.dtype(_PROBE_DTYPES[element])
-    options = {"xla_gpu_enable_triton_gemm": False,
-               "xla_gpu_enable_cublaslt": call == "__cublas$lt$matmul"}
-    summed = jnp.int32 if jnp.issubdtype(dtype, jnp.integer) else None
-    # A wide type's product made in x64, which a program reading one runs under.
-    with jax.enable_x64(new_val=True) if dtype.itemsize == 8 else contextlib.nullcontext():
+    wide = jax.enable_x64(new_val=True) if dtype.itemsize == 8 else contextlib.nullcontext()
+    with passes(on=False), wide:
+        if call == "__cudnn$conv":
+            operands = (jax.device_put(jnp.ones((1, 8, 32, 32), jnp.float32), device),
+                        jax.device_put(jnp.ones((8, 8, 3, 3), jnp.float32), device))
+            return program(_convolved).compiled(*operands), operands
+        options = {"xla_gpu_enable_triton_gemm": False,
+                   "xla_gpu_enable_cublaslt": call == "__cublas$lt$matmul"}
+        summed = jnp.int32 if jnp.issubdtype(dtype, jnp.integer) else None
         square = jax.device_put(jnp.ones((256, 256), dtype), device)
         product = functools.partial(jnp.matmul, preferred_element_type=summed)
         if call != "__cublas$gemm" or element not in ("f32", "f64"):
