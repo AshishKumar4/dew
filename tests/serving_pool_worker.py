@@ -25,10 +25,10 @@ def mode_served_refusals(args) -> dict:
     from dew.communicators import CommunicatorRoom
     from dew.decision import Budget, ConfidenceExit
     from dew.decision.task import PassTokens
-    from dew.decision.walking import admitted_passes
+    from dew.decision.walking import _Walk, admitted_passes
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
-    from dew.nn.kernels.options import keeping, program
+    from dew.nn.kernels.options import compiled_passes, keeping, program
     from dew.telemetry.compiles import Compiles
     from dew.training import MeshSpec
 
@@ -66,6 +66,15 @@ def mode_served_refusals(args) -> dict:
     # Uneven local workloads leave one or more trailing partitions empty on this rank.
     row, = task.rows([("refund " * 128, {"team": TEAM})])[0]
     plan = task._planned([row] * (3 if jax.process_index() == 0 else 4))
+    fixed = _Walk()
+
+    def warm():
+        fixed.measure(lambda: task._forwarded(plan, context.variables, depths=(STEPS,)))
+
+    calls, = compiled_passes([warm])
+    _, held_bytes, _ = fixed.footprints(calls)[0]
+    # Returning the final answer to the host must not increase storage at the first pass.
+    assert held_bytes == replace(fixed, answers=()).footprints(calls)[0][1]
     tokens = PassTokens()
     for _, windows in plan.parts(1):
         task._pass(windows, context.variables, counted=tokens, confidence_exit=ConfidenceExit(1.0))

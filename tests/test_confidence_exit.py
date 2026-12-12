@@ -225,12 +225,12 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
 @attending("xla")
 @pytest.mark.parametrize("arm", ["labels", "driven"])
 def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_later_passes_run(arm):
-    """Under a threshold leaving rows not yet sure in most of a pass's windows, each row answers at its first
-    pass where it is sure and at its last where not, whatever its window's other rows, and each later pass
-    runs over the smallest of the pass's halvings holding the fewest windows a pass of those rows alone
-    takes, fewer than hold the windows they sat in: the rows not yet sure move whole into the fewest windows
-    (`dew.decision.walking`), and a window's sure rows and the windows repeating others to fill the pass run
-    no later pass."""
+    """Moving only the unsure documents uses fewer windows than retaining their original
+    windows. Admission includes the full state while the compacted state runs."""
+    from dew.decision.walking import _Walk
+    from dew.distributed.placement import allocated_bytes
+    from dew.nn.kernels.options import compiled_passes
+
     looped, once = _tasks(arm, _variables(arm, 0))
     requests = _requests()
     rows = [row for laid in looped.rows(requests) for row in laid]
@@ -253,6 +253,15 @@ def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_l
     width = min(size for size in halvings if size >= needed)
     assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
     assert width < min(size for size in halvings if size >= holding(threshold)), (needed, holding(threshold))
+    walk = _Walk()
+    warm = functools.partial(looped._forwarded, planned, confidence_exit=ConfidenceExit(threshold))
+    calls, = compiled_passes([functools.partial(walk.measure, warm)])
+    # The first full batch's states still live in the caller when the narrowest head runs.
+    cost = walk.footprints(calls)
+    full = sum(allocated_bytes(leaf) if leaf.sharding is not None else leaf.size * leaf.dtype.itemsize
+               for leaf in jax.tree.leaves(calls[0].outputs))
+    _, live, _ = cost[walk.branches[-1] + STEPS - 1]
+    assert live >= full
 
 
 @attending("xla")
