@@ -181,13 +181,14 @@ def test_a_zero_mass_tiles_observations_keep_their_one_sided_weight_derivatives(
     from dew.algebra import moments
 
     x = jnp.asarray([[2., 2., 3., 3.]], jnp.float32)
+    w = jnp.asarray([[1., 0., 0., 0.]], jnp.float32)
 
-    def variance(v):
-        return moments.chunked_moments(x, jnp.zeros((1, 4), jnp.float32).at[0, 0].set(1.0).at[0, 2].set(v),
-                                       tile=2, mode=mode)[1].sum()
+    def variance(w):
+        return moments.chunked_moments(x, w, tile=2, mode=mode)[1].sum()
 
-    found = (jax.grad(variance)(jnp.float32(0)), jax.grad(jax.grad(variance))(jnp.float32(0)))
-    assert_within_roundings(np.asarray(found), np.asarray([1.0, -4.0]), roundings=8, dtype=np.float32)
+    np.testing.assert_array_equal(np.asarray(jax.grad(variance)(w)), [[0., 0., 1., 1.]])
+    second = jax.grad(jax.grad(lambda v: variance(w.at[0, 2].set(v))))(jnp.float32(0))
+    assert_within_roundings(np.asarray(second), np.asarray(-4.0), roundings=8, dtype=np.float32)
 
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])

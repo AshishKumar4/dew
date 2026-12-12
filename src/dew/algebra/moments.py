@@ -246,6 +246,7 @@ def _weighted_walk(kind: Literal["weighted", "covariance"], tile: int, mode: Lit
         return _cast_back(law(*(value.astype(work) for value in jnp.broadcast_arrays(*operands))), work,
                           out_dtype)
 
-    name = {"weighted": "test_the_weighted_moments_walk_holds_every_order",
-            "covariance": "test_the_covariance_merge_holds_every_order"}[kind]
-    return bind(Statement(name, meaning=written), Realization(walked))
+    if kind == "weighted":
+        return bind(Statement("test_the_weighted_moments_walk_holds_every_order", meaning=written),
+                    Realization(walked))
+    return bind(Statement("test_the_covariance_merge_holds_every_order", meaning=written), Realization(walked))
