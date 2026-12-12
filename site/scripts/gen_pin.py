@@ -26,8 +26,8 @@ def main() -> None:
     repository, revision = OWNER.read_text().strip().split("@")
     name = re.escape(repository.rsplit("/", 1)[1])
     # A revision after the model's name and before the name comes again: in a call, a `repo@revision`
-    # or a field.
-    named = re.compile(rf"({name}(?:(?!{name}).){{0,200}}?)\b[0-9a-f]{{40}}\b", re.S)
+    # or a field; never a commit in a link's path (`/blob/<sha>/`), which names Dew's tree, not the model.
+    named = re.compile(rf"({name}(?:(?!{name}).){{0,200}}?)(?<!/)\b[0-9a-f]{{40}}\b", re.S)
     listed = subprocess.run(["git", "grep", "-l", "-F", repository], cwd=REPO, capture_output=True, text=True,
                             check=True).stdout.split()
     stale = []

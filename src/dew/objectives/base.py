@@ -68,7 +68,7 @@ from dew.nn.derivatives import contracted, surrogate
 from dew.nn.inspection import INSPECTED, QK, Watched, watching
 from dew.nn.kernels.options import Option, compiler_options, merged, owned_program
 from dew.nn.numerics import Numerics
-from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, compensated_sum, weighted_total
+from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress, ReadsProgress
 from dew.nn.protocols import HiddenStates, OutputTable, ProjectsParameters, StagedStacks
 from dew.nn.sharding import LogicalAxes, abstract, boxed_axes, rows_taken
@@ -1691,7 +1691,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         number of entries summed. When the batch is an evaluation batch with
         `VALID_ROWS`, a repeat row has zero weight in both, so a loss and every
         batch-wide term computed through this count each real record once. Without
-        `VALID_ROWS`, as in training, this is the sum (`compensated_sum`) and the size.
+        `VALID_ROWS`, as in training, this is the sum (`fp32_sum`) and the size.
 
         With `weights`, each value counts for its weight, broadcast to `values`: the `Ratio`
         is of their weighted sum and the weights' (`dew.nn.precision.weighted_total`), a value
@@ -1712,9 +1712,9 @@ class Objective(ABC, Generic[Loss, Effects]):
             return Ratio(*weighted_total(values, counted, axes))
         if real is None:
             count = math.prod(values.shape[a] for a in axes)
-            return Ratio(compensated_sum(values, axes), jnp.asarray(count, dtype))
+            return Ratio(fp32_sum(values, axes), jnp.asarray(count, dtype))
         # Selected rather than multiplied, so a repeat holding a NaN still adds nothing.
-        return Ratio(compensated_sum(jnp.where(real, values, jnp.zeros((), values.dtype)), axes),
+        return Ratio(fp32_sum(jnp.where(real, values, jnp.zeros((), values.dtype)), axes),
                      jnp.sum(jnp.broadcast_to(real, values.shape).astype(dtype), axes))
 
     @staticmethod

@@ -1,18 +1,18 @@
 """The MoE router's choice and weights in one Mosaic GPU launch a layer (`ROUTER`): a token's gate logits,
 XLA's float32 product (`dew.nn.moe.Router.logits`), through the experts' softmax (`moe.expert_softmax`: the
-largest logit off, each exponential over their sum rounded once, divided as IEEE divides), its `top_k` on the
+largest logit off, each exponential over their sum), its `top_k` on the
 scores, ties going to the lower expert as `lax.top_k` takes them, and the chosen experts' weights: their
 logits' own softmax (`moe.renormalized_softmax`), or their scores as they are where the router does not
 renormalize. XLA's router spent 13 launches a layer on these at an MoE decode step (row 14176: the softmax's
-compensated sum and its division, the gather, the top-k's sort and slice), 27.4% of an MoE B1 decode step's
+sum and its division, the gather, the top-k's sort and slice), 27.4% of an MoE B1 decode step's
 glue.
 
 A warpgroup a token row on the shared row template (`templates.rows.map_rows`), the experts spread over its
 threads, a row of experts not a whole number of warpgroups' padded with -inf logits, which score zero after
-every expert: the largest logit, each choice and the softmax's sum the warpgroup's reductions (`Row.argmax`,
-`Row.sum`, fp32 as XLA's router sums). Differentiated as XLA's router is, at the
-kernel's own choices: the scores' and the chosen weights' a softmax's (`categorical.probabilities`),
-whatever order asks.
+every expert: the largest logit, each choice and the exponentials' sum the warpgroup's reductions
+(`Row.argmax`, `Row.sum`, a tree as XLA's reduction adds). Differentiated as XLA's router is, at the kernel's
+own choices: the scores' and the chosen weights' a softmax's (`categorical.probabilities`), whatever order
+asks.
 """
 
 import dataclasses
@@ -27,7 +27,6 @@ from jax import lax
 from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.precision import divided
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -147,7 +146,7 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
     def choose(row, x):
         width = x.size
         shifted = jnp.exp(x - jnp.max(x))
-        scores = divided(shifted, row.sum(shifted))
+        scores = shifted / row.sum(shifted)
         at, slot_at = row.iota(width), row.iota(SLOTS)
 
         def chose(slot, carried):
@@ -170,7 +169,7 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
         chosen, kept, _, tally = lax.fori_loop(0, top_k, chose, (*empty, scores, tally))
         if normalized:
             exponentials = jnp.exp(kept - jnp.max(kept))
-            kept = divided(exponentials, row.sum(exponentials))
+            kept = exponentials / row.sum(exponentials)
         return (kept, chosen, scores, *((tally,) if counted else ()))
 
     def out_type(padded):

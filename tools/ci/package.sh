@@ -2,9 +2,9 @@
 # CI's package gate: what a release attaches and Dew's index serves, installed the way a user installs it. The sdist
 # and wheel build and pass twine, and name no requirement by URL, which an index refuses and twine passes
 # (tools/check_distribution.py); the wheel installs into an empty environment and runs, its requirements at their newest
-# and at the lower bounds dewml declares (tools/smoke_wheel.py); an install from PyPI alone stops at resolving jax, on
-# which Dew carries fixes; and the accelerator extras resolve against the indexes constraints.txt names. GitHub's CI
-# runs it for a pull request and a release on a hosted runner (.github/workflows/ci.yml).
+# and at the lower bounds dewml declares (tools/smoke_wheel.py); an install from PyPI alone stops at resolving jax or
+# flax, on which Dew carries fixes; and the accelerator extras resolve against the indexes constraints.txt names.
+# GitHub's CI runs it for a pull request and a release on a hosted runner (.github/workflows/ci.yml).
 #
 # The package is built from the checkout's committed tree staged apart (git archive HEAD), never from the
 # checkout: its ignored package data (src/dew/algebra/derived, which a catalogue run writes) reaches no wheel,
@@ -51,13 +51,14 @@ cmp -s "$work/derived.txt" "$work/shipped.txt" || {
 "$work/build/bin/python" -m twine check --strict "$dist"/*
 "$work/build/bin/python" tools/check_distribution.py "$dist"/*
 "$work/build/bin/python" tools/smoke_wheel.py "$dist"/*.whl
-# Without Dew's package index, an install stops at resolving jax.
+# Without Dew's package index, an install stops at resolving jax or flax, whichever pip meets first: Dew's builds
+# (pyproject.toml), which only its index serves.
 uv venv -q --seed -p "$python" "$work/plain"
 "$work/plain/bin/python" -m pip install -q -r tools/pip.txt
 if "$work/plain/bin/python" -m pip install --index-url https://pypi.org/simple "$dist"/*.whl > "$work/plain.txt" 2>&1; then
   cat "$work/plain.txt"; echo "dewml installed from PyPI alone, on a jax without Dew's fixes"; exit 1
 fi
-grep -q "No matching distribution found for jax" "$work/plain.txt" || { cat "$work/plain.txt"; exit 1; }
+grep -qE "No matching distribution found for (jax|flax)" "$work/plain.txt" || { cat "$work/plain.txt"; exit 1; }
 # The accelerator extras resolve against the indexes constraints.txt names: Dew's, and a release under test's
 # staging, which /simple lists only once the pin's train is green (tools/smoke_wheel.py's INDEXES).
 indexes=$(sed -n 's/^--extra-index-url /--extra-index-url=/p' constraints.txt)

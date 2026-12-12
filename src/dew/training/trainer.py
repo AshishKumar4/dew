@@ -32,7 +32,7 @@ from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
-from dew import _position
+from dew import _faults, _position
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
@@ -105,7 +105,7 @@ from dew.state import MODEL_STATE, TrainState, apart, drawn_in, occupied, togeth
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
-from dew.training import faults, streaming
+from dew.training import streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
     Emptied,
@@ -1206,7 +1206,7 @@ class Trainer(Generic[Loss, Effects]):
         branch's under `cooldown/` there. `observe` takes values of the state at a cadence of its own while
         the run trains (`Observe`). `device_prefetch` training batches are placed on the devices ahead of
         the step, which the step's memory plan holds room for. The process is readied first
-        (`dew.training.runtime.ready_process`), as `prepare_process` readies it: a program that never called
+        (`dew._process.ready_process`), as `prepare_process` readies it: a program that never called
         that gets Dew's log handler, and one whose JAX opened on the CPU beside an NVIDIA GPU stops.
         """
         return self._fit(dataset, state=state, resume=resume, **asked)
@@ -1220,7 +1220,7 @@ class Trainer(Generic[Loss, Effects]):
         startup = Startup()
         directory = None if self.checkpoints is None else self.checkpoints.directory
         ready_process()
-        with (faults.recording(directory), signal_wake(),
+        with (_faults.recording(directory), signal_wake(),
               selecting(self.checkpoints if state is None else None) as scope):
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
