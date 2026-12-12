@@ -1,12 +1,4 @@
-"""Schedule records and parameter groups against torch's schedulers and Adam.
-
-The references are tests/fixtures/torch_optim/reference.npz, which
-tools/torch_optim_reference.py writes with torch 2.14.1 on CPU. torch's
-schedulers compute in float64, so a schedule is torch's where Dew's, run in
-float64, is the oracle's to its own float64 rounding (the gate's oracle rule,
-`assert_computes_the_oracle`): any other definition parts from it by orders of
-magnitude more.
-"""
+"""Injected optimizer rates and restoring a QK-Clip written before it tracked pooled maxima."""
 
 from typing import NamedTuple
 
@@ -16,33 +8,28 @@ import numpy as np
 import optax
 import pytest
 
-from dew.optim import OneCycle, post_step_order, stepped
+from dew.optim_schedules import learning_rate
 from dew.training import TrainerAdvanced
 
-EPOCHS, PER_EPOCH = 6, 2
-MOMENTUM = OneCycle(peak_value=0.85, init_value=0.95, end_value=0.95)
-"""torch's Adam beta1 cycle under `OneCycleLR(cycle_momentum=True)`."""
 
-WEIGHT_DECAY = 1e-2
-"""The reference run's kernel decay (tools/torch_optim_reference.py)."""
+def test_only_the_outermost_injected_rate_is_reported_per_group():
+    """A rate on a wrapper masks its children, while a wrapper setting momentum exposes their rate."""
+    injected = optax.inject_hyperparams(optax.sgd)
+    params = jnp.ones(3)
 
+    def pair(learning_rate):
+        return optax.chain(injected(learning_rate * 2), injected(learning_rate / 2))
 
-def run(solver: optax.GradientTransformation, initial, grads) -> dict[str, list[jax.Array]]:
-    """The parameters after each update, each reading its stored gradients."""
-    params = dict(initial)
-    state = solver.init(params)
-    update = jax.jit(solver.update)
-    trace: dict[str, list[jax.Array]] = {name: [] for name in params}
-    for step in range(len(grads["kernel"])):
-        updates, after = update({name: grads[name][step] for name in params}, state, params)
-        # A bounded group's clamp acts on the stepped weights (`stepped`).
-        params, state = stepped(params, updates, state, after, post_step_order(solver, params)), after
-        for name, value in params.items():
-            trace[name].append(value)
-    return trace
+    def single(momentum):
+        return injected(0.125, momentum=momentum)
 
-
-NAMES = ("kernel", "scale", "delay")
+    rate = optax.inject_hyperparams(pair)(0.5)
+    momentum = optax.inject_hyperparams(single)(0.9)
+    np.testing.assert_array_equal(learning_rate(rate.init(params)), 0.5)
+    np.testing.assert_array_equal(learning_rate(momentum.init(params)), 0.125)
+    assert learning_rate(optax.chain(rate, momentum).init(params)) is None
+    assert learning_rate(pair(0.5).init(params)) is None
+    assert learning_rate(optax.sgd(0.5).init(params)) is None
 
 
 class UnpooledClip(NamedTuple):

@@ -245,20 +245,9 @@ RATE_MULTIPLIERS = 64
 
 @pytest.mark.parametrize("name", sorted(SCHEDULES))
 def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
-    """The rate a configured optimizer reports at each of a ten-step run's updates, its schedule's
-    rates times a multiplier, is on par with the rate optax's own form for rates set at run time
-    steps at (check 1): the rates injected as hyperparameters (`optax.inject_hyperparams`), the
-    schedule built from their values at each update (`optax_schedule`) and read as the update of a
-    unit gradient (`optax.scale_by_learning_rate`), the truth that schedule in float64. Dew holds the
-    rate fields as operands, each rounded once as optax's injected values are, where a scale times
-    the schedule's ratios to it rounded three times and overflowed where two rates are far apart
-    (ledger 1660). Against optax's schedule of Python floats, whose constants fold in double, both
-    forms sit further from float64, the cosine's 2.4 times and the linear decay's 3.5 times at worst:
-    a float32 schedule's own arithmetic on values a run sets, which every one-executable form shares
-    (an approved exception to the gate's reference, ledger 1660). Each step's rate is a leaf over a
-    draw's multipliers; every multiplier's state holds its fields (`rates_of`, as a `ParamGroup`'s
-    multiplier sets them) and steps through the one compiled update, which the fields being operands
-    makes possible."""
+    """Compare the rate actually reported by the solver with Optax's injected unit-gradient
+    update over ten steps. Each multiplier supplies its own fields, rounded once on injection.
+    The reference must take dynamic float32 operands too (row 1660)."""
     schedule, params, unit = SCHEDULES[name], {"w": jnp.ones(3)}, {"w": jnp.ones(())}
     solver = OptimConfig(optimizer=Adam(), schedule=schedule, clip=0).build(10)
     initial = solver.init(params)
@@ -276,29 +265,26 @@ def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
     def draw(seed):
         return (np.exp(np.random.default_rng(seed).uniform(-3.0, 3.0, RATE_MULTIPLIERS)),)
 
-    def batched(state, fields, held):
-        """`state` once for each multiplier, its rate fields at `fields`' values where `held` names them."""
+    def batched(state, fields, group):
+        """Give each multiplier an independent optimizer state with its own rates."""
         def at(path, leaf):
-            name_at = held(path)
-            if name_at is not None:
-                return jnp.asarray([values[name_at] for values in fields], leaf.dtype)
+            if len(path) >= 2 and path[-2] == jax.tree_util.GetAttrKey(group):
+                return jnp.asarray([values[path[-1].key] for values in fields], leaf.dtype)
             return jnp.broadcast_to(leaf, (len(fields), *jnp.shape(leaf)))
         return jax.tree_util.tree_map_with_path(at, state)
 
     def dew(multipliers):
         fields = [rates_of(schedule, float(multiplier)) for multiplier in multipliers]
-        state = batched(initial, fields, lambda path: path[-1].key if len(path) >= 2 and path[-2] == (
-            jax.tree_util.GetAttrKey("rates")) else None)
+        state = batched(initial, fields, "rates")
         rates = {}
         for step in range(10):
-            _, state = update({"w": jnp.ones(3)}, state, params)
+            _, state = update(params, state, params)
             rates[f"step {step}"] = jnp.asarray(learning_rate(state))
         return rates
 
     def optax_rates(multipliers):
         fields = [rate_fields(name, float(multiplier)) for multiplier in multipliers]
-        state = batched(injected_state, fields, lambda path: path[-1].key if len(path) >= 2 and path[-2] == (
-            jax.tree_util.GetAttrKey("hyperparams")) else None)
+        state = batched(injected_state, fields, "hyperparams")
         rates = {}
         for step in range(10):
             stepped_rate, state = injected_update(unit, state)
@@ -307,12 +293,10 @@ def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
 
     @as_given
     def truth(multipliers):
-        built = [optax_schedule(name, rate_fields(name, float(multiplier))) for multiplier in multipliers]
-        # optax counts in int32, which divides to float32: a float64 count keeps the schedule float64.
-        return {f"step {step}": jnp.stack([values(jnp.asarray(step, jnp.float64)) for values in built])
-                for step in range(10)}
+        # Vector-valued rates share the same scalar clock. A floating count keeps division in float64.
+        fields = [rate_fields(name, float(multiplier)) for multiplier in multipliers]
+        values = optax_schedule(name, {key: np.asarray([row[key] for row in fields]) for key in fields[0]})
+        return {f"step {step}": values(jnp.asarray(step, jnp.float64)) for step in range(10)}
 
-    # Each arm builds its schedules from the draw's multipliers on the host and reads their rates off
-    # its runs' states, as given.
     assert_as_exact(as_given(dew), as_given(optax_rates), draw, f"the {name} rate", seeds=RATE_SEEDS,
                     truth_fn=truth)
