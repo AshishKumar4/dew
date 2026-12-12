@@ -107,33 +107,43 @@ def walk(query, second, key, second_key, value, spans: KeySpans, *, scale: float
 
 
 def _statistics(state) -> tuple[jax.Array, ...]:
-    """What the pullback reads of a row from the walk's final state: its level, its denominator's inverse
-    (0 seeing no key), `c = d2 / d1`, the two means `A = O1 / d1` and `B = O2 / d1`, each a row's alone, and
-    whether the row sees one key alone."""
-    peak, d1, d2, o1, o2, count = state
+    """What the pullback reads of a row from the walk's final state, each a row's scalar: its level, its
+    denominator's inverse (0 seeing no key), `c = d2 / d1`, and whether the row sees one key alone."""
+    peak, d1, d2, _, _, count = state
     held = d1 > 0
     inverse = jnp.where(held, 1.0 / jnp.where(held, d1, 1.0), 0.0)
-    return (_level(peak), inverse, d2 * inverse, o1 * inverse[..., None], o2 * inverse[..., None],
-            count == 1)
+    return _level(peak), inverse, d2 * inverse, count == 1
 
 
 def _pullback(q, r, k, k2, v, spans: KeySpans, statistics, cotangent, *, scale: float, tile: int):
     """The first-order reverse a key tile at a time, the forward's tiles recomputed from the operands and the
     rows' `statistics`, so it holds one tile's weights at a time. With `p` the softmax, `t` the second
-    products and `g` the output's cotangent, `out = A (1 + c) - B` gives `dv = p (1 + c - t) g`,
-    `dt = p (g·A - g·v)` and `dp = t g·A + (1 + c - t) g·v`, whose softmax pullback is `p (dp - Σ p dp)` with
-    `Σ p dp = (1 + 2c) g·A - g·B`; `(dq, dr, dk, dk2, dv)` in the walk's layout, over its padded keys. A row
+    products and `g` the output's cotangent, `out = A (1 + c) - B` (`A = Σ p v`, `B = Σ p t v`) gives
+    `dv = p (1 + c - t) g`, `dt = p (g·A - g·v)` and `dp = t g·A + (1 + c - t) g·v`, whose softmax pullback is
+    `p (dp - Σ p dp)` with `Σ p dp = (1 + 2c) g·A - g·B`; `(dq, dr, dk, dk2, dv)` in the walk's layout, over
+    its padded keys. A first walk sums `g·A = Σ p g·v` and `g·B = Σ p t g·v` from the very `g·v` the second
+    subtracts them from, as the dense formula's pullback does, so `g·A - g·v` cancels as its does. A row
     seeing one key alone has `p = 1` there, whose softmax and `c - t` take no derivative: its `dl` and `dt`
     are exactly 0 and its `dv` is `g`, which the sums' differing orders would leave a rounding off."""
-    level, inverse, mean, along, beside, single = statistics
-    taken = jnp.sum(cotangent * along, axis=-1)
-    centre = (1.0 + 2.0 * mean) * taken - jnp.sum(cotangent * beside, axis=-1)
+    level, inverse, mean, single = statistics
+
+    def weighed(index):
+        logits, seconds, seen, at = _tile(q, r, k, k2, spans, index, tile, scale)
+        p = jnp.exp(logits - level[..., None]) * inverse[..., None]
+        return p, seconds, seen, at, _products("bhgqd,bkhd->bhgqk", cotangent, at(v))
+
+    def summed(sums, index):
+        p, seconds, _, _, read = weighed(index)
+        taken = p * read
+        return (sums[0] + jnp.sum(taken, axis=-1), sums[1] + jnp.sum(taken * seconds, axis=-1)), None
+
+    rows = jnp.zeros(level.shape, level.dtype)
+    (taken, beside), _ = jax.lax.scan(summed, (rows, rows), jnp.arange(k.shape[1] // tile))
+    centre = (1.0 + 2.0 * mean) * taken - beside
 
     def step(carry, index):
         dq, dr = carry
-        logits, seconds, seen, at = _tile(q, r, k, k2, spans, index, tile, scale)
-        p = jnp.exp(logits - level[..., None]) * inverse[..., None]
-        read = _products("bhgqd,bkhd->bhgqk", cotangent, at(v))
+        p, seconds, seen, at, read = weighed(index)
         alone = single[..., None]
         dt = jnp.where(alone, 0.0, p * (taken[..., None] - read))
         dl = jnp.where(alone, 0.0, seconds * dt + p * ((1.0 + mean)[..., None] * read - centre[..., None]))
