@@ -446,6 +446,17 @@ def _logged(expr) -> set[str]:
     return set().union(*map(_logged, call.args))
 
 
+def _converts(expr) -> bool:
+    """Whether `expr` holds a conversion (`Term.convert`): its formats are exercised at the narrow floats
+    (`terms.WIDENED`), where a conversion to float32 and back is not the identity it is at float32."""
+    call = _inner(expr)
+    if not isinstance(call, decl.CallDecl):
+        return False
+    if isinstance(call.callable, decl.MethodRef) and call.callable.method_name == "convert":
+        return True
+    return any(map(_converts, call.args))
+
+
 def _extreme(x: np.ndarray, axes, monoid: str, *, symbolic: bool) -> np.ndarray:
     """The maximum or minimum of `x` over `axes`, each axis folded in turn (SymPy's `Max`/`Min` over
     symbols)."""
@@ -721,7 +732,7 @@ def _on_par(label, matched, conditions, unions, admitted, both):
             return Traced(wide, given, named).value(expr)
         return computed
 
-    for dtype in terms.WIDENED if narrow or rounds else (jnp.float32,):
+    for dtype in terms.WIDENED if any(map(_converts, (matched[1], *unions))) else (jnp.float32,):
         for name in narrow:
             wide.bound[name] = dtype
         for name in rounds:
@@ -737,11 +748,21 @@ def _on_par(label, matched, conditions, unions, admitted, both):
         drawn = functools.partial(draw, dtype=dtype)
         case = f"{label} {jnp.dtype(dtype).name}"
         left = side(matched[1])
+        written = _formats(left, drawn)
         for action in unions:
             right = side(action)
+            # The value in the format the program holds it in (a widened sum's returned to its narrow
+            # float), which check 1 alone passes where a rewrite returns it wider and finer.
+            assert (made := _formats(right, drawn)) == written, (case, made, written)
             assert_as_exact(right, left, drawn, case, seeds=16)
             if both:
                 assert_as_exact(left, right, drawn, f"{case} back", seeds=16)
+
+
+def _formats(computed, drawn) -> list:
+    """Each output of `computed` over a draw's operands by its shape and dtype, as a splice requires them
+    (`dew.algebra.program._splices`)."""
+    return [(out.shape, out.dtype) for out in jax.tree.leaves(jax.eval_shape(computed, *drawn(0)))]
 
 
 def _check_rule(name, index, rule):
