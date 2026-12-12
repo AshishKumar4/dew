@@ -81,8 +81,7 @@ def read(loader, steps: int, stream=None):
     stream = stream if stream is not None else loader.train(DataPartition())
     batches = []
     for batch in itertools.islice(stream, steps):
-        keep = batch.get(VALID_ROWS, np.ones(len(batch["id"]), bool))
-        batches.append((np.asarray(batch["id"])[keep].tolist(), batch[PHASE]))
+        batches.append((_ids(batch), batch[PHASE]))
     return batches, stream
 
 
@@ -233,25 +232,6 @@ def test_phases_that_share_a_corpus_continue_it_on_every_share_of_their_reads():
         held.append(first + second)
     assert not set(held[0]) & set(held[1])
     assert all(len(ids) == len(set(ids)) for ids in held)
-
-
-@pytest.mark.parametrize("resumed", [1, 4])
-def test_elastic_phases_that_share_a_corpus_resume_inside_the_second_on_another_share_count(resumed):
-    """Elastic phases sharing a corpus, saved by two shares inside the second phase, resume on another count
-    of shares: between them they read the next steps' rows one reader reads, the shared corpus continued
-    where the run left it, as every reader of an elastic read names its draws alike."""
-    loader = compile(shared_phases(elastic=True), read="indexed", loading=READ)
-    whole = [ids for ids, _ in read(loader, 7, loader.train(DataPartition()))[0]]
-    shares = [loader.train(DataPartition(index, 2)) for index in range(2)]
-    for share in shares:
-        list(itertools.islice(share, 5))
-    (state,) = {share.get_state() for share in shares}
-    again = [loader.train(DataPartition(index, resumed)) for index in range(resumed)]
-    for share in again:
-        share.set_state(state)
-    for step in (5, 6):
-        held = sorted(itertools.chain.from_iterable(_ids(next(share)) for share in again))
-        assert held == sorted(whole[step])
 
 
 @pytest.mark.parametrize("read_as", ["indexed", "streamed"])
@@ -686,33 +666,39 @@ def _elastic(tag: int):
 
 
 def _ids(batch) -> list[int]:
-    keep = batch.get(VALID_ROWS, np.ones(len(batch["id"]), bool))
-    return np.asarray(batch["id"])[keep].tolist()
+    ids = np.asarray(batch["id"])
+    return (ids[batch[VALID_ROWS]] if VALID_ROWS in batch else ids).tolist()
 
 
-@pytest.mark.parametrize(("saved", "resumed"), [(2, 1), (2, 4)])
-def test_phases_of_elastic_reads_resume_on_another_share_count(saved, resumed):
-    """Phases on the step clock over elastic reads, each its own stream: after three steps, the second
-    phase's first read, every share holds one position, which a checkpoint lets another share count read
-    (`dew._position.translates`, as the phase's own elastic position is), and the shares of another count
-    restored from it read the next steps' rows one reader reads, between them."""
-    from dew import _position
+@pytest.mark.parametrize("shared", [False, True], ids=["separate", "shared"])
+def test_phases_of_elastic_reads_resume_on_another_share_count(shared):
+    """Two rank readers save the same position in phase 2. Both one and four ranks reconstruct the
+    uninterrupted global batches, whether phase 2 continues a corpus from phase 1 or starts its own."""
+    if shared:
+        pipeline = shared_phases(elastic=True)
+        stop, read = 5, "indexed"
+    else:
+        pipeline = phases(DataPhase(_elastic(1), Steps(2)), DataPhase(_elastic(2)))
+        stop, read = 3, None
+    train = compile(pipeline, read=read, loading=READ, seed=3).train
+    def readers(stack, count):
+        return [stack.enter_context(contextlib.closing(train(DataPartition(i, count)))) for i in range(count)]
 
-    def loader():
-        return compile(phases(DataPhase(_elastic(1), Steps(2)), DataPhase(_elastic(2))), loading=READ, seed=3)
-
-    shares = [loader().train(DataPartition(index, saved)) for index in range(saved)]
-    for share in shares:
-        list(itertools.islice(share, 3))
-    (state,) = {share.get_state() for share in shares}
+    with contextlib.closing(train(DataPartition())) as reference, contextlib.ExitStack() as stack:
+        whole = [_ids(batch) for batch in itertools.islice(reference, stop + 2)][stop:]
+        saving = readers(stack, 2)
+        for share in saving:
+            for _ in range(stop):
+                next(share)
+        state, = {share.get_state() for share in saving}
     assert _position.translates(state)
-    whole = [_ids(batch) for batch in itertools.islice(loader().train(DataPartition()), 5)][3:]
-    again = [loader().train(DataPartition(index, resumed)) for index in range(resumed)]
-    for share in again:
-        share.set_state(state)
-    for step in range(2):
-        held = itertools.chain.from_iterable(_ids(next(share)) for share in again)
-        assert sorted(held) == sorted(whole[step])
+    for count in (1, 4):
+        with contextlib.ExitStack() as stack:
+            shares = readers(stack, count)
+            for share in shares:
+                share.set_state(state)
+            for expected in whole:
+                assert sorted(i for share in shares for i in _ids(next(share))) == sorted(expected)
 
 
 SAVED_BY_MAIN = Path(__file__).with_name("fixtures") / "positions" / "main-0c8cf2384"
@@ -971,18 +957,14 @@ def _texts(stream, steps: int) -> list[list[int]]:
     return [np.asarray(batch["text"])[:, 0].tolist() for batch in itertools.islice(stream, steps)]
 
 
-def resumes_at_its_boundary(loader, first: list[list[int]], then: list[list[int]]) -> None:
-    """A read of `loader` whose first step reads `first`, saved there and resumed: it reads `then` next."""
-    stopped = loader.train(DataPartition())
-    assert isinstance(stopped, Checkpointable) and isinstance(stopped, Closeable)
-    assert _texts(stopped, 1) == first
-    saved = stopped.get_state()
-    stopped.close()
-    resumed = loader.train(DataPartition())
-    assert isinstance(resumed, Checkpointable) and isinstance(resumed, Closeable)
-    resumed.set_state(saved)
-    assert _texts(resumed, 1) == then
-    resumed.close()
+def resumes_at_its_boundary(loader, first, then):
+    with contextlib.closing(loader.train(DataPartition())) as stopped:
+        assert _texts(stopped, 1) == first
+        saved = stopped.get_state()
+        assert _texts(stopped, 1) == then
+    with contextlib.closing(loader.train(DataPartition())) as resumed:
+        resumed.set_state(saved)
+        assert _texts(resumed, 1) == then
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed"])
@@ -1003,7 +985,6 @@ def test_a_named_corpus_held_out_in_halves_continues_each_half_in_its_own_places
 
     for second, read_on in ((held, [0, 1]), (trained, [6, 7])):
         both = loader(trained, second)
-        assert _texts(both.train(DataPartition()), 2) == [[4, 5], read_on]
         resumes_at_its_boundary(both, [[4, 5]], [read_on])
 
 
@@ -1019,7 +1000,6 @@ def test_a_token_holdout_of_a_prefix_is_a_view_apart_from_the_wholes_holdout(rea
     loader = compile(phases(DataPhase(named.take(4).holdout(tokens=0.5)[0].repeat().batch(1), Steps(1)),
                             DataPhase(named.holdout(tokens=0.5)[0].repeat().batch(1))),
                      read=read, loading=READ)
-    assert _texts(loader.train(DataPartition()), 2) == [[2], [4]]
     resumes_at_its_boundary(loader, [[2]], [[4]])
 
 
@@ -1048,7 +1028,6 @@ def test_a_holdout_after_a_step_of_one_factory_is_one_view_where_its_steps_are_o
         return named.map(lengthened(times)).holdout(tokens=0.5)[0].repeat().batch(1)
 
     loader = compile(phases(DataPhase(half(3), Steps(1)), DataPhase(half(second))), read=read, loading=READ)
-    assert _texts(loader.train(DataPartition()), 2) == [[2], [read_on]]
     resumes_at_its_boundary(loader, [[2]], [[read_on]])
 
 

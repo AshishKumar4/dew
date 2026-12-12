@@ -1610,11 +1610,9 @@ def _compile_phases(
     # Phases whose first reads per share (its order cut where each share reads it: a stream batched by its
     # tokens after steps that drop rows) read each its own stream (`StepPhases`), on either clock.
     per_share = not first.build.global_order
-    if per_share:
-        source, shared = _shared_streams(source)
-        staged = _own_streams(source, first, shared, staged_at)
-    else:
-        staged = _in_one_order(source, first, staged_at, ordered)
+    source, shared = _shared_streams(source) if per_share else (source, ())
+    staged = (_own_streams(source, first, shared, staged_at) if per_share
+              else _in_one_order(source, first, staged_at, ordered))
     # Every phase declares the most documents a window of any phase holds, so the run steps one program.
     packed = _coordinated(*(phase.train for phase, _ in staged))
 
@@ -1622,16 +1620,14 @@ def _compile_phases(
                                   chooser=chooser, steps=steps, budget=budget, tokens=tokens)
     built = [(loader_of(index, phase), end) for index, (phase, end) in enumerate(staged)]
 
-    # The first phase's reads counted from the start, each later one's as the run reaches it.
     reading = _Reads()
-    counted = reading.counted
-    counted(built[0][0])
+    reading.counted(built[0][0])
 
     @functools.cache
     def opened(index: int, ends: tuple[int, ...]) -> Loader:
         """Phase `index` as it reads where the phases before it ended at `ends`, in records (`resolved`)."""
         phase = resolved(index, ends)
-        return counted(built[index][0] if phase is staged[index][0] else loader_of(index, phase))
+        return reading.counted(built[index][0] if phase is staged[index][0] else loader_of(index, phase))
 
     @functools.cache
     def resolved(index: int, ends: tuple[int, ...]) -> _Staged:
@@ -1658,7 +1654,6 @@ def _compile_phases(
     batches = tuple(phase.build.batch for phase, _ in staged)
     stages = () if tokens or per_share else phase_stages(
         batches, (0, *(end for _, end in staged[:-1] if end is not None)))
-    # A read of phases each on its own stream states its own (`StepPhases.stages`).
     loaders = tuple(loaded for loaded, _ in built)
     changed = _changed(batches, loaders)
 
@@ -1671,7 +1666,7 @@ def _compile_phases(
             stated = [functools.partial(_read_stated, loaded, partition) for loaded in loaders]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
                               stated=stated,
-                              opened=lambda index: counted(built[index][0]) and None, shared=shared,
+                              opened=lambda index: reading.counted(loaders[index]) and None, shared=shared,
                               tokens=source.ends if tokens else None, staging=staging)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:

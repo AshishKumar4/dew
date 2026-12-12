@@ -538,12 +538,13 @@ def test_a_weighted_packed_pass_counts_and_scores_every_corpus(packed_pair, tmp_
     short = Pipeline(TokenFiles(document_dir(tmp_path / "short", [[7]]))).windows(8)
     whole = Pipeline(TokenFiles(packed_pair[0])).windows(8)
     validation = mix([short, whole], by="tokens").batch(1)
-    run = compile(whole.repeat().batch(1), validation=validation, read="memory", loading=READ)
-    with contextlib.closing(run.train(DataPartition())) as training:
-        assert next(training)["text"].shape == (1, 9)
-    assert run.val is not None and not list(run.val(DataPartition()))
-    with pytest.raises(ValueError):
-        compile(validation, read="memory", loading=READ)
+    for how in ("memory", "indexed"):
+        run = compile(whole.repeat().batch(1), validation=validation, read=how, loading=READ)
+        with contextlib.closing(run.train(DataPartition())) as training:
+            assert next(training)["text"].shape == (1, 9)
+        assert run.val is not None and not list(run.val(DataPartition()))
+        with pytest.raises(ValueError):
+            compile(validation, read=how, loading=READ).train(DataPartition())
 
 
 def test_corpora_from_different_tokenizers_are_not_mixed(tmp_path):
@@ -2048,6 +2049,10 @@ def test_a_token_mixture_of_published_generations_weighs_the_targets_each_states
     assert drawn["short"] > 0 and drawn["long"] > 0
 
 
+def _positive_id(row):
+    return row["id"] > 0
+
+
 def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_path):
     """A mix by tokens of two published generations, each stating its rows and valid targets, its members
     read as streams (prefetched), draws them as its indexed read does, each weighed by the counts its member
@@ -2071,8 +2076,8 @@ def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_pat
     members = [Memory([{"id": tag * 100 + i, "text": np.arange(length, dtype=np.int32)}
                        for i, length in enumerate(lengths)], identity=str(tag)).repeat()
                for tag, lengths in ((1, (1, 2, 1, 2)), (2, (2, 2, 2, 2)))]
-    chain = mix(members, by="tokens").filter(lambda row: row["id"] > 0, identity="keep-positive-id").batch(1)
-    make = compile(chain, read="memory", loading=READ, resume="exact").train
+    chain = mix(members, by="tokens").filter(_positive_id)
+    make = compile(chain.batch(1), read="memory", loading=READ, resume="exact").train
     with contextlib.closing(make(DataPartition())) as reader:
         prefix = taken(reader, 3)
         state = reader.get_state()
@@ -2081,6 +2086,11 @@ def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_pat
     with contextlib.closing(make(DataPartition())) as resumed:
         resumed.set_state(state)
         assert taken(resumed, 9) == rest
+    # On rank 0 the first member contains only singleton rows; on rank 1 it contributes targets.
+    from test_data_elastic import starved
+
+    assert starved(chain.batch(2), 0, 2, access="memory")
+    assert not starved(chain.batch(2), 1, 2, access="memory")
 
 
 TEXTS = {"short": " ".join(["short"] * 3), "long": " ".join(["long"] * 10)}

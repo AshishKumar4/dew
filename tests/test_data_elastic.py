@@ -150,11 +150,11 @@ def test_a_finite_elastic_read_ends_on_every_reader_at_once_its_last_batch_fille
     assert real[:3] == [17, 19, 21]
 
 
-def opener(chain):
+def opener(chain, access="indexed"):
     """Compile once per worker budget; only the live reader belongs to an individual rank."""
     @functools.cache
     def train(workers):
-        return compile(chain, loading=dataclasses.replace(READ, workers=workers), seed=3).train
+        return compile(chain, read=access, loading=dataclasses.replace(READ, workers=workers), seed=3).train
     return lambda i, n, w: train(w)(DataPartition(i, n))
 
 
@@ -213,7 +213,7 @@ def test_an_elastic_stream_in_loading_workers_reads_one_readers_order_and_resume
         return np.asarray(batch["id"]).tolist()
 
     one = [ids_of(batch) for batch in itertools.islice(reader(ids(elastic=False), 0, 1), 5)]
-    check_replay(opener(ids(elastic=True)), one, saved, resumed, read=ids_of)
+    check_replay(opener(ids(elastic=True), "streamed"), one, saved, resumed, read=ids_of)
 
 
 def test_an_elastic_stream_of_one_file_reads_one_order_whatever_its_workers(tmp_path):
@@ -434,7 +434,8 @@ def test_an_elastic_expansion_reads_one_readers_pieces_in_or_out_of_workers(work
         return list(zip(np.asarray(batch["id"]).tolist(), np.asarray(batch["piece"]).tolist(), strict=True))
 
     whole = [pieces(batch) for batch in itertools.islice(reader(expanded, 0, 1), 3)]
-    shares = [worker_reader(expanded.elastic(), index, 2, workers) for index in range(2)]
+    opened = opener(expanded.elastic())
+    shares = [opened(index, 2, workers) for index in range(2)]
     try:
         for step in range(3):
             assert [pieces(next(share)) for share in shares] == [whole[step][0::2], whole[step][1::2]]
@@ -468,10 +469,11 @@ def test_a_draw_after_an_expansion_is_one_readers_however_its_workers_spread_the
         finally:
             stream.close()
 
-    whole = read(worker_reader(drawn, 0, 1, 0))
+    opened = opener(drawn)
+    whole = read(opened(0, 1, 0))
     assert len({draw for step in whole for _, _, draw in step}) > 1
-    assert read(worker_reader(drawn, 0, 1, 2)) == whole
-    assert read(worker_reader(drawn.elastic(), 0, 1, 2)) == whole
+    assert read(opened(0, 1, 2)) == whole
+    assert read(opener(drawn.elastic())(0, 1, 2)) == whole
 
 
 def test_a_draw_in_one_member_after_another_members_expansion_records_no_draw_rule():
@@ -500,7 +502,7 @@ def test_a_position_its_workers_drew_by_input_is_refused_naming_the_draw_rule():
     fixture = Path(__file__).with_name("fixtures") / "draws_by_input_position.json"
     recorded = json.loads(fixture.read_text())
     chain = Pipeline(Memory(tuple({"id": np.int64(index)} for index in range(24)))).shuffle(5).repeat()
-    stream = worker_reader(chain.flat_map(Pieces(3)).random_map(Drawn()).batch(BATCH), 0, 1, 2)
+    stream = opener(chain.flat_map(Pieces(3)).random_map(Drawn()).batch(BATCH))(0, 1, 2)
     try:
         with pytest.raises(PlanChanged) as refused:
             stream.set_state(recorded["state"].encode())
@@ -571,10 +573,10 @@ REFUSED, READ_A_BATCH = 3, 4
 """How a starved read's process ends (`first_batch`): refused, or with a batch."""
 
 
-def first_batch(chain: Pipeline, index: int, count: int, workers: int) -> None:
+def first_batch(chain: Pipeline, index: int, count: int, workers: int, access: str) -> None:
     """Read share `index` of `count` of `chain` in `workers` loading workers to its first batch, in a
     process of its own, its end its exit code (`REFUSED`, `READ_A_BATCH`)."""
-    opened = worker_reader(chain, index, count, workers)
+    opened = opener(chain, access)(index, count, workers)
     try:
         next(opened)
     except ValueError:
@@ -584,12 +586,12 @@ def first_batch(chain: Pipeline, index: int, count: int, workers: int) -> None:
     sys.exit(READ_A_BATCH)
 
 
-def starved(chain: Pipeline, index: int, count: int, *, workers: int = 0) -> bool:
+def starved(chain: Pipeline, index: int, count: int, *, workers: int = 0, access: str = "indexed") -> bool:
     """Whether share `index` of `count` of `chain` is refused before its first batch, read in a
     process held to a minute's deadline and killed past it, with its loading workers, so a reader
     that reads on forever fails the test that reads it and leaves nothing running behind it."""
     spawned = multiprocessing.get_context("spawn")
-    process = spawned.Process(target=first_batch, args=(chain, index, count, workers))
+    process = spawned.Process(target=first_batch, args=(chain, index, count, workers, access))
     process.start()
     process.join(60)
     alive = process.is_alive()
@@ -636,7 +638,7 @@ def test_rejections_that_need_not_go_on_forever_are_read_through(chain):
         expected = ("piece", 5)
     elif chain == "drawn-before":
         drawn = Pipeline(Memory(({"id": np.int64(0)},))).random_map(WideDraw()).repeat()
-        draws = list(itertools.islice(worker_reader(drawn.batch(1), 0, 1, 0), 3))
+        draws = list(itertools.islice(opener(drawn.batch(1))(0, 1, 0), 3))
         third = int(np.asarray(draws[2]["draw"])[0])
         read = drawn.filter(Kept("draw", third))
         expected = ("draw", third)
@@ -644,7 +646,7 @@ def test_rejections_that_need_not_go_on_forever_are_read_through(chain):
         records = Pipeline(Memory(({"id": np.int64(0)}, {"id": np.int64(1)}))).repeat()
 
         def first_kept(seed: int) -> int:
-            ids = worker_reader(records.shuffle(seed, window=100).batch(1), 0, 1, 0)
+            ids = opener(records.shuffle(seed, window=100).batch(1))(0, 1, 0)
             return [int(np.asarray(batch["id"])[0]) for batch in itertools.islice(ids, 40)].index(1)
 
         # A seed whose window puts five rejections or more ahead of the first kept record.
@@ -653,7 +655,7 @@ def test_rejections_that_need_not_go_on_forever_are_read_through(chain):
         expected = ("id", 1)
     assert not starved(read.batch(1), 0, 1)
     field, value = expected
-    assert int(np.asarray(next(worker_reader(read.batch(1), 0, 1, 0))[field])[0]) == value
+    assert int(np.asarray(next(opener(read.batch(1))(0, 1, 0))[field])[0]) == value
 
 
 @dataclasses.dataclass(frozen=True)
