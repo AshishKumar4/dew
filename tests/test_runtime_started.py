@@ -177,6 +177,9 @@ def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul
 
         element: str
 
+        def runtime_executable(self):
+            return SimpleNamespace(local_devices=lambda: [device], fingerprint=None)
+
         def __call__(self, *operands):
             runs.append(self.element)
             return operands
@@ -198,8 +201,21 @@ def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul
         return program, ()
 
     device = SimpleNamespace(platform="gpu", process_index=jax.process_index(), id=gpu)
-    with jax.set_mesh(jax.make_mesh((1,), ("data",))):
+    with jax.set_mesh(mesh := jax.make_mesh((1,), ("data",))):
         unmade = runtime_started([device], lambda: {call: ()}, probe)
+        if unmade:
+            # The same call must be refused when admission is deferred to a pool's agreement.
+            program = Probe(f"""HloModule caller
+
+ENTRY main {{
+  x = bf16[8,4]{{1,0}} parameter(0)
+  ROOT out = bf16[8,4]{{1,0}} custom-call(x), custom_call_target="{call}"
+}}
+""")
+            sized = communicators.Sizing(roomy, 0.95, 0.9, {gpu: 0}, {gpu: 1 << 40})
+            with pytest.raises(communicators.RuntimeUnmade) as refused:
+                communicators._admit(program, sized, mesh, lambda _: 1 << 40, probe)
+            assert refused.value.unmade == unmade
     after = resident.ahead((gpu,), None)[1][gpu]
     # Released, as a real probe's executable is once it goes (`Resident.watch`): the ledger forgets them.
     resident.released.extend(id(program) for program in held)
@@ -209,14 +225,18 @@ def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul
 @pytest.mark.parametrize("call, lowered", [
     ("__cublas$lt$matmul", {"bf16": ("__cublas$gemm",), "f32": ("__cublas$lt$matmul",)}),
     ("__cublas$gemm", {"bf16": ("__cublas$gemm", "__cublas$lt$matmul"), "f32": ("__cublas$gemm",)}),
-    ("__cublas$lt$matmul", {"bf16": (), "f32": ("__cublas$lt$matmul",)})],
-    ids=["another", "beside", "none"])
+    ("__cublas$lt$matmul", {"bf16": (), "f32": ("__cublas$lt$matmul",)}),
+    ("__cublas$lt$matmul", {"bf16": (), "f32": ("__cublas$gemm",)})],
+    ids=["another", "beside", "none", "unavailable"])
 def test_a_probe_calling_any_library_but_the_one_asked_alone_is_never_run(call, lowered):
     """A mixed, empty or wrong-family probe must never run."""
     unmade, runs, charged, after = _probed(lowered, call)
-    assert (unmade, runs) == ({}, ["f32"])
+    if call in lowered["f32"]:
+        assert (unmade, runs) == ({}, ["f32"])
+    else:
+        assert list(unmade.values()) == [frozenset({call})] and not runs
     # Each probe releases its charge before the next program's admission, including a probe never run.
-    assert (charged, after) == ([0, 0], 0)
+    assert charged and not any(charged) and after == 0
 
 
 # A fresh process holding a sizing: a program solving a triangular system, compiled as Dew compiles it,
