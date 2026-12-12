@@ -105,11 +105,6 @@ class Ratio:
     Distinct from `ieee_products` alone, whose plain first derivative is one einsum (`_contracted`), fast,
     its coefficient on its first operand and its products the platform's (a subnormal product flushed where
     the platform flushes, row 13703): a contraction's, whose products a matrix's sums take."""
-    accurate: bool | None = None
-    """How its quotient divides (`windows._quotient`): correctly rounded where true (the accurate forms),
-    the backend's own division where false. None until `ratio` binds the form, which reads the run's
-    numerics where the ratio is made (`generation.numerics`); its derivatives and transposes keep it, so a
-    staged ratio lowers as its call's forms divide, whatever context lowers it."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -412,7 +407,7 @@ def _ratio_sum(operands, form: Ratio):
             denominator = _raised(denominator, form.power)
         if not form.reduced:
             denominator = tuple(jnp.expand_dims(part, form.axis) for part in denominator)
-        summed = _quotient(numerator, denominator, normal=form.power != 1, accurate=bool(form.accurate))
+        summed = _quotient(numerator, denominator, normal=form.power != 1)
     if not form.across:
         return summed
     # The axes as the quotients lie, a reduced form's without its states' axis.
@@ -881,11 +876,7 @@ def _compacted(operands: list, form: Ratio):
 
 def ratio(operands: list, form: Ratio) -> jax.Array:
     """`ratio_p` over the operands its form reads (`_compacted`), placed so they broadcast
-    (`_placed_alike`), its division the run's numerics' where the form states none (`Ratio.accurate`)."""
-    if form.accurate is None:
-        from dew.nn.kernels.generation import numerics
-
-        form = dataclasses.replace(form, accurate=numerics().forms == "accurate")
+    (`_placed_alike`)."""
     operands, form = _compacted(list(operands), form)
     return ratio_p.bind(*_placed_alike(operands, form), form=form)
 

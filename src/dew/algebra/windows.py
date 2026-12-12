@@ -642,18 +642,20 @@ def _normal(high, low, exponent):
     return moved.significand, power2(low, -moved.exponent, reach=_REACH), exponent + moved.exponent
 
 
-def _quotient(numerator, denominator, *, normal: bool = False, accurate: bool):
-    """A double float's quotient by another's (`_summed`'s): the high parts' quotient as its call's forms
-    divide (`accurate`, bound where the call is made: `scaled.divided`, correctly rounded where true) and
-    its exact residual
-    (`two_product`) giving the low part, which carries whatever the high part's rounding left,
-    `(high, low, exponent)`; zero over a zero denominator (a row of no mass). The denominator taken as it is
-    where `normal` (a power past the first, `_raised`'s: its normal form itself)."""
+def _quotient(numerator, denominator, *, normal: bool = False):
+    """A double float's quotient by another's (`_summed`'s): the high parts' quotient by the backend's own
+    division and its exact residual (`two_product`, the remainder exact by Sterbenz) giving the low part,
+    `(high, low, exponent)`; zero over a zero denominator (a row of no mass). The low part carries whatever
+    the high part's rounding left, so the pair is the quotient within `O(u^2)` whichever division rounded
+    the high part (XLA:GPU's `div.full`, up to 2 ulps off, or a correctly rounded one): no correctly rounded
+    division is worth its software here, under any forms, and the quotient reads no run's numerics (its
+    primitives lower in whatever context lowers them). The denominator taken as it is where `normal` (a power
+    past the first, `_raised`'s: its normal form itself)."""
     n_high, n_low, n_exponent = _normal(*numerator)
     d_high, d_low, d_exponent = denominator if normal else _normal(*denominator)
     none = d_high == 0
     divisor = jnp.where(none, 1.0, d_high).astype(n_high.dtype)
-    quotient = scaled.divided(n_high, divisor, accurate=accurate)
+    quotient = n_high / divisor
     product, residual = two_product(quotient, divisor)
     low = (((n_high - product) - residual) + n_low - quotient * d_low) / divisor
     return (jnp.where(none, 0.0, quotient), jnp.where(none, 0.0, low),
