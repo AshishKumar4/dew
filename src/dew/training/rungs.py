@@ -28,7 +28,7 @@ from jax.sharding import Mesh
 
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
-from dew._coordination import agreed, from_every_process
+from dew._coordination import agreed_values
 from dew._devices import device_memory
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
@@ -61,22 +61,8 @@ RECORD_VERSION = 4
 def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
              mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
              settings: StepSettings, device: Sequence[object] = ()) -> dict[str, JSON] | None:
-    """What a recorded rung was decided for, read before the step traces: the
-    configuration of the `modules` its programs run at the rung it starts from
-    (`Objective.program_key`), the `device` steps it runs over its batch first (its phase's,
-    `PhasePasses.device`) and a custom `step`, as an identity states them
-    (`dew._stated.stated`), the code that builds them (`_code`): the step's compiler, and the code what the
-    run's `settings` hold (its objective and optimizer among them), those modules and device steps run, each
-    with every module of Dew's it can import (row 15197: two phases of one raw batch shape under two device
-    steps were one record, each starting at the other's rung), the step's `arguments` (their tree's
-    structure and each leaf's abstract value and placement, stated alike), the `splits` its plan chooses
-    among (one where the run pins it), the mesh and its devices' kind and allocator limit, the kernels their
-    generation runs (`gpu_target`), what a model reads from context as it traces
-    (`trace_context`), the libraries that compile it and the allocator and
-    XLA_FLAGS settings it compiles under, and the recomputation the run's fit policy asks (`remat`,
-    `FitPolicy.remat`), whose plans differ. None where an identity states none of the step (a module holding
-    a class made inside a function, or an array this process holds only part of) or its code none (`_code`):
-    such a run keeps no record and decides its rung as it compiles."""
+    """Identify a search before tracing by its full program settings, input layouts and mesh,
+    including the effective flags in order. A step without a stable identity keeps no record."""
     leaves, structure = jax.tree.flatten(arguments)
     configured = _configured(settings)
     if configured is None:
@@ -116,17 +102,8 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
 
 
 def _configured(settings: StepSettings) -> Mapping[str, object] | None:
-    """What a run's `settings` state of its step by value, beside the code `_code` states: each setting that
-    is no function, mesh or module (its loss scale, whether it skips a step not finite, its inspection, its
-    microbatches, its Newton-Schulz group...), its objective's trace key (`stated_trace`: every setting its
-    loss reads, its head's chunks and tile among them, its untraced attributes left out by name) and the
-    optimizer config it was built from. None where the objective's key states none (a class of a user's
-    that states no key of its own): such a run keeps no record. Two runs of one shape and code whose steps
-    compute otherwise by a setting name two records (the 2026-11-26 audit: a run skipping a step not
-    finite, or scoring its head in other chunks, took another's rung). A raw optimizer (an Optax
-    transformation handed in built) is its functions as an identity states them (`dew._stated.stated`: their
-    code and what they read, a closure's values among it), so two that update otherwise, one state's type
-    alike, name two records (row 13556); one whose functions read what no identity states keeps none."""
+    """State everything the program reads outside its lowering: the objective's trace settings,
+    optimizer, policy and execution options. Modules and step functions are covered separately."""
     from dew.objectives.base import stated_trace
 
     trace = stated_trace(settings.objective)
@@ -139,20 +116,8 @@ def _configured(settings: StepSettings) -> Mapping[str, object] | None:
 
 
 def _code(settings: StepSettings, modules: Sequence[object], step: Callable[..., StepFn] | None) -> list[str]:
-    """The digests of the code that builds a step (`scoped_code`): the step's compiler and the modules of
-    Dew's whose code what its `settings` hold (its objective, every base of its class among them, a model-free
-    objective's loss its base's, and what its optimizer was made from), its program's `modules` and a custom
-    `step` can run (`dew._code.reached`: a function's own module and what its closure holds, a bound method's
-    receiver, a wrapper's function), each with every module of Dew's it imports; an objective's class of a
-    user's own beside them, its code as an identity states it (`stated`), and so a callable whose code none
-    of these reads (`reached`'s second: a model of the user's own, row 16106) where an identity states it. An
-    optimizer factory an import path names outside Optax that is not Dew's, a callable no identity states
-    (`dew.optim.Optax`: the registry's, which no identity states), or code no closure of its modules bounds
-    (`dew._code.Unscoped`: an unreviewed import by a computed name), raise Unestablished, and the step keeps
-    no record (`rung_key`): its key is never every file of Dew's (row 15198). A run keying a rung on them all
-    read all 867 and made every test that trains depend on every file: a byte tokenizer's bound `decode`, a
-    lambda of `dew.batch.under` and a flax `FrozenDict` of layer kinds each sent a run there, so one
-    kernel's edit ran a fifth of the suite again."""
+    """Include the implementation of every reachable step component. Dew modules use scoped
+    digests. A user's objective, device transform, model or optimizer needs a complete statement."""
     from dew.optim import Optax, OptimConfig, optax_factories
 
     objective = settings.objective
@@ -184,15 +149,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
                   mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
                   settings: StepSettings, device: Sequence[object] = ()
                   ) -> tuple[Path | None, dict[str, JSON], JSON]:
-    """Where the rung of the step over `arguments` on `mesh` is recorded, its key
-    (`rung_key`), and the rung the record holds (None if there is none, or a step its key states none of).
-    Each process of a pool reads its own record, read as one agreement (`agreed`), and takes its rung only
-    where every process holds that same rung: one whose record is missing or another sends every process
-    to the search, which compiles the same programs on each, as one process's plan apart from its peers'
-    would not.
-
-    A record whose contents name another key is refused by its path, as
-    a stale or foreign file; deleting it lets the run decide again."""
+    """Read the record for this step once. A pool uses it only on unanimous agreement."""
     def read() -> tuple[Path | None, dict[str, JSON], JSON]:
         directory = rung_records()
         key = None if directory is None else rung_key(modules, arguments, splits, mesh, step, remat,
@@ -211,8 +168,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
 
     if jax.process_count() == 1:
         return read()
-    path, key, rung = agreed("the step's rung record", read)
-    held = from_every_process(rung)
+    (path, key, rung), held = agreed_values("the step's rung record", read, lambda entry: entry[2])
     return path, key, rung if all(each == held[0] for each in held) else None
 
 

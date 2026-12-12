@@ -158,6 +158,9 @@ def test_a_scans_stack_of_the_batchs_rows_scales_with_them():
     assert stacked and all((0, 0) in buffer.dims[1] for buffer in stacked), stacked
     held = LiveSet.of(compiled, frozenset({(0, 0)}))
     assert held is not None and held.scaled >= sum(buffer.bytes for buffer in stacked)
+    arrays = sum(buffer.bytes for buffer in live if buffer.kind == "temporary")
+    assert arrays == held.allocation["arrays"] and arrays > 0
+    assert held.allocation["allocated"] == compiled.memory_analysis().temp_size_in_bytes
 
 
 def test_each_result_of_an_op_of_several_is_named_by_its_own_names():

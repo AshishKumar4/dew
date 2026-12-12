@@ -11,7 +11,6 @@ Local resume combines Dew's run and data-position policies; Orbax oracles the st
 
 import collections
 import dataclasses
-import logging
 import os
 import subprocess
 import sys
@@ -100,39 +99,29 @@ def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
     assert started(None)[0] is None
 
 
-def test_a_runs_start_reports_each_phase_it_took_once(caplog, monkeypatch, tmp_path):
-    """A run's start reports each phase's seconds (data, state's start, first read, fit check, compile,
-    placement, evaluations' warming) and the rest to its first step (`startup/other_seconds`) once, beside
-    its first logged step's scalars, with its work (JAX's traces, lowerings and compiles, the algebra's
-    passes); a fresh start that took the lowering begun beside its compile says so
-    (`startup/start_overlapped`): its algebra passed once (row 6847). Its evaluations warm once its first
-    step's result has come, off its start's path, which its timeline logs before them. Its model, the
-    user's own, keeps its step's rung record (row 16106: code nothing of Dew's reads kept none)."""
-    caplog.set_level(logging.INFO, logger="dew.training.startup")
+def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
+    """Compare phase offsets with the first dispatch and with the first result before warming."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
     tracker = RecordingTracker()
     trainer = make_trainer(objective=Features(), tracker=tracker)
     trainer.fit(dataset(val=val_batches(3)), steps=3, log_every=1, eval_every=2)
-    reported = [{name: value for name, value in scalars.items() if name.startswith("startup/")}
-                for _, scalars in tracker.scalars]
-    [first] = [phases for phases in reported if phases]
-    seconds = {f"startup/{name}_seconds" for name in (
-        "data", "start", "read", "check", "compile", "place", "warm", "other", "traced", "lowered",
-        "compiled", "algebra", "dispatch", "wait")}
-    work = seconds | {f"startup/{name}" for name in ("compiled_programs", "loaded_programs",
-                                                     "algebra_passes")}
-    assert set(first) == work | {"startup/start_overlapped"} and first["startup/start_overlapped"] == 1
-    assert all(first[name] >= 0 for name in seconds) and reported[0] == first
-    said = [record.getMessage() for record in caplog.records]
-    came, warmed = (next(index for index, message in enumerate(said) if message.startswith(begun))
-                    for begun in ("the first step's result came", "warming the evaluations"))
-    assert came < warmed, said
-    assert len(list((tmp_path / "rungs").glob("*.json"))) == 1
-    # A run that logs no step reports its start with its outcome, once.
+    reports = [{name.removeprefix("startup/"): value for name, value in scalars.items()
+                if name.startswith("startup/")} for _, scalars in tracker.scalars]
+    first = reports[0]
+    assert not any(reports[1:]) and first["start_overlapped"] == 1
+    assert first["admit_end_s"] <= first["dispatch_begin_s"]
+    assert first["dispatch_end_s"] <= first["wait_begin_s"] <= first["wait_end_s"] <= first["warm_begin_s"]
+    assert first["compiled_seconds"] == pytest.approx(first["built_seconds"] + first["loaded_seconds"])
+    elapsed = sum(first[phase + "_seconds"] for phase in (
+        "data", "start", "initialize", "read", "check", "compile", "place", "dispatch", "admit",
+        "wait", "other"))
+    assert first["wait_end_s"] <= elapsed <= first["warm_begin_s"]
+    [record] = (tmp_path / "rungs").glob("*.json")
+    saved = record.stat().st_mtime_ns
     quiet = RecordingTracker()
     make_trainer(objective=Features(), tracker=quiet).fit(dataset(), steps=2, log_every=100)
-    started = [name for _, scalars in quiet.scalars for name in scalars if name.startswith("startup/")]
-    assert sorted(started) == sorted(work | {"startup/start_overlapped"})
+    assert sum("startup/compile_seconds" in scalars for _, scalars in quiet.scalars) == 1
+    assert record.stat().st_mtime_ns == saved
 
 
 LOOSE = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))

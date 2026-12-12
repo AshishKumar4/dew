@@ -51,7 +51,7 @@ from dew.nn.protocols import (
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart, local_count, together
-from dew.telemetry.compiles import Ledger
+from dew.telemetry.compiles import Costs
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.profile import Profiler, active_profile
 from dew.training import keeping
@@ -1028,16 +1028,6 @@ class Lower(Protocol):
                  loop_gathered: bool = False) -> Candidate: ...
 
 
-@contextlib.contextmanager
-def spending(ledger: Ledger | None = None) -> Iterator[dict[str, float]]:
-    """The seconds JAX records by kind across every attempt in the block."""
-    held: dict[str, float] = {}
-    with ledger or Ledger(None) as compiles:
-        yield held
-    for made in compiles.programs:
-        held[made.kind] = held.get(made.kind, 0.0) + made.seconds
-
-
 def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
     """The (argument, axis) pairs of the batch's rows among `candidate`'s step's arguments (its state's moving
     and frozen trees, its batch, its part, `step_program`): each batch leaf's leading axis, by its flat index
@@ -1170,7 +1160,7 @@ class FitSearch[LossT, EffectsT]:
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
     """The keys of the executables it put among `executables`: each a plan may step on, until the search
     settles and drops every one but its plan's (`released_unplanned`)."""
-    initial: tuple[dict[str, float], report.Recorded] | None = None
+    initial: tuple[Costs, report.Recorded] | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
@@ -1497,21 +1487,14 @@ class FitSearch[LossT, EffectsT]:
         if key in self.lowered and any(probe.split == split and probe.rung == self.current()
                                        and not probe.fits for probe in self.probes):
             return False
-        ledger = Ledger(None)
-        with report.recording() as recorded, spending(ledger) as spent:
+        ledger, recorded = self.initial or (Costs(), report.Recorded())
+        self.initial = None
+        with report.recording(recorded), ledger:
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
-        if self.initial is not None:
-            work_before, algebra = self.initial
-            self.initial = None
-            for kind, seconds in work_before.items():
-                spent[kind] = spent.get(kind, 0.) + seconds
-            recorded.passes.extend(algebra.passes)
-            recorded.stored.update(algebra.stored)
-            recorded.verdicts.update(algebra.verdicts)
         failure = self.refusals[-1] if len(self.refusals) > refused else None
         refused_by = (None if probe.fits or (failure is None and judged is not None)
                       else "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
@@ -1519,9 +1502,8 @@ class FitSearch[LossT, EffectsT]:
             "algebra_seconds": sum(recorded.passes), "passes": len(recorded.passes),
             "derivations": {str(outcome): count for outcome, count in recorded.stored.items()},
             "verdicts": {str(outcome): count for outcome, count in recorded.verdicts.items()},
-            "cache_hits": sum(program.cache == "loaded" for program in ledger.programs),
-            "cache_misses": sum(program.cache == "missed" for program in ledger.programs)}
-        probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=spent)
+            "cache_hits": ledger.hits, "cache_misses": ledger.misses}
+        probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed)
         self.lowered[key] = candidate
         fit, headroom = probe.fits, probe.headroom
         self.probes.append(probe)
@@ -1537,6 +1519,12 @@ class FitSearch[LossT, EffectsT]:
             self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom, self.factor)
             if live is not None:
                 self.live[(key[1], split)] = live
+                work["temporary_bytes"] = {**live.allocation,
+                                           "outside_assignment": probe.temp - live.allocation["allocated"]}
+                work["schedule"] = "complete" if live.profile is not None else (
+                    "missing" if not self.asked or self.rung_now() == self.jumping else "not_requested")
+            else:
+                work["schedule"] = "no_assignment"
         if fit:
             assert executable is not None
             self.fits_at[key[1]] = (split, (candidate, executable, self.chosen), self.sampled, self.commit)
@@ -1644,10 +1632,11 @@ class FitSearch[LossT, EffectsT]:
         if self.mesh.devices.flat[0].platform != "gpu":
             return None
         split = candidates[0]
-        with report.recording() as algebra, spending() as spent:
+        ledger = Costs()
+        with report.recording() as algebra, ledger:
             candidate = self.lowering(split)
         self.lowered[split, self.rung()] = candidate
-        self.initial = spent, algebra
+        self.initial = ledger, algebra
         limits = [device_memory(device).get("bytes_limit") for device in devices]
         named = ({} if candidate.traced is None or None in limits else
                  keeping.named_saves(candidate.traced, candidate.share))

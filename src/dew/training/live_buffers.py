@@ -189,10 +189,8 @@ def live_intervals(executable: jax.stages.Compiled) -> tuple[LiveInterval, ...] 
 
 
 class Assignment:
-    """A serialized `BufferAssignmentProto` read beside the serialized `HloModuleProto` whose buffers it
-    assigns, each decoded once; `argument` maps an entry parameter's number to the call's argument it holds
-    (None for one that holds none: a closed-over constant, an effect's token, a pruned argument's absence
-    shifting the rest), the identity where it is None."""
+    """Decode the buffer assignment and HLO module once. The optional parameter map restores call
+    positions after pruning, constant hoisting and token insertion."""
 
     def __init__(self, assignment: bytes, module: bytes, argument: Callable[[int], int | None] | None = None):
         self.proto: Any = hlo.message_class("xla.BufferAssignmentProto").FromString(assignment)
@@ -229,20 +227,48 @@ class Assignment:
                            if allocation.is_entry_computation_parameter}
 
     def live(self) -> tuple[LiveBuffer, ...]:
-        """The array buffers live at the peak of each allocation; a constant's and a thread-local
-        allocation's are none."""
-        return tuple(LiveBuffer(**found) for peak in self.proto.peak_buffers
-                     for buffer in peak.logical_buffer_ids
-                     if (found := self.described(buffer, peak.index)) is not None)
+        """The typed arrays in each allocation's peak, excluding constants and thread locals."""
+        return self.peak()[0]
+
+    def peak(self) -> tuple[tuple[LiveBuffer, ...], dict[str, int]]:
+        """Reconcile the compiler's temporary allocations with their named array peaks.
+
+        A logical buffer may span several pages of a heap. Charge only its slice in this allocation.
+        Space outside the named peaks is still reserved and supplies no evidence for a remat saving.
+        """
+        peaks = {row.index: row.logical_buffer_ids for row in self.proto.peak_buffers}
+        live = []
+        assigned = arrays = tuples = unreported = 0
+        for allocation in self.proto.buffer_allocations:
+            index = allocation.index
+            if self.kinds[index] is None:
+                continue
+            temporary = self.kinds[index] == "temporary"
+            ids = peaks.get(index, ())
+            if temporary:
+                assigned += allocation.size
+                if not ids:
+                    unreported += allocation.size
+            if not ids:
+                continue
+            slices = {entry.logical_buffer_id: entry.size for entry in allocation.assigned}
+            for buffer in ids:
+                size = slices.get(buffer, self.buffers[buffer].size)
+                fields = self.described(buffer, index)
+                if fields is None:
+                    if temporary:
+                        tuples += size
+                else:
+                    fields["bytes"] = size
+                    live.append(LiveBuffer(**fields))
+                    if temporary:
+                        arrays += size
+        return tuple(live), {"allocated": assigned, "arrays": arrays, "tables": tuples,
+                             "no_peak": unreported, "unattributed": assigned - arrays - tuples - unreported}
 
     def intervals(self) -> tuple[LiveInterval, ...]:
-        """Each array buffer over the positions of a heap simulation it lives in (its
-        `heap_simulator_traces`' events: allocated at one, or placed in another's memory, and freed at
-        another), as `live` describes it, for each allocation it is assigned to whose simulation that is; a
-        constant's and a thread-local allocation's are none, as are those of an allocation the assignment
-        states no simulation of (XLA:CPU keeps none). In a complete allocation's one trace, the charged
-        intervals covering its peak are the buffers `live` names; `complete` is the union of its traces, no
-        clock across them."""
+        """Describe each allocated array over its interval in each heap trace. Individual allocations
+        can have separate timelines. A partial simulation does not establish the whole peak."""
         event = hlo.pool().FindMessageTypeByName("xla.HeapSimulatorTrace.Event")
         kinds = {value.name: value.number for value in event.fields_by_name["kind"].enum_type.values}
         # A heap's pages each hold a copy of its one trace, of their own buffers, each its slice's size (as

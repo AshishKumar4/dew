@@ -1093,15 +1093,19 @@ class Trainer(Generic[Loss, Effects]):
         """The evaluations' programs warmed (`Evaluator.warm`): the run's first once its first step's result
         has come (`FitRun.warming`), its suites admitted before any update (`Evaluator.admitted`), its
         seconds off-step (`FitRun.other`); and those of each later rung (`FitRun.warmed`)."""
+        if not plan.evaluates_midway and not plan.branches:
+            return
         if first and run.first_step is None:
-            self._evaluator().admitted(plan)
             run.warming = True
-        elif first or self._compiler.rung() != run.warmed:
+            return
+        rung = self._compiler.rung()
+        if first or rung != run.warmed:
             began = time.perf_counter()
             with run.startup.phase("warm", "warming the evaluations", when=first), run.held():
                 self._evaluator().warm(plan, state, shardings, self._compiler.links(self.device_mesh))
-            run.warmed, run.warming = self._compiler.rung(), False
-            run.other += (time.perf_counter() - began) if first else 0.0
+            run.warmed, run.warming = rung, False
+            if first:
+                run.other += time.perf_counter() - began
 
     def _planned_afresh(self) -> None:
         """The step planned afresh, as where a phase of other passes begins at an update's end
@@ -1513,7 +1517,8 @@ class Trainer(Generic[Loss, Effects]):
                 # Written off the loop, which never waits on it (row 2313), its clock the step it sees done.
                 interval.seen()
                 read_taken(self, run, wait=False)
-                if self._unproven:
+                waited = self._unproven
+                if waited:
                     # A step's failure on the devices surfaces at the next program that reads its
                     # outputs, the loss counters, so a newly compiled step's first run is awaited here,
                     # where its failure can be named.
@@ -1530,7 +1535,8 @@ class Trainer(Generic[Loss, Effects]):
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
-                    loss.block_until_ready()
+                    if not waited:
+                        loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
             if run.warming:
                 self._warmed(plan, run, state, shardings, first=True)
@@ -1745,13 +1751,14 @@ class Trainer(Generic[Loss, Effects]):
         # Refused before the stream opens and the start's program begins to compile: what branches read is
         # the optimizer state's structure.
         check_branches(bool(plan.branches) or pending, plan.suites, settable=settable_rates(rated(abstract)))
-        complete = (plan.ended(current, interval.real_tokens, interval.consumed) and checkpoints is not None
-                    and self._continued(run, checkpoints) is not None and not pending)
+        continuing = pending or not plan.ended(current, interval.real_tokens, interval.consumed)
+        complete = (not continuing and checkpoints is not None
+                    and self._continued(run, checkpoints) is not None)
         # The step the run reads from, as the pre-read's empty-stream check reads it, and the FLOP
         # count's refusal cleared before the prefetch worker counts its first batch.
         run.current = current
         self._refusal = None
-        if not complete and (pending or not plan.ended(current, interval.real_tokens, interval.consumed)):
+        if continuing:
             partition = self._stream_partition(plan.dataset)
             opened, ahead = self._source_opened(plan, run, partition, position)
             run.source = opened
@@ -1763,6 +1770,13 @@ class Trainer(Generic[Loss, Effects]):
             # A stream handed on (`ahead`) stands where it was restored already: restored once.
             run.train = self._prefetched(plan, run, opened, None if ahead is not None else position, ahead)
             run.source = None  # Lifetime transferred to the prefetch worker.
+            # The first training read can run during admission and the initial state's lowering.
+            if plan.suites:
+                with run.startup.phase("admit", "checking the validation inputs"):
+                    self._evaluator().admitted(plan)
+            if fresh is not None and fresh.resume is None and self.rollout is None:
+                with run.startup.phase("initialize", "lowering the initial state"):
+                    begun = self._start_compiling(run, fresh)
             if self.rollout is None:
                 # Read on the host before the state is placed, and agreed: a process whose read failed
                 # stops its peers before any of them places one. The prefetcher places it at the first step.
