@@ -1902,7 +1902,7 @@ def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
     from dew import newton_schulz
     from dew.nn import moe
     from dew.nn.kernels import options
-    from dew.training.ahead import stepping_whole
+    from dew.training.ahead import stepping_whole, whole_steps
 
     with _facts.recording():
         first, price = options.trace_context(), options.price_context()
@@ -1914,7 +1914,7 @@ def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
         assert first != before != options.trace_context()
         assert price is not None and options.price_context() == price
         foreign = contextvars.copy_context()
-        foreign.run(contextvars.ContextVar("stepping_whole").set, True)
+        foreign.run(contextvars.ContextVar("stepping_whole").set, whole_steps())
         assert foreign.run(options.price_context) is None
 
 
