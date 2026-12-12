@@ -1367,7 +1367,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # (`recurrence_chunk.TEMPLATE_SUPPORTS`): a certification of its pullback raises in the rule's
         # gradient (`mosaic_rule`).
         if report.pulling() and self.trains(ba, target):
-            return self.holds(ba)
+            # template_bind gives eligibility the local operands before template_rule enters
+            # manual_map. Certify on the same manual axes, including a one-device mesh.
+            mesh = jax.sharding.get_abstract_mesh()
+            manual = mesh.update(axis_types=(jax.sharding.AxisType.Manual,) * len(mesh.axis_names))
+            with jax.sharding.use_abstract_mesh(manual):
+                return self.holds(ba)
         return bool(self.fits(ba, target))
 
     def launch_target(self) -> targets.GpuTarget:
