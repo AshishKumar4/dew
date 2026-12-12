@@ -13,8 +13,8 @@ from dew.nn.norms import RMSNorm
 from dew.nn.precision import float32_dot_general
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
 
-from .common import ProjectorBase, TowerBase, TowerGeometry
-from .vit import LearnedPositions, MergeProjector, VisionTransformer, ViTLayout
+from .common import ProjectorBase
+from .vit import LearnedPositions, MergeProjector, ViTLayout, ViTTower
 
 
 def default_layer_types(layers: int) -> tuple[str, ...]:
@@ -25,7 +25,7 @@ def default_layer_types(layers: int) -> tuple[str, ...]:
 
 
 @dataclasses.dataclass(frozen=True)
-class MuseGlimmerVision(TowerBase):
+class MuseGlimmerVision(ViTTower):
     """Muse Glimmer's trunk geometry under its vision_config's names.
 
     Its layout (`ViTLayout`): a bias-free map of each raster patch's time-then-channel pixels, the
@@ -71,12 +71,6 @@ class MuseGlimmerVision(TowerBase):
             post_norm="layer", outer_norm_eps=self.layer_norm_eps, rope_theta=self.rope_theta,
             rotary_columns_first=True, rotary_origin=1, window=self.pos_emb_height, merge_blocks=False,
             channels_first=False)
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
-
-    def geometry(self) -> TowerGeometry:
-        return TowerGeometry(patch_size=self.patch_size, block_size=self.merge_size, channels=3)
 
 
 class MuseGlimmerProjector(ProjectorBase):

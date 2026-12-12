@@ -70,14 +70,7 @@ from dew.interop.decoder_parts import (
 )
 from dew.interop.layouts import ConfigField, ConfigLayout
 from dew.interop.streaming import LazyTree, SourceLeaf, WeightLayout, materialize
-from dew.interop.towers import (
-    TOWER_LAYOUTS,
-    layout_of,
-    projector_layout,
-    projector_variables,
-    tower_layout,
-    tower_variables,
-)
+from dew.interop.towers import TOWER_LAYOUTS, layout_of, projector_layout, tower_layout
 from dew.interop.towers.audio import audio_config, audio_weights
 from dew.interop.towers.gemma3n import translate_gemma3n_projector_config, translate_gemma3n_vision_config
 from dew.interop.towers.gemma4 import translate_gemma4_projector_config, translate_gemma4_vision_config
@@ -1319,12 +1312,8 @@ def read_wrapper(
     variables = {"language_model": language}
     placed = {}
     if record["tower"] is not None:
-        tower, tower_layouts = tower_variables(_kind_name(record, "tower"), tables["tower"],
-                                                         param_dtype)
-        projector, projector_layouts = projector_variables(
-            _kind_name(record, "projector"), tables["projector"], param_dtype)
-        variables.update(tower=tower, projector={"params": projector})
-        placed.update(tower=tower_layouts, projector=nested(projector_layouts, 0, "params"))
+        layout = tower_layout(_kind_name(record, "tower"))
+        variables["tower"], placed["tower"] = layout.variables(tables["tower"], param_dtype)
     audio = record.get("audio")
     if audio is not None:
         encoder = towers.from_record(audio)
@@ -1333,12 +1322,11 @@ def read_wrapper(
         variables["audio_tower"], placed["audio_tower"] = (
             audio_weights(tables["audio_tower"], encoder, param_dtype=param_dtype)
             if isinstance(encoder, (audio_nn.Gemma3nAudio, audio_nn.Gemma4Audio))
-            else tower_variables(_kind_name(record, "audio"), tables["audio_tower"], param_dtype))
-    if record.get("audio_projector") is not None:
-        audio_projector, audio_layouts = projector_variables(
-            _kind_name(record, "audio_projector"), tables["audio_projector"], param_dtype)
-        variables["audio_projector"] = {"params": audio_projector}
-        placed["audio_projector"] = nested(audio_layouts, 0, "params")
+            else tower_layout(_kind_name(record, "audio")).variables(tables["audio_tower"], param_dtype))
+    for group in ("projector", "audio_projector"):
+        if record.get(group) is not None:
+            projector = projector_layout(_kind_name(record, group))
+            variables[group], placed[group] = projector.variables(tables[group], param_dtype)
     # Each component's collections hold it under its own name in the wrapper's, and every
     # spelling the source stores of one tensor (`_wrapper_sources` checked them equal) writes
     # from its one leaf.

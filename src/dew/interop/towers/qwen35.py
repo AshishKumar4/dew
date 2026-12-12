@@ -23,10 +23,10 @@ from .common import (
     tensor_routes,
     unplaced,
 )
-from .vit import patch_convolution, translate_vit_weights
+from .vit import PATCH_CONVOLUTION, PATCH_SHAPES
 
 _QWEN35_VISION_TENSORS = {
-    "patch_embed.proj.weight": ("patch_embed", "kernel"),
+    PATCH_CONVOLUTION: ("patch_embed", "kernel"),
     "patch_embed.proj.bias": ("patch_embed", "bias"),
     "pos_embed.weight": ("position_table", "embedding"),
 }
@@ -91,8 +91,7 @@ def translate_qwen35_projector_config(hf_config: Mapping[str, object],
     return merger_projector(hf_config, text_width, "qwen3_5")
 
 
-QWEN35_VISION = TowerLayout("visual.", _QWEN35_ROUTES, read=translate_vit_weights,
-                                      shapes=patch_convolution, config=_QWEN35_CONFIG,
+QWEN35_VISION = TowerLayout("visual.", _QWEN35_ROUTES, shapes=PATCH_SHAPES, config=_QWEN35_CONFIG,
                                       model_type="qwen3_5_vision")
 
 

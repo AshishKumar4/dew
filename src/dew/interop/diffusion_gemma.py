@@ -33,12 +33,9 @@ from dew.interop.hf_decoders import (
 from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, Route, Table
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.streaming import WeightLayout
-from dew.interop.towers import tower_layout, tower_variables as vision_variables
+from dew.interop.towers import projector_layout, tower_layout
 from dew.interop.towers.gemma4 import (
-    gemma4_projector_layouts,
-    gemma4_tower_layouts,
     translate_gemma4_projector_config,
-    translate_gemma4_projector_weights,
     translate_gemma4_vision_config,
 )
 from dew.interop.unread import Stored
@@ -190,13 +187,13 @@ def translate_weights(
     if config.get("vision_config") is not None:
         if not vision or not projection:
             raise ValueError("vision_config requires both vision_tower and embed_vision tensors")
-        tower_variables, tower_layouts = vision_variables("gemma4", vision, param_dtype)
-        projector, projector_layouts = translate_gemma4_projector_weights(projection, param_dtype=param_dtype)
-        params["conditioner"] = {"tower": tower_variables["params"], "projector": projector}
-        if "constants" in tower_variables:
-            variables.setdefault("constants", {})["conditioner"] = {"tower": tower_variables["constants"]}
-        layouts = _named(VISION_PREFIX, nested(tower_layouts, 1, "conditioner", "tower")) + _named(
-            PROJECTION_PREFIX, nested(projector_layouts, 0, "params", "conditioner", "projector"))
+        for name, prefix, layout, values in (
+                ("tower", VISION_PREFIX, tower_layout("gemma4"), vision),
+                ("projector", PROJECTION_PREFIX, projector_layout("gemma4"), projection)):
+            collections, placed_layouts = layout.variables(values, param_dtype)
+            for collection, tree in collections.items():
+                variables.setdefault(collection, {}).setdefault("conditioner", {})[name] = tree
+            layouts += _named(prefix, nested(placed_layouts, 1, "conditioner", name))
     elif vision or projection:
         raise ValueError("vision weights require vision_config")
     return variables, layouts
@@ -429,14 +426,15 @@ def export_weights(
     for path, leaf in flatten_dict(dict(params["self_conditioning"])).items():
         leaves[("params", "self_conditioning", *(str(part) for part in path))] = leaf
     layouts = leaf_layouts(leaves, _self_conditioning_name)
-    if "conditioner" in params:
+    if model.conditioner is not None:
         if vision is None:
             tower = {collection: tree["conditioner"]["tower"] for collection, tree in variables.items()
                      if "tower" in tree.get("conditioner", {})}
             projector = params["conditioner"]["projector"]
-            vision = (_named(VISION_PREFIX, nested(gemma4_tower_layouts(tower), 1, "conditioner", "tower"))
-                      + _named(PROJECTION_PREFIX, nested(gemma4_projector_layouts(projector),
-                                                         1, "conditioner", "projector")))
+            trunk = tower_layout("gemma4").tensors(model.conditioner.vision, tower)
+            maps = projector_layout("gemma4").written(projector)
+            vision = (_named(VISION_PREFIX, nested(trunk, 1, "conditioner", "tower"))
+                      + _named(PROJECTION_PREFIX, nested(maps, 1, "conditioner", "projector")))
         layouts.update({layout.name: layout for layout in vision})
     auxiliary = layout_tensors(layouts, variables)
     specs.update(tensor_specs(auxiliary))
