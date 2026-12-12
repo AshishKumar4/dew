@@ -401,7 +401,7 @@ class MxFp8:
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
     """Each code times its block's power of two in `dtype` (at least fp32's width), rounded once to `dtype`:
     two normal factors even at the least E8M0 scale, so the product is exact wherever it is normal."""
-    wide = jnp.promote_types(dtype, jnp.float32)
+    wide = at_least_fp32(dtype)
     values = codes.astype(wide)
     values = jnp.where(exponents == -127, values * jnp.asarray(0.5, wide), values)
     powers = exact_power2(jnp.maximum(exponents, -126), jnp.finfo(wide).dtype)
@@ -431,7 +431,7 @@ def _decode_mxfp8(dtype, codes, exponents, invalid):
         return _mxfp8_decoded(dtype, direction, *scales)
 
     def pulled(scales, cotangent):
-        wide = jnp.promote_types(dtype, jnp.float32)
+        wide = at_least_fp32(dtype)
         return _mxfp8_scale_arithmetic(wide, cotangent, *scales).astype(codes.dtype)
 
     return generation.linear_map(applied, pulled, (exponents, invalid), codes)
@@ -696,7 +696,7 @@ class TernaryWeights(_Packed):
 
 
 def _ternary_arithmetic(dtype, codes, scale):
-    wide = jnp.promote_types(dtype, jnp.float32)
+    wide = at_least_fp32(dtype)
     return (codes.astype(wide) * scale.astype(wide)).astype(dtype)
 
 

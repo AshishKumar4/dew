@@ -35,6 +35,9 @@ def test_an_mxfp8_projections_training_step_is_on_par():
         with generation.chosen(mxfp8="xla"):
             return projections.mxfp8_projection(x, w, blocks, out_dtype=jnp.float32)
 
+    x, w, cotangent = step_operands(0)
+    with jax.numpy_dtype_promotion("strict"):  # a strict run reaches the recipe's decodes, 16-bit and fp32
+        jax.eval_shape(with_gradients(projection), x.astype(jnp.bfloat16), w.astype(jnp.bfloat16), cotangent)
     plain = mx_matrix.recipe_truth(blocks, jnp.float32)
     assert_as_exact(jax.jit(with_gradients(projection)), jax.jit(with_gradients(plain)), step_operands,
                     "mxfp8 training step", seeds=8,
