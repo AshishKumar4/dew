@@ -37,29 +37,41 @@ def test_each_layout_of_a_model_matches_one_device_or_is_refused(model, layout, 
                         objective={}, references=draws, speak=lambda line: None, keep=lambda rows: None)
     assert [row["status"] for row in rows] == ["works"], rows
     if (model, layout) == ("looped_gathered", "fsdp4"):
-        accumulated_odd_length()
+        accumulated_layouts()
 
 
-def accumulated_odd_length():
-    """A sequence axis that cannot divide the shifted LM inputs owns no gradient partials."""
+def accumulated_layouts():
+    """Only active token axes hold partial sums, including packed pairs with two final targets."""
     import optax
+    from test_dpo import PAIR
     from test_loop import VOCAB, tiny
     from token_support import repeated_token_batch
 
+    from dew.data.preferences import windows
     from dew.distributed.batches import shard_batch
     from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.protocols import GATHERED_COPY
     from dew.objectives.lm import LMObjective
+    from dew.objectives.rl import DPOObjective
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    mesh = MeshSpec(fsdp=2, sequence=2).build(jax.devices()[:4])
     model = tiny(num_layers=3, loop=Loop(2, layers=(0, 2), gathered=True))
-    trainer = Trainer(LMObjective(model, 15), optax.sgd(.01), key=0, accumulation=2, split=1,
-                      mesh=mesh, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
-    state = trainer.place()[0]
-    batch = shard_batch(mesh, next(repeated_token_batch(VOCAB, 8, 16)))
-    step = trainer.compile(state, batch)
-    pending = step(state, batch)[0]
-    assert int(pending.updates) == 0 and int(step(pending, batch)[0].updates) == 1
+
+    def run(objective, rows, sequence, axes):
+        mesh = MeshSpec(fsdp=2, sequence=sequence).build(jax.devices()[:4])
+        layout = Layout(min_shard=1, data_axes=axes)
+        trainer = Trainer(objective, optax.sgd(.01), key=0, accumulation=2, split=1,
+                          mesh=mesh, advanced=TrainerAdvanced(layout=layout))
+        state = trainer.place()[0]
+        batch = shard_batch(mesh, rows)
+        step = trainer.compile(state, batch)
+        pending = step(state, batch)[0]
+        held = GATHERED_COPY in (pending.compute or {})
+        assert int(pending.updates) == 0 and int(step(pending, batch)[0].updates) == 1
+        return held
+
+    assert not run(LMObjective(model, 15), next(repeated_token_batch(VOCAB, 8, 16)), 1, ("fsdp",))
+    assert run(DPOObjective(model, 16), windows([PAIR] * 4, 17, inputs=32), 2, ())
 
 
 READ_BACK = "test_each_layout_of_a_model_matches_one_device_or_is_refused and mamba1_packed-fsdp2_explicit"
