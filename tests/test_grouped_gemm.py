@@ -230,8 +230,9 @@ def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     """`gemm.gemm`'s `xla` arm: where a precision level on 16-bit operands is the default product, a stated
     algorithm reaches XLA as stated, not as the default product: `F16_F16_F16` over rows whose sum a float16
-    accumulator loses (2048 + 1 + ... - 2048: 0 there, 6 in float32) runs, or is refused, as XLA's own dot
-    of that algorithm does (XLA:CPU refused it before JAX 0.12.2.post18 and runs it since)."""
+    accumulator loses (2048 + 1 + ... - 2048: 6 in float32, less in float16, by its order) runs, or is
+    refused, as XLA's own dot of that algorithm does (XLA:CPU's elemental emitter takes it), the algorithm
+    stated in Dew's program."""
     from dew.nn import programs
 
     preset = jax.lax.DotAlgorithmPreset
