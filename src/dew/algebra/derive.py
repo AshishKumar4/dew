@@ -1370,15 +1370,15 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
     slots = ((assigned, term) for assigned, group in groups for term in group)
     for index, (assigned, term) in enumerate(slots):
         handle, place = ref(term), _bind.int_lit(index)
-        facts.append(set_(assigned(handle)).to(place))
+        facts.append(_bind.sets(assigned, handle, to=place))
         if assigned is slot:
             if _holds(graph, local_of(handle)) and terms.key(term) not in anchored_keys:
-                facts.append(plain_local(handle))
+                facts.append(_bind.holds(plain_local, handle))
             region.params.append((jax.lax.convert_element_type_p, {
                 "new_dtype": region.dtypes[terms.key(term)], "weak_type": False, "sharding": None}))
-            facts.append(set_(retype(place)).to(_bind.int_lit(len(region.params) - 1)))
+            facts.append(_bind.sets(retype, place, to=len(region.params) - 1))
         extent = _bind.shape_vec(region.shape(term))
-        facts.extend(set_(rules.shape(Term.state(place, side))).to(extent) for side in sides)
+        facts.extend(_bind.sets(rules.shape, Term.state(place, side), to=extent) for side in sides)
     facts.extend(_lift_facts(graph, region, reductions, bound))
     if facts:
         graph.register(*facts)
@@ -1439,7 +1439,7 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
     """The facts the rules read that each parameter's own values state (the engine's, `engine.stated`, and
     the derivation's own), and each input's walked axis."""
     bound = engine.stated(graph, region)
-    int_ = _bind.int_lit
+    int_, holds = _bind.int_lit, _bind.holds
 
     def ref(term: Term) -> Term:
         return bound.get(terms.key(term), term)
@@ -1451,20 +1451,20 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
                  for index in range(len(region.params)) for moves in (lays, reduces, left_of, right_of))
     for index in range(len(closed.jaxpr.constvars)):
         leaf = ref(Term.leaf(int_(index)))
-        facts.extend((local(leaf), unwalked(leaf)))
+        facts.extend((holds(local, leaf), holds(unwalked, leaf)))
     first = len(closed.jaxpr.constvars)
     for index, input_name in enumerate(names):
         leaf = ref(Term.leaf(int_(first + index)))
-        facts.append(local(leaf))
+        facts.append(holds(local, leaf))
         if input_name in walked_axes:
-            facts.append(set_(walked(leaf)).to(int_(walked_axes[input_name])))
+            facts.append(_bind.sets(walked, leaf, to=walked_axes[input_name]))
         else:
-            facts.append(unwalked(leaf))
+            facts.append(holds(unwalked, leaf))
     for index, value in enumerate(region.literals):
         literal = ref(Term.literal(int_(index)))
-        facts.extend((local(literal), unwalked(literal)))
+        facts.extend((holds(local, literal), holds(unwalked, literal)))
         if not terms.typed_key(value) and np.all(np.asarray(value) == 0):
-            facts.append(zero(literal))
+            facts.append(holds(zero, literal))
     if moments:
         facts.extend(derive_moments.moment_facts(region, bound))
     if facts:
@@ -1493,8 +1493,8 @@ def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
             floors[dtype] = len(region.literals) - 1
             literal = Term.literal(int_(floors[dtype]))
             region.shaped(literal, ())
-            facts.append(set_(rules.shape(literal)).to(empty))
-        facts.append(set_(least(bound.get(named, term))).to(int_(floors[dtype])))
+            facts.append(_bind.sets(rules.shape, literal, to=empty))
+        facts.append(_bind.sets(least, bound.get(named, term), to=floors[dtype]))
     return facts
 
 
