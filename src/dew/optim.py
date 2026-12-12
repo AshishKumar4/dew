@@ -1766,14 +1766,17 @@ DEFAULT_RATE = 2.7e-4
 """The learning rate a config that sets none takes for a first-order optimizer
 (`OptimConfig.lr`)."""
 
-def _moment_dtypes(state_dtype: str | tuple[str | None, str | None]) -> dict[str, str | None]:
-    """The first and second moments' dtypes a held `state_dtype` keeps them in, as optax's `mu_dtype` and
-    `nu_dtype` take them: both float32, both the parameters' ("params", None), or the pair as stated."""
+def _moment_options(options: Mapping[str, object], state_dtype: str | tuple[str | None, str | None] | None
+                    ) -> Mapping[str, object]:
+    """Translate moment storage to the solver's options. Encoded moments own their storage."""
+    fields = {name: value for name, value in options.items() if name != "state_dtype"}
+    if state_dtype is None:
+        return fields
     if isinstance(state_dtype, str):
-        held = None if state_dtype == "params" else state_dtype
-        return {"mu_dtype": held, "nu_dtype": held}
-    first, second = state_dtype
-    return {"mu_dtype": first, "nu_dtype": second}
+        first = second = None if state_dtype == "params" else state_dtype
+    else:
+        first, second = state_dtype
+    return {**fields, "mu_dtype": first, "nu_dtype": second}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1851,10 +1854,8 @@ class Adam(OptimizerSpec):
         return _adam if self.COUPLED else _adamw
 
     def options(self) -> Mapping[str, object]:
-        opts = {name: value for name, value in super().options().items() if name != "state_dtype"}
-        if self.state_dtype in STORED_MOMENTS:
-            return opts
-        return {**opts, **_moment_dtypes(self.state_dtype)}
+        dtype = None if self.state_dtype in STORED_MOMENTS else self.state_dtype
+        return _moment_options(super().options(), dtype)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1920,8 +1921,7 @@ class Muon(OptimizerSpec):
         return _muon_groups
 
     def options(self) -> Mapping[str, object]:
-        opts = {name: value for name, value in super().options().items() if name != "state_dtype"}
-        return {**opts, **_moment_dtypes(self.state_dtype)}
+        return _moment_options(super().options(), self.state_dtype)
 
     def spares(self) -> bool:
         """It decays every parameter it updates, as Moonlight does, unless a run masks its matrices' decay

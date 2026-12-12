@@ -1212,13 +1212,7 @@ class _Holds:
 
 
 def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through_its_own_steps(tmp_path):
-    """Two phases whose chains fix other fields, the second's holding `b` and no `a`, the field the first
-    one's device step reads: each phase's batches are held to their own chain's fields (`Produced`), the run
-    compiling the second phase's step at its boundary, as no step planned over the first's fields is of its
-    key; the second phase's step compiled ahead, as its caller asks, is laid out over the first batch its own
-    reader delivers (`later_phases`, `phase_batch`), holding `b` and no `a`; and a run stopped inside the
-    second phase and resumed checks its state against the batch it reads through the second phase's device
-    step, landing where the run nobody stopped lands."""
+    """Resume inside the second phase with its own inputs. Each reader seeks the saved order once."""
     from dew.training.ahead import first_step_batch, later_phases, phase_key, step_batch
 
     first = Memory({name: phase_device_worker.columns(0)[name] for name in ("x", "a")},
@@ -1233,6 +1227,21 @@ def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through
 
     whole = run("whole").fit(data, steps=5, log_every=100, checkpoint_every=None)
     run("resumed").fit(data, steps=3, log_every=100, checkpoint_every=1)
+    seeks = []
+
+    class Observed(PhasedStream):
+        def set_state(self, state):
+            seeks.append(self)
+            super().set_state(state)
+
+    def readers(share):
+        return Observed([(lambda _: data.phases[0].train(share), 16),
+                         (lambda _: data.phases[1].train(share), None)], READ.stop_seconds,
+                        batches=(8, 8), steps=(2, None))
+
+    run("resumed").fit(dataclasses.replace(data, train=readers), steps=4, checkpoint_every=None,
+                       checkpoint_final=False)
+    assert seeks and len(seeks) == len(set(seeks))
     resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
     assert int(resumed.step) == 5
     assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")

@@ -982,7 +982,7 @@ class Checkpoints:
         self.keep = Keep(latest=keep) if isinstance(keep, int) else keep
         self._rank_limits: dict[str, int] = {}
         self._rank_modes: dict[str, str] = {}
-        self._pending: tuple[int, dict[str, float]] | None = None
+        self._pending: int | None = None
         self._twin: tuple[int, str] | None = None
         # Each committed step's record, read once: its metrics and custom metadata, which `Kept`
         # views are derived from. A save in flight stages its metadata apart, until it commits.
@@ -1015,13 +1015,14 @@ class Checkpoints:
         eligible = [rank for rank in rankings if rank.score is not None]
         if not eligible:
             return ()
-        self._open().check_for_errors()
-        retained = {checkpoint.step: checkpoint.metrics for checkpoint in self.kept()}
-        if self._pending is not None and self._open().is_saving_in_progress():
-            step, scores = self._pending
-            retained[step] = Metrics(scores)
-        else:
+        store = self._open()
+        store.check_for_errors()
+        # A save can commit while kept() reads the directory. Its published ranking takes precedence.
+        if self._pending is not None and not store.is_saving_in_progress():
             self._pending = None
+        retained = {checkpoint.step: checkpoint.metrics for checkpoint in self.kept()}
+        if self._pending is not None and (entry := self._known(self._pending)) is not None:
+            retained.setdefault(self._pending, Metrics(entry.metrics))
         candidates = []
         for rank in eligible:
             score = rank.score
@@ -1486,7 +1487,7 @@ class Checkpoints:
             self._provisional = held
             raise
         self._committed.pop(step, None)
-        self._pending = (step, scores)
+        self._pending = step
         self._twin = (step, identity)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         # Pinned-host state is written before returning (`_landed_in_place` says why).

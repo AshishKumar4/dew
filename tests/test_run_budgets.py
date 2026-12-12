@@ -9,7 +9,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from recording import RecordingTracker
-from reference_error import as_given
 from resumed_support import resumed_pass
 
 from dew.batch import EXAMPLES_CONSUMED
@@ -43,60 +42,19 @@ class Pulled(Objective):
         return self.row_mean(jnp.square(variables["params"]["w"] - batch["x"]), batch), Aux({})
 
 
-def records(seed: int) -> tuple[np.ndarray]:
-    """The corpus of one draw: RECORDS rows of FEATURES coordinates from a unit normal."""
-    return (np.random.default_rng(seed).normal(size=(RECORDS, FEATURES)).astype(np.float32),)
+def records(seed: int, count: int = RECORDS) -> tuple[np.ndarray]:
+    """One draw of a corpus of unit normal rows."""
+    return (np.random.default_rng(seed).normal(size=(count, FEATURES)).astype(np.float32),)
 
 
 def chain(x: np.ndarray) -> Pipeline:
     return Pipeline(Memory({"x": x})).batch(BATCH)
 
 
-@as_given
-def descended(x):
-    """The losses of each step and the weight after them, of Adam on `Pulled` over the first EXAMPLES
-    records of `x` read in order, pass after pass, in batches of BATCH (the last holding the one
-    record left) and updates of ACCUMULATION batches, at a rate falling linearly from PEAK to 0 over
-    the updates, in `x`'s own dtype: the reference arm, and in float64 the truth. A step reports its
-    batch's loss, and the step that closes an update the loss of the whole update's rows."""
-    rows = x[np.arange(EXAMPLES) % RECORDS]
-    batches = [rows[start:start + BATCH] for start in range(0, EXAMPLES, BATCH)]
-    updates = len(batches) // ACCUMULATION
-    w = first = second = jnp.zeros(FEATURES, x.dtype)
-    losses = []
-    for update in range(updates):
-        window = batches[update * ACCUMULATION:(update + 1) * ACCUMULATION]
-        held = jnp.concatenate(window)
-        losses += [jnp.mean(jnp.square(w - batch)) for batch in window[:-1]]
-        losses.append(jnp.mean(jnp.square(w - held)))
-        gradient = 2 * jnp.sum(w - held, axis=0) / (len(held) * FEATURES)
-        first, second = 0.9 * first + 0.1 * gradient, 0.999 * second + 0.001 * jnp.square(gradient)
-        moved = (first / (1 - 0.9 ** (update + 1))) / (jnp.sqrt(second / (1 - 0.999 ** (update + 1))) + 1e-8)
-        w = w - PEAK * (1 - update / updates) * moved
-    return {"w": w, "loss": jnp.stack(losses)}
-
-
-def trainer(directory=None, tracker=None) -> Trainer:
+def trainer(directory=None) -> Trainer:
     return Trainer(Pulled(), OptimConfig(optimizer=Adam(), schedule=Linear(peak_value=PEAK)), key=0,
-                   accumulation=ACCUMULATION, tracker=tracker,
+                   accumulation=ACCUMULATION,
                    checkpoints=None if directory is None else Checkpoints(str(directory)))
-
-
-def losses(tracker: RecordingTracker) -> list[float]:
-    return [scalars["train/loss"] for _, scalars in tracker.scalars if "train/loss" in scalars]
-
-
-@as_given
-def trained(x, directory=None, stops: tuple[Pause | None, ...] = (None,)):
-    """The losses of every step and the final weight of an examples run over `x`, fitted once under
-    each of `stops` in turn, each fit resuming the one before from `directory`."""
-    stepped, state = [], None
-    for stop in stops:
-        tracker = RecordingTracker()
-        state = trainer(directory, tracker).fit(chain(x), examples=EXAMPLES, log_every=1, stop=stop)
-        stepped += losses(tracker)
-    assert state is not None
-    return {"w": np.asarray(state.variables["params"]["w"]), "loss": np.asarray(stepped)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -245,7 +203,7 @@ def test_a_clocked_runs_cooldown_and_its_step_compiled_ahead_take_its_batches_as
     from dew.training import Cooldowns
     from dew.training.ahead import first_step_batch, step_batch
 
-    (x,) = clocked_records(0)
+    (x,) = records(0, CLOCKED_RECORDS)
     optim = OptimConfig(optimizer=Adam(), schedule=Linear(peak_value=PEAK, end_value=CLOCKED_END))
     signed, tracker = Signed(), RecordingTracker()
     # A cooldown branch is scored by the run's validation, which reads the corpus's first batch.
@@ -260,11 +218,6 @@ def test_a_clocked_runs_cooldown_and_its_step_compiled_ahead_take_its_batches_as
     loader, _ = fitted(clocked_chain(x), None, objective=Pulled().data(), examples=CLOCKED_RECORDS)
     first = first_step_batch(trainer, loader, None, CLOCKED_RECORDS)
     assert batch_signature(step_batch(trainer, first)) == signed.signed[0]
-
-
-def clocked_records(seed: int) -> tuple[np.ndarray]:
-    """A clocked run's corpus of one draw: CLOCKED_RECORDS rows of FEATURES coordinates, unit normals."""
-    return (np.random.default_rng(seed).normal(size=(CLOCKED_RECORDS, FEATURES)).astype(np.float32),)
 
 
 def test_a_token_budget_reached_inside_a_split_step_keeps_the_window_its_later_parts_opened():
@@ -308,7 +261,7 @@ def test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused(tmp_path):
     to its third, trains to its end as the run with no pause does, its losses and weight the same, with a
     checkpointer or none (row 15389). A fraction outside (0, 1] is refused, and so is one before the first
     update, Pause(0.1), which rounds to none."""
-    x = np.random.default_rng(15389).normal(size=(RECORDS, FEATURES)).astype(np.float32)
+    (x,) = records(15389)
     unpaused = trainer().fit(chain(x), examples=EXAMPLES, log_every=1)
     for index, fraction in enumerate((1.0, 0.9)):
         for directory in (None, tmp_path / str(index)):

@@ -1849,6 +1849,7 @@ class Trainer(Generic[Loss, Effects]):
         `position` first, once a pool's processes agree their streams read the same records; a batch the
         start read already (`primed`, with the position after it) is its first."""
         assert run.partition is not None
+        sought = False
         if position is None and run.restarted is not None and isinstance(
                 source, StepPhases | RampedStream | PhasedStream):
             # Started again where its saved position was none of this run's: at the stage its step is in.
@@ -1859,11 +1860,14 @@ class Trainer(Generic[Loss, Effects]):
             position, differs = resumed_on(source, lambda: position, resume=self.data_resume,
                                            step=run.current)
             run.restarting(differs)
+            # Keep the admitted cursor as the prefetcher's initial position. Only a relaxed restart
+            # leaves a different cursor for this reader to apply.
+            sought = not differs
 
         def restore(stream: Checkpointable, saved: bytes) -> None:
-            # On the worker that reads the stream, which it opens once (row 5577).
-            run.restarting(restored_or_restarted(stream, saved, resume=self.data_resume,
-                                                 step=run.current))
+            if not sought:
+                run.restarting(restored_or_restarted(stream, saved, resume=self.data_resume,
+                                                     step=run.current))
         if jax.process_count() > 1:
             # Each process opened its own stream over its own copy of the
             # corpus, and none reads a record before all agree it is one.

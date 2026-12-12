@@ -52,25 +52,16 @@ BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1)
 
 
 def test_every_process_keeps_or_drops_the_narrow_copies_together():
-    """Whether the ladder keeps the narrow copies (`FitSearch.freed`) is every process's verdict
-    gathered: a process whose step without them fell less short, beside one whose fell no less short,
-    keeps them as that one does, so no two processes lower different steps and enter different compiles'
-    collectives; and where every process's drop freed bytes, every one keeps them dropped."""
+    """A rank that sees no saving keeps the copies for the entire pool."""
     from types import SimpleNamespace
 
     from dew.training.memory import MemoryMiss
     from dew.training.planning import FitSearch
 
-    def search(without: int, others: bool):
+    for without, peer_kept, drop in ((40, True, False), (40, False, True), (60, False, False)):
         misses = {("with", 1): MemoryMiss(1, 50, 50, 1), ("without", 1): MemoryMiss(1, 50, without, 1)}
-        return SimpleNamespace(misses=misses, gather=lambda held: [held, others])
-
-    # This process's drop helped (40 short, where 50 with them); another's did not: both keep the copies.
-    assert FitSearch.freed(search(40, others=True), "with", "without") is False
-    # Neither process's drop left it no less short: both keep them dropped.
-    assert FitSearch.freed(search(40, others=False), "with", "without") is True
-    # This process's drop did not help: it keeps them, whatever another's did.
-    assert FitSearch.freed(search(60, others=False), "with", "without") is False
+        search = SimpleNamespace(misses=misses, gather=lambda held, peer=peer_kept: [held, peer])
+        assert FitSearch.freed(search, "with", "without") is drop
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
@@ -83,62 +74,41 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
 
     model = lm(policy="auto").objective.model.clone(remat=REMAT_POLICIES["minimal"])
     place = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
-    asked, compiled = [], []
 
-    def fits_here(split: int) -> bool:
-        compiled.append((split, fake.current.modules[0].remat))
-        if split == 1:
-            fake.misses[(fake.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=30, factor=1)
-        return split > 1
+    def walked(*, measured=True, accept_kept=True, stated=None):
+        asked, compiled = [], []
+        fake = SimpleNamespace(misses={}, lowered={}, factor=1, current=place, remat_set=stated is not None)
+        fake.at = lambda rung: setattr(fake, "current", rung)
+        fake.rung = lambda: str(id(fake.current))
 
-    def kept(base, candidate, room, ratio):
-        asked.append((room, ratio))
-        return [("attention_output", 10)] if room > 0 else []
+        def fits(split):
+            policy = fake.current.modules[0].remat
+            compiled.append((split, policy))
+            if split == 1 and measured:
+                fake.misses[(fake.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=30, factor=1)
+            return split > 1 and (accept_kept or policy == model.remat)
 
-    fake = SimpleNamespace(misses={}, lowered={}, factor=1, current=place, kept=kept, fits_here=fits_here,
-                           remat_set=False)
-    fake.at = lambda rung: setattr(fake, "current", rung)
-    fake.rung = lambda: str(id(fake.current))
-    walk = FitSearch.kept_walk(fake, place, {})
-    assert walk(1) is False and walk(2) is True
-    # Two compiles; at two, half the scaled bytes freed: 100 - 50 - 30 = 20 bytes of room, at half the rows.
-    assert asked == [(20, 0.5)], asked
-    assert compiled[0][1] == REMAT_POLICIES["minimal"]
-    assert "attention_output" in compiled[1][1].save, compiled[1][1]
+        def kept(base, candidate, room, ratio):
+            asked.append((room, ratio))
+            return [("attention_output", 10)] if room > 0 else []
 
-    # A kept program that misses asks its split again as its base before the walk goes on: at two, only
-    # the bare place fits.
-    def only_bare(split: int) -> bool:
-        fits_here(split)
-        return split > 1 and compiled[-1][1] == REMAT_POLICIES["minimal"]
+        fake.fits_here, fake.kept = fits, kept
+        walk = FitSearch.kept_walk(fake, stated or place, {})
+        assert walk(1) is False and walk(2) is True
+        return asked, compiled
 
-    compiled.clear()
-    fake.misses.clear()
-    fake.fits_here = only_bare
-    walk = FitSearch.kept_walk(fake, place, {})
-    assert walk(1) is False and walk(2) is True
-    assert [(split, remat == REMAT_POLICIES["minimal"]) for split, remat in compiled] == [
-        (1, True), (2, False), (2, True)], compiled
-
-    # A process whose compile read no memory of the miss still asks the keeper, whose choice every process
-    # gathers, offering nothing: no process waits in that gather for one that skipped it.
-    asked.clear()
-    fake.misses.clear()
-    fake.fits_here = lambda split: split > 1
-    walk = FitSearch.kept_walk(fake, place, {})
-    assert walk(1) is False and walk(2) is True
-    assert asked == [(0, 0.5)], asked
-
-    # A run's own save list off the ladder (`save_qkv_proj`, whose standing base recomputes everything) is
-    # compiled as it stands past a miss: neither stripped to a base nor kept beside.
-    stated = dataclasses.replace(place, modules=(model.clone(remat=REMAT_POLICIES["save_qkv_proj"]),))
-    compiled.clear()
-    asked.clear()
-    fake.misses.clear()
-    fake.fits_here, fake.remat_set = fits_here, True
-    walk = FitSearch.kept_walk(fake, stated, {})
-    assert walk(1) is False and walk(2) is True
-    assert asked == [] and [remat for _, remat in compiled] == [REMAT_POLICIES["save_qkv_proj"]] * 2, compiled
+    asked, compiled = walked()
+    assert asked == [(20, 0.5)]  # Half the scaled bytes freed, less the shortfall.
+    assert compiled[0] == (1, model.remat) and "attention_output" in compiled[1][1].save
+    # Retry the bare rung when a kept program misses.
+    _, retried = walked(accept_kept=False)
+    assert [(split, policy == model.remat) for split, policy in retried] == [
+        (1, True), (2, False), (2, True)]
+    # A rank without a measurement must still join the offer round.
+    assert walked(measured=False)[0] == [(0, 0.5)]
+    pinned = model.clone(remat=REMAT_POLICIES["save_qkv_proj"])
+    assert walked(stated=dataclasses.replace(place, modules=(pinned,))) == (
+        [], [(1, pinned.remat), (2, pinned.remat)])
 
 
 def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_missed():
@@ -442,15 +412,30 @@ def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it
     assert not trainer._compiler._executables, list(trainer._compiler._executables)
 
 
-def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
-    """A step whose whole batch misses, its miss computing four microbatches the first that fit, which XLA
-    fits at two all the same: past the fit at four the walk compiles two, which fits, and takes it, as
-    the run trains on it for hours where the forecast's split would cost it microbatches every step; no
-    forecast is a proof a split misses (row 15751's review: a walk that skipped the forecast-short split
-    settled on four)."""
-    from dew.training.planning import walked
+def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short(monkeypatch):
+    """A predicted miss gets a back-check. An allocator unable even to hold the prefetch does not."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.distributed.batches import batch_shardings
+    from dew.training._candidates import candidate_for
+    from dew.training.planning import FitSearch, walked
 
     assert walked((1, 2, 4, 8), 0, lambda split: split >= 2, lambda index: 2) == 2
+    free(monkeypatch, LIMIT)
+    run = lm()
+    state, mesh = run.place()[0], run.device_mesh
+    with run._traced_on(mesh) as schedule:
+        def lower(split, narrow, *_):
+            return candidate_for(run._stepping(), state, BATCH, schedule, batch_shardings(mesh, BATCH),
+                                 NamedSharding(mesh, PartitionSpec()), split, narrow)
+
+        search = FitSearch(lower, lambda _: None, run.objective, mesh,
+                           xla_defaults=False, narrow=True, ns_group=None, base=None, resumed=None)
+        assert search.fits_here(2)
+        free(monkeypatch, 1)
+        with Compiles("step") as compiles:
+            assert not search.fits_here(1)
+        assert compiles.count == 0 and len(search.probes) == 1
 
 
 def rows_of(x):

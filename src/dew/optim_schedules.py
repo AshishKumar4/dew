@@ -355,33 +355,24 @@ updates accumulate."""
 
 
 def learning_rate(opt_state: optax.OptState) -> jax.typing.ArrayLike | None:
-    """Return the learning rate stored in `opt_state`, if the optimizer stores one.
-
-    An OptimConfig's solver holds the rate it stepped at last (`scheduled_solver`), and an Optax
-    optimizer can inject `learning_rate` itself (`optax.inject_hyperparams`); an injected
-    wrapper of other hyperparameters is read through to the optimizer it holds, and a rate injected inside
-    an injected wrapper of the rate is that wrapper's (the outermost on its path). The result is None when
-    the optimizer closes over the rate, or when parameter groups hold several rates.
-    """
-    rated = _rated_paths(opt_state)
-    rates = [rate for path, rate in rated if not any(other != path and path[:len(other)] == other
-                                                     for other, _ in rated)]
-    return rates[0] if len(rates) == 1 else None
-
-
-def _rated_paths(opt_state: optax.OptState) -> list[tuple[jax.tree_util.KeyPath, jax.typing.ArrayLike]]:
-    """Each injected state of `opt_state` holding a learning rate, by its path, with its rate; a state inside
-    another reached past it (`injected_edited`). `learning_rate` reads the outermost of each path, as the
-    rate an injected factory hands the solver it holds."""
-    rates = []
+    """Read the outermost injected learning rate, or None when there is no unique rate."""
+    rates: list[tuple[jax.tree_util.KeyPath, jax.typing.ArrayLike]] = []
 
     def read(path, node):
         if "learning_rate" in node.hyperparams:
+            # injected_edited visits each subtree before its wrapper. A wrapper that assigns a rate
+            # hides only its own children, leaving every other parameter group's rate intact.
+            while rates and rates[-1][0][:len(path)] == path:
+                rates.pop()
             rates.append((path, node.hyperparams["learning_rate"]))
         return node
 
     injected_edited(opt_state, read)
-    return rates
+    return rates[0][1] if len(rates) == 1 else None
+
+
+def _scheduled(node) -> TypeGuard[RateState | ProgressState]:
+    return isinstance(node, RateState | ProgressState)
 
 
 def schedule_states(optimizer: optax.GradientTransformation, params) -> optax.OptState:
@@ -391,18 +382,15 @@ def schedule_states(optimizer: optax.GradientTransformation, params) -> optax.Op
     makes."""
     from dew.nn.kernels.options import owned_program
 
-    def scheduled(node) -> bool:
-        return isinstance(node, (RateState, ProgressState))
-
     def states(params) -> list:
-        made = jax.tree.leaves(optimizer.init(params), is_leaf=scheduled)
-        return [node for node in made if scheduled(node)]
+        return [node for node in jax.tree.leaves(optimizer.init(params), is_leaf=_scheduled)
+                if _scheduled(node)]
 
     shapes = jax.eval_shape(optimizer.init, params)
-    if not any(scheduled(node) for node in jax.tree.leaves(shapes, is_leaf=scheduled)):
+    if not any(_scheduled(node) for node in jax.tree.leaves(shapes, is_leaf=_scheduled)):
         return shapes
     held = iter(owned_program(states)(params))
-    return jax.tree.map(lambda node: next(held) if scheduled(node) else node, shapes, is_leaf=scheduled)
+    return jax.tree.map(lambda node: next(held) if _scheduled(node) else node, shapes, is_leaf=_scheduled)
 
 
 def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState:
@@ -412,7 +400,7 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
     alone (`RateState`), and one the run reads over its progress starts its marks at none, as the run's
     clock starts afresh (`Trainer.fit`'s `state`). A schedule in its own form is kept as it is."""
     def converted(own, held):
-        if not isinstance(own, (RateState, ProgressState)) or type(own) is type(held):
+        if not _scheduled(own) or type(own) is type(held):
             return held
         if isinstance(own, RateState):
             # Its step horizons the destination's own: a stated run's none, which it states (`with_rates`).
@@ -420,10 +408,7 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
         marks = {name: jnp.zeros([], jnp.float32) for name in own.marks}
         return ProgressState(held.updates, held.rates, marks, jnp.zeros([], jnp.float32))
 
-    def scheduled(node) -> bool:
-        return isinstance(node, (RateState, ProgressState))
-
-    return jax.tree.map(converted, made, opt_state, is_leaf=scheduled)
+    return jax.tree.map(converted, made, opt_state, is_leaf=_scheduled)
 
 
 def with_rates(opt_state: optax.OptState, rates: Mapping[str | None, Mapping[str, float]],
@@ -550,7 +535,7 @@ def _rated(opt_state: optax.OptState, wanted: Wanted,
         if not _rate_solver(node):
             return node
         schedule = node.hyperparams_states.get('learning_rate')
-        scheduled = isinstance(schedule, RateState | ProgressState)
+        scheduled = _scheduled(schedule)
         held = schedule.rates if scheduled else {CONSTANT: node.hyperparams['learning_rate']}
         given = wanted(path, held, "scheduled" if scheduled else "constant" if schedule is None
                        else "computed")

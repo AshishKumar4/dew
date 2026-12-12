@@ -1,7 +1,5 @@
 """A mapping saved in place of a train state checkpoints, resumes and is retained as a train state is."""
 import json
-import os
-import pathlib
 import subprocess
 import sys
 import textwrap
@@ -12,6 +10,7 @@ import numpy as np
 import pytest
 from jax.sharding import NamedSharding, PartitionSpec as P
 from placement_parity import assert_same_leaf
+from process_support import fresh_environment
 
 from dew.checkpoints import Checkpoints, Keep, Ranking
 
@@ -34,8 +33,7 @@ def template(of, sharding=None):
 def same(left, right):
     """Two trees alike leaf by leaf to the bit, a key's implementation its dtype (`assert_same_leaf`)."""
     assert jax.tree.structure(left) == jax.tree.structure(right)
-    for one, other in zip(jax.tree.leaves(left), jax.tree.leaves(right), strict=True):
-        assert_same_leaf(one, other)
+    jax.tree.map(assert_same_leaf, left, right)
 
 
 @jax.jit
@@ -57,9 +55,7 @@ def test_a_tree_restores_bit_for_bit_with_its_control(tmp_path):
     assert reread.latest == 3
     assert reread.control(3) == {"dt": .1, "trials": None}
     assert [checkpoint.kind for checkpoint in reread.kept()] == ["tree"]
-    restored = reread.restore(template(written))[0]
-    same(restored, written)
-    assert isinstance(restored["state"]["spikes"], tuple)
+    same(reread.restore(template(written))[0], written)
 
 
 def test_a_tree_reads_as_host_arrays_without_a_template(tmp_path):
@@ -101,6 +97,7 @@ def test_keep_retains_latest_periodic_and_best_tree_steps(tmp_path):
         loss = abs(step - 3) + 1.
         checkpoints.save(step, {"x": jnp.full((3,), step)}, metrics={"loss": loss},
                          ranking=Ranking("loss", loss))
+        assert not checkpoints.would_keep(Ranking("loss", loss))
         checkpoints.wait()
     assert [checkpoint.step for checkpoint in checkpoints.kept()] == [3, 4, 8, 9]
     assert checkpoints.best == 3
@@ -108,10 +105,7 @@ def test_keep_retains_latest_periodic_and_best_tree_steps(tmp_path):
 
 
 def test_a_where_rule_reads_the_direction_of_the_ranking_a_step_is_ranked_by(tmp_path):
-    """A step ranked by its save's primary ranking (quality, higher is better) behind a first ranking of the
-    other direction (loss) reaches `Keep.where` in the primary's direction (row 15950): a rule keeping an
-    old step by its max ranking holds it past the latest and both rankings' best, and a reopened store
-    keeps it, restorable, in that direction."""
+    """Keep.where must see quality's direction even when loss is the first recorded ranking."""
     def kept_by_quality(kept):
         return kept.step == 1 and kept.ranked_by == "quality" and kept.mode == "max"
 
@@ -227,19 +221,10 @@ def touches(event: str) -> bool:
 
 
 def test_a_listing_after_a_restore_and_close_opens_nothing(tmp_path):
-    """A reader that restored a step and closed lists the committed steps without reopening the store:
-    observed at the interpreter's filesystem boundary in a process of its own (`LISTING`), the listing
-    lists directories and opens no file anywhere, by path or by descriptor, and writes, moves or removes
-    nothing anywhere, as the restore before it did open the step's files. A file's metadata read (a
-    stat) is no audit event and no part of the claim."""
-    import dew
-
-    # The child imports the Dew this process imports, from this checkout's sources.
-    source = str(pathlib.Path(dew.__file__).resolve().parents[1])
-    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(
-        [source, *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))])}
+    """After close, listing may enumerate directories but must never open or write a file.
+    The child audits the restore too as a positive control. Python does not audit stat calls."""
     finished = subprocess.run([sys.executable, "-c", LISTING, str(tmp_path)], capture_output=True,
-                              text=True, timeout=600, check=False, env=environment)
+                              text=True, timeout=600, check=False, env=fresh_environment())
     assert finished.returncode == 0, finished.stderr
     report = json.loads(finished.stdout.splitlines()[-1])
     assert report["listed"] == [1]
