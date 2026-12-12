@@ -410,7 +410,7 @@ def test_a_programs_calls_of_two_shapes_compile_at_once_from_two_threads():
 @ALIKE_ON_EVERY_BACKEND
 def test_calls_compiled_together_run_their_executables_after_and_compile_nothing_more():
     """Only identical signatures with matching facts share a warm-up and its executable."""
-    from dew import _facts
+    from dew import _cache, _facts
     from dew.nn.kernels.options import collecting, compiled_passes, compiled_together, keeping, shapes_of
 
     current = 1
@@ -448,7 +448,7 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
             nested(five)
     assert joined.count == 1
 
-    staged = threading.Barrier(2, timeout=30)
+    staged, enter = threading.Barrier(2, timeout=30), _cache.carried()
 
     def borrow():
         nested(two)
@@ -459,14 +459,16 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
         current = 2
         nested(two)
         current = 1
-        waiting.append(pool.submit(compiled_passes, [borrow]))
+        waiting.append(pool.submit(enter()(compiled_passes), [borrow]))
         staged.wait()
+        nested(two)
+        current = 2  # Already staged A. Any late trace would now see B.
 
-    normal = functools.partial(nested, two)
     waiting = []
     with ThreadPoolExecutor(1) as pool:
-        [first], [middle], [last] = compiled_passes((normal, alternate, normal))
+        [first], [middle, last] = compiled_passes((lambda: nested(two), alternate))
         [peer], = waiting[0].result()
+    current = 1
     for call, amount in ((first, 1), (middle, 2), (last, 1), (peer, 1)):
         np.testing.assert_array_equal(call.executable(two), two - amount)
     assert first.executable is last.executable is peer.executable is nested.executable(two)
