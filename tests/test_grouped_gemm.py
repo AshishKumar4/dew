@@ -228,8 +228,10 @@ def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
 
 
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
-    """`gemm.gemm`'s `xla` arm: where a precision level on 16-bit operands is the default product, an
-    algorithm XLA:CPU lacks (`F16_F16_F16`) is refused, not run as the default product."""
+    """`gemm.gemm`'s `xla` arm: where a precision level on 16-bit operands is the default product, a stated
+    algorithm reaches XLA as stated, not as the default product: `F16_F16_F16` over rows whose sum a float16
+    accumulator loses (2048 + 1 + ... - 2048: 0 there, 6 in float32) runs, or is refused, as XLA's own dot
+    of that algorithm does (XLA:CPU refused it before JAX 0.12.2.post18 and runs it since)."""
     preset = jax.lax.DotAlgorithmPreset
 
     def through_dew(x, w, algorithm, out_dtype):
@@ -243,13 +245,16 @@ def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     # On this CPU whatever the lane's default device: a GPU's dot has the float16 accumulator XLA:CPU lacks.
     with on_the_host():
         x, w = jnp.asarray([[2048.0] + [1.0] * 6 + [-2048.0]], jnp.float16), jnp.ones((8, 1), jnp.float16)
-        refusals = []
+        outcomes = []
         for arm in (xla_own, through_dew):
-            with pytest.raises(jax.errors.JaxRuntimeError) as refused:
-                jax.block_until_ready(jax.jit(arm, static_argnums=(2, 3))(x, w, preset.F16_F16_F16,
-                                                                          jnp.float16))
-            refusals.append(str(refused.value).splitlines()[0])
-        assert refusals[0] == refusals[1]
+            try:
+                outcomes.append(np.asarray(jax.jit(arm, static_argnums=(2, 3))(x, w, preset.F16_F16_F16,
+                                                                               jnp.float16)).tolist())
+            except jax.errors.JaxRuntimeError as refused:
+                outcomes.append(str(refused).splitlines()[0])
+        assert outcomes[0] == outcomes[1], outcomes
+        stated = jax.jit(through_dew, static_argnums=(2, 3)).lower(x, w, preset.F16_F16_F16, jnp.float16)
+        assert "accumulation_type = f16" in stated.as_text(), "the stated algorithm left the program"
         rng = np.random.default_rng(0)
         xb, wb = (jnp.asarray(rng.normal(size=shape), jnp.bfloat16) for shape in ((4, 64), (64, 8)))
         def run(arm):
