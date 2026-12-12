@@ -269,9 +269,10 @@ def remote_code(name_or_dir: str | Path, directory: Path) -> Path:
     """The directory holding a source's own Python modules, its remote code: a local directory as it
     is, or the snapshot with the repo's `*.py` files fetched at its commit."""
     if not os.path.isdir(name_or_dir):
-        from huggingface_hub import snapshot_download
+        from huggingface_hub import constants, snapshot_download
 
-        snapshot_download(str(name_or_dir), revision=directory.name, allow_patterns=["*.py"])
+        snapshot_download(str(name_or_dir), revision=directory.name, allow_patterns=["*.py"],
+                          local_files_only=constants.HF_HUB_OFFLINE)
     return directory
 
 
@@ -390,8 +391,10 @@ def snapshot(name_or_dir: str, revision: str | None, *,
     from huggingface_hub.errors import IncompleteSnapshotError, LocalEntryNotFoundError
 
     try:
-        directory = Path(snapshot_download(name_or_dir, revision=revision,
-                                           allow_patterns=METADATA_PATTERNS))
+        # A pinned commit can skip the Hub's metadata request and otherwise walk the remote
+        # file tree even in offline mode. Ask for the local snapshot explicitly.
+        directory = Path(snapshot_download(name_or_dir, revision=revision, allow_patterns=METADATA_PATTERNS,
+                                           local_files_only=constants.HF_HUB_OFFLINE))
     except LocalEntryNotFoundError as missing:
         # Offline, a commit none of whose files is metadata (a repo of one DDUF archive) has no snapshot
         # folder in the Hub cache, which huggingface_hub makes only around a file it fetches: its folder
@@ -437,7 +440,8 @@ def snapshot(name_or_dir: str, revision: str | None, *,
                          "that commit at revision %s", name_or_dir, directory.name, conversion)
             return snapshot(name_or_dir, conversion)
     if selected:
-        snapshot_download(name_or_dir, revision=directory.name, allow_patterns=selected)
+        snapshot_download(name_or_dir, revision=directory.name, allow_patterns=selected,
+                          local_files_only=constants.HF_HUB_OFFLINE)
     return directory
 
 

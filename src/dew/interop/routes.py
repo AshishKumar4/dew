@@ -174,15 +174,6 @@ def unread_overrides(overrides: Mapping[str, object] | None, route: str) -> None
         raise ValueError(f"modeling_overrides reach a model Dew translates; {route} reads none")
 
 
-def native_config(config: Mapping[str, object],
-                  overrides: Mapping[str, object] | None) -> Mapping[str, object]:
-    """The config a native load builds from a source's own: a mamba_ssm one's normalized to transformers'
-    Mamba-2 fields, with the load's `overrides` over it (`with_overrides`)."""
-    if mamba2.is_mamba_ssm(config):
-        config = mamba2.config_from_mamba_ssm(config)
-    return with_overrides(config, overrides)
-
-
 class RoutedSource(NamedTuple):
     """A native source's config, its route and its wrapper fields where a wrapper's language model is
     taken alone (`routed_source`), and then the release's own config, whose lineage the load records
@@ -197,21 +188,25 @@ class RoutedSource(NamedTuple):
 def routed_source(config: Mapping[str, object], *, remote: Path | None,
                   pinned: sources.SourceReference | None, text_only: bool,
                   overrides: Mapping[str, object] | None, prediction_depths: int | None = None,
-                  inventory: Callable[[], Collection[str] | None] = lambda: None) -> RoutedSource:
-    """A native source's config, its route and, where `text_only` takes a wrapper's language model
-    alone, that model's wrapper fields, decided before any weight downloads, on the config alone: a
-    format the codec cannot read, a family's refusal, an unregistered decoder checked against
-    transformers (tiers 2 and 3). The language model reads as its text family's checkpoint
-    (`decoders.decoder_config`); a route that reads no `overrides` refuses them. `remote` and
-    `pinned` are `source_route`'s. Where `prediction_depths` is given, the config is the checkpoint's
-    of that many depths (`_kept_depths`), which the load reads and saves. `inventory` gives the
-    checkpoint's tensor names from their headers, which a quantized wrapper's selection patterns are
-    resolved over (`decoders.language_model_quantization`), None where none can be read so early."""
+                  inventory: Callable[[], Collection[str] | None] = lambda: None,
+                  folders: Callable[[Mapping[str, object]], Mapping[str, object]] = lambda config: config
+                  ) -> RoutedSource:
+    """Choose a route from the published config before downloading weights. `folders` supplies
+    component configs and `inventory` the names needed to resolve quantized selection patterns.
+    A text-only load derives its view after applying the requested depth and attention settings."""
+    # Verify the publication before deriving any runtime view. Keep its identity for lineage;
+    # a modified view is a checkpoint of the registered family, not another verified release.
+    original = config
+    if overrides or prediction_depths is not None:
+        config = decoders.release_view(config)
+    released = original if config is not original else None
+    if mamba2.is_mamba_ssm(config):
+        config = mamba2.config_from_mamba_ssm(config)
+    config = folders(with_overrides(config, overrides or None))
     if prediction_depths is not None:
         config = _kept_depths(config, prediction_depths)
     route = source_route(config, remote=remote, pinned=pinned)
     language = route.wrapper if text_only and isinstance(route, WrapperRoute) else None
-    released = None
     if language is not None and decoders.bundles(config):
         # A bundle its own family reads whole: its family's decoder, as its text checkpoint states it
         # (`bundle_text_config`), over the source's own tensors, the towers' retained by name and written
@@ -223,7 +218,7 @@ def routed_source(config: Mapping[str, object], *, remote: Path | None,
         # The language model's config as its decoder reads it (`decoders.decoder_config`), a quantized
         # wrapper's module selection renamed with its tensors; the release's own kept for its lineage
         # (row 15675: a verified lineage's release names one, its language model's view none).
-        released = config
+        released = original
         config = decoders.decoder_config(config, inventory)
         route = source_route(config, remote=remote, pinned=pinned)
     elif isinstance(route, WrapperRoute):
