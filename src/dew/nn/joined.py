@@ -540,7 +540,8 @@ class BesideCase:
                 return None
 
 
-_SHARED_COLUMNS: tuple[Requirement[BesideCase], ...] = (
+BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
+    *projection_requirements(lambda case: case.found, "the side-by-side product", quantizes=True),
     Requirement('agreed', lambda case: case.agreed,
                 "the projections differ in bias, dtype, precision, promotion or product, or promote other "
                 "than by dtype", row=INHERENT, kind='handoff'),
@@ -550,54 +551,45 @@ _SHARED_COLUMNS: tuple[Requirement[BesideCase], ...] = (
     Requirement('kept', lambda case: case.kept,
                 "the projections' calls cast their input, each one's cotangent widened back before they sum",
                 row=INHERENT, kind='handoff'),
-)
-"""What one product's columns side by side share of the projections' calls."""
-
-RECIPE_BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
-    *projection_requirements(lambda case: case.found, "one recipe product", quantizes=True), *_SHARED_COLUMNS)
-"""What one product of the projections' kernels side by side through the run's recipe needs
-(`concatenated_dense`): their calls' structure, the recipe taking them alike, and their columns' share."""
-
-BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
-    *projection_requirements(lambda case: case.found, "the side-by-side product"),
-    *_SHARED_COLUMNS,
-    Requirement('widened', lambda case: not case.widened,
+    # A recipe's product of them is one product through the first's Dense arithmetic (`concatenated_dense`),
+    # which needs no launch and rounds a bias as each call apart does: the launch's requirements are its own.
+    Requirement('widened', lambda case: case.found.recipe or not case.widened,
                 "a 16-bit product rounds once with its fp32 bias, XLA's widened product", row=INHERENT,
                 kind='handoff'),
     Requirement('grouped',
-                lambda case: not case.plan.named or forced(Choice.GROUPED_MATMUL) in (None, 'mosaic'),
+                lambda case: (case.found.recipe or not case.plan.named
+                              or forced(Choice.GROUPED_MATMUL) in (None, 'mosaic')),
                 lambda case: (f"grouped_matmul {forced(Choice.GROUPED_MATMUL)!r} is named beside qkv "
                               "'joined', whose product runs the grouped GEMM template's launches"),
                 row=INHERENT),
-    Requirement('launched', lambda case: case.route is not None,
+    Requirement('launched', lambda case: case.found.recipe or case.route is not None,
                 lambda case: ("no launch takes the projections' product side by side, its forward or its "
                               "input gradient (`gemm.side_by_side`)"
                               + ("" if case.refused is None else f": {case.refused}")), row=INHERENT),
 )
-"""What one side-by-side launch needs to stand in for the projections' own calls
+"""What one side-by-side product needs to stand in for the projections' own calls
 (`projection_requirements`), what its columns share, and, last, a launch that takes it (head review of
-4d6c7a69c F4: the launch asked before the structural refusals)."""
+4d6c7a69c F4: the launch asked before the structural refusals), or the run's recipe that takes them alike."""
 
 BESIDE = Op(Choice.QKV, (Kernel[BesideCase]('joined', BESIDE_SUPPORTS), Kernel('apart', (), generic=True)))
-"""The side-by-side product's selector: the projections side by side where every requirement holds, a launch
-taking that product the last (`BesideCase.route`), else each its own call."""
+"""The side-by-side product's selector: the projections side by side where every requirement holds (a launch
+taking that product, or one recipe product of them), else each its own call."""
 
 
 def side_by_side(projections: Sequence[nn.Module], x: jax.Array
                  ) -> BesidePlan | Callable[[], tuple[jax.Array, ...]] | None:
     """Several projections of `x` side by side as `BESIDE` admits them (`BesidePlan`: called, their
     outputs), else None, each its own call: one projection, or initialization, which creates each one's
-    parameters through its own call, takes none. Where the run's low-precision recipe takes them alike
-    (`RECIPE_BESIDE_SUPPORTS`), one recipe product of their kernels side by side (`concatenated_dense`),
-    their input quantized once where each call apart quantized it again."""
+    parameters through its own call, takes none. Where the run's low-precision recipe takes them alike, one
+    recipe product of their kernels side by side (`concatenated_dense`), their input quantized once where
+    each call apart quantized it again."""
     if len(projections) < 2 or projections[0].is_initializing() or not plain_denses(projections):
         return None
     case = BesideCase(projections, x)
-    if (case.found.recipe and forced(Choice.QKV) != 'apart'
-            and all(requirement.holds(case) for requirement in RECIPE_BESIDE_SUPPORTS)):
-        return functools.partial(concatenated_dense, x, projections)
     if select(BESIDE, case).kernel != 'joined':
         return None
+    if case.found.recipe:
+        return functools.partial(concatenated_dense, x, projections)
     return dataclasses.replace(case.plan, forward=case.route)
 
 

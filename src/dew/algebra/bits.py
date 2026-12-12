@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, e2m1_quotient, fp8_codes, largest_peak
+from dew.nn.division import correctly_rounded_divide
 from dew.nn.float_bits import narrowed_float32, quiet_nan, raised_exactly, raw_fields, widened_exactly
 from dew.nn.kernels.templates.cost import Work
 from dew.nn.kernels.templates.product import NVFP4
@@ -992,11 +993,11 @@ def nvfp4_quantized(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
 
 def nvfp4_tensor_scale(largest: jax.Array, quotient=None) -> jax.Array:
     """NVFP4's tensor scale of a tensor whose largest magnitude is `largest` (`nvfp4_coded`'s rule): it over
-    6 * 448, at least fp32's least normal, 1 where it is zero, each quotient the run's numerics' division
-    (the backend's `/`) or `quotient`'s. A delayed-scaling
+    6 * 448, at least fp32's least normal, 1 where it is zero, each quotient `nvfp4_quotient`'s or
+    `quotient`'s. A delayed-scaling
     recipe's scale of the largest magnitude its amax history holds
     (`dew.nn.kernels.projections.delayed_tensor_scale`, row 12721)."""
-    quotient = jnp.divide if quotient is None else quotient
+    quotient = nvfp4_quotient(jnp.float32) if quotient is None else quotient
     least_normal = np.float32(np.finfo(np.float32).tiny)
     over = quotient(largest, np.float32(E2M1_MAX * E4M3_MAX))
     held, _, _, _ = raw_fields(largest)
@@ -1014,14 +1015,20 @@ def nvfp4_given_scale(tensor) -> jax.Array:
     return jnp.asarray(tensor, jnp.float32)
 
 
-def _quotient_at(dtype):
-    """`nvfp4_coded`'s division of values of `dtype` to fp32: the backend's own `/`, as JAX's and Transformer
-    Engine's quantizers divide; at a float64 truth's width, the float32 values' float64 quotient rounded once
-    to fp32, each operand widened and the quotient narrowed on their bits (`widened_exactly`,
-    `narrowed_float32`: a subnormal kept, which a flushing convert drops; row 14083), the same value (a
-    quotient of 24-bit operands rounded to 53 bits, then to 24, rounds as once: 53 >= 2 x 24 + 2)."""
+def nvfp4_quotient(dtype):
+    """NVFP4's division of values of `dtype` to fp32, the one its XLA rule and its launch take
+    (`dew.nn.kernels.nvfp4_quantize`): the backend's own `/` under the run's fast forms, as JAX's and
+    Transformer Engine's quantizers divide; IEEE division's under the accurate forms
+    (`precision.correctly_rounded_divide`, a launch's `div.rn.f32`), so the codes are the reference
+    quantizer's bytes, a code whose quotient lies on an E2M1 midpoint among them; at a float64 truth's width,
+    the float32 values' float64 quotient rounded once to fp32, each operand widened and the quotient narrowed
+    on their bits (`widened_exactly`, `narrowed_float32`: a subnormal kept, which a flushing convert drops;
+    row 14083), the same value (a quotient of 24-bit operands rounded to 53 bits, then to 24, rounds as
+    once: 53 >= 2 x 24 + 2)."""
+    from dew.nn.kernels.generation import numerics
+
     if dtype == jnp.float32:
-        return jnp.divide
+        return correctly_rounded_divide if numerics().forms == "accurate" else jnp.divide
 
     def quotient(numerator, denominator):
         # The float32 operand widened from its bits, which a flushing convert would zero (a subnormal scale).
@@ -1052,7 +1059,7 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     `x` that `fake_quant.fp8_codes`' CUDA arm gives (float8_e4m3fn), clipped to +-448 then
     rounded to nearest even. `_scale_ceiling` corrects a candidate one step low alone; a NaN never
     reaches it (the peak masks it), and an infinite peak clips to 448, never to NaN."""
-    quotient = _quotient_at(blocks.dtype)
+    quotient = nvfp4_quotient(blocks.dtype)
     tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), quotient) if tensor is None
               else nvfp4_given_scale(tensor))
     quotients = quotient(blocks, tensor) if over is None else over(blocks, tensor)
