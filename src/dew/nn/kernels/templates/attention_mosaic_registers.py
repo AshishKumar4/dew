@@ -31,7 +31,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     dq_shared,
     finishes_whole,
     forward_block_plan,
-    held_hook_program,
+    held_hook,
     powered_in_kernel,
     query_swizzle,
     scopes_products,
@@ -418,7 +418,7 @@ _STAGED_PROLOGUES_HELD = 64
 def staged_prologue_for(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
                         dtypes: tuple[str, ...], widths: tuple[int, ...], *, rewrite_trig: bool = False):
     """Cached `staged_prologue` shared across register pricing, column legality, `approximate`, and
-    `_prologued` emission (`held_hook_program`, never retaining captured arrays or tracers)."""
+    `_prologued` emission (`held_hook`, never retaining captured arrays or tracers)."""
     out_widths = prologue_out_widths(kinds, widths)
     dtype_name = jnp.dtype(dtype).name
 
@@ -429,7 +429,7 @@ def staged_prologue_for(block_q: int, width: int, dtype, hook: Callable, kinds: 
             for kind, kept, cols in zip(kinds, dtypes, out_widths, strict=True)]
         return staged_prologue(hook, tile, params, rewrite_trig=rewrite_trig)
 
-    return held_hook_program(
+    return held_hook(
         hook, ("staged_prologue", block_q, width, dtype_name, kinds, dtypes, out_widths, rewrite_trig),
         make, store=_STAGED_PROLOGUES, cap=_STAGED_PROLOGUES_HELD, extract=lambda staged: staged[0])
 

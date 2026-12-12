@@ -640,19 +640,24 @@ def forward_reduces(family: mosaic.Family, reducing_warpgroups: int) -> bool:
     return not family.rows_whole or reducing_warpgroups > 0
 
 
+_SCORE_FACTS: collections.OrderedDict = collections.OrderedDict()
+
+
+def _score_fact(hooks: Hooks, analyze: Callable):
+    fn, params = hooks.score.fn, param_types(hooks.score.sides)
+    return held_hook(fn, (analyze, params), lambda: analyze(fn, params), store=_SCORE_FACTS)
+
+
 def hook_reduces(hooks: Hooks | None) -> bool:
     """Whether `hooks.score` (or its pullback) accesses non-tile/non-scalar shapes requiring warp scratch."""
     if hooks is None or hooks.score.fn is None:
         return False
     if not callable(hooks.score.fn):
         return True
-    params = param_types(hooks.score.sides)
-    return _hook_reduces(hooks.score.fn, params)
+    return _score_fact(hooks, _hook_reduces)
 
 
-@functools.lru_cache(maxsize=256)
 def _hook_reduces(score_mod, params: tuple) -> bool:
-    """`hook_reduces` of `score_mod` under parameters of `params`' kinds and dtypes."""
     tile = (TILE_SIDES[0], TILE_SIDES[0])
     traced = _score_jaxprs(score_mod, params, tile, differentiated=True)
     return any(_off_tile(jaxpr, tile) for jaxpr in traced)
@@ -682,9 +687,8 @@ def _hook_jaxprs(hooks: Hooks, tile: tuple[int, int], value_width: int, *,
         traced.append(query.jaxpr)
     # A keyed launch's hook is its fingerprint (`tuning.program`), whose lowering its live call established.
     if callable(hooks.score.fn):
-        traced += _score_jaxprs(hooks.score.fn, tuple((param.axes, param.value.dtype)
-                                                       for param in hooks.score.sides),
-                                tile, differentiated=differentiated)
+        traced += _score_jaxprs(hooks.score.fn, param_types(hooks.score.sides), tile,
+                                differentiated=differentiated)
     if output is not None:
         traced.append(output.jaxpr)
     elif callable(hooks.output.fn):
@@ -700,23 +704,29 @@ def _entries(kind: Kind, dtype, tile: tuple[int, int]) -> jax.ShapeDtypeStruct:
     return jax.ShapeDtypeStruct(() if kind == Kind.HEAD else tile, kept_dtype(dtype))
 
 
-def _score_jaxprs(score_mod, params: tuple, tile: tuple[int, int], *,
-                  differentiated: bool) -> list[jax_core.Jaxpr]:
-    """`score_mod` under parameters of `params`' kinds and dtypes traced on `tile`, and with `differentiated`
-    its pullback along the logits and its floating parameters."""
-    positions, logits = jax.ShapeDtypeStruct(tile, jnp.int32), jax.ShapeDtypeStruct(tile, jnp.float32)
-    values = [_entries(kind, dtype, tile) for kind, dtype in params]
-    traced = [jax.make_jaxpr(score_mod)(logits, positions, positions, *values).jaxpr]
-    if differentiated:
+def _score_inputs(params: tuple, tile: tuple[int, int]) -> tuple:
+    positions = jax.ShapeDtypeStruct(tile, jnp.int32)
+    return (jax.ShapeDtypeStruct(tile, jnp.float32), positions, positions,
+            *(_entries(kind, dtype, tile) for kind, dtype in params))
+
+
+def _score_jaxprs(score_mod, params: tuple, tile: tuple[int, int], *, differentiated: bool):
+    """Share the primal trace across coordinate, reduction, slope and layout analysis within this call."""
+    inputs = _score_inputs(params, tile)
+
+    def pulled(s, q_pos, k_pos, *values):
         floating = floating_params(values)
+        hooked = differentiable(score_mod, q_pos, k_pos, values, floating)
+        out, pull = jax.vjp(hooked, s, *(values[index] for index in floating))
+        return pull(jnp.ones_like(out))
 
-        def pulled(s, q_pos, k_pos, *values):
-            hooked = differentiable(score_mod, q_pos, k_pos, values, floating)
-            out, pull = jax.vjp(hooked, s, *(values[index] for index in floating))
-            return pull(jnp.ones_like(out))
+    def trace(reverse):
+        fn = pulled if reverse else score_mod
+        return jax.make_jaxpr(lambda *xs: fn(*xs))(*inputs).jaxpr
 
-        traced.append(jax.make_jaxpr(pulled)(logits, positions, positions, *values).jaxpr)
-    return traced
+    return [tuning.once_a_call(score_mod, (_score_jaxprs, params, tile, reverse),
+                               functools.partial(trace, reverse))
+            for reverse in ((False, True) if differentiated else (False,))]
 
 
 TILE_SIDES = (32, 64, 128, 192, 256)
@@ -729,13 +739,10 @@ def score_places(hooks: Hooks | None) -> tuple[bool, bool]:
     run, on a tile."""
     if hooks is None or not callable(hooks.score.fn):
         return False, False
-    params = param_types(hooks.score.sides)
-    return _score_places(hooks.score.fn, params)
+    return _score_fact(hooks, _score_places)
 
 
-@functools.lru_cache(maxsize=256)
 def _score_places(score_mod, params: tuple) -> tuple[bool, bool]:
-    """`score_places` of `score_mod` under parameters of `params`' kinds and dtypes."""
     side = TILE_SIDES[0]
     jaxpr = _score_jaxprs(score_mod, params, (side, side), differentiated=False)[0]
     _, queries, keys, *_ = _live_inputs(jaxpr, [True] * len(jaxpr.outvars))
@@ -767,14 +774,13 @@ def varying_slopes(hooks: Hooks) -> tuple[int, int]:
     """Number of varying score and slope tiles held by the query and key gradient walks."""
     if not callable(hooks.score.fn):
         return 0, 0
-    return _varying_slopes(hooks.score.fn, param_types(hooks.score.sides))
+    return _score_fact(hooks, _varying_slopes)
 
 
-@functools.lru_cache(maxsize=256)
 def _varying_slopes(score_mod, params: tuple) -> tuple[int, int]:
     tile = (TILE_SIDES[0], TILE_SIDES[0])
-    positions, logits = jax.ShapeDtypeStruct(tile, jnp.int32), jax.ShapeDtypeStruct(tile, jnp.float32)
-    values = [_entries(kind, dtype, tile) for kind, dtype in params]
+    inputs = _score_inputs(params, tile)
+    values = inputs[3:]
 
     def slope(place: int, s, q_pos, k_pos, *values):
         # The hook's derivative along its input `place` (0 the logits, else that parameter) alone.
@@ -785,8 +791,7 @@ def _varying_slopes(score_mod, params: tuple) -> tuple[int, int]:
             return score_mod(taken[0], q_pos, k_pos, *taken[1:])
         return jax.jvp(along, (inputs[place],), (jnp.ones_like(inputs[place]),))[1]
 
-    inputs = logits, positions, positions, *values
-    traced = jax.make_jaxpr(score_mod)(*inputs).jaxpr
+    traced = _score_jaxprs(score_mod, params, tile, differentiated=False)[0]
 
     def varies(place: int) -> bool:
         # A custom VJP has no forward derivative. Budget the slope if an input reaches it.
@@ -833,30 +838,23 @@ def _tangent_reach(jaxpr: jax_core.Jaxpr, starts: set) -> tuple[bool, set]:
 
 
 def transposable(hooks: Hooks) -> bool:
-    """Whether the score hook and its pullback run on a tile held keys first (`[bk, bq]`, the dK/dV program's)
-    as written for the reference's `[bq, bk]` (`layout.transposed`): traced, never run, at every tile shape a
-    program takes (`TILE_SIDES`), which no operation it has no rule for refuses (`layout.Untransposable`), and
-    at each one entry at a time in the logits and its floating parameters (`_entrywise`), as the slopes the
-    backward multiplies its cotangents by assume (`attention_gradient.scored`)."""
-    if not callable(hooks.score.fn):
-        return True
-    params = param_types(hooks.score.sides)
-    return _transposable(hooks.score.fn, params)
+    """Can the keys-first walk transpose the hook and apply its slopes entrywise on every tile?"""
+    return not callable(hooks.score.fn) or _score_fact(hooks, _transposable)
 
 
-@functools.lru_cache(maxsize=256)
 def _transposable(score_mod, params: tuple) -> bool:
-    """`transposable` of `score_mod` under parameters of `params`' kinds and dtypes."""
+    transposed = layout.transposed(score_mod)
     try:
-        for tile in ((rows, columns) for rows in TILE_SIDES for columns in TILE_SIDES):
-            _score_jaxprs(layout.transposed(score_mod), params, tile, differentiated=True)
+        for rows in TILE_SIDES:
+            for columns in TILE_SIDES:
+                tile = rows, columns
+                _score_jaxprs(transposed, params, tile, differentiated=True)
+                canonical = _score_jaxprs(score_mod, params, tile, differentiated=False)[0]
+                floating = floating_params(_score_inputs(params, tile)[3:])
+                if not _entrywise(canonical, {0, *(3 + index for index in floating)}, tile):
+                    return False
     except layout.Untransposable:
         return False
-    for tile in ((rows, columns) for rows in TILE_SIDES for columns in TILE_SIDES):
-        canonical = _score_jaxprs(score_mod, params, tile, differentiated=False)[0]
-        floating = floating_params([_entries(kind, dtype, tile) for kind, dtype in params])
-        if not _entrywise(canonical, {0, *(3 + index for index in floating)}, tile):
-            return False
     return True
 
 
@@ -2025,18 +2023,18 @@ def output_program(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple
                 jax.ShapeDtypeStruct(tile, jnp.float32), *params)
         return None
 
-    return held_hook_program(hook, ("output_program", kinds, named, tile), trace)
+    return held_hook(hook, ("output_program", kinds, named, tile), trace, store=_ENTRYWISE,
+                     extract=lambda traced: traced)
 
 
-def held_hook_program(hook: Callable, key: tuple, make: Callable, *,
-                      store: collections.OrderedDict | None = None, cap: int | None = None,
-                      extract: Callable | None = None):
-    """Cache a traced hook program within `tuning.one_call` and, where `tuning.holdable(hook)` and it
-    captures no JAX array or tracer (`_captures_array`), across calls by identity and `choice_context`."""
+def held_hook(hook: Callable | None, key: tuple, make: Callable, *, store: collections.OrderedDict,
+              cap: int | None = None, extract: Callable | None = None):
+    """Hold immutable hook facts by weak identity and trace context. A stored program's
+    `extract` supplies its closed jaxpr so array captures stay local to the current call.
+    """
     from dew.algebra import fusion
 
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    cache = _ENTRYWISE if store is None else store
     limit = ENTRYWISE_HELD if cap is None else cap
 
     def resolve():
@@ -2044,19 +2042,19 @@ def held_hook_program(hook: Callable, key: tuple, make: Callable, *,
             # A closure or callable may reach an array its caller's trace made: never held across calls.
             return make()
         try:
-            identity = _Identity(hook)
+            identity = None if hook is None else _Identity(hook)
         except TypeError:
             return make()
 
         def made():
             built = make()
-            program = built if extract is None else extract(built)
+            program = None if extract is None else extract(built)
             if program is not None and _captures_array(program.jaxpr, program.consts):
                 raise _Captured(built)
             return built
 
         try:
-            return _cache.holding(cache, (identity, key, fusion.choice_context()), made, limit)
+            return _cache.holding(store, (identity, key, fusion.choice_context()), made, limit)
         except _Captured as captured:
             return captured.program
 
