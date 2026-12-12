@@ -546,7 +546,7 @@ class Loop:
             # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
         if isinstance(self.exits, (tuple, list)):
-            self._check_exits()
+            self._check_exits(self.exits)
         if self.reinject and (not self.step_norm or self.exiting):
             raise ValueError("a reinjecting loop norms each pass's state (step_norm) and exits at "
                              "the last pass")
@@ -605,13 +605,13 @@ class Loop:
             raise ValueError(f"exit_at={self.exit_at!r} and exit_by={self.exit_by!r} place and pool the exit "
                              "gate, which the loop does not draw (exit_gate)")
 
-    def _check_exits(self) -> None:
-        """Hold a tuple of `exits` to earlier passes, each once, in order (an empty one is False), and refuse
-        one beside an exit gate, which weighs every pass's exit."""
-        named = tuple(int(step) for step in self.exits)
+    def _check_exits(self, exits: Sequence[int]) -> None:
+        """Hold the passes `exits` names to earlier passes, each once, in order (none is False), and refuse
+        them beside an exit gate, which weighs every pass's exit."""
+        named = tuple(int(step) for step in exits)
         if list(named) != sorted(set(named)) or not all(0 <= step < self.steps - 1 for step in named):
             raise ValueError(f"exits names earlier passes, each once, in order, from 0 to {self.steps - 2}: "
-                             f"got {self.exits} for a loop of {self.steps} passes")
+                             f"got {exits} for a loop of {self.steps} passes")
         if named and self.exit_gate:
             raise ValueError(f"an exit gate weighs every pass's exit (exits=True), not some of them: got "
                              f"exits={named}")

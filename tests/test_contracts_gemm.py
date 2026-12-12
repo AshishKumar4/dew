@@ -13,7 +13,6 @@ from contract_support import (
     BOUND_ORDERS,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
-    ORDER_SETS,
     assert_contract,
     assert_drawn_contract,
     bound_launch,
