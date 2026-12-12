@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from attention_oracle import qkv
 from generation_support import COMPILES_ON_CPU, INTERPRETS
+from jax.core import ShapedArray
 from reference_error import assert_as_exact, equations
 from test_attention_mosaic import _sd
 
@@ -207,7 +208,7 @@ def _hooked_step(step):
 
     def merges(traced):
         return [(eq.params.get("output_mod") is gate, arg.shape[1]
-                 if isinstance(arg := eq.invars[0].aval, jax.core.ShapedArray) else None)
+                 if isinstance(arg := eq.invars[0].aval, ShapedArray) else None)
                 for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive is merged.merged_padded_p]
 
     return KernelCase(step, lambda: (gated, (*args, param)), trace_evidence=merges)
@@ -215,7 +216,6 @@ def _hooked_step(step):
 
 def _zero_glue_trace_evidence(traced):
     from jax._src.pallas import mpmd
-    from jax.core import ShapedArray
 
     from dew.nn.kernels.templates import assembled
 
