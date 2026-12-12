@@ -7,8 +7,9 @@ import pytest
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import lowered_for
 
+from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, outputs, report, rows
+from dew.nn.kernels.templates import assembled, emission, outputs, report, rows
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
@@ -66,7 +67,7 @@ def test_a_block_transform_bounds_each_matrix_before_packing(transpose):
         return (pairs << shifts).sum(-1).astype(jnp.uint8), value.reshape(value.shape[0], -1, 16).max(-1)
 
     def launch(x, live, scale, *, interpret):
-        settings = dict(block=16, transpose=transpose, interpret=interpret, live=live)
+        settings = {"block": 16, "transpose": transpose, "interpret": interpret, "live": live}
         codes = rows.map_blocks(x, packed, name="codes", code_dtype=jnp.uint8, pack=2, tensor=scale,
                                 **settings)
         data = rows.map_blocks(x, lambda v: (2 * v).astype(jnp.bfloat16), name="values", decoded=True,
@@ -84,16 +85,27 @@ def test_a_block_transform_bounds_each_matrix_before_packing(transpose):
     _check(launch, (x, np.array(37, np.int32), np.array(2, np.float32)), (codes, scales, data), "sm103")
 
 
+def _split(x, dy, *, interpret=False):
+    return rows.pointwise((x, dy), lambda a, b, d: (a * d, b * d, a + b), parts=(2, 1),
+                          output_parts=(2, 1), dtypes=(x.dtype, dy.dtype), name="split", interpret=interpret)
+
+
 @pytest.mark.parametrize("width", [127, 256])
 def test_a_packed_map_separates_ranges_and_preserves_result_types(width):
-    def launch(x, dy, *, interpret):
-        return rows.pointwise((x, dy), lambda a, b, d: (a * d, b * d, a + b), parts=(2, 1),
-                              results=(2, 1), dtypes=(x.dtype, dy.dtype), name="split", interpret=interpret)
-
     x = np.random.default_rng(17).integers(-3, 4, (3, 2 * width)).astype(jnp.bfloat16)
     dy = np.full((3, width), 2, np.float32)
     a, b = np.split(x, 2, axis=1)
-    _check(launch, (x, dy), (x + x, (a + b).astype(np.float32)))
+    _check(_split, (x, dy), (x + x, (a + b).astype(np.float32)))
+
+
+def test_a_wide_packed_map_fits_both_halves_of_each_side_at_its_requested_residency():
+    """Two matrices carry three logical operands, and the outputs do the same."""
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        packed, single = (jax.ShapeDtypeStruct((2048, n), jnp.float32) for n in (8192, 4096))
+        traced = jax.make_jaxpr(_split)(packed, single)
+        kernel, = [e for e in programs.equations(traced.jaxpr) if e.primitive in programs.NATIVE_KERNELS]
+        assert emission.resident_of(kernel) * 6 * single.shape[1] <= target.multiprocessor.registers
 
 
 @pytest.mark.parametrize("width", [128, 151, 8192, 8320])
