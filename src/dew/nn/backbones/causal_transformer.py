@@ -1713,8 +1713,8 @@ class CausalTransformer(LinearProducts):
             variables = {}
             for collection, tree in collections.items():
                 places = banks.locations(tree, f'layers_{index}', *views, banked=True)
-                found = [jax.tree.map(lambda leaf, n=len(rows): jax.ShapeDtypeStruct(
-                    leaf.shape[n:], leaf.dtype), subtree) for _, rows, subtree in places]
+                found = [jax.tree.map(lambda leaf, rows=rows: jax.ShapeDtypeStruct(
+                    leaf.shape[len(rows):], leaf.dtype), subtree) for _, rows, subtree in places]
                 if found:
                     variables[collection] = functools.reduce(merge, found)
             return variables
