@@ -169,7 +169,8 @@ class NoGroups:
     """A product of no groups (row 14112: a bank of no experts on a GH200), `product(rows, bank, sizes)`:
     `rows` rows `depth` deep (a batch of two of them and of their sizes where `batched`) by a bank of none
     128 wide, in `dtype` (Python floats' weak float32 where `weak`), made inside x64 where `wide`, placed as
-    `placement` names. Read each of its `ways`, every leaf is +0s and the value `dtype`'s, weak where `weak`,
+    `placement` names, a row of NaN and infinities among the rows where `extremes`. Read each of its `ways`,
+    every leaf is +0s, the value `out` (`dtype` where None) and a gradient its operand's, weak where `weak`,
     on the devices a product of its operands takes; compiled for an H100 where `compiled`."""
 
     product: Callable
@@ -182,6 +183,8 @@ class NoGroups:
     wide: bool = False
     placement: str | None = None
     compiled: bool = False
+    extremes: bool = False
+    out: object = None
 
     def operands(self) -> tuple:
         batch = (2,) if self.batched else ()
@@ -189,8 +192,10 @@ class NoGroups:
         with jax.enable_x64(new_val=True) if self.wide else contextlib.nullcontext():
             if self.weak:
                 return jnp.full(shapes[0], 1.0), jnp.full(shapes[1], 1.0), jnp.full(shapes[2], 0)
-            return (jnp.ones(shapes[0], self.dtype), jnp.ones(shapes[1], self.dtype),
-                    jnp.zeros(shapes[2], jnp.int32))
+            rows = jnp.ones(shapes[0], self.dtype)
+            if self.extremes:  # the +0s no row is read for: NaN and infinities would show in a sum of them
+                rows = rows.at[0, :3].set(jnp.asarray([jnp.nan, jnp.inf, -jnp.inf], self.dtype))
+            return rows, jnp.ones(shapes[1], self.dtype), jnp.zeros(shapes[2], jnp.int32)
 
 
 PLACEMENTS = {"split": "a two-device explicit mesh, the bank split by its width",
@@ -219,8 +224,9 @@ def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
 
 
 def _read(case: NoGroups, way: str, rows, bank, sizes) -> tuple:
-    """`case`'s value and derivatives read `way`: called (none), within a jit, its JVP along ones (unjitted
-    too), mapped over a batch of two (the batch the derivative), its jitted VJP of ones, inside x64."""
+    """`case`'s value and derivatives read `way`: called (none), within a jit (the bank its argument, or
+    closed over: a concrete placed constant), its JVP along ones (unjitted too), mapped over a batch of two
+    (the batch the derivative), its jitted VJP of ones, inside x64."""
     def product(rows, bank):
         return case.product(rows, bank, sizes)
 
@@ -229,6 +235,8 @@ def _read(case: NoGroups, way: str, rows, bank, sizes) -> tuple:
             return product(rows, bank), ()
     if way == "jit":
         return jax.jit(product)(rows, bank), ()
+    if way == "jit closed":
+        return jax.jit(lambda rows: product(rows, bank))(rows), ()
     if way.startswith("jvp"):
         with jax.disable_jit(way == "jvp unjitted"):
             return jax.jvp(product, (rows, bank), (jnp.ones_like(rows), jnp.ones_like(bank)))
@@ -243,17 +251,20 @@ def _read(case: NoGroups, way: str, rows, bank, sizes) -> tuple:
 
 SPLIT_WAYS = ("call", "jvp", "jvp unjitted", "vmap")
 NO_GROUPS = {
-    "gemm's reverse pass, compiled": NoGroups(_gemm, rows=0, depth=512, ways=("vjp",), compiled=True),
+    "gemm's reverse pass, compiled": NoGroups(_gemm, jnp.bfloat16, rows=0, depth=512, ways=("vjp",),
+                                              compiled=True, out=jnp.float32),
     "batched, compiled": NoGroups(_batched, batched=True, ways=("jit",), compiled=True),
     "float64 outside x64": NoGroups(_accumulated, jnp.float64, wide=True),
     "weak, inside x64 too": NoGroups(_accumulated, weak=True, ways=("call", "x64")),
     **{f"eager {name}": NoGroups(xla_products.placed_ragged_dot, dtype)
        for name, dtype in (("bf16", jnp.bfloat16), ("f16", jnp.float16), ("bool", jnp.bool_))},
-    **{f"eager {placement}": NoGroups(xla_products.placed_ragged_dot, ways=SPLIT_WAYS, placement=placement)
-       for placement in ("split", "committed")},
+    "eager split": NoGroups(xla_products.placed_ragged_dot, ways=SPLIT_WAYS, placement="split",
+                            extremes=True),
+    "eager committed": NoGroups(xla_products.placed_ragged_dot, ways=SPLIT_WAYS, placement="committed"),
     "eager weak split": NoGroups(xla_products.placed_ragged_dot, weak=True, placement="split"),
     "eager automatic": NoGroups(xla_products.placed_ragged_dot, placement="automatic"),
-    "jitted split": NoGroups(xla_products.placed_ragged_dot, ways=("jit",), placement="split"),
+    "jitted split": NoGroups(xla_products.placed_ragged_dot, ways=("jit closed",), placement="split",
+                             extremes=True),
     "jitted beside an automatic axis": NoGroups(xla_products.xla_ragged_dot, ways=("jit",),
                                                 placement="beside an automatic axis"),
 }
@@ -278,11 +289,16 @@ def test_a_product_of_no_groups_is_its_typed_placed_zeros(name):
         case.placement, case.operands())
     for way in case.ways:
         # Eager, its operands' placement alone; jitted, within their mesh.
-        meshed = jax.set_mesh(mesh) if mesh is not None and way == "jit" else contextlib.nullcontext()
+        jitted = mesh is not None and way.startswith("jit")
+        meshed = jax.set_mesh(mesh) if jitted else contextlib.nullcontext()
         with jax_config.allow_f16_reductions(new_val=False), meshed:
             value, derivative = _read(case, way, *operands)
         batch = (2,) if case.batched else ()
-        assert value.shape == (*batch, case.rows, 128) and value.dtype == case.dtype, (way, value)
+        assert value.shape == (*batch, case.rows, 128), (way, value)
+        assert value.dtype == (case.out or case.dtype), (way, value)
+        if way == "vjp":
+            assert [(each.shape, each.dtype) for each in derivative] == [
+                (each.shape, each.dtype) for each in operands[:2]], way
         assert value.weak_type == case.weak and (not case.weak or (value + jnp.ones(
             value.shape, jnp.bfloat16)).dtype == jnp.bfloat16), way
         for each in (value, *jax.tree.leaves(derivative)):
