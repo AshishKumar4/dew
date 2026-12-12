@@ -686,7 +686,8 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
         # One group: the recipe's own NVFP4 product over the tokens, its tensor scales applied once after
         # the sums as the forward's and the input gradient's are; the cotangent's rows past the group zeroed
         # (whole scale blocks under its given tensor scale), the group's codes and scales the grouped path's.
-        kept = jnp.where((jnp.arange(cotangent.shape[0]) < sizes[0])[:, None], cotangent, 0)
+        routed = jnp.arange(cotangent.shape[0], dtype=sizes.dtype) < sizes[0]
+        kept = jnp.where(routed[:, None], cotangent, 0)
         tokens = NvFp4Block.quantized(kept[None], pulled.scale, transpose=True)
         d_w = nvfp4_block_product(NvFp4Block.quantized(x, x_scale, transpose=True), tokens,
                                   jnp.asarray([x.shape[1] // SCALE_DEPTH], jnp.int32), out_dtype=w.dtype,
