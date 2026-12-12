@@ -26,6 +26,7 @@ from dew.data.sources.base import (
     View,
     _indexed_manifest,
     _uncounted,
+    records_of,
     stated,
 )
 from dew.data.sources.codec import content_fingerprint
@@ -367,7 +368,7 @@ class SelectedGeneration(View[Source]):
         inner = self.selections[::-1]
         hashed = any(isinstance(selection, HashPart) for selection in inner)
         if self.placing != "streamed":
-            records = self.source.records(self.placing)
+            records = records_of(self.source, self.placing)
             inputs: Iterator[tuple[RowId, Batch | bytes | None]] = (
                 (index, records[index] if hashed else None) for index in range(len(records)))
         elif hashed:

@@ -4,7 +4,6 @@ run steps on (`native`), and the loader a run reads it through (`native_loader`)
 from __future__ import annotations
 
 import json
-
 from collections.abc import Iterator, Mapping
 
 import grain.python as pygrain
