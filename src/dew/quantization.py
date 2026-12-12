@@ -89,14 +89,7 @@ from dew.nn.derivatives import contracted, straight_through, surrogate, with_tan
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import (
-    EXACT_FLOAT32,
-    at_least_fp32,
-    correctly_rounded_divide,
-    float32_einsum,
-    twice_scaled,
-    uncontracted,
-)
+from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, float32_einsum, twice_scaled, uncontracted
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row
@@ -1043,24 +1036,20 @@ def fp8_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     tensor_quant.py:_fp8_eager widens before scaling and returns the input
     dtype. The reference reconstructs amax from the file's amax/448,
     computes 448/amax and its reciprocal in fp32, casts directly to E4M3
-    RN, and dequantizes by that reciprocal. Keeping both divisions holds
-    the scale's last bits to the author's fake quantizer. Backward is Dew's STE.
+    RN, and dequantizes by that reciprocal. Both divisions follow the run's
+    arithmetic, native by default and correctly rounded with accurate forms.
     """
+    from dew.algebra.scaled import divided
+
     qwix = _qwix()
-    # In float32 at least, x's own width where wider (a float64 truth's): each value the format defines (the
-    # scale's arithmetic over the stored float32 scale, the dequantized product) declared float32 by a
-    # cast pair, the reference's own float32 result bit for bit (one sum, product or quotient of float32
-    # values rounds once to float32 from float64 as it does in float32); a no-op at float32.
+    # A float64 reference still rounds the stored scale and dequantized product to float32.
     wide = jnp.promote_types(x.dtype, jnp.float32)
 
     def declared(value):
         return value.astype(jnp.float32).astype(wide)
 
     def reciprocal(value):
-        # Correctly rounded in float32 on every backend (`correctly_rounded_divide`); a wider division
-        # declared float32 rounds alike.
-        return (correctly_rounded_divide(jnp.float32(1), value) if wide == jnp.float32
-                else declared(jnp.asarray(1, wide) / value))
+        return declared(divided(jnp.asarray(1, wide), value))
 
     values = jax.lax.stop_gradient(x).astype(wide)
     amax = declared(jnp.asarray(spec.scale, jnp.float32).astype(wide) * E4M3_MAX)
@@ -1096,85 +1085,44 @@ def _cast(qwix: ModuleType, quotients: jax.Array, qtype: jax.typing.DTypeLike):
 
 
 def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
-    """CT 0.17.1's local input QDQ with Qwix's E2M1 QArray representation.
+    """Quantize 16-channel groups with their checkpoint scales and an identity gradient.
 
-    A local amax/6 is computed in the input dtype, multiplied by the stored
-    fp32 inverse global scale, and rounded to E4M3 only when declared. CT
-    replaces zero scales by that scale dtype's eps, divides by the global
-    scale in fp32, then QDQs the fp32 quotient and returns the input dtype.
-    Qwix's automatic NVFP4 calibration has no checkpoint global scale and
-    always rounds local scales; quantize_with_scale_zero_point takes CT's
-    effective scales instead. The original Dense/dot retains its precision
-    policy. RedHatAI/Qwen3-32B-NVFP4 declares unrounded local scales;
-    sakamakismile/Qwen3.8-27B-MTP-NVFP4 at a0b936f0bbcb362c38d39840602c8d7b2476a9fc
-    declares torch.float8_e4m3fn scales.
-
-    CT 0.17.1's bare fake_quantize runs under torch.no_grad, so its input
-    QDQ detaches the input and torch fine-tuning passes no gradient through
-    it unless another QAT wrapper (such as llm-compressor's) supplies one.
-    Dew deliberately uses the identity's straight-through gradient; the
-    reference parity claim here covers the forward, not that backward.
+    ModelOpt uses a reciprocal multiply and always rounds the block scale to E4M3
+    (fp4_kernel_hopper.py:76–99). Compressed-tensors 0.17.1 divides directly, rounds
+    the local scale to the input dtype before global scaling and optionally stores
+    the result in E4M3. The order matters at E2M1 midpoints.
     """
+    from dew.algebra.scaled import divided
     from dew.nn.precision import rounded_operand
 
     qwix = _qwix()
     if x.shape[-1] % 16:
         raise ValueError(f"NVFP4 input width must be divisible by 16, got {x.shape}")
     values = jax.lax.stop_gradient(x)
-    groups = values.reshape(*x.shape[:-1], -1, 16)
-    if spec.format == 'modelopt':
-        return _modelopt_input_qdq(x, spec, qwix)
-    largest = jnp.max(jnp.abs(groups), -1)
-    divisor = jnp.full(largest.shape, E2M1_MAX, jnp.float32)
-    # CT's local division must round before global scaling, including its bf16 cast.
-    scale = jnp.asarray(
-        rounded_operand(correctly_rounded_divide(largest.astype(jnp.float32), divisor), x.dtype), jnp.float32)
-    overall = jnp.full(scale.shape, spec.scale, jnp.float32)
-    scale = scale * overall
-    if spec.e4m3_scale:
-        scale = fp8_codes(scale)
-    eps = jnp.finfo(jnp.float8_e4m3fn if spec.e4m3_scale else jnp.float32).eps
-    scale = jnp.where(scale == 0, jnp.asarray(eps, jnp.float32), scale)
-    scale = correctly_rounded_divide(scale, overall)
+    modelopt = spec.format == 'modelopt'
+    groups = (values.astype(jnp.float32) if modelopt else values).reshape(*x.shape[:-1], -1, 16)
+    largest = jnp.max(jnp.abs(groups), -1).astype(jnp.float32)
+    if modelopt:
+        # A zero global scale puts every block below the small-scale guard.
+        global_scale = jnp.where(spec.scale > 0, spec.scale, 1e-12).astype(jnp.float32)
+        normalized = largest * divided(jnp.float32(1), jnp.float32(E2M1_MAX) * global_scale)
+        scale = fp8_codes(jnp.minimum(normalized, E4M3_MAX)) * global_scale
+        scale = jnp.where(scale >= 1e-5, scale, 1)
+    else:
+        local = rounded_operand(divided(largest, jnp.float32(E2M1_MAX)), x.dtype)
+        overall = jnp.asarray(spec.scale, jnp.float32)
+        scale = local.astype(jnp.float32) * overall
+        if spec.e4m3_scale:
+            scale = fp8_codes(scale)
+        eps = jnp.finfo(jnp.float8_e4m3fn if spec.e4m3_scale else jnp.float32).eps
+        scale = divided(jnp.where(scale == 0, jnp.asarray(eps, jnp.float32), scale), overall)
     expanded = jnp.broadcast_to(scale[..., None], groups.shape).reshape(x.shape)
-    quotients = correctly_rounded_divide(values.astype(jnp.float32), expanded)
-    quantized = _cast(qwix, quotients, 'nvfp4').replace(scale=expanded)
-    rounded = qwix.dequantize(quantized)
-    # CT adds its symmetric zero point before casting, so exact -0 is +0.
-    rounded = jnp.where(values == 0, jnp.zeros_like(rounded), rounded)
-    return straight_through(x, rounded)
-
-
-def _modelopt_input_qdq(x: jax.Array, spec: InputQuantizer, qwix: ModuleType) -> jax.Array:
-    """ModelOpt's direct-RN E4M3 scale rule, with Qwix's E2M1 representation.
-
-    fp4_kernel_hopper.py:76-99 widens before amax, rounds amax/(6*g) to
-    E4M3, multiplies by stored g, and replaces an effective scale below
-    1e-5 by 1. NVFP4QTensor's torch scale cast and TensorRT-LLM's
-    quantization.cuh:501 use direct RN E4M3. The reference corrects the
-    sm89 Triton backend's fp16 truncation before that cast and attributes
-    its differences against the uncorrected kernel separately.
-    Its div.full.f32 implements a reciprocal multiply: an input
-    0.044189453125 over 0.0589192733168602 becomes 0.75, which rounds to
-    1, while IEEE divide gives 0.74999994 and rounds to 0.5. The compiled
-    negative-zero FMA yields +0 for a zero code. The 32 pinned real q_proj
-    rows and the author's exporter fixture hold this order bit for bit.
-    """
-    values = jax.lax.stop_gradient(x).astype(jnp.float32)
-    groups = values.reshape(*x.shape[:-1], -1, 16)
-    largest = jnp.max(jnp.abs(groups), -1)
-    # At g=0 every effective scale falls below the 1e-5 guard and becomes 1;
-    # a tiny positive stand-in keeps that result while avoiding 0/0 NaNs.
-    global_scale = jnp.where(spec.scale > 0, spec.scale, 1e-12).astype(jnp.float32)
-    denominator = jnp.full(largest.shape, E2M1_MAX, jnp.float32) * global_scale
-    normalized = largest * correctly_rounded_divide(jnp.ones_like(largest), denominator)
-    saturated = jnp.minimum(normalized, E4M3_MAX)
-    scales = fp8_codes(saturated) * global_scale
-    scales = jnp.where(scales >= 1e-5, scales, 1)
-    spread = jnp.broadcast_to(scales[..., None], groups.shape).reshape(x.shape)
-    quotients = values * correctly_rounded_divide(jnp.ones_like(values), spread)
-    rounded = qwix.dequantize(_cast(qwix, quotients, 'nvfp4').replace(scale=spread))
-    return straight_through(x, jnp.where(rounded == 0, jnp.zeros_like(rounded), rounded))
+    wide = values.astype(jnp.float32)
+    quotients = wide * divided(jnp.float32(1), expanded) if modelopt else divided(wide, expanded)
+    rounded = qwix.dequantize(_cast(qwix, quotients, 'nvfp4').replace(scale=expanded))
+    # ModelOpt's fused multiply-add clears every signed zero, CT adds zero to a zero input.
+    zero = (rounded if modelopt else values) == 0
+    return straight_through(x, jnp.where(zero, jnp.zeros_like(rounded), rounded))
 
 
 @dataclasses.dataclass(frozen=True)

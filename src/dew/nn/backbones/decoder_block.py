@@ -1187,6 +1187,10 @@ class DecoderBlock(nn.Module):
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
         # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at.
         retained = () if self.remat is None or decode else (*self.remat.save, *self.remat.offload)
+        # Ordinary training already saves the down projection's input. Its producer
+        # can return that product directly instead of launching a separate activation.
+        if self.remat is None and train and not decode and not self.is_initializing():
+            retained = (Residual.GATED_PRODUCT,)
         remat = (None if self.remat is None or self.remat.recompute or self.is_initializing() or decode
                  else self.remat)
         with (recomputing(recomputed_inside(self.remat), retained=retained, rematted=remat is not None),
