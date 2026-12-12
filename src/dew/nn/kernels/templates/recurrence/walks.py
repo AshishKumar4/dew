@@ -58,10 +58,14 @@ class Walk:
 def walk(rows: int, length: int, channels: int, lanes: int, most: int, family: mosaic.Family,
          interpret: bool) -> Walk:
     """The launches' facts for a call of `rows` rows of `length` tokens and `channels` channels, `lanes` a
-    program: its tokens as many as leave the fewest programs filling the device once (`conv.span`), at most
-    `most` (what a backward keeps of its turns), whole turns."""
+    program: its tokens as many as leave the fewest programs filling the device once (`conv.span`), each
+    multiprocessor holding as many as fit at a thread's most registers, as its launch compiles them
+    (`resources.thread_programs`), at most `most` (what a backward keeps of its turns), whole turns."""
+    from dew.nn.kernels.templates import resources
+
     target = generation.interpreted_target() if interpret else generation.gpu_target()
-    span = min(conv.span(length, rows, channels // lanes, target), most)
+    resident = resources.thread_programs(target, scan.THREADS, target.multiprocessor.thread_registers)
+    span = min(conv.span(length, rows, channels // lanes, target, resident), most)
     return Walk(rows, length, channels, whole(span, TURN), lanes, family, interpret)
 
 

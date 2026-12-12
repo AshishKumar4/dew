@@ -454,33 +454,34 @@ def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activ
 def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target: targets.GpuTarget, *,
              normed: bool) -> tuple[int, int, tuple | None, int]:
     """A backward program's plan, `(unrolled, staged, staging, resident)`: the most programs a multiprocessor
-    of `target` runs at once (`resident`: each thread's registers capped for that many,
-    `mosaic.compiler_params`) whose walk's turn holds a token within a thread's share of the register file
-    (`backward_unrolled`) and, where the family stages, whose stage tiles fit a program's share of its shared
-    memory (`resources.program_shared`, `_staging`); at that residency the widest turn and stage (`STAGES`)
-    that fit. A program is one warpgroup walking its tokens one after another, each token's loads and
-    products waiting on the last, a warp a scheduler: each further program's warps hide its issue
-    intervals (`cost.latency_bound`). One program, unstaged at the narrowest, where none fits."""
+    of `target` runs at once (`resident`, at most its warpgroups, `resources.resident_warpgroups`: each
+    thread's registers capped for that many, `mosaic.compiler_params`) whose walk's turn holds a token within
+    a thread's share of the register file (`backward_unrolled`, `resources.thread_share`) and whose scratch
+    fits a program's share of its shared memory (`resources.program_shared`): its stage tiles where the
+    family stages (`_staging`), its scan's exchange and a normalised piece's norm sums alike where it does
+    not; at that residency the widest turn and stage (`STAGES`) that fit. A program is one warpgroup walking
+    its tokens one after another, each token's loads and products waiting on the last, a warp a scheduler:
+    each further program's warps hide its issue intervals (`cost.latency_bound`). One program, unstaged at
+    the narrowest, where none fits."""
     from dew.nn.kernels.templates import resources
 
-    held = target.multiprocessor
     with generation.as_target(target):
         budget = targets.shared_budget(target)
-    for resident in range(held.resident_threads // scan.THREADS, 0, -1):
-        registers = min(held.thread_registers, held.registers // (scan.THREADS * resident)
-                        // held.register_step * held.register_step)
-        unrolled = backward_unrolled(lanes_, count, family, registers=registers, normed=normed)
-        if unrolled is None:
-            continue
-        if family.copy_extent is None:
-            return unrolled, STAGES[0], None, resident
-        with generation.as_target(target):
+        for resident in range(resources.resident_warpgroups(), 0, -1):
+            registers = resources.thread_share(scan.THREADS, resident)
+            unrolled = backward_unrolled(lanes_, count, family, registers=registers, normed=normed)
+            if unrolled is None:
+                continue
             shared = resources.program_shared(budget, resident)
-        for staged in STAGES:
-            staging = _staging(x, dy_dtype, count, lanes_, family, normed=normed, staged=staged,
-                               budget=shared)
-            if staging is not None:
-                return unrolled, staged, staging, resident
+            for staged in STAGES:
+                if family.copy_extent is None:
+                    if _shared_bytes(None, normed, family, staged) <= shared:
+                        return unrolled, staged, None, resident
+                    continue
+                staging = _staging(x, dy_dtype, count, lanes_, family, normed=normed, staged=staged,
+                                   budget=shared)
+                if staging is not None:
+                    return unrolled, staged, staging, resident
     return 1, STAGES[-1], None, 1
 
 
