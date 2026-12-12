@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 import numpy as np
+import orbax.checkpoint as ocp
+from etils import epath
 
 from dew import _position
 from dew._coordination import agreed, agreed_same, from_every_process, pool_size
@@ -42,32 +44,55 @@ class Selected:
     step: int | None
     local: int | None
     custom: Mapping[str, object]
+    legacy_commit: int | None = None
 
     @classmethod
-    def of(cls, checkpoints: Checkpoints) -> Selected:
-        """Choose once, before building the model or reading the data cursor."""
+    def of(cls, checkpoints: Checkpoints, prepared: Selected | None = None) -> Selected:
+        """Choose a resume at build time. On reopen read the same step and tier from storage before
+        touching the run record or the data, even if a newer step exists beside it."""
+        from dew.checkpoints import _step_custom
         from dew.checkpoints._payloads import RESUME
 
-        local = checkpoints._local_latest()
-
-        def newest() -> int | None:
-            return checkpoints._newest(RESUME, local)
-
-        # A configuration may ask before JAX opens a backend. A lone reader needs no pool rounds.
         alone = pool_size() == 1
-        step = newest() if alone else agreed_same("resume checkpoint", newest)
-        if step is None:
-            return cls(None, local, {})
+        local = checkpoints._local_latest() if prepared is None or prepared.step == prepared.local else None
+        if prepared is None or prepared.step is None:
+            def newest() -> int | None:
+                return checkpoints._newest(RESUME, local)
 
-        def metadata(step: int = step) -> Mapping[str, object]:
-            if step == local:
-                return checkpoints._step_metadata(step, local=True).custom_metadata or {}
-            return checkpoints._custom(step)
+            step = newest() if alone else agreed_same("resume checkpoint", newest)
+            if prepared is not None and step is not None:
+                raise ValueError(f"a checkpoint appeared in {checkpoints.directory} after preparation")
+            if step is None:
+                return cls(None, local, {})
+        else:
+            step = prepared.step
+            if step == prepared.local and step != local:
+                raise ValueError(f"local checkpoint {step} is no longer available in {checkpoints.directory}")
 
-        custom = metadata() if alone else agreed("resume metadata", metadata)
-        if not alone and step != local:
-            agreed_same("checkpoint generation", lambda: custom.get("save"))
-        return cls(step, local, custom)
+        def metadata(step: int = step) -> Selected:
+            custom = (checkpoints._step_metadata(step, local=True).custom_metadata
+                      if local == step else _step_custom(checkpoints.path(step)))
+            if custom is None:
+                raise ValueError(f"checkpoint {step} in {checkpoints.directory} is no longer available")
+            identity = custom.get("save")
+            changed = prepared is not None and prepared.custom.get("save") != identity
+            # Before save IDs, each local writer committed separately. Each surviving holder must
+            # still have its own commit. A missing rank takes only a surviving holder's shards.
+            stamp = None
+            if identity is None and not checkpoints._lost(step):
+                path = (epath.Path(checkpoints.local_path) / str(step) if step == local
+                        else epath.Path(checkpoints.path(step)))
+                stamp = ocp.metadata.get_step_metadata(path).commit_timestamp_nsecs
+                if prepared is not None and (stamp is None or stamp != prepared.legacy_commit):
+                    changed = True
+            if changed:
+                raise ValueError(f"checkpoint {step} in {checkpoints.directory} was replaced during resume")
+            return cls(step, local, custom, stamp)
+
+        selected = metadata() if alone else agreed("resume metadata", metadata)
+        if not alone:
+            agreed_same("checkpoint generation", lambda: selected.custom.get("save"))
+        return selected
 
 
 @contextlib.contextmanager
@@ -88,21 +113,15 @@ def selecting(checkpoints: Checkpoints | None, prepared: Selected | None = None
 
 
 def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:
-    """What `step` of `checkpoints` was saved with under `key` among its custom metadata, None where it
-    holds none: the local step's as its process holds it, a committed one's from the persistent directory.
-    Read by a resume of an earlier run's marks (`dew.config.earlier.TYPED_OPTIMIZER`), no public API's."""
+    """The marker stored under `key` on the step a resume selected, including a local copy."""
     return json_value(checkpoints._custom_of(step).get(key), key)
 
 
 def step_record(deltas: Mapping[str, list[str]], control: dict | None, rung: JSON, artifact: JSON,
                 training: JSON, boxed: Mapping[tuple[str, ...], LogicalAxes] | None,
                 tree: Mapping[str, object] | None = None) -> dict:
-    """What a persistent and a local save both record of a step: the leaves of each average it stores as
-    their differences from their weights, by the average's name, its control state, its rung, its inference
-    artifact, what its objective's loss computes (`training`, `Objective.training_record`), its boxed axes,
-    the implementation of each key its `tree` holds (`key_record`), and, where it holds a data position,
-    the code and machine that wrote it (`running_environment`), which the position itself holds none of
-    (row 5862)."""
+    """Metadata shared by both tiers. The control snapshot belongs to this exact update. Record the
+    writer's environment when the step carries a cursor, so data resume can explain a mismatch."""
     from dew.data.plan import running_environment
 
     held = tree is not None and "position" in tree
@@ -113,10 +132,7 @@ def step_record(deltas: Mapping[str, list[str]], control: dict | None, rung: JSO
 
 
 def key_record(tree: Mapping[str, object] | None) -> dict[str, str]:
-    """Each key's implementation among `tree`'s arrays, by its dtype's name (`key<rbg>`: "rbg"), which a
-    restore types the key's stored data by (`dew.checkpoints._keyed`), as Orbax's array metadata store
-    would, which the handler Dew saves with keeps none of (`dew.checkpoints._types`). An implementation
-    JAX names none of, which no name restores, is left out."""
+    """Map PRNG key dtypes to their implementations for restores without Orbax's dtype store."""
     keys = (leaf for leaf in jax.tree.leaves(tree)
             if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key))
     impls = {key.dtype.name: jax.random.key_impl(key) for key in keys}
@@ -133,19 +149,9 @@ def counted_processes(count: int) -> str:
 
 
 def gather_positions(saved: bytes, share: DataPartition) -> dict:
-    """Gather every process's iterator position into the checkpoint's `position` table.
-
-    'rows' is a uint8 [process_count, longest] array with one row per
-    process, 'lengths' the unpadded length of each, and 'shares' the
-    `[index, count]` of the data share each process read. A process reports
-    the position it holds, and Orbax writes a host array from process 0
-    alone, so the rows are gathered onto every process before a save. The
-    rows differ in length, so their lengths are stored with them.
-
-    There is one row per process whatever kind the position is. A global
-    position is the same bytes on every process, and gathering it lets
-    `read_position` check that the rows agree before another partition reads it.
-    """
+    """Gather a position table on every rank. Each row is a padded byte string with its unpadded
+    length and the data shard it read. For a global cursor, read_position checks the rows agree
+    before a different partition uses them."""
     told = from_every_process([saved.hex(), share.index, share.count])
     every = [bytes.fromhex(hexed) for hexed, _, _ in told]
     # The integer width a jax array of int64 takes, as the table's always had.
