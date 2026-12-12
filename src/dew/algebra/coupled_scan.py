@@ -25,7 +25,7 @@ as the token walk's running state does, and a read of the entering pair (`_read`
 after; each result the float computation's where it is its own (`_landed`). The solve is one forward
 substitution in scaled arithmetic (`_substituted`), its system's weights and sides never landed, its step's
 (`Derived.step`'s `kept`), which the outputs read again. The chunk's adjoint is its token walk's (`replay`),
-differentiated, as the single state's is, its faint decays never landed alone (`_decayed`). A packed
+differentiated, as the single state's is, its faint decays in normal factors as its walk's. A packed
 document's first token (`Scan.reset`) enters a zero pair: its decays and its correction zero, the walk's
 pair selected to zero.
 
@@ -58,12 +58,14 @@ from dew.algebra.scan import (
     _one_token,
     _read as _read_token,
     _replay_tokens,
+    _scaled,
     _scan_forms,
+    _token_factors,
     _walked_tokens,
     token_terms,
 )
 from dew.nn.float_bits import exact_power2
-from dew.nn.precision import at_least_fp32, power2
+from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import varying_like
 
 
@@ -156,33 +158,6 @@ def _at_token(declaration, names: Sequence[str], parts: linear_scan.Coupled, tok
     first, second, lam, b, u, c, q, r, cut = _chunk_parts(declaration, names, parts, token)
     alpha, mu = (jnp.where(cut, 0.0, _exp(parts.base2, x)) for x in (first, second))
     return alpha, mu, lam, b, u, c, q, r
-
-
-def _decayed(state, exponent, base2: bool, cut) -> tuple:
-    """`exp(exponent) state` (`2^exponent` where `base2`) as a factor and a term, `factor state + term`,
-    zero where `cut`: the scan's own decay (`scan._exp`) the factor where it is a normal float, the token
-    walk's rounding, its expression the walk's; beneath float32's least normal the factor zero and the term
-    the remainder's exponential times the state scaled by the base-2 exponent's nearest integer power of
-    two first (`precision.power2`), so the product and its derivative in the exponent stay what the decay of
-    a large state leaves (exp(-120) over 2^100, ReviewMomentum1454), as the chunk's forms keep them
-    (`_exponential`), never the decay landed alone, nor a cotangent scaled beneath the least normal before
-    the state it meets (power2's pullback scales its cotangent first)."""
-    decay = _exp(base2, exponent)
-    # A faint decay's exponent above the least any finite state outlives (beneath it, an exact zero's -inf
-    # or float32's least, the decay of the largest state underflows, read as none): neither arm reads -inf
-    # less its own nearest integer, NaN, nor differentiates through it (ReviewMomentum1454).
-    limits = np.finfo(decay.dtype)
-    outlived = -(limits.maxexp - limits.minexp + limits.nmant + 2) * (1.0 if base2 else math.log(2.0))
-    faint = (jnp.abs(decay) < limits.tiny) & (exponent > outlived) & ~cut
-    exponent = jnp.where(faint, exponent, 0.0)
-    if base2:
-        high, low = exponent, jnp.zeros_like(exponent)
-    else:
-        high, low = scaled.base2(exponent)
-    whole = lax.stop_gradient(jnp.round(high))
-    fraction = (high - whole) + low
-    split = jnp.exp(fraction * np.asarray(math.log(2), fraction.dtype)) * power2(state, whole)
-    return jnp.where(cut | faint, 0.0, decay), jnp.where(faint, split, 0.0)
 
 
 def _bounds(declaration, names: Sequence[str], tokens, parts: linear_scan.Coupled) -> tuple[int, int]:
@@ -613,9 +588,9 @@ def _mapped(chunk: Chunked, state, w, issue=None):
 
 
 def _replayed(declaration, names: Sequence[str], parts: linear_scan.Coupled, chunk: Mapping, pair) -> tuple:
-    """`chunk` walked token by token from the pair entering it (`_chunk_parts`' parts, each decay applied
-    unlanded, `_decayed`): `(outputs, pair)`, each token's output and the pair leaving the chunk, a reset
-    token's entering pair selected to zero."""
+    """`chunk` walked token by token from the pair entering it (`_chunk_parts`' parts, each decay applied in
+    normal factors, `scan._token_factors`): `(outputs, pair)`, each token's output and the pair leaving the
+    chunk, a reset token's entering pair selected to zero."""
     along, _ = _replay_tokens(*_walked_tokens(declaration, chunk))
 
     def token(carried, step):
@@ -625,10 +600,12 @@ def _replayed(declaration, names: Sequence[str], parts: linear_scan.Coupled, chu
         if declaration.reset is not None:
             first, second = (jnp.where(step[declaration.reset], 0.0, x) for x in (first, second))
         w = u + jnp.sum(c[:, None] * first, axis=0)
-        mu, faint_second = _decayed(second, second_exponent, parts.base2, cut)
-        alpha, faint_first = _decayed(first, first_exponent, parts.base2, cut)
-        second = mu * second + b[:, None] * w[None, :] + faint_second
-        first = alpha * first + lam * second + faint_first
+        # Each decay as the single state's walk applies it: normal factors in turn, so a decay past float32's
+        # least normal keeps a large state's decayed value (scan._Split); a cut token's decays are one.
+        mu, alpha = (_token_factors(jnp.where(cut, 0.0, x), parts.base2) for x in (second_exponent,
+                                                                                   first_exponent))
+        second = _scaled(second, mu) + b[:, None] * w[None, :]
+        first = _scaled(first, alpha) + lam * second
         read = _read_token(first, q, values_read=False, scale=parts.reader_scale, row_sum=True)
         return (first, second), read + r
 

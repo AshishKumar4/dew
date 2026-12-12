@@ -45,7 +45,6 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.interpreters import ad
 
 from dew.algebra import scaled
 from dew.algebra.ratios import Ratio, _ratio_sum, ratio
@@ -291,7 +290,7 @@ def _merged_state_value(outputs, totals, anchors, *, units: Units, axis: int):
     """Finished states' merged output, total and the anchor the total is landed at (`merged_state`), a chunk
     of the states at a time (`merged_state_chunked`, its loads `_arrays`'s): `merged_output`'s and
     `merged_total`'s values bit for bit, its operands laid as `merged_state` binds them. Its derivative its
-    parts' (`_merged_state_parts`, `_merged_state_jvp`)."""
+    parts' (`_merged_state_parts`)."""
     # The totals first: a chunk's slots laid as they are (`_arrays`).
     load, chunks = _arrays([totals, anchors, outputs], axis)
 
@@ -379,7 +378,7 @@ def merged_state_chunked(load, chunks: int, units: Units, axis: int):
 def _merged_state_parts(outputs, totals, anchors, *, units: Units, axis: int):
     """Finished states' merged output, total and the anchor the total is landed at (`merged_state`) as its
     parts compute them, `merged_output`'s and `merged_total`'s primitives, whose derivative rules its own
-    reads (`_merged_state_jvp`); its value (`_merged_state_value`) theirs bit for bit."""
+    reads (`scaled.primitive`'s `parts`); its value (`_merged_state_value`) theirs bit for bit."""
     total, anchor = merged_total(totals, anchors, units, axis)
     return merged_output(outputs, totals, anchors, units, axis), total, anchor
 
@@ -393,32 +392,13 @@ def _merged_state_abstract(outputs, totals, anchors, *, units: Units, axis: int)
     return scaled.varying(_without_axis(outputs, axis), outputs, totals, anchors), total, total
 
 
-def _merged_state_jvp(primals, tangents, *, units: Units, axis: int):
-    """`merged_state_p`'s derivative, its parts' (`_merged_state_parts`: `merged_output`'s and
-    `merged_total`'s primitives'), along the operands that move alone: one whose tangent is a symbolic zero
-    is held, never moved by an instantiated zero, as the separate primitives hold it (`_ratio_jvp` reads a
-    zero tangent as no term: a zero-mass state's term, 0 times a factor past the format, kept out at every
-    order); the anchor's derivative none."""
-    moving = [index for index, tangent in enumerate(tangents) if type(tangent) is not ad.Zero]
-
-    def value(*moved):
-        operands = list(primals)
-        for index, operand in zip(moving, moved, strict=True):
-            operands[index] = operand
-        return _merged_state_parts(*operands, units=units, axis=axis)
-
-    values, moved = jax.jvp(value, tuple(primals[index] for index in moving),
-                            tuple(tangents[index] for index in moving))
-    # The landed anchor moves with no operand (`merged_total`).
-    return values, [*moved[:2], ad.Zero(jax.typeof(values[2]).to_tangent_aval())]
-
-
 merged_state_p = scaled.primitive("convex_merged_state", _merged_state_value, _merged_state_abstract,
-                                  scaled.along_axis(lambda: merged_state_p), several=True)
+                                  scaled.along_axis(lambda: merged_state_p), several=True,
+                                  parts=_merged_state_parts, still=(2,))
 """Finished states' merged output, total and its landed anchor (`merged_state`), one operation: lowered as
 its value is on every platform but where a template registers its own kernel of that value (a GPU's merge,
-one launch for the three), its derivative its value's primitives' (`_merged_state_jvp`)."""
-ad.primitive_jvps[merged_state_p] = _merged_state_jvp
+one launch for the three), its derivative its parts' (`scaled.primitive`'s), the landed anchor moving with no
+operand (`merged_total`)."""
 
 
 def merged_state(outputs: jax.Array, totals: jax.Array, anchors: jax.Array, units: Units,
