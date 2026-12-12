@@ -282,13 +282,13 @@ def _warpgroup_lowers(epilogue, reverse: bool) -> bool:
     marked span's, which lowers as its body (`templates.hooks.lowers`' reading). Where not, the launch's whole
     tiles take Triton's masked launch too (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted
     it by (an ELU's `expm1`, which Triton lowers and Mosaic GPU does not). The activation's own function is
-    traced, not the bound hook, whose derivative the reverse launch's trace is already inside."""
+    traced, its derivative forward as the reverse launch takes it (`_reverse_terms`)."""
     if epilogue is None:
         return True
     logical = epilogue.source
     shaped = jax.ShapeDtypeStruct(logical.shape, jnp.float32)
-    closed = (jax.make_jaxpr(lambda y, dy: jax.vjp(logical.function, y)[1](dy))(shaped, shaped) if reverse
-              else _traced(logical.function, logical.shape))
+    closed = (jax.make_jaxpr(lambda y: jax.jvp(logical.function, (y,), (jnp.ones_like(y),)))(shaped)
+              if reverse else _traced(logical.function, logical.shape))
     rules = launches.mosaic_gpu_rules()
     return all(equation.primitive in rules or equation.primitive is marked_call_p
                for equation in programs.equations(closed.jaxpr))
@@ -641,7 +641,9 @@ def _reverse_terms(x, dy, gate, mean_square, weight, mask, *, narrow, after_cast
         product = rms_weighted(x, multiplier[:, None], weight=weight[None, :] if weighted else None,
                                rounded=functools.partial(_round, dtype=narrow, interpret=interpret)
                                if after_cast and weighted else None, weight_first=weight_first)
-        dy = jax.vjp(epilogue, product)[1](dy)[0]
+        # Its derivative forward (an `elementwise` activation's slope at each entry, times the cotangent):
+        # a reverse launch traces inside its step's own backward pass, where a nested pullback does not.
+        dy = dy * jax.jvp(epilogue, (product,), (jnp.ones_like(product),))[1]
         # A lane past the row's width read zeros, at which an activation's derivative may be no number
         # (zero times an infinite slope): its cotangent is zero, so no reduction reads it.
         dy = jnp.where(mask, dy, 0.0)
