@@ -849,7 +849,7 @@ def test_triton_scaled_op_isolation_and_register_model():
             (jnp.float32, 64, template.Kept.NONE, False,
              attention_triton.Tiles(128, 32, 4, 2), attention_triton.Tiles(64, 16, 4, 2)),
             (jnp.float32, 128, template.Kept.NONE, True,
-             attention_triton.Tiles(32, 16, 4, 2), attention_triton.Tiles(32, 16, 8, 2)),
+             attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(32, 16, 4, 2)),
             (jnp.float32, 256, template.Kept.NONE, True,
              attention_triton.Tiles(16, 16, 4, 2), attention_triton.Tiles(16, 16, 8, 2)),
             (jnp.bfloat16, 128, template.Kept.SPLIT, False,
