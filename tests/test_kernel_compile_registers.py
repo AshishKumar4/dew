@@ -119,6 +119,21 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
     assert all(actual[key] == explicit[key] for key in ("registers", "spilled", "losses"))
     assert paths[-1] == kc.ptxas_of(native)
 
+    # A missing measurement or an assembly mode different from the executable's
+    # must still ask for the separate assembly. Neither can hide a real refusal.
+    modules = record["modules"]
+    binary, = kc._judged_binaries(record, modules, kc._Bound())
+    lost = dataclasses.replace(binary, notes=(assembled.AssemblerNote("C7512", "serialized"),))
+
+    def losses(value):
+        row, = kc._compiled_reports(modules, "sm90", native, binaries=[value]).values()
+        return row["losses"]
+
+    assert losses(lost) == ("C7512",)
+    assert not losses(dataclasses.replace(lost, spilled=None))
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
+    assert not losses(lost)
+
 
 @lowers("sm80")
 def test_compile_mosaic_kernels_reports_both_xla_uniquified_triton_cubins():
