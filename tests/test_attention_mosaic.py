@@ -147,7 +147,11 @@ def gated_step(attend, spans):
         hook = Hook(lambda o, s: gated(o, s, "sigmoid"), (Side(gate, template.Kind.OUTPUT),))
         return attend(q, k, v, spans, template.Hooks(output=hook))
 
-    return with_gradients(forward)
+    def run(*args):
+        with generation.chosen(attention_mainloop="mosaic"):
+            return with_gradients(forward)(*args)
+
+    return run
 
 
 @pytest.fixture(autouse=True)

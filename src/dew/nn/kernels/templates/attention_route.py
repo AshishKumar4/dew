@@ -437,27 +437,25 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
 def _by_range(backward: Callable, dout: jax.Array, dtype):
     """Split an fp32 hooked `dout` into up to two power-of-two scaled backward passes so narrow `dtype`
     launches neither overflow large entries nor flush smaller entries below `dtype`'s smallest normal."""
-    lift = _lift(dout, dtype, raise_small=False)
+    lift = jnp.maximum(_lift(dout, dtype), 0)
     scaled = shifted(dout, -lift)
     held = jnp.abs(scaled) >= jnp.finfo(dtype).smallest_normal
-    flushed = jnp.where(held, 0, dout)
     grads = _raised(backward(jnp.where(held, scaled, 0)), lift)
 
-    def rest(flushed):
-        lifted = _lift(flushed, dtype, raise_small=True)
-        return _raised(backward(shifted(flushed, -lifted)), lifted)
+    def rest():
+        flushed = jnp.where(held, 0, dout)
+        lifted = _lift(flushed, dtype)
+        tail = _raised(backward(shifted(flushed, -lifted)), lifted)
+        return jax.tree.map(jnp.add, grads, tail)
 
-    def none(flushed):
-        return jax.tree.map(lambda grad: jnp.zeros(grad.shape, grad.dtype), jax.eval_shape(rest, flushed))
-
-    return jax.tree.map(jnp.add, grads, jax.lax.cond(jnp.any(flushed != 0), rest, none, flushed))
+    return jax.lax.cond(jnp.any(~held & (dout != 0)), rest, lambda: grads)
 
 
-def _lift(dout: jax.Array, dtype, *, raise_small: bool) -> jax.Array:
+def _lift(dout: jax.Array, dtype) -> jax.Array:
     """Power-of-two exponent shifting `dout`'s max finite magnitude one binade below `dtype`'s max."""
     largest = jnp.max(jnp.where(jnp.isfinite(dout), jnp.abs(dout), 0), initial=0)
     power = jnp.where(largest > 0, binade_of(largest) + 2 - jnp.finfo(dtype).maxexp, 0)
-    return jax.lax.stop_gradient(power if raise_small else jnp.maximum(power, 0))
+    return jax.lax.stop_gradient(power)
 
 
 def _raised(grads, power: jax.Array):

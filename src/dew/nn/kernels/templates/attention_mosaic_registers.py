@@ -199,9 +199,12 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                               alone=parts == weight_parts == 1 and not (scaled or scaled_products)),
             narrow=tiles.narrow, lhs_swizzle=query_swizzle(family))
         carried = [] if kept else [sums]
-        if scoped and not residuals:
-            # The register-carried walk converts a chunk of its TMEM logits beside the sums.
-            # The natural exponential keeps its split operands live through the product residual.
+        # A raw fp32 store uses the accumulator layout directly. Its TMEM
+        # conversion is already in _scoped_phases. Narrowing or applying an
+        # output hook can keep an additional column chunk live beside the sums.
+        raw = (block_plan is not None and not block_plan.output_hook and not masked and not scaled
+               and block_plan.out_dtype is not None and jnp.dtype(block_plan.out_dtype) == jnp.float32)
+        if scoped and not residuals and not raw:
             chunk = (block_q, min(block_k, READ_BACK_COLUMNS), jnp.float32)
             phases.append([logits, logits, weights, chunk])
             if natural:
@@ -216,7 +219,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         epilogue = _epilogue_registers(family, carried, block_q, value_width, dtype, residuals=residuals,
                                        plan=block_plan, masked=masked)
         held_regs = (_held_registers(family, block_q, params, residuals=residuals,
-                                     natural=natural and (residuals or not scoped))
+                                     natural=natural and (residuals or not scoped or raw))
                      + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
                      + _runs_bounds(family, block_q, runs))
         walked = max(max(resources.live_registers(family, carried, *phases, *products), scored) + held_regs,
