@@ -565,8 +565,9 @@ def test_a_balanced_tails_partials_are_an_output_its_launch_writes_whole():
 
 
 def a_dense_products_exact_sums_survive_one_row_tile():
-    """Named Triton launch (a dense cell runs XLA's dot unnamed, `grouped_matmul.DECLARED`); one program
-    on the first grid axis, its id a constant: per-step IEEE adds, not a tensor core's truncating sums."""
+    """Named Triton launch (a dense cell runs XLA's dot unnamed, `grouped_matmul.DECLARED`), its one group
+    of rows the ragged kernel's (`grouped_triton.Gmm._fwd`): per-step IEEE adds, not a tensor core's
+    truncating sums."""
     draw = _dense_draw(64, 4096, 128)
 
     def dew(x, w):
