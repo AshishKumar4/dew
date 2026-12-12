@@ -351,17 +351,15 @@ def _heard(program: OuterProgram, lowered: jax.stages.Lowered, executable: jax.s
 
 
 def compiler_policy(explicit: Mapping | None = None) -> tuple:
-    """The settings JAX reads in get_compile_options, apart from a lowering's own options.
-    The two effort levels admit explicit overrides. Their defaults, like the defaults for
-    rematerialization, CPU flushing and AutoFDO, need no extra entry in an executable key."""
-    state = jax_config
-    return tuple((name, value) for name, value, default in (
-        ("optimization_level", state.optimization_level.value, "UNKNOWN"),
-        ("memory_fitting_level", state.memory_fitting_level.value, "O2"),
-        ("jax_compiler_enable_remat_pass", state.enable_remat_opt_pass.value, True),
-        ("jax_cpu_flush_subnormals", state.cpu_flush_subnormals.value, True),
-        ("jax_xla_profile_version", state.jax_xla_profile_version.value, 0),
+    """JAX's effective effort overrides and the settings it applies separately to build options.
+    Keep the default policy out of digests so existing default-policy artifacts remain readable."""
+    effort = tuple((name, value) for name, value, default in (
+        ("optimization_level", jax_config.optimization_level.value, "UNKNOWN"),
+        ("memory_fitting_level", jax_config.memory_fitting_level.value, "O2"),
     ) if value != default and (not explicit or name not in explicit))
+    settings = (jax_config.enable_remat_opt_pass.value, jax_config.cpu_flush_subnormals.value,
+                jax_config.jax_xla_profile_version.value)
+    return effort, () if settings == (True, True, 0) else settings
 
 
 @dataclasses.dataclass(frozen=True)

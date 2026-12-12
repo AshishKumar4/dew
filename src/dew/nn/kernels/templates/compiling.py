@@ -276,10 +276,32 @@ def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions 
     from dew.nn.kernels.options import compiler_policy
 
     values = overrides(lowered, options)
-    # JAX takes an explicit effort level over the ambient one. Other JAX controls are
-    # separate from XLA overrides. Keep the original encoding for the default policy.
-    values.update(compiler_policy(values))
-    return json.dumps(sorted((name, repr(value)) for name, value in values.items())) if values else ""
+    effort, settings = compiler_policy(values)
+    values.update(effort)
+    fields = sorted((name, repr(value)) for name, value in values.items())
+    if settings:
+        return json.dumps((fields, settings))
+    return json.dumps(fields) if fields else ""
+
+
+def _applied(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
+             ) -> jax.stages.CompilerOptions:
+    """Pass a mapping even for defaults. MeshComputation.compile(None) reuses the first
+    executable on the lowering itself. Its next cache keys on trace_context and explicit
+    options, but JAX leaves effort and rematerialization out of trace_context."""
+    from jax._src import compiler, config
+
+    from dew.nn.kernels.options import DISABLED_PASSES, compiler_policy
+
+    values = overrides(lowered, options)
+    effort, _ = compiler_policy(values)
+    applied = dict(options or {})
+    applied.update(effort)
+    if not config.enable_remat_opt_pass.value:
+        disabled = compiler.CompileOptions().executable_build_options.debug_options.xla_disable_hlo_passes
+        disabled = ",".join((disabled, values.get(DISABLED_PASSES, "")))
+        applied[DISABLED_PASSES] = compiler._add_disabled_hlo_pass(disabled, "rematerialization")
+    return applied
 
 
 def untuned(code: str, message: str) -> bool:
@@ -343,7 +365,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     def compile() -> jax.stages.Compiled:
         try:
             with _COMPILE_SLOTS.held(background=background), _IN_FLIGHT.compiling(lowered, compiled_with):
-                return lowered.compile(compiled_with)
+                return lowered.compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, str(error)):
                 raise Untuned(str(error), lowered) from error
