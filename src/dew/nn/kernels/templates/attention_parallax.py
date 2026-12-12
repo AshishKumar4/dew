@@ -1,8 +1,8 @@
 """Parallax attention (XLA-only): a softmax over `(q, k)` whose weights a second product scales,
-`p (1 + c - t)` (`t = r k2ᵀ`, `c = Σ p t`, `p` the softmax), giving `out = Σ p (1 + c - t) v`. Walked over key tiles as one
-softmax state and two accumulators, `O1 = Σ w v` and `O2 = Σ w t v` beside `d1 = Σ w` and `d2 = Σ w t`, and
-finished as `(O1 (1 + d2 / d1) - O2) / d1` (kernel-templates.md's row 54); differentiated through its dense
-meaning at every order past the first."""
+`p (1 + c - t)` (`t = r k2ᵀ`, `c = Σ p t`, `p` the softmax), giving `out = Σ p (1 + c - t) v`. Walked over key
+tiles as one softmax state and two accumulators, `O1 = Σ w v` and `O2 = Σ w t v` beside `d1 = Σ w` and
+`d2 = Σ w t`, and finished as `(O1 (1 + d2 / d1) - O2) / d1` (kernel-templates.md's row 54); its first-order
+reverse the walk's own pullback, every order past it its dense meaning's."""
 
 import jax
 import jax.numpy as jnp
@@ -112,7 +112,7 @@ def attend(query: jax.Array, second: jax.Array, key: jax.Array, second_key: jax.
     def backward(saved, operands, dout, live):
         del saved
         *primals, spans = operands
-        _, pull = jax.vjp(lambda *taken: primal(*taken, spans), *primals)
+        _, pull = jax.vjp(lambda q, r, k, k2, v: primal(q, r, k, k2, v, spans), *primals)
         grads = pull(dout.astype(primals[0].dtype))
         leaves = jax.tree.leaves((*(grad.astype(x.dtype) for grad, x in zip(grads, primals, strict=True)),
                                   zero_from_primal(spans)))
