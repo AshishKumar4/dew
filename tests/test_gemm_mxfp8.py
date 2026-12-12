@@ -29,24 +29,22 @@ def test_an_mxfp8_projections_training_step_is_on_par():
 
 
 def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
-    """`gemm._block_scaled_op` (`MXFP8`'s and `NVFP4_BLOCK_OP`'s), receipts in `grouped_cells.MX_CELLS`.
-    XLA's product otherwise: a gather's rows, a dense walk or a finishing epilogue is another launch."""
+    """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s cells (`grouped_cells`): a measured projection's two orientations
+    the template's; other rows, groups or width, a gather, a dense walk or a finishing epilogue XLA's."""
     from dew.nn.kernels.grouped_cells import BlockScaled
     from dew.nn.kernels.templates.gemm import tiling
+    timed, tile = BlockScaled(8192, 2560, 9216, 1), tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
+    others = (timed._replace(rows=4096), timed._replace(width=4096), timed._replace(groups=2),
+              timed._replace(gathered=True), timed._replace(dense=True), timed._replace(epilogue=("finish",)))
 
-    timed = BlockScaled(8192, 2560, 9216, 1)
-    others = (timed._replace(rows=4096), timed._replace(groups=2), timed._replace(gathered=True),
-              timed._replace(dense=True), timed._replace(epilogue=("a finish",)))
-    tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
+    def kernel(op, gpu, cell, planned=tile):
+        with generation.assumed(gpu):
+            return selection.select(op, gemm.ScaledCase(lambda: planned, cell)).kernel
 
-    def selected(cell, planned=tile):
-        return selection.select(gemm.MXFP8, gemm.ScaledCase(lambda: planned, cell)).kernel
-
-    with generation.assumed("sm103"):
-        assert selected(timed) == selected(BlockScaled(8192, 9216, 2560, 1)) == "mosaic"
-        assert selected(timed, None) == "xla" and all(selected(cell) == "xla" for cell in others)
-    with generation.assumed("sm100"):
-        assert selected(timed) == "xla"
+    for op in (gemm.MXFP8, gemm.NVFP4_BLOCK_OP):
+        assert kernel(op, "sm103", timed) == kernel(op, "sm103", BlockScaled(8192, 9216, 2560, 1)) == "mosaic"
+        assert {kernel(op, "sm100", timed), kernel(op, "sm103", timed, None),
+                *(kernel(op, "sm103", cell) for cell in others)} == {"xla"}, op
 
 
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():

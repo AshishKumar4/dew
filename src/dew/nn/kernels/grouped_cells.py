@@ -856,12 +856,18 @@ class BlockScaled(NamedTuple):
     epilogue: tuple | None = None
 
 
+B300_PROJECTIONS = tuple((rows, depth, width) for rows in (8192, 12288)
+                         for depth, width in ((2560, 9216), (9216, 2560), (4096, 12288), (12288, 4096)))
+"""Qwen3.5-4B's and a 9B's MLP projections on a B300 (rows a device, depth, width): each matrix's forward and
+its input gradient, the transposed product."""
+
 MX_CELLS: dict[tuple[str, BlockScaled], str] = {
-    ("sm103", BlockScaled(rows, depth, width, 1)): "B300 MXFP8 forward and input gradient"
-    for rows in (8192, 12288)
-    for depth, width in ((2560, 9216), (9216, 2560), (4096, 4096), (4096, 12288), (12288, 4096))
+    ("sm103", BlockScaled(*shape, 1)): "B300 MXFP8 forward and input gradient"
+    for shape in (*B300_PROJECTIONS, (8192, 4096, 4096), (12288, 4096, 4096))
 }
 """Products measured faster than decoded XLA, including both orientations of each MLP matrix."""
 
-NVFP4_BLOCK_CELLS: dict[tuple[str, BlockScaled], str] = {}
-"""`MX_CELLS`' NVFP4 products (`gemm.nvfp4_block_product`, `gemm.NVFP4_BLOCK_OP`): none yet (row 4519)."""
+NVFP4_BLOCK_CELLS: dict[tuple[str, BlockScaled], str] = {
+    ("sm103", BlockScaled(*shape, 1)): "B300 NVFP4 forward and input gradient" for shape in B300_PROJECTIONS
+}
+"""`MX_CELLS`' NVFP4 products (`gemm.nvfp4_block_product`, `gemm.NVFP4_BLOCK_OP`), the NVFP4 recipe's."""
