@@ -512,21 +512,17 @@ def test_gemm_quantize_epilogue_matches_bits_encoded(minifloat):
 
 
 def test_a_quantized_products_blocks_are_their_formats_quantized():
-    """`quantized.gemm_quantized` into `formats.NvFp4Block` and `formats.MxFp8`: their codes, scales and
-    values those of the accumulator quantized apart (rows 8547, 12037); widths no block divides refused."""
+    """Compare the fused and standalone encodings and reject incomplete blocks."""
     rng = np.random.default_rng(8547)
-    x = jnp.asarray(rng.standard_normal((64, 64)) / np.sqrt(64), jnp.bfloat16)
-    w = jnp.asarray(rng.standard_normal((64, 64)) / np.sqrt(64), jnp.bfloat16)
+    x, w = jnp.asarray(rng.standard_normal((2, 64, 64)) / 8, jnp.bfloat16)
     acc = jax.lax.dot(x, w, preferred_element_type=jnp.float32)
     reference = formats.NvFp4Block.quantized(acc)
     nvfp4_block = jax.jit(lambda a, b, s: quantized.gemm_quantized(
         a, b, minifloat=formats.NvFp4Block, tensor_scale=s))(x, w, reference.scale)
     mxfp8 = jax.jit(lambda a, b: quantized.gemm_quantized(a, b, minifloat=formats.MxFp8))(x, w)
     for got, want in ((nvfp4_block, reference), (mxfp8, formats.MxFp8.quantized(acc))):
-        assert type(got) is type(want)
-        for got_leaf, want_leaf in zip((*jax.tree.leaves(got), got.decoded()),
-                                       (*jax.tree.leaves(want), want.decoded()), strict=True):
-            np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(want_leaf))
+        jax.tree.map(np.testing.assert_array_equal, got, want)
+        np.testing.assert_array_equal(got.decoded(), want.decoded())
     for minifloat, width in ((formats.MxFp8, 33), (formats.NvFp4Block, 24)):
         with pytest.raises(ValueError):
             quantized.gemm_quantized(x, jnp.ones((64, width), jnp.bfloat16), minifloat=minifloat)
@@ -948,14 +944,26 @@ def test_an_nvfp4_products_gathered_gradient_in_a_checked_map_is_the_tokens_sum(
 
 def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     quantize = formats.NvFp4Block.quantized
+    # Each scale's exact endpoint and its two neighbours, with both signs of every code tie.
+    table = np.arange(1, 127, dtype=np.uint8).view(jnp.float8_e4m3fn).astype(np.float32)
+    peak = 6 * table
+    limits = np.stack([np.nextafter(peak, 0), peak, np.nextafter(peak, np.inf)])
+    ties = np.array([0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], np.float32)
+    rows = np.broadcast_to(table[:, None] * np.r_[ties, -ties], (*limits.shape, 16)).copy()
+    rows[..., 0] = limits
+    got = jax.jit(lambda x: quantize(x, jnp.float32(1), transpose=True))(rows.swapaxes(-1, -2))
+    scales = table[np.searchsorted(table, limits / 6).clip(max=len(table) - 1)]
+    codes = np.clip(rows / scales[..., None], -6, 6).astype(jnp.float4_e2m1fn)
+    np.testing.assert_array_equal(np.asarray(got.scales, np.float32)[..., 0], scales)
+    np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), codes.view(np.uint8))
     x = jnp.asarray(np.random.default_rng(12721).normal(size=(64, 128)), jnp.float32)
     own = quantize(x)
     at_four = quantize(x, 4 * own.scale)
     for got, want in ((quantize(x, own.scale), own), (at_four, quantize(x / 4, own.scale))):
         for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    assert float(at_four.scale) == 4 * float(own.scale)
-    clipped = formats.NvFp4Block.quantized(x, own.scale / 64)
+    np.testing.assert_array_equal(at_four.scale, 4 * own.scale)
+    clipped = quantize(x, own.scale / 64)
     assert float(np.max(np.asarray(clipped.scales, np.float32))) == 448.0
     assert float(np.max(np.abs(np.asarray(clipped.codes, np.float32)))) == 6.0
     history = jnp.asarray([0.5, float(jnp.max(jnp.abs(x))), 2.0], jnp.float32)
@@ -964,13 +972,13 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
         quantize(x, jnp.full((64,), own.scale))
 
 
-def _projected(x, w, scale):
-    def project(rows, kernel):
-        weights = kernel if kernel.ndim == 3 else kernel[None]
-        return projections.nvfp4_projection(rows, weights, jnp.array([1], jnp.int32),
-                                             out_dtype=rows.dtype, tensor_scale=scale)
-
-    out, pull = jax.vjp(project, x, w)
+def _projected(x, w, scale, cotangent=None):
+    project = functools.partial(projections.nvfp4_projection, group_blocks=jnp.array([1], jnp.int32),
+                                out_dtype=x.dtype, tensor_scale=scale)
+    if cotangent is not None:
+        out, pull = jax.vjp(lambda rows: project(rows, w), x)
+        return out, pull(cotangent)[0]
+    out, pull = jax.vjp(lambda a, b: project(a, b if b.ndim == 3 else b[None]), x, w)
     return out, pull(jnp.ones_like(out))
 
 
@@ -993,25 +1001,17 @@ def test_an_nvfp4_projection_preserves_a_normal_product_across_extreme_tensor_sc
     rows[0, 0], rows[1, 1] = tiny, 2720 * tiny
     kernel[0, 0], kernel[16, 16] = 2.0 ** 90, 2688 * 2.0 ** 100
 
-    @jax.jit
-    def applied(rows, kernel, given):
-        def one(x):
-            return projections.nvfp4_projection(x, kernel, jnp.asarray([1], jnp.int32),
-                                                out_dtype=x.dtype, tensor_scale=given)
-
-        value, pull = jax.vjp(one, rows)
-        return value, pull(rows)[0]
-
     def decoded(x, scale=None):
         blocks = formats.NvFp4Block.quantized(x, scale)
         return np.asarray(blocks.decoded(), np.float64) * float(blocks.scale)
 
     target = decoded(kernel.T).T
     gradient = (decoded(rows) @ target.T).astype(np.float32)
+    applied = jax.jit(_projected)
     for given in (np.float32((1 + 2.0 ** -9) * tiny), None):
         expected = (decoded(rows, given) @ target).astype(np.float32)
         for _ in range(2):
-            value, back = applied(rows, kernel, given)
+            value, back = applied(rows, kernel, given, rows)
             np.testing.assert_array_equal(value, expected)
             np.testing.assert_array_equal(back, gradient)
 
@@ -1066,10 +1066,8 @@ def test_a_delayed_layers_product_takes_each_call_its_own_tensor_scale():
             _same(run(x, w, scale), want)
             _same(layered(x, w, scale), want)
         (_, outs), grads = jax.jit(jax.value_and_grad(stepped, argnums=(0, 1), has_aux=True))(x, w)
-    for step, (want, _) in enumerate(wants):
-        _same(outs[step], want)
-    for got, first, second in zip(grads, wants[0][1], wants[1][1], strict=True):
-        _same(got, first + second)
+    _same(outs, jnp.stack([out for out, _ in wants]))
+    jax.tree.map(_same, grads, jax.tree.map(jnp.add, wants[0][1], wants[1][1]))
 
 
 def test_a_delayed_scale_is_its_records_largest_finite_magnitude():
