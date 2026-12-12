@@ -60,7 +60,10 @@ def pytest_runtest_logreport(report) -> None:
     elif report.when == "teardown" and report.nodeid in _called:
         seconds = _called.pop(report.nodeid) + report.duration
         if report.passed:
-            cold = any(name == "compiled" and int(value) > 0 for name, value in report.user_properties)
+            # Cold as its row grades it (`grading.cold`), its file's recalled attempts kept apart alike.
+            from grading import cold as missed
+
+            cold = missed(report.user_properties)
             Path(artifacts).mkdir(parents=True, exist_ok=True)
             with (Path(artifacts) / PROGRESS).open("a") as progress:
                 # The attempt's peak by then, which bounds this test (`task_peak`).
