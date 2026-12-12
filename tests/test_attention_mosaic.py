@@ -929,8 +929,12 @@ def _check_hopper_staging_and_walked_depth():
                     scaled = q * (layer + 1)
                     kept = attention_mosaic.forward(
                         scaled, k, v, sp256, capped, residuals=template.Kept.SPLIT)
-                    grads.append(attention_mosaic.backward(scaled, k, v, sp256, capped, do,
-                                                           residuals=kept[1:]).query)
+                    # Naming dKV's default stage count changes the schedule key, not either emitted walk.
+                    cfg = attention_mosaic.BackwardTiles(64, 64, 2, 1, family=WGMMA,
+                                                         dkv_stages=2 if layer else None)
+                    with _pinned(backward=cfg):
+                        grads.append(attention_mosaic.backward(scaled, k, v, sp256, capped, do,
+                                                               residuals=kept[1:]).query)
                 return grads
 
             prog = jax.jit(run).trace(*[op_s] * 4).lower(lowering_platforms=("cuda",))
