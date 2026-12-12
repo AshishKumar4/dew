@@ -151,7 +151,9 @@ def test_aligned_sum_vjp_sums_a_shared_factors_terms_before_they_round():
     products summed together before they round, where each term's rounded alone was `+inf`, `-inf` and 1,
     summed NaN (review of bba02dcf8 F2); and a float64 factor's beside a float32 one under x64 at a weak
     cotangent of `2^100`: `2^200`, the cotangent in the sum's float64, where taken against the float32
-    factor it overflowed (F4)."""
+    factor it overflowed (F4); and an fp32 factor `a` moving at zero beside an fp64 `b` of 2, each
+    derivative in `a` 2 in its own factor's type, where its exact widening read `a`'s bits outside the
+    declared rule and its tangent was 0 (base review ed11c8e4e F1)."""
     w, big, one = jnp.float32(3.0), jnp.float32(2.0 ** 70), jnp.float32(1.0)
     terms = [(w, big, big), (w, -big, big), (w, one, one)]
     _, pullback = jax.vjp(lambda weight: aligned_sum([(weight, *term[1:]) for term in terms]), w)
@@ -160,7 +162,13 @@ def test_aligned_sum_vjp_sums_a_shared_factors_terms_before_they_round():
         a, b = jnp.float32(2.0 ** 100), jnp.float64(1.0)
         _, pull_wide = jax.vjp(lambda left, right: aligned_sum([(left, right)]), a, b)
         _, of_b = pull_wide(jnp.float64(2.0 ** 100))
+        moving, two = jnp.zeros((2,), jnp.float32), jnp.full((2,), 2.0, jnp.float64)
+        _, tangent = jax.jvp(lambda a: aligned_sum([(a, two)]), (moving,), (jnp.ones_like(moving),))
+        gradient = jax.grad(lambda a: jnp.sum(aligned_sum([(a, two)])))(moving)
     assert of_b.dtype == jnp.float64 and float(of_b) == 2.0 ** 200
+    assert tangent.dtype == jnp.float64 and gradient.dtype == jnp.float32
+    np.testing.assert_array_equal(np.asarray(tangent), [2.0, 2.0])
+    np.testing.assert_array_equal(np.asarray(gradient), [2.0, 2.0])
 
 
 def test_an_aligned_sum_of_three_factors_over_a_long_axis_is_its_exact_sum():
@@ -290,7 +298,10 @@ def test_an_aligned_sums_derivative_reduces_each_term_before_it_adds():
     """`aligned_sum` along an axis of terms of different shapes (`x` `[2, 1]` and `y` `[1, 1]`, unit
     values and directions): its tangent is 3, and `y`'s gradient 1, each term reduced over the axis before
     the terms add, as its value is; summed broadcast first, `y`'s direction counted on both rows gave 4, its
-    gradient 2 (base review 675f2c056 F1)."""
+    gradient 2 (base review 675f2c056 F1). Over an empty axis, exact and compensated, it is positive zero,
+    IEEE's sum of no terms, where a sum of none counted as of negative zeros alone was negative zero (base
+    review 6c68b90ad F4) and the largest binade over no element raised (base review 9e56c760b F2); and of a
+    scalar beside an empty term an empty value whose pullback gives the scalar a zero cotangent."""
     x, y = jnp.ones((2, 1), jnp.float32), jnp.ones((1, 1), jnp.float32)
 
     def summed(x, y):
@@ -299,6 +310,13 @@ def test_an_aligned_sums_derivative_reduces_each_term_before_it_adds():
     _, tangent = jax.jvp(summed, (x, y), (x, y))
     assert float(tangent[0, 0]) == 3.0
     assert float(jax.grad(lambda y: summed(x, y)[0, 0])(y)[0, 0]) == 1.0
+    for compensated in (False, True):
+        found = np.asarray(aligned_sum([(jnp.zeros((0, 3), jnp.float32),)], axis=0, compensated=compensated))
+        np.testing.assert_array_equal(found, np.zeros((1, 3)))
+        assert not np.signbit(found).any()
+    value, pulled = jax.vjp(lambda x, y: aligned_sum([(x, y)]), jnp.float32(2.0),
+                            jnp.zeros((0,), jnp.float32))
+    assert value.shape == (0,) and float(pulled(jnp.zeros_like(value))[0]) == 0.0
 
 
 def test_an_aligned_sum_reduces_a_term_before_its_value_broadcasts_it():
