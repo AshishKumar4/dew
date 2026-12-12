@@ -26,7 +26,7 @@ import numpy as np
 
 from dew.nn.activations import silu
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
-from dew.nn.precision import at_least_fp32, broadcast_summed, compensated_spread, l2_normed
+from dew.nn.precision import at_least_fp32, broadcast_summed, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -130,12 +130,11 @@ def spread_taps(taps: jax.Array, leading: tuple[int, ...]) -> list[jax.Array]:
 
 
 def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
-    """A conv's bias `[C]` added at every row and token of `leading` `[B, S]`, a spread whose gradient is the
-    wide pre-activation cotangent summed over them in one compensated reduction, rounded once
-    (`precision.compensated_spread`): the one rule of a conv's bias, XLA's conv's (`xla_conv1d`), a decode
-    step's (`recurrence`) and the kernels' (their partials, the split conv's shards), where XLA's float32 sum
-    over the tokens loses the precision a split conv's shards (`linear._shards_summed`) keep."""
-    return compensated_spread(bias, (*leading, bias.shape[0]), (len(leading),))
+    """A conv's bias `[C]` added at every row and token of `leading` `[B, S]` through Dew's one broadcast
+    (`precision.broadcast_summed`, as `spread_taps`' taps), its gradient the wide pre-activation cotangent's
+    plain fp32 sum over them, as torch's and causal-conv1d's: the one rule of a conv's bias, XLA's conv's
+    (`xla_conv1d`), a decode step's (`recurrence`) and the kernels' (`templates.recurrence.conv`)."""
+    return broadcast_summed(bias, (*leading, bias.shape[0]), (len(leading),))
 
 
 def _launched(interpret: bool):

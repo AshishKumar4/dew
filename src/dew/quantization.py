@@ -89,7 +89,7 @@ from dew.nn.derivatives import contracted, straight_through, surrogate, with_tan
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, float32_einsum, twice_scaled, uncontracted
+from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row
@@ -936,7 +936,7 @@ def _fp8_rows_exactly(left: jax.Array, rows: jax.Array, row_scales: jax.Array,
     from dew.nn.kernels.xla_products import xla_dot
 
     decoded = rows.astype(dtype) * row_scales.astype(dtype)
-    return xla_dot(left.astype(dtype), decoded.T, precision=EXACT_FLOAT32, preferred_element_type=dtype)
+    return xla_dot(left.astype(dtype), decoded.T, precision=exact_float32(None), preferred_element_type=dtype)
 
 
 def _frozen_fp8_value(x: jax.Array, forward: jax.Array, forward_scale: jax.Array, dgrad: jax.Array,
@@ -1036,10 +1036,8 @@ def fp8_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     tensor_quant.py:_fp8_eager widens before scaling and returns the input
     dtype. The reference reconstructs amax from the file's amax/448,
     computes 448/amax and its reciprocal in fp32, casts directly to E4M3
-    RN, and dequantizes by that reciprocal. Both divisions follow the run's
-    arithmetic, native by default and correctly rounded with accurate forms.
+    RN, and dequantizes by that reciprocal. Both divisions are the backend's.
     """
-    from dew.algebra.scaled import divided
 
     qwix = _qwix()
     # A float64 reference still rounds the stored scale and dequantized product to float32.
@@ -1049,7 +1047,7 @@ def fp8_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
         return value.astype(jnp.float32).astype(wide)
 
     def reciprocal(value):
-        return declared(divided(jnp.asarray(1, wide), value))
+        return declared(jnp.asarray(1, wide) / value)
 
     values = jax.lax.stop_gradient(x).astype(wide)
     amax = declared(jnp.asarray(spec.scale, jnp.float32).astype(wide) * E4M3_MAX)
@@ -1092,7 +1090,6 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     the local scale to the input dtype before global scaling and optionally stores
     the result in E4M3. The order matters at E2M1 midpoints.
     """
-    from dew.algebra.scaled import divided
     from dew.nn.precision import rounded_operand
 
     qwix = _qwix()
@@ -1100,12 +1097,16 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
         raise ValueError(f"NVFP4 input width must be divisible by 16, got {x.shape}")
     values = jax.lax.stop_gradient(x)
     modelopt = spec.format == 'modelopt'
-    # The format stores fp32 quotients. A float64 reference divides at its own
-    # precision and rounds once, independently of the backend's fast fp32 divide.
+    # The format stores fp32 quotients, each NVFP4's division (`bits.nvfp4_quotient`: the backend's own by
+    # default, IEEE division's under the accurate forms, so a code on an E2M1 midpoint is the reference's). A
+    # float64 reference divides at its own precision and rounds once.
+    from dew.algebra.bits import nvfp4_quotient
+
     compute = at_least_fp32(values.dtype)
+    divide = nvfp4_quotient(jnp.float32) if compute == jnp.float32 else jnp.divide
 
     def quotient(a, b):
-        return divided(a.astype(compute), b.astype(compute)).astype(jnp.float32)
+        return divide(a.astype(compute), b.astype(compute)).astype(jnp.float32)
 
     groups = (values.astype(jnp.float32) if modelopt else values).reshape(*x.shape[:-1], -1, 16)
     largest = jnp.max(jnp.abs(groups), -1).astype(jnp.float32)
