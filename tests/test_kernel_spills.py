@@ -33,7 +33,7 @@ from process_support import fresh, keeping_picks
 from dew.inputs import Field, InputSpec
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, grouped_matmul
-from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program
+from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
 from dew.nn.kernels.templates import assembled, report, sass
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 from dew.nn.numerics import Numerics
@@ -469,6 +469,25 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
         with compiled_together():
             nested(five)
     assert joined.count == 1
+
+    def update(cell):
+        cell[...] += 1
+
+    def read(cell):
+        update(cell)
+        return cell[...] * 2
+
+    cell = jax.new_ref(two)
+    write, step = program(update), program(read)
+    assert write(cell) is None
+    lowered = step.lower(cell)
+    sent = lowered.compile()
+    with taking({program_digest(lowered, step.options): lambda: sent}), compiled_together():
+        assert write(cell) is None
+        assert step(cell).shape == two.shape and not step.keeps()
+    assert step.resolved(cell)[0] is sent
+    np.testing.assert_array_equal(step(cell), jnp.full(2, 6.0))
+    np.testing.assert_array_equal(cell[...], jnp.full(2, 3.0))
 
 
 @jax.tree_util.register_dataclass
