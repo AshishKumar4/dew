@@ -23,8 +23,10 @@ from dew.decision import Choice, DecisionObjective, Example, Specials
 from dew.decision.layout import SegmentLayout
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
+from dew.objectives.refinement import RefinementLoss
 from dew.training import TrainerAdvanced
 
 PASS_SEEDS = 64
@@ -49,6 +51,15 @@ def drawn(init, *inputs):
     def draw(seed):
         return (nn.unbox(compiled(jax.random.key(seed), *inputs)),)
     return draw
+
+
+def loss_and_gradient(objective, batch, step):
+    """`objective`'s scalar loss over `batch` at `step` and its parameters' gradient, as a function of its
+    variables: what a check here compares."""
+    def run(variables):
+        return jax.value_and_grad(lambda params: objective.scalar_loss(
+            {**variables, "params": params}, batch, step)[0])(variables["params"])
+    return run
 
 
 def looped(implicit: bool = False, steps: int = STEPS) -> CausalTransformer:
@@ -94,6 +105,36 @@ def test_an_objective_names_the_loop_its_step_runs_over_that_decoders_own_variab
 
 
 @attending("xla")
+def test_a_pass_of_weight_zero_runs_no_exit_and_leaves_the_loss_as_it_was():
+    """`pass_weights` with a pass of weight zero runs no exit there (`Loop.exits` naming the earlier passes of
+    a nonzero weight, so its coda is never run), and the loss and every parameter's gradient are on par from
+    float64 with the same weights' over a loop whose every pass exits (check 1; row 16509). A refinement
+    toward each document's best pass reads every pass's scores, so beside it every pass exits."""
+    model = looped()
+    weights = (0.25, 0.0, 0.75)
+    skipping, every = (LMObjective(decoder, 16, pass_weights=weights)
+                       for decoder in (model, model.with_passes(exits=True)))
+    decoder, _ = skipping.looped({})
+    assert isinstance(decoder, CausalTransformer) and decoder.loop.exits == (0,)
+    # A loop stating its scored passes keeps them, not every pass (train 1734's review F3).
+    decoder, _ = LMObjective(model.with_passes(exits=(0,)), 16, pass_weights=weights).looped({})
+    assert isinstance(decoder, CausalTransformer) and decoder.loop.exits == (0,)
+    reads = model.with_loop(Loop(STEPS, layers=(1, 2), step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    best = LMObjective(reads, 16, pass_weights=weights, refinement=RefinementLoss(0.5, target="best"))
+    decoder, _ = best.looped({})
+    assert isinstance(decoder, CausalTransformer) and decoder.loop.exits is True
+    batch = {"text": jnp.asarray((np.arange(2 * 17).reshape(2, 17) * 7) % 256, jnp.int32)}
+    step = Step(jnp.asarray(0), jax.random.key(0), None)
+
+    def scored(objective):
+        return jax.jit(loss_and_gradient(objective, batch, step))
+
+    truth = LMObjective(float64_twin(model.with_passes(exits=True)), 16, pass_weights=weights)
+    assert_as_exact(scored(skipping), dew_path(scored(every)), drawn(every.init), "a zero-weight pass's exit",
+                    seeds=PASS_SEEDS, truth_fn=scored(truth))
+
+
+@attending("xla")
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_weight():
     """`pass_weights` over a decision model's looped backbone, a consistency term beside the label loss
@@ -127,10 +168,7 @@ def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_wei
     assert float(stats.terms[1].total) > 0.0, "the group's divergence has support"
 
     def loss_of(objective):
-        def run(variables):
-            return jax.value_and_grad(lambda params: objective.scalar_loss(
-                {**variables, "params": params}, batch, step)[0])(variables["params"])
-        return run
+        return loss_and_gradient(objective, batch, step)
 
     def apart(backbone, head=head):
         def run(variables):

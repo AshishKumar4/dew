@@ -84,6 +84,12 @@ class RefinementLoss:
         return self.target_passes is not None or self.target != "last"
 
     @property
+    def reads_every_pass(self) -> bool:
+        """Whether its target reads each pass's scores (`target="best"`, the earliest least-loss pass), so a
+        loss beside it runs every pass's exit, whatever weight it gives one (`passes.exiting`)."""
+        return self.target == "best"
+
+    @property
     def needs_fixed_count(self) -> bool:
         return self.target_passes is not None or self.target == "best"
 
