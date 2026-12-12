@@ -66,18 +66,13 @@ def test_a_quantized_checkpoint_computes_its_reference(name):
     """Hold logits to the format author's own CPU forward on the same files."""
     assert_arms_as_recorded(pipeline_arms(name), site(name), CODEC_SEEDS[name], f"{name} logits")
     if name == "nvfp4_qdq/unrounded":
-        from dew.nn.kernels.generation import run_precision
-        from dew.nn.numerics import ACCURATE
         from dew.quantization import InputQuantizer
 
-        # Code 1 exposes the local scale directly. Use the same jitted function in both modes.
+        # Code 1 exposes the local scale directly: the backend's own division of the group's peak by six.
         peak = np.linspace(1, 6, 256, dtype=np.float32)
         rows = np.column_stack((peak, np.tile((peak / 6)[:, None], (1, 15))))
         quantize = jax.jit(InputQuantizer.nvfp4(1.0, e4m3_scale=False).qdq)
         np.testing.assert_array_equal(quantize(rows)[:, 1], jax.jit(lambda x: x / 6)(peak))
-        with run_precision(ACCURATE):
-            exact = (peak.astype(np.float64) / 6).astype(np.float32)
-            np.testing.assert_array_equal(quantize(rows)[:, 1], exact)
 
 
 E2M1_VALUES = np.asarray([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)

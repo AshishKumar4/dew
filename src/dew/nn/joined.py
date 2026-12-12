@@ -33,13 +33,14 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import PrecisionLike
 
 from dew.nn.dense import (
+    NVFP4_HISTORY,
     Dense,
     _biased,
     _plain_dense,
     _promoted,
     _rounds_once,
     column_product,
-    history_scale,
+    delayed,
     intercepting,
     observed,
     recorded,
@@ -49,7 +50,14 @@ from dew.nn.protocols import ProjectionGroup
 
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
-from .kernels.projections import held_whole, kernel_path, mapped_shards, recipe_takes, shard_placement
+from .kernels.projections import (
+    delayed_tensor_scale,
+    held_whole,
+    kernel_path,
+    mapped_shards,
+    recipe_takes,
+    shard_placement,
+)
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
 from .sharding import on_shards
@@ -373,10 +381,13 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
         # The partitioner's product, its kernels gathered whole before it where the step keeps them.
         kernels = held_whole(inputs, kernels, paths)
     # Under a delayed-scaling NVFP4 recipe that takes them, the one input's scale the first's history's, every
-    # projection's history recording it, as each one's own call would.
-    scales = [history_scale(projection, 'amax_history', kernel.shape)
-              for projection, kernel in zip(projections, operands.kernels, strict=True)]
-    if scales[0] is not None:
+    # projection's history recording it, as each one's own call would; read where each holds it, as no
+    # method of theirs declares it here (`dense.column_product`'s), else each its own call, which does.
+    scale = None
+    if delayed(operands.kernels[0].shape) is not None:
+        if not all(projection.has_variable(NVFP4_HISTORY, 'amax_history') for projection in projections):
+            return None
+        scale = delayed_tensor_scale(first.get_variable(NVFP4_HISTORY, 'amax_history'))
         for projection in projections:
             recorded(projection, 'amax_history', inputs)
 
@@ -385,7 +396,7 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
         return _mapped(lambda inputs, *held: product(inputs, arranged(held)), inputs, kernels, shards)
 
     return _biased(first, inputs, kernels[0], dimensions, flat(operands.biases), lambda bias: bias,
-                   flat(operands.stored), taken=taken, tensor_scale=scales[0])
+                   flat(operands.stored), taken=taken, tensor_scale=scale)
 
 
 def members_apart(packed: nn.Module, group: ProjectionGroup,

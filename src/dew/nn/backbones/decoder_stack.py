@@ -476,6 +476,11 @@ class Loop:
         under an exit gate, which weighs each, or `exits`."""
         return self.exit_gate or bool(self.exits)
 
+    @property
+    def exiting_passes(self) -> int:
+        """How many passes before the last leave as the last does (`exits_at`)."""
+        return sum(self.exits_at(step) for step in range(self.steps - 1))
+
     def exits_at(self, step: int) -> bool:
         """Whether earlier pass `step` (from 0) leaves as the last does (`exiting`): every one under an exit
         gate or `exits=True`, else those `exits` names."""

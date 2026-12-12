@@ -760,8 +760,6 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
     each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
     loop's, bitwise, one exit state sown where that sows two, and fewer products by the skipped codas."""
-    from reference_error import equations
-
     every = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exits=True), dtype="float32")
     scored = every.clone(loop=Loop(3, layers=(1, 3), exits=(0,)))
     assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
@@ -779,9 +777,22 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     assert len(states_every) == 2 and len(states_scored) == 1
     np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
 
-    def dots(model):
-        graph = jax.make_jaxpr(lambda tree: model.apply(tree, ids, train=train, mutable=["exits"]))(variables)
-        return sum(equation.primitive.name == "dot_general" for equation in equations(graph, platform="cuda"))
+    def products(graph, times: int = 1) -> int:
+        # The dot products a run executes: a scan's body's as many times as it steps.
+        total = 0
+        for equation in graph.eqns:
+            total += times * (equation.primitive.name == "dot_general")
+            steps = times * equation.params.get("length", 1) if equation.primitive.name == "scan" else times
+            for value in equation.params.values():
+                for held in (value if isinstance(value, (tuple, list)) else (value,)):
+                    inner = getattr(held, "jaxpr", held)
+                    if hasattr(inner, "eqns"):
+                        total += products(inner, steps)
+        return total
+
+    def dots(model) -> int:
+        return products(jax.make_jaxpr(lambda tree: model.apply(tree, ids, train=train,
+                                                                mutable=["exits"]))(variables).jaxpr)
 
     assert dots(scored) < dots(every)
 
