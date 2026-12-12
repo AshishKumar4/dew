@@ -1005,7 +1005,7 @@ class Trainer(Generic[Loss, Effects]):
                 interval: Interval) -> None:
         """Warm once per rung after the first result. Only shape-only programs with no device
         autotuning, profiler or outstanding rank agreements may overlap training."""
-        if not plan.evaluates_midway or (rung := self._compiler.rung()) == run.warmed:
+        if not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed:
             return
         from dew.nn.kernels.templates.compiling import autotuned
         from dew.telemetry.profile import active_profile

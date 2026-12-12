@@ -160,10 +160,10 @@ from dew.data.pipeline import (
     namespaced,
 )
 from dew.data.plan import Manifest
-from dew.data.readers import WorkerMirrors, _FillShare
+from dew.data.readers import WorkerMirrors
 from dew.data.shards import _Sequential, bounded as shards_bounded, bounded_places, cut, fills, streamed
 from dew.data.sources import base
-from dew.data.sources.base import Read, Shard, ShardManifest, ShardOpener, Source, materialized
+from dew.data.sources.base import Read, Shard, ShardManifest, ShardOpener, Source, materialized, records_of
 from dew.data.steps.text import LayoutRule, ValidTargets, counted_window, recounted
 from dew.data.text import Chunks
 from dew.data.tokens import _WrappingDataset
@@ -1532,7 +1532,7 @@ class _Build:
         record at every position. A source held in memory may hold missing
         records (None), so its root is the records it holds, each keeping its
         source position (`_Present`); a cache rejects a missing record as it reads it (`CachedOutputs`)."""
-        records = source.records(self.read)
+        records = records_of(source, self.read)
         stored = pygrain.MapDataset.source(records)
         cache = self.lowering.cache
         if cache is None:
@@ -1559,7 +1559,7 @@ class _Build:
         if materialized(source) and keyed is not source:
             # A memory read that ran no step before the cache holds the rows of the source it keys,
             # at the places there it states: the cache reads those, its missing inputs skipped.
-            records = keyed.records(self.read)
+            records = records_of(keyed, self.read)
             held = np.asarray([identifier[0] for identifier in source.identifiers], np.int64)
             positions = None if len(held) == len(records) else held
         else:
@@ -2253,7 +2253,8 @@ class _Build:
                 size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn)
             )
             if not drop and fill:
-                filled = _FillShare(partition, batch_stage.size) if canonical else FilledBatch(size)
+                filled = (functools.partial(partition.filled, rows=partition.rows(size)) if canonical
+                          else FilledBatch(size))
                 stream = stream.map(filled)
             return stream, after
         if self.training and self.lowering.rooted:

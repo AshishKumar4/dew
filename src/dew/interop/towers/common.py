@@ -16,7 +16,7 @@ from dew.interop.config_records import NativeFields
 from dew.interop.decoder_parts import read_rope_theta
 from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, Route, Routes, Table
 from dew.interop.unread import Stored
-from dew.interop.weights import placed
+from dew.interop.weights import in_params, placed
 from dew.nn.vision.common import TowerBase
 from dew.registry import Configured, Record
 
@@ -25,11 +25,10 @@ if TYPE_CHECKING:
 
 type Reader = Callable[[Mapping[str, Stored], Callable[[str], tuple[str, ...] | None], str],
                        tuple[Variables, tuple[WeightLayout, ...]]]
-"""A tower's tensors into its variables in a storage dtype, with the layouts that write them back:
-`dew.interop.weights.placed`, or a patch-folding ViT's `translate_vit_weights`."""
+"""A tower's own preprocessing before it binds its tensors."""
 
 
-type StoredShapes = Callable[[TowerBase], Mapping[str, tuple[int, ...]]]
+type StoredShape = Callable[[TowerBase], tuple[int, ...]]
 """The shapes a release stores some of a component's tensors in, by their names, from the component's
 fields (a tower's, a projector's), where the tensor folds or unfolds its leaf's axes as well as
 transposing them: a patch convolution `[out, in, time, h, w]` its Dense map `[in * time * h * w, out]`
@@ -75,20 +74,16 @@ def written(routes: Routes, variables: Mapping[str, Mapping[str, object]], kept:
 class TowerLayout:
     """Where one tower kind's tensors sit in a media checkpoint and the leaves they fill, both ways:
     `prefix` before every name, and `routes` (`dew.interop.layouts`) between a name past it and its
-    leaf, rooted at its collection (`params`, and Gemma 4's `constants` beside it). `read` binds them
-    (`placed`, or, for a tower that runs its patch convolution as one Dense map,
-    `translate_vit_weights`), and `shapes` states the stored shapes of what it folds, by the tower's
-    fields, so a tower built in Dew writes them as a read one does (`tensors`). Loading
-    (`tower_variables`), routing a checkpoint's names (`hf_decoders`) and writing a tower (`tensors`,
-    `interop.pretrained`) read it alike."""
+    leaf, rooted at its collection. Each name in `shapes` folds to a matrix when read.
+    Its function gives the stored shape when exporting a newly built tower."""
 
     prefix: str
     routes: Routes
-    read: Reader = placed
+    read: Reader | None = None
     roots: tuple[str, ...] = ()
     """The leading names of a tower stored under several roots, an empty `prefix` beside them, whose
     names `routes` read whole: MiMo-V2.6's audio tower, its encoder's and its tokenizer folder's."""
-    shapes: StoredShapes | None = None
+    shapes: Mapping[str, StoredShape] = dataclasses.field(default_factory=dict)
     config: ConfigLayout | None = None
     """The tower's vision_config, both ways (`dew.interop.layouts.ConfigLayout`): read into its fields
     (its reader), written from its value (`vision_config`); None for a tower whose config is read apart."""
@@ -123,26 +118,29 @@ class TowerLayout:
         """The tower's variables from its tensors, in the requested storage, and the layouts that
         write each tensor it placed back from them; a tensor the tower does not compute with, as
         SigLIP's pooling head, has none."""
-        return self.read(hf_tensors, self.path, param_dtype)
+        if self.read is not None:
+            return self.read(hf_tensors, self.path, param_dtype)
+        return placed(hf_tensors, self.path, param_dtype, folded=self.shapes)
 
     def tensors(self, tower: TowerBase,
                 variables: Mapping[str, Mapping[str, object]]) -> tuple[WeightLayout, ...]:
         """The layouts that write `tower`'s leaves (`variables`, its collections) under its names
         past `prefix` (`written`), each folded as a read one is (`shapes`)."""
-        return written(self.routes, variables, shapes=None if self.shapes is None else self.shapes(tower))
+        shapes = {name: shape(tower) for name, shape in self.shapes.items()}
+        return written(self.routes, variables, shapes=shapes)
 
 
 @dataclasses.dataclass(frozen=True)
 class ProjectorLayout:
     """Where one projector kind's tensors sit in a media checkpoint and the leaves they fill:
     `prefix` before every name (or several, whose tensors each keep the name past their own),
-    `tensors` each name's leaf path, `strip` a further prefix a name may carry (a merger's), and
-    `read` the projector's own reader where it checks its tensors (`placed` otherwise)."""
+    `tensors` each name's leaf path, `strip` a further prefix a name may carry (a merger's).
+    `complete` requires the whole inventory for fixed projectors. Others have optional biases."""
 
     prefix: str | tuple[str, ...]
     tensors: Mapping[str, tuple[str, ...]]
     strip: str = ""
-    read: Callable[..., tuple[Variables, tuple[WeightLayout, ...]]] | None = None
+    complete: bool = False
     kept: frozenset[str] = frozenset()
     """Names whose tensor is its leaf as it is, no Linear's transpose: a matrix the reference multiplies
     as it stores it (Gemma 3's `mm_input_projection_weight`)."""
@@ -155,15 +153,17 @@ class ProjectorLayout:
     @property
     def routes(self) -> Routes:
         """`tensors` both ways, each leaf under `params` (`dew.interop.layouts`)."""
-        return Table(*(Route(name, "/".join(("params", *path))) for name, path in self.tensors.items()))
+        return Table(*tensor_routes(self.tensors))
 
     def variables(self, hf_tensors: Mapping[str, Stored], param_dtype: str
                   ) -> tuple[Variables, tuple[WeightLayout, ...]]:
         """The projector's parameters, in the requested storage, and the layouts that write its
         tensors back from them."""
-        if self.read is not None:
-            return self.read(hf_tensors, param_dtype=param_dtype)
-        return placed(hf_tensors, self.path, param_dtype)
+        if self.complete and self.tensors.keys() != hf_tensors.keys():
+            expected, given = set(self.tensors), set(hf_tensors)
+            raise ValueError(f"projector tensors differ: missing {sorted(expected - given)}, "
+                             f"unknown {sorted(given - expected)}")
+        return placed(hf_tensors, in_params(self.path), param_dtype, kept=self.kept)
 
     def written(self, params: Mapping[str, object]) -> tuple[WeightLayout, ...]:
         """The layouts that write a projector's parameters (`params`) under its names past `prefix`

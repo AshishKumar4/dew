@@ -4,17 +4,11 @@ config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
-
-import numpy as np
 
 from dew import _records
-from dew.batch import Variables
 from dew.interop.config_records import NativeFields
 from dew.interop.layouts import ConfigLayout, ConfigPart, Table
 from dew.interop.text_encoders import encoder_layer_routes
-from dew.interop.unread import Stored, held
-from dew.interop.weights import checkpoint_array
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
 from dew.nn.vision.siglip import GemmaProjector, SiglipVision
 from dew.registry import Record
@@ -31,9 +25,6 @@ from .common import (
     tensor_routes,
     unplaced,
 )
-
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
 
 _SIGLIP_TENSORS = {
     "embeddings.patch_embedding.weight": ("patch_embed", "kernel"),
@@ -56,29 +47,6 @@ GEMMA_PROJECTOR_TENSORS = {
     "mm_input_projection_weight": ("mm_input_projection", "kernel"),
 }
 """The Gemma 3 projector's tensors past `multi_modal_projector.`, each to its leaf."""
-
-
-def translate_gemma_projector_weights(
-    hf_tensors: Mapping[str, Stored], *, param_dtype: str = "float32"
-) -> tuple[Variables, tuple[WeightLayout, ...]]:
-    """A Gemma projector's two tensors into its parameter tree, with the layouts that write them
-    back.
-
-    The norm's weight becomes its scale; the projection matrix is a plain
-    parameter the reference multiplies as is, so unlike a Linear kernel it
-    keeps its layout.
-    """
-    from dew.interop.streaming import WeightLayout
-
-    known = set(GEMMA_PROJECTOR_TENSORS)
-    unknown = sorted(set(hf_tensors) - known)
-    if unknown:
-        raise ValueError(f"unknown tensor names {unknown}")
-    paths = GEMMA_PROJECTOR_TENSORS
-    return ({module: {leaf: held(checkpoint_array(hf_tensors[name], param_dtype), contiguous=True)}
-             for name, (module, leaf) in paths.items()},
-            tuple(WeightLayout(name, (path,), tuple(np.shape(hf_tensors[name])))
-                  for name, path in paths.items()))
 
 
 def translate_siglip_vision_config(hf_config: Mapping[str, object]) -> Record:
@@ -136,8 +104,7 @@ SIGLIP_VISION = TowerLayout("vision_tower.", _SIGLIP_ROUTES, config=_SIGLIP_CONF
 
 
 GEMMA_PROJECTOR = ProjectorLayout("multi_modal_projector.", GEMMA_PROJECTOR_TENSORS,
-                                            kept=frozenset({"mm_input_projection_weight"}),
-                                            read=translate_gemma_projector_weights)
+                                            kept=frozenset({"mm_input_projection_weight"}), complete=True)
 
 TOWERS = {SiglipVision: SIGLIP_VISION}
 """Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""

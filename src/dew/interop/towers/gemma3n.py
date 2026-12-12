@@ -5,21 +5,15 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
 
 from dew import _records
 from dew.interop.config_records import HF_METADATA, NativeFields
 from dew.interop.layouts import Prefixed, Route, Table
-from dew.interop.unread import Stored
-from dew.interop.weights import placed
 from dew.nn.mobilenet import MOBILENET_ARCHITECTURE
 from dew.nn.vision.gemma3n import Gemma3nProjector, Gemma3nVision
 from dew.registry import Record, from_record
 
 from .common import ProjectorLayout, TowerLayout, _vision_section
-
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
 
 
 def _tails() -> dict[tuple[str, ...], frozenset[tuple[str, ...]]]:
@@ -79,17 +73,6 @@ GEMMA3N_PROJECTOR_TENSORS = {
 """The Gemma 3n embedder's tensors past `embed_vision.` (or its audio's), each to its leaf."""
 
 
-def translate_gemma3n_projector_weights(
-    hf_tensors: Mapping[str, Stored], *, param_dtype: str = "float32"
-) -> tuple[Mapping[str, object], tuple[WeightLayout, ...]]:
-    """A Gemma 3n vision embedder's parameter tree, with the layouts that write it back."""
-    paths = GEMMA3N_PROJECTOR_TENSORS
-    if set(hf_tensors) != set(paths):
-        raise ValueError(f"vision embedder tensors differ: missing {sorted(set(paths) - set(hf_tensors))}, "
-                         f"unknown {sorted(set(hf_tensors) - set(paths))}")
-    return placed(hf_tensors, paths.__getitem__, param_dtype)
-
-
 def _gemma3n_vision_record(
         hf_config: Mapping[str, object]) -> tuple[Mapping[str, object], Mapping[str, object]]:
     """The vision embedder's fields and the encoder's model_args, the whole
@@ -143,8 +126,7 @@ def translate_gemma3n_projector_config(hf_config: Mapping[str, object],
 GEMMA3N_VISION = TowerLayout("vision_tower.", _GEMMA3N_ROUTES)
 
 
-GEMMA3N_PROJECTOR = ProjectorLayout("embed_vision.", GEMMA3N_PROJECTOR_TENSORS,
-                                              read=translate_gemma3n_projector_weights)
+GEMMA3N_PROJECTOR = ProjectorLayout("embed_vision.", GEMMA3N_PROJECTOR_TENSORS, complete=True)
 
 TOWERS = {Gemma3nVision: GEMMA3N_VISION}
 """Where each of these tower kinds' tensors sit in a media checkpoint (`dew.interop.towers.tower_layout`)."""

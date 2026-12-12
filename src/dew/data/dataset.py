@@ -151,6 +151,13 @@ class DataPartition:
             return slice(1), False
         return mine, True
 
+    def filled(self, batch: Batch, rows: int) -> Batch:
+        """This share of a validation batch, with repeats marked to fill its local `rows`."""
+        if self.count == 1:
+            return FilledBatch(rows).map(batch)
+        held, real = self.held(rows_of(batch))
+        return FilledBatch(rows, real=real).map(take_batch(batch, held))
+
     def cut(self, offset: int = 0) -> slice:
         """This share's rows of an order or a batch: every count-th from its first (`first`)."""
         return slice(self.first(offset), None, self.count)
@@ -981,7 +988,7 @@ def batch_digest(batch: Batch) -> str:
     return content_fingerprint(batch, opaque=True).hex()
 
 
-class Replayed(Forwarding):
+class Replayed(Forwarding, Iterator[Batch]):
     """The batches of a stream declared to read the same batches each time
     `reopen()` opens it, positioned by how many it has read and a digest of
     the last.
@@ -998,9 +1005,6 @@ class Replayed(Forwarding):
         self._source: Iterator[Batch] | None = iter(reopen()) if source is None else source
         self._read, self._last = 0, None
 
-    def __iter__(self):
-        return self
-
     def __next__(self) -> Batch:
         if self._source is None:
             raise StopIteration
@@ -1013,28 +1017,39 @@ class Replayed(Forwarding):
         return {"read": self._read, "last": self._last}
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        read, last = state.get("read"), state.get("last")
-        if not isinstance(read, int) or read < 0 or (read and not isinstance(last, str)):
+        read, last = integer(state.get("read"), "replay count"), state.get("last")
+        if read < 0 or (not isinstance(last, str) if read else last is not None):
             raise ValueError(f"a replayed stream's position is the count it read and the last one's "
                              f"digest, not {dict(state)!r}")
         self.close()
-        self._source, self._read, self._last = iter(self._reopen()), 0, None
-        if read:
-            _log.info("replaying %d batches of %s to resume", read, stream_identity(self._source))
-        for skipped in range(read - 1):
-            try:
-                next(self._source)
-            except StopIteration:
-                raise ValueError(f"the stream ran out after {skipped} batches, short of the {read} "
-                                 f"a resume reads again") from None
-            self._read += 1
-        if read:
-            next(self)
-            if self._last != last:
-                raise ValueError(
-                    f"this stream does not replay deterministically: its batch {read} reads back "
-                    f"other data than before the checkpoint. Make it Checkpointable "
-                    f"(get_state and set_state) or read it through dew.data")
+        self._source = iter(self._reopen())
+        try:
+            digest = None
+            if read:
+                _log.info("replaying %d batches of %s to resume", read, stream_identity(self._source))
+                remaining = read
+                try:
+                    while remaining > 1:
+                        next(self._source)
+                        remaining -= 1
+                    batch = next(self._source)
+                except StopIteration:
+                    raise ValueError(f"the stream ran out after {read - remaining} batches, short of the "
+                                     f"{read} a resume reads again") from None
+                digest = batch_digest(batch)
+                if digest != last:
+                    raise ValueError(f"this stream does not replay deterministically: its batch {read} reads "
+                                     "back other data than before the checkpoint. Make it Checkpointable "
+                                     "(get_state and set_state) or read it through dew.data")
+        except BaseException:
+            self.close()
+            raise
+        self._read, self._last = read, digest
+
+    def close(self) -> None:
+        source, self._source = self._source, None
+        if isinstance(source, Closeable):
+            source.close()
 
 
 def replayed(reader: Reader) -> Reader:

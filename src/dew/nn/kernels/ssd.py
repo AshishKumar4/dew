@@ -445,16 +445,23 @@ def _entry_writes(entry: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
     return entry_write(key, value, weight, values_first=True)
 
 
-def _opened(given_ref, table, entries_ref, turning, load, add, document, carried):
+def _opened(given_ref, table, entries_ref, turning, load, add, document, carried, *, fenced: bool = False):
     """The memory a document opening at a token enters: its one-based table slot's (`_slot`) and the slot
-    it adds (`add`, `Chunk.adds`: zero, none), rotated by `turning` where given (scaled by
-    `1 / TURN_LOAD_SCALE` so rotating large slots stays finite before the first decay), and its precomputed
-    entry write added where the call gives one (`entries_ref`: `[D, P, N]`, `_entry_writes`)."""
+    it adds (`add`, `Chunk.adds`: zero, none), rotated by `turning` where given (each slot scaled by
+    `1 / TURN_LOAD_SCALE` before their sum, so two large slots and their rotation stay finite before the
+    first decay), and its precomputed entry write added where the call gives one (`entries_ref`: `[D, P,
+    N]`, `_entry_writes`). XLA's simplifier factors a sum of two products by one power of two, `A C + B C`
+    into `(A + B) C`, exact but for overflow: where XLA compiles the kernel (`fenced`, Pallas's interpreter)
+    the scaled slots are summed from behind a barrier; Mosaic TPU factors no such sum, and lowers no
+    barrier."""
     zero = jnp.zeros_like(carried)
     first, second = _slot(given_ref, table, load, zero), _slot(given_ref, table, add, zero)
     inv = jnp.float32(1.0 / TURN_LOAD_SCALE) if turning is not None else 1.0
-    # Each scaled slot rounded on its own before their sum: Mosaic TPU issues no fused multiply-add.
-    taken = first * inv + second * inv if turning is not None else first + second
+    if turning is not None:
+        first, second = first * inv, second * inv
+        if fenced:
+            first, second = jax.lax.optimization_barrier((first, second))
+    taken = first + second
     if turning is not None:
         cos_ref, sin_ref = turning
         taken = _rotate_memory(taken, cos_ref[document], sin_ref[document])
@@ -469,7 +476,7 @@ def _opened(given_ref, table, entries_ref, turning, load, add, document, carried
 
 def _tpu_forked_forward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_ref, c_ref, a_ref, state_ref,
                         given_ref, *refs, held: int, entered: bool, keep: bool, turned: bool = False,
-                        apart: int = 0):
+                        apart: int = 0, fenced: bool = False):
     """A forked call's chunk (`_forked_forward`), its documents walked in place: the chunk's segments in turn,
     a segment a document's tokens within it, each from the memory entering it, the chunk's own where its
     document continued from the chunk before, else its document's, taken up from its table at its first token
@@ -501,7 +508,7 @@ def _tpu_forked_forward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_ref
         through = after - jnp.int32(1)
         load = loads_ref[0, origin]
         memory, load_scale = _opened(given_ref, table, entries, turning, load, adds_ref[0, origin],
-                                     begun_ref[0, origin], carried)
+                                     begun_ref[0, origin], carried, fenced=fenced)
         operands, inside, _ = _windowed(x, b, c, a, origin, through)
         out, left = _chunk_forward(*operands, memory, apart=apart, load_scale=load_scale)
         if table is not None:
@@ -518,7 +525,7 @@ def _tpu_forked_forward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_ref
 
 def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_ref, c_ref, a_ref, entered_ref,
                          dy_ref, dfinal_ref, given_ref, *refs, held: int, entered: bool, turned: bool = False,
-                         apart: int = 0):
+                         apart: int = 0, fenced: bool = False):
     """`_tpu_forked_forward` read backwards, the chunks in reverse and each chunk's segments last first, the
     table the forward's last (`table`: each slot stored once, before every document that loads it): a
     segment's gradients from its window (`_chunk_backward`), the state it left's its slot's gradient where it
@@ -554,7 +561,8 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
                                    lambda t, at: jnp.where(_marked(loads_ref, t), t, at), jnp.int32(0))
         load, add = loads_ref[0, origin], adds_ref[0, origin]
         document = begun_ref[0, origin]
-        memory, load_scale = _opened(given_ref, table, entries, turning, load, add, document, start)
+        memory, load_scale = _opened(given_ref, table, entries, turning, load, add, document, start,
+                                     fenced=fenced)
         dleft = jnp.where(through == jnp.int32(count - 1), dnext, 0.0)
         if dtable is not None:
             store = stores_ref[0, through]
@@ -718,7 +726,8 @@ def _walk(x, b, c, a, state, forked, *, chunk_size: int, platform: str, held: in
         operands = (*marks, *operands, *sides)
         inputs = ((_tokens_spec(chunks, chunk_size, reverse=reverse),) * len(marks) + inputs
                   + tuple(_whole(part.shape[2:]) for part in sides))
-        options = {"held": held, "entered": written is not None, "turned": turning is not None}
+        options = {"held": held, "entered": written is not None, "turned": turning is not None,
+                   "fenced": _interpreting(platform)}
         if reverse:
             body = functools.partial(_tpu_forked_backward, **options)
             shapes.extend(part.shape for part in active)

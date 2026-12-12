@@ -381,6 +381,11 @@ class _MetadataTree(Protocol):
     def tree(self) -> Variables: ...
 
 
+def stored_shapes(metadata: Mapping) -> dict:
+    """Recover the array shapes a checkpoint stores, before choosing a device layout."""
+    return jax.tree.map(lambda meta: jax.ShapeDtypeStruct(meta.shape, meta.dtype), dict(metadata))
+
+
 def _item_metadata(metadata: _StepFacts | ocp.metadata.StepMetadata) -> Variables:
     """The named state tree a step's metadata holds (`_StepFacts.item_metadata`), or one item's in Orbax's
     metadata of it (a stored collection's, `FROZEN_STORE`)."""

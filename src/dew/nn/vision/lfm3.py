@@ -4,10 +4,8 @@
 
 import dataclasses
 
-from flax import linen as nn
-
-from .common import ProjectorBase, TowerBase, TowerGeometry, head_width
-from .vit import MergeProjector, VisionTransformer, ViTLayout
+from .common import ProjectorBase, head_width
+from .vit import MergeProjector, ViTLayout, ViTTower
 
 
 def default_layer_types(layers: int) -> tuple[str, ...]:
@@ -17,7 +15,7 @@ def default_layer_types(layers: int) -> tuple[str, ...]:
 
 
 @dataclasses.dataclass(frozen=True)
-class Lfm3VlVision(TowerBase):
+class Lfm3VlVision(ViTTower):
     """LFM3-VL's trunk geometry under its vision_config's names.
 
     Its layout (`ViTLayout`): a bias-free map of each patch's channel-then-time pixels in merge-block
@@ -70,13 +68,6 @@ class Lfm3VlVision(TowerBase):
             order=("patches",) * depth, sinks=(False,) * depth, pre_norm="rms", outer_norm_eps=self.norm_eps,
             rope_theta=self.rope_theta, attention_bias=False, qk_norm=True, conv_kernel=self.conv_kernel_size,
             scale_after_cast=True)
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
-
-    def geometry(self) -> TowerGeometry:
-        return TowerGeometry(patch_size=self.patch_size, block_size=self.spatial_merge_size,
-                             channels=self.in_channels)
 
 
 class Lfm3VlProjector(MergeProjector, ProjectorBase):

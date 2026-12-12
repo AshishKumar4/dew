@@ -17,7 +17,7 @@ from .common import (
     merger_projector,
     unplaced,
 )
-from .vit import PATCH_CONVOLUTION, patch_convolution, translate_vit_weights
+from .vit import PATCH_CONVOLUTION, PATCH_SHAPES
 
 _BLOCK_MAPS = {("attn", "qkv"): ("self_attn", "qkv_proj"), ("attn", "proj"): ("self_attn", "o_proj"),
                ("mlp", "gate_proj"): ("mlp", "gate_proj"), ("mlp", "up_proj"): ("mlp", "up_proj"),
@@ -64,8 +64,7 @@ def translate_mimo_projector_config(hf_config: Mapping[str, object], text_width:
     return merger_projector(hf_config, text_width, "mimo", bias=False)
 
 
-MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, read=translate_vit_weights,
-                                    shapes=patch_convolution)
+MIMO_VISION = TowerLayout("visual.", _MIMO_ROUTES, shapes=PATCH_SHAPES)
 
 
 # MiMo's merger stores no biases (MiMoVisionPatchMerger's released tensors).
