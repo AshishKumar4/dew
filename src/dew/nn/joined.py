@@ -326,8 +326,8 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
     MXFP8's cotangent blocks) would otherwise take some columns of each."""
     if axis not in (-2, -1):
         raise ValueError(f"the projections stack on output axis -2 or -1, not {axis}")
-    leaves = _leaves(projections, x.shape[-1])
-    side_by_side = axis == -2 or (leaves is not None and any(_recipe_takes(leaves.kernels)))
+    # The join's projections are of one width, each taken alike with their join (`JOIN_SUPPORTS`).
+    side_by_side = axis == -2 or recipe_takes(x.shape[-1], projections[0].features)
 
     def stacked(parts: tuple) -> jax.Array:
         # A kernel is [inputs, features]; the stacked axis sits beside its features, before them where side
