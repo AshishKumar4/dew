@@ -354,6 +354,12 @@ def _staged_words(codes, xp=jnp):
     return xp.swapaxes(bits.packed(xp.swapaxes(nibbles, -1, -2), bits.E2M1, xp), -1, -2)
 
 
+def _source_blocks(x, depth, transpose):
+    """Split the contraction in place and return its within-block axis."""
+    axis = x.ndim - (2 if transpose else 1)
+    return x.reshape(*x.shape[:axis], x.shape[axis] // depth, depth, *x.shape[axis + 1:]), axis + 1
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MxFp8:
@@ -376,16 +382,14 @@ class MxFp8:
         wide = at_least_fp32(x.dtype)
         if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
             x = x.astype(wide)
-        axis, per = x.ndim - (2 if transpose else 1), formats_of.MXFP8.depth
-        blocks = x.reshape(*x.shape[:axis], x.shape[axis] // per, per, *x.shape[axis + 1:])
-        peak = largest_magnitude(blocks, axis + 1, keepdims=True)
+        blocks, axis = _source_blocks(x, formats_of.MXFP8.depth, transpose)
+        peak = largest_magnitude(blocks, axis, keepdims=True)
         exponent, stored = mxfp8_scale_bytes(peak.astype(wide))
         # Even the least scale's reciprocal is normal. A float32 peak's exponent is at
         # most 127, hence its reciprocal scale exponent lies in [-119, 127]. For float64
         # the entire E8M0 range is normal. Never materialize a subnormal divisor.
         scaled = (blocks.astype(wide) * exact_power2(-exponent, wide)).reshape(x.shape)
-        scales = jax.lax.bitcast_convert_type(stored.squeeze(axis + 1).astype(jnp.uint8),
-                                              formats_of.MXFP8.scale)
+        scales = jax.lax.bitcast_convert_type(stored.squeeze(axis).astype(jnp.uint8), formats_of.MXFP8.scale)
         if transpose:
             scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)
         return cls(fake_quant.fp8_codes(scaled, stored=True), scales)
@@ -517,17 +521,17 @@ class NvFp4Block:
     scale: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None) -> "NvFp4Block":
-        """`x` (`[..., depth]`) as NVFP4 along its depth, `bits.nvfp4_quantized`'s rule (one tensor scale,
-        its largest magnitude over 6 x 448; each block's the least E4M3 at or above its largest magnitude
-        over 6 times it; each value rounded to E2M1, ties to even), at the operand's width (`at_least_fp32`:
-        a float64 truth's float32 values quantize to the same operand). `tensor_scale`, the tensor scale in
-        place of `x`'s own (a delayed-scaling recipe's, `bits.nvfp4_coded`'s `tensor`, row 12721)."""
+    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *,
+                  transpose: bool = False) -> "NvFp4Block":
+        """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
+        Only the codes and scales a transposed product reads change orientation."""
         x = jnp.asarray(x)
-        x = x.astype(at_least_fp32(x.dtype))
-        codes, scales, scale = bits.nvfp4_coded(x.reshape(-1, x.shape[-1]).T, tensor_scale)
-        values = _e2m1_values(codes.T).reshape(x.shape).astype(jnp.float4_e2m1fn)
-        return cls(values, scales.T.reshape(*x.shape[:-1], -1), scale)
+        blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
+        values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis, tensor_scale)
+        values = values.reshape(x.shape)
+        if transpose:
+            values, scales = values.swapaxes(-1, -2), scales.swapaxes(-1, -2)
+        return cls(values.astype(jnp.float4_e2m1fn), scales, scale)
 
     @classmethod
     def encoded(cls, codes: jax.Array, scales: jax.Array, scale: jax.Array) -> "NvFp4Block":

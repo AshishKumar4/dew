@@ -748,39 +748,27 @@ def test_e8m0_bit_form_is_exact():
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
                                  pytest.param("sm90", marks=lowers("sm90"))])
 def test_gemm_quantized_nvfp4_block_matches_bits_nvfp4_coded_and_lowers(gpu: str):
-    """`quantized.gemm_quantized`, matching `formats.NvFp4Block.quantized` and `formats.MxFp8.quantized`;
-    lowering through Mosaic GPU on sm80/sm90 (rows 8547, 12037)."""
+    """Match the standalone operands and lower the fused product through Mosaic."""
     rng = np.random.default_rng(8547)
-    x = jnp.asarray(rng.standard_normal((64, 64)) / np.sqrt(64), jnp.bfloat16)
-    w = jnp.asarray(rng.standard_normal((64, 64)) / np.sqrt(64), jnp.bfloat16)
+    x, w = jnp.asarray(rng.standard_normal((2, 64, 64)) / 8, jnp.bfloat16)
     acc = jax.lax.dot(x, w, preferred_element_type=jnp.float32)
     ref_nv = formats.NvFp4Block.quantized(acc)
     got_nv = jax.jit(lambda a, b, s: quantized.gemm_quantized(
         a, b, minifloat=formats.NvFp4Block, tensor_scale=s))(x, w, ref_nv.scale)
-    assert isinstance(got_nv, formats.NvFp4Block)
-    np.testing.assert_array_equal(np.asarray(got_nv.codes), np.asarray(ref_nv.codes))
-    np.testing.assert_array_equal(np.asarray(got_nv.scales), np.asarray(ref_nv.scales))
-    np.testing.assert_array_equal(np.asarray(got_nv.scale), np.asarray(ref_nv.scale))
-    np.testing.assert_array_equal(np.asarray(got_nv.decoded()), np.asarray(ref_nv.decoded()))
-
     ref_mx = formats.MxFp8.quantized(acc)
     got_mx = jax.jit(lambda a, b: quantized.gemm_quantized(a, b, minifloat=formats.MxFp8))(x, w)
-    assert isinstance(got_mx, formats.MxFp8)
-    np.testing.assert_array_equal(np.asarray(got_mx.codes), np.asarray(ref_mx.codes))
-    np.testing.assert_array_equal(np.asarray(got_mx.scales), np.asarray(ref_mx.scales))
-    np.testing.assert_array_equal(np.asarray(got_mx.decoded()), np.asarray(ref_mx.decoded()))
-    with pytest.raises(ValueError):
-        quantized.gemm_quantized(x, jnp.ones((64, 33), jnp.bfloat16), minifloat=formats.MxFp8)
-    with pytest.raises(ValueError):
-        quantized.gemm_quantized(x, jnp.ones((64, 24), jnp.bfloat16), minifloat=formats.NvFp4Block)
-    x_s = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
-    w_s = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
-    s_s = jax.ShapeDtypeStruct((), jnp.float32)
+    for got, want in ((got_nv, ref_nv), (got_mx, ref_mx)):
+        jax.tree.map(np.testing.assert_array_equal, got, want)
+        np.testing.assert_array_equal(got.decoded(), want.decoded())
+    for width, form in ((33, formats.MxFp8), (24, formats.NvFp4Block)):
+        with pytest.raises(ValueError):
+            quantized.gemm_quantized(x, jnp.ones((64, width), jnp.bfloat16), minifloat=form)
+    matrix = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), gpu)
     with (generation.assumed(gpu), jax.sharding.use_abstract_mesh(mesh),
           generation.chosen(grouped_matmul="mosaic")):
         jax.jit(lambda a, b, s: quantized.gemm_quantized(a, b, minifloat=bits.E2M1, tensor_scale=s)).trace(
-            x_s, w_s, s_s).lower(lowering_platforms=("cuda",))
+            matrix, matrix, jax.ShapeDtypeStruct((), jnp.float32)).lower(lowering_platforms=("cuda",))
 
 
 def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
@@ -1025,14 +1013,26 @@ def test_an_nvfp4_products_gathered_gradient_in_a_checked_map_is_the_tokens_sum(
 
 def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     quantize = formats.NvFp4Block.quantized
+    # Each scale's exact endpoint and its two neighbours, with both signs of every code tie.
+    table = np.arange(1, 127, dtype=np.uint8).view(jnp.float8_e4m3fn).astype(np.float32)
+    peak = 6 * table
+    limits = np.stack([np.nextafter(peak, 0), peak, np.nextafter(peak, np.inf)])
+    ties = np.array([0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], np.float32)
+    rows = np.broadcast_to(table[:, None] * np.r_[ties, -ties], (*limits.shape, 16)).copy()
+    rows[..., 0] = limits
+    got = jax.jit(lambda x: quantize(x, jnp.float32(1), transpose=True))(rows.swapaxes(-1, -2))
+    scales = table[np.searchsorted(table, limits / 6).clip(max=len(table) - 1)]
+    codes = np.clip(rows / scales[..., None], -6, 6).astype(jnp.float4_e2m1fn)
+    np.testing.assert_array_equal(np.asarray(got.scales, np.float32)[..., 0], scales)
+    np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), codes.view(np.uint8))
     x = jnp.asarray(np.random.default_rng(12721).normal(size=(64, 128)), jnp.float32)
     own = quantize(x)
     at_four = quantize(x, 4 * own.scale)
     for got, want in ((quantize(x, own.scale), own), (at_four, quantize(x / 4, own.scale))):
         for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    assert float(at_four.scale) == 4 * float(own.scale)
-    clipped = formats.NvFp4Block.quantized(x, own.scale / 64)
+    np.testing.assert_array_equal(at_four.scale, 4 * own.scale)
+    clipped = quantize(x, own.scale / 64)
     assert float(np.max(np.asarray(clipped.scales, np.float32))) == 448.0
     assert float(np.max(np.abs(np.asarray(clipped.codes, np.float32)))) == 6.0
     history = jnp.asarray([0.5, float(jnp.max(jnp.abs(x))), 2.0], jnp.float32)

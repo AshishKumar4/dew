@@ -30,10 +30,6 @@ FP4 codecs, these quantizers and the fixture generators all read it."""
 E2M1_MIDPOINTS = (E2M1[:7] + E2M1[1:8]) / 2
 """The magnitudes halfway between neighbouring E2M1 values, 0.25 up to 5."""
 
-E2M1_TIES_UP = np.arange(7) % 2 == 1
-"""Whether a magnitude exactly on each midpoint rounds up, to even: where the
-lower neighbour's mantissa bit, its code's bit 0, is 1 (0.5, 1.5, 3)."""
-
 E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 """E4M3FN's largest finite value, 448, which a block's amax is scaled to."""
 
@@ -87,25 +83,26 @@ def _e2m1(values):
     return _round(values, 1, 0)
 
 
-def _e2m1_quotient(values, scale):
-    """E2M1 of `values / scale` under an E4M3 scale, ties to even, clamped to
-    +-6, without dividing: |values| is compared with each midpoint times the
-    scale, a product of at most 7 significant bits and so exact, which
-    rounds the exact quotient. For bf16 values that is the rounding of the
-    correctly rounded quotient the kernel divides to, since a bf16 value off
-    a midpoint times the scale lies further from it than half an fp32 ulp of
-    the quotient. A division would not do: XLA divides by a broadcast
-    through its reciprocal, and XLA GPU's division is not correctly rounded,
-    either of which carries a quotient across a tie (-0.146484375 /
-    0.1171875 comes out -1.2500001, rounding to -1.5 where the kernel's
-    -1.25 rounds to -1.0)."""
+def e2m1_quotient(values, scale, *, encoded: bool = False):
+    """Round a quotient under a positive E4M3 scale, either to its code or its value.
+    A midpoint times the scale uses at most seven bits. A float32 input either equals
+    it or divides to a value more than half a float32 ulp from the midpoint: a step
+    in the input spans at least 1 / 1.875 ulps in the quotient. Comparing before the
+    division therefore gives the same E2M1 rounding as a correctly rounded division."""
     magnitude = jnp.abs(values)
-    index = sum(((magnitude > point * scale) | ((magnitude == point * scale) if up else False))
-                .astype(jnp.int32) for point, up in zip(E2M1_MIDPOINTS.tolist(), E2M1_TIES_UP.tolist(),
-                                                        strict=True))
-    return jnp.copysign(jnp.asarray(E2M1[:8])[index], values)
 
+    def pick(first, end):
+        if end == first + 1:
+            return np.uint32(first) if encoded else E2M1[first]
+        middle = (first + end) // 2
+        cut = E2M1_MIDPOINTS[middle - 1] * scale
+        below = magnitude <= cut if middle % 2 else magnitude < cut
+        return jnp.where(below, pick(first, middle), pick(middle, end))
 
+    result = pick(0, 8)
+    if encoded:
+        return result | (jnp.signbit(values).astype(jnp.uint32) << jnp.uint32(3))
+    return jnp.copysign(result, values)
 
 
 def _peak(axis, x):
@@ -216,8 +213,8 @@ def fp4_scaled_blocks(x, block: int, e4m3_scale: bool):
 
 def fp4_rounded(x, blocks, scale, e4m3_scale: bool):
     """`x` as E2M1 of its `blocks` over their `scale` (`fp4_scaled_blocks`), clamped to +-6, times the
-    scale: an E4M3 scale compared against (`_e2m1_quotient`), a power of two divided by exactly."""
-    rounded = _e2m1_quotient(blocks, scale) if e4m3_scale else fp4_codes(blocks / scale)
+    scale: an E4M3 scale compared against (`e2m1_quotient`), a power of two divided by exactly."""
+    rounded = e2m1_quotient(blocks, scale) if e4m3_scale else fp4_codes(blocks / scale)
     return straight_through(x, (rounded * scale).reshape(x.shape))
 
 
