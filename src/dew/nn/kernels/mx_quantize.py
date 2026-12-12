@@ -7,15 +7,14 @@ for the block maximum, another for the scale's select and another for the codes'
 
 import dataclasses
 import math
+import typing
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.fake_quant import E4M3_MAX
-from dew.nn.float_bits import exact_power2, largest_magnitude
 from dew.nn.kernels import formats, generation
-from dew.nn.kernels.formats import mxfp8_scale_bytes
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm import launched_whole
@@ -107,8 +106,13 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
     """The launch over `x` (`[..., rows, depth]`) at `tile` and `warps`: codes float8_e4m3fn and scales
     float8_e8m0fnu, `x`'s shape and `[..., depth / 32]`, or with `transpose` blocked along its rows,
     `[..., depth, rows]` and `[..., depth, rows / 32]`; interpreted by Pallas where `interpret`. `live`, an
-    int32 scalar: each group's rows from it on read as zeros, every row read where None."""
-    codes, scales = _run(x, transpose, interpret, tile, warps, live, None)
+    int32 scalar: each group's rows from it on read as zeros, every row read where None. The shared block map
+    (`rows.map_blocks`) walks its blocks of 32 along the source's columns or, transposed, its rows."""
+    from dew.nn.kernels.templates import rows
+
+    codes, scales = rows.map_blocks(x, _coded, block=MXFP8.depth,
+                                    name="mx_quantize", transpose=transpose, interpret=interpret,
+                                    code_dtype=jnp.float8_e4m3fn, live=live, tile=tile, warps=warps)
     return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
 
 
@@ -116,56 +120,38 @@ def decoded_launch(x: jax.Array, *, transpose: bool, interpret: bool, dtype, til
                    warps: int = WARPS) -> jax.Array:
     """`launch`'s quantization of `x`, its values stored in `x`'s layout in `dtype` (`MxFp8.decoded`'s
     arithmetic, each code times its block's scale) in place of its codes and scales."""
-    return _run(x, transpose, interpret, tile, warps, None, jnp.dtype(dtype))
-
-
-def _run(x: jax.Array, transpose: bool, interpret: bool, tile: tuple[int, int], warps: int, live, decoded):
-    """The launch over `x` (`rows.map_blocks`, its blocks of 32 along the source's columns or, transposed, its
-    rows; each matrix's rows past `live` read as zeros): its codes and scale bytes as `launch` lays them, or
-    its values in `decoded` in `x`'s own layout where given."""
     from dew.nn.kernels.templates import rows
 
-    def coded(values):
-        return _coded(values, along=1)
-
-    def values_of(values):
-        return _decoded(values, along=1, dtype=decoded)
-
-    return rows.map_blocks(x, coded if decoded is None else values_of, block=MXFP8.depth,
-                           name="mx_quantize" if decoded is None else "mx_dequantize", transpose=transpose,
-                           interpret=interpret, code_dtype=jnp.float8_e4m3fn if decoded is None else decoded,
-                           live=live, decoded=decoded is not None, tile=tile, warps=warps)
+    # A decoded map returns its one array of values (`rows.map_blocks`' `decoded`).
+    return typing.cast(jax.Array, rows.map_blocks(
+        x, lambda values: _decoded(values, dtype=jnp.dtype(dtype)), block=MXFP8.depth,
+        name="mx_dequantize", transpose=transpose, interpret=interpret, code_dtype=jnp.dtype(dtype),
+        decoded=True, tile=tile, warps=warps))
 
 
-def _coded(x: jax.Array, *, along: int) -> tuple[jax.Array, jax.Array]:
-    """A float32 tile's E4M3 codes and E8M0 scale bytes (uint8), its blocks of 32 along axis `along`
+def _coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """A float32 tile's E4M3 codes and E8M0 scale bytes (uint8), its blocks of 32 along its last axis
     (`_blocked`)."""
-    codes, stored, reduced = _blocked(x, along)
-    return codes.reshape(x.shape), stored.astype(jnp.uint8).squeeze(reduced)
+    codes, stored = _blocked(x)
+    return codes.reshape(x.shape), stored.astype(jnp.uint8).squeeze(-1)
 
 
-def _decoded(x: jax.Array, *, along: int, dtype) -> jax.Array:
+def _decoded(x: jax.Array, *, dtype) -> jax.Array:
     """A float32 tile's values quantized (`_blocked`) and decoded in `dtype` (`formats.MxFp8.decoded`'s
     arithmetic): each code times its block's scale."""
-    codes, stored, _ = _blocked(x, along)
+    codes, stored = _blocked(x)
     held = stored.astype(jnp.int32)
     exponent, invalid = (jnp.broadcast_to(each, codes.shape) for each in (held - 127, held == 0xFF))
     return formats._mxfp8_decoded(dtype, codes, exponent, invalid).reshape(x.shape)
 
 
-def _blocked(x: jax.Array, along: int) -> tuple[jax.Array, jax.Array, int]:
-    """A float32 tile's blocks of 32 along axis `along`: their E4M3 codes in the blocks' shape, each block's
-    scale `formats.mxfp8_scale_bytes`' of its largest magnitude (`float_bits.largest_magnitude`'s) kept
-    along the reduced axis, and that axis; the values times the scale's exact reciprocal power, then rounded
-    to E4M3, past 448 saturated and a NaN kept."""
-    rows, columns = x.shape
-    per = MXFP8.depth
-    blocks = x.reshape(rows // per, per, columns) if along == 0 else x.reshape(rows, columns // per, per)
-    reduced = 1 if along == 0 else 2
-    exponent, stored = mxfp8_scale_bytes(largest_magnitude(blocks, reduced, keepdims=True))
-    power = exact_power2(-exponent, jnp.float32)
-    scaled = blocks * power
-    # Past E4M3's largest a value saturates there, as the CUDA convert's satfinite does; a NaN stays one.
+def _blocked(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """A float32 tile's blocks of 32 along its last axis (the shared block map's orientation): their E4M3
+    codes in the blocks' shape and each block's scale bytes, kept along its last axis (`formats.
+    mxfp8_normalized`); past 448 a value saturates there, as the CUDA convert's satfinite does, and a NaN
+    stays one."""
+    blocks, axis = formats._source_blocks(x, MXFP8.depth, transpose=False)
+    scaled, stored = formats.mxfp8_normalized(blocks, axis, jnp.float32)
     saturated = jnp.where(scaled > 0, E4M3_MAX, -E4M3_MAX)
     scaled = jnp.where(jnp.abs(scaled) > E4M3_MAX, saturated, scaled)
-    return scaled.astype(jnp.float8_e4m3fn), stored, reduced
+    return scaled.astype(jnp.float8_e4m3fn), stored

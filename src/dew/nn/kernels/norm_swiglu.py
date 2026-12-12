@@ -769,7 +769,6 @@ class _Norm(NamedTuple):
     multiplies them (`norms.OutputNorm.rounded`), the weighted norm rounded before a gate after it."""
 
 
-@tuning.lowered_once(('kernel', 'name', 'outputs', 'grid', 'warps', 'interpret', 'arithmetic'))
 @dataclasses.dataclass(frozen=True)
 class _Relieved(tuning.KernelOp):
     """A norm launch whose derivation reads its refusals (`report.refused`: a compile found its kernel

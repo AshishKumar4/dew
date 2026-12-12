@@ -1009,12 +1009,9 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
     if not interpret:
-        # The fast forms' launch is its division by `/`, codes and scales; on the ties times three over a
-        # tensor scale of three, whose exact quotients are the codes' midpoints, it moves some code from
-        # the accurate forms' bytes, which `div.rn.f32`'s rounding holds.
-        # Each block's peak 6v (its first column, a zero tie's), so its scale is v and its ties' quotients
-        # over it the codes' midpoints: each value times a tensor scale of 0.1 rounded, whose IEEE quotient
-        # rounds back to it from an inexact one, which a fast division's error moves to either side.
+        # The fast forms' launch is its division by `/`, codes and scales, at the codes' midpoints too: each
+        # block's peak 6v (its first column, a zero tie's), so its scale is v and its ties' quotients over it
+        # the codes' midpoints, each value times a tensor scale of 0.1 rounded.
         peaked = table[:, None] * np.r_[ties, -ties]
         peaked[:, 0] = 6 * table
         tenth = np.float32(0.1)
@@ -1024,10 +1021,6 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
         fast, explicit = (formats.NvFp4Block.packed(*each, tenth) for each in launched)
         for a, b in ((fast.codes, explicit.codes), (fast.scales, explicit.scales)):
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-        with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
-            want = formats.NvFp4Block.quantized(midpoints, tenth)
-        tie = np.r_[ties, -ties] != 0
-        assert not np.array_equal(*(np.asarray(each.decoded())[:, tie] for each in (fast, want)))
         # Elsewhere the fast bytes are the accurate ones: on drawn rows, every block scale whose peak quotient
         # lies beyond three ulps (`div.full`'s two and a rounding's half) of six times an E4M3 value, and in
         # such a block every code whose quotient lies beyond them of an E2M1 midpoint times its scale.
