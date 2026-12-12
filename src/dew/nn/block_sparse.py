@@ -310,7 +310,7 @@ def msa_scores(dtype, precision, *, wide_logits: bool = False,
     the template's walk, as that walk weighs them, its policy the template's own
     (`attention_route.softmax_logits`: the fast fold, its rewalk past its reach, or the accurate form's raw
     differences, over the keys the row weighs, `allowed`); on any other, as the
-    reference path forms them (`attention.reference_scores`, a logit at a time range-safe), at the call's
+    reference path forms them (`attention.reference_scores`, jax.nn's form), at the call's
     `dtype`, logit width and `score_precision` of its precision, its fp32 sums (a bf16 teacher's 4096 and
     4097 kept apart, audit 2026-11-27 P01)."""
     def scores(query: jax.Array, key: jax.Array, allowed: jax.Array) -> jax.Array:
@@ -661,14 +661,13 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         # scores among those it takes by score, at the slots its forced own block leaves.
         sow_selection(self, pooled, None, taken, min(self.top_k, pooled.shape[-1]) - 1)
         # Its indexed call prepared once and its route decided once where its dispatch decides it (the
-        # selector's, at a sequence exchange's instance's geometry, the call range-safe so no route forming
-        # its raw products whole takes it, `AttentionCase.range_safe`), the call run on that decision and
-        # its teacher forming its logits as that route does (`msa_scores`), on any mesh.
+        # selector's, at a sequence exchange's instance's geometry), the call run on that decision and its
+        # teacher forming its logits as that route does (`msa_scores`), on any mesh.
         bounds = block_runs(key.shape[1], self.block)
         options = {"dtype": self.ctx.dtype, "precision": self.ctx.precision,
                    "force_fp32_for_softmax": self.ctx.force_fp32_for_softmax,
                    "wide_logits": self.ctx.wide_logits, "softcap": self.ctx.attn_logit_softcap,
-                   "scale_logits": True, "range_safe": True}
+                   "scale_logits": True}
         prepared = indexed_call(query, key, value, selected, bounds, **options)
         if self.is_initializing() or not self.is_mutable_collection(INDEXER_COLLECTION):
             # No teacher reads the route: the call decides it at its dispatch alone, never traced ahead.

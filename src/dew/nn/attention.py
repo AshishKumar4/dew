@@ -12,7 +12,7 @@ import dataclasses
 import functools
 import importlib
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, get_args, runtime_checkable
 
 import jax
@@ -26,7 +26,7 @@ from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from dew import _cache
-from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import holes, own_preset
@@ -718,14 +718,11 @@ def _scores_dot(precision, dtype, scale_logits: bool) -> tuple[dict, bool]:
 
 
 def scored(subscripts: str, query: jax.Array, key: jax.Array, *, precision, dtype, wide_logits: bool = False,
-           scale_logits: bool = False, query_scale: float | None = None, safe: bool = False) -> jax.Array:
+           scale_logits: bool = False, query_scale: float | None = None) -> jax.Array:
     """The reference path's logits of `scaled_operands`' query and key (`reference_attention`), `dtype` the
     call's operands' own: their product (`unscaled_scores`), then under `wide_logits` or `scale_logits` the
-    call's scale, 1/sqrt(D) or `query_scale`: jax.nn's form as jax.nn writes it, or, for a call that asks its
-    logits range-safe (`safe`, `AttentionCase.range_safe`: MSA's), range-safe (`range_safe`: each logit
-    jax.nn's own where its raw product is finite, the prescaled one's where not). A call that does not ask
-    keeps jax.nn's arithmetic op for op, which a program's own attention written out is equal to
-    (`dew.algebra.recognize` proves it so)."""
+    call's scale, 1/sqrt(D) or `query_scale`: jax.nn's form as jax.nn writes it, op for op, which a program's
+    own attention written out is equal to (`dew.algebra.recognize` proves it so)."""
     from .kernels.templates import attention as template
 
     def product(query, key):
@@ -734,128 +731,24 @@ def scored(subscripts: str, query: jax.Array, key: jax.Array, *, precision, dtyp
 
     if not (wide_logits or scale_logits):
         return product(query, key)
-    if not safe:
-        return product(query, key) * template.logit_scale(query.shape[-1], query_scale)
-    return range_safe(subscripts, product, query, key, dtype, query_scale,
-                      _scores_dot(precision, dtype, scale_logits)[0])
-
-
-def range_safe(subscripts: str, product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.Array,
-               key: jax.Array, dtype, query_scale: float | None, dot: dict) -> jax.Array:
-    """`product(query, key)` taken by the call's scale after it, jax.nn's form, each logit
-    jax.nn's own wherever that is finite (its arithmetic to the bit: a small bf16 query's low bits kept,
-    whatever else its row holds); a logit whose raw product is not, where `dtype`'s `template.prescale` states
-    a power below 1, its query taken by that power of two first and the product by the rest after, as the
-    template takes it, so a logit the scale keeps finite never overflows first (e.g. Q 2^127 against K -4
-    at width 16 has logit -2^127, raw product -2^129), however it overflowed: in the sum, or where
-    `product`'s dot narrows its operands (an fp32 query of 65536 under F16_F16_F32), the power split between
-    the query and the key as their logits need (`_prescale_splits`). A logit the power cannot hold is the
-    template's too: an operand past the narrowing's range by more than the scale's power (a query of `2^18`
-    at width 16 under F16_F16_F32) reads infinite, as jax.nn's form and the template's `prescale` read it. A
-    raw NaN or infinity the prescaled product keeps is its own (a NaN key's, an infinite one's). The prescaled
-    products are formed only where some raw one is not finite (`lax.cond`).
-
-    Its derivatives at every order are the contraction's as one ratio of its operands with the scale its
-    coefficient (`dew.algebra.contraction.contracted_ratio`, at `subscripts` and its site's own `dot`):
-    IEEE products, finite wherever the scaled logit is, its first jax.nn's own grouping at a normal scale.
-    Its value is the range-safe form above."""
-    from .kernels.templates import attention as template
-
-    width = query.shape[-1]
-    scale = template.logit_scale(width, query_scale)
-    power, _ = template.prescale(dtype, width, query_scale)
-    if power == 1.0:
-        return product(query, key) * scale
-
-    def prescaled(query, key):
-        # The power split between the operands by their headroom (`_prescale_splits`): an operand a
-        # narrowing dot makes infinite, either or both (e.g. -1, 65536 or 131072 against 65536 under
-        # F16_F16_F32).
-        def split(on_query, on_key):
-            return product(query * on_query, key * on_key) * (scale / power)
-
-        splits = _prescale_splits(power, query, key)
-        return _settled([functools.partial(split, *shares) for shares in splits])
-
-    def safe(query, key):
-        raw = product(query, key) * scale
-        finite = jnp.isfinite(raw)
-        return jax.lax.cond(jnp.all(finite), lambda: raw,
-                            lambda: jnp.where(finite, raw, prescaled(query, key)))
-
-    from dew.algebra.contraction import contracted_ratio
-
-    inputs, output = subscripts.split("->")
-    formed = jax.eval_shape(product, query, key).dtype
-
-    def meaning(query, key):
-        return contracted_ratio(inputs.split(","), output, (query, key), scale, formed, einsum=dot)
-
-    return bind(Statement("test_jax_nns_range_safe_form_holds_every_order", meaning=meaning),
-                Realization(safe, kind=Protected()))(query, key)
-
-
-def _prescale_splits(power: float, query: jax.Array, key: jax.Array
-                     ) -> list[tuple[jax.Array, jax.Array]]:
-    """A prescale `power` (a power of two below 1) split between a product's query and key, each share a
-    power of two in its operand's dtype, in the order a range-safe form takes them where the one before
-    leaves a logit non-finite (`_settled`): first by the operands' headroom, their largest entries' exponents
-    brought as near each other as the power allows (a query of 65536 against a key of 131072 at 1/8 halves
-    the query and quarters the key, both 32768); then every split of the power's exponent, all on the key
-    to all on the query (a power of at least `2^-5` for widths to 1024: at most six), for a logit whose own
-    operands the whole call's headroom misjudges (e.g. -1 against 65536 beside -131072 against 1). The
-    forward and its pullback take the same."""
-    def exponent(operand):
-        largest = jax.lax.stop_gradient(jnp.max(jnp.abs(operand), initial=0))
-        return jnp.frexp(jnp.where(jnp.isfinite(largest) & (largest > 0), largest, 1))[1]
-
-    def shares(on_query):
-        return (jnp.ldexp(jnp.ones((), query.dtype), -on_query),
-                jnp.ldexp(jnp.ones((), key.dtype), on_query - total))
-
-    total = -int(np.frexp(power)[1] - 1)
-    headroom = jnp.clip((total + exponent(query) - exponent(key) + 1) // 2, 0, total)
-    return [shares(headroom), *(shares(jnp.int32(on_query)) for on_query in range(total + 1))]
-
-
-def _settled[T](candidates: list[Callable[[], T]]) -> T:
-    """The first of `candidates` (each a function of no argument, an array or a tuple of them), each entry
-    it leaves non-finite taken from the next, which is formed only where one is (`lax.cond`)."""
-    def finite(value) -> jax.Array:
-        return _finite(jax.tree.leaves(value))
-
-    def taken(value, candidate):
-        return jax.tree.map(lambda entry, other: jnp.where(jnp.isfinite(entry), entry, other), value,
-                            candidate())
-
-    value = candidates[0]()
-    for candidate in candidates[1:]:
-        value = jax.lax.cond(finite(value), lambda value=value: value,
-                             lambda value=value, candidate=candidate: taken(value, candidate))
-    return value
-
-
-def _finite(arrays: Sequence[jax.Array]) -> jax.Array:
-    """Whether every entry of every array is finite."""
-    return functools.reduce(jnp.logical_and, (jnp.all(jnp.isfinite(each)) for each in arrays))
+    return product(query, key) * template.logit_scale(query.shape[-1], query_scale)
 
 
 def reference_scores(query: jax.Array, key: jax.Array, subscripts: str, *, precision=None,
                      wide_logits: bool = False, scale_logits: bool = False) -> jax.Array:
-    """The reference path's logits of `query` and `key` (`reference_attention`) for a call that asks them
-    range-safe (`AttentionCase.range_safe`), formed as it forms them, operand scaling, product and scale
-    after: a computation that trains toward the attention's own weights reads its logits here (MSA's
-    teacher on the reference path, `block_sparse.msa_scores`, whose call is range-safe)."""
+    """The reference path's logits of `query` and `key` (`reference_attention`), formed as it forms them,
+    operand scaling, product and scale after: a computation that trains toward the attention's own weights
+    reads its logits here (MSA's teacher off the template's walk, `block_sparse.msa_scores`)."""
     dtype = query.dtype
     query, key = scaled_operands(query, key, wide_logits=wide_logits, scale_logits=scale_logits)
     return scored(subscripts, query, key, precision=precision, dtype=dtype, wide_logits=wide_logits,
-                  scale_logits=scale_logits, safe=True)
+                  scale_logits=scale_logits)
 
 
 def reference_attention(query, key, value, *, mask=None, bias=None, sinks=None, softcap=None, dtype=None,
                         precision=None, force_fp32_for_softmax=True, dropout_rate=0.0, dropout_seed=None,
                         dropout_places=None, wide_logits=False, scale_logits=False, mask_fill=None,
-                        query_scale=None, logit_floor=None, skipped=None, excluded=False, range_safe=False):
+                        query_scale=None, logit_floor=None, skipped=None, excluded=False):
     """Attend over [B, S, H, D] in plain XLA ops, every score policy on one pipeline.
 
     It is flax's reference attention, op for op: the query scaled by
@@ -893,8 +786,6 @@ def reference_attention(query, key, value, *, mask=None, bias=None, sinks=None, 
     (-inf) and a masked row of no mass (every logit -inf) zero, as the template and the kernels
     exclude it: a visible key whose own logit is its dtype's least is never
     tied by a masked one, and a visible score that is not a number stays one.
-    `range_safe` forms a scaled-after call's logits as the template takes them
-    where its raw products overflow (`scored`, `AttentionCase.range_safe`).
 
     A kernel's portable rule states its own walk (Splash's, `splash._splash_portable`):
     `query_scale`, the scale its query takes in place of `D ** -0.5` (1 where the query comes scaled);
@@ -921,13 +812,12 @@ def reference_attention(query, key, value, *, mask=None, bias=None, sinks=None, 
             and query_scale is None and logit_floor is None and products.weighted is None):
         attend = functools.partial(reference_attention, softcap=softcap, precision=precision,
                                    force_fp32_for_softmax=force_fp32_for_softmax, wide_logits=wide_logits,
-                                   scale_logits=True, mask_fill=mask_fill, excluded=excluded,
-                                   range_safe=range_safe)
+                                   scale_logits=True, mask_fill=mask_fill, excluded=excluded)
         return _grouped_as_jax_nn(attend, query, key, value, mask, bias)
     scaled_query, scoring = scaled_operands(query, key, wide_logits=wide_logits, scale_logits=scale_logits,
                                             query_scale=query_scale)
     logits_of = functools.partial(scored, precision=products, dtype=dtype, wide_logits=wide_logits,
-                                  scale_logits=scale_logits, query_scale=query_scale, safe=range_safe)
+                                  scale_logits=scale_logits, query_scale=query_scale)
 
     if skipped is not None:
         value, logits = _skipped_logits(logits_of, scaled_query, scoring, value, skipped)
@@ -1190,14 +1080,14 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
                                  dropout_rng=None, deterministic=True, key_segment_ids=None,
                                  key_value_seq_starts=None, block_groups=None, image_groups=None,
                                  key_valid=None, key_runs=None, places=None, query_slots=None,
-                                 scale_logits=False, mask_fill: float | None = None, range_safe=False,
+                                 scale_logits=False, mask_fill: float | None = None,
                                  route: Route | None = None, deciding: list[Route] | None = None,
                                  query_prologue: Hook | None = None, key_prologue: Hook | None = None,
                                  output_hook: Hook | None = None):
     """Attend over [B, S, H, D] queries, keys and values: [B, S, H, Dv] out.
 
     `implementation` names the kernel (`AttentionImpl`, dispatched by `attention_kernel`, whose
-    `range_safe`, `route` and `deciding` these are); the parameter tree never depends on it. Keys and
+    `route` and `deciding` these are); the parameter tree never depends on it. Keys and
     values may carry fewer heads (grouped-query attention) and the value a narrower head width
     (DeepSeek's latent attention, `widen_value_heads`), so kernel selection reads the query alone.
 
@@ -1284,8 +1174,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
         attention_kernel, dtype=dtype, precision=precision,
         force_fp32_for_softmax=force_fp32_for_softmax, implementation=implementation,
         softcap=softcap, wide_logits=wide_logits, scale_logits=scale_logits, mask_fill=mask_fill,
-        in_key=in_key, max_segments=max_segments, range_safe=range_safe, route=route, deciding=deciding,
-        prologues=prologues)
+        in_key=in_key, max_segments=max_segments, route=route, deciding=deciding, prologues=prologues)
     rate = dropout_rate if words is not None else 0.0
     if shards > 1:
         out = sequence_parallel_attention(
@@ -1524,7 +1413,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                      key_value_seq_starts=None, block_groups=None, image_groups=None, key_valid=None,
                      key_runs=None, places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                      dropout_places=None, wide_logits: bool = False, scale_logits: bool = False,
-                     mask_fill: float | None = None, in_key: bool = False, range_safe: bool = False,
+                     mask_fill: float | None = None, in_key: bool = False,
                      route: Route | None = None, deciding: list[Route] | None = None,
                      prologues: tuple[Hook, Hook] | None = None):
     """Dispatch one whole-sequence attention call to the kernel it names,
@@ -1533,8 +1422,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     'auto' resolves here, once, against this call's shapes and backend, and `_attention_kernel` runs the call
     on the kernel it resolved to. A query row that sees no key comes back zero whichever kernel ran
     (`visible_rows`), inside a sequence exchange too; under a `mask_fill` it reads what the fill gives it
-    (`_filled`). `range_safe` asks its logits range-safe (`AttentionCase.range_safe`, the reference path's
-    and the template's); a given `route` runs as it is, and `deciding` collects it (`dispatched_route`);
+    (`_filled`). A given `route` runs as it is, and `deciding` collects it (`dispatched_route`);
     `prologues` as `_prologues_kept` keeps them.
     """
     if sliding_window is not None and sliding_window < 1:
@@ -1553,7 +1441,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
             implementation=implementation, softcap=softcap, key_value_seq_lengths=key_value_seq_lengths,
             key_value_seq_starts=key_value_seq_starts, wide_logits=wide_logits, scale_logits=scale_logits,
-            mask_fill=mask_fill, in_key=in_key, range_safe=range_safe, route=route, deciding=deciding),
+            mask_fill=mask_fill, in_key=in_key, route=route, deciding=deciding),
             query, key, value)
     lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
     starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
@@ -1564,8 +1452,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
              "key_value_seq_lengths": lengths, "key_value_seq_starts": starts, "block_groups": block_groups,
              "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
-             "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
-             "range_safe": range_safe}
+             "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits}
     if route is None:
         route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
     elif deciding is None:
@@ -1582,7 +1469,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
         dropout_rate=dropout_rate, wide_logits=wide_logits, scale_logits=scale_logits, in_key=in_key,
-        range_safe=range_safe, prologues=prologues)
+        prologues=prologues)
     # Pass every array operand into `forward_differentiable` explicitly rather than closing over integer or
     # bool tracers, which nested `custom_jvp` calls cannot lower as constants.
     operands, operands_of = holes(
@@ -1752,7 +1639,7 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                       key_valid=None, key_runs=None, places=None, query_slots=None, dropout_rate=0.0,
                       dropout_seed=None, dropout_places=None, wide_logits: bool = False,
                       scale_logits: bool = False, mask_fill: float | None = None, in_key: bool = False,
-                      range_safe: bool = False, prologues: tuple[Hook, Hook] | None = None):
+                      prologues: tuple[Hook, Hook] | None = None):
     """Run one whole-sequence attention call on the kernel `attention_kernel` resolved.
 
     `masked` is `mask` with the key `lengths` and `starts` in it. Splash takes sinks, a
@@ -1837,7 +1724,7 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                    force_fp32_for_softmax=force_fp32_for_softmax, wide_logits=wide_logits,
                                    scale_logits=scale_logits, mask_fill=mask_fill, dropout_rate=dropout_rate,
                                    dropout_seed=dropout_seed, dropout_places=dropout_places,
-                                   excluded=mask_fill is None, range_safe=range_safe)
+                                   excluded=mask_fill is None)
 
     # The template reads key starts as its own spans; elsewhere they are the mask.
     if implementation != 'template':
@@ -1911,7 +1798,7 @@ def attention_case(query, key, *, dtype=None, precision=None, force_fp32_for_sof
                    max_segments=None, key_value_seq_lengths=None, key_value_seq_starts=None,
                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
                    query_slots=None, dropout: bool = False, wide_logits: bool = False,
-                   range_safe: bool = False, named: str = 'auto') -> AttentionCase:
+                   named: str = 'auto') -> AttentionCase:
     """The `AttentionCase` of a call `scaled_dot_product_attention` takes under the `named`
     `AttentionImpl`, which decides whether splash might run it."""
     cross = isinstance(segment_ids, CrossDocuments)
@@ -1947,7 +1834,7 @@ def attention_case(query, key, *, dtype=None, precision=None, force_fp32_for_sof
             query.dtype == jnp.bfloat16 and generation.backend() == 'gpu' and not bf16_dot_runs())),
         folds=folds(query, key, bias, mask, causal, sliding_window),
         splash_mask=False, shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
-        quantized=quantized_rule(sinks is not None, dropout), range_safe=range_safe,
+        quantized=quantized_rule(sinks is not None, dropout),
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None)
     # Splash's descriptor reads a concrete mask on the host, so it is built only where splash may run,
@@ -1964,8 +1851,7 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, dtype=N
                            sliding_window=None, mask=None, bias=None, segment_ids=None, max_segments=None,
                            key_value_seq_lengths=None, key_value_seq_starts=None, block_groups=None,
                            image_groups=None, key_valid=None, key_runs=None, places=None, query_slots=None,
-                           dropout: bool = False, wide_logits: bool = False, range_safe: bool = False,
-                           published: bool = True) -> Route:
+                           dropout: bool = False, wide_logits: bool = False, published: bool = True) -> Route:
     """The route an `AttentionImpl` takes for this call (`Route.kernel`, `Route.forced` what forced it),
     as the attention selector
     reports it (`select`, over `attention_case`): 'auto' takes the kernel the target's row measured
@@ -1985,7 +1871,7 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, dtype=N
                           key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
                           image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                           query_slots=query_slots, dropout=dropout, wide_logits=wide_logits,
-                          range_safe=range_safe, named=implementation)
+                          named=implementation)
     chosen = select if published else decided
     if not (decodes(case) and implementation in ('auto', 'cudnn', 'xla')):
         return chosen(ATTENTION, case, None if implementation == 'auto' else implementation)
