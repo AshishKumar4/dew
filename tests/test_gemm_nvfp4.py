@@ -37,15 +37,16 @@ def _held(matrix, values, rows, *, sizes=None, cotangent=None, gpu: str | None =
           kernel="packed", **chosen):
     """`gemm.nvfp4_product` of `rows` by `matrix` (its groups `sizes`, else one matrix) on `choice`'s `kernel`
     for `gpu` (None: the process's own), held to its `values`' float64 product; given a `cotangent`, the rows'
-    gradient to that product's transpose, rounded once to the rows' dtype."""
-    out, gradient = routed(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32,
+    gradient to that product's transpose rounded once to bfloat16, the rows' dtype within the product."""
+    grouped = None if sizes is None else jnp.asarray(sizes, jnp.int32)
+    out, gradient = routed(lambda x: gemm.nvfp4_product(x, matrix, grouped, out_dtype=jnp.float32,
                                                         interpret_on_cpu=True),
                            rows, cotangent=cotangent, gpu=gpu, choice=choice, kernel=kernel, **chosen)
     counts = None if sizes is None else np.asarray(sizes)
     np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values, counts))
     if cotangent is not None:
         transposed = grouped_truth(cotangent, np.swapaxes(values, -1, -2), counts)
-        want = jnp.asarray(transposed, jnp.float32).astype(rows.dtype)
+        want = jnp.asarray(transposed, jnp.float32).astype(jnp.bfloat16)
         np.testing.assert_array_equal(np.asarray(gradient, np.float32), np.asarray(want, np.float32))
 
 
