@@ -571,13 +571,13 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             tokens = _counted_tokens(objective, held, tokens)
             produced = None
             if alike:
-                device, _ = split_fields(batch)
+                device = shapes_of(split_fields(batch)[0])
                 signature = batch_signature(device)
                 if scored == 1 or signature not in compiled:
                     compiled.add(signature)
                     _compiled_alike(objective, variables, device, context, scored, mesh, split=split,
                                     loss=loss, evaluate=evaluating, score_key=score_key, first=first)
-                    first = shapes_of(device) if not scored else None
+                    first = device if not scored else None
             if evaluating or loss:
                 # The objective scores under the mesh, as the step trains
                 # under it: the model's placements and its sequence and stage
@@ -594,7 +594,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             if scored == 0 and preview_enabled:
                 previews = _previewed(objective, variables, batch, context, preview_key=preview_key,
                                       scored=produced, root=root)
-            produced = batch = None
+            produced = batch = held = None
             scored += 1
             if (not metrics and not loss and not kept) or (warm and scored == WARM_BATCHES):
                 break
@@ -704,12 +704,13 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
             held, available = _next_batch(iterator, index)
             if not available:
                 break
-            _, last, batch = _covered(mesh, held, last, index, objective.inputs)
+            held, last, batch = _covered(mesh, held, last, index, objective.inputs, place=placed_abstract)
+            held = None
             _admitted(objective, batch, seen)
             if not index:
                 _metrics_read(metrics, batch, split)
             if warming:
-                shapes.append(shapes_of(split_fields(batch)[0]))
+                shapes.append(split_fields(batch)[0])
     finally:
         _close_source(iterator if iterator is not None else source)
     return shapes
@@ -806,15 +807,20 @@ def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
     return batch, available
 
 
-def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int, inputs: InputSpec | None
-             ) -> tuple[Batch, Batch, Batch]:
+def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
+             inputs: InputSpec | None, *, place: Callable[[Mesh, Batch], Batch] = shard_batch
+             ) -> tuple[Batch, Batch | None, Batch]:
     """Check token bounds before placement. Cover a drained rank with a copy marked as all
     repeats, and agree any error before scoring it."""
-    def cover() -> tuple[Batch, Batch, Batch]:
+    def cover() -> tuple[Batch, Batch | None, Batch]:
         if batch is not None:
             if inputs is not None:
                 inputs.bounded(batch)
-            held = kept = _validated(batch)
+            held = _validated(batch)
+            # Only a drained rank needs to replay a previous share. Retain the host rows,
+            # never a placed copy. A reader can also yield process-local device arrays.
+            kept = None if jax.process_count() == 1 else jax.tree.map(
+                lambda x: jax.device_get(x) if isinstance(x, jax.Array) else x, held)
         elif last is None:
             raise ValueError(
                 f"process {jax.process_index()}'s reader yields no batch while a peer's yields one; "
@@ -822,7 +828,7 @@ def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int, in
                 "(`VALID_ROWS` False), and a reader of your own has to as well")
         else:
             held, kept = {**last, VALID_ROWS: np.zeros(rows_of(last), bool)}, last
-        return held, kept, shard_batch(mesh, held)
+        return held, kept, place(mesh, held)
 
     return agreed(f"batch cover and placement {index}", cover)
 
