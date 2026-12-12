@@ -695,7 +695,8 @@ def test_a_decision_rows_id_is_its_questions_however_its_options_are_drawn():
     assert len(set(ids[0])) == 3 and all(named == ids[0] for named in ids)
 
 
-def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass():
+@pytest.mark.parametrize("target_mode", ["best", "endpoints"])
+def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass(target_mode):
     """A decision objective that refines numbers its windows' rows (its pack and `PackedRows`), so each row
     draws its own time; its rows' terms join the label loss at the questions' mass, the label loss's
     numerator its own plus the weight times the rows' question-weighted term."""
@@ -709,7 +710,11 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     questions = {k: Choice("Team?", ["bill", "tech"]).wire() for k in ("team", "route")}
     examples = [{"state": f"ticket {i}", "questions": questions, "answers": {"team": i % 2, "route": 1}}
                 for i in range(16)]
-    refined = decision_objective(RefinementLoss(0.5, target_passes=3, target="best"), scored=True)
+    from dew.batch import LOOP_PASSES
+
+    counted = target_mode == "endpoints"
+    refined = decision_objective(RefinementLoss(0.5, target_passes=None if counted else 3, target=target_mode),
+                                 scored=True)
     plain = decision_objective(None, scored=True)
     members = [Memory(examples, identity=name, shard_rows=4).map(ParseExample()).named(name).repeat()
                for name in ("first", "second")]
@@ -734,8 +739,13 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     assert names[0] and names[1] and names[0].isdisjoint(names[1])
     variables = moved_reads(plain.init(jax.random.key(0)), 15)
     at, inputs = step(2), refined._laid_out(batch)
-    passes, _, _, captured = refined._pass_logits(variables, inputs, train=True, opened=[REFINEMENT])
+    if counted:
+        batch = {**batch, LOOP_PASSES: jnp.int32(2)}
+    passes, _, _, captured = refined._pass_logits(variables, inputs, train=True, opened=[REFINEMENT],
+                                                   loop_passes=batch.get(LOOP_PASSES))
     [walk] = walks(captured).values()
+    if counted:
+        assert walk.estimates is None
     def query(offset, tau):
         return refined.model.refined(variables, walk.anchor, offset, tau, inputs, train=True,
                                      rngs=query_rngs(at.key), progress=refined.progress(at))
@@ -755,7 +765,7 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     stats, aux = refined.loss(variables, {**batch, "targets": gold, "labels": gold.argmax(-1)}, at)
     winners = wins[asks[:, 0], np.asarray(batch["question_rows"])[tuple(asks.T)]]
     assert winners.any() and not winners.all()
-    reach = query(walk.last, jnp.float32(1))
+    reach = walk.last if counted else query(walk.last, jnp.float32(1))
     segment = np.asarray(inputs.segments)
     target = np.where(np.take_along_axis(wins, segment, axis=1)[None, ..., None], walk.first, reach)
     tau = times(at, 2, docs)[0]

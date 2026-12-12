@@ -26,7 +26,7 @@ from dew.nn.sharding import stored_at
 from dew.nn.visibility import block_ends, block_starts
 from dew.nn.wrapping import HeadedModel
 from dew.objectives.base import joined
-from dew.objectives.refinement import query_flops
+from dew.objectives.refinement import FieldPoint, TimedStep, estimate, query_flops
 
 
 @dataclass(frozen=True)
@@ -373,9 +373,9 @@ class DecisionModel(HeadedModel):
         return {"coordinates": laid, "attention_key_runs": runs,
                 "attention_key_positions": inputs.positions}
 
-    def refined(self, variables: Variables, anchor: jax.Array, offsets: jax.Array, tau: jax.Array,
+    def refined(self, variables: Variables, anchor: jax.Array, offsets: FieldPoint, tau: jax.Array | TimedStep,
                 inputs: DecisionInputs, *, train: bool = False, rngs: dict[str, jax.Array] | None = None,
-                progress: Progress = END) -> jax.Array:
+                progress: Progress = END) -> FieldPoint:
         """The backbone's one query of its residual-read loop by time (its `refined`) at `offsets` and `tau`
         from `anchor`, over a window's rows read as their states are (`_layout`), at the run's `progress`:
         its sub-blocks' offsets, a training objective's refinement term regresses
@@ -390,8 +390,9 @@ class DecisionModel(HeadedModel):
             return module.refined(*point, train=train, **given)
 
         with component("backbone"), stored_at("backbone"):
-            return _array(self.backbone.apply(thaw(part(variables, "backbone")), anchor, offsets, tau,
-                                              inputs.tokens, rngs=rngs, method=query))
+            applied = self.backbone.apply(thaw(part(variables, "backbone")), anchor, offsets, tau,
+                                          inputs.tokens, rngs=rngs, method=query)
+            return estimate(applied, offsets)
 
     def refined_flops(self, lengths) -> float:
         """One refinement query's work (`refined`): the backbone's own (`query_flops`)."""

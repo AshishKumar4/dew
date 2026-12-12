@@ -255,7 +255,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
     @property
     def reads_pass_counts(self) -> bool:
         """Its loss runs its model at a microbatch's count (`counted_passes`), as a language model's does."""
-        return self.refinement is None or not self.refinement.targeted
+        return self.refinement is None or not self.refinement.needs_fixed_count
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads its model by (`chunked.read_method`), which takes a call's count."""

@@ -712,7 +712,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         adaptation steps the decoder's own layers chunk by chunk (`ChunkAdaptation.layers`) through its decode
         cache, whose loop runs no count given per call (row 12300)."""
         return ((self.adaptation is None or not self.adaptation.layers)
-                and not (self.refinement is not None and self.refinement.targeted))
+                and not (self.refinement is not None and self.refinement.needs_fixed_count))
 
     def counted_forward(self, module: nn.Module) -> str | None:
         """The method its loss reads `module` by (`chunked.read_method`), which takes a call's count."""
@@ -1643,7 +1643,7 @@ class LMObjective(TokenScorer):
         if refinement is not None and adaptation is not None and adaptation.layers:
             raise ValueError("a refinement term reads the walk the decoder's own block runs, and adaptation "
                              "steps its blocks chunk by chunk through its cache; state one")
-        if refinement is not None and refinement.target == "best":
+        if refinement is not None and refinement.target != "last":
             refinement.require_scores(self._reads_exits(self.model), self._looped().loop)
         self.refinement = refinement
         self.loss_role = loss_role
@@ -1971,7 +1971,7 @@ class LMObjective(TokenScorer):
                                               field_coordinates(_inputs(prepared).token_fields, inputs.shape))
         query_times = times(step, inputs.shape[0], documents)[0]
         drawn = query_times, documents, segments
-        if self.refinement.targeted:
+        if self.refinement.separate_query(self.model):
             return query_weights(self.model, params, inputs.shape), drawn, None
         at = query_times if documents is None else query_at(
             query_times, inputs.shape[0], inputs.shape[1:], documents, segments)
@@ -2001,7 +2001,7 @@ class LMObjective(TokenScorer):
         real = real_slots(inputs.token_fields, weights.shape)
         if row_weights is not None:
             real = real & (row_weights[:, None] > 0)
-        sums = refinement_sums(query if term.targeted else None, walks(walked), step, rows=rows,
+        sums = refinement_sums(query if term.separate_query(self.model) else None, walks(walked), step, rows=rows,
                                documents=documents, segments=segments, real=real,
                                query_times=query_times, term=term, model=self.model,
                                best=term.best(losses, weights, owned, masses))

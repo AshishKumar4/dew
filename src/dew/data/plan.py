@@ -564,6 +564,9 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
         case np.dtype():
             return {"dtype": str(value)}, True
     if isinstance(value, type):
+        if isinstance(value, type(jax.numpy.float32)) and isinstance(
+                dtype := getattr(value, "dtype", None), np.dtype):
+            return {"dtype": str(dtype)}, True
         return {"class": f"{value.__module__}.{value.__qualname__}"}, True
     if inspect.ismethod(value):
         # A bound method computes what its object's configuration says.
