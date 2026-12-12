@@ -144,11 +144,11 @@ INDEXER_EPS = 1e-8
 logarithms of the KL."""
 
 
-def indexer_log_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
-    """The log of the indexer's teacher's unnormalized mass per key, `[B, S, T]` at least fp32 (float64 for
-    float64 inputs): the main attention's softmaxes over the keys `keep` allows, summed over its heads,
-    detached as the references detach it (arXiv 2512.02556 eq. 3; MSA's, arXiv 2606.13392 eq. 9); -inf at a
-    key `keep` hides, and over a row that allows none each head's softmax uniform over every key, as the
+def indexer_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
+    """The indexer's teacher's unnormalized mass per key, `[B, S, T]` at least fp32 (float64 for float64
+    inputs): the main attention's softmaxes over the keys `keep` allows, summed over its heads,
+    detached as the references detach it (arXiv 2512.02556 eq. 3; MSA's, arXiv 2606.13392 eq. 9); 0 at a key
+    `keep` hides, and over a row that allows none each head's softmax uniform over every key, as the
     references' masked softmax gives it. `query` `[B, S, H, D]` and `key` `[B, T, H, D]` are the main heads,
     `scale` the kernel's logit scale. Each head's softmax is its logits less their log-sum-exp over the
     allowed keys alone, a hidden key no logit at all: given the least finite logit, it tied an allowed key at
@@ -190,14 +190,13 @@ def indexer_log_target(query, key, keep, scale: float, *, dtype=None, precision=
     summed, _ = jax.lax.scan(head, jnp.zeros((batch, length, total), wide), (query, key))
     # An allowed key's mass however its heads' logits gave it, a NaN's too (an invalid logit surfaces, never
     # read as a hidden key's none).
-    return jnp.where(allowed, jnp.log(summed), -jnp.inf)
+    return jnp.where(allowed, summed, 0)
 
 
-def indexer_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
-    """The indexer's teacher's unnormalized mass per key, `[B, S, T]` (`indexer_log_target`'s, taken out of
-    its logarithm): 0 at a key `keep` hides."""
-    return jnp.exp(indexer_log_target(query, key, keep, scale, dtype=dtype, precision=precision,
-                                      scores=scores))
+def indexer_log_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
+    """The logarithm of the indexer's teacher's mass per key (`indexer_target`), -inf at a key `keep` hides:
+    what MSA's teacher normalizes in log space (`block_sparse.msa_query_kls`)."""
+    return jnp.log(indexer_target(query, key, keep, scale, dtype=dtype, precision=precision, scores=scores))
 
 
 def indexer_kl(scores, query, key, keep, scale: float):

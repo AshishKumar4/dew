@@ -23,14 +23,8 @@ import optax
 import pytest
 from flax import linen as nn
 from recording import RecordingTracker
-from reference_error import (
-    as_given,
-    assert_as_exact,
-    declared_seeds,
-    indexed_recording,
-    recording,
-    with_gradients,
-)
+from recorded_runs import assert_as_exact_as_recorded
+from reference_error import assert_as_exact, declared_seeds
 
 from dew.batch import FROZEN, coordinates
 from dew.data.dataset import Loader
@@ -99,28 +93,22 @@ def test_the_loss_its_gradient_and_the_selection_are_maxtexts(name):
     selected = top_k_keys(data["scores"], keep, 6)
     np.testing.assert_array_equal(np.asarray(selected), PUBLISHED[f"{mask}/selected"])
 
-    @jax.jit
-    def kl(inputs, cotangent):
-        """The loss and its gradient in the scores under `cotangent` (`with_gradients`), and each query's KL,
-        the selection read off the scores as given."""
-        region = top_k_keys(inputs["scores"], keep, 6) if phase == "sparse" else keep
-        value, gradient = with_gradients(
-            lambda scores: jnp.mean(indexer_kl(scores, inputs["query"], inputs["key"], region, scale)))(
-            inputs["scores"], cotangent)
-        per_query = indexer_kl(inputs["scores"], inputs["query"], inputs["key"], region, scale)
+    def kl(dtype, inputs):
+        """The mean loss and its gradient in the scores, and each query's KL, at `dtype`, the selection read
+        off the scores as given."""
+        scores, query, key = (jnp.asarray(inputs[part], dtype) for part in ("scores", "query", "key"))
+        region = top_k_keys(scores, keep, 6) if phase == "sparse" else keep
+
+        def loss(scores):
+            per_query = indexer_kl(scores, query, key, region, scale)
+            return jnp.mean(per_query), per_query
+
+        (value, per_query), gradient = jax.value_and_grad(loss, has_aux=True)(scores)
         return {"loss": value, "gradient": gradient, "per query": per_query}
 
     path = FIXTURES / f"recorded_{name}.npz"
-    seeds = declared_seeds(path)[name]
-    # The recording holds the loss's gradient, a scalar loss's under the cotangent 1, which each draw
-    # carries for Dew's arm.
-    recorded_draw, reference, truth = indexed_recording(
-        recording(path), name, seeds, truth_fn=lambda inputs: kl(inputs, np.float64(1)),
-        inputs_of=published_inputs)
-    assert_as_exact(lambda index, inputs, cotangent: kl(inputs, cotangent),
-                    as_given(lambda index, inputs, cotangent: reference(index, inputs)),
-                    lambda seed: (*recorded_draw(seed), np.float32(1)), f"{name} indexer loss", seeds=seeds,
-                    truth_fn=as_given(lambda index, inputs, cotangent: truth(index, inputs)))
+    assert_as_exact_as_recorded(path, name, declared_seeds(path)[name], published_inputs, kl,
+                                f"{name} indexer loss")
 
     legacy = fixture()
     legacy_keep = causal(META["length"]) if mask == "causal" else packed_keep(legacy["segments"])
