@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 from grain.experimental import BestFitPackIterDataset
 
-from dew.data.cache import Cache
 from dew.batch import EXAMPLES_CONSUMED
+from dew.data.cache import Cache
 from dew.data.compile import compile, publish, validation
 from dew.data.dataset import DataPartition, Loading
 from dew.data.pipeline import Pipeline

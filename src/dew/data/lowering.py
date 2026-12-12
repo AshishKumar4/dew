@@ -378,8 +378,7 @@ def _counts_rows(pipeline: Pipeline, at: int) -> bool:
     corpus's rows: not past an objective's step that makes rows of source examples, which the corpus
     counted before it (`FlatMap.examples`, `CorpusCounts.rows`), a memory read's as it held them where it
     ran the step (`_written`)."""
-    source, stages = pipeline.source, pipeline.stages[:at]
-    ran = stages if isinstance(source, Combined) else _written(source, stages)
+    ran = _written(pipeline.source, pipeline.stages[:at])
     return not any(isinstance(stage, FlatMap) and stage.examples for stage in ran)
 
 
@@ -461,9 +460,7 @@ def _consumes(pipeline: Pipeline) -> bool:
     examples marks each where its bound is (`examples_bound`), among its stages or those a memory read ran
     as it held its rows (`_written`), so every row after it holds a count. A phase whose mix other phases
     read on counts its draws too (`_Build.counting`)."""
-    source = pipeline.source
-    stages = pipeline.stages if isinstance(source, Combined) else _written(source, pipeline.stages)
-    return examples_bound(stages) is not None
+    return examples_bound(_written(pipeline.source, pipeline.stages)) is not None
 
 
 def _completes(pipeline: Pipeline, at: int, counting: bool) -> bool:
@@ -471,10 +468,7 @@ def _completes(pipeline: Pipeline, at: int, counting: bool) -> bool:
     examples counts (`_consumes`): a layout before it lays them across windows (`cuts`), among its
     stages or those a memory read ran as it held its rows (`_written`), so each count waits for its
     example's every window (`dew.data.completion`)."""
-    source = pipeline.source
-    before = pipeline.stages[:at]
-    laid = before if isinstance(source, Combined) else _written(source, before)
-    return counting and cuts(laid)
+    return counting and cuts(_written(pipeline.source, pipeline.stages[:at]))
 
 
 def _reach(pipeline: Pipeline, at: int) -> int | None:

@@ -9,6 +9,7 @@ import optax
 import pytest
 from decision_support import decision_rows
 from model_support import attending
+
 from dew.checkpoints import Checkpoints
 from dew.decision import Choice, Decide, Example
 from dew.decision.objective import DecisionObjective

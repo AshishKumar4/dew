@@ -2051,7 +2051,7 @@ class _WirePlan:
 
     def taken(self) -> int:
         """Its text rows as their plan runs them now (`PassPlan.taken`), or its rows of images, all."""
-        return self.text.taken() if self.texts else len(self.seen)
+        return self.text.taken() if self.text.rows else len(self.seen)
 
     def final(self, rows: Sequence["_Row"]) -> PlannedPass["_Row"]:
         """The pass a server runs of the rows it took (`taken`), placed once (`PlannedPass`): its text rows

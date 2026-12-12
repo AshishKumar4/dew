@@ -237,7 +237,8 @@ class _FitLaying:
         if best_fit:
             carried = (*ACCOUNTS, DOCUMENT, DOCUMENT_INDEX)
             fields = sum(name not in carried for name in pack.fields) if pack.along else 1
-            self._placement = BestFit(rooms[0], pack.bins, pack.segments, along=rooms[1:], token_fields=fields)
+            self._placement = BestFit(rooms[0], pack.bins, pack.segments,
+                                      along=rooms[1:], token_fields=fields)
         else:
             self._placement = FirstFit(rooms, pack.bins, pack.segments)
         self._count = 0
