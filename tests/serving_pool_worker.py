@@ -26,6 +26,7 @@ def mode_served_refusals(args) -> dict:
     from dew.decision import Budget, ConfidenceExit
     from dew.decision.task import PassTokens
     from dew.decision.walking import _Walk, admitted_passes
+    from dew.distributed.placement import allocated_bytes
     from dew.inference import Engine
     from dew.inference.scoring import ScoringServer
     from dew.nn.kernels.options import compiled_passes, keeping, program
@@ -66,15 +67,18 @@ def mode_served_refusals(args) -> dict:
     # Uneven local workloads leave one or more trailing partitions empty on this rank.
     row, = task.rows([("refund " * 128, {"team": TEAM})])[0]
     plan = task._planned([row] * (3 if jax.process_index() == 0 else 4))
-    fixed = _Walk()
+    def measured(depths):
+        fixed = _Walk()
+        calls, = compiled_passes([lambda: fixed.measure(
+            lambda: task._forwarded(plan, context.variables, depths=depths))])
+        costs = fixed.footprints(calls)
+        assert costs[0][1] == replace(fixed, answers=()).footprints(calls)[0][1]
+        return costs[-1][1], fixed.answers[0][0]
 
-    def warm():
-        fixed.measure(lambda: task._forwarded(plan, context.variables, depths=(STEPS,)))
-
-    calls, = compiled_passes([warm])
-    _, held_bytes, _ = fixed.footprints(calls)[0]
-    # Returning the final answer to the host must not increase storage at the first pass.
-    assert held_bytes == replace(fixed, answers=()).footprints(calls)[0][1]
+    one, _ = measured((STEPS,))
+    several, earlier = measured((1, STEPS))
+    # The later head retains the earlier answer alone, with no extra carry per read.
+    assert several == one + allocated_bytes(earlier)
     tokens = PassTokens()
     for _, windows in plan.parts(1):
         task._pass(windows, context.variables, counted=tokens, confidence_exit=ConfidenceExit(1.0))

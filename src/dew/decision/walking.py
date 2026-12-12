@@ -222,14 +222,6 @@ class _Moved(NamedTuple):
     read: bool
 
 
-def _readings(ran: Callable, held: ScoringCarry, inputs: DecisionInputs, depths: tuple[int, ...]):
-    answers = []
-    for start, end in itertools.pairwise((1, *depths)):
-        held, answer = ran(held, inputs, start, end)
-        answers.append(answer)
-    return tuple(answers)
-
-
 def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: ModelInputs | None,
            confidence_exit: ConfidenceExit | None, laid: PackedPass | None,
            depths: tuple[int, ...] | None = None
@@ -254,35 +246,43 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     sharding = inputs.tokens.sharding
     put, put_offsets = _placing(sharding if isinstance(sharding, jax.sharding.NamedSharding) else None)
 
-    def onward(held, inputs, start: int, end: int, block: int):
-        def placed(held):
-            if not isinstance(sharding, jax.sharding.NamedSharding):
-                return held
-            return _by_rows(held, put, put_offsets, reads_offsets=offsets)
+    def placed(value):
+        if not isinstance(sharding, jax.sharding.NamedSharding):
+            return value
+        return _by_rows(value, put, put_offsets, reads_offsets=offsets)
 
-        held = placed(held)
-        # A host scalar each step, one program for every step (`abstract_signature`), no device touched.
-        for step in range(start, end):
-            held = placed(later(model, variables, held, inputs, np.int32(step), media=fields, block=block))
-        return held
+    def advance(value, rows, step, block):
+        return placed(later(model, variables, value, rows, np.int32(step), media=fields, block=block))
 
-    def ran(held, inputs, start: int, end: int):
-        # The last block's passes from `start`, then the head's read.
-        previous = held
-        held = onward(held, inputs, start, end, last)
-        logits = _mapped(put, answered(model, variables, held, inputs, media=fields))
-        _retained(previous, inputs)
-        return held, logits
+    def answer(value, rows):
+        return _mapped(put, answered(model, variables, value, rows, media=fields))
+
+    # The caller of a multi-pass helper would keep its input for the helper's entire lifetime.
+    # Replace the carry at each step, including before opening another block.
     held = opened(model, variables, inputs, media=media)
-    for block in range(1, last + 1):
-        held = opened(model, variables, inputs, media=fields, held=onward(held, inputs, 1, steps, block - 1),
-                      block=block)
+    reads = depths or (after,)
+    answers = []
+    for block in range(last + 1):
+        if block:
+            held = opened(model, variables, inputs, media=fields, held=held, block=block)
+        held = placed(held)
+        for depth in range(1, (reads[-1] if block == last else steps) + 1):
+            if depth > 1:
+                held = advance(held, inputs, depth - 1, block)
+            if block == last and depth in reads:
+                answers.append(answer(held, inputs))
     if depths is not None:
-        return _readings(ran, held, inputs, depths), None, None
-    held, logits = ran(held, inputs, 1, after)
-    staging = compiling_together()
+        return tuple(answers), None, None
+    logits, = answers
     if confidence_exit is None:
         return logits, None, None
+
+    def continued(value, rows):
+        value = placed(value)
+        for step in range(after, steps):
+            value = advance(value, rows, step, last)
+        return answer(value, rows)
+
     # The pass's windows where its rows not yet sure move on whole (`_movable`), else None.
     moving = (laid if laid is not None and media is None and after < steps
               and _movable(held, inputs, laid.plan, offsets) else None)
@@ -294,19 +294,19 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     sure, order = _mapped(put, (sure, order))
     merged = program(_merged, static_argnames="count")
 
-    def completed(answer, *kept):
+    def completed(result, *kept):
         _retained(held, inputs, logits, sure, order, going, passes, *kept)
-        return answer
+        return result
 
     def whole():
-        return completed(merged(logits, ran(held, inputs, after, steps)[1], sure))
+        return completed(merged(logits, continued(held, inputs), sure))
 
     def moved(moving: PackedPass, windows: Sequence[Sequence[_Moved]]):
         relaid, source, back, _ = _relaid(moving, windows)
         devices = _devices(moving.plan) * moving.plan.processes
         walk = program(_moved, static_argnames=("devices", "reads_offsets"))(
             held, source, devices=devices, reads_offsets=offsets)
-        gone = ran(walk, relaid, after, steps)[1]
+        gone = continued(walk, relaid)
         returned = program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
         return completed(returned, walk, relaid, source)
 
@@ -314,7 +314,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         # The windows running on, placed as a pass of that many is, so its programs are that pass's.
         kept, held_inputs = program(_taken, static_argnames=("count", "reads_offsets"))(
             (held, inputs), order, count=plan.global_rows, reads_offsets=offsets)
-        gone = ran(kept, _mapped(put, held_inputs), after, steps)[1]
+        gone = continued(kept, _mapped(put, held_inputs))
         return completed(merged(logits, gone, sure, order, count=plan.global_rows), kept, held_inputs)
 
     width, length = inputs.tokens.shape
@@ -323,7 +323,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         plan = decide._plan_holding(mesh_of(variables), length, count)
         return plan if plan is not None and plan.global_rows < width else None
 
-    if staging:
+    if compiling_together():
         if after < steps:
             _staged(whole, moved, taken, holding, moving, media is not None, width)
         return logits, passes, None
