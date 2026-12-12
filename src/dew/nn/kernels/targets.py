@@ -247,6 +247,13 @@ _BLACKWELL = Architecture(('tcgen05', 'mma.sync'), {'16bit': 8192, 'tf32': 4096,
                           cluster=2, block_scales=True)
 
 
+# HGX B200 and B300 state 36 dense PF8 per eight GPUs. Dense NVFP4 doubles that rate on
+# B200 (72 PF4) and triples it for B300's K96 instruction (108 PF4). Keep the ordinary SKU cap.
+# https://www.nvidia.com/en-us/data-center/hgx/
+_B200 = dataclasses.replace(_BLACKWELL, tensor_rates={**_BLACKWELL.tensor_rates, 'nvfp4': 32768})
+_B300 = dataclasses.replace(_B200, tensor_rates={**_B200.tensor_rates, 'nvfp4_k96': 49152})
+
+
 # Consumer Blackwell (RTX 50, RTX PRO 6000) runs sm80's mma.sync forms, its blocks moved by TMA: Ada's rates.
 # Its components are those PTX's forward compatibility gives every NVIDIA GPU after it too: mma.sync and
 # cp.async from sm_80, TMA and grid dependency control from sm_90, no arch-specific instruction (wgmma's
@@ -330,7 +337,7 @@ def architecture(generation: str) -> Architecture | None:
     from dew._builds import TENSOR_MEMORY_SMS
 
     if major in TENSOR_MEMORY_SMS:
-        return _BLACKWELL
+        return {(10, 0): _B200, (10, 3): _B300}.get((major, minor), _BLACKWELL)
     return _BLACKWELL_CONSUMER if major >= 9 else None
 
 
