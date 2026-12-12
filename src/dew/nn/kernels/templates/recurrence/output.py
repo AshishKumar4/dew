@@ -471,30 +471,35 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
 
     issue = Issuer(call)
 
-    def row_block(r, local) -> None:
-        gate, low = rows_of(r)
-        out = algebra.chunk_output(functools.partial(tile, "queries", call.given, r), entered, columns, gate,
-                                   low, local, scale, issue, issue.summed, memory_scale=memory_scale,
-                                   plain=call.plain_decays)
+    def row_block(r, carry=None):
+        def local(memory):
+            def product(b):
+                return Parts(pairs(r, b), held.dtype), tile("values", held, b)
+
+            if looped:
+                def one(b, acc):
+                    return issue.summed([("local", *product(b))], into=acc)
+
+                # Reuse the decayed memory's accumulator for a long row of score blocks.
+                return jax.lax.fori_loop(0, r + 1, one, family.as_tile(memory)) * scale
+            if r == 0:
+                return algebra.readout(memory, *product(0), scale, issue)
+            summed = issue.summed([("local", *product(b)) for b in range(r + 1)])
+            return memory * scale + summed * scale
+
+        decay = algebra.raised_decay(rows_of(r), plain=call.plain_decays)
+        out = algebra.chunk_output(functools.partial(tile, "queries", call.given, r), entered, columns,
+                                   decay, local, issue, memory_scale=memory_scale)
         if skip is not None:
             out = out + skip * tile("values", held, r).value().astype(jnp.float32)
         store(pl.ds(first + r * pair, pair), out)
-
-    if not looped:
-        for r in range(blocks):
-            row_block(r, [(Parts(pairs(r, b), held.dtype), tile("values", held, b)) for b in range(r + 1)])
-        return
-
-    def looped_block(r, carry):
-        def one(b, acc):
-            block = ("local", Parts(pairs(r, b), held.dtype), tile("values", held, b))
-            return issue.summed([block], into=acc)
-
-        # Each block of pairs' products into the decayed memory's accumulator, one accumulator live.
-        row_block(r, lambda into: jax.lax.fori_loop(0, r + 1, one, family.as_tile(into)))
         return carry
 
-    jax.lax.fori_loop(0, blocks, looped_block, None)
+    if looped:
+        jax.lax.fori_loop(0, blocks, row_block, None)
+    else:
+        for r in range(blocks):
+            row_block(r)
 
 
 @building(lambda launch: ("recurrence_output",))

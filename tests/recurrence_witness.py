@@ -13,7 +13,7 @@ chunk and head (`chunk_step`):
 3. `c` from `u`, the stored `w` and the memory entering: `u - w S` (`algebra.corrected`), the memory staged
    as `h` is stored;
 4. the next chunk's `h` (the last chunk's final memory) from the carry, `c`'s fp32 values and the keys:
-   `S exp2(g_last) + k^T (c exp2(g_last - g))` (`algebra.scalar_write`, `carried`);
+   `S exp2(g_last) + k^T (c exp2(g_last - g))` (`states._write_terms`, `carried`);
 5. `o` from the queries, keys, `h` and `c`: `scale ((q h) exp2(g) + tril(q k^T exp2(g_s - g_t)) c)`
    (`algebra.chunk_scores`, `chunk_output`).
 
@@ -135,7 +135,7 @@ class Exponents:
         return raised_exponent(outward(self.exact - spread, self.exact + spread), lane)
 
     def gated(self, lane: Lane) -> Iv:
-        """`algebra.scalar_write`'s gate at each position, `raised(last - hi, last_lo - lo)`: the
+        """`states._write_terms`'s gate at each position, `raised(last - hi, last_lo - lo)`: the
         difference of the his rounded to nearest (half an fp32 unit of it) and of the los."""
         difference = self.exact[-1] - self.exact
         spread = (self.bound[-1] + self.bound + 2.0 ** -24 * np.abs(difference) * (1 + 2.0 ** -20)
@@ -308,80 +308,6 @@ def corrected(values: Iv, weights, entering, lane: Lane) -> Iv:
     return fp32(add(values, neg(product)), lane)
 
 
-def carried(carry: Iv, values: Iv, k, exponents: Exponents, lane: Lane) -> Iv:
-    """The memory leaving the chunk, fp32 (`algebra.scalar_write`, `carried`): the carry decayed to the
-    chunk's end plus the keys against the corrected values gated to it, each staged as the call holds it."""
-    gate = exponents.gated(lane)
-    gated = fp32(mul(values, Iv(gate.lo[:, None], gate.hi[:, None])), lane)
-    keys = point(np.asarray(k).T)
-    write = dot(keys, staged(gated, lane), lane, parts=(lane.given, lane.held))
-    decay = exponents.raised(lane)
-    held = Iv(np.full(carry.lo.shape, decay.lo[-1]), np.full(carry.lo.shape, decay.hi[-1]))
-    return fp32(add(fused(mul(carry, held), lane), write), lane)
-
-
-def output(q, k, entering, values, exponents: Exponents, scale: float, lane: Lane) -> Iv:
-    """The chunk's fp32 output before its store (`algebra.chunk_scores`, `chunk_output`): its own pairs'
-    scores staged as the call holds them, the memory it entered read through the decayed queries, each term
-    scaled by fp32's `scale` and their sum rounded once, either product before it maybe contracted."""
-    given, held = lane.given, lane.held
-    products = blocked(point(q), point(np.asarray(k).T), lane, parts=(given, given))
-    scores = fp32(mul(products, exponents.pairs(lane)), lane)
-    size = np.shape(q)[0]
-    scores = staged(where(_lags(size) >= 0, scores, point(np.zeros((size, size)))), lane)
-    memory = blocked(point(q), held_iv(entering), lane, parts=(given, held))
-    decay = exponents.raised(lane)
-    memory = fp32(mul(memory, Iv(decay.lo[:, None], decay.hi[:, None])), lane)
-    factor = point(np.float32(scale))
-    local = dot(scores, held_iv(values), lane, parts=(held, held))
-    return fp32(add(fused(mul(memory, factor), lane), fused(mul(local, factor), lane)), lane)
-
-
-def keys_gated_enclosures(step: "Step", scale: float, lane: Lane) -> dict[str, Iv]:
-    """`enclosures` of a chunk whose write gate takes the keys' side (`mainloop.Call.gated_keys`, Mamba2's SSD
-    under the fast forms): the memory it leaves, fp32 (`algebra.keys_gated_carried`: the carry decayed to the
-    chunk's end, plus each key row gated in fp32 by its write gate times its decay to the end and staged as
-    the call's boundaries pass, `Step.limbs`, against the values as given), and its output before its store
-    (`chunk_scores` with each key column scaled by its write gate before the scores round, `chunk_output`).
-    The scores' tile is a derived form (`algebra.derived_tile`), its products, decays and gates multiplied in
-    either association: their enclosure is both's hull. Its output reads the memory the chunk enters as the
-    output launch reads it (`Step.read`)."""
-    exponents = Exponents.of(step.g, rounded=lane.rounded_prefix, clamped=lane.clamped)
-    entering = point(step.read)
-    gate = fp32(mul(exponents.gated(lane), point(step.beta)), lane)
-    limbed = dataclasses.replace(lane, held=step.limbs)
-    keys = staged(fp32(mul(point(step.k), Iv(gate.lo[:, None], gate.hi[:, None])), lane), limbed)
-    write = dot(Iv(keys.lo.T, keys.hi.T), point(step.v), lane, parts=(step.limbs, lane.given))
-    decay = exponents.raised(lane)
-    held = Iv(np.full(step.carry.lo.shape, decay.lo[-1]), np.full(step.carry.lo.shape, decay.hi[-1]))
-    leaving = fp32(add(fused(mul(step.carry, held), lane), write), lane)
-    products = blocked(point(step.q), point(np.asarray(step.k).T), lane, parts=(lane.given, lane.given))
-    pairs = exponents.pairs(lane)
-    columns = point(np.asarray(step.beta)[None, :])
-    scores = hull(fp32(mul(fp32(mul(products, pairs), lane), columns), lane),
-                  fp32(mul(products, fp32(mul(pairs, columns), lane)), lane))
-    size = np.shape(step.q)[0]
-    scores = staged(where(_lags(size) >= 0, scores, point(np.zeros((size, size)))), lane)
-    memory = fp32(mul(blocked(point(step.q), entering, lane, parts=(lane.given, lane.held)),
-                      Iv(decay.lo[:, None], decay.hi[:, None])), lane)
-    factor = point(np.float32(scale))
-    local = dot(scores, point(step.v), lane, parts=(lane.held, lane.given))
-    output = fp32(add(fused(mul(memory, factor), lane), fused(mul(local, factor), lane)), lane)
-    return {"h": leaving, "o": out(output, lane)}
-
-
-def values_gated_enclosures(step: "Step", scale: float, lane: Lane) -> dict[str, Iv]:
-    """`enclosures` of a chunk without the delta rule whose write gate takes the values' side (its values held
-    in parts, `Lane.held`: an fp32 call's, or a 16-bit one's under the accurate forms, Lightning's or the
-    SSD's): its corrected values, the values times their write gate as stored (`algebra.weighted`'s
-    identity inverse, `corrected` with no weighted keys), the memory it leaves (`carried`), and its output."""
-    exponents = Exponents.of(step.g, rounded=lane.rounded_prefix, clamped=lane.clamped)
-    written = fp32(mul(point(step.v), point(np.asarray(step.beta)[:, None])), lane)
-    values = meet(written, held_cell(step.c, lane))
-    return {"c": staged(written, lane), "h": carried(step.carry, values, step.k, exponents, lane),
-            "o": out(output(step.q, step.k, step.h, step.c, exponents, scale, lane), lane)}
-
-
 class Step(NamedTuple):
     """One chunk and head's operands as its launches read them (float64), its records' stored values, and the
     carry entering it (the fp32 values the states launch holds)."""
@@ -411,18 +337,58 @@ def solved_step(step: Step, decay: Iv, lane: Lane) -> tuple[Iv, Iv, Iv]:
     return w, staged(c, lane), meet(c, held_cell(step.c, lane))
 
 
-def enclosures(step: Step, scale: float, lane: Lane) -> dict[str, Iv]:
-    """Each record's enclosure in its stored values (`a`, `w`, `c`, `o`) and the memory leaving the chunk,
-    fp32 (`h`, the next chunk's entering memory before its store's rounding), each from the native records
-    its launch reads (the module's docstring)."""
+def _leaving(step: Step, decay: Iv, write: Iv, lane: Lane) -> Iv:
+    """The fp32 carry is decayed before adding the chunk's complete write."""
+    shape = step.carry.lo.shape
+    held = Iv(*(np.broadcast_to(end[-1].reshape(-1, 1), shape) for end in decay))
+    return fp32(add(fused(mul(step.carry, held), lane), write), lane)
+
+
+def enclosures(step: Step, scale: float, lane: Lane, *, write: str = "delta") -> dict[str, Iv]:
+    """Predict the stored records from their inputs and the actual stored preceding phases.
+    Each contraction has its own rounding interval. Only a scalar write can put its gate on
+    either side of the contraction.
+    """
     if np.ndim(step.g) == 2:
         return key_enclosures(step, scale, lane)
     exponents = Exponents.of(step.g, rounded=lane.rounded_prefix, clamped=lane.clamped)
-    w, c, values = solved_step(step, exponents.raised(lane), lane)
-    stored = staged(inverse(step.k, step.beta, exponents, lane), lane)
-    return {"a": stored, "w": w, "c": c,
-            "h": carried(step.carry, values, step.k, exponents, lane),
-            "o": out(output(step.q, step.k, step.h, step.c, exponents, scale, lane), lane)}
+    decay, gate = exponents.raised(lane), exponents.gated(lane)
+    given, held = lane.given, lane.held
+    products = blocked(point(step.q), point(step.k.T), lane, parts=(given, given))
+    pairs = exponents.pairs(lane)
+    scores = fp32(mul(products, pairs), lane)
+    records = {}
+    if write == "keys":
+        # SSD rounds the gated key before its product. The score's three factors may
+        # associate either way, so retain both enclosures.
+        strengths = fp32(mul(gate, point(step.beta)), lane)
+        keyed = fp32(mul(point(step.k), Iv(*(x[:, None] for x in strengths))), lane)
+        keys = staged(keyed, dataclasses.replace(lane, held=step.limbs))
+        update = dot(tr(keys), point(step.v), lane, parts=(step.limbs, given))
+        columns = point(step.beta[None, :])
+        scores = hull(fp32(mul(scores, columns), lane),
+                      fp32(mul(products, fp32(mul(pairs, columns), lane)), lane))
+        entering, values, value_parts = point(step.read), point(step.v), given
+    else:
+        if write == "delta":
+            records["a"] = staged(inverse(step.k, step.beta, exponents, lane), lane)
+            records["w"], records["c"], corrected_values = solved_step(step, decay, lane)
+        else:
+            written = fp32(mul(point(step.v), point(step.beta[:, None])), lane)
+            records["c"] = staged(written, lane)
+            corrected_values = meet(written, held_cell(step.c, lane))
+        gated = fp32(mul(corrected_values, Iv(*(x[:, None] for x in gate))), lane)
+        update = dot(point(step.k.T), staged(gated, lane), lane, parts=(given, held))
+        entering, values, value_parts = held_iv(step.h), held_iv(step.c), held
+
+    size = step.q.shape[0]
+    scores = staged(where(_lags(size) >= 0, scores, point(np.zeros((size, size)))), lane)
+    memory = blocked(point(step.q), entering, lane, parts=(given, held))
+    memory = fp32(mul(memory, Iv(*(x[:, None] for x in decay))), lane)
+    factor = point(np.float32(scale))
+    local = dot(scores, values, lane, parts=(held, value_parts))
+    output = fp32(add(fused(mul(memory, factor), lane), fused(mul(local, factor), lane)), lane)
+    return {**records, "h": _leaving(step, decay, update, lane), "o": out(output, lane)}
 
 
 SUB = recurrence_algebra.SUB
@@ -468,7 +434,7 @@ def _diagonal_terms(rows: Iv, k, exponents: Exponents, lane: Lane) -> Iv:
     own (`algebra.token_decays`, `between` of each token against the one before), rounded a factor at a time
     from the row's own token back (`pair_e = pair_(e - 1) a_(i - e + 1)`), each term the row times the key
     rounded, then times its decay; under `Lane.unit_pairs` the key times its pair's decay rounded, then the
-    row times it (`algebra.decayed_key`, the native loop's fold, `own_pairs._own_span`); the last multiply an
+    row times it (`algebra.gated`, the native loop's fold, `own_pairs._own_span`); the last multiply an
     add may fuse; zero off its sub-chunk's pairs at or before a row."""
     exact, bound = exponents.exact, exponents.bound
     size = np.shape(k)[0]
@@ -638,9 +604,7 @@ def key_enclosures(step: Step, scale: float, lane: Lane) -> dict[str, Iv]:
     reach = exp2(outward(exact[-1][None, :] - exact - spread, exact[-1][None, :] - exact + spread), lane)
     written = staged(fp32(mul(point(step.k), reach), lane), lane)
     write = dot(Iv(written.lo.T, written.hi.T), staged(values, lane), lane)
-    held = Iv(np.broadcast_to(raised.lo[-1][:, None], step.carry.lo.shape),
-              np.broadcast_to(raised.hi[-1][:, None], step.carry.lo.shape))
-    leaving = fp32(add(fused(mul(step.carry, held), lane), write), lane)
+    leaving = _leaving(step, raised, write, lane)
     factor = point(np.float32(scale))
     # The pairs of sub-chunks the gated queries scaled by the scale's magnitude up to one (their sum held
     # across the key blocks), the rest and its sign the read sums'; each sub-chunk's own scaled once summed
@@ -665,11 +629,11 @@ def stored_memory(iv: Iv, lane: Lane, limbs: int) -> Iv:
 
 RECORDS = ("a", "w", "c", "o", "h", "leaving")
 KEYS_GATED_RECORDS = ("o", "h", "leaving")
-"""The records a call whose write gate takes the keys' side keeps (`keys_gated_enclosures`): its values are
+"""The records a call whose write gate takes the keys' side keeps (`enclosures`): its values are
 its corrected values, held as given."""
 VALUES_GATED_RECORDS = ("c", "o", "h", "leaving")
 """The records a call without the delta rule whose write gate takes the values' side keeps
-(`values_gated_enclosures`)."""
+(`enclosures`)."""
 WRITES = {"delta": RECORDS, "keys": KEYS_GATED_RECORDS, "values": VALUES_GATED_RECORDS}
 """Each write's records (`Run.write`)."""
 
@@ -785,6 +749,12 @@ class Run:
         its launches reading the memories once in their leading limb (`read`)."""
         return self.limbs != self.held
 
+    def arithmetic(self, lane: Lane) -> Lane:
+        return dataclasses.replace(lane, held=self.held, given=self.given, wide=self.wide,
+                                   pairing=self.pairing, merged=self.merged, tf32=self.tf32, solve=self.solve,
+                                   unit_pairs=self.unit_pairs, anchored=self.anchored,
+                                   rounded_prefix=self.rounded_prefix, clamped=self.clamped)
+
     def entered(self, n: int, head: int) -> np.ndarray:
         """The fp32 memory chunk `n` and value head `head` enter: zero where a document begins it (`begins`),
         else the one the chunk before leaves (`carries`)."""
@@ -829,6 +799,12 @@ def _through(operands: tuple, starts, last: int) -> tuple:
     return (*held, operands[5]), None if starts is None else starts & ~past[None]
 
 
+def _template_launch(launches):
+    """Resolve the only recurrence launch from the program that actually ran."""
+    (launch,) = (seen for seen in launches if isinstance(seen.op, template.Mosaic))
+    return launch.keyed, launch.config
+
+
 def _route_forward(route, operands: tuple, form: str, *, inference: bool = False) -> tuple:
     """The forward of `route` over `operands` as a training step runs it, the template's (`chosen`):
     `(output, final memory, tiles, trained, bound)`, `bound` the template op's bound arguments, the options
@@ -842,19 +818,14 @@ def _route_forward(route, operands: tuple, form: str, *, inference: bool = False
     program a trained call never ran (77 s of an sm90 prepare of its three flows)."""
     import jax
 
-    def template_launch(launches):
-        [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
-                            if isinstance(observed.op, template.Mosaic)]
-        return bound, tiles
-
-    bound, tiles = template_launch(_traced_launches(route, operands))
+    bound, _ = _template_launch(_traced_launches(route, operands))
     trained = template.MOSAIC.trains(bound, template.Mosaic.launched())
     if trained and not inference:
         trained_forward = jax.jit(lambda *x: jax.vjp(route, *x)[0])
         (o, final), launches = launched(trained_forward, operands, f"training forward, {form}")
     else:
         (o, final), launches = launched(jax.jit(route), operands, f"inference forward, {form}")
-    bound, tiles = template_launch(launches)
+    bound, tiles = _template_launch(launches)
     return o, final, tiles, trained, bound
 
 
@@ -1185,16 +1156,13 @@ def enclosed(run: Run, lane: Lane) -> dict[str, Iv]:
     `a`, `w`, `c`, `o`; `h`, the memory each chunk enters as stored; `read`, a limbed call's leading limb of
     it, the fp32 memory rounded once as its store saturates it (`Run.limbed`, `saturated`); and `leaving`,
     the fp32 memory it leaves."""
-    writes = {"delta": enclosures, "keys": keys_gated_enclosures, "values": values_gated_enclosures}
-    enclose = writes[run.write]
-    lane = dataclasses.replace(lane, held=run.held, given=run.given, wide=run.wide, pairing=run.pairing,
-                               merged=run.merged, tf32=run.tf32, solve=run.solve, unit_pairs=run.unit_pairs,
-                               anchored=run.anchored, rounded_prefix=run.rounded_prefix, clamped=run.clamped)
+    lane = run.arithmetic(lane)
     found: dict[str, list] = {}
     for n in range(run.chunks):
         for head in range(run.heads):
-            step = enclose(run.step(n, head), run.scale, lane)
-            carried = point(run.entered(n, head))
+            inputs = run.step(n, head)
+            step = enclosures(inputs, run.scale, lane, write=run.write)
+            carried = inputs.carry
             step["leaving"], step["h"] = step["h"], stored_memory(carried, lane, run.limbs)
             if run.limbed:
                 step["read"] = saturated(carried, BFLOAT16)
@@ -1442,7 +1410,7 @@ def assert_clamped_key_decays_witnessed(lane: Lane, dtype=None, part: str = "bot
     """The step witness under a decay a key dimension no bound declares (`declared_bound`), a call of three
     chunks with a steep column (`draw`'s `steep`: one key dimension of one token a chunk at -2^26, mild ones
     beside and after it): every record of its forward inside its step's enclosure, and of a 16-bit call's
-    fast backward, which the template trains (`recorded_key_backward`'s), its log decays' gradient judged
+    fast backward, which the template trains (`recorded_backward`'s), its log decays' gradient judged
     apart: zero at each steep entry, past the clamp, and finite everywhere. A 16-bit call's (`dtype` None,
     bf16) prefix its rounded sum of its decays clamped (`Lane.clamped`); an fp32 call's the compensated pair
     (row 12067). `part` holds the forward's records, the 16-bit call's backward, or both (a case each:
@@ -1450,7 +1418,7 @@ def assert_clamped_key_decays_witnessed(lane: Lane, dtype=None, part: str = "bot
     if part not in ("forward", "backward", "both"):
         raise ValueError(f"part is 'forward', 'backward' or 'both', not {part!r}")
     operands = draw(0, "mild", per_key=True, dtype=dtype, steep=True)
-    run = recorded(*operands)
+    run = recorded(*operands, carried=part != "backward")
     if part != "backward":
         held = witness(run, lane)
         for name in RECORDS:
@@ -1458,7 +1426,7 @@ def assert_clamped_key_decays_witnessed(lane: Lane, dtype=None, part: str = "bot
     if dtype is not None or part == "forward":
         return
     assert run.trained, "the template trains a 16-bit call with a steep column"
-    back = recorded_key_backward(operands, run=run)
+    back = recorded_backward(operands, run=run)
     for name, inside in key_back_witnessed(back, lane).items():
         assert np.all(inside), (name, np.mean(inside))
     # Zero at each steep entry alone: its token's mild columns keep their terms (a mask broadcast over the
@@ -1487,7 +1455,7 @@ read in both limbs was refused at 88.5% of 192 sums (`BOTH_LIMBS_SHARE`'s 90%), 
 
 
 def assert_keys_gated_witnessed(lane: Lane, heads: int = 1) -> None:
-    """The step witness where the write gate takes the keys' side (`keys_gated_enclosures`, Mamba2's SSD under
+    """The step witness where the write gate takes the keys' side (`enclosures`, Mamba2's SSD under
     the fast forms): a bf16 training call of three chunks or more without the delta rule
     (`KEYS_GATED_LENGTH`), its boundaries in limbs (`Run.limbed`), every record it keeps inside its step's
     enclosure; a kernel reading every token's write gate as one refused (`UNGATED_SHARES`), and one storing
@@ -1724,10 +1692,10 @@ class BackRun(NamedTuple):
         stored = dataclasses.replace(lane, held=run.limbs)
         grad = point(self.dfinal[head]) if last else held_cell(self.dh[n, head], stored)
         # Where the keys take the gate, the corrected values are the values as given.
-        corrected = run.step(n, head).v if run.write == "keys" else run.c[n, head]
+        forward = run.step(n, head)
+        corrected = forward.v if run.write == "keys" else forward.c
         # Without the delta rule there are no weights' gradients, which nothing then reads.
         dw = records["dw"][n, head] if "dw" in records else np.zeros_like(run.w[n, head])
-        forward = run.step(n, head)
         # The scores' gradient a key head's without the delta rule (`_chunked`): its first value head's
         # products read it, the rest none (`mainloop_backward._query_key`'s first step's alone).
         scores = records["ds"][n, head * records["ds"].shape[1] // run.heads]
@@ -1739,15 +1707,11 @@ class BackRun(NamedTuple):
                         scores, dw, run.limbs)
 
 
-def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda prepared: (),
-                       named: str = "", run: Run | None = None) -> tuple:
-    """The fast backward of a call over one row (`draw`'s `operands`; under the `delta` rule, or without it
-    the SSD's route's under the run's fast forms), run as a training step runs it (the route's VJP), and the
-    same build's `mainloop_backward.kept_backward` at the forward's kept values (its recording's, `Run.kept`),
-    checked to give the step's gradients bit for bit: its forward's run (`recorded`), the output and final
-    memory gradients `seed` draws, the launches' outputs as stored (`Kept`, its prepared run left in the
-    program) and `extras` of that prepared run, as the program returns them (`named` the program's name
-    beside them). `run` is the forward's recording where taken already."""
+def _captured_backward(operands: tuple, seed: int, *, delta: bool, run: Run | None) -> tuple:
+    """Capture launch records and compare the gradients bit for bit with the route's VJP.
+    The backward reads the actual stored state, so only a forward witness needs an extra
+    prefix execution per chunk to inspect the unrounded carry.
+    """
     import jax
     import jax.numpy as jnp
 
@@ -1756,7 +1720,8 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
 
     q, k, v, _, _, h0 = operands
     dtype = jnp.result_type(q, k, v)
-    run = recorded(*operands, delta=delta) if run is None else run
+    per_key = operands[3].ndim == 4
+    run = recorded(*operands, delta=delta, carried=False) if run is None else run
     rng = np.random.default_rng([2084, seed])
     do = np.asarray(rng.standard_normal(v.shape), dtype)
     dfinal = np.asarray(rng.standard_normal(h0.shape), np.float32)
@@ -1771,8 +1736,7 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
         native, launches = launched(jax.jit(lambda *x: jax.vjp(route, *x[:6])[1](x[6:])),
                                     (*operands, do, dfinal),
                                     f"training backward, delta {delta}, rounded {rounded}")
-        [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
-                            if isinstance(observed.op, template.Mosaic)]
+        bound, tiles = _template_launch(launches)
         unit_pairs, decay_bound = bound.arguments.get("unit_pairs", False), bound.arguments.get("decay_bound")
 
         # The forward's kept values as its own run kept them (`Run.kept`), the program's operands: the
@@ -1788,8 +1752,10 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
                                                            inverse=inverse, kept=held, unit_pairs=unit_pairs,
                                                            decay_bound=decay_bound)
             # The prepared run stays inside the program; the witness reads its records from `Run`.
-            return grads, saved._replace(run=None), extras(saved.run)
+            extra = (saved.run.scores, saved.run.keys) if per_key else ()
+            return grads, saved._replace(run=None), extra
 
+        named = ", its scores and gated keys" if per_key else ""
         label = f"kept backward{named}, delta {delta}, rounded {rounded}"
         grads, saved, extra = launched(jax.jit(kept), (*operands, do, dfinal, *forward_kept), label,
                                        records=False)
@@ -1822,12 +1788,20 @@ def recorded_backward(operands: tuple, seed: int = 0, *, delta: bool = True,
     """The fast backward of a call over one row as its launches kept it (`_captured_backward`, from the
     forward's recording `run` where taken already), each launch's outputs laid a chunk and value head at a
     time (their parts summed)."""
-    run, do, dfinal, saved, _, grads = _captured_backward(operands, seed, delta=delta, run=run)
+    run, do, dfinal, saved, extra, grads = _captured_backward(operands, seed, delta=delta, run=run)
     _, _, heads, value_width = do.shape
     key_width, chunk = operands[1].shape[-1], run.chunk
-    # The chunks the launches lay, of the memories' rows a part (`Run.limbs` of them stacked).
+    if extra:
+        scores, gated_keys = extra
+        dh = np.asarray(saved.dh, np.float64).reshape(-1, heads, key_width, value_width)
+        named = {"d_scores": (saved.d_scores, chunk), "local": (saved.local, value_width),
+                 "dv": (saved.dv, value_width), "dq_memory": (saved.dq_memory, key_width),
+                 "dk_memory": (saved.dk_memory, key_width), "values": (saved.values, value_width),
+                 "d_system": (saved.d_system, chunk), "dq_pairs": (saved.dq_pairs, key_width),
+                 "dk_pairs": (saved.dk_pairs, key_width), "scores": (scores, chunk),
+                 "kg": (gated_keys, key_width)}
+        return _back_run(run, do, dfinal, saved, named, len(dh), dh[:run.chunks], grads)
     laid = np.shape(saved.dh)[0] // (run.limbs * heads * key_width)
-    # The local part a record of its own where the walk adds it (`mainloop.Call.walks_values`).
     named = {**({} if saved.local is None else {"local": (saved.local, value_width)}),
              "dv": (saved.dv, value_width), "ds": (saved.ds, chunk), "dq": (saved.dq, key_width),
              "dk": (saved.dk, key_width)}
@@ -1859,9 +1833,7 @@ def back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
     (`final`, `final_read`); and the memory decay's sum where the witness holds it (`BackRun.traced`,
     `memory_trace`), from the memories its launch reads."""
     run = back.run
-    lane = dataclasses.replace(lane, held=run.held, given=run.given, wide=run.wide, pairing=run.pairing,
-                               merged=run.merged, tf32=run.tf32, solve=run.solve, unit_pairs=run.unit_pairs,
-                               anchored=run.anchored, rounded_prefix=run.rounded_prefix, clamped=run.clamped)
+    lane = run.arithmetic(lane)
 
     def stored(iv: Iv, dtype, name: str) -> Iv:
         """An enclosure as its record is stored: fp32 as it is; a 16-bit record its one rounding, or where
@@ -1965,7 +1937,7 @@ def backward_form_held(lane: Lane, form: str, heads: int = 1) -> tuple[BackRun, 
     held = BACKWARD_FORMS[form]
     operands = draw(0, "mild", heads=heads, dtype=held.dtype, **({} if held.length is None
                                                                  else {"length": held.length}))
-    run = recorded(*operands, delta=held.delta, rounded=held.rounded)
+    run = recorded(*operands, delta=held.delta, rounded=held.rounded, carried=False)
     target = template.Mosaic.launched().generation
     untrained = (target, form) in UNTRAINED
     assert run.trained != untrained, (f"the template trains {'a' if run.trained else 'no'} {form} call on "
@@ -2039,7 +2011,7 @@ def claimed_gradients_held(lane: Lane, heads: int = 1) -> dict:
     (another seed's), claimed for those given, lies inside its step's enclosure (`back_witnessed`)."""
     operands = draw(0, "mild", heads=heads)
     # One forward recording read by both backwards (base's: recorded again, it took a quarter of the witness).
-    run = recorded(*operands, delta=True)
+    run = recorded(*operands, delta=True, carried=False)
     back = recorded_backward(operands, run=run)
     other = recorded_backward(operands, seed=1, run=run)
     return back_witnessed(back._replace(dh=other.dh, dh0=other.dh0, records=other.records, read=other.read,
@@ -2195,27 +2167,6 @@ KEY_BACK_RECORDS = ("d_scores", "local", "dv", "entering", "dq_memory", "dk_memo
 """The records a decay a key dimension's fast backward keeps (`key_backward.KeyKept`), one value head's."""
 
 
-def recorded_key_backward(operands: tuple, seed: int = 0, *, run: Run | None = None) -> BackRun:
-    """The fast backward of a call under the delta rule and a decay a key dimension over one row
-    (`draw(..., per_key=True)`'s `operands`) as its launches kept it (`_captured_backward`,
-    `key_backward.KeyKept`; `run` its forward's recording where taken already): its records and its
-    forward's stored intra scores and gated keys, `[N, H, ...]` float64."""
-    run, do, dfinal, saved, (scores, gated_keys), grads = _captured_backward(
-        operands, seed, delta=True, extras=lambda prepared: (prepared.scores, prepared.keys),
-        named=", its scores and gated keys", run=run)
-    _, _, heads, value_width = do.shape
-    key_width, chunk = operands[1].shape[-1], run.chunk
-    laid = np.shape(saved.dh)[0] // (heads * key_width)
-    named = {"d_scores": (saved.d_scores, chunk), "local": (saved.local, value_width),
-             "dv": (saved.dv, value_width), "dq_memory": (saved.dq_memory, key_width),
-             "dk_memory": (saved.dk_memory, key_width), "values": (saved.values, value_width),
-             "d_system": (saved.d_system, chunk), "dq_pairs": (saved.dq_pairs, key_width),
-             "dk_pairs": (saved.dk_pairs, key_width), "scores": (scores, chunk),
-             "kg": (gated_keys, key_width)}
-    dh = np.asarray(saved.dh, np.float64).reshape(laid, heads, key_width, value_width)
-    return _back_run(run, do, dfinal, saved, named, laid, dh[:run.chunks], grads)
-
-
 def key_back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
     """`back_witnessed` under a decay a key dimension (`key_back_enclosures`): whether each record lies
     within its launch's enclosure as stored."""
@@ -2255,7 +2206,7 @@ def key_back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
 def assert_key_backward_witnessed(lane: Lane, heads: int = 1) -> None:
     """The step witness of a decay a key dimension's fast backward (`key_back_enclosures`, Kimi delta
     attention's): a bf16 call of three chunks, every record each launch keeps inside its step's enclosure."""
-    back = recorded_key_backward(draw(0, "mild", heads=heads, per_key=True))
+    back = recorded_backward(draw(0, "mild", heads=heads, per_key=True))
     held = key_back_witnessed(back, lane)
     for name, inside in held.items():
         assert np.all(inside), (name, np.mean(inside))

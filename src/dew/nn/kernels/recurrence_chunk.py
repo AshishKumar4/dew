@@ -62,7 +62,7 @@ from dew.nn.sharding import (
 )
 
 from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra, targets
-from .chunked_launch import Forked, zero_padded
+from .chunked_launch import Forked, place_tokens, take_tokens, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
@@ -205,7 +205,7 @@ def _erases_laid(hooks: recurrence.Hooks, query, key, value, g, beta, given: dic
     heads = value.shape[2]
     if hooks.erase == 'read':
         # Its reads and keys each key head's, as given (the template shares them over the key head's value
-        # heads; the portable math repeats them, `_on_portable`), the keys in their dtype: a 16-bit call's a
+        # heads; the portable math repeats them, `_portable`), the keys in their dtype: a 16-bit call's a
         # 16-bit call on the template (`port_kernel`'s `reads`).
         return query, key, value, g, beta, (None, -given['erase_read'].astype(g.dtype)), starts, firsts
     b, a = (jnp.repeat(given[name].astype(g.dtype), heads // given[name].shape[2], axis=2)
@@ -278,13 +278,14 @@ def _prologue_of(hooks: recurrence.Hooks, operands: Chunk, dtype) -> tuple:
     where `hooks` norm them, the log decay and the write gate in `work` (zero and one where `hooks` form
     none), the output's `dtype` (the operands' where None) and `work` at least fp32."""
     given = _read_checked(hooks, operands)
-    if operands.valid is not None:
+    valid = None if operands.valid is None else jnp.asarray(operands.valid, bool)
+    if valid is not None:
         if hooks.erase != 'tied' or hooks.turns or hooks.coupled is not None or hooks.substeps > 1:
             raise ValueError(f"a padded token keeps the memory through its decay, write gate and value decay "
                              f"alone (`Chunk.valid`): {hooks}'s transition has more")
         if (slope := given.get('log_decay')) is not None and slope.ndim == 1:
             given = {**given, 'log_decay': jnp.broadcast_to(slope, given['value'].shape[:3])}
-        given = _padded_zero(given, jnp.asarray(operands.valid, bool))
+        given = _padded_zero(given, valid)
     query, key, value = given['query'], given['key'], given['value']
     dtype = jnp.result_type(query, key, value) if dtype is None else jnp.dtype(dtype)
     work = at_least_fp32(jnp.result_type(query, key, value))
@@ -295,17 +296,13 @@ def _prologue_of(hooks: recurrence.Hooks, operands: Chunk, dtype) -> tuple:
         query, key = (l2norm(x.astype(work)).astype(x.dtype) for x in (query, key))
     scale = (key.shape[-1] ** -0.5 if hooks.l2norm else 1.0) if hooks.scale is None else hooks.scale
     # A padded token's gates formed from zeros, its head's rate among them (`log_gates`).
-    g, beta = recurrence.log_gates(hooks, given, work,
-                                   None if operands.valid is None else jnp.asarray(operands.valid, bool))
+    g, beta = recurrence.log_gates(hooks, given, work, valid)
     # No decay a token's (the queries' tokens: a token of updates, `Hooks.substeps`, decays once), and every
     # update's own write gate of one.
     g = jnp.zeros((*query.shape[:2], value.shape[2]), work) if g is None else g
     beta = jnp.ones(value.shape[:3], work) if beta is None else beta
-    if operands.valid is not None:
-        # A padded token's decays and its write gate none: exp(0) = 1 and beta = 0 keep the memory.
-        if g.ndim == 1:
-            g = jnp.broadcast_to(g, value.shape[:3])
-        valid = jnp.asarray(operands.valid, bool)
+    if valid is not None:
+        # A padded token's exp(0) decay and zero write leave its memory unchanged.
         g = jnp.where(valid.reshape(*valid.shape, *(1,) * (g.ndim - 2)), g, 0.0)
         beta = jnp.where(valid[..., None], beta, 0.0)
     return given, query, key, value, g, beta, scale, dtype, work
@@ -368,6 +365,12 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
         firsts = forked.firsts
         max_segments = firsts.shape[1]
     readout = hooks.reads == 'after' and not hooks.own_weight
+    if hooks.reads == "before" and forced(Choice.GATED_DELTA_RULE) == "mosaic_gpu":
+        # Only a named template until its entering-state readout is qualified natively.
+        out, final = _read_entering(hooks, given, (query, key, value, g, beta, state, starts, firsts), forked,
+                                    scale=scale, chunk_size=chunk_size, work=work,
+                                    max_segments=max_segments, dtype=dtype)
+        return recurrence.normed(hooks, out, given, work, dtype=dtype, axes=HEADS), final
     # A readout apart from its token's own write (Mamba-3's) the template forms under a decay a head or none
     # without the delta rule (`mainloop.Call.apart`); any other the portable math takes, as the decayed
     # query's read of the state entering the token, `(g q)^T S`, exactly the state after the update less
@@ -387,6 +390,66 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
         return out, final
     # The kernels' outputs each token's (`_on_kernels`); the epilogue in work, the output rounded once.
     return recurrence.normed(hooks, out, given, work, dtype=dtype, axes=HEADS), final
+
+
+def _read_entering(hooks, given, laid, forked, *, scale, chunk_size, work, max_segments, dtype):
+    """Read before each update with the ordinary after-update walk.
+    A document starts with an identity update. Query i reads the preceding update's
+    output, so the first query reads the memory that the walk just loaded, including
+    any added slot and entry write. The last update is still the one stored. No extra
+    memory slot is needed. The identity's decay and write and its incoming gradients
+    have no token operand.
+    """
+    query, key, value, g, beta, state, starts, firsts = laid
+    length, heads = value.shape[1:3]
+    # The walk and the bonus or skip read the same tokens: each read once (`_read_once`), the walk its own
+    # dtype's view of that read, so a 16-bit operand's gradients from all three sum in `work` and round once.
+    read = {name: _read_once(x, work) for name, x in
+            (("query", query), ("key", key), ("value", value), ("beta", beta)) if x is not None}
+    query, key, value = (read[name][1] for name in ("query", "key", "value"))
+    beta = read["beta"][1] if beta is not None else None
+    if g.ndim == 1:
+        g = jnp.broadcast_to(g, value.shape[:3])
+    if forked is not None:
+        starts = forked.tokens(length)[0] >= 0
+    updates = (key, value, g, beta)
+    slots = None
+    if starts is None:
+        def shifted(x, offset):
+            return jnp.pad(x, ((0, 0), (offset, 1 - offset)) + ((0, 0),) * (x.ndim - 2))
+
+        delayed = (shifted(query, 0), *(shifted(x, 1) for x in updates), state, None, None)
+    else:
+        # The prefix before a row's first reset continues its given memory.
+        starts = jnp.asarray(starts, bool)
+        beginnings = starts.at[:, 0].set(True)
+        slots = jnp.arange(length) + jnp.cumsum(beginnings, axis=1, dtype=jnp.int32) - 1
+        if forked is not None:
+            # Forked rows include their first document in the table.
+            count = forked.loads.shape[1]
+            size = length + count
+            firsts = jnp.where(firsts < length, firsts + jnp.arange(count), size)
+            forked = dataclasses.replace(forked, firsts=firsts)
+        else:
+            size = length + (length if max_segments is None else min(length, max_segments + 1))
+            firsts = None
+        delayed = (place_tokens(query, slots, size), *(place_tokens(x, slots + 1, size) for x in updates),
+                   state, place_tokens(starts, slots, size), firsts)
+
+    # The skip and bonus use the original value at the query.
+    core = dataclasses.replace(hooks, reads='after', skip=False, own_weight=False, output=None)
+    wide = hooks.skip or hooks.own_weight or hooks.output is not None
+    out, final = _on_kernels(core, given, delayed, forked, erase=(None, None), max_segments=max_segments,
+                             scale=scale, chunk_size=chunk_size, work=work, dtype=work if wide else dtype,
+                             readout=True, apart=0, normed=None)
+    out = take_tokens(out, slots) if slots is not None else out[:, :-1]
+    values = read["value"][0]
+    if hooks.own_weight:
+        q, k = (jnp.repeat(read[name][0], heads // read[name][0].shape[2], axis=2)
+                for name in ("query", "key"))
+        strength = jnp.sum(q * given['own'].astype(work) * read["beta"][0][..., None] * k, axis=-1)
+        out = out + (scale * strength)[..., None] * values
+    return recurrence.skipped(hooks, out, values, given, work), final
 
 
 def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, erase: tuple, max_segments,
@@ -430,16 +493,13 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     def product_kernel(product: str, *, decayed: bool = True, **fused) -> str:
         # A forward's or a training's epilogue in the template's output launch (`fused`: its norm, gate and
         # weight), asked unreported: the call's route is its own product's.
-        return port_kernel(query, key, value, g, beta, state, starts, max_segments=max_segments, scale=scale,
+        return port_kernel(query, key, value, g, beta, state, starts, **forms,
                            wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
                            forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
                            decay_grad=decayed, unit_write=values_gated, skip=None if hooks.delta else skip,
-                           rounded=rounded,
-                           firsts=firsts, readout=readout, apart=apart, values_gated=values_gated,
-                           unit_pairs=unit_pairs, decay_bound=decay_bound, turns=hooks.turns,
+                           firsts=firsts, readout=readout, apart=apart, turns=hooks.turns,
                            turn=given.get('turn'), transition=transition, reads=reads,
-                           chunk_size=chunk_size, report=not fused,
-                           **fused)
+                           chunk_size=chunk_size, report=not fused, **fused)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
             erase_left, *walked, decayed: bool = True, **fused):
@@ -458,28 +518,33 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         if g.ndim == 1 and kernel != 'mosaic_gpu':
             g = jnp.broadcast_to(g, value.shape[:3])
         on_template = kernel == 'mosaic_gpu' and not hooks.delta
-        if kernel == 'mosaic_gpu':
-            out, final = _on_template(hooks, query, key, own, g, beta, state, skip if on_template else None,
-                                      turn, starts=starts, firsts=firsts, forked=carried,
-                                      wide=False if fused else fused_wide,
-                                      reads=_transition(hooks, correction)[1], decayed=decayed,
-                                      unit_write=values_gated, **forms,
-                                      **fused)
-            if fused:
-                return out, final
-        elif kernel == 'fla':
+        if kernel == 'fla':
             out, final = fla_rule(query, key, own, g, beta, state, starts=starts, max_segments=max_segments,
                                   scale=scale, wide=wide_out, firsts=firsts)
-        elif kernel == 'tpu':
-            out, final = _on_tpu(hooks, query, key, wide, g, beta, state, turn, starts=starts,
-                                 firsts=firsts, forked=carried, scale=scale, chunk_size=chunk_size,
-                                 work=work, apart=apart)
         else:
-            out, final = _on_portable(hooks, query[:, reading], key, wide, g, beta, state, turn,
-                                      starts=starts, firsts=firsts, forked=carried, scale=scale, dtype=work,
-                                      own=given['own'] if hooks.own_weight else None, chunk_size=chunk_size,
-                                      correction=correction, across=across, erase_left=erase_left,
-                                      readout_stride=stride if strided else 1)
+            if kernel == 'mosaic_gpu':
+                launch = functools.partial(template_rule, apart=hooks.apart, delta=hooks.delta,
+                                           bound=hooks.inverse_bound, wide=False if fused else fused_wide,
+                                           reads=_transition(hooks, correction)[1], decayed=decayed,
+                                           unit_write=values_gated, **forms, **fused)
+            elif kernel == 'tpu':
+                query, key = query.astype(work), key.astype(work)
+                if carried is not None and carried.entry is not None:
+                    carried = dataclasses.replace(carried, entry=tuple(t.astype(work) for t in carried.entry))
+                launch = functools.partial(_tpu_unrated_launch, scale=scale, chunk_size=chunk_size,
+                                           work=work, apart=apart)
+            else:
+                launch = functools.partial(_portable, hooks, chunk_size, scale=scale, dtype=work,
+                                           own=given.get('own') if hooks.own_weight else None,
+                                           correction=correction, across=across,
+                                           erase_left=erase_left, readout_stride=stride if strided else 1)
+            values = own if kernel == 'mosaic_gpu' else wide
+            out, final = _turned_or_plain(launch, query[:, reading] if strided else query, key, values,
+                                          g, beta, state, skip if on_template else None, turn,
+                                          starts=starts, firsts=firsts, forked=carried,
+                                          scale=scale, group=hooks.group)
+            if fused:
+                return out, final
         if not on_template:
             out = recurrence.skipped(hooks, out, wide[:, reading], {'skip': skip}, work)
         # Each token's output its last update's (`_laid`), where its kernel read every update.
@@ -1462,21 +1527,18 @@ def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None
     return jax.eval_shape(bound, query, key, value, state, turn, starts, forked)
 
 
-def _portable(hooks: recurrence.Hooks, tiles: Tiles, query, key, value, g, beta, state, starts, firsts, *,
-              scale: float, dtype, forked, own, correction=None, across=None, erase_left=None,
+def _portable(hooks: recurrence.Hooks, chunk_size: int, query, key, value, g, beta, state, starts, firsts,
+              skip, forked, *, scale: float, dtype, own, correction=None, across=None, erase_left=None,
               readout_stride: int = 1):
-    """The portable math's unturned chunked op (`xla_mainloop`) under `hooks`' readout, an erase's
-    `correction` (along its own vector `erase_left` where given) and a decay along the values `across` its
-    own: a readout apart from
-    its group's writes (`Hooks.reads` 'apart', the group a token's `Hooks.ranks`) the scan's own
-    (`scan.Scan.group`: each rank reads the state after its token's decay less every rank's write of its
-    token, no write read and taken back off), its walk's chunk the largest multiple of the group within the
-    call's, so no chunk cuts a group (a rank-three call's 64 tokens, 63), nor a token's updates where every
-    `readout_stride`-th reads (`xla_mainloop`'s). A turned call's turns are `_turned_or_plain`'s."""
+    """The derived walk reads whole rank groups and substeps. Oja swaps the memory axes."""
+    del firsts, skip
     group = hooks.group
+    width = value.shape[-1] if hooks.erase == 'values' else key.shape[-1]
+    size = held_chunk(chunk_size, width) if hooks.delta else chunk_size
     whole = math.lcm(group, readout_stride)
-    if tiles.chunk % whole:
-        tiles = dataclasses.replace(tiles, chunk=max(whole, tiles.chunk // whole * whole))
+    tiles = Tiles(max(whole, size // whole * whole))
+    if correction is not None and correction.shape[2] != value.shape[2]:
+        correction = jnp.repeat(correction, value.shape[2] // correction.shape[2], axis=2)
     if hooks.erase == 'values':
         # Oja's rule: on the transposed memory the delta rule of keys `v`, values `k` and a decay along its
         # keys, read along its values (`_delta_forms`' `values_read`), each key head's over its value heads.
@@ -1759,108 +1821,32 @@ def template_bind(query, key, value, g, beta, state=None, starts=None, firsts=No
     return base.call((template.MOSAIC,), *arguments, **keywords), shards
 
 
-def _launched_template(context, query, key, value, g, beta, state, skip, entry, turning, **options):
-    """`template_rule`'s `(output, final memory)` with its operands first (`turned.call`'s launch), its call's
-    `context` `(starts, firsts, forked)` an operand too, a forked call's entry write `entry` and load rotation
-    `turning` its documents' (`Forked.entry`, `Forked.turning`)."""
-    starts, firsts, forked = context
-    if forked is not None:
-        forked = dataclasses.replace(forked, entry=entry, turning=turning)
-    return template_rule(query, key, value, g, beta, state, starts, firsts, skip, forked=forked, **options)
-
-
-def _on_template(hooks: recurrence.Hooks, query, key, value, g, beta, state, skip, turn, *, starts, firsts,
-                 forked, scale: float, **options):
-    """The chunked op's `(output, final memory)` on the template (`template_rule`, a turned call's through
-    `_turned_or_plain`): its launches' readout apart (`Hooks.apart`) and its chunks' readout group whole in
-    each (`Hooks.group`) one hooks' own, so the launch's mask and the turned frame cannot disagree."""
-    launch = functools.partial(_launched_template, scale=scale, apart=hooks.apart, delta=hooks.delta,
-                               bound=hooks.inverse_bound, **options)
-    return _turned_or_plain(launch, query, key, value, g, beta, state, skip, turn, starts=starts,
-                            firsts=firsts, forked=forked, scale=scale, group=hooks.group)
-
-
-def _tpu_unrated_launch(context, query, key, value, g, beta, state, skip, entry, turning, *, scale: float,
-                        chunk_size: int, work, apart: int):
-    """`ssd.unrated_tpu_scan` with `turned.call`'s launch signature (row 7940)."""
-    del skip
-    starts, _, forked = context
-    if forked is not None:
-        forked = dataclasses.replace(forked, entry=entry, turning=turning)
-    return unrated_tpu_scan(query, key, value, g, beta, state, starts, forked, scale=scale,
-                            chunk_size=chunk_size, work=work, apart=apart)
-
-
-def _on_tpu(hooks: recurrence.Hooks, query, key, value, g, beta, state, turn, *, starts, firsts, forked,
-            scale: float, chunk_size: int, work, apart: int):
-    """Unrated scalar-decay non-delta recurrence (Mamba-3 turned calls, row 7940) on the TPU Pallas scan."""
-    if forked is not None and forked.entry is not None:
-        forked = dataclasses.replace(forked, entry=tuple(part.astype(work) for part in forked.entry))
-    launch = functools.partial(_tpu_unrated_launch, scale=scale, chunk_size=chunk_size, work=work,
-                               apart=apart)
-    return _turned_or_plain(launch, query.astype(work), key.astype(work), value, g, beta, state, None, turn,
-                            starts=starts, firsts=firsts, forked=forked, scale=scale, group=hooks.group)
-
-
-def _on_portable(hooks: recurrence.Hooks, query, key, value, g, beta, state, turn, *, starts, firsts, forked,
-                 scale: float, dtype, own, chunk_size: int, correction=None, across=None, erase_left=None,
-                 readout_stride: int = 1):
-    """The chunked op's `(output, final memory)` on the portable math (`_portable`, its chunk `held_chunk`'s
-    under the delta rule; a turned call's through `_turned_or_plain`; an erase of its own's (`correction`,
-    `erase_left`, `chunk`'s), a decay along the values' (`across`) and Oja's rule's their own, which turn
-    none), every `readout_stride`-th update reading (`xla_mainloop`'s, its queries the reading updates')."""
-    # Oja's rule's keys on its transposed memory are its values (`_portable`).
-    width = value.shape[-1] if hooks.erase == 'values' else key.shape[-1]
-    size = held_chunk(chunk_size, width) if hooks.delta else chunk_size
-    if correction is not None and correction.shape[2] != value.shape[2]:
-        # A read erase's reads each key head's (`_erases_laid`), its correction each value head's.
-        correction = jnp.repeat(correction, value.shape[2] // correction.shape[2], axis=2)
-    if correction is not None or across is not None or hooks.erase == 'values':
-        return _portable(hooks, Tiles(size), query, key, value, g, beta, state, starts, firsts, scale=scale,
-                         dtype=dtype, forked=forked, own=own, correction=correction, across=across,
-                         erase_left=erase_left, readout_stride=readout_stride)
-    launch = functools.partial(_portable_launch, hooks, Tiles(size), scale=scale, dtype=dtype, own=own,
-                               readout_stride=readout_stride)
-    return _turned_or_plain(launch, query, key, value, g, beta, state, None, turn, starts=starts,
-                            firsts=firsts, forked=forked, scale=scale, group=hooks.group)
-
-
-def _portable_launch(hooks: recurrence.Hooks, tiles: Tiles, context, query, key, value, g, beta, state, skip,
-                     entry, turning, *, scale: float, dtype, own, readout_stride: int = 1):
-    """`_portable`'s `(output, final memory)` with its operands first (`turned.call`'s launch), its call's
-    `context` `(starts, firsts, forked)` an operand too, a forked call's entry write `entry` and load rotation
-    `turning` its documents' (`Forked.entry`, `Forked.turning`), the skip the caller's."""
-    del skip
-    starts, firsts, forked = context
-    if forked is not None:
-        forked = dataclasses.replace(forked, entry=entry, turning=turning)
-    return _portable(hooks, tiles, query, key, value, g, beta, state, starts, firsts, scale=scale,
-                     dtype=dtype, forked=forked, own=own, readout_stride=readout_stride)
+def _tpu_unrated_launch(query, key, value, g, beta, state, starts, firsts, skip, forked, **options):
+    del firsts, skip
+    return unrated_tpu_scan(query, key, value, g, beta, state, starts, forked, **options)
 
 
 def _turned_or_plain(launch, query, key, value, g, beta, state, skip, turn, *, starts, firsts, forked,
                      scale: float, group: int):
-    """`launch(context, query, key, value, g, beta, state, skip, entry, turning)`'s `(output, final
-    memory)`, its call's arrays `context` `(starts, firsts, forked)` passed in, never closed over (a turned
-    call's rule a `derivatives.linear_tangent`, whose maps take no traced value but their operands): a
-    kernel's unturned chunked op, a forked call's entry write its documents' (`Forked.entry`); a turned
-    call's (`turn` given, `Hooks.turns`) every kernel's alike, its keys and queries turned into its
-    documents' frames, a value head's each (its turns'), a forked one's documents' entry keys too, and its
-    turns' gradient in the crossing form (`templates.recurrence.turned`): the kernel's own speed and its
-    turns' gradient exact."""
+    """All three walks see the same document frames. The turn derivative must receive the
+    table, entries and rotations as separate operands so no tracer escapes into its closure.
+    """
+    if turn is None:
+        return launch(query, key, value, g, beta, state, starts, firsts, skip, forked)
     from .templates.recurrence import turned
 
+    def framed(context, q, k, v, decay, write, memory, skip, entry, turning):
+        starts, firsts, table = context
+        if table is not None:
+            table = dataclasses.replace(table, entry=entry, turning=turning)
+        return launch(q, k, v, decay, write, memory, starts, firsts, skip, table)
+
     entry = None if forked is None else forked.entry
-    if turn is None:
-        return launch((starts, firsts, forked), query, key, value, g, beta, state, skip, entry, None)
     query, key, entry = _value_headed(query, key, value, entry)
-    documents = _turned_documents(forked)
-    held = 0 if forked is None else forked.held
-    # The call's arrays its launch reads, the entry write and rotation its own operands (`turned.call`'s).
-    unrotated = None if forked is None else dataclasses.replace(forked, entry=None, turning=None)
-    context = (starts, firsts, unrotated)
-    return turned.call(launch, query, key, value, g, beta, state, skip, turn, starts, scale=scale,
-                       group=group, documents=documents, held=held, entry=entry, context=context)
+    table = None if forked is None else dataclasses.replace(forked, entry=None, turning=None)
+    return turned.call(framed, query, key, value, g, beta, state, skip, turn, starts, scale=scale,
+                       group=group, documents=_turned_documents(forked), entry=entry,
+                       held=0 if forked is None else forked.held, context=(starts, firsts, table))
 
 
 def _turned_documents(forked: Forked | None):

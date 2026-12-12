@@ -28,7 +28,7 @@ from dew.nn.aligned import aligned_sum
 from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
 from dew.nn.precision import compensated_add
-from dew.nn.sharding import rows_like
+from dew.nn.sharding import placed_like, rows_like
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,6 +42,15 @@ class Tiles:
     warps: int
     stages: int
     bh: int = 0
+
+
+def triton_call(config, interpret: bool, kernel, *, name: str, grid, in_specs, out_specs, out_shape):
+    """The ports issue each tile with the warps and stages of its selected configuration."""
+    from jax.experimental.pallas import triton
+
+    params = triton.CompilerParams(num_warps=config.warps, num_stages=config.stages)
+    return launches.pallas_call(kernel, name=name, grid=grid, in_specs=in_specs, out_specs=out_specs,
+                                out_shape=out_shape, compiler_params=params, interpret=interpret)
 
 
 def _even(batch: int, length: int, count: int) -> jax.Array:
@@ -192,7 +201,7 @@ def slots(spans: Sequences, batch: int, length: int, chunk: int = 64) -> int:
 def packed_sequences(starts, firsts, bound: int, *, chunk: int) -> Sequences:
     """The spans (`sequences`) of a packed call's documents, `starts` `[B, T]` each one's first token,
     `firsts` `[B, D]` where given, at most `bound` a row: the one form a packed call's chunks
-    (`templates.recurrence.chunk_forward`) and a forked call's (`ForkedChunks.spans`) take."""
+    (`templates.recurrence.chunk_forward`) and a forked call's (`ForkedChunks.of`) take."""
     from dew.nn.inputs import cu_seqlens
 
     batch, length = starts.shape
@@ -529,6 +538,17 @@ class Forked:
         return jnp.max(jnp.sum(marks, axis=(-2, -1)))
 
 
+def place_tokens(x, slots, length):
+    """Place each row's tokens at its distinct slots. Unused slots hold zero."""
+    base = placed_like(jnp.zeros((x.shape[0], length, *x.shape[2:]), x.dtype), x)
+    return jax.vmap(lambda row, at, values: row.at[at].set(values))(base, slots, x)
+
+
+def take_tokens(x, slots):
+    """Read each row at its original tokens, dropping slots added between documents."""
+    return jax.vmap(lambda row, at: row[at])(x, slots)
+
+
 @dataclasses.dataclass(frozen=True)
 class AlignedDocuments:
     """A forked call's documents laid from chunks' edges (`Forked`; the turned recurrence's adjoint's walk,
@@ -597,14 +617,10 @@ class AlignedDocuments:
 
     def laid(self, *operands):
         """The operands `[B, S, ...]` on the aligned grid `[B, length, ...]`, zero between documents."""
-        def moved(x):
-            out = jnp.zeros((x.shape[0], self.length, *x.shape[2:]), x.dtype)
-            return jax.vmap(lambda row, at, values: row.at[at].set(values))(out, self.slots, x)
-        return tuple(moved(x) for x in operands)
+        return tuple(place_tokens(x, self.slots, self.length) for x in operands)
 
     def unlaid(self, out):
-        """`out` `[B, length, ...]` back at the call's slots `[B, S, ...]`."""
-        return jax.vmap(lambda row, at: row[at])(out, self.slots)
+        return take_tokens(out, self.slots)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -622,17 +638,11 @@ class ForkedChunks:
     taken: jax.Array
     rows: jax.Array
 
-    @staticmethod
-    def spans(forked: Forked, batch: int, length: int, chunk: int) -> "Sequences":
-        """`forked`'s documents' spans, as a packed call of its documents' first tokens and `firsts` lays
-        them at a documents bound of its own (`Chunk.loads`' `D`; `packed_sequences`)."""
-        return packed_sequences(forked.tokens(length)[0] >= 0, forked.firsts, forked.loads.shape[1],
-                                chunk=chunk)
-
     @classmethod
-    def of(cls, forked: Forked, batch: int, length: int, chunk: int) -> "ForkedChunks":
-        """`forked`'s documents on the chunks of `batch` rows of `length` tokens (`spans`)."""
-        spans = cls.spans(forked, batch, length, chunk)
+    def of(cls, forked: Forked, starts, chunk: int) -> "ForkedChunks":
+        """Place each document on the same chunk boundaries as the packed walk."""
+        batch = starts.shape[0]
+        spans = packed_sequences(starts, forked.firsts, forked.loads.shape[1], chunk=chunk)
         span = unpacked(Span, lambda i: jnp.asarray(spans.spans)[:, i])
         count = spans.chunks.shape[0]
         live = span.tokens > 0
@@ -747,10 +757,7 @@ class ChunkLocalCumsum(_Launch):
     def _fwd(self, g: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
              scale: float | None, reverse: bool, interpret: bool, config: Tiles,
              compensated: bool = False, return_residuals: bool = False):
-        from jax.experimental.pallas import triton as plgpu
-
         spans = Sequences(chunk_spans, sequence_spans)
-        warps, stages = config.warps, config.stages
         batch, length, heads, *columns = (int(size) for size in g.shape)
         aligned = _aligned(spans, batch, length, chunk)
         # A decay per key dimension in 64-column blocks, fla's vector kernel's BS.
@@ -758,13 +765,13 @@ class ChunkLocalCumsum(_Launch):
         tiles = [width // block for width, block in zip(columns, blocks, strict=True)]
         spec = pl.BlockSpec((batch * length, None, *blocks), lambda i_t, h, *i_k: (0, h, *i_k))
         outputs = 1 + compensated
-        out = launches.pallas_call(
+        out = triton_call(
+            config, interpret,
             functools.partial(_cumsum_kernel, chunk=chunk, aligned=aligned, scale=scale, reverse=reverse),
             grid=(spans.chunks.shape[0], heads, *tiles),
             in_specs=[_CHUNK, spec], out_specs=[spec] * outputs,
             out_shape=[jax.ShapeDtypeStruct((batch * length, heads, *columns), jnp.float32)] * outputs,
-            compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages),
-            interpret=interpret, name="recurrence_cumulated",
+            name="recurrence_cumulated",
         )(spans.chunks, *_flat(g))
         out = tuple(part.reshape(g.shape) for part in out)
         return (out if compensated else out[0]), None

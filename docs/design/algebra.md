@@ -1261,12 +1261,12 @@ derived one replaced is deleted with it, check 1 holding the derived forms to XL
   carries typed as every operand varies, its decays' prefix restarting at a token whose decay vanishes in
   its dtype (`dew.nn.precision.vanishing`, a segmented compensated scan: a span through it is zero, and no later span's sum
   holds its exponent: a prefix of -2**127 twice is -inf, one of -2**70 loses a later -1), a pair no decay
-  joins selected away before its decay multiplies it. The Mosaic mainloop takes its system's pairs and its readout's scores from the derived forms of tile
-  declarations (`recurrence_algebra.pairs_of`, `scores_of`) over its own products and its compensated
-  prefix's decays, the one path: the derived forms are the hand-written ones' arithmetic, which they replace.
-  Today that holds for a decay a head; a decay a key dimension runs hand-written per-key arithmetic
-  (`key_block_pairs`, `key_diagonal_bands` and their backward) no tile declaration states, an open gap of the
-  recurrence's.
+  joins selected away before its decay multiplies it. The Mosaic mainloop derives its tile maps from
+  `recurrence_algebra.tile_declaration`. A scalar decay gates pairs and scores after the dot product.
+  A per-key decay gates the operands on either side of a shared prefix. The transpose gates the returning
+  gradients by the same factors. Inside a sub-chunk the diagonal band multiplies row and key before decay,
+  except where both are bounded by one and the key can take the decay once. The native word loop emits
+  the same products. The mainloop owns the compensated prefixes, tile traversal and order of summation.
 
 The template's own forms, kept by hand rather than derived, run on every mainloop, the portable plain-JAX
 one among them, in three places:

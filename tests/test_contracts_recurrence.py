@@ -99,13 +99,12 @@ def precedent_chunked(query, key, value, g, beta, *, chunk_size: int, starts=Non
     from a zero memory."""
     if starts is not None:
         begun = np.flatnonzero(np.asarray(starts)[0])
-        cuts = [0, *begun[begun > 0].tolist(), query.shape[1]]
-        # Each document keeps exactly its original chunk count. A spare all-zero chunk can multiply
-        # an overflowed carry by zero on the largest edge, including through its transpose.
+        # A spare zero chunk can multiply an overflowed carry by zero on the largest edge.
         groups = {}
-        for start, end in itertools.pairwise(cuts):
+        for span in delta_rule_support.document_spans((begun,), query.shape[1]):
+            _, start, end = span
             padded = -(-(end - start) // chunk_size) * chunk_size
-            groups.setdefault(padded, []).append((0, start, end))
+            groups.setdefault(padded, []).append(span)
         pieces = {}
         for padded, spans in groups.items():
             inputs = (delta_rule_support.stacked_documents(x, spans, padded)
@@ -113,7 +112,7 @@ def precedent_chunked(query, key, value, g, beta, *, chunk_size: int, starts=Non
             out = precedent_chunked(*inputs, chunk_size=chunk_size)
             for i, (_, start, end) in enumerate(spans):
                 pieces[start] = out[i, :end - start]
-        return jnp.concatenate([pieces[i] for i in cuts[:-1]])[None]
+        return jnp.concatenate([pieces[i] for i in sorted(pieces)])[None]
     batch, length, heads, width = query.shape
     pad = (-length) % chunk_size
     q, k, v = (jnp.pad(jnp.moveaxis(x, 1, 2), [(0, 0), (0, 0), (0, pad), (0, 0)])
@@ -199,19 +198,9 @@ def test_the_chunked_delta_rule_holds_every_order():
 
 
 def assert_chunked_delta_contract(packed: bool, edge: str, taken: str, seeds: int) -> None:
-    """`recurrence_chunk.xla_mainloop` (the recurrence template's plain-JAX mainloop, the portable route, its
-    derivatives the derived forms' rules, `dew.algebra.scan`): every order runs, its boolean document starts a
-    residual with no tangent space, and each is finite wherever float64 is a normal float32 and JAX's own
-    derivatives of the token recurrence are (`recurrent_delta_rule`, an independent formula of the same
-    rule, in float64 the truth too: the chunk's own float64 run excused its float32 NaNs wherever it was NaN
-    itself), near float32's largest of fla's own chunked form (`precedent_chunked`), at queries, keys and
-    values whose products near float32's ends, the decays and gates as drawn (`DELTA_RULE_EDGES`). A pair
-    the chunk weighs zero once multiplied its overflowed tangent by zero, the queries' second derivative NaN
-    from 2^48 (ledger 2470).
-
-    Packed documents sharing chunks hold the same orders, including forward over reverse through the replay's
-    gradient. Reverse over reverse at 2^63 retains the accepted overflow-only difference (ledger
-    2470)."""
+    """The token recurrence supplies the float64 truth on every draw. Only the largest
+    edge uses FLA's chunked arithmetic as its finite-domain precedent (row 2470).
+    """
     rows, length, heads, width = CHUNKED_DELTA_GEOMETRY
 
     def draw(seed, scale):
@@ -538,21 +527,26 @@ def test_the_derived_delta_rule_chunks_hold_their_orders():
     _order_cells("the derived delta rule's chunks", DELTA_UNITS, assert_derived_delta_contract)
 
 
-def assert_derived_delta_contract(per_key: bool, taken: str) -> None:
-    edge = "near the least normal"
+def _derived_inputs(draws, scale, per_key):
     tokens, _, keys_, values = DERIVED_DELTA_GEOMETRY
+    q, k, v = (jax.random.normal(d, (tokens, n)) * scale
+               for d, n in zip(draws[:3], (keys_, keys_, values), strict=True))
+    g = -jax.nn.softplus(jax.random.normal(draws[3], (tokens, keys_) if per_key else (tokens,)))
+    beta = jax.nn.sigmoid(jax.random.normal(draws[4], (tokens,)))
+    return q, k, v, g, beta
+
+
+def assert_derived_delta_contract(per_key: bool, taken: str) -> None:
     def draw(seed, scale):
         draws = jax.random.split(seeded_key(3311 + per_key + 4096 * seed), 7)
-        q, k, v = (jax.random.normal(d, (tokens, n)) * scale
-                   for d, n in zip(draws[:3], (keys_, keys_, values), strict=True))
-        g = -jax.nn.softplus(jax.random.normal(draws[3], (tokens, keys_) if per_key else (tokens,)))
-        beta = jax.nn.sigmoid(jax.random.normal(draws[4], (tokens,)))
-        primals = (q, k, v, g, beta)
+        primals = _derived_inputs(draws, scale, per_key)
         tangents = tangent_keys(draws[5], len(primals), seed)
         direction = tuple(jax.random.normal(along, x.shape)
                           for along, x in zip(tangents, primals, strict=True))
-        return primals, direction, jax.random.normal(draws[6], (tokens, values))
+        return primals, direction, jax.random.normal(draws[6], primals[2].shape)
+
     derived, scanned = _derived_delta_arms(per_key)
+    edge = "near the least normal"
     assert_drawn_contract(derived, draw, SCALES[edge], f"the derived delta rule {edge}",
                           truth_fn=scanned, plain_fn=scanned, taking=ORDER_SETS[taken])
 
@@ -562,10 +556,7 @@ DERIVED_DELTA_GEOMETRY = (24, 8, 4, 6)
 
 
 def _chunks(tree, chunk: int):
-    """`tree`'s leaves cut along their tokens into `[chunks, chunk, ...]`, a scan's steps over a walk's chunks
-    (`_derived_delta_arms`, `_derived_adjoint_arms`): one scan's body a chunk's forms, so each order's program
-    holds one chunk's, where the walk written out held each order's of every chunk."""
-    return jax.tree.map(lambda leaf: leaf.reshape(leaf.shape[0] // chunk, chunk, *leaf.shape[1:]), tree)
+    return jax.tree.map(lambda x: x.reshape(-1, chunk, *x.shape[1:]), tree)
 
 
 @functools.cache
@@ -588,18 +579,34 @@ def _tokenwise(q, k, v, g, beta):
 
 
 @functools.cache
-def _derived_delta_arms(per_key: bool):
+def _derived_delta_arms(per_key: bool, *, adjoint=False):
+    """Keep a single chunk body for the forward and for the explicit query adjoint."""
     forms = _derived_delta(per_key)
-    tokens, chunk, _, values = DERIVED_DELTA_GEOMETRY
+    tokens, chunk, keys_, values = DERIVED_DELTA_GEOMETRY
+    d_out = (jax.random.normal(jax.random.split(jax.random.key(3312), 6)[5], (tokens, values))
+             if adjoint else None)
+
+    def walked(state, part):
+        prepared = forms.prepare(part)
+        next_state, kept = forms.step(state, prepared)
+        return next_state, state if adjoint else forms.mapped(prepared, state, kept)
+
+    def backward(d_state, given):
+        part, state, d_chunk = given
+        d_state, d_part = forms.backward(part, state, d_state, d_chunk)
+        return d_state, d_part["q"]
 
     def derived(q, k, v, g, beta):
-        def walked(state, part):
-            prepared = forms.prepare(part)
-            return forms.step(state, prepared)[0], forms.mapped(prepared, state)
-
         parts = _chunks({"q": q, "k": k, "v": v, "g": g, "beta": beta}, chunk)
-        return jax.lax.scan(walked, forms.init({}), parts)[1].reshape(tokens, values)
+        _, outputs = jax.lax.scan(walked, forms.init({}), parts)
+        if not adjoint:
+            return outputs.reshape(tokens, values)
+        given = (parts, outputs, _chunks(d_out, chunk))
+        _, d_queries = jax.lax.scan(backward, jnp.zeros((keys_, values)), given, reverse=True)
+        return d_queries.reshape(tokens, keys_)
 
+    if adjoint:
+        return derived, jax.grad(lambda *args: jnp.sum(_tokenwise(*args) * d_out))
     return jax.jit(derived), jax.jit(_tokenwise)
 
 
@@ -610,51 +617,14 @@ def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
 
 
 def assert_derived_adjoint_contract(edge: str, taken: str) -> None:
-    """`dew.algebra.scan`'s chunk adjoint (`backward`, its token update replayed per chunk) walked back over
-    three chunks of the gated delta rule: the queries' gradient, and each order of `taken`'s set of it,
-    forward mode among them, finite wherever float64 is a normal float32 and the token-by-token scan's
-    gradient is, at `edge`."""
-    tokens, _, keys_, values = DERIVED_DELTA_GEOMETRY
+    """Differentiate the explicit reverse walk over the same three chunks as the forward."""
     draws = jax.random.split(jax.random.key(3312), 6)
-    scale = SCALES[edge]
-    q, k, v = (jax.random.normal(d, (tokens, n)) * scale for d, n in zip(draws[:3], (keys_, keys_, values),
-                                                                         strict=True))
-    g = -jax.nn.softplus(jax.random.normal(draws[3], (tokens,)))
-    beta = jax.nn.sigmoid(jax.random.normal(draws[4], (tokens,)))
-    gradient, tokenwise = _derived_adjoint_arms()
-    primals = (q, k, v, g, beta)
+    primals = _derived_inputs(draws, SCALES[edge], per_key=False)
+    gradient, tokenwise = _derived_delta_arms(per_key=False, adjoint=True)
     direction = tuple(jax.random.normal(draws[5], x.shape) for x in primals)
-    cotangent = jax.random.normal(draws[0], (tokens, keys_))
+    cotangent = jax.random.normal(draws[0], primals[0].shape)
     assert_contract(gradient, primals, direction, cotangent, f"the derived delta-rule adjoint {edge}",
                     truth_fn=tokenwise, plain_fn=tokenwise, taking=ORDER_SETS[taken])
-
-
-@functools.cache
-def _derived_adjoint_arms():
-    """The explicit chunk adjoint and the token walk's query gradients on the same cotangent."""
-    tokens, chunk, keys_, values = DERIVED_DELTA_GEOMETRY
-    d_out = jax.random.normal(jax.random.split(jax.random.key(3312), 6)[5], (tokens, values))
-    forms = _derived_delta(per_key=False)
-
-    def gradient(q, k, v, g, beta):
-        def entered(state, part):
-            return forms.step(state, forms.prepare(part))[0], state
-
-        def backward(d_state, given):
-            part, state, d_chunk = given
-            d_state, d_part = forms.backward(part, state, d_state, d_chunk)
-            return d_state, d_part["q"]
-
-        parts = _chunks({"q": q, "k": k, "v": v, "g": g, "beta": beta}, chunk)
-        states = jax.lax.scan(entered, forms.init({}), parts)[1]
-        d_queries = jax.lax.scan(backward, jnp.zeros((keys_, values)), (parts, states, _chunks(d_out, chunk)),
-                                 reverse=True)[1]
-        return d_queries.reshape(tokens, keys_)
-
-    def loss(*args):
-        return jnp.sum(_tokenwise(*args) * d_out)
-
-    return gradient, jax.grad(loss)
 
 
 TURNED_STARTS = np.zeros((1, 40), bool)

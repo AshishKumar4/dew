@@ -22,7 +22,7 @@ staging tiles' swizzle is Mosaic GPU's inference.
   decayed to their chunk's end (`algebra.key_decayed_write`);
 - states: each sequence's chunks in order over a value block, the memory `[Dk, BV]` carried in fp32 key
   slices of 64, each chunk storing the memory it enters and its corrected values (`algebra.corrected`,
-  `scalar_write`, `carried`; `states`, its launch's own module);
+  `states._write_terms`, `carried`; `states`, its launch's own module);
 - output: each chunk's output from the memory it entered and its own pairs (`algebra.chunk_output`,
   `key_decayed_output`).
 
@@ -509,7 +509,7 @@ class Call:
     (`recurrence.Hooks.l2norm`'s, or as `Hooks.write_bound` declares, `Hooks.inverse_bound`'s contract), its
     queries so (`l2norm`, or as `Hooks.unit_queries` declares) and its system's rows (write gates at most
     one, `write_bound`). An own pair's decay may then fold into its key before the row's product
-    (`recurrence_algebra.decayed_key`, `key_diagonal_bands`), all it loses below normal in the exact product
+    (`recurrence_algebra.gated`, `key_diagonal_bands`), all it loses below normal in the exact product
     too, as fla's token-parallel diagonal folds it (row 7299); a row of 2^100 against a key of 2^-100
     across a decay of 2^-60 lost its term so. Else the row times the key first; the
     backward's terms keep theirs either way, a gradient's strip unbounded against a key's decayed product."""
@@ -657,7 +657,7 @@ class Call:
     @property
     def write_keys(self) -> Operand:
         """The form a keys-gated write takes its gated keys in for its product (`algebra.keys_gated_carried`,
-        `_keys_gated_write`), its rows the call's."""
+        `states._write_terms`), its rows the call's."""
         return self._crossing(self.rows, self.limbed)
 
     @property

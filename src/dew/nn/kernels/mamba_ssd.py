@@ -44,9 +44,9 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from dew.nn import derivative_kinds, derivatives
-from dew.nn.kernels import launches, recurrence_algebra as algebra, tuning
-from dew.nn.kernels.chunked_launch import read_rows, write_rows
-from dew.nn.kernels.fla_gdn import _dot
+from dew.nn.kernels import recurrence_algebra as algebra, tuning
+from dew.nn.kernels.chunked_launch import read_rows, triton_call, write_rows
+from dew.nn.kernels.fla_gdn import _dot, _issue
 from dew.nn.kernels.templates import axes
 from dew.nn.precision import compensated_add, compensated_difference, compensated_sum, two_sum
 
@@ -161,7 +161,7 @@ def _picks(tiles: Tiles, fp32: Tiles | None = None) -> Mapping[str, Tiles]:
 
 
 def _row_block(batch: int, length: int, chunk: int, width: int, bm: int, bn: int):
-    """A chunk-scan program's row block (`_chunk_scan_kernel`'s and `_dx_kernel`'s grid): its block of `bm`
+    """A chunk-scan program's row block (`_chunk_scan_kernel`'s grid): its block of `bm`
     rows `m` and head `h` (program axes 0 and 2, axis 0 also counting `width // bn` column blocks), its
     chunk `c` (axis 1, over the batch), the chunk's first token, the tokens it holds (`_limit`) and the
     block's rows."""
@@ -197,6 +197,14 @@ def _read(prefix, index) -> tuple:
     return prefix[0][index], prefix[1][index]
 
 
+def _to_end(last, rows):
+    return jnp.exp(jnp.minimum(compensated_difference(last, rows), 0.0))
+
+
+def _pair_decay(rows, columns):
+    return jnp.exp(jnp.minimum(algebra.apart(*rows, *columns), 0.0))
+
+
 def _limit(c, length: int, chunk: int):
     """The tokens chunk `c` of a row holds (mamba_ssm's `chunk_size_limit`): the constant `chunk` where
     whole chunks tile the rows, so that no load or store takes a mask."""
@@ -221,12 +229,6 @@ def _causal(row0, rows: int, col0, cols: int, *, strict: bool = False):
     row = row0 + jnp.arange(rows)[:, None]
     col = col0 + jnp.arange(cols)[None, :]
     return row > col if strict else row >= col
-
-
-def _compiled(warps: int, stages: int):
-    from jax.experimental.pallas import triton as plgpu
-
-    return plgpu.CompilerParams(num_warps=warps, num_stages=stages)
 
 
 def _token(batch: int, padded: int, *, heads: int | None = None):
@@ -299,16 +301,16 @@ class _Passing(_Launch):
     PICKS = _picks(Tiles(512, 0, 0, 4, 3))
     SPANS = ("state", None, None)
 
-    @staticmethod
-    def _blocks(states: jax.Array, da: jax.Array, seq: jax.Array | None, size: int) -> tuple:
-        """The `[NC, size]` block of a head's chunk states (`rows`), its `[size]` block of one state
-        (`whole`), and the specs of what follows them: `da`'s two cumulative sums, the state, and `seq`
-        where documents are told by their ids."""
-        chunks, padded = states.shape[1], da[0].shape[-1]
-        rows = pl.BlockSpec((None, chunks, None, size), lambda i, b, h: (b, 0, h, i))
-        whole = pl.BlockSpec((None, None, size), lambda i, b, h: (b, h, i))
-        tail = [whole, *([] if seq is None else [pl.BlockSpec((None, padded), lambda i, b, h: (b, 0))])]
-        return rows, whole, [(pl.BlockSpec((None, None, padded), lambda i, b, h: (b, h, 0)),) * 2, *tail]
+
+def _passing_blocks(states: jax.Array, da: jax.Array, seq: jax.Array | None, size: int) -> tuple:
+    """The `[NC, size]` block of a head's chunk states (`rows`), its `[size]` block of one state
+    (`whole`), and the specs of what follows them: `da`'s two cumulative sums, the state, and `seq`
+    where documents are told by their ids."""
+    chunks, padded = states.shape[1], da[0].shape[-1]
+    rows = pl.BlockSpec((None, chunks, None, size), lambda i, b, h: (b, 0, h, i))
+    whole = pl.BlockSpec((None, None, size), lambda i, b, h: (b, h, i))
+    tail = [whole, *([] if seq is None else [pl.BlockSpec((None, padded), lambda i, b, h: (b, 0))])]
+    return rows, whole, [(pl.BlockSpec((None, None, padded), lambda i, b, h: (b, h, 0)),) * 2, *tail]
 
 
 class _StateGradient(_Launch):
@@ -340,7 +342,8 @@ class ChunkCumsum(_Cumsum):
         padded = axes.whole(length, chunk)
         bh = config.bm
         out = pl.BlockSpec((None, bh, padded), lambda b, c, h: (b, h, 0))
-        step, da = launches.pallas_call(
+        step, da = triton_call(
+            config, interpret,
             functools.partial(_chunk_cumsum_kernel, length=length, chunk=chunk, bh=bh),
             grid=(batch, padded // chunk, heads // bh),
             in_specs=[pl.BlockSpec((None, length, heads), lambda b, c, h: (b, 0, 0)),
@@ -349,7 +352,6 @@ class ChunkCumsum(_Cumsum):
             out_specs=[out, (out, out)],
             out_shape=[jax.ShapeDtypeStruct((batch, heads, padded), jnp.float32),
                        (jax.ShapeDtypeStruct((batch, heads, padded), jnp.float32),) * 2],
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_chunk_cumsum_fwd",
         )(dt, A, *([] if seq is None else [seq]))
         return (step, da), None
@@ -387,14 +389,14 @@ class ChunkCumsumBwd(_Cumsum):
         bh = config.bm
         first = pl.BlockSpec((None, bh, padded), lambda b, c, h: (b, h, 0))
         rows = pl.BlockSpec((None, length, heads), lambda b, c, h: (b, 0, 0))
-        out, da = launches.pallas_call(
+        out, da = triton_call(
+            config, interpret,
             functools.partial(_chunk_cumsum_bwd_kernel, length=length, chunk=chunk, bh=bh),
             grid=(batch, padded // chunk, heads // bh),
             in_specs=[first, first, rows, pl.BlockSpec((heads,), lambda b, c, h: (0,))],
             out_specs=[rows, pl.BlockSpec((None, None, bh), lambda b, c, h: (b, c, h))],
             out_shape=[jax.ShapeDtypeStruct(dt.shape, jnp.float32),
                        jax.ShapeDtypeStruct((batch, padded // chunk, heads), jnp.float32)],
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_chunk_cumsum_bwd",
         )(dacs, ddt, dt, A)
         return (out, jnp.sum(da, axis=(0, 1))), None
@@ -417,7 +419,7 @@ def _chunk_state_kernel(x_ref, b_ref, dt_ref, da_ref, *refs, batch: int, length:
         rows = pl.ds(start + offset, bk)
         x = read_rows(x_ref.at[rows], _from(limit, offset))
         b = read_rows(b_ref.at[rows], _from(limit, offset)).astype(jnp.float32)
-        scale = jnp.exp(jnp.minimum(compensated_difference(last, _read(da_ref, rows)), 0.0)) * dt_ref[rows]
+        scale = _to_end(last, _read(da_ref, rows)) * dt_ref[rows]
         if seq:
             scale = jnp.where(seq[0][rows] == seq[0][start + chunk - 1], scale, 0.0)
         return acc + _dot(x.T, (b * scale[:, None]).astype(x.dtype), exact=exact)
@@ -447,7 +449,8 @@ class ChunkState(_Launch):
              chunk: int, groups: int, interpret: bool, config: Tiles, return_residuals: bool = False):
         batch, length, heads, width, state, padded, ratio, bm, bn, columns = _state_blocks(
             x, b, dt, groups, config)
-        states = launches.pallas_call(
+        states = triton_call(
+            config, interpret,
             functools.partial(_chunk_state_kernel, batch=batch, length=length, chunk=chunk, bk=config.bk,
                               exact=interpret),
             grid=(width // bm * columns, batch * (padded // chunk), heads),
@@ -461,34 +464,65 @@ class ChunkState(_Launch):
                                    lambda mn, bc, h: (bc % batch, bc // batch, h, mn // columns,
                                                       mn % columns)),
             out_shape=jax.ShapeDtypeStruct((batch, padded // chunk, heads, width, state), jnp.float32),
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_chunk_state_fwd",
         )(x, b, dt, da, *([] if seq is None else [seq]))
         return states, None
 
 
-def _state_passing_kernel(states_ref, da_ref, h0_ref, *refs, chunk: int):
-    """mamba_ssm's `_state_passing_fwd_kernel` (ssd_state_passing.py:29-87) for one row's head and a
-    block of its flattened `[P * N]` state: chunk by chunk, store the state the chunk enters in the
-    output's dtype, then decay it by the chunk's total and add the chunk's own write, from zero where
-    the chunk ends in another document than its predecessor did. What leaves the last chunk is the
-    final state, fp32."""
-    *seq, out_ref, final_ref = refs
+def _state_passing_kernel(updates_ref, da_ref, initial_ref, *refs, chunk: int, reverse: bool):
+    """Pass the chunk state in either direction (mamba_ssm/ops/triton/ssd_state_passing.py).
+    Reverse reads unrounded states for the rate derivative and returns their narrow
+    representation for the read products. A document boundary cuts the same edge both ways.
+    """
+    if reverse:
+        seq, out_ref, final_ref = refs[1:-4], refs[-4], refs[-3]
+    else:
+        *seq, out_ref, final_ref = refs
+    chunks = out_ref.shape[0]
+    document = seq[0][seq[0].shape[0] - 1] if reverse and seq else jnp.int32(0)
 
-    def step(c, carry):
+    def step(i, carry):
         state, document = carry
+        c = chunks - 1 - i if reverse else i
         out_ref[c] = state.astype(out_ref.dtype)
         end = c * chunk + chunk - 1
         scale = jnp.exp(sum(_read(da_ref, end)))
         if seq:
-            current = seq[0][end]
+            current = _earlier(seq[0], c * chunk, c) if reverse else seq[0][end]
             scale = jnp.where(current == document, scale, 0.0)
             document = current
-        leaving = scale * state + states_ref[c]
-        return leaving, document
+        if reverse:
+            entered, dtotal, converted = refs[0], refs[-2], refs[-1]
+            before = entered[c]
+            converted[c] = before.astype(converted.dtype)
+            dtotal[c] = jnp.sum(before * state) * scale
+        return scale * state + updates_ref[c], document
 
-    final, _ = jax.lax.fori_loop(0, out_ref.shape[0], step, (h0_ref[...], jnp.int32(0)))
+    final, _ = jax.lax.fori_loop(0, chunks, step, (initial_ref[...], document))
     final_ref[...] = final
+
+
+def _pass_states(states, da, initial, seq, *, chunk, dtype, interpret, config, gradients=None):
+    batch, chunks, heads, flat = states.shape
+    size = config.bm
+    rows, whole, tail = _passing_blocks(states, da, seq, size)
+    reverse = gradients is not None
+    inputs = [rows, *tail]
+    outputs = [rows, whole]
+    stored = jax.ShapeDtypeStruct(states.shape, jnp.dtype(dtype))
+    shapes = [stored, jax.ShapeDtypeStruct((batch, heads, flat), jnp.float32)]
+    operands = [gradients if reverse else states, da, initial]
+    if reverse:
+        inputs.insert(3, rows)
+        operands.append(states)
+        outputs.extend([pl.BlockSpec((None, None, chunks, None), lambda i, b, h: (b, h, 0, i)), rows])
+        shapes.extend([jax.ShapeDtypeStruct((batch, heads, chunks, flat // size), jnp.float32), stored])
+    if seq is not None:
+        operands.append(seq)
+    return triton_call(
+        config, interpret, functools.partial(_state_passing_kernel, chunk=chunk, reverse=reverse),
+        grid=(flat // size, batch, heads), in_specs=inputs, out_specs=outputs, out_shape=shapes,
+        name="mamba_state_passing_bwd" if reverse else "mamba_state_passing_fwd")(*operands)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -499,21 +533,9 @@ class StatePassing(_Passing):
 
     def _fwd(self, states: jax.Array, da: jax.Array, h0: jax.Array, seq: jax.Array | None, *, chunk: int,
              dtype: str, interpret: bool, config: Tiles, return_residuals: bool = False):
-        batch, _, heads, flat = states.shape
-        size = config.bm
-        rows, final, inputs = self._blocks(states, da, seq, size)
-        out_shape = [jax.ShapeDtypeStruct(states.shape, jnp.dtype(dtype)),
-                     jax.ShapeDtypeStruct((batch, heads, flat), jnp.float32)]
-        outs = launches.pallas_call(
-            functools.partial(_state_passing_kernel, chunk=chunk),
-            grid=(flat // size, batch, heads),
-            in_specs=[rows, *inputs],
-            out_specs=[rows, final],
-            out_shape=out_shape,
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
-            name="mamba_state_passing_fwd",
-        )(states, da, h0, *([] if seq is None else [seq]))
-        return tuple(outs), None
+        passed = _pass_states(states, da, h0, seq, chunk=chunk, dtype=dtype, interpret=interpret,
+                              config=config)
+        return tuple(passed), None
 
 
 def _bmm_kernel(a_ref, b_ref, *refs, length: int, chunk: int, groups: int, bm: int, bn: int, bk: int,
@@ -555,7 +577,8 @@ class BmmChunk(_Launch):
         bm, bn = config.bm, config.bn
         columns = chunk // bn
         grouped = pl.BlockSpec((None, length, None, state), lambda mn, row, cg: (row, 0, cg % groups, 0))
-        cb = launches.pallas_call(
+        cb = triton_call(
+            config, interpret,
             functools.partial(_bmm_kernel, length=length, chunk=chunk, groups=groups, bm=bm, bn=bn,
                               bk=config.bk, exact=interpret),
             grid=(chunk // bm * columns, batch, chunks * groups),
@@ -565,48 +588,105 @@ class BmmChunk(_Launch):
                                    lambda mn, row, cg: (row, cg // groups, cg % groups, mn // columns,
                                                         mn % columns)),
             out_shape=jax.ShapeDtypeStruct((batch, chunks, groups, chunk, chunk), jnp.float32),
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_bmm_chunk_fwd",
         )(a, b, *([] if seq is None else [seq]))
         return cb, None
 
 
-def _chunk_scan_kernel(cb_ref, x_ref, dt_ref, da_ref, c_ref, states_ref, d_ref, *refs, batch: int,
-                       length: int, chunk: int, width: int, bm: int, bn: int, bk: int, exact: bool):
-    """mamba_ssm's `_chunk_scan_fwd_kernel` (ssd_chunk_scan.py:48-180) without `z`, for one chunk of one
-    head and a `[BM, BN]` block of its output: the state the chunk entered read through `C`, rounded
-    to `C`'s dtype and decayed to each row by `exp(acs)` (zero for a row of a later document); then the
-    causal `sum_k CB_mk exp(min(acs_m - acs_k, 0)) dt_k x_k` over the chunk's rows, each `CB` block
-    weighted in fp32 and rounded to `x`'s dtype before its product; then `D x`; stored fp32."""
-    *seq, out_ref = refs
+def _chunk_scan_kernel(cb_ref, vector_ref, dt_ref, da_ref, side_ref, states_ref, d_ref, *refs,
+                       batch: int, length: int, chunk: int, width: int, bm: int, bn: int, bk: int,
+                       exact: bool, reverse: bool):
+    """A row block of the SSD read or its input transpose (ssd_chunk_scan.py and ssd_combined.py).
+    Read the entering memory through C in the forward, the leaving gradient through B in
+    reverse. The same triangle of scores is traversed by rows or columns. Each step scales
+    its column before the forward dot and its row after the reverse dot.
+    """
+    if reverse:
+        seq, out_ref = refs[1:-3], refs[-3]
+    else:
+        *seq, out_ref = refs
     m, h, c, start, limit, rows = _row_block(batch, length, chunk, width, bm, bn)
+    taken = _from(limit, m * bm)
     da_m = _read(da_ref, rows)
-    scale = jnp.exp(sum(da_m))
+    last = start + chunk - 1
+    scale = (_to_end(_read(da_ref, last), da_m) if reverse else jnp.exp(sum(da_m)))
     if seq:
-        scale = jnp.where(seq[0][rows] == _earlier(seq[0], start, c), scale, 0.0)
-    state = c_ref.shape[-1]
-    # One product over the whole state up to 128 wide, mamba_ssm's BLOCK_SIZE_DSTATE; `bk` at a time past it.
+        document = seq[0][last] if reverse else _earlier(seq[0], start, c)
+        scale = jnp.where(seq[0][rows] == document, scale, 0.0)
+    state = side_ref.shape[-1]
     span = state if state <= 128 else bk
-    acc = jnp.zeros((bm, bn), jnp.float32)
-    for k in range(state // span):
-        part = pl.ds(k * span, span)
-        cm = read_rows(c_ref.at[rows, part], _from(limit, m * bm))
-        acc = acc + _dot(cm, states_ref[:, part].astype(cm.dtype).T, exact=exact)
-    acc = acc * scale[:, None]
+
+    def side(i):
+        return read_rows(side_ref.at[rows, pl.ds(i * span, span)], taken)
+
+    def boundary(i):
+        return states_ref[:, pl.ds(i * span, span)].astype(side_ref.dtype).T
 
     def step(k, acc):
-        offset = k * bk
+        offset = k * bk + (m * bm if reverse else 0)
         steps = pl.ds(start + offset, bk)
-        cb = cb_ref[pl.ds(m * bm, bm), pl.ds(offset, bk)]
-        cb = cb * jnp.exp(jnp.minimum(algebra.apart(*da_m, *_read(da_ref, steps)), 0.0))
-        cb = cb * dt_ref[steps][None, :]
-        cb = jnp.where(_causal(m * bm, bm, offset, bk), cb, 0.0).astype(x_ref.dtype)
-        return acc + _dot(cb, read_rows(x_ref.at[steps], _from(limit, offset)), exact=exact)
+        block, other = pl.ds(m * bm, bm), pl.ds(offset, bk)
+        if reverse:
+            cb = cb_ref[other, block].T
+            decay = _pair_decay(_read(da_ref, steps), da_m).T
+            kept = _causal(offset, bk, m * bm, bm).T
+        else:
+            cb = cb_ref[block, other]
+            decay = _pair_decay(da_m, _read(da_ref, steps))
+            kept = _causal(m * bm, bm, offset, bk)
+        scores = algebra.score_products(cb, decay, kept, None if reverse else dt_ref[steps])
+        vector = read_rows(vector_ref.at[steps], _from(limit, offset))
+        return acc + _dot(scores.astype(vector.dtype), vector, exact=exact)
 
-    acc = jax.lax.fori_loop(0, ((m + 1) * bm + bk - 1) // bk, step, acc)
-    taken = _from(limit, m * bm)
-    acc = acc + read_rows(x_ref.at[rows], taken).astype(jnp.float32) * d_ref[h]
-    write_rows(out_ref.at[rows], taken, acc)
+    extent = chunk - m * bm if reverse else (m + 1) * bm
+    accumulated = algebra.chunk_output(
+        side, boundary, state // span, scale,
+        lambda carry: jax.lax.fori_loop(0, -(-extent // bk), step, carry), _issue(exact))
+    vector = read_rows(vector_ref.at[rows], taken).astype(jnp.float32)
+    if reverse:
+        x_ref, ddt_ref, dd_ref = refs[0], refs[-2], refs[-1]
+        x = read_rows(x_ref.at[rows], taken).astype(jnp.float32)
+        dd_ref[rows] = jnp.sum(vector * x, axis=1)
+        ddt_ref[rows] = jnp.sum(accumulated * x, axis=1)
+        accumulated = accumulated * dt_ref[rows][:, None]
+    write_rows(out_ref.at[rows], taken, accumulated + vector * d_ref[h])
+
+
+def _scan_rows(cb, vector, dt, da, side, states, d, seq, *, chunk, interpret, config, primal=None):
+    """Bind the same grid, state slices and grouped score blocks in both directions."""
+    batch, length, heads, width = vector.shape
+    groups, state = side.shape[2:]
+    padded = dt.shape[-1]
+    ratio = heads // groups
+    bm, bn = config.bm, config.bn
+    columns = width // bn
+    reverse = primal is not None
+    headed = pl.BlockSpec((None, length, None, bn), lambda mn, bc, h: (bc % batch, 0, h, mn % columns))
+    inputs = [pl.BlockSpec((None, None, None, chunk, chunk),
+                           lambda mn, bc, h: (bc % batch, bc // batch, h // ratio, 0, 0)),
+              headed, _token(batch, padded), (_token(batch, padded),) * 2,
+              pl.BlockSpec((None, length, None, state), lambda mn, bc, h: (bc % batch, 0, h // ratio, 0)),
+              pl.BlockSpec((None, None, None, bn, state),
+                           lambda mn, bc, h: (bc % batch, bc // batch, h, mn % columns, 0)),
+              pl.BlockSpec((heads,), lambda mn, bc, h: (0,))]
+    operands = [cb, vector, dt, da, side, states, d]
+    outputs = [headed]
+    shapes = [jax.ShapeDtypeStruct(vector.shape, vector.dtype if reverse else jnp.float32)]
+    if reverse:
+        operands.append(primal)
+        inputs.append(headed)
+        outputs.extend([pl.BlockSpec((None, None, None, padded),
+                                     lambda mn, bc, h: (mn % columns, bc % batch, h, 0))] * 2)
+        shapes.extend([jax.ShapeDtypeStruct((columns, batch, heads, padded), jnp.float32)] * 2)
+    if seq is not None:
+        inputs.append(_documents(batch, padded))
+        operands.append(seq)
+    kernel = functools.partial(_chunk_scan_kernel, batch=batch, length=length, chunk=chunk, width=width,
+                               bm=bm, bn=bn, bk=config.bk, exact=interpret, reverse=reverse)
+    name = "mamba_chunk_scan_chunk_state_bwd_dx" if reverse else "mamba_chunk_scan_fwd"
+    grid = (chunk // bm * columns, batch * (padded // chunk), heads)
+    return triton_call(config, interpret, kernel, grid=grid,
+                       in_specs=inputs, out_specs=outputs, out_shape=shapes, name=name)(*operands)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -620,31 +700,7 @@ class ChunkScan(_Launch):
     def _fwd(self, cb: jax.Array, x: jax.Array, dt: jax.Array, da: jax.Array, c: jax.Array, states: jax.Array,
              d: jax.Array, seq: jax.Array | None, *, chunk: int, interpret: bool, config: Tiles,
              return_residuals: bool = False):
-        batch, length, heads, width = x.shape
-        groups, state = c.shape[2:]
-        padded = dt.shape[-1]
-        ratio = heads // groups
-        bm, bn = config.bm, config.bn
-        columns = width // bn
-        headed = pl.BlockSpec((None, length, None, bn), lambda mn, bc, h: (bc % batch, 0, h, mn % columns))
-        out = launches.pallas_call(
-            functools.partial(_chunk_scan_kernel, batch=batch, length=length, chunk=chunk, width=width,
-                              bm=bm, bn=bn, bk=config.bk, exact=interpret),
-            grid=(chunk // bm * columns, batch * (padded // chunk), heads),
-            in_specs=[pl.BlockSpec((None, None, None, chunk, chunk),
-                                   lambda mn, bc, h: (bc % batch, bc // batch, h // ratio, 0, 0)),
-                      headed, _token(batch, padded), (_token(batch, padded),) * 2,
-                      pl.BlockSpec((None, length, None, state),
-                                   lambda mn, bc, h: (bc % batch, 0, h // ratio, 0)),
-                      pl.BlockSpec((None, None, None, bn, state),
-                                   lambda mn, bc, h: (bc % batch, bc // batch, h, mn % columns, 0)),
-                      pl.BlockSpec((heads,), lambda mn, bc, h: (0,)),
-                      *([] if seq is None else [_documents(batch, padded)])],
-            out_specs=headed,
-            out_shape=jax.ShapeDtypeStruct(x.shape, jnp.float32),
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
-            name="mamba_chunk_scan_fwd",
-        )(cb, x, dt, da, c, states, d, *([] if seq is None else [seq]))
+        out, = _scan_rows(cb, x, dt, da, c, states, d, seq, chunk=chunk, interpret=interpret, config=config)
         return out, None
 
 
@@ -693,7 +749,8 @@ class ChunkScanBwdDstates(_Launch):
         ratio = heads // groups
         bm, bn = config.bm, config.bn
         columns = state // bn
-        dstates = launches.pallas_call(
+        dstates = triton_call(
+            config, interpret,
             functools.partial(_dstates_kernel, batch=batch, length=length, chunk=chunk, bk=config.bk,
                               exact=interpret),
             grid=(width // bm * columns, batch * (padded // chunk), heads),
@@ -706,40 +763,9 @@ class ChunkScanBwdDstates(_Launch):
                                    lambda mn, bc, h: (bc % batch, bc // batch, h, mn // columns,
                                                       mn % columns)),
             out_shape=jax.ShapeDtypeStruct((batch, padded // chunk, heads, width, state), jnp.float32),
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_chunk_scan_bwd_dstates",
         )(dout, c, da, *([] if seq is None else [seq]))
         return dstates, None
-
-
-def _state_passing_bwd_kernel(dout_ref, states_ref, da_ref, dfinal_ref, *refs, chunk: int):
-    """mamba_ssm's `_state_passing_bwd_kernel` (ssd_state_passing.py:101-193) with an initial state and
-    the states converted, for one row's head and a block of its flattened state: chunk by chunk from
-    the last, store the gradient of the state the chunk leaves in the output's dtype and the state it
-    entered in the same, the gradient of the chunk's total decay `exp(total) (entered . dleave)`, then
-    `dleave <- exp(total) dleave + dentered`, with no decay where the chunk ends in another document
-    than its predecessor did. What leaves the first chunk is the initial state's gradient."""
-    *seq, dstates_ref, dtotal_ref, dinit_ref, converted_ref = refs
-    chunks = dstates_ref.shape[0]
-    document = seq[0][seq[0].shape[0] - 1] if seq else jnp.int32(0)
-
-    def step(i, carry):
-        dstate, document = carry
-        c = chunks - 1 - i
-        dstates_ref[c] = dstate.astype(dstates_ref.dtype)
-        entered = states_ref[c]
-        converted_ref[c] = entered.astype(converted_ref.dtype)
-        scale = jnp.exp(sum(_read(da_ref, c * chunk + chunk - 1)))
-        if seq:
-            earlier = _earlier(seq[0], c * chunk, c)
-            scale = jnp.where(earlier == document, scale, 0.0)
-            document = earlier
-        dtotal_ref[c] = jnp.sum(entered * dstate) * scale
-        dentered = scale * dstate + dout_ref[c]
-        return dentered, document
-
-    dinit, _ = jax.lax.fori_loop(0, chunks, step, (dfinal_ref[...], document))
-    dinit_ref[...] = dinit
 
 
 @dataclasses.dataclass(frozen=True)
@@ -751,65 +777,10 @@ class StatePassingBwd(_Passing):
     def _fwd(self, dout: jax.Array, states: jax.Array, da: jax.Array, dfinal: jax.Array,
              seq: jax.Array | None, *, chunk: int, dtype: str, interpret: bool, config: Tiles,
              return_residuals: bool = False):
-        batch, chunks, heads, flat = states.shape
-        size = config.bm
-        rows, whole, inputs = self._blocks(states, da, seq, size)
-        out_shape = [jax.ShapeDtypeStruct(states.shape, jnp.dtype(dtype)),
-                     jax.ShapeDtypeStruct((batch, heads, chunks, flat // size), jnp.float32),
-                     jax.ShapeDtypeStruct((batch, heads, flat), jnp.float32),
-                     jax.ShapeDtypeStruct(states.shape, jnp.dtype(dtype))]
-        dstates, dtotal, dinit, converted = launches.pallas_call(
-            functools.partial(_state_passing_bwd_kernel, chunk=chunk),
-            grid=(flat // size, batch, heads),
-            in_specs=[rows, rows, *inputs],
-            out_specs=[rows, pl.BlockSpec((None, None, chunks, None), lambda i, b, h: (b, h, 0, i)), whole,
-                       rows],
-            out_shape=out_shape,
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
-            name="mamba_state_passing_bwd",
-        )(dout, states, da, dfinal, *([] if seq is None else [seq]))
+        dstates, dinit, dtotal, converted = _pass_states(
+            states, da, dfinal, seq, chunk=chunk, dtype=dtype, interpret=interpret,
+            config=config, gradients=dout)
         return (dstates, jnp.sum(dtotal, axis=-1), dinit, converted), None
-
-
-def _dx_kernel(x_ref, cb_ref, dout_ref, dt_ref, da_ref, d_ref, b_ref, dstates_ref, *refs, batch: int,
-               length: int, chunk: int, width: int, bm: int, bn: int, bk: int, exact: bool):
-    """mamba_ssm's `_chunk_scan_chunk_state_bwd_dx_kernel` (ssd_combined.py:92-254) for one chunk of one
-    head and a `[BM, BN]` block of `x`: the gradient through the state the chunk leaves, `B_m dleave^T`
-    decayed by `exp(min(acs_last - acs_m, 0))`, plus the causal `sum_k CB_km exp(min(acs_k - acs_m, 0))
-    dout_k` over the chunk's later rows (`CB` weighted in fp32, rounded to `dout`'s dtype), times
-    `dt_m`, plus `D dout_m`; `dt`'s gradient `sum_p (...) x_m` and `D`'s `sum_p dout x` per row, for
-    XLA to sum."""
-    *seq, dx_ref, ddt_ref, dd_ref = refs
-    m, h, _, start, limit, rows = _row_block(batch, length, chunk, width, bm, bn)
-    taken = _from(limit, m * bm)
-    da_m = _read(da_ref, rows)
-    scale = jnp.exp(jnp.minimum(compensated_difference(_read(da_ref, start + chunk - 1), da_m), 0.0))
-    if seq:
-        scale = jnp.where(seq[0][rows] == seq[0][start + chunk - 1], scale, 0.0)
-    state = b_ref.shape[-1]
-    span = state if state <= 128 else bk
-    acc = jnp.zeros((bm, bn), jnp.float32)
-    for k in range(state // span):
-        part = pl.ds(k * span, span)
-        bmat = read_rows(b_ref.at[rows, part], taken)
-        acc = acc + _dot(bmat, dstates_ref[:, part].astype(bmat.dtype).T, exact=exact)
-    acc = acc * scale[:, None]
-
-    def step(k, acc):
-        offset = m * bm + k * bk
-        steps = pl.ds(start + offset, bk)
-        cb = cb_ref[pl.ds(offset, bk), pl.ds(m * bm, bm)].T
-        cb = cb * jnp.exp(jnp.minimum(algebra.apart(*_read(da_ref, steps), *da_m), 0.0).T)
-        cb = jnp.where(_causal(offset, bk, m * bm, bm).T, cb, 0.0).astype(dout_ref.dtype)
-        return acc + _dot(cb, read_rows(dout_ref.at[steps], _from(limit, offset)), exact=exact)
-
-    acc = jax.lax.fori_loop(0, (chunk - m * bm + bk - 1) // bk, step, acc)
-    dx = acc * dt_ref[rows][:, None]
-    dout = read_rows(dout_ref.at[rows], taken).astype(jnp.float32)
-    write_rows(dx_ref.at[rows], taken, dx + dout * d_ref[h])
-    x = read_rows(x_ref.at[rows], taken).astype(jnp.float32)
-    dd_ref[rows] = jnp.sum(dout * x, axis=1)
-    ddt_ref[rows] = jnp.sum(acc * x, axis=1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -823,39 +794,8 @@ class ChunkScanChunkStateBwdDx(_Launch):
     def _fwd(self, x: jax.Array, cb: jax.Array, dout: jax.Array, dt: jax.Array, da: jax.Array, d: jax.Array,
              b: jax.Array, dstates: jax.Array, seq: jax.Array | None, *, chunk: int, interpret: bool,
              config: Tiles, return_residuals: bool = False):
-        batch, length, heads, width = x.shape
-        groups, state = b.shape[2:]
-        padded = dt.shape[-1]
-        chunks = padded // chunk
-        ratio = heads // groups
-        bm, bn = config.bm, config.bn
-        columns = width // bn
-        headed = pl.BlockSpec((None, length, None, bn), lambda mn, bc, h: (bc % batch, 0, h, mn % columns))
-        dx, ddt, dd = launches.pallas_call(
-            functools.partial(_dx_kernel, batch=batch, length=length, chunk=chunk, width=width, bm=bm, bn=bn,
-                              bk=config.bk, exact=interpret),
-            grid=(chunk // bm * columns, batch * chunks, heads),
-            in_specs=[headed,
-                      pl.BlockSpec((None, None, None, chunk, chunk),
-                                   lambda mn, bc, h: (bc % batch, bc // batch, h // ratio, 0, 0)),
-                      headed, _token(batch, padded), (_token(batch, padded),) * 2,
-                      pl.BlockSpec((heads,), lambda mn, bc, h: (0,)),
-                      pl.BlockSpec((None, length, None, state),
-                                   lambda mn, bc, h: (bc % batch, 0, h // ratio, 0)),
-                      pl.BlockSpec((None, None, None, bn, state),
-                                   lambda mn, bc, h: (bc % batch, bc // batch, h, mn % columns, 0)),
-                      *([] if seq is None else [_documents(batch, padded)])],
-            out_specs=[headed,
-                       pl.BlockSpec((None, None, None, padded),
-                                    lambda mn, bc, h: (mn % columns, bc % batch, h, 0)),
-                       pl.BlockSpec((None, None, None, padded),
-                                    lambda mn, bc, h: (mn % columns, bc % batch, h, 0))],
-            out_shape=[jax.ShapeDtypeStruct(x.shape, x.dtype),
-                       jax.ShapeDtypeStruct((columns, batch, heads, padded), jnp.float32),
-                       jax.ShapeDtypeStruct((columns, batch, heads, padded), jnp.float32)],
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
-            name="mamba_chunk_scan_chunk_state_bwd_dx",
-        )(x, cb, dout, dt, da, d, b, dstates, *([] if seq is None else [seq]))
+        dx, ddt, dd = _scan_rows(cb, dout, dt, da, b, dstates, d, seq, chunk=chunk, interpret=interpret,
+                                config=config, primal=x)
         # D's gradient each token's, summed over the tokens, rows and column blocks rounding once
         # (`compensated_sum`): one fp32 sum of every token's put D 1.60 times mamba_ssm's distance from
         # float64 (wide-state-documents, 1280 seeds), whose sum is a block's and then torch's over the
@@ -915,7 +855,7 @@ def _state_gradient_kernel(left_ref, states_ref, mat_ref, *refs, leaving: bool, 
             grad = grad + state_dot(residual)
         if leaving:
             last = _read(da_ref, (h, start + chunk - 1))
-            decay = jnp.exp(jnp.minimum(compensated_difference(last, _read(da_ref, (h, rows))), 0.0))
+            decay = _to_end(last, _read(da_ref, (h, rows)))
         else:
             decay = jnp.exp(sum(_read(da_ref, (h, rows))))
         scale = jnp.where(same, decay, 0.0)
@@ -942,7 +882,8 @@ def _state_gradient(left, states, mat, dt, da, seq, *, chunk: int, groups: int, 
     else:
         state_spec = pl.BlockSpec((None, None, heads, width, bn),
                                   lambda mn, bc, sg: (bc % batch, bc // batch, 0, 0, mn % columns))
-    grad, dacs = launches.pallas_call(
+    grad, dacs = triton_call(
+        config, interpret,
         functools.partial(_state_gradient_kernel, leaving=dt is not None, batch=batch, length=length,
                           chunk=chunk, groups=groups, ratio=ratio, heads=config.heads, state=state, bm=bm,
                           bn=bn, exact=interpret, key_major=key_major),
@@ -960,7 +901,7 @@ def _state_gradient(left, states, mat, dt, da, seq, *, chunk: int, groups: int, 
                                 lambda mn, bc, sg: (mn % columns, bc % batch, 0, 0))],
         out_shape=[jax.ShapeDtypeStruct((batch, length, splits, groups, state), jnp.float32),
                    jax.ShapeDtypeStruct((columns, batch, heads, padded), jnp.float32)],
-        compiler_params=_compiled(config.warps, config.stages), interpret=interpret, name=name,
+        name=name,
     )(left, states if residual is None else (states, residual), mat, *steps, da,
       *([] if seq is None else [seq]))
     return (jnp.sum(grad, axis=2), jnp.sum(dacs, axis=0)), None
@@ -1025,8 +966,7 @@ def _dcb_kernel(x_ref, dout_ref, dt_ref, da_ref, *refs, batch: int, length: int,
             dout = read_rows(dout_ref.at[rows_m, h], _from(limit, m * bm))
             x = read_rows(x_ref.at[rows_n, h], _from(limit, n * bn))
             dcb = _dot(dout, x.T, exact=exact) * dt_ref[h, rows_n][None, :]
-            pairs = algebra.apart(*_read(da_ref, (h, rows_m)), *_read(da_ref, (h, rows_n)))
-            decay = jnp.exp(jnp.minimum(pairs, 0.0))
+            decay = _pair_decay(_read(da_ref, (h, rows_m)), _read(da_ref, (h, rows_n)))
             return compensated_add(acc, (dcb * decay, jnp.zeros((bm, bn), jnp.float32)))
 
         # The group's heads summed with their roundings kept: one fp32 accumulator's serial sum over 64
@@ -1056,7 +996,8 @@ class ChunkScanBwdDcb(_Launch):
         columns = chunk // bn
         splits = -(-ratio // config.heads)
         rows = pl.BlockSpec((None, length, heads, width), lambda mn, bc, sg: (bc % batch, 0, 0, 0))
-        dcb = launches.pallas_call(
+        dcb = triton_call(
+            config, interpret,
             functools.partial(_dcb_kernel, batch=batch, length=length, chunk=chunk, groups=groups,
                               ratio=ratio, heads=config.heads, bm=bm, bn=bn, exact=interpret),
             grid=(chunk // bm * columns, batch * chunks, splits * groups),
@@ -1067,7 +1008,6 @@ class ChunkScanBwdDcb(_Launch):
                                    lambda mn, bc, sg: (bc % batch, bc // batch, sg // groups, sg % groups,
                                                        mn // columns, mn % columns)),
             out_shape=jax.ShapeDtypeStruct((batch, chunks, splits, groups, chunk, chunk), jnp.float32),
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_chunk_scan_bwd_dcb",
         )(x, dout, dt, da, *([] if seq is None else [seq]))
         return jnp.sum(dcb, axis=2), None
@@ -1116,7 +1056,8 @@ class BmmChunkBwd(_Launch):
         columns = state // bn
         grouped = pl.BlockSpec((None, length, None, bn),
                                lambda mn, row, cg: (row, 0, cg % groups, mn % columns))
-        out = launches.pallas_call(
+        out = triton_call(
+            config, interpret,
             functools.partial(_bmm_bwd_kernel, length=length, chunk=chunk, groups=groups, state=state,
                               transposed=transposed, bm=bm, bn=bn, bk=config.bk, exact=interpret),
             grid=(chunk // bm * columns, batch, chunks * groups),
@@ -1126,7 +1067,6 @@ class BmmChunkBwd(_Launch):
                       grouped],
             out_specs=grouped,
             out_shape=jax.ShapeDtypeStruct(a.shape, a.dtype),
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_bmm_chunk_bwd",
         )(a, dout, residual)
         return out, None
@@ -1152,7 +1092,7 @@ def _ddacs_kernel(x_ref, dout_ref, dt_ref, da_ref, cb_ref, out_ref, *, batch: in
         steps = pl.ds(start + offset, bn)
         acc = _dot(dout, read_rows(x_ref.at[steps], _from(limit, offset)).T, exact=exact)
         acc = acc * dt_ref[steps][None, :] * cb_ref[pl.ds(m * bm, bm), pl.ds(offset, bn)]
-        acc = acc * jnp.exp(jnp.minimum(algebra.apart(*da_m, *_read(da_ref, steps)), 0.0))
+        acc = acc * _pair_decay(da_m, _read(da_ref, steps))
         strict = _causal(m * bm, bm, offset, bn, strict=True)
         acc = jnp.where(strict, acc, 0.0)
         total = rowsum + jnp.sum(acc, axis=1)
@@ -1186,7 +1126,8 @@ class ChunkScanBwdDdacsStable(_Launch):
         ratio = heads // groups
         bm = config.bm
         headed = pl.BlockSpec((None, length, None, width), lambda m, bc, h: (bc % batch, 0, h, 0))
-        dacs = launches.pallas_call(
+        dacs = triton_call(
+            config, interpret,
             functools.partial(_ddacs_kernel, batch=batch, length=length, chunk=chunk, bm=bm, bn=config.bn,
                               exact=interpret),
             grid=(chunk // bm, batch * chunks, heads),
@@ -1196,7 +1137,6 @@ class ChunkScanBwdDdacsStable(_Launch):
             out_specs=pl.BlockSpec((None, None, None, None, chunk),
                                    lambda m, bc, h: (bc % batch, h, bc // batch, m, 0)),
             out_shape=jax.ShapeDtypeStruct((batch, heads, chunks, chunk // bm, chunk), jnp.float32),
-            compiler_params=_compiled(config.warps, config.stages), interpret=interpret,
             name="mamba_chunk_scan_bwd_ddacs_stable",
         )(x, dout, dt, da, cb)
         return dacs, None
@@ -1285,8 +1225,9 @@ def _scan(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool):
 
 
 def _boundaries(x, dt, A, b, c, h0, seq, launch, dtype):
-    """Rebuild the same prefix, boundary states and local scores in either direction. Forward
-    reads states in C's dtype. The reverse state passing takes the unrounded fp32 boundaries."""
+    """Replay the same prefix, states and scores for both directions. Forward reads states
+    stored in C's dtype, the reverse state walk reads their unrounded fp32 values.
+    """
     seqp = _documents_padded(seq, launch["chunk"])
     dtp, da = _CHUNK_CUMSUM(dt, A, seqp, **launch)
     states = _CHUNK_STATE(x, b, dtp, da, seqp, groups=b.shape[2], **launch)
@@ -1297,7 +1238,7 @@ def _boundaries(x, dt, A, b, c, h0, seq, launch, dtype):
 
 
 def _scan_fwd(x, dt, A, b, c, d, h0, seq, chunk: int, interpret: bool):
-    """mamba_ssm's `_mamba_chunk_scan_combined_fwd` (ssd_combined.py:343-394) saves the inputs alone."""
+    """The training forward retains the inputs alone."""
     launch = {"chunk": chunk, "interpret": interpret}
     seqp, dtp, da, cb, states, final = _boundaries(x, dt, A, b, c, h0, seq, launch, c.dtype)
     y = _CHUNK_SCAN(cb, x, dtp, da, c, states.reshape(*states.shape[:3], *h0.shape[2:]),
