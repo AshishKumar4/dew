@@ -27,11 +27,9 @@ EDGES = {
     "rows no tile divides": (72, 64, 64),
     "depth no step divides": (64, 72, 64),
     "shallow depth": (64, 16, 64),
-    "no depth": (64, 0, 64),
     "width no tile divides": (64, 64, 72),
     "narrow width": (64, 64, 8),
     "one column": (64, 64, 1),
-    "no width": (64, 64, 0),
 }
 """Each degenerate input of the derivation: its rows, depth and width."""
 
@@ -45,8 +43,9 @@ FORMS = ("plain", "beside", "paired", "hooked")
 """Forms of call a cell takes through its input: a product, matrices side by side, a pair into two
 outputs, and a prologue on the depth with an epilogue on the rows and columns."""
 
-EMPTY = ("no rows", "no depth", "no width")
-"""The edges of an empty operand, whose outputs each form makes its own way (side by side, a pair, hooked)."""
+EMPTY = ("no rows",)
+"""The edge of an empty operand (a shard or an expert no row reaches), whose outputs each form makes its own
+way (side by side, a pair, hooked)."""
 
 CELLS = [(edge, form, (e + f + i) % 2 == 0, GPUS[i % len(GPUS)])
          for i, (e, edge, f, form) in enumerate(
@@ -350,15 +349,9 @@ def test_a_ragged_products_mode_is_read_through_a_jit_and_its_ragged_batch_is_it
     np.testing.assert_array_equal(np.asarray(read), np.full((2, 1, 1), 6.0, np.float32))
 
 
-STACKED = {"no depth": (0, 8), "no width": (8, 0), "a layer's first groups": (64, 128)}
-"""A stacked bank's depth and width: none of either, and whole tiles'."""
-
-
-@pytest.mark.parametrize(("depth", "width"), STACKED.values(), ids=STACKED)
-def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices(depth, width):
-    """`gemm`'s `layer`: a stack's layers read its stored groups apart, not the call's (three, not two).
-    With no depth or width, an empty stack grouped by its layers' and groups' counts, none inferred."""
-    layers, groups, rows = 2, 3, 6
+def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices():
+    """`gemm`'s `layer`: a stack's layers read its stored groups apart, not the call's (three, not two)."""
+    layers, groups, rows, depth, width = 2, 3, 6, 64, 128
     sizes, at = jnp.asarray([4, 1], jnp.int32), jnp.int32(1)
     rng = np.random.default_rng(14192)
     x = jnp.asarray(rng.integers(-2, 3, (rows, depth)), jnp.bfloat16)

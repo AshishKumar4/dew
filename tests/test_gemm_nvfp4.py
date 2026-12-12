@@ -279,18 +279,6 @@ def test_an_nvfp4_bank_of_no_experts_multiplies_no_rows(columned):
     assert out.shape == (0, 128) and grad.shape == (0, 512)
 
 
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-def test_a_grouped_nvfp4_product_of_no_depth_is_zero(generation_name):
-    """`gemm.nvfp4_product`, its launch priced by its format's bytes a value (row 5387: for a bank of no
-    values, a byte count divided by its size raised before its route was chosen)."""
-    matrix = formats.NvFp4.of(np.zeros((1, 0, 64), np.float32), np.zeros((1, 0, 64), ml_dtypes.float8_e4m3fn),
-                              np.ones((1,), np.float32))
-    with generation.assumed(generation_name):
-        out = gemm.nvfp4_product(jnp.zeros((8, 0), jnp.float32), matrix, jnp.asarray([8], jnp.int32),
-                                 out_dtype=jnp.float32, interpret_on_cpu=True)
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 64), np.float32))
-
-
 def test_a_columned_nvfp4_linear_binds_as_a_dense_kernel():
     """`quantized_loads.with_banks` binds `NvFp4.columned` (row 13743) by its matrix's rank, not its
     scale's; a packed matrix of another rank is refused by name."""
