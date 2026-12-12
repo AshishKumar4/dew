@@ -89,9 +89,10 @@ def test_flags_written_by_hand_after_jaxlib_loaded_are_unproven():
 APPLIED_BY_IMPORT = """
 import json, os
 import dew
-from dew._devices import APPLIED, run_flag
+from dew._devices import APPLIED, run_flag, xla_flag
 
-print(json.dumps([os.environ.get(APPLIED, ""), run_flag("xla_cpu_experimental_ynn_fusion_type")]))
+print(json.dumps([os.environ.get(APPLIED, ""), run_flag("xla_cpu_experimental_ynn_fusion_type"),
+                  xla_flag("xla_gpu_enable_command_buffer")]))
 """
 """A fresh process importing Dew under the XLA_FLAGS it is given, then telling which policy flags its import
 appended and what the run itself named for YNNPACK's routes."""
@@ -110,13 +111,16 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     one before importing Dew, Dew's own value though it is, keeps it its own (the pin's confirm review: an
     identical flag a caller exported read as Dew's, and a program's options turned every YNNPACK fusion
     off)."""
-    env = {**os.environ, "XLA_FLAGS": given,
+    # Leave command buffer kinds at XLA's default, or keep a caller's explicit loop capture.
+    loops = "+WHILE" if given else None
+    flags = f"{given} --xla_gpu_enable_command_buffer={loops}" if loops else given
+    env = {**os.environ, "XLA_FLAGS": flags,
            "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
     env.pop("DEW_XLA_POLICY_APPLIED", None)
     done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True, env=env,
                           cwd=ROOT, check=False)
     assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == [applied, named]
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == [applied, named, loops]
 
 
 DISPATCH = """
