@@ -62,8 +62,8 @@ def polar_express(steps: int, safety: float = 1.01) -> tuple[tuple[float, float,
     return tuple(table[:steps] + [table[-1]] * (steps - len(table)))
 
 
-_RELEASED: contextvars.ContextVar[int | None] = contextvars.ContextVar("dew_newton_schulz_group",
-                                                                       default=None)
+_RELEASED: contextvars.ContextVar[int | None] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_newton_schulz_group", default=None))
 """The stacks of one shape a plan has `orthogonalized` join at a time where the run states none
 (`released`), as a step's settings carry it (`dew.training._candidates.StepSettings.ns_group`): None joins
 them all. A context every trace reads, so a trace kept outside the compile point keys on it

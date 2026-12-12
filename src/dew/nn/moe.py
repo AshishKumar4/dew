@@ -35,7 +35,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import SymbolicZero
 from jax.sharding import PartitionSpec as P
 
-from dew import quantization
+from dew import _cache, quantization
 from dew.batch import Variables, leaves_by_path
 from dew.mesh import (
     EXPERT_AXIS,
@@ -131,8 +131,8 @@ class FixedRouters:
     balanced: set[tuple[str, ...]] = dataclasses.field(default_factory=set)
 
 
-_FIXED: contextvars.ContextVar[FixedRouters | None] = contextvars.ContextVar("dew_fixed_routers",
-                                                                            default=None)
+_FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_fixed_routers", default=None))
 """The open `fixed_routers` block's findings, None outside one."""
 
 

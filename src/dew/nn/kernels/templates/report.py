@@ -134,9 +134,11 @@ trace is held (`tuning.lowered_once`), and a held `_Pending` would pin its launc
 _NAMING: contextvars.ContextVar[list | None] = _cache.untraced(
     contextvars.ContextVar("kernel_naming", default=None))
 """The kernels named within a `naming` block, in order, as `named` was asked and answered."""
-_BODY: contextvars.ContextVar[str | None] = contextvars.ContextVar("held_body", default=None)
+_BODY: contextvars.ContextVar[str | None] = _cache.outside_pricing(
+    contextvars.ContextVar("held_body", default=None))
 """The body a held trace traces (`held_body`), which a kernel whose call carries its launch is named by."""
-_READ: contextvars.ContextVar[list | None] = contextvars.ContextVar("launch_read", default=None)
+_READ: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar("launch_read", default=None))
 """Each read of the launch tracing within a `reading_launch` block but its carried kernels' names, calls."""
 
 
@@ -1850,13 +1852,6 @@ def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
 def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """Named certification options a price can state. Individual launch refusals are facts instead."""
     return _CERTIFYING, _TARGETED, _PULLED, _FORM, *compiling.price_settings()
-
-
-def naming_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The variables a held trace names its kernels within (`held_body`, `reading_launch`): traced, as a
-    kernel's name is its trace's, but no price's, the body naming its kernels held in their keys
-    (`_KERNELS`)."""
-    return _BODY, _READ
 
 
 def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:

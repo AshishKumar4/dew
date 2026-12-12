@@ -1611,9 +1611,6 @@ class PriceContext:
     deterministic: bool
 
 
-_UNSET_CONTEXT = object()
-
-
 def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
     """Portable selector options and semantic placement, or None where any live state is unknown.
 
@@ -1638,14 +1635,9 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
     settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
-    # A held trace's naming state is no setting a price states (`report.naming_settings`).
-    naming = report.naming_settings()
-    unknown = [(variable, value) for variable, value in scoped if variable not in settings + naming]
-    if unknown:
-        empty = contextvars.Context()
-        if any(empty.run(variable.get, _UNSET_CONTEXT) is not value for variable, value in unknown):
-            return None
     active = dict(scoped)
+    if any(key not in settings and key not in _cache.OUTSIDE_PRICING for key in active):
+        return None
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
     # Of the trace's Dew variables, those Dew reads (`dew._environment.VARIABLES`): a variable no Dew code
