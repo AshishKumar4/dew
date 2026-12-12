@@ -341,12 +341,11 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
 
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
     x = rows(4, (6, 8))[0]
-    counted = dict(report.stored())
     with report.refusals():
         before = jax.make_jaxpr(stepped)(x)
         after = jax.make_jaxpr(algebra.rewritten(stepped))(x)
         assert report.rewrites() == ()
-    wrote = report.stored().get("miss", 0) - counted.get("miss", 0)
+        wrote = report.stored().get("miss", 0)
     np.testing.assert_array_equal(np.asarray(jax.core.eval_jaxpr(after.jaxpr, after.consts, x)[0]),
                                   np.asarray(jax.core.eval_jaxpr(before.jaxpr, before.consts, x)[0]))
     kept = len(os.listdir(tmp_path / stored.AS_WRITTEN))
