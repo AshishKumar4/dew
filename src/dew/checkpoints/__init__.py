@@ -863,14 +863,13 @@ class _RankedSteps(preservation.PreservationPolicy):
 
     def roles(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
               context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
-        """The readers each step is kept for (`ROLES`), as the union of the run's rules: the latest steps a
-        resume reads, whole, and the latest a model's reader reads, their models; every `every`-th,
-        wall-time-spaced and predicate step, whole or, under
-        `Keep.weights_only`, its model; each ranking's best, whole or, ranked `weights_only`, its model;
-        and each post-hoc EMA snapshot, its profiles (row 4311)."""
+        """Union all reasons to keep each step. Rankings and predicates see the same published scores."""
         owner, keep = self.checkpoints, self.checkpoints.keep
-        # Committed steps as their records hold them, the scores published for their saves among them.
         records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
+
+        def custom(step: int) -> dict:
+            return records[step][1] if step in records else owner._custom(step)
+
         checkpoints = [Retained(checkpoint.step, records[checkpoint.step][0], checkpoint.time)
                        if checkpoint.step in records else checkpoint for checkpoint in checkpoints]
         ordered = sorted(checkpoints, key=lambda checkpoint: checkpoint.step)
@@ -903,8 +902,7 @@ class _RankedSteps(preservation.PreservationPolicy):
                                       n=owner._rank_limits.get(name, 1))
             for checkpoint, kept in zip(scored, best.should_preserve(scored, context=context), strict=True):
                 if kept:
-                    custom = records.get(checkpoint.step, (None, owner._custom(checkpoint.step)))[1]
-                    rule = (custom.get('rankings') or {}).get(name) or {}
+                    rule = (custom(checkpoint.step).get('rankings') or {}).get(name) or {}
                     roles[checkpoint.step].add(MODEL if rule.get('weights_only') else RESUME)
         previous = None
         interval = duration(keep.interval) if isinstance(keep.interval, str) else keep.interval
@@ -916,8 +914,7 @@ class _RankedSteps(preservation.PreservationPolicy):
             if keep.where:
                 try:
                     selected = keep.where(_kept(checkpoint.step, checkpoint.metrics or {},
-                                                owner._custom(checkpoint.step),
-                                                owner._payloads(checkpoint.step)))
+                                                custom(checkpoint.step), owner._payloads(checkpoint.step)))
                 except KeyError:
                     selected = False
                 if selected:

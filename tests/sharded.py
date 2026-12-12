@@ -169,8 +169,7 @@ def split_checked(fn, draw, specs, mesh, *, moves=(), reductions=(), donate=()):
     one device sums nothing across devices."""
     run = without_ynn(fn, donate_argnums=donate)
     compiled = split_executable(run, draw(0), specs, mesh)
-    text = compiled.as_text()
-    moved = [(op, shapes) for op, shapes in collectives(text) if op in MOVES and op not in moves]
+    moved = [(op, shapes) for op, shapes in collectives(compiled) if op in MOVES and op not in moves]
     assert not moved, f"the step moves operands between devices: {moved}"
     found = collective_axes(compiled, mesh, values=True)
     whole = _whole_axes(specs, mesh)
@@ -182,7 +181,7 @@ def split_checked(fn, draw, specs, mesh, *, moves=(), reductions=(), donate=()):
     summed = sorted((op, sorted(axes)) for op, axes in found
                     if op in REDUCTIONS and axes and not intended(op, axes))
     assert not summed, f"the step sums across devices where no operand's gradient is summed: {summed}"
-    copies = boundary_copies(text)
+    copies = boundary_copies(compiled)
     assert not copies, f"XLA re-lays out arrays at the kernel's boundary: {copies}"
     return run, compiled
 
@@ -332,7 +331,7 @@ def _relays_out(instruction) -> bool:
             and instruction.fused <= {"copy", "transpose", "reshape", *VIEWS})
 
 
-def boundary_copies(text: str) -> list[str]:
+def boundary_copies(text: str | jax.stages.Compiled) -> list[str]:
     """Each layout pass (`_relays_out`) in compiled HLO `text` that produces an operand of a kernel
     call (a Pallas call of any kind, Triton's, Mosaic GPU's or Mosaic TPU's, as the profiler classifies
     them, `instrumentation.PALLAS`; or one of Dew's FFI handlers) or reads one of its results, through any

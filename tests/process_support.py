@@ -7,7 +7,6 @@ import functools
 import http.server
 import io
 import json
-import logging
 import os
 import re
 import shutil
@@ -766,22 +765,6 @@ def compiled_while(owner: object, name: str, apart: str | None = None) -> Iterat
         if aside is not None:
             setattr(owner, *aside)
         jax.monitoring.unregister_event_duration_listener(listened)
-
-
-class Heard(logging.Handler):
-    """Each message Dew's compiler and its rung records log that begins with one of `begun`, as it is logged
-    (`said`): where each plan's search starts, and why a step keeps no rung record."""
-
-    def __init__(self, *begun: str):
-        super().__init__(logging.INFO)
-        self.begun, self.said = begun, []
-        for name in ("dew.training.compiler", "dew.training.rungs"):
-            logging.getLogger(name).setLevel(logging.INFO)
-            logging.getLogger(name).addHandler(self)
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if (message := record.getMessage()).startswith(self.begun):
-            self.said.append(message)
 
 
 def flag_arguments(flags: Mapping[str, object]) -> list[str]:

@@ -1,17 +1,7 @@
-"""The templates' Pallas Mosaic GPU toolkit (design §6), every instruction family's: the launch, warpgroup
-roles, barriers, shared-memory staging, operand streams and stores every Mosaic mainloop builds on. The math
-is each template's algebra, written once; what an instruction family adds is its issue and its layout facts
-alone (`Family`: mosaic_sm90's wgmma; mma.sync's and tcgen05's to come). Each template keeps its own mainloop,
-product dependencies and launch DAG; only these primitives are shared.
-
-A launch takes each warpgroup's role (`roles`: a producer issuing the loads beside consumers computing where
-the family's roles split the register file, `Family.consumers`), persistent over the multiprocessors, a pair
-of them a cluster where they share one operand's blocks (multicast: `ring`'s, `Family.streams`'). The
-consumers meet (`meet`) where one consumer's writes to shared memory are the other's operand, and a tile's
-rows reach global memory through `store_rows`, whose stores have static extents however many rows a tile holds
-(`stores`). What a program asks of a multiprocessor, and the derivation's shared steps, are `resources`'. A
-mainloop that drives its own loads (the GEMM's kernel gradient, its stages streaming across tiles) streams
-each operand through a `Ring` whose counter runs across tiles."""
+"""Shared Mosaic kernel launch, roles, memory and synchronization.
+A Family combines the instruction issuer with its loader and accumulator storage.
+The template owns its arithmetic, producer dependencies and program grid.
+"""
 
 import abc
 import contextlib
@@ -34,7 +24,7 @@ from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew import _cache
+from dew import _cache, _records
 from dew.algebra import bits
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import generation, launches
@@ -87,28 +77,23 @@ def _nothing() -> None:
     """An await with nothing in flight (`Family.loading`'s, where its copies completed at their issue)."""
 
 
-def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
+def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int | None,
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
            model_flops: int | None = None, prefetched: Callable | None = None,
            model: resources.RegisterModel | None = None, roles: bool = False) -> Callable:
-    """Build a per-shard launch with the same reporting and interpreter semantics for every family, each call
-    checked against the mesh it runs in (`launches.kernel`), compiled with `compiled` (its family's,
-    `Transport.compiled_with`, its residency `min_blocks_per_sm`), named as the launch tracing it reports
-    `name` with its register `model` where given (`report.named`), a launch lowered once for every call of
-    its facts (`tuning.lowered_once`), its `cost` the hardware's work and `model_flops` the model's share of
-    it, its L2 `prefetched` views issued before its wait (`dependent`), each role waiting for itself where
-    `roles` (`dependent`'s: a producer reading settled operands before its wait). An interpreted launch's
-    cost is counted by none (`emission.costed`): the interpreter runs its body on the host, which reads no
-    estimate, and every price a derivation reads counts its native launch."""
-    clustered = {'cluster': (cluster,), 'cluster_names': (CLUSTER,)} if cluster > 1 else {}
+    """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
+    axis even at size one. A single consumer using the lane-level pipeline has no such axis
+    (`warpgroups=None`). Only native launches need the compiler's cost and register model."""
+    axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
+    if cluster > 1:
+        axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
     launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
     took = report.named(name, model=model, carried=report.launch_tracing())
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
-                            grid_names=grid_names, num_threads=warpgroups, thread_name="wg",
-                            scratch_types=scratch, interpret=bodies.interpreted(interpret),
-                            compiler_params=compiled, kernel_name=took,
-                            cost_estimate=emission.built_with(cost), **clustered)
+                            grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
+                            interpret=bodies.interpreted(interpret), kernel_name=took,
+                            cost_estimate=emission.built_with(cost), **axes)
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
@@ -199,11 +184,8 @@ def per_role(index: int | jax.Array, roles: int, run: Callable[[int, int | jax.A
     """`run(role, index)` for the role `index` names among `roles` (a static one alone), each built at its
     static index (`ROLE`): Mosaic GPU slices swizzled tiles at static columns (a traced one spilled)."""
     def built(role):
-        token = ROLE.set(role)
-        try:
+        with _records.scoped(ROLE, role):
             run(role, index)
-        finally:
-            ROLE.reset(token)
 
     if isinstance(index, int):
         built(index)
@@ -303,21 +285,15 @@ def committed_here() -> Iterator[Callable[[], int]]:
     groups in flight waits on the product's own (`Issuer.product_with`), where a declared count a branch
     committed fewer than read the product unfinished (row 10851)."""
     block = [jax_core.find_top_trace(()), 0]
-    token = _HERE.set((*_HERE.get(), block))
-    try:
+    with _records.scoped(_HERE, (*_HERE.get(), block)):
         yield lambda: block[1]
-    finally:
-        _HERE.reset(token)
 
 
 def predicated(issue: Callable):
     """`issue()`, its groups committed under a predicate a run decides, within any it is issued under
     (`sure_commits`)."""
-    token = _PREDICATED.set(_PREDICATED.get() + 1)
-    try:
+    with _records.scoped(_PREDICATED, _PREDICATED.get() + 1):
         return issue()
-    finally:
-        _PREDICATED.reset(token)
 
 
 def laid(condition, like: jax.Array) -> jax.Array:
@@ -1714,23 +1690,11 @@ class Transport[Allocated, Opened](abc.ABC):
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: handoffs.Joined = ()) -> Callable:
-        """`entry` launched over `grid`, `consumers` compute roles a program beside the family's own and its
-        `joined` roles (`role_schedule`: their warpgroups among its threads, their registers in its model),
-        `resident` programs a multiprocessor at once (its plan's, `resources.LaunchPlan.programs`: its compile
-        fits its registers to them, `compiler_params`, and its roles raise to their share), with `approx_math`
-        the hardware's approximate exponential and reciprocal, named `name` where given (Mosaic names its
-        kernel and its compile reports by it); each of `grid`'s programs a cluster of `cluster` along
-        `CLUSTER` (at most the family's `cluster`); its `cost`, the hardware's work it states to XLA and to
-        Dew's FLOP count, and `model_flops`, the model's share of it (`checked`); its `reducing_warpgroups`
-        (the block's, where its arithmetic may reduce across warps implicitly) each reserving its share of
-        reduction scratch (`warpgroup_reduction_scratch`); its first `scalars` operands tables of integers its
-        programs read an element at a time (a grouped schedule's), from global memory on a GPU and scalar
-        memory on a TPU; its `prefetched` views prefetched into L2 before the program's wait for the launch
-        before it (`dependent`); its consumer thread's `registers` where stated (its emission's count,
-        `resources.Counted`), its register decision recorded on the launch tracing it (`register_model`: its
-        producer at `producer`, `roles`, its residency bounded by its `shared` bytes; `Launch.kernels`), which
-        its compile point checks its kernel against; whether its program moves registers between its roles
-        (`moves`, else its model's); its scratch where it `reduces`."""
+        """Launch a program over `grid` with the family's roles and any joined roles.
+        Resident programs share the register file, scratch and accumulator storage. The
+        entry issues prefetched views before its launch wait. The first `scalars` inputs
+        are tables, staged in scalar memory on TPU. Report emitted work separately from
+        `model_flops`, the work attributable to the model."""
 
     def compiled_with(self, *, approx_math: bool) -> pl.CompilerParams:
         """The compiler parameters its kernels compile with at `approx_math` (`kernel`'s: Mosaic GPU's
@@ -1965,7 +1929,7 @@ class Transport[Allocated, Opened](abc.ABC):
         product issued for the next step while this one's runs (tcgen05's logits in flight, row 5368), the
         mirror of `in_flight`'s late release, which it excludes; a family whose streams are no producer's
         rings issues none ahead. Its `deferred` streams' products a step late, the last step's its `drain`'s
-        (`RingFamily._walked`). Returns the carry and the accumulators' values."""
+        (`RingFamily.walk`). Returns the carry and the accumulators' values."""
 
     @abc.abstractmethod
     def passed(self, streams, lo, hi, *, first: jax.Array | int = 0, between=None) -> None:
@@ -2304,11 +2268,8 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         Kimi Linear intra walk staged 18 a step, their fences 5.7k of a warp's 85.1k cycles). No product
         issues within it (`issuing`). Each store keeps its own barriers, the fork dropping one that repeats
         the one before it (`core._drop_repeated_barriers`): stores in a row meet once between each two."""
-        token = _STAGING.set(True)
-        try:
+        with _records.scoped(_STAGING, value=True):
             yield
-        finally:
-            _STAGING.reset(token)
         self.published()
 
     def converted(self, codes, into, interpret: bool, *, row_scale: jax.Array | None = None) -> Ref:

@@ -1,8 +1,11 @@
 """The GEMM template's derivation at degenerate edges, on each GPU family `generation.assumed` routes:
 outputs and gradients XLA's (`grouped_matmul='xla'`), on small integers every route sums exactly."""
 
+import contextlib
+import dataclasses
 import functools
 import zlib
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -142,212 +145,209 @@ def test_a_degenerate_call_is_xlas(edge, form, dense, gpu):
                                       err_msg=f"{label} on {gpu}")
 
 
-def test_a_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
-    """`precision.accumulated` forms no ragged dot of no groups, which failed its compile (row 14112: a
-    forward's legalization left its result unmaterialized, the kernel gradient's contraction aborted
-    the process; a bank of no experts on a GH200)."""
-    x, w = jnp.ones((0, 512), jnp.bfloat16), jnp.ones((0, 512, 128), jnp.bfloat16)
-    sizes = jnp.zeros((0,), jnp.int32)
-
-    def pulled(x, w):
-        out, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, sizes, out_dtype=jnp.float32), x, w)
-        return (out, *pull(jnp.ones_like(out)))
-
-    out, d_x, d_w = jax.jit(pulled)(x, w)
-    for found, shape in ((out, (0, 128)), (d_x, (0, 512)), (d_w, (0, 512, 128))):
-        assert found.shape == shape
-        np.testing.assert_array_equal(np.asarray(found, np.float32), np.zeros(shape, np.float32))
-    specs = tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in (x, w))
-    lowered_for(pulled, specs, "sm90").compile()
+def _accumulated(rows, bank, sizes):
+    """`precision.accumulated` as `xla_products.ragged_product` binds it."""
+    return precision.accumulated(xla_products.ragged_product(rows, bank), rows, bank, sizes)
 
 
-def test_a_float64_product_of_no_groups_stays_float64_outside_x64():
-    """`precision.accumulated` as `xla_products.ragged_product` binds it, typed as JAX types the product:
-    not the float32 its scope would have asked for (row 14112)."""
-    with jax.enable_x64(new_val=True):
-        rows, bank = jnp.ones((8, 4), jnp.float64), jnp.ones((0, 4, 128), jnp.float64)
-    sizes = jnp.zeros((0,), jnp.int32)
-    out = precision.accumulated(xla_products.ragged_product(rows, bank), rows, bank, sizes)
-    assert out.dtype == np.dtype(np.float64) and out.shape == (8, 128)
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128)))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_product_of_no_groups_keeps_its_explicit_placement_beside_an_auto_axis():
-    """`xla_products.xla_ragged_dot`: a shape's evaluation dropped the placement beside the Auto axis
-    (row 14112)."""
-    mesh = jax.make_mesh((2, 1), ("tensor", "data"), axis_types=(AxisType.Explicit, AxisType.Auto),
-                         devices=jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        bank = jax.device_put(jnp.ones((0, 4, 128), jnp.float32),
-                              NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
-        out = jax.jit(lambda rows, bank: xla_products.xla_ragged_dot(rows, bank, jnp.zeros((0,), jnp.int32)))(
-            jnp.ones((8, 4), jnp.float32), bank)
-    assert out.sharding.spec == PartitionSpec(None, "tensor")
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128), np.float32))
-
-
-def test_a_batched_ragged_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
-    """`precision.accumulated`: XLA's H100 compile of the batched ragged dot of no groups failed as the
-    plain one's did (row 14112: its group count the sizes' last axis)."""
+def _batched(rows, bank, sizes):
+    """`precision.accumulated` of a batched ragged dot, each batch's rows ragged by its own groups (the
+    sizes' last axis), fp32 out."""
     numbers = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((2,), (2,)), ((0,), (1,))),
                                                 lhs_ragged_dimensions=(1,), rhs_group_dimensions=(0,))
     product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers)
-
-    def batched(rows, bank):
-        return precision.accumulated(product, rows, bank, jnp.zeros((2, 0), jnp.int32),
-                                     preferred_element_type=jnp.float32)
-
-    rows, bank = jnp.ones((2, 8, 4), jnp.float32), jnp.ones((0, 2, 4, 128), jnp.float32)
-    np.testing.assert_array_equal(np.asarray(jax.jit(batched)(rows, bank)), np.zeros((2, 8, 128)))
-    specs = tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in (rows, bank))
-    lowered_for(batched, specs, "sm90").compile()
+    return precision.accumulated(product, rows, bank, sizes, preferred_element_type=jnp.float32)
 
 
-def test_a_ragged_batch_product_of_no_groups_is_its_batched_dot():
-    """`precision.accumulated` in JAX's ragged-batch mode, a batched dot that reads no group sizes:
-    its gradients are the batched dot's, not a product of no groups' zeros (row 14112)."""
-    numbers = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                                                lhs_ragged_dimensions=(0,), rhs_group_dimensions=())
-    product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers,
+def _gemm(rows, bank, sizes):
+    """`gemm.gemm`'s grouped product, fp32 out."""
+    return gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32)
+
+
+@dataclasses.dataclass(frozen=True)
+class NoGroups:
+    """A product of no groups (row 14112: a bank of no experts on a GH200), `product(rows, bank, sizes)`:
+    `rows` rows `depth` deep (a batch of two of them and of their sizes where `batched`) by a bank of none
+    128 wide, in `dtype` (Python floats' weak float32 where `weak`), made inside x64 where `wide`, placed as
+    `placement` names, a row of NaN and infinities among the rows where `extremes`. Read each of its `ways`,
+    every leaf is +0s, the value `out` (`dtype` where None) and a gradient its operand's, weak where `weak`,
+    on the devices a product of its operands takes; compiled for an H100 where `compiled`."""
+
+    product: Callable
+    dtype: object = jnp.float32
+    ways: tuple[str, ...] = ("call",)
+    rows: int = 8
+    depth: int = 4
+    batched: bool = False
+    weak: bool = False
+    wide: bool = False
+    placement: str | None = None
+    compiled: bool = False
+    extremes: bool = False
+    out: object = None
+
+    def operands(self) -> tuple:
+        batch = (2,) if self.batched else ()
+        shapes = ((*batch, self.rows, self.depth), (0, *batch, self.depth, 128), (*batch, 0))
+        with jax.enable_x64(new_val=True) if self.wide else contextlib.nullcontext():
+            if self.weak:
+                return jnp.full(shapes[0], 1.0), jnp.full(shapes[1], 1.0), jnp.full(shapes[2], 0)
+            rows = jnp.ones(shapes[0], self.dtype)
+            if self.extremes:  # the +0s no row is read for: NaN and infinities would show in a sum of them
+                rows = rows.at[0, :3].set(jnp.asarray([jnp.nan, jnp.inf, -jnp.inf], self.dtype))
+            return rows, jnp.ones(shapes[1], self.dtype), jnp.zeros(shapes[2], jnp.int32)
+
+
+PLACEMENTS = {"split": "a two-device explicit mesh, the bank split by its width",
+              "beside an automatic axis": "an explicit axis splitting the bank beside an automatic one",
+              "automatic": "a two-device automatic mesh, every operand whole",
+              "committed": "one device, every operand committed to it"}
+"""Where a case puts its operands (`_placed`)."""
+
+
+def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
+    """`operands` put as `placement` (`PLACEMENTS`) puts them, the mesh a program of them runs within (None:
+    none), and the devices their product takes."""
+    devices = jax.devices()[:2]
+    if placement == "committed":
+        return jax.device_put(operands, devices[1]), None, {devices[1]}
+    if placement == "beside an automatic axis":
+        mesh = jax.make_mesh((2, 1), ("tensor", "data"), axis_types=(AxisType.Explicit, AxisType.Auto),
+                             devices=devices)
+    else:
+        kind = AxisType.Auto if placement == "automatic" else AxisType.Explicit
+        mesh = jax.make_mesh((2,), ("tensor",), (kind,), devices=devices)
+    by_width = PartitionSpec() if placement == "automatic" else PartitionSpec(None, None, "tensor")
+    rows, bank, sizes = (jax.device_put(operand, NamedSharding(mesh, spec)) for operand, spec in
+                         zip(operands, (PartitionSpec(), by_width, PartitionSpec()), strict=True))
+    return (rows, bank, sizes), mesh, set(mesh.devices.flat)
+
+
+def _read(case: NoGroups, way: str, rows, bank, sizes) -> tuple:
+    """`case`'s value and derivatives read `way`: called (none), within a jit (the bank its argument, or
+    closed over: a concrete placed constant), its JVP along ones (unjitted too), mapped over a batch of two
+    (the batch the derivative), its jitted VJP of ones, inside x64."""
+    def product(rows, bank):
+        return case.product(rows, bank, sizes)
+
+    if way in ("call", "x64"):
+        with jax.enable_x64(new_val=True) if way == "x64" else contextlib.nullcontext():
+            return product(rows, bank), ()
+    if way == "jit":
+        return jax.jit(product)(rows, bank), ()
+    if way == "jit closed":
+        return jax.jit(lambda rows: product(rows, bank))(rows), ()
+    if way.startswith("jvp"):
+        with jax.disable_jit(way == "jvp unjitted"):
+            return jax.jvp(product, (rows, bank), (jnp.ones_like(rows), jnp.ones_like(bank)))
+    if way == "vjp":
+        def pulled(rows, bank):
+            out, pull = jax.vjp(product, rows, bank)
+            return out, pull(jnp.ones_like(out))
+        return jax.jit(pulled)(rows, bank)
+    batched = jax.vmap(lambda rows: product(rows, bank))(jnp.stack([rows, rows]))
+    return batched[0], batched
+
+
+SPLIT_WAYS = ("call", "jvp", "jvp unjitted", "vmap")
+NO_GROUPS = {
+    "gemm's reverse pass, compiled": NoGroups(_gemm, jnp.bfloat16, rows=0, depth=512, ways=("vjp",),
+                                              compiled=True, out=jnp.float32),
+    "batched, compiled": NoGroups(_batched, batched=True, ways=("jit",), compiled=True),
+    "float64 outside x64": NoGroups(_accumulated, jnp.float64, wide=True),
+    "weak, inside x64 too": NoGroups(_accumulated, weak=True, ways=("call", "x64")),
+    **{f"eager {name}": NoGroups(xla_products.placed_ragged_dot, dtype)
+       for name, dtype in (("bf16", jnp.bfloat16), ("f16", jnp.float16), ("bool", jnp.bool_))},
+    "eager split": NoGroups(xla_products.placed_ragged_dot, ways=SPLIT_WAYS, placement="split",
+                            extremes=True),
+    "eager committed": NoGroups(xla_products.placed_ragged_dot, ways=SPLIT_WAYS, placement="committed"),
+    "eager weak split": NoGroups(xla_products.placed_ragged_dot, weak=True, placement="split"),
+    "eager automatic": NoGroups(xla_products.placed_ragged_dot, placement="automatic"),
+    "jitted split": NoGroups(xla_products.placed_ragged_dot, ways=("jit closed",), placement="split",
+                             extremes=True),
+    "jitted beside an automatic axis": NoGroups(xla_products.xla_ragged_dot, ways=("jit",),
+                                                placement="beside an automatic axis"),
+}
+"""Each distinction a product of no groups was found wrong at (row 14112): a compile for a GPU of gemm's
+reverse pass and of a batched ragged dot; a float64 product typed float64 outside x64 and a weak one weak
+inside it; half floats and bools, which no reduction may read; and its +0s placed where a product of its
+operands lands, eager, jitted, differentiated and mapped."""
+
+
+@pytest.mark.parametrize("name", [pytest.param(name, marks=pytest.mark.mesh(devices=2)) if case.placement
+                                  else name for name, case in NO_GROUPS.items()])
+def test_a_product_of_no_groups_is_its_typed_placed_zeros(name):
+    """`precision.accumulated`, `xla_products.placed_ragged_dot` and `xla_ragged_dot` (`NO_GROUPS`): zeros
+    read from the operands summed them, which `jax_allow_f16_reductions` off refuses for half floats and a sum
+    rejects for bools; a forward's legalization left its result unmaterialized and the kernel gradient's
+    contraction aborted the compile; the scope's float32, a Python zero's fill and a shape's evaluation
+    dropped the dtype, the weak type and the placement."""
+    from jax._src import config as jax_config
+
+    case = NO_GROUPS[name]
+    operands, mesh, devices = (case.operands(), None, None) if case.placement is None else _placed(
+        case.placement, case.operands())
+    for way in case.ways:
+        # Eager, its operands' placement alone; jitted, within their mesh.
+        jitted = mesh is not None and way.startswith("jit")
+        meshed = jax.set_mesh(mesh) if jitted else contextlib.nullcontext()
+        with jax_config.allow_f16_reductions(new_val=False), meshed:
+            value, derivative = _read(case, way, *operands)
+        batch = (2,) if case.batched else ()
+        assert value.shape == (*batch, case.rows, 128), (way, value)
+        assert value.dtype == (case.out or case.dtype), (way, value)
+        if way == "vjp":
+            assert [(each.shape, each.dtype) for each in derivative] == [
+                (each.shape, each.dtype) for each in operands[:2]], way
+        assert value.weak_type == case.weak and (not case.weak or (value + jnp.ones(
+            value.shape, jnp.bfloat16)).dtype == jnp.bfloat16), way
+        for each in (value, *jax.tree.leaves(derivative)):
+            got = np.asarray(each, np.float32)
+            np.testing.assert_array_equal(got, np.zeros_like(got), err_msg=way)
+            assert not np.signbit(got).any(), way
+            if devices is not None:
+                assert each.devices() == devices and (case.placement != "committed" or each.committed), way
+        if case.placement in ("split", "beside an automatic axis"):
+            spec = value.sharding.spec
+            assert spec[-1] == "tensor", (way, spec)
+            assert case.placement == "split" or spec == PartitionSpec(None, "tensor"), (way, spec)
+    if case.compiled:
+        specs = tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands)
+        lowered_for(lambda rows, bank: _read(case, case.ways[0], rows, bank, operands[2]), specs[:2],
+                    "sm90").compile()
+
+
+def test_a_ragged_products_mode_is_read_through_a_jit_and_its_ragged_batch_is_its_batched_dot():
+    """`precision.ragged`, the ragged dot's primitive bound inside the jit's program (its dimension numbers
+    read at any depth of its program), and `precision.accumulated` in JAX's ragged-batch mode, a batched dot
+    reading no group sizes: its value and gradients the batched dot's, not a product of no groups' zeros
+    (row 14112)."""
+    rows_mode = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((1,), (1,)), ((), ())),
+                                                  lhs_ragged_dimensions=(0,), rhs_group_dimensions=(0,))
+    batch_mode = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                                                   lhs_ragged_dimensions=(0,), rhs_group_dimensions=())
+    rows, bank = jnp.full((2, 1, 1), 2.0, jnp.float32), jnp.full((2, 1, 1), 3.0, jnp.float32)
+    none = jnp.zeros((0,), jnp.int32)
+    product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=batch_mode,
                                 precision=jax.lax.DotAlgorithmPreset.F32_F32_F32)
 
     def batched(rows, bank):
-        return precision.accumulated(product, rows, bank, jnp.zeros((0,), jnp.int32),
-                                     preferred_element_type=jnp.float32)
+        return precision.accumulated(product, rows, bank, none, preferred_element_type=jnp.float32)
 
-    rows, bank = jnp.full((2, 1, 1), 2.0, jnp.float32), jnp.full((2, 1, 1), 3.0, jnp.float32)
-    def summed(*pair):
-        return batched(*pair).sum()
-
-    out, gradients = jax.jit(lambda *pair: (batched(*pair), jax.grad(summed, (0, 1))(*pair)))(rows, bank)
-    np.testing.assert_array_equal(np.asarray(out), np.full((2, 1, 1), 6.0, np.float32))
-    np.testing.assert_array_equal(np.asarray(gradients[0]), np.full((2, 1, 1), 3.0, np.float32))
-    np.testing.assert_array_equal(np.asarray(gradients[1]), np.full((2, 1, 1), 2.0, np.float32))
-
-
-def test_a_jitted_ragged_product_of_no_groups_reads_its_mode():
-    """`precision.ragged`, the ragged dot's primitive bound inside the jit's program (row 14112: its
-    dimension numbers read at any depth of its program)."""
+    out, gradients = jax.jit(lambda *pair: (batched(*pair), jax.grad(lambda *pair: batched(*pair).sum(),
+                                                                     (0, 1))(*pair)))(rows, bank)
+    for got, want in ((out, 6.0), (gradients[0], 3.0), (gradients[1], 2.0)):
+        np.testing.assert_array_equal(np.asarray(got), np.full((2, 1, 1), want, np.float32))
 
     def jitted(numbers):
         return jax.jit(functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=numbers),
                        static_argnames="preferred_element_type")
 
-    rows_mode = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((1,), (1,)), ((), ())),
-                                                  lhs_ragged_dimensions=(0,), rhs_group_dimensions=(0,))
     zeros = precision.ragged(jitted(rows_mode), jnp.ones((8, 4), jnp.float32),
-                             jnp.ones((0, 4, 128), jnp.float32), jnp.zeros((0,), jnp.int32),
-                             preferred_element_type=jnp.float32)
+                             jnp.ones((0, 4, 128), jnp.float32), none, preferred_element_type=jnp.float32)
     np.testing.assert_array_equal(np.asarray(zeros), np.zeros((8, 128), np.float32))
-    batch_mode = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                                                   lhs_ragged_dimensions=(0,), rhs_group_dimensions=())
-    batched = precision.ragged(jitted(batch_mode), jnp.full((2, 1, 1), 2.0, jnp.float32),
-                               jnp.full((2, 1, 1), 3.0, jnp.float32), jnp.zeros((0,), jnp.int32),
-                               preferred_element_type=jnp.float32)
-    np.testing.assert_array_equal(np.asarray(batched), np.full((2, 1, 1), 6.0, np.float32))
-
-
-def test_a_weakly_typed_product_of_no_groups_stays_weak():
-    """`precision.accumulated`: the zeros typed as JAX types the product, weak float32 (row 14112);
-    inside x64 not the weak float64 a Python zero's fill took there (its third)."""
-    rows, bank, sizes = jnp.full((1, 1), 1.0), jnp.full((0, 1, 1), 1.0), jnp.full((0,), 0)
-    out = precision.accumulated(xla_products.ragged_product(rows, bank), rows, bank, sizes)
-    assert out.shape == (1, 1)
-    assert (out + jnp.ones((1, 1), jnp.bfloat16)).dtype == jnp.bfloat16
-    # The same operands multiplied inside x64: still a weak float32, as the product's aval is.
-    with jax.enable_x64(new_val=True):
-        wide = precision.accumulated(xla_products.ragged_product(rows, bank), rows, bank, sizes)
-    assert wide.dtype == jnp.float32 and wide.weak_type
-
-
-def _no_groups_derivatives(how, rows, bank, sizes):
-    """`(value, derivative)` of a no-groups ragged product by `how`: `call` (derivative of no leaves),
-    `jvp`, `jvp unjitted` (under `jax.disable_jit`) or `vmap` (the batch of two as derivative)."""
-
-    def product(rows, bank):
-        return xla_products.placed_ragged_dot(rows, bank, sizes, preferred_element_type=jnp.float32)
-
-    if how == "call":
-        return product(rows, bank), ()
-    if how.startswith("jvp"):
-        moves = (jnp.ones_like(rows), jnp.ones_like(bank))
-        with jax.disable_jit(how == "jvp unjitted"):
-            return jax.jvp(product, (rows, bank), moves)
-    batched = jax.vmap(lambda rows: product(rows, bank))(jnp.stack([rows, rows]))
-    return batched[0], batched
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_would():
-    """`xla_products.placed_ragged_dot` with no groups: placement of its +0 zeros (row 14112)."""
-
-    def zeros(each):
-        got = np.asarray(each, np.float32)
-        np.testing.assert_array_equal(got, np.zeros_like(got))
-        assert not np.signbit(got).any()
-
-    def split_as_the_bank(each, label):
-        placed = each.sharding
-        assert isinstance(placed, NamedSharding), label
-        assert placed.mesh == mesh and placed.spec[-1] == "tensor", label
-
-    mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
-    whole = NamedSharding(mesh, PartitionSpec())
-    by_width = NamedSharding(mesh, PartitionSpec(None, None, "tensor"))
-    held = jnp.ones((8, 4), jnp.float32).at[0, :3].set(jnp.asarray([jnp.nan, jnp.inf, -jnp.inf]))
-    rows, bank = jax.device_put(held, whole), jax.device_put(jnp.ones((0, 4, 128), jnp.float32), by_width)
-    sizes = jax.device_put(jnp.zeros((0,), jnp.int32), whole)
-    for how in ("call", "jvp", "jvp unjitted", "vmap"):
-        value, derivative = _no_groups_derivatives(how, rows, bank, sizes)
-        split_as_the_bank(value, how)
-        for each in (value, *jax.tree.leaves(derivative)):
-            assert each.devices() == set(mesh.devices.flat), how
-            zeros(each)
-    weak = xla_products.placed_ragged_dot(jax.device_put(jnp.full((8, 4), 1.0), whole),
-                                          jax.device_put(jnp.full((0, 4, 128), 1.0), by_width),
-                                          jax.device_put(jnp.full((0,), 0), whole))
-    assert weak.weak_type and (weak + jnp.ones((8, 128), jnp.bfloat16)).dtype == jnp.bfloat16
-    split_as_the_bank(weak, "weak")
-    zeros(weak)
-    with jax.set_mesh(mesh):
-        closed = jax.jit(lambda rows: xla_products.placed_ragged_dot(
-            rows, bank, sizes, preferred_element_type=jnp.float32))(rows)
-    placed = closed.sharding
-    assert isinstance(placed, NamedSharding) and placed.spec[-1] == "tensor"
-    zeros(closed)
-
-    auto = jax.make_mesh((2,), ("tensor",), (AxisType.Auto,), devices=jax.devices()[:2])
-    on_auto = (jax.device_put(operand, NamedSharding(auto, PartitionSpec()))
-               for operand in (jnp.ones((8, 4), jnp.float32), jnp.ones((0, 4, 128), jnp.float32),
-                               jnp.zeros((0,), jnp.int32)))
-    value, _ = _no_groups_derivatives("call", *on_auto)
-    assert value.devices() == set(auto.devices.flat)
-    zeros(value)
-
-    device = jax.devices()[1]
-    committed = jax.device_put((jnp.ones((8, 4), jnp.float32), jnp.ones((0, 4, 128), jnp.float32),
-                                jnp.zeros((0,), jnp.int32)), device)
-    for how in ("call", "jvp", "jvp unjitted", "vmap"):
-        value, derivative = _no_groups_derivatives(how, *committed)
-        for each in (value, *jax.tree.leaves(derivative)):
-            assert each.devices() == {device} and each.committed, how
-            zeros(each)
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.bool_], ids=["bf16", "f16", "bool"])
-def test_an_eager_product_of_no_groups_is_its_typed_zeros(dtype):
-    """`xla_products.placed_ragged_dot`: zeros read from the operands summed them, which
-    `jax_allow_f16_reductions` off refuses for half floats and a sum rejects for bools."""
-    from jax._src import config as jax_config
-
-    with jax_config.allow_f16_reductions(new_val=False):
-        out = xla_products.placed_ragged_dot(jnp.ones((8, 4), dtype), jnp.ones((0, 4, 128), dtype),
-                                             jnp.zeros((0,), jnp.int32))
-    assert out.dtype == dtype and out.shape == (8, 128)
-    got = np.asarray(out, np.float32)
-    np.testing.assert_array_equal(got, np.zeros_like(got))
-    assert not np.signbit(got).any()
+    read = precision.ragged(jitted(batch_mode), rows, bank, none, preferred_element_type=jnp.float32)
+    np.testing.assert_array_equal(np.asarray(read), np.full((2, 1, 1), 6.0, np.float32))
 
 
 STACKED = {"no depth": (0, 8), "no width": (8, 0), "a layer's first groups": (64, 128)}

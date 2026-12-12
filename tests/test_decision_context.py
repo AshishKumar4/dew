@@ -217,11 +217,7 @@ def configured(tokens: int = 12, *, trained: bool = False) -> DecisionObjective:
 
 @attending("reference")
 def test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly(tmp_path):
-    """A decision whose context a configured encoder reads (`CharTable`, any `ConditionEncoder`): its
-    rows carry the encoder's tokens of the context, its model reads the encoder's states, a step counts
-    the encoder's work; a run trains, saves, and its task loads the encoder from the run's record and
-    weights and answers as the trained task does, to the bit; a resume reads on exactly. A run's context
-    was only ever the backbone's own (6141)."""
+    """Restore a configured context encoder and bind a fresh objective's option count before admission."""
     from scenario_contract import kept_until
 
     from dew.batch import FROZEN
@@ -257,10 +253,13 @@ def test_a_context_read_by_a_configured_encoder_trains_saves_and_resumes_exactly
         got = loaded("one two three", QUESTION, context=context)["pick"].probabilities
         want = trained("one two three", QUESTION, context=context)["pick"].probabilities
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    again = Trainer(configured(), optax.adam(1e-3), key=0,
+    fresh = configured()
+    assert fresh.options is None and objective.options is not None
+    again = Trainer(fresh, optax.adam(1e-3), key=0,
                     checkpoints=Checkpoints(str(kept_until(Path(directory), "continued")), keep=2),
                     advanced=TrainerAdvanced(data_resume="exact"))
     resumed = again.fit(dataclasses.replace(data, resume="exact"), steps=3, log_every=1, checkpoint_every=1)
+    assert fresh.options == objective.options
     # Every weight, the encoder's among them, and the optimizer's state as a run of three steps leaves them.
     # The encoder's weights held frozen, as a configured encoder's are unless trained (`context_trained`).
     assert "context" in resumed.variables[FROZEN]
