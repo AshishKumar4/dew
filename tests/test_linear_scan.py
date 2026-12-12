@@ -1,14 +1,6 @@
-"""The rules of a recurrence's derivation (`dew.algebra.linear_scan`) proven sound, read from the rules as
-egglog holds them (their declarations), so no rule escapes its proof (docs/design/algebra.md §6.9):
-
-- each identity of a token's algebra (`linear_scan.Token`) holds exactly over the reals at every
-  instantiation of its variables over the shapes the language's values take (a scalar, a vector along the
-  keys or the values, a column, a row, a matrix): where both sides are values (`linear_scan.value_of`'s),
-  of one shape and equal;
-- each identity of a chunk's algebra (`linear_scan.Chunk`: `wy`, `dual`, a solve's two forms and its
-  linearity) holds exactly over the reals on a chunk of symbolic tokens and decays, scalar and per key, a
-  decay a positive symbol, each span's the product of its tokens'.
-
+"""The rules of a recurrence's derivation (`dew.algebra.linear_scan`) proven sound from their egglog
+declarations (docs/design/algebra.md §6.9): each token identity exactly over the reals at every
+instantiation over the language's shapes, and each chunk identity over a chunk of symbolic tokens and decays.
 That each declared update's affine form computes its token scan is held by tests/test_algebra_scan.py."""
 
 import functools
@@ -160,11 +152,9 @@ def test_every_token_identity_holds_over_the_reals(index, rule):
 
 def _chunk_values(per_key: bool, values_read: bool = False, across: bool = False,
                   before: bool = False, erased: bool = False) -> dict:
-    """A symbolic chunk: its tokens, its entering state, and its decays (`scan._Decays`), each token's a
-    positive symbol (a key's own where `per_key`) and each span's the product of its tokens'; its reader and
-    free readout along the values and the keys where `values_read`; where `across`, its decays along the
-    values too, each token's a positive symbol a value's (`linear_scan.Chunk.across`); where `erased`, its
-    corrections along a vector of their own (`A`, `linear_scan.Parts.erase`)."""
+    """A symbolic chunk: tokens, entering state and decays (positive symbols, a key's own where `per_key`,
+    along the values too where `across`), its reader along the values where `values_read`, and corrections
+    along their own vector where `erased`."""
     keys = KEYS if per_key else 1
     read, out = (VALUES, KEYS) if values_read else (KEYS, VALUES)
     tokens = {name: _symbols(name, (TOKENS, KEYS)) for name in ("B", "C", *("A" * erased))}
@@ -300,11 +290,9 @@ CHUNK_FORMS = [(corrects, per_key, values_read, across, before, erased) for corr
                for before in (False, True) for erased in (False, True)
                if not (across and (corrects or values_read)) and not (before and not corrects)
                and not (erased and (not before or values_read))]
-"""Each form the identities take: tokens correcting the state or not, a decay a scalar's or each key's, a
-readout along the keys or the values, a decay along the values too (two-sided GLA's), which no form takes
-beside corrections or a readout along the values, corrections reading the state a token enters (`before`),
-and those along a vector of their own (`erased`, RWKV7's), which no form takes beside a readout along the
-values."""
+"""Each form the identities take: corrections or none, a scalar's or each key's decay, a readout along the
+keys or the values, a decay along the values too, corrections reading the entering state, and corrections
+along their own vector."""
 
 FORM_IDS = [f"{'wy' if corrects else 'plain'}-{'per_key' if per_key else 'scalar'}"
             f"{'-values' if values_read else ''}{'-across' if across else ''}{'-before' if before else ''}"
@@ -322,9 +310,8 @@ def _form_identities(corrects: bool, per_key: bool, values_read: bool, across: b
 @pytest.mark.parametrize(("corrects", "per_key", "values_read", "across", "before", "erased"), CHUNK_FORMS,
                          ids=FORM_IDS)
 def test_every_chunk_identity_holds_over_the_reals(corrects, per_key, values_read, across, before, erased):
-    """Each identity the engine saturates for a form (`linear_scan._identities`) has its two sides equal
-    exactly over a symbolic chunk of three tokens, its decays a scalar's or each key's, along the values too
-    where `across`, its readout along the state's keys or its values: every entry of each side's value."""
+    """Each identity the engine saturates for a form has its two sides equal exactly over a symbolic chunk of
+    three tokens."""
     chunk = _chunk_values(per_key, values_read, across, before, erased)
     bound = {name: _symbols(name, shape) for name, shape in VARIABLES.items()}
     bound["lower"] = np.tril(_symbols("lower", (TOKENS, TOKENS)), -1)
@@ -338,12 +325,8 @@ def test_every_chunk_identity_holds_over_the_reals(corrects, per_key, values_rea
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_the_templates_doubling_is_the_systems_inverse(size):
-    """The inverse by doubling as the template runs it (`recurrence_algebra.doubled`, which `scan._lowered`
-    and every recurrence mainloop take), its program traced and evaluated over the reals
-    (`algebra_laws.evaluate`): of a strictly lower `a` whose every entry is its own symbol, `(I - a)^-1`
-    exactly, its every level's join among them (sizes 2, 4 and 8: levels of two-, four- and eight-wide
-    blocks). With `test_a_doublings_join_is_the_block_inverse_at_every_size`, the doubling is the inverse at
-    every chunk size: each level joins blocks by the one identity."""
+    """The template's inverse by doubling (`recurrence_algebra.doubled`), evaluated over the reals, is exactly
+    `(I - a)^-1` of a symbolic strictly lower `a` at sizes 2, 4 and 8, every level's join among them."""
     import jax
     import jax.numpy as jnp
     from algebra_laws import evaluate
@@ -366,10 +349,8 @@ def test_the_templates_doubling_is_the_systems_inverse(size):
 
 
 class _Rows(list):
-    """A chunk's per-token value blockwise (`_blocked`): each block's rows, a SymPy matrix expression; `token`
-    the raw token it is (None for a computed one), `read` the raw token whose rows read the state `h`
-    (`Q h`), and `inner` whether each block's value is the part a token's decay to it scales elementwise
-    (`E_b (.) inner`, a readout along the values)."""
+    """A chunk's per-token value blockwise: each block's rows, the raw token it is, the token whose rows read the
+    state, and whether each block's value is the part a token's decay scales elementwise."""
 
     def __init__(self, blocks, token=None, read=None, inner=False):
         super().__init__(blocks)
@@ -381,14 +362,9 @@ class _Out(tuple):
 
 
 def _blocked(expr, chunk: dict, bound: dict):
-    """A chunk identity's right side over a chunk of one block or two (`chunk["sizes"]`, symbolic), each
-    operand a matrix symbol of its block (`_operand`), every decay relative to its block's start: a token's
-    rows decayed forward to it from its block's start `F(X)_b` (`X (.) e^{G'}`) or back `K(X)_b`
-    (`X (.) e^{-G'}`), a block's own masked pairs `G(L, R)_b` and spread `Sp_b`, each block's whole decay
-    `W_b`, and the second block's rows of a two-block chunk led by the first's whole decay (`e^{G_t} =
-    e^{G'_t} W_1`): each constructor's meaning (`linear_scan.Chunk`, `_BLOCKWISE`) at symbolic sizes, a pair
-    of rows across the split decayed through it (`F(L)_2 W_1 K(R)_1^T`). A plain loop over computed values
-    (the WY form's) is the declared dual form over them."""
+    """A chunk identity's right side over one block or two of symbolic sizes, each operand a matrix symbol of its
+    block and every decay relative to its block's start (`_BLOCKWISE`); a pair across the split decayed through
+    it."""
     expr = _inner(expr)
     if isinstance(expr, decl.UnboundVarDecl):
         return bound[expr.name]
@@ -423,15 +399,9 @@ class _Across(str):
 
 
 def _decayed_to(chunk: dict, rows: _Rows, part: str):
-    """`rows` decayed to each token (`times` a chunk's `entering` decay): a read along the values elementwise
-    after it (the second block's by the first's whole, `E_2 (.) X = E'_2 (.) (X W_1)`, a diagonal's
-    columns); a read along the keys of a scalar's decay, which commutes with it (`(X h) e^{G} = (X e^{G})
-    h`); a token's rows forward from its block's start, the second block's led by the first's whole. Along
-    the values (`_Across`), its reads elementwise after its `entering` decay as a read along the values' are
-    (the second block's led by the first's whole `V_1`), or a write's rows decayed `to_last`: back to its
-    block's start (`KV_b`, linear in them), then through every whole from its block on. A token back
-    (`entering_before`: through the token before each, `E(X)_b`) as `entering`'s, the second block's first
-    row its lead alone."""
+    """`rows` decayed to each token (`times` the chunk's `entering` decay): along the values elementwise, along
+    the keys as a scalar's commuting decay, forward from the block's start, or a write's rows decayed
+    `to_last`; the second block's led by the first's whole."""
     if isinstance(part, _Across):
         return _across(chunk, rows, part)
     if part not in ("entering", "entering_before"):
@@ -460,10 +430,8 @@ def _across(chunk: dict, rows: _Rows, part: str) -> _Rows:
 
 
 def _weighed(chunk: dict, scores: dict, given: _Rows, between):
-    """Each token's earlier writes read by `scores`, their values decayed to it along them, the part before
-    each token's own decay along the values (`inner`): each block's own (`Wd_b`, linear in its writes), the
-    second block's with the first's writes decayed back to its start along the values (`KV_1`) read through
-    the split and led by its whole (`V_1`)."""
+    """Each token's earlier writes read by `scores`, decayed along the values, the second block's reading the
+    first's through the split."""
     del between
     sizes, v, blocks = chunk["sizes"], chunk["v"], chunk["blocks"]
     own = [_linear(f"Wd_{b}", given[i], sizes[b], v) for i, b in enumerate(blocks)]
@@ -487,9 +455,7 @@ def _product(chunk: dict, left, right):
 
 
 def _gram(chunk: dict, left: _Rows, right: _Rows, strict, between):
-    """Each block's own masked pairs, and the pairs across the split decayed through it: the row's decay
-    from its block's start through it (`F`), or through the token before where its pairs' decays are a token
-    back (`between_before`, `E`), the key's back to its own block's start (`K`)."""
+    """Each block's own masked pairs and the pairs across the split decayed through it."""
     sizes, k, blocks = chunk["sizes"], chunk["k"], chunk["blocks"]
     back = between == "between_before"
     pairs = f"G{left.token}{right.token}{strict}{'b' if back else ''}"
@@ -513,9 +479,7 @@ def _spread(chunk: dict, readers: _Rows, given: _Rows, keys: _Rows, between):
 
 
 def _linear(name: str, given, rows, columns):
-    """An operator linear in `given` (a block's own spread over it), applied term by term to `given` expanded,
-    each term's scalar factor out: one symbol a term, so equal values however they were formed apply
-    alike."""
+    """An operator linear in `given`, applied term by term to `given` expanded."""
     expanded = _diagonal(sympy.expand(given))
     total = sympy.ZeroMatrix(rows, columns)
     for term in expanded.args if isinstance(expanded, sympy.MatAdd) else (expanded,):
@@ -629,14 +593,9 @@ def _in_turn(first, second):
 def test_every_chunk_identitys_right_side_composes_over_two_blocks_of_any_sizes(corrects, per_key,
                                                                                  values_read, across, before,
                                                                                  erased):
-    """Each chunk identity's right side as declared (`linear_scan._identities`: the dual form, and where
-    tokens correct the state the WY form), evaluated blockwise at symbolic sizes (`_blocked`), over a chunk
-    of `m + n` tokens equals its first `m` tokens' followed by its last `n` tokens' from the state the
-    first leave: outputs and state. The loop its left side states composes so by its definition, so with
-    the identity at one token (`test_every_chunk_identity_holds_over_the_reals`, at three, holds it at one:
-    each output reads its own and earlier tokens alone), every declared identity holds at every chunk size:
-    the induction docs/design/algebra.md §6.9 states. A term the declaration added that vanishes at three
-    tokens (a power of a strictly lower system) breaks its composition here."""
+    """Each chunk identity's right side, evaluated blockwise at symbolic sizes, over `m + n` tokens equals its
+    first `m` tokens' followed by its last `n`'s: with the identity at one token, every declared identity holds
+    at every chunk size (the induction of docs/design/algebra.md §6.9)."""
     identities = _form_identities(corrects, per_key, values_read, across, before, erased)
     composed = [rule for rule in identities if _name(_inner(rule.lhs)) in ("plain", "loop")]
     assert len(composed) == 1 + corrects
