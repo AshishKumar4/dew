@@ -32,6 +32,44 @@ def split_extra(extra: Sequence, output_kinds: tuple[Kind, ...]) -> tuple[tuple,
     return tuple(extra[:n_init]), tuple(extra[n_init:])
 
 
+def result_shapes(padded, stacked, queries: int, width: int, out_dtype, out_heads: int | None):
+    """Both backends write either ungrouped heads or packed rows and their two statistics."""
+    batch, _, _, heads, _ = padded.shape
+    if out_dtype is not None:
+        assert out_heads is not None
+        return (jax.ShapeDtypeStruct((batch, queries // (out_heads // heads), out_heads, width), out_dtype),)
+    rows = (batch, queries, heads)
+    stat = jax.ShapeDtypeStruct(rows, stacked.dtype)
+    return jax.ShapeDtypeStruct((*rows, width), padded.dtype), stat, stat
+
+
+def merge_chunks(units, slices, chunk, read, initial, *, massless: bool, layout=None, tile_block=1):
+    """Feed stats and value passes the same valid slots, including any initial state after the last slice."""
+    count = slices + int(initial is not None)
+
+    def load(index, *, stats=False):
+        step = (jnp.int32(index) if layout is not None and isinstance(index, int)
+                else mosaic.step_index(index))
+        start = step * chunk
+        slots = start + lax.broadcasted_iota(jnp.int32, (chunk, tile_block), 0)
+        valid = slots < count
+        if layout is not None:
+            valid = plgpu.layout_cast(valid, layout)
+        out, maximum, total = read(start, stats)
+        if initial is not None:
+            select = (slots if layout is None else plgpu.layout_cast(slots, layout)) == slices
+            maximum = jnp.where(select, initial.m, maximum)
+            total = jnp.where(select, initial.total, total)
+            if not stats:
+                out = jnp.where(select[..., None] if layout is None else select, initial.acc, out)
+        return (maximum, total, valid) if stats else (out, maximum, total, valid)
+
+    state = algebra.finished_merged_chunked(
+        units, load, -(-count // chunk), load_stats=functools.partial(load, stats=True),
+        rare=after_walk.rare)
+    return algebra.merged_massless(state) if massless else state
+
+
 @functools.lru_cache(maxsize=64)
 def _tile_layouts(tile_block: int):
     """2D slice-by-channel layout (`tile_block >= 64` a power of two: zero SMEM and zero warp shuffles along
@@ -444,15 +482,7 @@ def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: i
     tile_layout, tile_1d = _tile_layouts(tile_block)
     scalar = plgpu.Layout.WG_SPLAT(())
     rows = (batch, queries, heads)
-    if out_dtype is not None:
-        assert out_heads is not None
-        group = out_heads // heads
-        tokens = queries // group
-        out_shape: tuple[jax.ShapeDtypeStruct, ...] = (
-            jax.ShapeDtypeStruct((batch, tokens, out_heads, width), out_dtype),)
-    else:
-        out_shape = (jax.ShapeDtypeStruct((*rows, width), padded.dtype),
-                     jax.ShapeDtypeStruct(rows, stacked.dtype), jax.ShapeDtypeStruct(rows, stacked.dtype))
+    out_shape = result_shapes(padded, stacked, queries, width, out_dtype, out_heads)
     chunk_body = _load_chunk_body(
         chunk, block, tile_block, slices, min(width, read_width),
         (tuple(padded.shape), jnp.dtype(padded.dtype).name),
@@ -482,49 +512,19 @@ def launch(padded, stacked, *extra, units: windows.Units, queries: int, width: i
         chunk_types = (
             plgpu.ShapeDtypeStruct((chunk, tile_block), padded_ref.dtype, layout=tile_layout),
             *(plgpu.ShapeDtypeStruct((chunk, tile_block), stacked_ref.dtype, layout=tile_layout),) * 2)
-        stats_types = chunk_types[1:]
 
-        def _with_initial(start, maximum, total, out=None):
-            if init_state is None:
-                return (maximum, total) if out is None else (out, maximum, total)
-            slice_pos = plgpu.layout_cast(
-                start + jax.lax.broadcasted_iota(jnp.int32, (chunk, tile_block), 0), tile_layout)
-            is_init = slice_pos == slices
-            maximum = jnp.where(is_init, init_state.m, maximum)
-            total = jnp.where(is_init, init_state.total, total)
-            return (maximum, total) if out is None else (jnp.where(is_init, init_state.acc, out),
-                                                         maximum, total)
-
-        def read_stats(start):
-            maximum, total = plgpu.inline_mgpu(
-                arg_types=(mosaic.READ, *(scalar,) * 4), return_type=stats_types,
-            )(stats_body)(stacked_ref, b, q, h, start)
-            return _with_initial(start, maximum, total)
-
-        def read(start):
-            out, maximum, total = plgpu.inline_mgpu(
+        def read(start, stats):
+            if stats:
+                maximum, total = plgpu.inline_mgpu(
+                    arg_types=(mosaic.READ, *(scalar,) * 4), return_type=chunk_types[1:],
+                )(stats_body)(stacked_ref, b, q, h, start)
+                return None, maximum, total
+            return plgpu.inline_mgpu(
                 arg_types=(mosaic.READ, mosaic.READ, *(scalar,) * 5), return_type=chunk_types,
             )(chunk_body)(padded_ref, stacked_ref, b, q, h, start, c_start)
-            return _with_initial(start, maximum, total, out)
 
-        def _valid_at(start):
-            return plgpu.layout_cast(
-                start + jax.lax.broadcasted_iota(jnp.int32, (chunk, tile_block), 0) < total_slices,
-                tile_layout)
-
-        def _loader(reader):
-            def _load(c):
-                step = jnp.int32(c) if isinstance(c, int) else mosaic.step_index(c)
-                start = step * chunk
-                return (*reader(start), _valid_at(start))
-
-            return _load
-
-        state = algebra.finished_merged_chunked(
-            units, _loader(read), -(-total_slices // chunk), load_stats=_loader(read_stats),
-            rare=after_walk.rare)
-        if massless:
-            state = algebra.merged_massless(state)
+        state = merge_chunks(units, slices, chunk, read, init_state, massless=massless,
+                             layout=tile_layout, tile_block=tile_block)
         _store_merged(state, out_refs, param_refs, b, q, h, c_block, c_start, out_dtype=out_dtype,
                       out_heads=out_heads, heads=heads, output_mod=output_mod, output_kinds=output_kinds,
                       block=block, tile_block=tile_block, width=width, rows=rows,
