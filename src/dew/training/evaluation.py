@@ -248,51 +248,20 @@ class Evaluation:
             training: Mapping[str, jax.Array] | None = None, warm: bool = False,
             updates: int | jax.Array | None = None,
             scored_to: str | os.PathLike[str] | None = None) -> Evaluation:
-        """Evaluate `variables` on the batches every process can read, without an optimizer or a tracker.
+        """Evaluate the split, including real rows from every process. Ranks with fewer batches
+        continue with masked copies until the longest share finishes. Metrics see only real rows.
+        Scores reach every process, previews stay on rank zero.
 
-        Every process calls this with the same objective, metrics and numerical
-        settings. `batches` is called with this process's share of the split
-        (`DataPartition.of(mesh)`) and returns a fresh iterator, which this call
-        opens and closes; you can pass `Loader.val` directly, or a chain
-        (`Dataset`), which compiles here with the objective's own evaluation
-        stages and reads in its own batches (`dew.data.compile.held`). Every batch holds
-        `VALID_ROWS` (all True when the reader marked none), and the objective's loss
-        and the metrics count only the real rows. A process whose share runs out
-        before the others' scores a copy of its last batch in which every row is a
-        repeat, so every process scores the same number of batches and the pass
-        reads every record of every share. With no `metrics`, no `loss` and no
-        preview, no iterator is opened and the objective does no work, and a preview
-        alone reads at most the first batch. Only process 0's `preview` flag counts,
-        and the preview is made once per call.
+        Pass a reader or a Dataset. Training scores are included in the event for ranking.
+        The evaluation key folds in the attempted step. The schedule and committed update
+        counts each default to that step when omitted. A preview uses a different folded key.
 
-        `variables` is the complete Flax variables tree. `averaged`, when given, is
-        the complete set of averaged weights the objective sees as `Step.ema`, not an
-        optimizer state; to evaluate those weights directly, pass `state.averaged` as
-        `variables`. `step` keys the evaluation's RNG and labels the result.
-        `schedule_step` is the step the objective's schedules read, and defaults to
-        `step`. When training attempts were rejected, pass the number of accepted
-        microbatches (`TrainState.microstep`, as `fit` does) so the schedule follows
-        only the work training accepted. `updates` is the updates training
-        committed (`Step.updates`), and defaults to the schedule's step.
-        `warm` scores at most `WARM_BATCHES` batches and finalizes no score, so
-        the evaluation holds none: a pass over them runs every program a longer
-        pass does, the loss's reduction included, which a run compiles this way
-        before its first step (`Trainer.fit`), and no score of a part of the
-        split is checked or read.
+        An explicit warm pass scores at most two batches and publishes nothing. Training can
+        instead prepare the scoring programs over admitted shapes. With scored_to, rank zero
+        writes the real rows' artifacts to <split>-<batch>.npz for offline scoring.
 
-        `scored_to`, a directory, takes every batch's scoring artifacts, process 0 writing each batch's
-        real rows (a decision run's `Decisions`) as `<scored_to>/<split>-<batch>.npz`
-        (`dew.training.tracker.write_artifact`), so a pass's metrics pool exactly offline, across
-        batches and splits; a warming pass writes none. Process 0's `scored_to` is the pool's: every
-        process scores the batches it writes, whatever it was given.
-
-        The scores are broadcast to every process. Previews stay on process 0, and
-        there is at most one objective preview, however long the validation split
-        is. Reporting the result is up to the caller. In a process pool, the callers
-        must agree on whether reporting failed before they enter their next
-        collective, and a device failure in flight still requires ending the
-        distributed runtime.
-        """
+        The caller reports the result. A pool must agree on any failure before the next
+        collective. An in-flight device failure requires ending the distributed runtime."""
         from dew.data.compile import held
         from dew.nn.inputs import request_key
         key = request_key(key)
@@ -553,23 +522,9 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                  score_key: jax.Array, preview_key: jax.Array, loss: bool = False,
                  warm: bool = False, written: Path | None = None, kept: bool = False, alike: bool = False
                  ) -> tuple[dict[str, float], tuple[Artifact, ...], int, int, float | None]:
-    """Score every record of a validation split, or its first `WARM_BATCHES`
-    batches unfinalized where `warm`.
-
-    Returns the finalized scores, root's previews, and what every rank agrees
-    on: the batches scored, the real records they held, and the share of the
-    tokens they computed their loss scored (`Evaluation.real_token_share`).
-
-    Every rank walks these phases in the same order. The pass ends when no
-    rank has a batch left; until then a rank that has drained scores a copy
-    of its last batch whose rows are all repeats (`_covered`), so it meets
-    its peers at every collective. Where the pool keeps the pass's decisions
-    (`kept`, root's ask), every rank scores each batch and root writes it
-    to `written`. Where the objective reports each pass of a looped model
-    (`PassReports`), every metric and the loss score each pass too, under
-    `<split>/pass_<k>/`. A pool's processes compile each batch signature's programs alike, at the
-    signature's first batch on the pass's own stream, before any runs one (`alike`, `_compiled_alike`).
-    """
+    """Walk local batches under rank agreement. Count each data share once, and merge per-pass
+    metrics and real artifacts on rank zero. A warmed pass builds its loss reductions without
+    finalizing scores. A pooled pass compiles each new signature before first dispatch."""
     summaries = _Accumulators()
     loss_sums = _LossSums()
     # Each pass's metrics and loss where the objective reports its passes, as many as its first report holds.
@@ -722,14 +677,10 @@ def _metrics_read(metrics: Sequence[Metric], batch: Batch, split: str) -> None:
 
 
 def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes, mesh: Mesh,
-                split: str, metrics: Sequence[Metric] = ()) -> None:
-    """Read a validation split's first batch and check it against what the objective declares
-    (`_admitted`) and the fields its `metrics` read (`_metrics_read`), before a run that scores the split
-    only past its first step trains on: a split of undeclared inputs, or of no captions a metric compares,
-    is refused before an update, not after training. Its later batches are checked as they are scored. A
-    split scored by its episodes (`Episodes`) reads none."""
-    if episodic(batches) or (objective.inputs is None and not _named_fields(metrics)):
-        return
+                split: str, metrics: Sequence[Metric] = (), *, warming: bool = False) -> Batch | None:
+    """Admit a suite's first batch, keeping its placed device shapes where it will warm."""
+    if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
+        return None
     source = iterator = None
     try:
         def open_source() -> None:
@@ -745,6 +696,9 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
             _, _, batch = _covered(mesh, held, None, 0, objective.inputs)
             _admitted(objective, batch, set())
             _metrics_read(metrics, batch, split)
+            if warming:
+                return jax.tree.map(shapes_of, split_fields(batch)[0])
+        return None
     finally:
         _close_source(iterator if iterator is not None else source)
 
@@ -757,7 +711,7 @@ then a later one, which the accumulators pool into it."""
 def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batches: Split | Dataset | None,
                  mesh: Mesh, *, key: jax.Array, schedule: jax.Array,
                  averaged: Variables | None, metrics: Sequence[Metric], loss: bool,
-                 kept: bool = False) -> None:
+                 kept: bool = False, admitted: Batch | None = None) -> None:
     """Collect the scoring and reduction programs over the first batches, matching the live warm pass.
     Episodic and host-read objectives run only when their inputs are available."""
     context = _context(key, 0, schedule, schedule, averaged)
@@ -768,52 +722,50 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     if isinstance(batches, Dataset):
         from dew.data.compile import held
         batches = held(batches, objective=objective.data())
-    score_key = _folded(context.key, _SCORE)
-    sums = _LossSums()
-    iterator = iter(batches(DataPartition.of(mesh)))
+    iterator = (iter(batches(DataPartition.of(mesh))) if admitted is None
+                else itertools.repeat(admitted, WARM_BATCHES))
     try:
-        for index, batch in zip(range(WARM_BATCHES), iterator, strict=False):
-            with jax.set_mesh(mesh):
-                statistics, _ = _dispatched(objective, variables, placed_abstract(mesh, _validated(batch)),
-                                            context, index, loss=loss, evaluate=evaluating,
-                                            score_key=score_key)
-                sums.add(statistics)
-        sums.reduction(objective, mesh)
+        laid = (placed_abstract(mesh, _validated(batch)) if admitted is None else batch
+                for batch in itertools.islice(iterator, WARM_BATCHES))
+        _compile_scores(objective, variables, laid, context, mesh, loss, evaluating,
+                        _folded(context.key, _SCORE))
     finally:
         _close_source(iterator)
+
+
+def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate, key, *, reduce=True):
+    """Build one report for each shape, including addition and reduction of per-pass statistics."""
+    totals, passes = _LossSums(), []
+    with jax.set_mesh(mesh):
+        for index, batch in enumerate(batches):
+            _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
+                          score_key=key, loss_sums=totals, passes=passes)
+        if reduce:
+            for sums in (totals, *(held for _, held in passes)):
+                sums.reduction(objective, mesh)
+
+
+@contextlib.contextmanager
+def _admitting(mesh: Mesh, phase: str) -> Iterator[None]:
+    """Admit each collected executable on every rank before running a collective."""
+    from dew.communicators import admit_pool_program
+
+    with collecting() as programs:
+        yield
+    if jax.process_count() > 1:
+        def admit():
+            for executable in programs.live.values():
+                admit_pool_program(executable, mesh)
+        agreed(phase, admit)
 
 
 def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
                     index: int, mesh: Mesh, *, split: str, loss: bool, evaluate: bool, score_key: jax.Array,
                     reduced: bool) -> None:
-    """The programs scoring `batch` runs, the first of its signature on a pool's pass, compiled on every
-    process running nothing (`dew.nn.kernels.options.collecting`), and at the pass's first signature the loss
-    sums' reduction, one agreement closing them before any process runs one: each process compiles its own,
-    and the first done would otherwise start a program a peer still compiles, its devices' first collectives
-    waiting in XLA's thunk initialization until its deadline ends the process (a two-node run's final
-    evaluation: 2 of 8 of rank 0's devices initialized in 30 s, row 16125), at a pass's first batch as at a
-    later larger one (a native reader's). Its batch is the pass's own, covered and placed as it scores it, so
-    each process compiles what every other runs. A preview's generation, which reads its tokens on the host
-    as it decodes, and a scoring by an objective's own `evaluate`, compile where they run."""
-    from dew.communicators import admit_pool_program
-
-    with collecting() as programs:
-        loss_sums: _LossSums = _LossSums()
-        passes: list[tuple[_Accumulators, _LossSums]] = []
-        with jax.set_mesh(mesh):
-            # Twice at the pass's first signature: the second adds to the first's sums (`_summed`), as a
-            # pass's second batch does.
-            for _ in range(2 if reduced else 1):
-                _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
-                              score_key=score_key, loss_sums=loss_sums, passes=passes)
-        def admit() -> None:
-            if reduced:
-                for sums in (loss_sums, *(held for _, held in passes)):
-                    sums.reduction(objective, mesh)
-            for executable in programs.live.values():
-                admit_pool_program(executable, mesh)
-
-        agreed(f"{split} evaluation's programs compiled at batch {index}", admit)
+    """At the first batch, repeat the signature to compile both branches of accumulation."""
+    with _admitting(mesh, f"{split} evaluation's programs compiled at batch {index}"):
+        _compile_scores(objective, variables, [batch] * (2 if reduced else 1), context, mesh,
+                        loss, evaluate, score_key, reduce=reduced)
 
 
 def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
@@ -838,15 +790,8 @@ def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
 
 def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int, inputs: InputSpec | None
              ) -> tuple[Batch, Batch, Batch]:
-    """The batch this rank scores at `index`, the one it keeps to cover the
-    next, and the first placed on the mesh, under one agreement.
-
-    Its own batch carries `VALID_ROWS`, every row real where the reader
-    marked none, and is refused on the host before it is placed where its token ids fall outside its
-    model's table (`InputSpec.bounded`, as each training batch is), inside the agreement, so every
-    process refuses with the one that holds the id. A rank whose share has run out while a peer's has
-    not scores a copy of its last batch with every row a repeat.
-    """
+    """Check token bounds before placement. Cover a drained rank with a copy marked as all
+    repeats, and agree any error before scoring it."""
     def cover() -> tuple[Batch, Batch, Batch]:
         if batch is not None:
             if inputs is not None:
@@ -949,18 +894,8 @@ def _pass_reports(produced) -> tuple[tuple[Ratio | Weighted | None, Artifacts], 
 def _merged(produced, batch: Batch, held: Batch, index: int, *, mesh: Mesh, metrics: Sequence[Metric],
             summaries: _Accumulators, root: bool, written: Path | None = None,
             passes: Sequence[_Accumulators] = ()):
-    """Merge one batch into every metric's accumulator on root, and each pass's artifacts into that pass's
-    (`passes`, where the objective reports them, `PassReports`), returning what the objective produced
-    about its model's output, hosted.
-
-    The artifacts come home, and so does the batch the metrics read: on one
-    process that is the host batch it was placed from, as the devices hold
-    it, so nothing copies back; a batch spread over processes comes home
-    with the artifacts, its host fields from every share (`_shares_host`).
-    One agreement covers every metric, so a failure on root stops its peers
-    there. Where `written` names a place, root writes each of the batch's scoring artifacts there,
-    `<written>-<batch>`, its real rows alone (`write_artifact`).
-    """
+    """Gather real scores and metric fields on rank zero, optionally persist the artifacts,
+    then add this batch to the overall totals and each pass's own totals."""
     if all(leaf.is_fully_addressable for leaf in jax.tree.leaves(batch) if isinstance(leaf, jax.Array)):
         produced = collective_host(produced, phase=f"scoring batch {index}")
         device, host = split_fields(held)
@@ -1125,12 +1060,8 @@ def schedule_step(state: TrainState, accumulation: int) -> np.ndarray:
 
 @dataclass(frozen=True)
 class Evaluator[L, E]:
-    """A run's evaluations of its suites (`FitPlan.suites`) between its steps and at its end: what each
-    scores, the rules it traces under, and the reports it writes. It holds what a run states once: its
-    objective, its layout and meshes (`mesh` the devices', `state_mesh` where a CPU-owned run keeps its
-    state), the microbatches a pipelined step feeds, the steps a window pools (`accumulation`), where it
-    reports (`display`, `tracker`), and whether the run ranks its checkpoints (`ranks`); a state, its
-    placement and the links its step traced with (`Link`) are each call's."""
+    """The run's suite selection, placement and scoring context. Each call supplies the
+    current state and links so a replan warms and scores with the new settings."""
 
     objective: Objective[L, E]
     layout: Layout
@@ -1142,54 +1073,64 @@ class Evaluator[L, E]:
     tracker: Tracker | None
     ranks: bool
 
-    def admitted(self, plan: FitPlan) -> None:
-        """Each suite's first batch read and checked against what the objective declares and the fields its
-        metrics read (`admit_split`), before the run's first step updates anything: a split it cannot score,
-        scored midway or at the end alone, is refused there, its programs compiled after (`warm`)."""
+    def admitted(self, plan: FitPlan) -> dict[str, Batch] | None:
+        """Validate each suite before training. Retain only the input shapes for compile-only warming."""
+        shapes = agreed_same("validation warmup", lambda: plan.evaluates_midway and self.preparable(plan))
+        scheduled = plan.midway_suites() if shapes else ()
+        batches = {}
         for split, suite in plan.suites.items():
-            admit_split(self.objective, suite.data, self.mesh, split, suite.metrics)
+            batch = admit_split(self.objective, suite.data, self.mesh, split, suite.metrics,
+                                warming=scheduled is None or split in scheduled)
+            if batch is not None:
+                batches[split] = batch
+        return batches if shapes else None
+
+    def preparable(self, plan: FitPlan) -> bool:
+        """A validation executable can be built over shapes when the objective never reads results
+        on the host. Previews, episodes and host-staged models warm with their usual scoring pass."""
+        return not self.layout.host and not plan.preview and all(
+            not episodic(suite.data) and self.objective._reports_by_program(
+                loss=loss, evaluate=bool(suite.metrics) or plan.scored_to is not None)
+            for _, suite, loss in self.scored(plan, plan.midway_suites()))
 
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-             links: Mapping[str, Link]) -> None:
-        """Compile the programs the run's evaluations run past a step's compile, where any runs between
-        steps (`FitPlan.evaluates_midway`): each suite one of them can score warms (`FitPlan.midway_suites`,
-        `Evaluation.run`'s `warm`), its preview included, and nothing is reported.
-
-        An evaluation's programs compile at their first call, which would otherwise be an
-        evaluation's inside the run, its seconds holding the compile (7.5 s at the first of 45
-        records), counted against the run's goodput. A new training shape can change the modules
-        the programs run (the fit ladder's rung), so each step compiled warms them again. The
-        training values a ranking reads ride on the first evaluation that reads them, whose gather
-        of them compiles there."""
-        if plan.evaluates_midway:
-            with region("evaluate"):
+             links: Mapping[str, Link], batches: Mapping[str, Batch] | None) -> None:
+        """Compile an admitted pass. A pool confirms every local program before any rank runs it."""
+        with region("evaluate"):
+            if batches is None:
                 self.evaluation(plan, state, shardings, links, {}, plan.midway_suites(), warm=True)
-            noted_outside(self.mesh, "the evaluations' programs warmed")
+            else:
+                with _admitting(self.mesh, "evaluation admission"):
+                    self.warmed_ahead(plan, state, shardings, links, batches=batches)
+        noted_outside(self.mesh, "the evaluations' programs warmed")
 
     def warmed_ahead(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-                     links: Mapping[str, Link]) -> None:
-        """The programs `warm` compiles, called over `state`, the run's first state as shapes placed by
-        `shardings`, where a run compiled ahead collects them (`dew.training.ahead.started`): each suite's
-        warming pass (`warmed_ahead`) where it evaluates midway, and its evaluations' own where those score
-        otherwise (writing what it scores, `scored_to`), the event alone where no suite is scored, over the
-        weights, averaged weights and key `evaluate` reads, under the rules it scores under (`scoring`): a
-        run that evaluates at its end alone runs those as well."""
+                     links: Mapping[str, Link], *, batches: Mapping[str, Batch] | None = None) -> None:
+        """Use the same program builder for an offline plan and a live run's abstract warm pass.
+        Live runs use their already admitted batches. An offline build opens its own validation reads."""
         if not plan.evaluates:
             return
         # A warming pass writes nothing; an evaluation writes what it scores where the run says where.
-        kinds = {*((False,) if plan.evaluates_midway else ()), plan.scored_to is not None}
+        kinds = {plan.scored_to is not None}
+        if batches is None and plan.evaluates_midway:
+            kinds.add(False)
         averaged = self.averaged(state, shardings)
         # The step the objective's schedules read, of the dtype `schedule_step` reads it in.
         counters = {name: np.ones(getattr(state, name).shape, getattr(state, name).dtype)
                     for name in ("microstep", "window_size")}
         schedule = shapes_of(jax.ShapeDtypeStruct((), schedule_step(replace(state, **counters),
                                                                     self.accumulation).dtype))
-        scored = self.scored(plan) or [(None, None, False)]
+        scored = self.scored(plan, None if batches is None else plan.midway_suites())
         with self.scoring(links):
-            for (_, suite, loss), kept in itertools.product(scored, sorted(kinds)):
-                warmed_ahead(self.objective, state.variables, None if suite is None else suite.data,
+            if not scored:
+                _context(state.key, 0, schedule, schedule, averaged)
+            for (name, suite, loss), kept in itertools.product(scored, sorted(kinds)):
+                if batches is not None and name not in batches:
+                    continue
+                warmed_ahead(self.objective, state.variables, suite.data,
                              self.mesh, key=state.key, schedule=schedule, averaged=averaged,
-                             metrics=() if suite is None else suite.metrics, loss=loss, kept=kept)
+                             metrics=suite.metrics, loss=loss, kept=kept,
+                             admitted=None if batches is None else batches[name])
 
     def scored(self, plan: FitPlan, names: Sequence[str] | None = None) -> list[tuple[str, EvalSuite, bool]]:
         """The suites in `names`, every suite when None, each by its split and whether an evaluation scores

@@ -537,16 +537,9 @@ class FitRun:
     """The stages that stream reads in and those of them a ramp's (`stages_of`), read as it opened, its
     first batch read or none: what the layout choice plans its first step over (`staged`)."""
     searched: Hashable | None = None
-    """What the run's first step was searched over before its state was placed
-    (`StepCompiler.planned_unplaced`: its batch's signature and the run's shape), its plan held or none
-    found: the start searches it again over nothing else (row 8959: a run whose layout choice found neither
-    the devices' plan nor the streamed step searched the devices' again in its start). A fit's own, so a
-    later fit of the trainer searches afresh."""
+    """The search signature already checked while placing this fit's initial state."""
     start_compiling: tuple[Start, Compiling | None] | None = None
-    """A fresh start's program compiling beside the run's planning of its first step, and the start it is
-    of (`Trainer._start_compiling`; None where its executable is held): begun by the layout choice as it
-    plans (`streaming.laid_start`), let go where it streams, taken as the start is placed
-    (`Trainer._compiled_fresh`)."""
+    """The in-flight initializer, transferred to placement or dropped if the run changes layout."""
     signatures: dict[Hashable, str] = dataclasses.field(default_factory=dict)
     """Each batch signature's digest the run compiled a step for (`dew.training.trainer.signature_digest`),
     computed as it compiled."""
@@ -562,11 +555,8 @@ class FitRun:
     (`PhasePasses.key`: its batch's placed signature, the pass count and device steps of the phase it was read
     in), which the prefetcher alone places (`placing`)."""
     compiled: CodeBounded[Hashable, tuple] = dataclasses.field(default_factory=CodeBounded[Hashable, tuple])
-    """The step compiled for each batch signature the run met, at each pass count its phases run
-    (`Trainer._compile_key`), with its measured FLOPs (`Trainer._compiled_for`), which its cooldown branches
-    step too: bounded by their device code as the compiler's executables are (`CodeBounded`), each charged
-    the most any process's code for it holds, so every process lets the same steps go and compiles a shape
-    it met again together; the step being run is held by its caller."""
+    """Compiled steps by signature, pass count and data phase. Charge the largest device program of each
+    rank so a pool evicts the same entry everywhere. The caller retains a step during dispatch."""
     programs: set[Hashable] = dataclasses.field(default_factory=set)
     """What each step it compiled runs beside its batch (`PhasePasses.program`: its pass count and device
     steps), which a step of a phase no step ran begins afresh by (`PhasePasses.begins`), whatever steps
@@ -576,11 +566,19 @@ class FitRun:
     (`dew.training.cooldown.Pending`): one its checkpoints kept unfinished, as the pool agreed it, or
     one due at its last step, which runs after the step's final save (`Trainer._wind_down`)."""
     warmed: JSON = None
-    """The rung the evaluations' programs were last warmed at (`StepCompiler.rung`, `Trainer._warmed`): a
-    step compiled at another shape or phase leaves them as they were unless it moved the run's objective."""
-    warming: bool = False
-    """Whether its first step's compile left the evaluations' programs to warm once that step's result has
-    come (`Trainer._warmed`), off the start's path."""
+    """The last rung whose scoring programs were prepared."""
+    validation_shapes: dict[str, Batch] | None = None
+
+    def wait_for_evaluation(self, interval: Interval | None = None) -> None:
+        warm = self.startup.warm
+        if warm.pending is None:
+            return
+        before = warm.waiting
+        warm.finish()
+        waited = warm.waiting - before
+        self.other += waited
+        if interval is not None:
+            interval.compiling += waited
 
     def open_window(self, profile: ProfileWindow | None, profiler: Profiler | None, seen: int,
                     compiled: bool) -> None:

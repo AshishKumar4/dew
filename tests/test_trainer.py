@@ -35,7 +35,6 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.base import Aux, Objective
 from dew.objectives.lm import LMObjective
 from dew.optim import Muon, OptimConfig
-from dew.state import TrainState
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 
 
@@ -57,10 +56,6 @@ def make_trainer(tmp_path=None, objective=None, optimizer=None, keep=3, advanced
         **kwargs,
     )
 
-
-# --------------------------------------------------------------------------
-# The loop
-# --------------------------------------------------------------------------
 
 class TokenRegression(Regression):
     counts_tokens = True
@@ -106,8 +101,19 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     from affine_run import FEATURES
 
     from dew.inputs import Field, InputSpec
+    from dew.training.evaluation import Evaluator
+    from dew.training.observe import Observe
 
     together, first_pass = Barrier(2, timeout=60), iter([True])
+    compile_step = Barrier(2, timeout=60)
+    original = Evaluator.warmed_ahead
+
+    def preparing(evaluator, plan, state, *args, **kwargs):
+        assert all(not isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(state))
+        compile_step.wait()
+        return original(evaluator, plan, state, *args, **kwargs)
+
+    monkeypatch.setattr(Evaluator, "warmed_ahead", preparing)
 
     def train():
         together.wait()
@@ -122,18 +128,23 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     tracker, objective = RecordingTracker(), Features()
     objective.inputs = InputSpec(Field("x", (FEATURES,)))
     trainer = make_trainer(objective=objective, tracker=tracker)
-    trainer.fit(dataset(train=train, val=validate), steps=3, log_every=1, eval_every=2)
+    trainer.fit(dataset(train=train, val=validate), steps=4, log_every=1, eval_every=3,
+                observe=Observe(2, lambda state: compile_step.wait() if int(state.step) == 2 else None))
     reports = [{name.removeprefix("startup/"): value for name, value in scalars.items()
                 if name.startswith("startup/")} for _, scalars in tracker.scalars]
     first = reports[0]
-    assert not any(reports[1:]) and first["start_overlapped"] == 1
+    assert not any(reports[1:-1]) and first["start_overlapped"] == 1
     assert first["admit_end_s"] <= first["dispatch_begin_s"]
-    assert first["dispatch_end_s"] <= first["wait_begin_s"] <= first["wait_end_s"] <= first["warm_begin_s"]
+    assert first["host_read_begin_s"] <= first["admit_end_s"] <= first["read_end_s"]
+    assert first["dispatch_end_s"] <= first["wait_begin_s"] <= first["wait_end_s"]
     assert first["compiled_seconds"] >= max(first["built_seconds"], first["loaded_seconds"])
     elapsed = sum(first[phase + "_seconds"] for phase in (
         "data", "start", "initialize", "read", "check", "compile", "place", "dispatch", "admit",
         "wait", "other"))
-    assert first["wait_end_s"] <= elapsed <= first["warm_begin_s"]
+    late = tracker.scalars[-1][1]
+    assert first["wait_end_s"] <= elapsed <= late["warm/begin_s"]
+    assert late["goodput/time_to_first_step_s"] == first["result_seconds"]
+    assert late["warm/end_s"] >= late["warm/begin_s"] and late["startup/warm_seconds"] > 0
     [record] = (tmp_path / "rungs").glob("*.json")
     saved = record.stat().st_mtime_ns
     quiet = RecordingTracker()
@@ -347,19 +358,6 @@ def a_conv_model_trains_to_the_bit_again_after_another_run_measured_kernels_into
         np.testing.assert_array_equal(first[name], again[name])
 
 
-def held_state(params, ema):
-    """A train state that holds `params` and `ema` and scalars beside them."""
-    count = jnp.zeros((), jnp.int32)
-    return TrainState(step=count, microstep=count, updates=count, variables=params,
-                      opt_state={"count": count}, ema=ema,
-                      key=jax.random.key_data(jax.random.key(0)), scale=None,
-                      window_size=jnp.ones((), jnp.int32), accumulation=None)
-
-
-# --------------------------------------------------------------------------
-# Local checkpoints
-# --------------------------------------------------------------------------
-
 def local_trainer(tmp_path, advanced=None, **kwargs):
     return Trainer(
         Regression(), optax.sgd(0.1), key=jax.random.key(0),
@@ -368,20 +366,6 @@ def local_trainer(tmp_path, advanced=None, **kwargs):
                                 local_directory=str(tmp_path / "local"), local_every=2),
         **kwargs)
 
-
-# --------------------------------------------------------------------------
-# Validation
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
-# Logging
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
-# Divergence
-# --------------------------------------------------------------------------
 
 class Targeted(Objective):
     """A scalar `p` at 0 and the squared error of each row's `target`, the mean over its rows."""
@@ -392,10 +376,6 @@ class Targeted(Objective):
     def loss(self, variables, batch, step):
         return jnp.square(batch["target"] - variables["params"]["p"]).mean(), Aux({})
 
-
-# --------------------------------------------------------------------------
-# The collections an objective writes back
-# --------------------------------------------------------------------------
 
 class Counted(Objective):
     """A `stats` collection the loss advances by one every step."""
@@ -514,44 +494,6 @@ def test_a_supplied_state_keeps_an_optimizer_record_that_is_a_mapping_of_its_own
     trainer = make_trainer(tmp_path, objective=Counted(), optimizer=recorded_momentum())
     state = trainer.fit(dataset(), steps=2, log_every=1, state=trainer.initial_state())
     assert int(state.step) == 2 and isinstance(state.opt_state, MomentumRecord)
-
-
-# --------------------------------------------------------------------------
-# The EMA over a subtree
-# --------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------
-# The custom step
-# --------------------------------------------------------------------------
-
-
-def alternating(gen, disc):
-    def make_step(objective, optimizer):
-        def step(state, batch):
-            trainable = state.variables["params"]
-
-            def player(name, optimizer, loss_of):
-                def turn(operand):
-                    # One player's step: its loss's gradient through its own optimizer, the other held.
-                    loss, grads = jax.value_and_grad(loss_of)(trainable, batch)
-                    updates, moved = optimizer.update(grads[name], state.opt_state[name], trainable[name])
-                    params = {**trainable, name: optax.apply_updates(trainable[name], updates)}
-                    return params, {**state.opt_state, name: moved}, loss
-                return turn
-
-            params, opt_state, loss = jax.lax.cond(
-                state.microstep % 2 == 0, player("gen", gen, objective.generator_loss),
-                player("disc", disc, objective.discriminator_loss), None)
-            new_state = state.replace(
-                microstep=state.microstep + 1,
-                updates=state.updates + 1,
-                opt_state=opt_state,
-                variables={**state.variables, "params": params},
-            )
-            return new_state, loss, Aux({"player": (state.microstep % 2).astype(jnp.float32)})
-        return step
-    return make_step
 
 
 def test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed():
