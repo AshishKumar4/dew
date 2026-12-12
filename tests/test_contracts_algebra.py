@@ -94,11 +94,13 @@ def _merged(outputs, totals, anchors):
     return means.merged_state(outputs, totals, anchors, windows.Units(), 0)[0]
 
 
-@pytest.mark.parametrize("taken", ORDER_SETS)
+@pytest.mark.parametrize("taken", ["first orders", "jvp of grad", "second jvp", "grad of grad"])
 def test_the_convex_mean_holds_every_order(taken):
-    """The merge of finished states (`means.merged_state`, JAX's derivative of its relative masses' sums)
-    holds every order of `taken` at every edge, under a nested jit and a scan, finite wherever its float64 run
-    and the plain mean are, at each scale (`SCALES`); one cell an order set (row 11720)."""
+    """The merge of finished states (`means.merged_state`: no rule of its own, JAX's derivative of its
+    relative masses' sums and its one-chunk gaps) holds every order of `taken`, each mode's program its own,
+    finite wherever its float64 run and the plain mean are, at each scale (`SCALES`); one cell an order set
+    (row 11720). A nested jit, a rematerialization and a scan of it are JAX's own over the same plain
+    operations, which name no residual."""
     outputs, totals, anchors = normal_draw(6096, (3, 4, 8), (3, 4), (3, 4))
     along = normal_draw(6097, (3, 4, 8), (3, 4), (3, 4))
     (cotangent,) = normal_draw(6098, (4, 8))

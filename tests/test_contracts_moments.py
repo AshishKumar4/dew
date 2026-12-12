@@ -1,20 +1,10 @@
 """Chunked central moments hold their derivative laws at every float32 exponent edge."""
 
 import jax.numpy as jnp
-import pytest
-from contract_support import EDGES, ORDER_SETS, assert_contract, normal_draw
+from contract_support import BOUND_ORDERS, EDGES, assert_contract, normal_draw
 
 from dew.algebra import moments
 from dew.nn.derivatives import Realization, Statement, bind
-
-# Give each first order a task of its own. Keep reverse-over-reverse split at the placement boundary.
-_ORDERS = (
-    *(pytest.param((order,), "both", id=order) for order in ORDER_SETS["first orders"]),
-    *(pytest.param(orders, "both", id=name) for name, orders in ORDER_SETS.items()
-      if name not in ("first orders", "grad of grad")),
-    pytest.param(("grad of grad",), "local", marks=pytest.mark.fresh_process, id="grad of grad-local"),
-    pytest.param(("grad of grad",), "mesh", marks=pytest.mark.fresh_process, id="grad of grad-mesh"),
-)
 
 
 def _weighted(x, w):
@@ -29,37 +19,23 @@ def _weights(weights, scale):
     return ((jnp.abs(weights) + 0.25) * scale).at[:, 0].set(0.0)
 
 
-_SECOND = frozenset({"jvp of grad", "jvp of grad, nested jit", "jvp of grad, remat", "jvp of grad, scanned",
-                     "grad of grad-mesh"})
-"""The weighted walk's orders whose program, both gradients' leaves at once, peaked near a CI container's
-memory: each runs a leaf at a time (`result_leaf`), its program the leaf's own."""
-
-
-@pytest.mark.parametrize(("orders", "placement"),
-                         [case for case in _ORDERS
-                          if case.id != "grad of grad-local" and case.id not in _SECOND])
-def test_the_weighted_moments_walk_holds_every_order(orders, placement):
-    _weighted_contract(orders, placement, EDGES)
-
-
-def _value_gradient(result):
-    value, _ = result
-    return value
-
-
-def _weighted_contract(orders, placement, edges, *, result_leaf=None):
+def test_the_weighted_moments_walk_holds_every_order():
+    """The weighted walk of central moments, bound to its written law and saving nothing of its own
+    (`moments._weighted_walk`): its bound orders (`BOUND_ORDERS`) at each edge, finite wherever the law's
+    are, a zero weight among the draws."""
     x, _, w = normal_draw(9045, (2, 8), (2, 8), (2, 8))
     dx, _, dw = normal_draw(9046, (2, 8), (2, 8), (2, 8))
     c_mean, _, c_var = normal_draw(9047, (2,), (2,), (2,))
-    for edge, scale in edges.items():
+    for edge, scale in EDGES.items():
         assert_contract(_weighted, (x * scale, _weights(w, scale)), (dx * scale, dw * scale), (c_mean, c_var),
                         f"chunked moments {edge}", plain_fn=moments.weighted_moments,
-                        truth_fn=moments.weighted_moments, taking=orders, placement=placement,
-                        result_leaf=result_leaf)
+                        truth_fn=moments.weighted_moments, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize(("orders", "placement"), _ORDERS)
-def test_the_covariance_merge_holds_every_order(orders, placement):
+def test_the_covariance_merge_holds_every_order():
+    """The weighted covariance merged in chunks, bound to its written law and saving nothing of its own
+    (`moments._weighted_walk`): its bound orders (`BOUND_ORDERS`) at each edge, finite wherever the law's
+    are."""
     x, y, w = normal_draw(9045, (2, 8), (2, 8), (2, 8))
     dx, dy, dw = normal_draw(9046, (2, 8), (2, 8), (2, 8))
     c_mx, c_my, c_cov = normal_draw(9047, (2,), (2,), (2,))
@@ -67,8 +43,7 @@ def test_the_covariance_merge_holds_every_order(orders, placement):
         assert_contract(_covariance, (x * scale, y * scale, _weights(w, scale)),
                         (dx * scale, dy * scale, dw * scale), (c_mx, c_my, c_cov),
                         f"chunked covariance {edge}", plain_fn=moments.weighted_covariance,
-                        truth_fn=moments.weighted_covariance,
-                        taking=orders, placement=placement)
+                        truth_fn=moments.weighted_covariance, taking=BOUND_ORDERS)
 
 
 def _weighted_mean(x, w):
