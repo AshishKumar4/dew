@@ -1263,7 +1263,7 @@ def blockwise_fp8_finished(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.A
                            interpret_on_cpu: bool = False) -> tuple[jax.Array, ...]:
     """`blockwise_fp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` (the
     template's epilogue, XLA's the same function of its sums: a next product's rows quantized from them,
-    `quantized.blockwise_fp8_epilogue`, row 8547), each stored as `out_forms` states (`Hooks.out_forms`: an
+    `quantized.QuantizedRows`, row 8547), each stored as `out_forms` states (`Hooks.out_forms`: an
     output broadcast across each block's columns stored one value a row a block, transposed, as a next
     blockwise product reads its rows' scales). `dense`: its one group covers every row (a padded chain's,
     `projections.chain`), which a transposed form's stores need (`quantized.forms_refusal`).
@@ -1476,13 +1476,30 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     return summed.astype(out_dtype)
 
 
+def mxfp8_finishes(lhs: MxFp8, matrices: MxFp8, *, epilogue: Hook, out_dtypes: tuple,
+                   out_forms: tuple | None = None, dense: bool = False) -> bool:
+    """Whether `mxfp8_finished` of these arguments runs its epilogue in the template: the call names it
+    (`generation.chosen(mxfp8='mosaic')`), or a receipt names the epilogue's cell at the run's generation
+    (`MXFP8.declared`). Elsewhere XLA's product and the epilogue after it run, a route no receipt timed, which
+    a caller with the product's measured route apart takes instead (`projections._mx_chain_value`)."""
+    from .templates.gemm import quantized
+
+    if generation.kernel_named(MXFP8.choice) == 'mosaic':
+        return True
+    finish, tiles = hook_sides.finished(epilogue)
+    dtypes = tuple(jnp.dtype(dtype) for dtype in out_dtypes)
+    cell = _epilogue_cell(MXFP8, lhs, matrices, dense=dense, epilogue=finish, sides=tiles, dtypes=dtypes,
+                          out_forms=quantized.forms_of(out_forms, dtypes) or None)
+    return cell is not None and (generation.device_generation(), cell) in MXFP8.declared
+
+
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
                    out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
                    decoded=jnp.float32) -> tuple[jax.Array, ...]:
     """`mxfp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` stored as
     `out_forms` states, as `blockwise_fp8_finished`'s: the template's epilogue on Blackwell's block-scaled
     tensor cores, XLA's the same function of its sums (a next product's rows quantized from them,
-    `quantized.mxfp8_epilogue`), its side tiles (`sides.finished`) taken after the sums. `dense` and
+    `quantized.QuantizedRows`), its side tiles (`sides.finished`) taken after the sums. `dense` and
     `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s."""
     finish, tiles = hook_sides.finished(epilogue)
     return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finish, sides=tiles,
@@ -1566,13 +1583,9 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
     # Its cell its extents and walk (`selection.Op`'s lookup); with an epilogue, its program's digest too,
     # read only where its generation declares an epilogue's cell of those extents: no other call traces it.
-    cell = _block_shape(lhs, matrices, gather, dense)
-    if epilogue is not None:
-        scope = generation.device_generation()
-        cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
-                                  dtypes=dtypes, out_forms=out_forms)
-                if any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == cell
-                       for where, kind in op.declared) else None)
+    cell = (_block_shape(lhs, matrices, gather, dense) if epilogue is None else
+            _epilogue_cell(op, lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                           dtypes=dtypes, out_forms=out_forms))
     case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
     if selection.select(op, case).kernel != 'mosaic':
         # XLA's product as the selector chose it: a protected span the algebra pass keeps whole, which would
@@ -1580,6 +1593,19 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return marked(Protected(), portable)(*operands)
     assert case.tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
+
+
+def _epilogue_cell(op: selection.Op, lhs, matrices, *, gather=None, dense: bool, epilogue: Callable,
+                   sides: tuple, dtypes: tuple, out_forms: tuple | None) -> BlockScaled | None:
+    """A block-scaled call's cell with its epilogue (`block_scaled_cell`), read only where the run's
+    generation declares an epilogue's cell of its extents and walk (`op.declared`): no other call traces its
+    program. None elsewhere, no receipt's cell."""
+    scope, plain = generation.device_generation(), _block_shape(lhs, matrices, gather, dense)
+    if not any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == plain
+               for where, kind in op.declared):
+        return None
+    return block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                             dtypes=dtypes, out_forms=out_forms)
 
 
 def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilogue: Callable | None = None,
@@ -1642,7 +1668,7 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     """`nvfp4_block_product`'s fp32 sums times both tensor scales (`twice_scaled`) through `epilogue`, its
     several outputs in `out_dtypes`: the template's epilogue on Blackwell's block-scaled tensor cores, its
     sums scaled there before any function of them, XLA's the same function of its sums (a next product's
-    rows quantized from them, `quantized.nvfp4_epilogue`, row 12721), each stored as `out_forms` states
+    rows quantized from them, `quantized.QuantizedRows`, row 12721), each stored as `out_forms` states
     (`Hooks.out_forms`: an output broadcast across each block's columns stored one value a row a block,
     transposed). The epilogue's side operands, its side tiles (`[rows, columns]` each, `sides.finished`), it
     takes after the sums; `epilogue_scalars`, fp32 scalars after them (a delayed recipe's next tensor scale,

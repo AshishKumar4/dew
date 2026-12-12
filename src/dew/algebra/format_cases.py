@@ -107,7 +107,7 @@ GEMM_PARTIAL_SCALE = declare(__name__, "gemm_partial_scale", ComponentForm(
 
 def _fp8_epilogue(acc):
     # Its codes cross a launch as their bytes (`quantized.encode_tile`), E4M3 past it, as the recipe reads.
-    rounded, codes, scales = quantized.blockwise_fp8_epilogue()(acc)
+    rounded, codes, scales = quantized.QuantizedRows()(acc)
     return rounded, jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn), scales
 
 

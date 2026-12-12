@@ -222,8 +222,8 @@ class QuantizedRows:
     64). `scale_vectors_after`: the sides from which on two fp32 row vectors scale the sums first
     (`gemm.nvfp4_block_finished`'s tensor scales)."""
 
-    activation: Callable | None
-    out_dtype: Any
+    activation: Callable | None = None
+    out_dtype: Any = jnp.bfloat16
     recipe: str = "blockwise_fp8"
     scale_vectors_after: int | None = None
 
@@ -284,22 +284,6 @@ _ROWS_CODECS: dict[str, tuple[Callable, int]] = {
 (E4M3 codes, fp32 power-of-two scales a 1 x 128 tile, `projections.rows_quantized`'s), MXFP8 (E4M3 codes,
 E8M0 scale bytes every 32, `formats.MxFp8.quantized`'s) and NVFP4 (E2M1 codes, E4M3 scale bytes every 16
 at a tensor scale, `formats.NvFp4Block.quantized`'s)."""
-
-
-def blockwise_fp8_epilogue(activation=None, out_dtype=jnp.bfloat16) -> QuantizedRows:
-    """`QuantizedRows` of DeepSeek-V3's blockwise FP8 recipe: scales `[rows, columns]` fp32."""
-    return QuantizedRows(activation, out_dtype)
-
-
-def mxfp8_epilogue(activation=None, out_dtype=jnp.bfloat16) -> QuantizedRows:
-    """`QuantizedRows` of the MXFP8 recipe: E4M3 codes and E8M0 scale bytes (uint8 each)."""
-    return QuantizedRows(activation, out_dtype, "mxfp8")
-
-
-def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16) -> QuantizedRows:
-    """`QuantizedRows` of the NVFP4 recipe at a tensor scale, its last side: E2M1 codes one a byte and E4M3
-    scale bytes (uint8 each), its product the fp32 sums a caller has scaled (`gemm.nvfp4_block_finished`)."""
-    return QuantizedRows(activation, out_dtype, "nvfp4")
 
 
 def _activated(acc: jax.Array, sides: tuple, activation, out_dtype) -> tuple[jax.Array, jax.Array]:

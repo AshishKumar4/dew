@@ -97,7 +97,7 @@ def test_an_nvfp4_quantizing_epilogue_reads_its_tile_out_in_whole_blocks(staged)
     from dew.nn.kernels.templates import bundles
     from dew.nn.kernels.templates.gemm.hooks import read_out
 
-    epilogue = quantized.nvfp4_epilogue(_swiglu, jnp.bfloat16)
+    epilogue = quantized.QuantizedRows(_swiglu, recipe="nvfp4")
     with generation.assumed("sm100"):
         family = bundles.named("tcgen05", jnp.bfloat16, None)
         reading = read_out(family, (128, 128), (jnp.float32,) * 3, (), (staged, 2), epilogue)
@@ -130,13 +130,13 @@ def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
 
 def _finished_up_projection():
     """A gated MLP's NVFP4 up projection (Llama 3 8B) at delayed tensor scales, with its argument specs:
-    SwiGLU with the gate's rounded product, then quantization, fused in `quantized.nvfp4_epilogue`."""
+    SwiGLU with the gate's rounded product, then quantization, fused in `quantized.QuantizedRows`."""
     def product(x, gate, w_up):
         with generation.chosen(nvfp4_block="mosaic"):
             rows = formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -6))
             return gemm.nvfp4_block_finished(
                 rows, formats.NvFp4Block.quantized(w_up), jnp.asarray([8], jnp.int32),
-                epilogue=Hook(quantized.nvfp4_epilogue(_swiglu, jnp.bfloat16),
+                epilogue=Hook(quantized.QuantizedRows(_swiglu, recipe="nvfp4"),
                               (Side(gate, ("rows", "columns")),)),
                 out_dtypes=(jnp.bfloat16, jnp.uint8, jnp.uint8),
                 epilogue_scalars=(jnp.float32(2.0 ** -9),), dense=True,

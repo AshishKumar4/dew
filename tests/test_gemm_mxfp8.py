@@ -29,6 +29,15 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
                 # The forward's and input gradient's cells measured; the one-group kernel gradient, its
                 # product over the tokens, at a cell no receipt timed.
                 assert taken == [(expected, None)] * 2 + [("xla", None)], (preset, rows, taken)
+        # A gated MLP's chain at a measured cell, whose up epilogue no receipt names: its three products on
+        # their measured routes and its hidden activation quantized by the measured launch, as apart.
+        shapes = ((24576, 2560), (2560, 9216), (2560, 9216), (9216, 2560))
+        with generation.run_precision(MXFP8), generation.routes() as routes:
+            jax.eval_shape(lambda x, gate, up, down: projections.recipe_chain(
+                x, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=x.dtype, gate=gate),
+                *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
+        assert ("mx_quantize", "pallas") in {(r.choice, r.kernel) for r in routes}, routes
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])

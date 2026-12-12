@@ -285,7 +285,7 @@ def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool
 
     x = jnp.full((256, 256), 129 / 128, dtype=jnp.bfloat16)
     fp4 = gpu == "sm100"
-    finish = (quantized.nvfp4_epilogue if fp4 else quantized.blockwise_fp8_epilogue)(activate)
+    finish = quantized.QuantizedRows(activate, recipe="nvfp4" if fp4 else "blockwise_fp8")
     sides = (Side(jnp.full(x.shape[:1], 2.0 ** -14, jnp.float32), ("rows",)),) if fp4 else ()
     with generation.chosen(grouped_matmul="mosaic"), generation.routes() as routes:
         rounded, codes, _ = gemm.gemm(x, jnp.eye(256, dtype=x.dtype), epilogue=Hook(finish, sides),
@@ -297,8 +297,8 @@ def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool
 
 
 def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
-    """`quantized.blockwise_fp8_epilogue` on XLA's route: `projections.rows_quantized` of the activated,
-    once-rounded product (row 8547); a zero row's amax floored at 1e-4."""
+    """`quantized.QuantizedRows` of blockwise FP8 on XLA's route: `projections.rows_quantized` of the
+    activated, once-rounded product (row 8547); a zero row's amax floored at 1e-4."""
     rng = np.random.default_rng(8550)
     values = rng.normal(size=(128, 256)).astype(np.float32)
     values[3] = 0.0
@@ -306,7 +306,7 @@ def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
     values[7, 0], values[7, 1:4] = np.inf, (1.0, 0.0, -2.0)  # an infinite block's codes: the recipe's
     values[9, 130], values[9, 131:134] = np.nan, (1.0, 0.0, -2.0)  # a NaN block's
     acc = jnp.asarray(values)
-    rounded, codes, scales = quantized.blockwise_fp8_epilogue(jax.nn.relu)(acc)
+    rounded, codes, scales = quantized.QuantizedRows(jax.nn.relu)(acc)
     stored_scales = quantized.stored(scales, (128, True))
     want_codes, want_scales = projections.rows_quantized(jax.nn.relu(acc.astype(jnp.bfloat16)).astype(
         jnp.bfloat16))
