@@ -98,18 +98,18 @@ def _spread(t: jax.Array, channels: int) -> jax.Array:
     return spread[:, :, :channels]
 
 
-def _readout(channels: int, states: jax.Array, C: jax.Array, *,
-             precision: jax.lax.PrecisionLike = recurrence_algebra.STATE_PRECISION,
+def _readout(channels: int, states: jax.Array, C: jax.Array, *, precision: jax.lax.PrecisionLike = None,
              preferred_element_type: DTypeLike | None = None) -> jax.Array:
     """`sum_n C_n h_n` `[B, C, D]` of `states` `[B, C, D, N]` and `C` `[B, C, N]` spread over the channels
     (`_spread`), placed as the states' batch dimensions are where an Explicit axis splits them, the
-    contracted states whole as `C` is: the readout's product at `STATE_PRECISION`."""
+    contracted states whole as `C` is: the readout's product at `precision`, the portable math's where None
+    (`recurrence_algebra.state_precision`; a wide CPU sum states its own, `accumulated`)."""
     spread = _spread(C, channels)
     placed = explicit_spec(states)
     if placed is not None:
         batch = jax.sharding.PartitionSpec(*tuple(placed.spec)[:3], None)
         spread = jax.sharding.reshard(spread, jax.sharding.NamedSharding(placed.mesh, batch))
-    # At `STATE_PRECISION` but where the sum states its own (a wide CPU sum's, `accumulated`).
+    precision = recurrence_algebra.state_precision() if precision is None else precision
     return jnp.einsum('bcdn,bcdn->bcd', states, spread, precision=precision,
                       preferred_element_type=preferred_element_type)
 

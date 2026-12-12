@@ -15,6 +15,7 @@ from dew.nn.kernels import recurrence_algebra, ssd
 from dew.nn.kernels.recurrence_algebra import apart
 from dew.nn.kernels.templates.operands import Parts
 from dew.nn.kernels.templates.recurrence import selective
+from dew.nn.precision import EXACT_FLOAT32
 
 
 def _scores_truth(products, decays, scales):
@@ -41,7 +42,7 @@ def _apart_draw(seed, operands):
 def _carry_product(name, left, right):
     del name
     left, right = (x.value() if isinstance(x, Parts) else x for x in (left, right))
-    return jnp.matmul(left, right, precision=recurrence_algebra.STATE_PRECISION)
+    return jnp.matmul(left, right, precision=EXACT_FLOAT32)
 
 
 def _chunk_carry(state, keys, values, weights, kept):
@@ -113,7 +114,7 @@ def _chunk_level_draw(seed, operands):
 
 def _inverse_pullback(lower, cotangent):
     def issue(_, left, right):
-        return jnp.matmul(left, right, precision=recurrence_algebra.STATE_PRECISION,
+        return jnp.matmul(left, right, precision=EXACT_FLOAT32,
                           preferred_element_type=jnp.float32)
 
     return recurrence_algebra.key_system_back(cotangent, lower, lower.dtype, issue)
