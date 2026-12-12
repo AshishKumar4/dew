@@ -202,8 +202,7 @@ class Walk(NamedTuple):
         """The walk as one program (`jax.jit`) of a prior's draws and a key, compiled once a shape and dtype,
         so a check walking many seeds compiles it once (row 14231: called eagerly, each walk traced and
         compiled its scan again)."""
-        params = self.model.init(jax.random.PRNGKey(1), jnp.ones((1, *self.shape)), jnp.ones((1,)))
-        denoise = self.process.denoiser(self.model, params, {})
+        denoise = self.process.denoiser(self.model, {}, {})
         return jax.jit(lambda x_T, key: sample(denoise, x_T, self.steps, solver=self.solver, key=key))
 
 
@@ -222,10 +221,10 @@ def law_spread(walk: Walk, walked: Sequence[tuple[np.ndarray, np.ndarray]]) -> f
     walk's samples are c x_T at its own c, read off its draws by least squares, plus what its innovations
     add, independent of x_T: the law's variance is c^2 times the prior's (`prior_scale`) and the residual's
     mean square."""
-    start, ended = (np.concatenate(parts) for parts in zip(*walked, strict=True))
-    scale = float(np.dot(ended, start) / np.dot(start, start))
-    variance = np.square(scale * float(walk.process.sampler_schedule.prior_scale()))
-    return float(np.sqrt(variance + np.mean(np.square(ended - scale * start))))
+    scale = sum(np.dot(y, x) for x, y in walked) / sum(np.dot(x, x) for x, _ in walked)
+    variance = (scale * float(walk.process.sampler_schedule.prior_scale())) ** 2
+    residual = sum(np.dot(delta, delta) for x, y in walked if (delta := y - scale * x).size)
+    return float(np.sqrt(variance + residual / sum(x.size for x, _ in walked)))
 
 
 def _wide(walk: Walk, walking: Callable[[jax.Array, jax.Array], jax.Array], count: int,
@@ -480,7 +479,7 @@ def test_every_registered_solver_samples_its_processes_and_refuses_the_rest(name
     for case in refused:
         build, shape, _ = PROCESS_CASES[case]
         with pytest.raises(ValueError):
-            generate(*build(), solver, shape=shape)
+            generate(*build(), solver, count=1, shape=shape)
 
 
 FLAXDIFF = Path(__file__).resolve().parent / "fixtures" / "flaxdiff_solvers" / "solvers.npz"
@@ -521,22 +520,11 @@ def flaxdiff_start(solver, x_T):
 
 
 def flaxdiff_walk(solver, x_T, times):
-    """Every interval of `times`, a draw's grid, from `x_T` in its precision, with the reference's
-    stand-in denoiser read through the Karras schedule's own sigma."""
+    """All native intervals on the published solver's seeded grid, without a closing denoise."""
     process, _ = karras_process()
-    times = jnp.asarray(times, x_T.dtype)
-    denoise = StandIn(process)
-
-    def interval(carry, pair):
-        x, state = carry
-        t, t_next, i = pair
-        t, t_next = jnp.full((x.shape[0],), t), jnp.full((x.shape[0],), t_next)
-        denoised, eps = denoise(x, t)
-        x, state = solver.step(x, t, t_next, denoised, eps, state, jax.random.PRNGKey(i), process, denoise)
-        return (x, state), x
-
-    return jax.lax.scan(interval, (x_T, flaxdiff_start(solver, x_T)),
-                        (times[:-1], times[1:], jnp.arange(len(times) - 1)))[1]
+    return sample(StandIn(process), x_T, solver=solver, key=0, times=jnp.asarray(times, x_T.dtype),
+                  initial=flaxdiff_start(solver, x_T), final_denoise=False,
+                  record=lambda x, state, clean: x)[1]
 
 
 def flaxdiff_walked(solver):

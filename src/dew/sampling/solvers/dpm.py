@@ -101,15 +101,25 @@ def _multistep_terms(x, denoised, eps, output: str, outputs: jax.Array, noise, r
                      ) -> list[Term]:
     """The terms a `_MULTISTEP` row weighs, from the step's output (`output`: its column, `denoised` or
     `eps`) and the history `outputs` (most recent last)."""
-    zero = jnp.zeros_like(x)
-    first = _apart(outputs[-1], outputs[-2]) if outputs.shape[0] > 1 else zero
-    second = _apart(outputs[-2], outputs[-3]) if outputs.shape[0] > 2 else zero
-    drawn = zero if noise is None else noise
+    first = _apart(outputs[-1], outputs[-2]) if outputs.shape[0] > 1 else None
+    second = _apart(outputs[-2], outputs[-3]) if outputs.shape[0] > 2 else None
     moved = _moved(x, denoised if output == "denoised" else eps, row, _MULTISTEP.index("shift"),
                    _MULTISTEP.index(output), _MULTISTEP.index("kept"))
-    terms: list[Term] = [moved, denoised, eps, first, second, drawn]
+    terms: list[Term] = [moved, denoised, eps, first, second, noise]
     # The draw less the noise read, which the non-++ SDE's terminal limit alone weighs.
-    return [*terms, _apart(drawn, eps)] if fresh else terms
+    return [*terms, _apart(noise, eps)] if fresh else terms
+
+
+def _history_step(x, t, t_next, denoised, eps, state, key, process, row_of, *, output, stochastic=False,
+                  fresh=False):
+    dtype = state.rows.dtype
+    alpha, sigma = _step_rates(process, t_next, dtype)
+    state = state.push(denoised if output == "denoised" else eps, *_step_rates(process, t, dtype))
+    row = state.row()
+    noise = _unit_noise(key, x) if stochastic else None
+    terms = _multistep_terms(x, denoised, eps, output, state.outputs, noise, row, fresh=fresh)
+    stepped = _weighted(row, terms, _timed_weights(state, row_of, state.outputs.shape[0], alpha, sigma))
+    return stepped.astype(x.dtype), state.advance()
 
 
 @struct.dataclass
@@ -218,15 +228,10 @@ class DPMSolverMultistep:
         return xp.stack([xp.where(terminal, limit.get(name, 0.0), weights[name]) for name in _MULTISTEP])
 
     def step(self, x, t, t_next, denoised, eps, state: Tabled, key, process, denoise):
-        output = "denoised" if self.algorithm.endswith("++") else "eps"
-        dtype = state.rows.dtype
-        alpha_t, sigma_t = _step_rates(process, t_next, dtype)
-        state = state.push(denoised if output == "denoised" else eps, *_step_rates(process, t, dtype))
-        row, timed = state.row(), _timed_weights(state, self._row, self.order, alpha_t, sigma_t)
-        noise = _unit_noise(key, x) if self.algorithm.startswith("sde") else None
-        stepped = _weighted(row, _multistep_terms(x, denoised, eps, output, state.outputs, noise, row,
-                                                  fresh=self.algorithm == "sde-dpmsolver"), timed)
-        return stepped.astype(x.dtype), state.advance()
+        return _history_step(x, t, t_next, denoised, eps, state, key, process, self._row,
+                             output="denoised" if self.algorithm.endswith("++") else "eps",
+                             stochastic=self.algorithm.startswith("sde"),
+                             fresh=self.algorithm == "sde-dpmsolver")
 
 
 class Singlestep(NamedTuple):
@@ -272,22 +277,10 @@ class DPMSolverSinglestep:
 
     def order_list(self, steps: int) -> list[int]:
         """Reference groups, completing an uneven final group at lower order."""
-        if steps == 0:
-            return []
-        order = self.order
-        if self.lower_order_final or steps % order:
-            if order == 3:
-                if steps % 3 == 0:
-                    return [1, 2, 3] * (steps // 3 - 1) + [1, 2] + [1]
-                if steps % 3 == 1:
-                    return [1, 2, 3] * (steps // 3) + [1]
-                return [1, 2, 3] * (steps // 3) + [1, 2]
-            if order == 2:
-                if steps % 2 == 0:
-                    return [1, 2] * (steps // 2 - 1) + [1, 1]
-                return [1, 2] * (steps // 2) + [1]
-            return [1] * steps
-        return list(range(1, order + 1)) * (steps // order)
+        orders = [i % self.order + 1 for i in range(steps)]
+        if orders and self.lower_order_final and steps % self.order == 0:
+            orders[-1] = 1
+        return orders
 
     def init(self, x, times, process, *, key):
         steps = times.shape[0] - 1
@@ -340,7 +333,7 @@ class DPMSolverSinglestep:
         # step's other levels, so no form its limit does not take divides by an infinite gap or by none (a
         # level of 0 beside a history read at lambda 0, whose zero cotangent then pulled back NaN: its
         # review's F2).
-        held = xp.min(lambdas[1 - order:]) - 1.0 if order > 1 else 0.0
+        held = xp.min(lambdas[1 - order:], axis=0) - 1.0 if order > 1 else 0.0
         lambda_a = xp.where(from_zero, held, lambdas[-order])
         h = _step_h(xp, alpha_a, lambda_a, sigma_t, lambda_t)
         a, b, c_midpoint, c_heun, c_2, n = _dpm_terms(xp, self.algorithm, alpha_a, sigma_a, alpha_t, sigma_t,
@@ -399,10 +392,11 @@ class DPMSolverSinglestep:
                                             keepdims=False)
 
         base, row = output(0), history.row()
-        noise = _unit_noise(key, x) if self.algorithm.startswith("sde") else jnp.zeros_like(x)
+        noise = _unit_noise(key, x) if self.algorithm.startswith("sde") else None
         moved = _moved(anchor, base, row, _SINGLESTEP.index("shift"), _SINGLESTEP.index("base"),
                        _SINGLESTEP.index("kept"))
-        terms = [moved, denoised, base, _apart(output(1), base), _apart(output(2), base), noise]
+        terms = [moved, denoised, base, _apart(output(1), base) if depth > 1 else None,
+                 _apart(output(2), base) if depth > 2 else None, noise]
         stepped = _weighted(row, terms, _timed_weights(history, self._row, self.order, alpha_t, sigma_t))
         return stepped.astype(x.dtype), Singlestep(history.advance(), anchor)
 
@@ -497,12 +491,7 @@ class DEIS:
         weights["first"] = -alpha_t * sum(coefficients[1:])
         if order == 3:
             weights["second"] = -alpha_t * coefficients[2]
-        return xp.stack([xp.asarray(weights[name]) for name in _MULTISTEP])
+        return xp.stack(xp.broadcast_arrays(*(weights[name] for name in _MULTISTEP)))
 
     def step(self, x, t, t_next, denoised, eps, state: Tabled, key, process, denoise):
-        dtype = state.rows.dtype
-        alpha_t, sigma_t = _step_rates(process, t_next, dtype)
-        state = state.push(eps, *_step_rates(process, t, dtype))
-        row, timed = state.row(), _timed_weights(state, self._row, self.order, alpha_t, sigma_t)
-        stepped = _weighted(row, _multistep_terms(x, denoised, eps, "eps", state.outputs, None, row), timed)
-        return stepped.astype(x.dtype), state.advance()
+        return _history_step(x, t, t_next, denoised, eps, state, key, process, self._row, output="eps")

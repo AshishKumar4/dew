@@ -2,15 +2,14 @@
 
 import dataclasses
 import json
-from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 
 from dew.config import RunConfig
 from dew.data import Loading, Memory
-from dew.decision import Choice, decisions, mixture
-from dew.decision.config import CrossContext, DecisionRunConfig
+from dew.decision import decisions, mixture
+from dew.decision.config import DecisionRunConfig
 
 pytestmark = pytest.mark.mesh
 
@@ -21,16 +20,6 @@ QWEN = Path(__file__).parent / "fixtures" / "hf" / "qwen38-dense-tiny"
 TICKETS = Memory([{"text": text, "label": label} for text, label in
                   [("charged twice", "billing"), ("site down", "technical"), ("pro price", "sales")] * 4]
                  ).pipe(decisions, question="team").read("memory").batch(8).loading(Loading(workers=0))
-
-
-@dataclasses.dataclass(frozen=True)
-class _NamedSplits(Memory):
-    """Memory rows with native named splits, as a Hub or TFDS source has them."""
-
-    splits: Mapping[str, tuple] = dataclasses.field(default_factory=dict)
-
-    def with_split(self, name: str) -> "_NamedSplits":
-        return dataclasses.replace(self, values=self.splits[name])
 
 
 TEAM = {"type": "choice", "instructions": "Which team?", "criteria": ["billing", "technical"]}
@@ -113,28 +102,6 @@ def test_a_decision_run_over_a_mixture_resumes_from_its_record_and_its_changed_c
     saved.write_bytes(record)
     train(RunConfig.load(str(directory)), 3, resume="require", data_resume="exact")
     assert (directory / "3").is_dir()
-
-
-class Fitted(DecisionRunConfig):
-    """A decision run that hands back the objective it would train and the data it would train on."""
-
-    def train(self, objective, dataset, **settings):
-        return objective, dataset
-
-
-def context_run() -> DecisionRunConfig:
-    """A run of a fresh head over Qwen3.5's tiny text decoder with a context layer, its tickets each beside
-    its account's context, which the layer reads (`Fitted`)."""
-    from dew.config import SourceOptions
-
-    team = Choice("Which team?", ["billing", "technical", "sales"])
-    tickets = [("charged twice", "billing", "basic"), ("site down", "technical", "pro"),
-               ("pro price", "sales", "team")] * 4
-    contexted = Memory([{"state": text, "questions": {"team": team.wire()}, "answers": {"team": label},
-                         "context": {"plan": plan}} for text, label, plan in tickets]
-                       ).pipe(decisions).read("memory").batch(8).loading(Loading(workers=0))
-    return Fitted(data=contexted, pretrained=str(QWEN), source=SourceOptions(text_only=True),
-                  context=CrossContext(layers=(0,), length=64))
 
 
 def test_a_warm_start_clears_its_checkpoints_remat_apart_from_the_trainers(tmp_path):
