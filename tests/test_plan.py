@@ -1491,8 +1491,12 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     assert compiles.count == 1 and warm.plan["split"] == between[1]
     if between == (1, 2):
         free(monkeypatch, LIMIT)
+        # Hand back the same raw batch. A pipeline can add fields and thus name another layout.
+        batch = {"text": np.asarray(BATCH["text"])}
+        cold_run.fit(batch, steps=1)
+        assert cold_run.plan["probes"][0]["split"] == between[1]
         with chosen(narrow_copies="off"):
-            cold_run.fit(Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS), steps=1)
+            cold_run.fit(batch, steps=1)
         assert cold_run.plan["probes"][0]["split"] == 1
 
 
