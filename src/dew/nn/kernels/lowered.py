@@ -9,7 +9,7 @@ import dataclasses
 import json
 import math
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable, Iterator
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 
 import jax
@@ -92,6 +92,11 @@ class CustomCall:
     operand_types: tuple[str, ...] = ()
 
 
+def _functions(module: ir.Module) -> dict[str, ir.Operation]:
+    return {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
+            for op in module.body.operations if op.operation.name == "func.func"}
+
+
 def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None], *,
              unrun: bool = False, every_branch: bool = False, weighted: bool = True,
              calls_only: bool = False) -> list[tuple[T, float]]:
@@ -100,8 +105,7 @@ def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | Non
     module = lowered.compiler_ir(dialect="stablehlo")
     assert module is not None, "a lowered program always has its StableHLO module"
     with module.context:
-        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
-                     for op in module.body.operations if op.operation.name == "func.func"}
+        functions = _functions(module)
         walks = _Functions(functions, calls_only, weighted, every_branch)
         for name in functions:
             walks.function(name)
@@ -478,44 +482,58 @@ def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
 
 
 def unsynced_commits(module: bytes) -> list[str]:
-    """Each tensor-core commit (`TENSOR_CORE_COMMIT`) in a Mosaic GPU kernel's `module` (`KernelCall.ir`) that
-    arrives at a barrier its thread waited at (`BARRIER_WAIT`), which another warp of its warpgroup waits at
-    too, with no warpgroup sync between (`_Walk.syncs`: the block's or the warpgroup's own): an elected
-    thread commits after its own wait while its warpgroup's other warps may still wait at the phase its
-    arrival completes past. A warp alone in its role's waits passes no other warp's. Each warp's path is
-    its own (`_Walk`): a branch on the thread's index takes the warp's case, any other branch every case,
-    the union after; a loop to its fixed point; a call through its callee, its barrier arguments its
-    caller's. A barrier is its array in shared memory and its slot (`_barrier`), slots a run's value
-    picks maybe one (`_aliases`). Each finding names its function, warp and barrier."""
+    """Each tensor-core commit that can pass another warp's wait on the same barrier."""
+    return mosaic_launch(module)[1]
+
+
+def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
+    """Read the typed launch allocation and the commit hazards from one Mosaic module.
+    An array scratch estimate excludes the allocation for barriers. A tensor-core commit can
+    pass a wait when the warpgroup does not synchronize after waiting. Check each warp's own
+    paths, including conditional arms, loop back edges and callee arguments."""
     kernel = mgpu.deserialized(module)
     found: list[str] = []
     with kernel.context:
-        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
-                     for op in kernel.body.operations if op.operation.name == "func.func"}
-        if not any(map(_commits, functions.values())):
-            return []
+        functions = _functions(kernel)
+        launches: list[tuple[str, gpu.LaunchOp]] = []
+        commits = False
+
+        def inspect(name, op):
+            nonlocal commits
+            if op.name == "gpu.launch":
+                launches.append((name, op.opview))
+            elif not commits and _commit(op) is not None:
+                commits = True
+            return ir.WalkResult.ADVANCE
+
         for name, function in functions.items():
-            for launch in _launches(function):
-                sizes = [_value(size, None)
-                         for size in (launch.blockSizeX, launch.blockSizeY, launch.blockSizeZ)]
-                block = tuple(size for size in sizes if size is not None)
-                if len(block) != len(sizes):
-                    raise ValueError(f"{name}'s block states no constant size")
-                walks = []
-                for first in range(0, math.prod(block), mgpu_utils.WARP_SIZE):
-                    walks.append(_Walk(functions, _Thread(first, block)))
-                    walks[-1].region(launch.regions[0], frozenset())
-                for warp, walk in enumerate(walks):
-                    # A barrier another warp of its warpgroup waits at too, whose wait the commit may pass.
-                    lead = warp - warp % mgpu_utils.WARPS_IN_WARPGROUP
-                    group = walks[lead:lead + mgpu_utils.WARPS_IN_WARPGROUP]
-                    shared = set().union(*(other.waits for other in group if other is not walk))
-                    found += [f"{name}, warp {warp}: a tensor-core commit arrives at barrier {barrier} after "
-                              f"its wait there, which another warp of its warpgroup waits at too, with no "
-                              f"warpgroup sync between"
-                              for barrier in sorted(walk.unsynced, key=str)
-                              if any(_aliases(barrier, each) for each in shared)]
-    return found
+            function.walk(lambda op, name=name: inspect(name, op), ir.WalkOrder.PRE_ORDER)
+        allocated = None
+        if len(launches) == 1 and (size := launches[0][1].dynamicSharedMemorySize) is not None:
+            allocated = _value(size, None)
+        if not commits:
+            return allocated, []
+        for name, launch in launches:
+            sizes = [_value(size, None)
+                     for size in (launch.blockSizeX, launch.blockSizeY, launch.blockSizeZ)]
+            block = tuple(size for size in sizes if size is not None)
+            if len(block) != len(sizes):
+                raise ValueError(f"{name}'s block states no constant size")
+            walks = []
+            for first in range(0, math.prod(block), mgpu_utils.WARP_SIZE):
+                walks.append(_Walk(functions, _Thread(first, block)))
+                walks[-1].region(launch.regions[0], frozenset())
+            for warp, walk in enumerate(walks):
+                # A barrier another warp of its warpgroup waits at too, whose wait the commit may pass.
+                lead = warp - warp % mgpu_utils.WARPS_IN_WARPGROUP
+                group = walks[lead:lead + mgpu_utils.WARPS_IN_WARPGROUP]
+                shared = set().union(*(other.waits for other in group if other is not walk))
+                found += [f"{name}, warp {warp}: a tensor-core commit arrives at barrier {barrier} after "
+                          f"its wait there, which another warp of its warpgroup waits at too, with no "
+                          f"warpgroup sync between"
+                          for barrier in sorted(walk.unsynced, key=str)
+                          if any(_aliases(barrier, each) for each in shared)]
+    return allocated, found
 
 
 @dataclass(frozen=True)
@@ -709,21 +727,6 @@ def _value(value: ir.Value, thread: _Thread | None) -> int | None:
     return None
 
 
-def _commits(operation: ir.Operation) -> bool:
-    """Whether `operation` holds a tensor-core commit (`TENSOR_CORE_COMMIT`): a kernel with none has none
-    to walk to."""
-    return any(_commit(inner.operation) is not None or _commits(inner.operation)
-               for each in operation.regions for block in each.blocks for inner in block.operations)
-
-
-def _launches(operation: ir.Operation) -> Iterator[gpu.LaunchOp]:
-    """The `gpu.launch` operations within `operation`."""
-    for each in operation.regions:
-        for block in each.blocks:
-            for inner in block.operations:
-                if isinstance(inner, gpu.LaunchOp):
-                    yield inner
-                yield from _launches(inner.operation)
 
 
 def _barrier(value: ir.Value, arguments: dict, seen: frozenset = frozenset()
