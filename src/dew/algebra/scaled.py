@@ -37,7 +37,7 @@ import numpy as np
 from jax import lax
 from jax._src import dispatch
 from jax.extend import core
-from jax.interpreters import ad, batching, mlir
+from jax.interpreters import batching, mlir
 
 from dew.algebra.forms import Refused
 from dew.nn import float_bits
@@ -234,15 +234,13 @@ def _alike(value: Callable) -> Callable:
 
 
 def primitive(name: str, value: Callable, typed: Callable, batched: Callable | None = None, *,
-              several: bool = False, parts: Callable | None = None, still: tuple[int, ...] = ()
-              ) -> core.Primitive:
+              several: bool = False) -> core.Primitive:
     """An operation of its own of the construct's (`split_p`, `applied_p`, and the law's in
     `dew.algebra.means`): computed by `value` (its lowering, and eagerly one dispatch of it, as JAX's own
     primitives run), typed by `typed`, batched by `batched` (entrywise, by broadcasting, where none is
-    named), returning `several` values. Where it is the composition `parts` of operations with derivatives
-    of their own, its derivative is theirs (`_composed`), its results at `still` moving with no operand;
-    else a derivative and a transpose, where it has them, are registered beside it (`ratios.ratio_p`). Its
-    parameters are values, held at bind (`_Primitive`); it is recorded with its value (`MADE`)."""
+    named), returning `several` values; a derivative and a transpose, where it has them, registered beside
+    it (`ratios.ratio_p`). Its parameters are values, held at bind (`_Primitive`); it is recorded with its
+    value (`MADE`)."""
     operation = _Primitive(name)
     operation.multiple_results = several
     operation.def_impl(partial(dispatch.apply_primitive, operation))
@@ -253,28 +251,8 @@ def primitive(name: str, value: Callable, typed: Callable, batched: Callable | N
         register_entrywise(operation)
     else:
         batching.primitive_batchers[operation] = batched
-    if parts is not None:
-        ad.primitive_jvps[operation] = partial(_composed, parts, still)
     MADE[operation] = (value, several)
     return operation
-
-
-def _composed(parts: Callable, still: tuple[int, ...], primals, tangents, **params):
-    """A composed primitive's derivative (`primitive`'s `parts`): `parts`' along the operands that move alone,
-    one whose tangent is a symbolic zero held, never moved by an instantiated zero, as each part holds it (a
-    ratio reads a zero tangent as no term); a result at `still` a symbolic zero."""
-    moving = [index for index, tangent in enumerate(tangents) if type(tangent) is not ad.Zero]
-
-    def value(*moved):
-        operands = list(primals)
-        for index, operand in zip(moving, moved, strict=True):
-            operands[index] = operand
-        return parts(*operands, **params)
-
-    values, moved = jax.jvp(value, tuple(primals[index] for index in moving),
-                            tuple(tangents[index] for index in moving))
-    return values, [ad.Zero(jax.typeof(made).to_tangent_aval()) if place in still else tangent
-                    for place, (made, tangent) in enumerate(zip(values, moved, strict=True))]
 
 
 def along_axis(bound: Callable[..., core.Primitive]) -> Callable:
