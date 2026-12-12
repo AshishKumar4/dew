@@ -1663,6 +1663,7 @@ def test_compiled_projections_launch_their_products_and_gradients(target, cases)
 def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
     """Four K64s or K96+K96+K64 cover one E2M1 tile. Only the tensor time changes."""
     from kernel_compile import _device, compiling_for
+    from reference_error import assert_within_roundings
 
     from dew.nn.kernels.templates import cost, emission
 
@@ -1682,10 +1683,12 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
                 wide = 3 * flops / 4 if platform == "sm103" else 0
                 assert launch.work.nvfp4_flops == flops - wide
                 assert launch.work.nvfp4_k96_flops == wide
+                # The clock cap, two mode rates, division by each, their sum and the reciprocal.
                 expected = rates.tensor * (16 / 3 if wide else 4)
-                assert cost.units(launch.work, rates)[0].tensor == pytest.approx(flops / expected)
-                assert pricing._tensor_rate(rates, jnp.float4_e2m1fn, 256) == pytest.approx(expected)
-                assert pricing._tensor_rate(rates, jnp.float4_e2m1fn, 128) == pytest.approx(rates.tensor * 4)
+                measured = [cost.units(launch.work, rates)[0].tensor,
+                            *(pricing._tensor_rate(rates, jnp.float4_e2m1fn, k) for k in (256, 128))]
+                assert_within_roundings(measured, [flops / expected, expected, rates.tensor * 4],
+                                        roundings=7, dtype=np.float64)
 
 
 def test_each_triton_call_needs_a_launch_of_its_own():
