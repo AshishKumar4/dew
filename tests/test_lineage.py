@@ -2,6 +2,7 @@
 verified against the release's own code (`dew._lineage`, tools/lineage_reference.py), and refused where
 nothing verified it, its structure alone never enough."""
 
+import dataclasses
 import json
 import shutil
 from pathlib import Path
@@ -10,26 +11,14 @@ import jax
 import numpy as np
 import pytest
 import torch
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
 
 from dew import _lineage
-from dew.interop import Pretrained
+from dew.interop import Pretrained, verify
 from dew.interop.hf_decoders import section_types, structural_candidates
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 SOURCE = FIXTURES / "qwen35-native-tiny"
-
-
-class BackwardHalved(torch.autograd.Function):
-    """The identity forward whose backward halves what it is handed."""
-
-    @staticmethod
-    def forward(ctx, logits):
-        return logits.clone()
-
-    @staticmethod
-    def backward(ctx, gradient):
-        return gradient * 0.5
 
 
 class HalvedConfig(LlamaConfig):
@@ -39,44 +28,47 @@ class HalvedConfig(LlamaConfig):
 
 
 class HalvedLlama(LlamaForCausalLM):
-    """Llama whose logits are Llama's and whose gradients are half of Llama's (`BackwardHalved`): a release
-    whose forward a family computes and whose backward it does not."""
+    """Keep the logits but scale gradients before they reach the model."""
 
     config_class = HalvedConfig
 
     def forward(self, *arguments, **keywords):
         output = super().forward(*arguments, **keywords)
-        output.logits = BackwardHalved.apply(output.logits)
+        if output.logits.requires_grad:
+            output.logits.register_hook(lambda gradient: gradient * 0.5)
         return output
 
 
-def renamed(tmp_path: Path, wrapper_fields: dict | None = None, **text_fields) -> Path:
-    """The Qwen 3.5 fixture released under a type no family registers, `qwen9_test`, with `wrapper_fields`
-    over its own, its text config `qwen9_test_text` with `text_fields` over its own and its vision config
-    `qwen9_test_vision` (as Qwen4-MoE states `qwen4_moe_vision` where Qwen4-Exp states
-    `qwen4_exp_vision`)."""
-    directory = Path(shutil.copytree(SOURCE, tmp_path / "release"))
+def renamed(tmp_path, wrapper_fields=None, *, source=SOURCE, kind="qwen9_test", **text_fields):
+    directory = Path(shutil.copytree(source, tmp_path / "release"))
     config = json.loads((directory / "config.json").read_text())
     config.update(wrapper_fields or {})
-    config["model_type"] = "qwen9_test"
-    config["text_config"] = {**config["text_config"], "model_type": "qwen9_test_text", **text_fields}
-    config["vision_config"] = {**config["vision_config"], "model_type": "qwen9_test_vision"}
+    config["model_type"] = kind
+    config["text_config"].update(model_type=f"{kind}_text", **text_fields)
+    config["vision_config"]["model_type"] = f"{kind}_vision"
     (directory / "config.json").write_text(json.dumps(config))
     return directory
 
 
-def verified(tmp_path: Path, monkeypatch, release: Path) -> None:
-    """A lineage file holding `release` as Qwen 3.5's code under a new name, the process's."""
+def verified(tmp_path: Path, monkeypatch, release: Path, family="qwen3_5") -> None:
     config = json.loads((release / "config.json").read_text())
-    entry = {"model_type": "qwen9_test", "text_model_type": "qwen9_test_text", "candidate": "qwen3_5",
-             "candidate_text": "qwen3_5_text", "transformers": "a commit", "evidence": "a digest",
+    entry = {"model_type": config["model_type"], "text_model_type": config["text_config"]["model_type"],
+             "candidate": family, "candidate_text": f"{family}_text", "transformers": "a commit",
+             "evidence": "a digest",
              "structure": _lineage.structure(config),
              "text_structure": _lineage.structure(config["text_config"]),
              "configs": [_lineage.exact(config), _lineage.exact(config["text_config"])],
-             "sections": section_types(config, "qwen3_5")}
+             "sections": section_types(config, family)}
     path = tmp_path / "lineage.json"
     path.write_text(json.dumps({"releases": [entry]}))
     monkeypatch.setenv(_lineage.FILE, str(path))
+
+
+def moe(tmp_path, monkeypatch):
+    source = renamed(tmp_path, source=FIXTURES / "qwen4-exp-native-tiny", kind="qwen4_moe",
+                     mtp_num_hidden_layers=1)
+    verified(tmp_path, monkeypatch, source, "qwen4_exp")
+    return source
 
 
 def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_named(tmp_path):
@@ -91,13 +83,7 @@ def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_
 
 
 def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_published(tmp_path, monkeypatch):
-    """A release a lineage file verified as Qwen 3.5's code under a new type loads through Qwen 3.5's
-    family, whole and its language model alone: the model and every variable the fixture's own, its record
-    tier 2 through that family, the language model's alone the release's as published (row 15675: a
-    text-only load recorded the view its family reads, which no lineage names), and a save writes its
-    config as published, under its own type, which loads again. The same type stating anything else is
-    refused, nothing verified of it: another activation, another number its structure reads by type alone,
-    or a repository's own code (`auto_map`)."""
+    """Keep the published config for an unchanged release. Verify it before taking a runtime view."""
     release = renamed(tmp_path)
     verified(tmp_path, monkeypatch, release)
     loaded, own = (Pretrained.load(directory, dtype="float32") for directory in (release, SOURCE))
@@ -118,15 +104,57 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
                                               ("setting", {}, {"rms_norm_eps": 0.125}), ("code", code, {})):
         with pytest.raises(ValueError):
             Pretrained.load(renamed(tmp_path / name, wrapper_fields, **text_fields), dtype="float32")
+    qwen = moe(tmp_path / "moe", monkeypatch)
+
+    def decoded():
+        return Pretrained.load(qwen, text_only=True, prediction_depths=0,
+                               modeling_overrides={"attention": {"full_attention": "causal"}})
+
+    view = decoded()
+    assert view.lineage["lineage"] == "qwen4_exp" and view.config["mtp_num_hidden_layers"] == 0
+    original = json.loads((qwen / "config.json").read_text())
+    original["text_config"]["mtp_num_hidden_layers"] = 2
+    (qwen / "config.json").write_text(json.dumps(original))
+    with pytest.raises(ValueError):
+        decoded()
+
+
+def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its_weights(
+        tmp_path, monkeypatch):
+    from run_kinds import decision
+    from safetensors.numpy import load_file, save_file
+
+    from dew.config import SourceOptions
+    from dew.decision.config import DecisionRunConfig, RowBudgets
+    from dew.training.ahead import AheadOfTime, CompiledAhead
+    from dew.training.targets import AheadTarget
+
+    release = moe(tmp_path, monkeypatch)
+    # A wrong lookup buffer has valid headers. Only a reader of the payload can detect it.
+    path = release / "model.safetensors"
+    tensors = load_file(path)
+    name = next(key for key in tensors if key.endswith("layer_multipliers"))
+    tensors[name] = tensors[name] + 1
+    save_file(tensors, path)
+    base = decision(tmp_path, drawn=False)
+    assert isinstance(base, DecisionRunConfig)
+    run = dataclasses.replace(base, pretrained=str(release), validation=None, rows=RowBudgets(max_len=128),
+                              source=SourceOptions(text_only=True, prediction_depths=0,
+                                                   attention={"full_attention": "causal"}),
+                              trainer=dataclasses.replace(base.trainer, steps=2, multi_host=False,
+                                                          compilation_cache_dir=None))
+    program = tmp_path / "ahead.dew-aot"
+    with pytest.raises(CompiledAhead):
+        run.lower(AheadTarget(generation="sm90", devices=1, path=str(program), capacity_gib=80))
+    assert AheadOfTime.load(program).peak_bytes > 0
+    with pytest.raises(ValueError):
+        run.prepare()
 
 
 @pytest.mark.parametrize("section", ["wrapper", "text"])
 def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its_config(tmp_path, monkeypatch,
                                                                                        section):
-    """A release whose config, or its language model's section, names code of its own (`auto_map`) is
-    refused, whole and its language model alone, though a lineage file states its config exactly: a
-    verification runs transformers' own class, never that code, so a revision changing the code alone, its
-    config and weights as they were, would read as the release verified (train 1656's review)."""
+    """A lineage never authorizes repository code, even for an exact config."""
     code = {"auto_map": {"AutoConfig": "configuration_qwen9.Qwen9Config"}}
     release = (renamed(tmp_path, code) if section == "wrapper" else renamed(tmp_path, **code))
     verified(tmp_path, monkeypatch, release)
@@ -135,21 +163,95 @@ def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its
             Pretrained.load(release, dtype="float32", text_only=text_only)
 
 
-def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
-    """Tier 2's probe of a release against its lineage's one candidate (tools/lineage_reference.py's
-    `verify`) holds its gradients as well as its logits: Llama's family computes `HalvedLlama`'s logits
-    and not its backward, so no lineage of it is recorded."""
-    from interop_support import tiny_config
-    from transformers import AutoConfig, AutoModelForCausalLM
+def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
 
-    from dew.interop import verify
+    import huggingface_hub.constants as hub
+
+    from dew.data.text import HFTokenizer, load_tokenizer
+    from dew.decision.objective import tokenizer_of
+    from dew.inference.tasks import RunProcessor, recorded_files, recorded_tokenizer
+
+    cache, repo = tmp_path / "first", "offline/reader"
+    monkeypatch.setattr(hub, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(hub, "HF_HUB_OFFLINE", True)
+    snapshots = cache / "models--offline--reader" / "snapshots"
+    source = snapshots / ("c" * 40) / "model"
+    shutil.copytree(SOURCE, source)
+    config = source / "tokenizer_config.json"
+    local = json.loads(config.read_text())
+    local.update(tokenizer_class="LocalTokenizer", auto_map={"AutoTokenizer": [None, "local.LocalTokenizer"]})
+    config.write_text(json.dumps(local))
+    (source / "local.py").write_text("from transformers import GemmaTokenizer\n"
+                                    "class LocalTokenizer(GemmaTokenizer):\n"
+                                    "    def encode(self, *args, **kwargs): return [13]\n")
+    alternate = snapshots / ("d" * 40) / "model"
+    shutil.copytree(source, alternate)
+    portable = alternate / "tokenizer-compat"
+    portable.mkdir()
+    for file in ("tokenizer.json", "tokenizer_config.json"):
+        shutil.copy(SOURCE / file, portable)
+
+    def read(path, *, trust=False):
+        processor = Pretrained.load(repo, revision=path.parent.name, subfolder="model", text_only=True,
+                                    weights=False, trust_remote_code=trust).processor
+        assert processor is not None
+        reader = tokenizer_of(processor)
+        assert isinstance(reader, HFTokenizer)
+        return processor.reference, reader
+
+    expected = load_tokenizer(str(SOURCE), local_files_only=True).encode("hello")
+    local_reader, standard = read(alternate)
+    assert local_reader is load_tokenizer(str(portable), local_files_only=True)
+    assert standard.encode("hello") == expected
+    loaded, custom = read(source, trust=True)
+    assert loaded is load_tokenizer(str(source), local_files_only=True, trust_remote_code=True)
+    assert custom.encode("hello") == [13]
+    ordinary, safe = read(source)
+    assert ordinary is load_tokenizer(str(source), local_files_only=True)
+    assert safe.encode("hello") == expected != [13]
+
+    def recorded(tokenizer):
+        run = RunProcessor(tokenizer)
+        return recorded_tokenizer(run), recorded_files(run), tokenizer.subfolder
+
+    manifest = json.dumps([recorded(custom), recorded(standard)])
+    other = cache.rename(tmp_path / "second")
+    restore = """import json, sys
+import pytest
+from dew.data.text import tokenizer_for
+from dew.registry import trust_sources
+def opened(entry):
+    name, files, folder = entry
+    return tokenizer_for(name, files=files, subfolder=folder).encode("hello")
+custom, portable = json.loads(sys.argv[1])
+expected = json.loads(sys.argv[3])
+assert opened(portable) == expected
+with pytest.raises(ValueError):
+    opened(custom)
+trust_sources((sys.argv[2],))
+assert opened(custom) == [13] and opened(portable) == expected
+"""
+    subprocess.run([sys.executable, "-c", restore, manifest, repo, json.dumps(expected)], check=True,
+                   env={**os.environ, "HF_HUB_CACHE": str(other), "HF_HUB_OFFLINE": "1"})
+
+
+def _probe(model, **options):
+    from interop_support import tiny_config
+
+    cls = model.config_class
+    AutoConfig.register(cls.model_type, cls, exist_ok=True)
+    AutoModelForCausalLM.register(cls, model, exist_ok=True)
+    return verify._verified({**tiny_config("llama").to_dict(), "model_type": cls.model_type},
+                            verify.ModelSource(cls.model_type), **options)
+
+
+def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
     from dew.interop.hf_decoders import families
 
-    AutoConfig.register(HalvedConfig.model_type, HalvedConfig, exist_ok=True)
-    AutoModelForCausalLM.register(HalvedConfig, HalvedLlama, exist_ok=True)
-    config = {**tiny_config("llama").to_dict(), "model_type": HalvedConfig.model_type}
-    verdict = verify._verified(config, verify.ModelSource(HalvedConfig.model_type),
-                               conventions=(("llama", families()["llama"]),))
+    verdict = _probe(HalvedLlama, conventions=(("llama", families()["llama"]),))
     assert isinstance(verdict, verify.Unmapped), verdict
 
 
@@ -180,21 +282,10 @@ class TabledLlama(LlamaForCausalLM):
 
 
 def test_a_probe_whose_shrunken_reference_keeps_a_release_sized_tensor_is_refused_before_it_is_built():
-    """Tier 2's probe refuses a type whose shrunken reference still holds a tensor at a size no field its
-    shrink reads states (`_PROBE_TENSOR`), read on the model's meta skeleton: every build of it lies on the
-    meta device, none allocated (Qwen 4's n-gram table took 160 GB in float32 before the shrink read its
-    size)."""
-    from interop_support import tiny_config
-    from transformers import AutoConfig, AutoModelForCausalLM
-
-    from dew.interop import verify
-
-    AutoConfig.register(TabledConfig.model_type, TabledConfig, exist_ok=True)
-    AutoModelForCausalLM.register(TabledConfig, TabledLlama, exist_ok=True)
-    config = {**tiny_config("llama").to_dict(), "model_type": TabledConfig.model_type}
+    """Reject an unshrunk tensor on the meta skeleton, before allocating it."""
     TABLES_BUILT.clear()
     with pytest.raises(verify.ProbeUnavailable):
-        verify._verified(config, verify.ModelSource(TabledConfig.model_type))
+        _probe(TabledLlama)
     assert TABLES_BUILT and set(TABLES_BUILT) == {"meta"}, TABLES_BUILT
 
 
@@ -213,87 +304,45 @@ def _write_dist_record(site: Path, dist: Path) -> None:
     (dist / "RECORD").write_text("\n".join(lines) + "\n")
 
 
-def _plant_stale_pyc(init_file: Path, verified_src: str, stale_src: str) -> None:
-    """Compile `stale_src` into `__pycache__`, then replace `init_file` with equal-size `verified_src`
-    preserving the exact `(atime_ns, mtime_ns)` so CPython's default source loader reads the stale `.pyc`."""
-    import os
-    import py_compile
-
-    size = max(len(verified_src.encode()), len(stale_src.encode()))
-    padded_stale = stale_src + " " * (size - len(stale_src.encode()))
-    padded_verified = verified_src + " " * (size - len(verified_src.encode()))
-    init_file.write_text(padded_stale)
-    py_compile.compile(str(init_file), doraise=True)
-    st = init_file.stat()
-    init_file.write_text(padded_verified)
-    os.utime(init_file, ns=(st.st_atime_ns, st.st_mtime_ns))
-
-
-def _run_fake_transformers_lineage(
-    checkout: Path,
-    name: str,
-    direct_url: str | None,
-    flag: str,
-    *,
-    include_record: bool = True,
-    tamper_after_record: bool = False,
-    duplicate_dist: bool = False,
-    plant_stale_pyc: bool = False,
-    extra_args: list[str] | None = None,
-):
-    """Build an isolated fake `transformers` + `huggingface_hub` site dir and run `lineage_reference.py`."""
-    import os
-    import subprocess
-    import sys
-
-    root = Path(__file__).resolve().parents[1]
-    site = checkout.parent / f"site-{name}"
-    if site.exists():
-        shutil.rmtree(site)
+def _transformers_site(site: Path, revision: str | None, fault: str):
+    """An importable, isolated release with an executable marker and a real RECORD manifest."""
     pkg = site / "transformers"
-    dist = site / "transformers-9.9.9.dist-info"
-    pkg.mkdir(parents=True)
-    dist.mkdir(parents=True)
-    exec_marker = site / "executed_source"
-    base_init = (
-        '__version__ = "9.9.9"\n'
-        "CONFIG_MAPPING = {}\n"
-        "class AutoConfig:\n    pass\n"
-        "class PretrainedConfig:\n    pass\n"
-    )
-    verified_init = (
-        f"from pathlib import Path as _P\n"
-        f"_P({str(exec_marker)!r}).write_text('verified_py')\n"
-        + base_init
-    )
-    if plant_stale_pyc:
-        stale_init = (
-            f"from pathlib import Path as _P\n"
-            f"_P({str(exec_marker)!r}).write_text('stale___pyc')\n"
-            + base_init
-        )
-        _plant_stale_pyc(pkg / "__init__.py", verified_init, stale_init)
+    model = pkg / "models" / "unknown_fake_family"
+    model.mkdir(parents=True)
+    for path in (model.parent, model):
+        (path / "__init__.py").touch()
+    (model / "modeling_unknown_fake_family.py").write_text("x = 1\n")
+
+    imported = site / "executed_source"
+    init = pkg / "__init__.py"
+    source = (f"from pathlib import Path\nPath({str(imported)!r}).write_text('verified_py')\n"
+              "__version__ = '9.9.9'\nCONFIG_MAPPING = {}\n"
+              "class AutoConfig: pass\nclass PretrainedConfig: pass\n")
+    if fault == "stale":
+        import os
+        import py_compile
+
+        init.write_text(source.replace("verified_py", "stale___pyc"))
+        py_compile.compile(str(init), doraise=True)
+        st = init.stat()
+        init.write_text(source)
+        os.utime(init, ns=(st.st_atime_ns, st.st_mtime_ns))
     else:
-        (pkg / "__init__.py").write_text(verified_init)
-    model_pkg = pkg / "models" / "unknown_fake_family"
-    model_pkg.mkdir(parents=True)
-    (pkg / "models" / "__init__.py").write_text("")
-    (model_pkg / "__init__.py").write_text("")
-    (model_pkg / "modeling_unknown_fake_family.py").write_text("x = 1\n")
-    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: transformers\nVersion: 9.9.9\n")
-    if direct_url is not None:
-        (dist / "direct_url.json").write_text(direct_url)
-    if include_record:
-        _write_dist_record(site, dist)
-    if tamper_after_record:
-        (pkg / "__init__.py").write_text((pkg / "__init__.py").read_text() + "TAMPERED = True\n")
-    if duplicate_dist:
-        stale = site / "transformers-8.8.8.dist-info"
-        stale.mkdir(parents=True)
-        (stale / "METADATA").write_text("Metadata-Version: 2.1\nName: transformers\nVersion: 8.8.8\n")
-        if direct_url is not None:
-            (stale / "direct_url.json").write_text(direct_url)
-        _write_dist_record(site, stale)
+        init.write_text(source)
+
+    for version in (["9.9.9", "8.8.8"] if fault == "ambiguous" else ["9.9.9"]):
+        dist = site / f"transformers-{version}.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(f"Metadata-Version: 2.1\nName: transformers\nVersion: {version}\n")
+        if revision is not None:
+            url = {"url": "https://github.com/huggingface/transformers",
+                   "vcs_info": {"vcs": "git", "commit_id": revision}}
+            (dist / "direct_url.json").write_text(json.dumps(url))
+        if fault != "no-record":
+            _write_dist_record(site, dist)
+    if fault == "tampered":
+        init.write_text(source + "TAMPERED = True\n")
+
     # Stub huggingface_hub so an unverified CLI that skips revision verification reaches Hub.
     hub_marker = site / "hub_called"
     hub_pkg = site / "huggingface_hub"
@@ -319,23 +368,11 @@ def _run_fake_transformers_lineage(
         "    (snap / 'config.json').write_text(json.dumps({'model_type': 'unknown_fake_family'}))\n"
         "    return str(snap)\n"
     )
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join([str(site), str(root / "src"), str(checkout / "tools")]),
-    }
-    proc = subprocess.run(
-        [sys.executable, str(checkout / "tools" / "lineage_reference.py"), "org/fake-repo",
-         "--transformers", flag, *(extra_args or [])],
-        env=env, capture_output=True, text=True, check=False,
-    )
-    return proc, hub_marker, exec_marker
+    return imported, hub_marker
 
 
 def test_lineage_reference_refuses_unverified_or_mismatched_transformers_and_writes_no_record(tmp_path):
-    """`tools/lineage_reference.py` refuses `--transformers` unless the actually imported
-    `transformers` package matches a unique installed distribution whose PEP 376 `RECORD` hashes match
-    the imported package and whose `direct_url.json` records a verified 40-char git `vcs_info.commit_id`
-    matching the requested revision, writing nothing to `src/dew/lineage.json` on refusal."""
+    """Both CLI paths verify provenance before any import or Hub call and bypass stale bytecode."""
     import hashlib
     import os
     import subprocess
@@ -343,90 +380,44 @@ def test_lineage_reference_refuses_unverified_or_mismatched_transformers_and_wri
 
     root = Path(__file__).resolve().parents[1]
     checkout = tmp_path / "checkout"
-    isolated_script = checkout / "tools" / "lineage_reference.py"
-    isolated_lineage = checkout / "src" / "dew" / "lineage.json"
-    isolated_script.parent.mkdir(parents=True)
-    isolated_lineage.parent.mkdir(parents=True)
-    shutil.copy2(root / "tools" / "lineage_reference.py", isolated_script)
+    script, record = checkout / "tools/lineage_reference.py", checkout / "src/dew/lineage.json"
+    script.parent.mkdir(parents=True)
+    record.parent.mkdir(parents=True)
+    shutil.copy2(root / "tools/lineage_reference.py", script)
     sentinel = b'{"releases": []}'
-    isolated_lineage.write_bytes(sentinel)
-    sentinel_digest = hashlib.sha256(sentinel).hexdigest()
+    record.write_bytes(sentinel)
 
-    good_sha = "a" * 40
-    other_sha = "b" * 40
-    match_url = json.dumps({"url": "https://github.com/huggingface/transformers",
-                            "vcs_info": {"vcs": "git", "commit_id": good_sha}})
-    mismatch_url = json.dumps({"url": "https://github.com/huggingface/transformers",
-                               "vcs_info": {"vcs": "git", "commit_id": other_sha}})
+    def run(site, *args):
+        path = os.pathsep.join(map(str, (site, root / "src", script.parent)))
+        return subprocess.run([sys.executable, *args], env={**os.environ, "PYTHONPATH": path},
+                              capture_output=True, text=True, check=False)
 
-    refusal_cases: list[tuple[str, str | None, bool, bool, bool]] = [
-        ("no-vcs", None, True, False, False),
-        ("mismatch", mismatch_url, True, False, False),
-        ("no-record", match_url, False, False, False),
-        ("tampered", match_url, True, True, False),
-        ("ambiguous", match_url, True, False, True),
-    ]
-    for case_name, url_json, has_record, tampered, duplicated in refusal_cases:
-        proc, hub_marker, exec_marker = _run_fake_transformers_lineage(
-            checkout, case_name, url_json, good_sha,
-            include_record=has_record, tamper_after_record=tampered, duplicate_dist=duplicated,
-            extra_args=["--write"],
-        )
-        assert proc.returncode != 0, case_name
-        assert not hub_marker.exists(), case_name
-        assert not exec_marker.exists(), f"{case_name} imported transformers before verification"
-        assert hashlib.sha256(isolated_lineage.read_bytes()).hexdigest() == sentinel_digest, case_name
+    commit = "a" * 40
+    command = (str(script), "org/fake-repo", "--transformers")
+    digest = hashlib.sha256(sentinel).digest()
+    verify = ("--verify", json.dumps({"revision": "0" * 40, "model_type": "unknown_fake_family",
+                                      "candidate": "llama", "text_model_type": None, "candidate_text": None}))
+    for fault in ("no-vcs", "mismatch", "no-record", "tampered", "ambiguous", "verify-mismatch"):
+        site = tmp_path / fault
+        revision = None if fault == "no-vcs" else "b" * 40 if fault.endswith("mismatch") else commit
+        imported, hub = _transformers_site(site, revision, fault)
+        args = verify if fault == "verify-mismatch" else ("--write",)
+        refused = run(site, *command, commit, *args)
+        assert refused.returncode and not imported.exists() and not hub.exists(), fault
+        assert hashlib.sha256(record.read_bytes()).digest() == digest, fault
 
-    # Valid `--verify` entry reaches Hub absent verification; mismatched commit refuses before Hub or import.
-    verify_entry = json.dumps({
-        "revision": "0" * 40,
-        "model_type": "unknown_fake_family",
-        "candidate": "llama",
-        "text_model_type": None,
-        "candidate_text": None,
-    })
-    verify_mismatch, verify_hub, verify_exec = _run_fake_transformers_lineage(
-        checkout, "verify-mismatch", mismatch_url, good_sha, extra_args=["--verify", verify_entry]
-    )
-    assert verify_mismatch.returncode != 0
-    assert not verify_hub.exists()
-    assert not verify_exec.exists()
-
-    # Matching-mtime-and-size stale `.pyc` fools default import, but `lineage_reference.py` bypasses
-    # pre-existing bytecode caches and executes only verified on-disk source in parent and `--verify`.
-    matched_cli, matched_hub, matched_exec = _run_fake_transformers_lineage(
-        checkout, "matched", match_url, good_sha[:10], plant_stale_pyc=True
-    )
-    assert matched_cli.returncode == 0, matched_cli.stderr
-    assert matched_hub.exists()
-    assert matched_exec.read_text() == "verified_py"
-    matched_exec.unlink()
-
-    ok_pypath = os.pathsep.join([str(tmp_path / "site-matched"), str(root / "src"), str(checkout / "tools")])
-    # Prove the planted stale `.pyc` actually executes under an ordinary unisolated Python import.
-    plain_import = subprocess.run(
-        [sys.executable, "-c", "import transformers"],
-        env={**os.environ, "PYTHONPATH": ok_pypath}, capture_output=True, text=True, check=False,
-    )
-    assert plain_import.returncode == 0 and matched_exec.read_text() == "stale___pyc"
-    matched_exec.unlink()
-
-    # Both direct helper + import and `--verify` subprocess execute verified `.py`, never the stale `.pyc`.
-    check = subprocess.run(
-        [sys.executable, "-c",
-         f"import lineage_reference as lr; "
-         f"assert lr.verified_transformers({good_sha[:10]!r}) == {good_sha!r}; "
-         f"assert lr.verified_transformers({good_sha!r}) == {good_sha!r}; "
-         f"import transformers"],
-        env={**os.environ, "PYTHONPATH": ok_pypath},
-        capture_output=True, text=True, check=False,
-    )
-    assert check.returncode == 0, check.stderr
-    assert matched_exec.read_text() == "verified_py"
-    matched_exec.unlink()
-    verify_stale = subprocess.run(
-        [sys.executable, str(isolated_script), "org/fake-repo", "--transformers", good_sha,
-         "--verify", verify_entry],
-        env={**os.environ, "PYTHONPATH": ok_pypath}, capture_output=True, text=True, check=False,
-    )
-    assert not matched_exec.exists() or matched_exec.read_text() == "verified_py", verify_stale.stderr
+    site = tmp_path / "matched"
+    imported, hub = _transformers_site(site, commit, "stale")
+    direct = (f"import lineage_reference as lr\n"
+              f"assert lr.verified_transformers({commit[:10]!r}) == {commit!r}\n"
+              f"assert lr.verified_transformers({commit!r}) == {commit!r}\nimport transformers")
+    for expected, args in (
+            ("verified_py", (*command, commit[:10])),
+            ("stale___pyc", ("-c", "import transformers")),
+            ("verified_py", ("-c", direct))):
+        checked = run(site, *args)
+        assert checked.returncode == 0 and imported.read_text() == expected, checked.stderr
+        imported.unlink()
+    assert hub.exists()
+    checked = run(site, *command, commit, *verify)
+    assert not imported.exists() or imported.read_text() == "verified_py", checked.stderr

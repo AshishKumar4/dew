@@ -118,7 +118,11 @@ def tokenizer_of(processor: TaskProcessor | None) -> Tokenizer | None:
             Processor(reference=PreTrainedTokenizerBase() as tokenizer)
             | Processor(reference=ProcessorMixin(tokenizer=PreTrainedTokenizerBase() as tokenizer))
         ):
-            return HFTokenizer(str(tokenizer.name_or_path), local_files_only=True)
+            source = processor.tokenizer_source
+            if source is None:
+                return HFTokenizer(str(tokenizer.name_or_path), local_files_only=True)
+            return HFTokenizer(source.spelled(), local_files_only=True, subfolder=source.subfolder,
+                               trust_remote_code=source.remote_code)
         case _:
             return None
 
@@ -1071,7 +1075,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
             None if self.model.context is None else record(to_record(self.model.context, Condition),
                                                            "context condition"),
             None if self.image_processor is None or self.image_processor.directory is None
-            else self.image_processor.source_files())
+            else self.image_processor.source_files(),
+            self.tokenizer.subfolder if isinstance(self.tokenizer, HFTokenizer) else None)
 
     def recorded_model(self) -> nn.Module:
         """The backbone; the head is a task setting of its own."""

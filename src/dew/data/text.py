@@ -48,7 +48,7 @@ if TYPE_CHECKING:
 
 
 _load_lock = threading.Lock()
-_loaded: dict[tuple[str, str | None, bool, str | None, str | None], PreTrainedTokenizerBase] = {}
+_loaded: dict[tuple[str, str | None, bool, str | None, str | None, bool], PreTrainedTokenizerBase] = {}
 
 RENAMED_TOKENIZERS: Mapping[str, str] = {
     # Dream-org/Dream-v0-Base-7B's tokenization_dream.py at 6572adb5 is transformers 4.46's
@@ -85,14 +85,11 @@ class PinnedTokenizer:
             raise TypeError(f"a pinned tokenizer's files are a mapping, not {files!r}")
         return {str(path): str(digest) for path, digest in files.items()}
 
-    def transformers(self, *, cls: str | None = None) -> PreTrainedTokenizerBase:
-        """The transformers tokenizer of these files, whose chat template
-        renders conversations, as transformers' class `cls` where a reader
-        names one (a CLIP tower's slow `CLIPTokenizer`). A directory is read
-        where it is, so the load reaches no hub, and it is the one load every
-        reader of these files shares (`load_tokenizer`): keyed by their hashes,
-        so a directory whose files changed since a load loads again."""
-        return load_tokenizer(self.directory, contents=files_digest(self.files), cls=cls)
+    def transformers(self, *, cls: str | None = None, trust_remote_code: bool = False
+                     ) -> PreTrainedTokenizerBase:
+        """Load these exact files, sharing one reader per digest, class and code grant."""
+        return load_tokenizer(self.directory, contents=files_digest(self.files), cls=cls,
+                              local_files_only=True, trust_remote_code=trust_remote_code)
 
 
 def files_digest(files: Mapping[str, str]) -> str:
@@ -102,11 +99,13 @@ def files_digest(files: Mapping[str, str]) -> str:
     return hashlib.sha256(json.dumps(dict(files), sort_keys=True).encode()).hexdigest()[:24]
 
 
-def pin_tokenizer(name: str, *, local_files_only: bool = False) -> PinnedTokenizer:
+def pin_tokenizer(name: str, *, local_files_only: bool = False, code: bool = False,
+                  subfolder: str | None = None) -> PinnedTokenizer:
     """Resolve `name` once (`pin_files`), with every file its loader can read hashed."""
     if name == "byte":
         raise ValueError("'byte' names Dew's byte vocabulary (ByteTokenizer), which has no tokenizer files")
-    return PinnedTokenizer(*pin_files(name, _TOKENIZER_FILES, local_files_only=local_files_only))
+    patterns = [*_TOKENIZER_FILES, "*.py"] if code else _TOKENIZER_FILES
+    return PinnedTokenizer(*pin_files(name, patterns, local_files_only=local_files_only, subfolder=subfolder))
 
 
 HUB_SNAPSHOT = re.compile(
@@ -128,14 +127,16 @@ def snapshot_here(name: str) -> str:
     return f"{found['repo'].replace('--', '/', 1)}@{found['commit']}"
 
 
-def pin_files(name: str, patterns: Sequence[str], *,
-              local_files_only: bool = False) -> tuple[Mapping[str, object], str]:
+def pin_files(name: str, patterns: Sequence[str], *, local_files_only: bool = False,
+              subfolder: str | None = None) -> tuple[Mapping[str, object], str]:
     """Resolve `name` once: a local directory, or a hub repo (optionally `repo@revision`) downloaded at
     the commit its revision names, with every file of `patterns` hashed: the snapshot an identity holds
     (its repo, the commit and each file's hash) and the directory to read those files from, one commit by
     construction. The Hub cache keeps a commit's files in a directory named for the commit, which is the
     revision recorded; offline (`HF_HUB_OFFLINE`), or with `local_files_only`, the name resolves to the
     commit the local cache holds."""
+    if subfolder and not inside(subfolder):
+        raise ValueError("tokenizer subfolder must stay inside the resolved source")
     directory = Path(name)
     repo = resolved = None
     if not directory.is_dir():
@@ -146,6 +147,8 @@ def pin_files(name: str, patterns: Sequence[str], *,
         directory = Path(snapshot_download(repo, revision=revision, allow_patterns=list(patterns),
                                            local_files_only=local_files_only))
         resolved = directory.name
+    if subfolder:
+        directory /= subfolder
     files = {str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
              for pattern in patterns
              for path in directory.rglob(pattern) if path.is_file()}
@@ -153,23 +156,20 @@ def pin_files(name: str, patterns: Sequence[str], *,
 
 
 def load_tokenizer(name: str, *, revision: str | None = None, local_files_only: bool = False,
-                   contents: str | None = None, cls: str | None = None) -> PreTrainedTokenizerBase:
+                   contents: str | None = None, cls: str | None = None,
+                   trust_remote_code: bool = False) -> PreTrainedTokenizerBase:
     """The HF tokenizer of a hub repo or local directory, loaded once per process, or once per
     `contents`, the digest of a directory's files where a caller pinned them (`PinnedTokenizer`).
 
-    Every Dew path that needs an HF tokenizer loads it here, so one name at
-    one revision is one object however many readers share it. A release whose
-    tokenizer is a transformers class renamed in its own remote code loads as
-    that class (`RENAMED_TOKENIZERS`); a reader that needs one class of
-    transformers' own names it (`cls`, a CLIP tower's slow `CLIPTokenizer`,
-    ledger 3013), a load of its own.
+    Readers share a tokenizer only under the same trust decision. A named `cls` or a known
+    rename (`RENAMED_TOKENIZERS`) uses the library class directly.
     """
     repo, separator, pinned = name.rpartition("@")
     if separator and not Path(name).exists():
         if revision is not None and revision != pinned:
             raise ValueError(f"tokenizer {name} and revision={revision!r} disagree")
         name, revision = repo, pinned
-    key = (name, revision, local_files_only, contents, cls)
+    key = (name, revision, local_files_only, contents, cls, trust_remote_code)
     held = _loaded.get(key)
     if held is not None:
         return held
@@ -187,6 +187,7 @@ def load_tokenizer(name: str, *, revision: str | None = None, local_files_only: 
             renamed = cls if cls is not None else RENAMED_TOKENIZERS.get(str(stated.get("tokenizer_class")))
             loaded = (AutoTokenizer.from_pretrained(
                 name, revision=revision, local_files_only=local_files_only,
+                trust_remote_code=trust_remote_code,
                 config=_dispatch_config(name, revision, local_files_only)) if renamed is None
                 else getattr(transformers, renamed).from_pretrained(name, revision=revision,
                                                                     local_files_only=local_files_only))
@@ -596,22 +597,17 @@ class ByteTokenizer:
 
 
 class HFTokenizer:
-    """A Hugging Face tokenizer, resolved from its hub name or local directory
-    on first use.
-
-    It resolves its name once (`pinned`), and its identity (`dependencies`)
-    and every encoding read that one resolution, here and in any process it
-    is pickled to, so a hub name that moves, or another revision of it a
-    process already loaded, never encodes rows under the identity of this
-    one. Because it resolves lazily, `import dew.data.text` (and
-    `import dew.data`) does not import `transformers` or look anything up on
-    the hub until a caller uses the tokenizer.
+    """Resolve one HF revision on first use. Workers encode from that same snapshot. A trusted
+    custom tokenizer pins its Python sources alongside the vocabulary and templates. A fresh
+    reader of a saved run must independently trust the source or the run.
     """
 
     def __init__(self, name: str, *, local_files_only: bool = False, files: Mapping[str, str] | None = None,
-                 held: str | None = None):
+                 held: str | None = None, trust_remote_code: bool = False, subfolder: str | None = None):
         self.name = name
         self.local_files_only = local_files_only
+        self.trust_remote_code = trust_remote_code
+        self.subfolder = subfolder
         # The file hashes a record holds of the tokenizer it names, which its files must hash to here, each
         # path confined to the tokenizer's directory before any file is read or written by it.
         self.files = None if files is None else confined_files(files)
@@ -622,10 +618,9 @@ class HFTokenizer:
     def pinned(self) -> PinnedTokenizer:
         """The name resolved once to immutable files (`pin_tokenizer`), refused where they are not the
         files a record holds (`files`): a tokenizer is what its files are, wherever they stand."""
-        source = self.name
-        if self.files is not None and self.held is not None:
-            source = held_copy(self.held, self.files) or source
-        pinned = pin_tokenizer(source, local_files_only=self.local_files_only)
+        copied = None if self.files is None or self.held is None else held_copy(self.held, self.files)
+        pinned = pin_tokenizer(copied or self.name, local_files_only=self.local_files_only,
+                               code=self.trust_remote_code, subfolder=None if copied else self.subfolder)
         if self.files is not None and pinned.files != self.files:
             differing = sorted(path for path in {*pinned.files, *self.files}
                                if pinned.files.get(path) != self.files.get(path))
@@ -638,7 +633,7 @@ class HFTokenizer:
 
     @property
     def tokenizer(self) -> PreTrainedTokenizerBase:
-        return self.pinned.transformers()
+        return self.pinned.transformers(trust_remote_code=self.trust_remote_code)
 
     @property
     def vocab_size(self) -> int:
@@ -1316,7 +1311,7 @@ def copy_checked(source: epath.Path, target: epath.Path, files: Mapping[str, str
 
 
 def tokenizer_for(name: str, *, local_files_only: bool = False, files: Mapping[str, str] | None = None,
-                  held: str | None = None) -> ByteTokenizer | HFTokenizer:
+                  held: str | None = None, subfolder: str | None = None) -> ByteTokenizer | HFTokenizer:
     """Builds the tokenizer `name` asks for.
 
     `byte` is dew's own utf-8 vocabulary; any other name is the HF tokenizer
@@ -1329,4 +1324,16 @@ def tokenizer_for(name: str, *, local_files_only: bool = False, files: Mapping[s
     """
     if name == "byte":
         return ByteTokenizer()
-    return HFTokenizer(name, local_files_only=local_files_only, files=files, held=held)
+    code = files is not None and any(path.endswith(".py") for path in files)
+    if code:
+        from dew.registry import trusts_source
+
+        # A record describes the files, never permission to execute them. Trust in an original
+        # source alone allows reading its checked files, not code supplied by an untrusted run.
+        if held is None or not trusts_source(held):
+            repo = name if Path(name).is_dir() else name.rsplit("@", 1)[0]
+            if (repo != name and Path(repo).is_dir()) or not trusts_source(repo):
+                raise ValueError(f"the tokenizer requires code from {repo!r}; trust that source to load it")
+            held = None
+    return HFTokenizer(name, local_files_only=local_files_only, files=files, held=held,
+                       trust_remote_code=code, subfolder=subfolder)

@@ -160,6 +160,7 @@ class ResumeRead:
 
 
 _READING = untraced(contextvars.ContextVar[ResumeRead | None]("reading_resume", default=None))
+SOURCE_SHAPES = untraced(contextvars.ContextVar("source_shapes", default=False))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -472,14 +473,14 @@ class TrainerConfig:
 
     def source_placement(self, *, frozen: bool) -> SourcePlacement:
         """Where a run that starts from a source (`Pretrained.load`) reads it: the load's keywords,
-        `frozen` where the run keeps the source as it is (an adapter trained over it). A run that
-        resumes reads no weights (`resumes`), as its checkpoint holds them. A frozen source is read onto
+        `frozen` where the run keeps the source as it is (an adapter trained over it). Preparing an
+        ahead compilation or a resume needs only shapes and dtypes. A frozen source is read onto
         this run's mesh, sharded as its layout shards the state, each process reading its devices'
         shards, and the start takes those arrays as they are (`Trainer.place`): the run and its
         objective hold one copy. A source the run trains stays on the host, as its start copies the
         arrays it trains, and so does one whose state lives on the host (`Layout.host` holds the
         variables) or keeps its frozen tree whole (`frozen_whole`), which its start places itself."""
-        if self.resumes():
+        if SOURCE_SHAPES.get() or self.resumes():
             return {"weights": False}
         layout = Layout() if self.layout is None else self.layout
         if not frozen or "variables" in layout.host or layout.frozen_whole:
