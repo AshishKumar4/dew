@@ -582,7 +582,8 @@ def side_by_side(projections: Sequence[nn.Module], x: jax.Array
     if len(projections) < 2 or projections[0].is_initializing() or not plain_denses(projections):
         return None
     case = BesideCase(projections, x)
-    if case.found.recipe and all(requirement.holds(case) for requirement in RECIPE_BESIDE_SUPPORTS):
+    if (case.found.recipe and forced(Choice.QKV) != 'apart'
+            and all(requirement.holds(case) for requirement in RECIPE_BESIDE_SUPPORTS)):
         return functools.partial(concatenated_dense, x, projections)
     if select(BESIDE, case).kernel != 'joined':
         return None
