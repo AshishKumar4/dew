@@ -795,6 +795,12 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
                                                                 mutable=["exits"]))(variables).jaxpr)
 
     assert dots(scored) < dots(every)
+    # The counts read the same: the coda runs at each scored exit and at the last pass, the final norm at
+    # each scored exit.
+    from dew.nn.backbones.decoder_counts import final_norm_runs, layer_passes
+
+    assert [layer_passes(model, 3) for model in (every, scored)] == [3, 2]
+    assert final_norm_runs(every) - final_norm_runs(scored) == int(every.normed_output)
 
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
