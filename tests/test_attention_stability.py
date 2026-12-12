@@ -925,16 +925,6 @@ def frozen_triton_unsplit_is_finite(family: str) -> None:
 
 
 @functools.cache
-def mosaic_families() -> tuple[str, ...]:
-    return tuple(f for f in TEMPLATE_FAMILIES if _mosaic_takes(FAMILIES[f], _drawn_first(f)))
-
-
-@functools.cache
-def hookless_families() -> tuple[str, ...]:
-    return tuple(f for f in mosaic_families() if _drawn_first(f)[3] is None)
-
-
-@functools.cache
 def _jitted_template_decode(lengths_key: tuple | None) -> Callable:
     lengths = None if lengths_key is None else _thaw_value(lengths_key)
 
