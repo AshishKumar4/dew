@@ -157,6 +157,7 @@ class Choice(enum.StrEnum):
     MERGE = 'merge'
     """How a split walk's slices merge (`dew.nn.kernels.templates.merged`), decided without a selector:
     "mosaic", Mosaic GPU's launch, or "triton", Pallas Triton's (the default `merged._uses_mosaic` states)."""
+    MX_QUANTIZE = 'mx_quantize'
     MXFP8 = 'mxfp8'
     NARROW_COPIES = 'narrow_copies'
     NVFP4 = 'nvfp4'

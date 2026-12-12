@@ -131,6 +131,8 @@ def _score_program(names: tuple):
 def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *, rows: int = ROWS,
                 heads: int = 4):
     def draw(seed: int):
+        if not names:
+            return (), None
         streams = jax.random.split(jax.random.fold_in(jax.random.key(77), seed), 6)
         params = []
         if "alibi" in names:
@@ -625,7 +627,7 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
     score_kinds = tuple(kinds)
     target = targets.TARGETS[generation_name]
-    arrays = {"query": shape, "value": shape, "query_ids": None,
+    arrays = {"query": shape, "key": shape, "value": shape, "query_ids": None,
               "residuals": template.Kept.SPLIT if step else template.Kept.NONE}
     fwd = attention_triton.TritonForward(score_kinds=score_kinds)
     bwd = attention_triton.TritonBackward(score_kinds=score_kinds)
@@ -682,8 +684,9 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
         required.update((k, joint(cfg)) for cfg in configs for k in ("attention_dq", "attention_dkv"))
     if algebra.headroom(dtype):
         # A scaled launch can retile if the pin does not fit its additional registers.
-        scaled = {cfg for kernel, cfg in staged if kernel == "attention_forward_scaled"}
-        assert scaled, staged
+        rare = attention_triton.TritonForward(score_kinds=score_kinds, scaled=True)
+        bound = tokamax.BoundArguments(rare, arrays)
+        scaled = {cfg if rare.legal(bound, cfg, target) else rare.derived(bound, target) for cfg in configs}
         required.update((kernel + "_scaled", cfg) for cfg in scaled for kernel in walks)
     assert required <= staged.keys(), required - staged.keys()
     return staged

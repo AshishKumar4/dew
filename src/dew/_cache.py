@@ -515,6 +515,10 @@ ALGEBRA = _context(Passes())
 """The algebra pass's switch (`Passes`), keyed on as `KERNEL_TUNES` is: a program a switch traced is never run
 under another, and the accuracy gate opens it per arm (docs/design/algebra.md §6.7)."""
 
+INLINE_DEFAULT = _context(default_value=False)
+"""An algebra declaration whose platform choices `forms.inlined` resolves to their default arms.
+Keep its nested traces separate from calls that execute the CPU wide sums."""
+
 DERIVED = _context(default_value=False)
 """Whether the templates take their algebra's derived forms (`dew.algebra.forms.derived`) in place of their
 hand-written ones, keyed on as `ALGEBRA` is: a program traced under one set of forms is never run under the
@@ -666,6 +670,10 @@ NUMERICS = _context(None)
 """The run's numerics `dew.nn.kernels.generation.run_precision` holds in this thread
 (`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
 run's numerics, its outputs' dtype and its ops' forms, traces again under another's."""
+
+TARGETED_DIVISION = _context(default_value=False)
+"""Only a trace compiled through `compiling.targeted` can rely on the CUDA divider rounding to nearest.
+Separate its nested jits from those reached by a plain JAX call."""
 
 PROJECTION_ROLE = _context(None)
 """The role of the projections a trace is in (`dew.nn.numerics.projection_role`), None outside any, keyed on

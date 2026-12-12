@@ -457,15 +457,14 @@ def test_route_selection_receipts_prologues_key_columns_and_forms():
     # `Numerics.forms` matches explicit arguments bitwise; invalid form refused.
     spans = template.spans(QUERIES, KEYS, ROWS, causal=True)
     q0, k0, v0, _, do0 = drawing(QUERIES, KEYS, jnp.float32, sinks=False)(0)
+    def run(**options):
+        step = with_gradients(lambda q, k, v: attention_route.attend(q, k, v, spans, **options))
+        return jax.tree.leaves(jax.jit(step)(q0, k0, v0, do0))
+
     for form, named in (("accurate", {"natural": True, "accurate": True}), ("fast", {})):
         with generation.run_precision(Numerics(forms=form)):
-            got = jax.tree.leaves(jax.jit(lambda q, k, v: (
-                lambda o, p: (o, p(do0)))(*jax.vjp(lambda a, b, c: attention_route.attend(a, b, c, spans),
-                                                   q, k, v)))(q0, k0, v0))
-        want = jax.tree.leaves(jax.jit(lambda q, k, v, kw=named: (
-            lambda o, p: (o, p(do0)))(*jax.vjp(lambda a, b, c: attention_route.attend(a, b, c, spans, **kw),
-                                               q, k, v)))(q0, k0, v0))
-        for mine, theirs in zip(got, want, strict=True):
+            got = run()
+        for mine, theirs in zip(got, run(**named), strict=True):
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
     with pytest.raises(ValueError):
         Numerics(forms="exact")
@@ -505,6 +504,11 @@ def test_route_selection_receipts_prologues_key_columns_and_forms():
         fwd_obs, bwd_obs = observed
         assert fwd_obs.config == fwd_obs.op.tuning_config(fwd_obs.op.completed(fwd_obs.arguments, pin))
     assert isinstance(bwd_obs.op, attention_mosaic.MosaicBackward) and prepared == [(), ("mosaic",)]
+    prepared.clear()
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="triton"),
+          generation.routes() as routes):
+        jax.eval_shape(lambda q, k, v: attention_route.attend(q, k, v, sp128, kh), q_p, k_p, k_p)
+    assert len(prepared) == 1
 
     q64 = jnp.zeros((1, 64, 1, 64), jnp.bfloat16)
     sp64 = template.spans(64, 64, 1)

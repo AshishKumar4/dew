@@ -33,8 +33,8 @@ from jax._src.interpreters import pxla
 from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
-from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
-from dew._devices import deviceless, run_flag
+from dew import _cache, _environment, _facts, _records, _stated, _xla_flags, algebra, communicators
+from dew._devices import backend_option, deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
@@ -381,6 +381,23 @@ def pallas_backends_imported() -> None:
     importlib.import_module("jax.experimental.pallas.mosaic_gpu")
     importlib.import_module("jax.experimental.pallas.tpu")
     importlib.import_module("jax.experimental.pallas.triton")
+
+
+def _division_context(targeted: bool, options: jax.stages.CompilerOptions | None):
+    """Only NVFP4 uses the distinction. Preserve shared traces for other recipes."""
+    policy = _cache.NUMERICS.value
+    if policy is None or policy.low_precision is None or policy.low_precision.recipe != "nvfp4":
+        return contextlib.nullcontext()
+    from dew.nn.kernels.templates.compiling import EXACT_DIVISION
+
+    name, required = EXACT_DIVISION
+    # Rounding to nearest alone does not preserve a subnormal tensor scale.
+    ftz = (options or {}).get("xla_gpu_ftz", xla_flag("xla_gpu_ftz"))
+    gradual = ftz is None or str(ftz).lower() in ("0", "false")
+    # An explicit process mode leaves the program's own backend settings untouched.
+    program = _xla_flags.backend_entries(str((options or {}).get(BACKEND_OPTIONS, "")))
+    nearest = all(mode in (None, required) for mode in (backend_option(name), program.get(name)))
+    return _cache.TARGETED_DIVISION(targeted and gradual and nearest)
 
 
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
@@ -1233,7 +1250,7 @@ class OuterProgram:
         # it holds, else compiled again (`_reserved` lets it go).
         return kept if _holds(kept.reads, refusals) else self._kept_for(key, args, kwargs, refusals)
 
-    def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered
+    def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered, *, targeted: bool = True
                        ) -> tuple[jax.stages.Lowered, tuple[bool, ...], tuple, Facts]:
         """The call's program lowered, its launches certified aside while it traces
         (`report.certifying_aside`), and lowered afresh (`_relowered`) while it launches a refused config
@@ -1247,22 +1264,24 @@ class OuterProgram:
         traces: list[tuple[jax.stages.Traced, tuple, Facts]] = []
 
         def lowered() -> jax.stages.Lowered:
-            traces.append(self._snapshot_trace(args, kwargs))
+            traces.append(self._snapshot_trace(args, kwargs, targeted=targeted))
             return traces[-1][0].lower()
 
-        program = report.lowered_aside(lowered, lambda: self._relowered(args, kwargs, relowered),
-                                       lambda lowered: lowered)
+        retry = functools.partial(self._relowered, args, kwargs, relowered, targeted=targeted)
+        program = report.lowered_aside(lowered, retry, lambda lowered: lowered)
         # Its outputs' weak types, its first trace's: a relowering steps a launch's config, which changes
         # no output. Its refusals and facts the program's own: a relowering's, else its trace's.
         under, reads = next(((refused, reads) for _, relowering, refused, reads in relowered
                              if relowering is program), traces[-1][1:])
         return program, _weak_types(traces[0][0]), under, reads
 
-    def _relowered(self, args: tuple, kwargs: dict, relowered: Relowered) -> jax.stages.Lowered:
+    def _relowered(self, args: tuple, kwargs: dict, relowered: Relowered, *,
+                   targeted: bool = True) -> jax.stages.Lowered:
         """A call's program traced afresh past a spill's refused config (`report.compiled`'s `relower`), on
         the thread that keeps it, each relowering with its jit and the launches refused as it traced kept in
         `relowered`."""
-        traced, refused, fresh, reads = self._stable_trace(args, kwargs, fresh=True)
+        with _division_context(targeted, self.options):
+            traced, refused, fresh, reads = self._stable_trace(args, kwargs, fresh=True)
         relowering = traced.lower()
         relowered.append((fresh, relowering, refused, reads))
         return relowering
@@ -1448,18 +1467,24 @@ class OuterProgram:
         """The call's program lowered as its compile lowers it (`_lowered_aside`): its launches certified
         aside while it traces, on the compile threads, and lowered afresh past a refused config (traced and
         lowered alone, each launch would be certified in turn on the tracing thread)."""
-        return self._lowered_aside(args, kwargs, [])[0]
+        return self._lowered_aside(args, kwargs, [], targeted=False)[0]
 
     def trace(self, *args, **kwargs) -> jax.stages.Traced:
+        return self._snapshot_trace(args, kwargs, targeted=False)[0]
+
+    def _targeted_trace(self, *args, **kwargs) -> jax.stages.Traced:
+        """The trainer's trace, whose executable takes the same options as an ordinary Dew call."""
         return self._snapshot_trace(args, kwargs)[0]
 
-    def _snapshot_trace(self, args: tuple, kwargs: dict) -> tuple[jax.stages.Traced, tuple, Facts]:
+    def _snapshot_trace(self, args: tuple, kwargs: dict, *,
+                        targeted: bool = True) -> tuple[jax.stages.Traced, tuple, Facts]:
         """A call's trace, the launches refused as it traced (`report.refusal_snapshot`) and the facts it
         read, its jit their own call's (`_held_jit`), as JAX's trace cache keys on none of them: a trace
         after a seeded refusal derives past it (row 12165)."""
-        traced, refused, made, reads = self._stable_trace(args, kwargs, fresh=False)
-        if (key := self._held_key(args, kwargs)) is not None:
-            self._validated(key, made)
+        with _division_context(targeted, self.options):
+            traced, refused, made, reads = self._stable_trace(args, kwargs, fresh=False)
+            if (key := self._held_key(args, kwargs)) is not None:
+                self._validated(key, made)
         return traced, refused, reads
 
     def _stable_trace(self, args: tuple, kwargs: dict, *, fresh: bool

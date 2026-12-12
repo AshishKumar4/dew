@@ -41,7 +41,6 @@ from dew.nn.precision import (
     compensated_add,
     compensated_difference,
     exact_products,
-    float64_sum,
     fp32_result_dot_general,
     two_product,
     two_sum,
@@ -828,7 +827,6 @@ def test_a_division_asked_to_round_to_nearest_is_stated_through_every_transforma
 EXACTLY_DIVIDED_COMPILES = """
 import json, pathlib, sys
 import jax
-# The backend opened before Dew is imported, as a run's may be.
 jax.devices()
 import jax.numpy as jnp
 from kernel_compile import lowered_for
@@ -845,11 +843,9 @@ for name, divided in (("divided_exactly", divided_exactly), ("plainly", plainly)
     lowered = lowered_for(divided, (spec, spec), "sm90")
     compiling.xla_compiled(lowered, None)
     options = compiling.targeted(lowered, {BACKEND_OPTIONS: "-held=1"})[BACKEND_OPTIONS]
-    # The PTX XLA dumped for its module (`--xla_dump_to`), its divisions' instructions.
     dumped = pathlib.Path(sys.argv[1])
     ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{name}" in path.name)
     found[name] = [options, sorted({each for each in ("div.rn.f32", "div.full.f32") if each in ptx})]
-    # What was dumped, where no PTX names the module: the witness's own diagnosis.
     found[name] += [] if ptx else [sorted(path.name.split(".", 2)[-1] for path in dumped.rglob("*")
                                           if path.is_file() and name in path.name)]
 print(json.dumps(found))
@@ -857,17 +853,9 @@ print(json.dumps(found))
 
 
 def test_a_cuda_program_dividing_exactly_compiles_with_fp32_division_rounded_to_nearest(tmp_path):
-    """A program holding a division it asks the GPU to round to nearest (`divided_exactly`), compiled for a
-    compile-only H100 through Dew's one compile (`compiling.xla_compiled`), compiles with XLA:GPU's fp32
-    division rounded to nearest (`compiling.EXACT_DIVISION` among its backend's options,
-    `compiling.targeted`): its PTX divides by `div.rn.f32`, where one dividing plainly keeps XLA:GPU's
-    own `div.full.f32`, and the backend options it was given stay beside it (`options.merged`). Run in a
-    process whose import of Dew names no backend option, as one will once programs state their
-    division."""
+    """A marked division changes rounding in its own program and preserves other backend options."""
     from process_support import fresh
 
-    # A cache of its own: one JAX's persistent cache answered would compile nothing to dump.
-    # XLA dumps a module's PTX where its emitters' dumps take it (`--xla_dump_emitter_re`).
     dumped = tmp_path / "dumped"
     found = fresh(EXACTLY_DIVIDED_COMPILES, str(dumped), cache_dir=tmp_path / "cache",
                   flags=f"--xla_dump_to={dumped} --xla_dump_emitter_re=ptx")
@@ -876,16 +864,18 @@ def test_a_cuda_program_dividing_exactly_compiles_with_fp32_division_rounded_to_
 
 
 ROUNDED_SITES_COMPILE = """
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 import jax
 jax.devices()
 import jax.numpy as jnp
 import numpy as np
-from kernel_compile import lowered_for
+from kernel_compile import compiling_for, lowered_for
 from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
 from dew.diffusion.schedules import DiscreteNoiseScheduler
 from dew.nn.division import divided_exactly
+from dew.nn.kernels import formats, generation, options
 from dew.nn.kernels.templates import compiling
+from dew.nn.numerics import NVFP4
 from dew.sampling.guidance import _clipped, _projected_components
 
 process = Process(DiscreteNoiseScheduler(np.linspace(1e-4, 0.02, 1000)), EpsilonPredictionTransform(),
@@ -909,30 +899,39 @@ def divided_gradient(x, y):
 image = jax.ShapeDtypeStruct((2, 4, 8, 8), jnp.float32)
 steps = jax.ShapeDtypeStruct((16,), jnp.int32)
 rows = jax.ShapeDtypeStruct((8, 128), jnp.float32)
+
+@jax.jit
+def quantize(x):
+    return formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -127))
+
+mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90"), ("data",))
+with compiling_for("sm90", mesh), generation.run_precision(NVFP4):
+    inputs = rows.update(sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+    program = options.jit(quantize)
+    assert not compiling.exactly_divided(program.lower(inputs))
+    program.compiled(inputs)
+    flags = os.environ["XLA_FLAGS"]
+    os.environ["XLA_FLAGS"] = flags + " --xla_backend_extra_options=-nvptx-prec-divf32=2"
+    for override in ({"xla_gpu_ftz": True}, {options.BACKEND_OPTIONS: "-nvptx-prec-divf32=1"}):
+        call = options.owned_program(quantize, step=override)
+        assert not compiling.exactly_divided(call._targeted_trace(inputs).lower())
+    os.environ["XLA_FLAGS"] = flags
 sites = {apg_projection: (image, image), apg_clip: (image,), min_snr_weight: (steps,),
-         schedule_snr: (steps,), divided_gradient: (rows, rows)}
+         schedule_snr: (steps,), divided_gradient: (rows, rows), quantize: None}
 dumped = pathlib.Path(sys.argv[1])
 found = {}
 for site, specs in sites.items():
-    compiling.xla_compiled(lowered_for(site, specs, "sm90"), None)
+    if specs is not None:
+        compiling.xla_compiled(lowered_for(site, specs, "sm90"), None)
     ptx = "".join(path.read_text() for path in dumped.rglob("*.ptx") if f"jit_{site.__name__}" in path.name)
-    # None where XLA dumped no PTX of the program, so a missing dump never reads as dividing nothing.
     instructions = re.findall(r"\\b(?:div|rcp|r?sqrt)\\.[a-z.]*f(?:32|64)\\b", ptx)
     found[site.__name__] = sorted(set(instructions)) if ptx else None
 print(json.dumps(found))
 """
-"""Each site whose division Dew asks the GPU to round to nearest, compiled for a compile-only H100, by the
-instructions its PTX divides, takes reciprocals and takes square roots with."""
 
 
 def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_path):
-    """Each division Dew's numerics ask the GPU to round to nearest (`divided_exactly`): APG's projection and
-    clip (`sampling.guidance`), min-SNR's weight and the schedule's SNR it reads (`diffusion`), and a
-    division's own gradient, compiled for a compile-only H100 in a process whose import of Dew names no
-    backend option: each program's PTX divides fp32 and takes fp32 reciprocals rounded to nearest alone
-    (`div.rn.f32`, `rcp.rn.f32`), the modes every division took under the process flag those sites leaned
-    on; the clip's norm, its square root held apart from the quotient, takes it in float64 rounded to
-    nearest (`sqrt.rn.f64`), never the approximate fp32 root; a program whose PTX went undumped fails it."""
+    """Inspect CUDA rounding in the real callers, including a subnormal NVFP4 tensor scale."""
     from process_support import fresh
 
     dumped = tmp_path / "dumped"
@@ -941,7 +940,7 @@ def test_each_division_dew_rounds_to_nearest_compiles_so_in_its_own_program(tmp_
     rounded = ["div.rn.f32"]
     assert found == {"apg_projection": rounded, "apg_clip": [*rounded, "sqrt.rn.f64"],
                      "min_snr_weight": rounded, "schedule_snr": rounded,
-                     "divided_gradient": [*rounded, "rcp.rn.f32"]}, found
+                     "divided_gradient": [*rounded, "rcp.rn.f32"], "quantize": rounded}, found
 
 
 def test_a_division_asked_to_round_to_nearest_differentiates_as_jax_s_own_division():
@@ -1817,14 +1816,28 @@ def test_an_exact_power_of_two_past_float32s_range_is_its_field():
     np.testing.assert_array_equal(ceiling.view(np.uint32), np.uint32([0, 0x7F800000, 0x80000000]))
 
 
-def test_a_float64_sum_widens_its_subnormal_operands_exactly():
-    """`float64_sum`, Dew's wide CPU arithmetic's sum, of fp32 operands below the least normal: `2^-149 2^127`
-    and `(2^-126 - 2^-149) 2^127` taken in float64 and rounded once to fp32, `2^-22` and `2 - 2^-22`, where
-    widened by a cast XLA:CPU flushed them and each product was 0 (rows 8966, 9780)."""
-    lhs = jnp.asarray(np.asarray([[1], [0x7FFFFF]], np.uint32).view(np.float32))
-    found = float64_sum(jnp.matmul, lhs, jnp.asarray([[2.0 ** 127]], jnp.float32), dtype=jnp.float32)
-    assert found.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(found), np.float32([[2.0 ** -22], [2.0 - 2.0 ** -22]]))
+def test_a_float64_sum_widens_its_subnormal_operands_exactly(monkeypatch):
+    """Deriving a product traces it once. Reusing it on the CPU must still widen subnormals."""
+    from dew.algebra.forms import inlined
+    from dew.nn.precision import WIDE_CPU_ARITHMETIC, accumulated
+
+    traces = []
+    def product(a, b, **options):
+        traces.append(a.dtype)
+        return jnp.matmul(a, b, **options)
+
+    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, "1")
+    contracted = jax.jit(lambda a, b: accumulated(product, a, b))
+    with jax.default_device(jax.devices("cpu")[0]):
+        lhs = jnp.asarray(np.uint32([[1], [0x7FFFFF]]).view(np.float32))
+        rhs = jnp.asarray([[2.0 ** 127]], jnp.float32)
+        jax.make_jaxpr(inlined(contracted))(lhs, rhs)
+        assert len(traces) == 1
+        found, pull = jax.vjp(lambda x: contracted(x, rhs), lhs)
+        (gradient,) = pull(lhs)
+    for value in (found, gradient):
+        assert value.dtype == jnp.float32
+        np.testing.assert_array_equal(value, np.float32([[2.0 ** -22], [2.0 - 2.0 ** -22]]))
 
 
 def test_a_host_scalar_widens_at_its_destination():
@@ -1853,20 +1866,6 @@ def test_an_exact_widening_is_strongly_typed():
     with jax.enable_x64(new_val=True):
         found = jax.jit(lambda w: widened_exactly(w, jnp.float64) + jnp.float32(1.0))(weak)
     assert found.dtype == jnp.float64 and float(found) == 1.0 + 2.0 ** -25
-
-
-def test_a_wide_products_cotangent_widens_exactly(monkeypatch):
-    """The gradient of a wide CPU product (`accumulated`, Dew's wide arithmetic) of float32 `[[1]]` and
-    `[[2^127]]` at the subnormal cotangent `2^-149` (built from its bits): `2^-22`, the cotangent widened
-    from its bits into the float64 sum, where XLA:CPU's cast flushed it and the gradient was 0 (base review
-    7fa8fe6c2 F3)."""
-    from dew.nn.precision import WIDE_CPU_ARITHMETIC, accumulated
-
-    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, "1")
-    rhs = jnp.asarray([[2.0 ** 127]], jnp.float32)
-    _, pullback = jax.vjp(lambda lhs: accumulated(jnp.matmul, lhs, rhs), jnp.ones((1, 1), jnp.float32))
-    (gradient,) = pullback(jnp.asarray(np.asarray([[1]], np.uint32).view(np.float32)))
-    np.testing.assert_array_equal(np.asarray(gradient), np.float32([[2.0 ** -22]]))
 
 
 def test_an_integer_compensated_sum_includes_a_supplied_residual():

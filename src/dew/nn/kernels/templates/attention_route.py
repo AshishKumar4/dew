@@ -62,7 +62,6 @@ FORMS = ("fast", "accurate")
 """Template numerical forms (`generation.numerics().forms`)."""
 
 
-@tuning.one_call
 @overload
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
            *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
@@ -77,6 +76,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
            stats: Literal[True]) -> tuple[jax.Array, jax.Array, jax.Array]: ...
 
 
+@tuning.one_call
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
            *, scale: float | None = None, natural: bool | None = None, accurate: bool | None = None,
            operand_dtypes: tuple | None = None, in_key: bool = False, stats: bool = False
@@ -205,29 +205,13 @@ class _Config:
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                     hooks: Hooks) -> tuple[jax.Array, Residuals | OutputResiduals]:
     """Differentiated forward returning checkpoint-named residuals for the backward pass."""
-    narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
-    kept, binding, decodes, mainloop = _planned(narrow_query, narrow_key, narrow_value, spans, hooks, config,
-                                                residuals=True)
-    out, peak, total, anchors, split = _run_forward(
-        narrow_query, narrow_key, narrow_value, spans, hooks, config, kept, binding, decodes, mainloop,
-        residuals=True)
-    if kept is Kept.OUTPUT and mainloop != 'portable' and config.keep_output_residuals:
+    kept, _, launch = _planned(*config.narrowed(query, key, value), spans, hooks, config, residuals=True)
+    out, peak, total, anchors, split = launch()
+    if kept is Kept.OUTPUT and config.keep_output_residuals:
         # The output as it leaves, a hook's fp32 input too: D and the hook's derivative read the one array.
         out, peak, total = checkpoint_name((out, peak, total), Residual.ATTENTION_KEPT)
         return out, OutputResiduals(out, peak, total)
     return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
-
-
-@overload
-def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-             config: _Config, *, residuals: Literal[False]) -> jax.Array:
-    ...
-
-
-@overload
-def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-             config: _Config, *, residuals: Literal[True]) -> tuple[jax.Array, *Residuals]:
-    ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -261,17 +245,17 @@ def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, h
     def triton() -> selection.Refusal | None:
         from dew.nn.kernels.templates import attention_triton
 
-        return (attention_triton.refused(spans, hooks) or unfitted()
-                or (None if interpret else unfitted(certified=True)))
+        return attention_triton.refused(spans, hooks) or unfitted(certified=not interpret)
 
-    on_mosaic = on_gpu() or generation.backend() == 'tpu'
-    case = _Pass(on_gpu() or interpret, on_mosaic or interpret, functools.cache(mosaic), triton)
+    gpu = interpret or on_gpu()
+    case = _Pass(gpu, gpu or generation.backend() == "tpu", functools.cache(mosaic), triton)
     return (selection.select if published else selection.decided)(MAINLOOP, case).kernel
 
 
 def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: bool, published: bool = True):
-    """Resolve `(kept, binding, decodes, mainloop)` for a forward call."""
+    """Return the saved form, whether the kernel holds the query prologue, and the selected launch."""
+    call = query, key, value, spans, hooks
     form = {"scale": config.scale, "natural": config.natural}
     if hooks.rounds is not None:
         # A quantized call's weights round at each row's maximum, which the anchored training walk alone
@@ -290,8 +274,8 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     def binding():
         from dew.nn.kernels.templates import attention_mosaic
 
-        return attention_mosaic.bind_forward(query, key, value, spans, hooks, residuals=kept,
-                                             in_key=config.in_key, out_dtype=config.out_dtype, **form)
+        return attention_mosaic.bind_forward(*call, residuals=kept, in_key=config.in_key,
+                                             out_dtype=config.out_dtype, **form)
 
     @functools.cache
     def decodes():
@@ -307,13 +291,29 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         target = generation.gpu_target()
         return op.declined(ba, target) or (None if decodes() else op.uncertified(ba, target, checked=True))
 
-    def unfitted(**check):
+    @functools.cache
+    def triton():
         from dew.nn.kernels.templates import attention_triton
 
-        return attention_triton.unfitted(query, key, value, spans, hooks, residuals=kept,
-                                         out_dtype=config.out_dtype, **form, **check)
+        return attention_triton.bind_forward(*call, residuals=kept, out_dtype=config.out_dtype, **form)
 
-    return kept, binding, decodes, _mainloop(mosaic, spans, hooks, unfitted, published=published)
+    mainloop = _mainloop(mosaic, spans, hooks, lambda **check: triton()[0](**check), published=published)
+    if mainloop == "mosaic":
+        if decodes():
+            from dew.nn.kernels.templates import attention_decode
+
+            return kept, False, functools.partial(attention_decode.attend, *call, scale=config.scale,
+                                                  in_key=config.in_key)
+        op, ba = binding()
+        return kept, op.query_mod is not None, functools.partial(op.run_bound, ba)
+    if mainloop == "triton":
+        return kept, False, triton()[1]
+
+    def portable():
+        module, tiles = _plain()
+        return module.xla_mainloop(tiles, *call, residuals=residuals, out_dtype=config.out_dtype, **form)
+
+    return Kept.SPLIT if residuals else Kept.NONE, False, portable
 
 
 def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
@@ -322,64 +322,25 @@ def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     if hooks.query.fn is None:
         return False
     config = _Config(None, *run_forms(), None, in_key, _facts.matmul_precision())
-    for residuals in (False, True):
-        _, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals,
-                                                 published=False)
-        if mainloop != 'mosaic' or decodes() or binding()[0].query_mod is None:
-            return False
-    return True
+    return all(_planned(query, key, value, spans, hooks, config, residuals=kept, published=False)[1]
+               for kept in (False, True))
 
 
 @overload
-def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *,
-                 residuals: Literal[False]) -> jax.Array:
-    ...
+def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+             config: _Config, *, residuals: Literal[False]) -> jax.Array: ...
 
 
 @overload
-def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *,
-                 residuals: Literal[True]) -> tuple[jax.Array, *Residuals]:
-    ...
-
-
-@overload
-def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *,
-                 residuals: bool) -> jax.Array | tuple[jax.Array, *Residuals]:
-    ...
-
-
-def _run_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-                 config: _Config, kept: Kept, binding, decodes, mainloop: str, *, residuals: bool):
-    """Run the forward pass on the selected `mainloop`."""
-    form = {"scale": config.scale, "natural": config.natural}
-    if mainloop == 'mosaic':
-        if decodes():
-            from dew.nn.kernels.templates import attention_decode
-
-            return attention_decode.attend(query, key, value, spans, hooks, scale=config.scale,
-                                           in_key=config.in_key)
-        op, ba = binding()
-        return op.run_bound(ba)
-    if mainloop == 'triton':
-        from dew.nn.kernels.templates import attention_triton
-
-        return attention_triton.forward(query, key, value, spans, hooks, residuals=kept,
-                                        out_dtype=config.out_dtype, **form)
-    portable, plain = _plain()
-    return portable.xla_mainloop(plain, query, key, value, spans, hooks, residuals=residuals,
-                                 out_dtype=config.out_dtype, **form)
+def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
+             config: _Config, *, residuals: Literal[True]) -> tuple[jax.Array, *Residuals]: ...
 
 
 @tuning.one_call
 def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: bool):
-    """Plan and run the forward pass on the selected mainloop."""
-    kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
-    return _run_forward(query, key, value, spans, hooks, config, kept, binding, decodes, mainloop,
-                        residuals=residuals)
+    _, _, launch = _planned(query, key, value, spans, hooks, config, residuals=residuals)
+    return launch()
 
 
 def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks) -> jax.Array:
@@ -555,6 +516,7 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     return found
 
 
+@tuning.one_call
 def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
               interpret, query_only, offset=None):
     walked_initial(hooks.initial)

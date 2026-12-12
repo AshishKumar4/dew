@@ -2,10 +2,10 @@
 static choices (`_Backward`), and a step's hook parameters and its weights and score cotangents under the
 forward's statistics (`_scores`)."""
 
+import collections
 import dataclasses
 import functools
-import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable
 from types import MappingProxyType
 
 import jax
@@ -15,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.extend import core as jax_core
 
 from dew.nn import programs
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_gradient as gradient,
@@ -39,6 +39,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     alike_places,
     bundle,
     head_slice,
+    held_hook,
     indexed_views,
     modelled,
     params_read,
@@ -558,7 +559,7 @@ def _trace_step_tile_count(*, block_q: int, block_k: int, backward: bool, natura
     return _peak_live_tiles(jaxpr, tile)
 
 
-_STEP_TILE_CACHE: dict[Hashable, tuple[tuple[weakref.ref, ...], int]] = {}
+_STEP_TILE_CACHE: collections.OrderedDict = collections.OrderedDict()
 _TRACE_Q, _TRACE_K = 128, 256
 
 
@@ -567,7 +568,7 @@ def step_live_tiles(block_q: int, block_k: int, *, spec: algebra.Forward, backwa
                     dropped: bool = False, dtype=jnp.bfloat16, score_mod: Callable | None = None,
                     score_types: tuple = (), keys_first: bool = False, fused: bool = False,
                     runs: int = 1) -> tuple:
-    """Live score tiles in TPU VMEM derived by tracing the emitted step, cached via `tuning._held_key`.
+    """Live score tiles in TPU VMEM derived by tracing the emitted step.
     Hookless calls are shape-invariant once visibility facts (`ragged_q`, `ragged_k`) are fixed and share one
     canonical non-square trace `(_TRACE_Q, _TRACE_K)`; hook-bearing calls trace at `(block_q, block_k)`
     so geometry-dependent score hooks reflect their actual tile live set."""
@@ -576,29 +577,16 @@ def step_live_tiles(block_q: int, block_k: int, *, spec: algebra.Forward, backwa
     ragged_q = algebra.padded_queries(spec) is not None
     ragged_k = spec.form != "spans" and (spec.keys % block_k != 0 or spec.walked_keys is not None)
     span_runs = max(1, runs) if spec.form == "spans" else 0
-    form, ids, raw, natural, subtracted = spec.form, spec.ids, spec.raw, spec.natural, spec.subtracted
-    leaves: list = []
-    hook_key = None if score_mod is None else tuning._held_key(score_mod, leaves)
     trace_q, trace_k = (_TRACE_Q, _TRACE_K) if score_mod is None else (block_q, block_k)
-    cache_key: Hashable = (trace_q, trace_k, backward, natural_form, scaled, accurate, dropped, dtype_name,
-                           hook_key, typed_scores, form, ids, ragged_q, ragged_k, span_runs, raw, natural,
-                           subtracted, keys_first, fused)
+    facts: dict = {
+        "block_q": trace_q, "block_k": trace_k, "backward": backward, "natural_form": natural_form,
+        "scaled": scaled, "accurate": accurate, "dropped": dropped, "dtype": dtype_name,
+        "score_types": typed_scores, "form": spec.form, "ids": spec.ids, "ragged_q": ragged_q,
+        "ragged_k": ragged_k, "span_runs": span_runs, "raw": spec.raw, "natural": spec.natural,
+        "subtracted": spec.subtracted, "keys_first": keys_first, "fused": fused}
+    count = held_hook(score_mod, (step_live_tiles, *facts.items()),
+                      lambda: _trace_step_tile_count(score_mod=score_mod, **facts), store=_STEP_TILE_CACHE)
     tile = (block_k, block_q) if keys_first else (block_q, block_k)
-    entry = _STEP_TILE_CACHE.get(cache_key)
-    if entry is not None and all(ref() is leaf for ref, leaf in zip(entry[0], leaves, strict=True)):
-        return ((tile, jnp.float32),) * entry[1]
-    count = _trace_step_tile_count(
-        block_q=trace_q, block_k=trace_k, backward=backward, natural_form=natural_form,
-        scaled=scaled, accurate=accurate, dropped=dropped, dtype=dtype_name,
-        score_mod=score_mod, score_types=typed_scores, form=form, ids=ids, ragged_q=ragged_q,
-        ragged_k=ragged_k, span_runs=span_runs, raw=raw, natural=natural, subtracted=subtracted,
-        keys_first=keys_first, fused=fused)
-    try:
-        refs = tuple(weakref.ref(leaf, lambda _, key=cache_key: _STEP_TILE_CACHE.pop(key, None))
-                     for leaf in leaves)
-    except TypeError:
-        return ((tile, jnp.float32),) * count
-    _STEP_TILE_CACHE[cache_key] = (refs, count)
     return ((tile, jnp.float32),) * count
 
 
