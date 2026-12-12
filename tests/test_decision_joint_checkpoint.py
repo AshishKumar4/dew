@@ -32,9 +32,8 @@ def test_a_joint_release_answers_as_its_own_model(tmp_path):
     Its logits are judged against the release's over drawn requests by check 1
     (tests/test_release_parity.py: `joint joint`, and `joint fla` where its
     Gated DeltaNet runs the port, fla's algorithm)."""
-    for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
-        (tmp_path / source.name).symlink_to(source.resolve())
-    decide = replace(Decide.from_pretrained(tmp_path), confidence=TopProbability())
+    loaded = Decide.from_pretrained(released("joint", tmp_path / "release"))
+    decide = replace(loaded, confidence=TopProbability())
     layouts = json.loads((TINY / "layouts.json").read_text())
     with np.load(TINY / "logits.npz") as logits:
         for case, request in CASES.items():
@@ -83,6 +82,11 @@ def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
     assert exported.keys() == written.keys()
     for name, tensor in written.items():
         np.testing.assert_array_equal(np.asarray(exported[name]), tensor, err_msg=name, strict=True)
+    if kind == "slot":
+        from dew.decision.layout import SegmentLayout
+
+        with pytest.raises(ValueError):
+            replace(bundle, layout=SegmentLayout.joint_row()).release_plan()
     if kind != "laya":
         backbone = bundle.backbone()
         assert not hasattr(backbone, "head_variables")
@@ -92,3 +96,31 @@ def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
         assert alone.keys() <= exported.keys() and (alone.keys() == exported.keys()) == (kind == "slot_lm")
         for name, tensor in backbone.export().items():
             np.testing.assert_array_equal(alone[name], np.asarray(tensor), err_msg=name, strict=True)
+
+
+def test_a_code_release_loads_its_code_rows_and_refuses_a_different_readout(tmp_path):
+    from safetensors.numpy import save_file
+
+    from dew.data.text import HFTokenizer
+
+    for asset in BACKBONE.iterdir():
+        (tmp_path / asset.name).symlink_to(asset)
+    tokenizer = HFTokenizer(str(tmp_path), local_files_only=True)
+    codes = ["A", "B"]
+    config = {"format_version": 1, "attention_mode": "noncausal_full_attention", "pooling": "last",
+              "prompt_format": "quick-empty-think-medium-v1", "codes": codes,
+              "token_ids": [tokenizer.encode(code, add_special_tokens=False)[0] for code in codes]}
+    path = tmp_path / "decision_config.json"
+    path.write_text(json.dumps(config))
+    rows = np.arange(64, dtype=np.float32).reshape(2, 32)
+    weights = str(tmp_path / "readout.safetensors")
+    save_file({"weight": rows}, weights)
+    bundle = Pretrained.load(tmp_path, dtype="float32", param_dtype="float32")
+    np.testing.assert_array_equal(bundle.head_variables["params"]["rows"], rows)
+    save_file({"weight": rows[:1]}, weights)
+    with pytest.raises(ValueError):
+        Pretrained.load(tmp_path, weights=False)
+    save_file({"weight": rows}, weights)
+    path.write_text(json.dumps({**config, "midloop": {"passes": 2, "blocks": [[0]]}}))
+    with pytest.raises(ValueError):
+        Pretrained.load(tmp_path, weights=False)
