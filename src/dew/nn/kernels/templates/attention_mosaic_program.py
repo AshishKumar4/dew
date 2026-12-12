@@ -86,6 +86,8 @@ def fewer_rows(family: mosaic.Family) -> tuple[int, ...]:
 @functools.cache
 def scopes_products(family: mosaic.Family) -> bool:
     """Whether `family`'s issuer allocates scoped product scratch (e.g. tcgen05 TMEM)."""
+    if family.places_on_role:
+        return True
     rows = family.rows
     return bool(family.product_scratch(1, (rows,), ((rows, jnp.bfloat16),), (rows,), (rows,)))
 
