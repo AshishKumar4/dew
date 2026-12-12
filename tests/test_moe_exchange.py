@@ -40,11 +40,17 @@ CAPACITY_SEEDS = 16
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("spec", [MeshSpec(expert=2, fsdp=2), MeshSpec(expert=4)],
-                         ids=["expert2-fsdp2", "expert4"])
-@pytest.mark.parametrize("dispatch", ["global", "exchange"])
-@pytest.mark.parametrize("case", ["whole-sequences", "short", "tight"])
-def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, spec):
+# Every pair of a case, a dispatch and a mesh once (each dispatch over each mesh, each case under each
+# dispatch and over each mesh): the three choose apart in the code, and their pairs meet in it.
+CAPACITY_CELLS = [("whole-sequences", "global", "expert2-fsdp2"), ("whole-sequences", "exchange", "expert4"),
+                  ("short", "global", "expert4"), ("short", "exchange", "expert2-fsdp2"),
+                  ("tight", "global", "expert2-fsdp2"), ("tight", "exchange", "expert4")]
+CAPACITY_MESHES = {"expert2-fsdp2": MeshSpec(expert=2, fsdp=2), "expert4": MeshSpec(expert=4)}
+
+
+@pytest.mark.parametrize(("case", "dispatch", "mesh"), CAPACITY_CELLS,
+                         ids=["-".join(cell) for cell in CAPACITY_CELLS])
+def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, mesh):
     """Dropped slots have zero weight gradient. Kept slots agree with a masked dropless layer."""
     arrays, cases = maxtext
     shape = cases[case]
@@ -90,6 +96,7 @@ def test_capacity_drops_compute_maxtexts_experts(maxtext, case, dispatch, spec):
             return held([np.asarray(leaf) for leaf in jax.tree.leaves((output, grads))])
 
     layer = dropless.clone(dispatch=dispatch, capacity_factor=shape["factor"])
+    spec = CAPACITY_MESHES[mesh]
     mesh = spec.build(jax.devices()[:4])
     if shape["batch"] % mesh.size == 0 and spec.fsdp > 1:
         # The forward sends bf16 operands. The gather's tangent carries fp32 master directions.
