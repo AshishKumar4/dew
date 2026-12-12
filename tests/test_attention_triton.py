@@ -901,19 +901,23 @@ def test_each_triton_program_compiles_within_its_block(generation_name):
             q_w = jax.ShapeDtypeStruct((1, qlen, 16, width), jnp.float32)
             k_w = jax.ShapeDtypeStruct((1, qlen, 4, width), jnp.float32)
             docs = jnp.repeat(jnp.arange(4, dtype=jnp.int32), qlen // 4)[None] if packed else None
+
+            def _fp32_fwd(query, key, value, *, segs=docs):
+                return scaled_dot_product_attention(
+                    query, key, value, causal=True, segment_ids=segs, implementation="template")
+
             rec: dict = {}
             with tempfile.TemporaryDirectory(prefix="dew-fp32-") as directory:
                 _compiled(KernelCase(
                     f"fp32-route-{width}-{'packed' if packed else 'row'}",
-                    lambda ops=(q_w, k_w, k_w), d=docs: (
-                        lambda a, b, c: scaled_dot_product_attention(
-                            a, b, c, causal=True, segment_ids=d, implementation="template"), ops)),
+                    lambda fn=_fp32_fwd, ops=(q_w, k_w, k_w): (fn, ops)),
                     "sm90", rec, directory, decoded=False)
             assert "error" not in rec and "shared" not in rec, (width, packed, rec)
-            kernels = [b["kernel"] for b in rec["binaries"]]
+            kernels = [entry["kernel"] for entry in rec["binaries"]]
             assert all(name.startswith("attention_forward") for name in kernels) and (
                 kernels or rec["thunks"])
-            assert not [(b["kernel"], b["frame"]) for b in rec["binaries"] if b["frame"]], rec
+            spilled = [(entry["kernel"], entry["frame"]) for entry in rec["binaries"] if entry["frame"]]
+            assert not spilled, rec
 
 
 @COMPILES_ON_CPU
