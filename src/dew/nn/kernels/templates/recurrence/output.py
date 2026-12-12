@@ -232,13 +232,13 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     memory = call.width // call.block if fresh == 1 else 1
     values = ([f32(rows, bv)] * (memory + fresh if family.products_overlap else 1)
               + held_tile(held, rows, bv))
-    # The prologue's high and low prefixes as a row's vectors, read by the first step's scores and by every
-    # value block's output (`algebra.chunk_output`'s decay), held across the walk (unstated, a 192-wide head's
-    # understated need lets ptxas serialize its warpgroup MMAs, C7512). An fp32 call's, a column's too, across
-    # the first step's envelope where products overlap (unstated, the planner claims a residency whose cap
-    # spills).
+    # The prologue's prefix limbs as a row's vectors (`Call.prefix_limbs`), read by the first step's scores
+    # and by every value block's output (`algebra.chunk_output`'s decay), held across the walk (unstated, a
+    # 192-wide head's understated need lets ptxas serialize its warpgroup MMAs, C7512). An fp32 call's, a
+    # column's too, across the first step's envelope where products overlap (unstated, the planner claims a
+    # residency whose cap spills).
     split = family.products_overlap and held.parts > 1
-    prefixes = [f32(rows, 4)] * 2 + ([f32(32, rows)] * 2 if split else [])
+    prefixes = [f32(rows, 4)] * call.prefix_limbs + ([f32(32, rows)] * call.prefix_limbs if split else [])
     # A write gate on the keys' side scales the scores' columns (`chunk_scores`' `column_scale`): its vector
     # across a thread's columns, 16 fragments on a 64-wide tile (the lowered liveness of Nemotron-H 4B's SSD
     # output; row 2943).

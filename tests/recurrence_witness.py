@@ -113,10 +113,13 @@ class Exponents:
         """A chunk's exponents of its log decays `g` `[C]` (a head's) or `[C, Dk]` (a key dimension's, each
         column its own prefix: the prefix launch's scan of the same exact terms, `intra._prefix`, a running
         compensated sum or a doubling, its adds within the associative scan's bound). A `rounded` prefix
-        (`Lane.rounded_prefix`, `mainloop.prefix_limbs`) is the scan's sum rounded to one fp32, its
-        high half alone: half an fp32 unit of the sum further, a subnormal one's at least. A `clamped`
-        call's decays are first held at its floor (`Lane.clamped`, `mainloop.clamped`, in fp32 as the call
-        clamps them)."""
+        (`Lane.rounded_prefix`, `mainloop.prefix_limbs`) is one fp32 limb: a key dimension's the scan's sum
+        rounded to one fp32, its high half alone, half an fp32 unit of the sum further, a subnormal one's at
+        least; a head's one plain fp32 cumulative sum (`chunk_forward._scalar_prefix`) of each token's fp32
+        product with log2(e) rounded to fp32, each within 2^-23 of its `g log2(e)`, a position's `t` adds in
+        any order within `t 2^-24` of its terms' magnitudes (and a subnormal's step each), its bound
+        `EXPONENT_BOUND`'s in its place. A `clamped` call's decays are first held at its floor
+        (`Lane.clamped`, `mainloop.clamped`, in fp32 as the call clamps them)."""
         g = np.asarray(g, np.float64)
         if clamped:
             g = np.maximum(g, float(np.float32(mainloop.DECAY_FLOOR)))
@@ -124,6 +127,10 @@ class Exponents:
         exact = np.array([[math.fsum(columns[:s + 1, j]) for j in range(columns.shape[1])]
                           for s in range(len(g))]).reshape(g.shape) * LOG2E
         spanned = np.cumsum(np.abs(g), axis=0) * LOG2E * (1 + 2.0 ** -40)
+        if rounded and g.ndim == 1:
+            adds = np.arange(len(g), dtype=np.float64)
+            summed = spanned * (2.0 ** -23 + adds * 2.0 ** -24) * (1 + 2.0 ** -10) + (adds + 1) * 2.0 ** -149
+            return cls(exact, summed + 2.0 ** -50 * np.abs(exact))
         bound = EXPONENT_BOUND * spanned + 2.0 ** -50 * np.abs(exact)
         if rounded:
             bound = bound + 2.0 ** -24 * (np.abs(exact) + bound) + 2.0 ** -150
@@ -721,8 +728,8 @@ class Run:
     """Whether its own pairs are anchored products (`Lane.anchored`: the layer declares its decay bound and
     its family's products read shared memory, `anchored.anchoring`)."""
     rounded_prefix: bool
-    """Whether its decay a key dimension's prefix is its rounded sum alone (`Lane.rounded_prefix`,
-    `mainloop.prefix_limbs`)."""
+    """Whether its decay's prefix is one fp32 limb (`Lane.rounded_prefix`, `mainloop.prefix_limbs`): a key
+    dimension's rounded sum alone, a rounded call's head decay's plain sum."""
     clamped: bool
     """Whether its log decays are clamped before their prefix is summed (`Lane.clamped`,
     `mainloop.clamps`)."""
@@ -1059,7 +1066,8 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                          and anchored_pairs.anchors_on(family)),
                solve=(mainloop.merge_parts(solving, jnp.float32 if wide else dtype, held=held, ranged=False),
                       tf32_conversion(solving)),
-               rounded_prefix=mainloop.prefix_limbs(np.ndim(g) == 4, decay_bound, chunk, dtype) == 1,
+               rounded_prefix=mainloop.prefix_limbs(np.ndim(g) == 4, decay_bound, chunk, dtype,
+                                                    rounded=bool(rounded), slope=np.ndim(g) == 1) == 1,
                clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype),
                c=chunked(c, value_width), o=output.transpose(0, 2, 1, 3), carries=np.stack(carries),
                begins=begins, kept=forward_kept)
