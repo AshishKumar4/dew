@@ -41,16 +41,14 @@ def triton_rules() -> dict:
         return lowering.triton_lowering_rules
 
 
-_MOSAIC_GPU_REGISTERED: set[jax_core.Primitive] = set()
-
-
 def _register_mosaic_gpu(prim: jax_core.Primitive, value: Callable) -> None:
     """Register one Dew primitive's Pallas Mosaic GPU warpgroup lowering by tracing `value`: the one
     lowering-by-jaxpr adapter of every Dew primitive a Mosaic GPU kernel runs (rows 12267, 12330)."""
-    if prim in _MOSAIC_GPU_REGISTERED:
-        return
-    from jax._src.pallas.mosaic_gpu import lowering as mosaic_lowering
+    from jax._src.pallas.mosaic_gpu import core, lowering as mosaic_lowering
     from jax.experimental.mosaic import gpu as mgpu
+
+    if prim in mosaic_lowering.mosaic_lowering_rules[core.WGxWG_SEMANTICS]:
+        return
 
     def _lower(ctx, *args, **params):
         ir_args = tuple(mosaic_lowering._ensure_ir_value(v, a.dtype)
@@ -61,10 +59,9 @@ def _register_mosaic_gpu(prim: jax_core.Primitive, value: Callable) -> None:
         return out if prim.multiple_results else out[0]
 
     mosaic_lowering.register_lowering_rule(prim, mgpu.LoweringSemantics.Warpgroup)(_lower)
-    _MOSAIC_GPU_REGISTERED.add(prim)
 
 
-def _register_mosaic_gpu_lowerings() -> dict:
+def mosaic_gpu_rules() -> dict:
     """One complete registry for hook admission and launch, even on concurrent traces (row 13752)."""
     from jax._src.pallas.mosaic_gpu import core, lowering
 
@@ -108,7 +105,7 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
     """`jax.experimental.pallas.mosaic_gpu.kernel(entry, out_type=out_type, **params)` held per shard
     (`_held`), named by `name`, its body traced as a launch's (`_traced`), its scratch refs noted with their
     staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`)."""
-    _register_mosaic_gpu_lowerings()
+    mosaic_gpu_rules()
     noted = _scratch_noted(entry, params.get("scratch_types", ()))
     laid = tuple(params.get("grid_names", ())), tuple(params.get("cluster", ()))
 

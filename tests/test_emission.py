@@ -76,10 +76,7 @@ def test_a_kernel_counts_a_special_function_in_the_form_its_approx_math_lowers_i
         launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
                               scratch_types=[plgpu.SMEM((128,), jnp.float32)],
                               compiler_params=plgpu.CompilerParams(approx_math=approx))
-        traced = jax.make_jaxpr(launch)(_ROW).jaxpr
-        (kernel,) = [equation for equation in programs.equations(traced)
-                     if equation.primitive.name in ("mpmd_map", "pallas_call")]
-        return emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0))
+        return emission.work_of(_costed_kernel(launch, _ROW))
 
     approximate, accurate = work(approx=True), work(approx=False)
     assert accurate.operations > approximate.operations, (accurate, approximate)
@@ -880,57 +877,36 @@ def _sm80_added_work(staged: bool | None, staging: int, tiled: bool) -> Work:
         return emission.work_of(_costed_kernel(_sm80_added(staged, staging, tiled)))
 
 
-def _counted_division(target, operands, forms) -> Work:
-    """The kernels' counter's count of software division's traced program (`division.software_divide`) over
-    operands of `(shape, dtype)` `operands` for `target`, with a Mosaic GPU kernel's `forms` or none."""
-    with generation.assumed(target):
-        traced = jax.make_jaxpr(division.software_divide)(
-            *(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in operands))
-        counted = emission.emitted(traced.jaxpr, 1, None, forms=forms).roles[0]
-    return counted.fixed + sum(counted.walks, Work())
-
-
-def _stated_division(target, operands, forms) -> Work:
-    """A correctly rounded division's price over operands of `(shape, dtype)` `operands` on `target`, by the
-    one rule (`operation_work`), its stated software form."""
-    avals = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in operands]
-    made = jax.ShapeDtypeStruct(np.broadcast_shapes(*(shape for shape, _ in operands)), np.float32)
-    return operation_work.operation_work(correctly_rounded_divide_p, avals, [made], {}, target, forms=forms)
-
-
-_DIVISION_FORMS = (None, *operation_work.KERNEL_FORMS.values())
-_NARROW = ("float32", "bfloat16", "float16")
-_BROADCASTS = (((8,), ()), ((4, 8), (1, 8)), ((), (8,)), ((8,), (8,)))
-
-
 def test_a_correctly_rounded_divisions_stated_price_is_its_software_forms_count():
-    """`operation_work.SOFTWARE_DIVISION`, the price of a correctly rounded division's software form the
-    algebra's keyed derivation reads without tracing it, is the kernels' counter's count of that form's traced
-    program (row 12886): at every target, with each form a kernel's division takes (none, or a Mosaic GPU
-    kernel's approximate or accurate forms), over fp32 operands of one shape; and, at a CUDA target and a TPU
-    (the table's two classes), over every pair of the fp32 and 16-bit operands it widens and every broadcast
-    it takes, a narrower operand widened on its own elements. A division the table states no price for raises:
-    an unstated kernel's forms, an operand it does not widen."""
+    """Compare every target and form to the traced division, including widening and broadcast on
+    CUDA and TPU (row 12886). Each operand pair needs only one trace per target."""
+    spec = jax.ShapeDtypeStruct
+    row = spec((8,), np.float32)
+    wide = spec((4, 8), np.float32)
+    scalar = spec((), np.float32)
+    rows = [row, spec((8,), jnp.bfloat16), spec((8,), np.float16)]
+    pairs = [(a, b) for a in rows for b in rows]
+    pairs.extend([(row, scalar), (scalar, row), (wide, spec((1, 8), np.float32)),
+                  (rows[1], scalar), (wide, spec((1, 8), np.float16))])
+    gpu = targets.TARGETS["sm90"]
+
+    def price(target, inputs, forms):
+        result = spec(np.broadcast_shapes(*(arg.shape for arg in inputs)), np.float32)
+        return operation_work.operation_work(correctly_rounded_divide_p, inputs, [result], {}, target,
+                                              forms=forms)
+
     for target in targets.TARGETS.values():
-        operands = (((8,), np.dtype(np.float32)), ((8,), np.dtype(np.float32)))
-        for forms in _DIVISION_FORMS:
-            stated = _stated_division(target, operands, forms)
-            assert stated == _counted_division(target, operands, forms), (target.generation, forms is None)
-    for target in (targets.TARGETS["sm90"], targets.TARGETS["v5e"]):
-        cases = [(((8,), np.dtype(top)), ((8,), np.dtype(bottom))) for top in _NARROW for bottom in _NARROW]
-        cases += [((top_shape, np.dtype(np.float32)), (bottom_shape, np.dtype(np.float32)))
-                  for top_shape, bottom_shape in _BROADCASTS]
-        cases += [(((8,), np.dtype(jnp.bfloat16)), ((), np.dtype(np.float32))),
-                  (((4, 8), np.dtype(np.float32)), ((1, 8), np.dtype(np.float16)))]
-        for operands in cases:
-            for forms in _DIVISION_FORMS:
-                stated = _stated_division(target, operands, forms)
-                assert stated == _counted_division(target, operands, forms), (target.generation, operands)
-    fp32 = (((8,), np.dtype(np.float32)), ((8,), np.dtype(np.float32)))
+        with generation.assumed(target):
+            for inputs in pairs if target is gpu or target is targets.TARGETS["v5e"] else [(row, row)]:
+                body = jax.make_jaxpr(division.software_divide)(*inputs).jaxpr
+                for forms in (None, *operation_work.KERNEL_FORMS.values()):
+                    counted = emission.emitted(body, 1, None, forms=forms).roles[0]
+                    expected = counted.fixed + sum(counted.walks, Work())
+                    assert price(target, inputs, forms) == expected, (target.generation, inputs)
     with pytest.raises(ValueError):
-        _stated_division(targets.TARGETS["sm90"], fp32, {lax.exp_p: Work(exponentials=1)})
+        price(gpu, (row, row), {lax.exp_p: Work(exponentials=1)})
     with pytest.raises(ValueError):
-        _stated_division(targets.TARGETS["sm90"], (((8,), np.dtype(np.int32)), fp32[1]), None)
+        price(gpu, (spec((8,), np.int32), row), None)
 
 
 KEPT_COUNTS = """
