@@ -1830,8 +1830,9 @@ class RunConfig:
             from dew.training.restoring import admit_checkpoint
             from dew.training.startup import refuse_other_computation, resumed_step
 
-            # Its checkpoint chosen, and a weights-only directory's guard taken (`resumed_step`), under the
-            # numerics its steps trace under, as `fit` takes them.
+            # A saved task includes the widths of its training data. Admit the same declaration
+            # that fit will use, even for an objective a Python caller built from scratch.
+            built.objective.bind_widths(dataset.widths)
             with self.traced(), under_numerics(built.numerics):
                 step = resumed_step(built, resume)
             if step is None:
@@ -1846,9 +1847,6 @@ class RunConfig:
                 training = self._trained_record(record, training, step)
                 self.check_resume(record, numerics_stated=isinstance(training, dict)
                                   and isinstance(training.get("numerics"), dict))
-            # The trainer's admission of its numerics, under the numerics its steps trace under (the run's,
-            # then its trainer's own), before the record is replaced: a refusal leaves the run's record as it
-            # was (row 13708).
             with self.traced():
                 if training is not None:
                     refuse_other_computation(built, checkpoints, step, training=training)
