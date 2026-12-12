@@ -641,17 +641,9 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
 
 def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, window: int
                                ) -> HandedCopies | None:
-    """The matrices of a looped block a step's window holds a whole copy of on each device of its gathered
-    axes, made once a window (`narrow.forward_copies`) where its passes read the block gathered
-    (`StepSettings.loop_gathered`) and its window pools more than one microbatch: each pass's gather of
-    them, and each one's reduce-scatter of their gradient, one a window, their partial sums pooled and
-    reduced at its commit (row 16021). None for a step of its own (a custom step, DiLoCo's, a host's), a
-    run whose sampled steps probe its modules' cotangents (`Inspection.watched`, `probed_loss`, which
-    differentiates the parameters and the probes alone), a decoder not the model's whole
-    (`Objective.looped`), passes that read the block where it lies (as
-    `looping.gathered_passes` decides: neither its loop nor its plan gathers, or it may not,
-    `looping.gatherable`), or a mesh whose gathered axes hold one device or another axis of which splits
-    the block (`sharding.splits_beside`: its passes gather it a microbatch, as before)."""
+    """Gather eligible matrices once per update and reduce their partial sums at commit.
+    The decoder selects matrices relative to its own parameters. The window holds them at
+    their paths in the objective, so other modules' gradients retain their normal placement."""
     from dew.nn.backbones.looping import gatherable, gathered_axes, stream_axes
 
     settings = stepping.settings
@@ -660,7 +652,7 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
             or (watched is not None and watched.cotangents)):
         return None
     looped = settings.objective.looped(state.variables)
-    if looped is None or looped[1].get("params") is not state.variables.get("params"):
+    if looped is None or "params" not in looped[1]:
         return None
     decoder, variables = looped
     mesh = settings.device_mesh
@@ -672,9 +664,15 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     axes = stacked_axes(mesh, gathered)
     if not axes or splits_beside(mesh, gathered):
         return None
-    paths = tuple(keys for keys, leaf in ((dict_keys(path), leaf) for path, leaf in
-                                          jax.tree_util.tree_leaves_with_path(variables["params"]))
-                  if decoder.summed_reads(keys, leaf.ndim))
+    params = variables["params"]
+    # Stop at the subtree the objective returned. A rebuilt tree or an alias at two paths
+    # does not identify a unique place for the accumulated gradient.
+    roots = [dict_keys(path) for path, tree in jax.tree_util.tree_leaves_with_path(
+        state.variables["params"], is_leaf=lambda tree: tree is params) if tree is params]
+    if len(roots) != 1:
+        return None
+    paths = tuple(roots[0] + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
+                  if decoder.summed_reads(keys := dict_keys(path), leaf.ndim))
     return HandedCopies(paths, axes, mesh) if paths else None
 
 

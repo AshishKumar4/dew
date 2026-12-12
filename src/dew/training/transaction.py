@@ -287,12 +287,9 @@ def _replicas(handed: HandedCopies, splits: list[tuple[int, tuple[str, ...]]]) -
 
 def with_partials(gradient: Variables, partials: Variables, handed: HandedCopies, placed: Variables
                   ) -> Variables:
-    """`gradient`, the parameters', with each handed copy's stacked partial sum (`partials`, a tree of the
-    copies' paths under the decoder's parameters, `GATHERED_COPY`'s) at its matrix's path, the matrix's own
-    gradient (a read of it beside the passes', a tied embedding's, a term on it) added in: each device's
-    shard of it (as `placed` places it) at its place in the device's own slot of the stack, once over the
-    stack's replicas, so the stack sums to both. What the window pools until its commit reduces it
-    (`folded_partials`); every split axis is the stack's (`sharding.splits_beside`)."""
+    """Pool a copy's partials at the matrix's full path under the objective's parameters.
+    A use outside the loop, such as a tied readout, contributes its own gradient too. Add each
+    shard once across replicas, so `folded_partials` reduces both contributions at commit."""
     stacked = {dict_keys(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(partials)}
 
     def joined(path, own: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
