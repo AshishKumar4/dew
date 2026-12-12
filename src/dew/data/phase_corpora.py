@@ -36,41 +36,39 @@ from dew.data.pipeline import (
 from dew.data.plan import fingerprint, identified, structured
 
 
-def _corpus_key(chain: Pipeline, *, local: bool = False) -> str:
-    """A corpus (`_corpora`) as phases share it, whatever a chain names it: its store's content
-    (`Source.fingerprint`); a concatenation's, its members' in order, each what it reads and the steps it
-    reads it through (`dew.data.plan.structured`). With `local`, a store whose content only its name states
-    (a Grain dataset, a torch dataset, an iterator), given none, is besides the one object it is in this
-    process (its `id`), which distinguishes the run's corpora but no saved key states: its
-    description names an unnamed store by its type alone, alike for two torch datasets of one class (train
-    1490's P-F7)."""
+type _Corpus = tuple[str, tuple[int, ...]]
+
+
+def _corpus_key(chain: Pipeline) -> _Corpus:
+    """The persistent content hash, and the local identities of any unnamed leaves in source order.
+    Only the content and first-use ordinal enter a saved cursor; a handle never does."""
+    unnamed = []
     def read_of(pipeline: Pipeline) -> JSON:
         source = pipeline.source
         if not isinstance(source, Combined):
             stated = json.loads(json.dumps(source.fingerprint(), sort_keys=True, default=str))
-            if local and not identified(stated):
-                stated = {"unnamed": id(source), **stated}
+            if not identified(stated):
+                unnamed.append(id(source))
             return stated
         weights = {"weights": list(source.weights)} if isinstance(source, Mixture) else {}
         members = [[read_of(child), [structured(stage) for stage in child.stages]]
                    for child in source.pipelines]
         return json_value({type(source).__name__: members, **weights}, "a corpus's key")
 
-    return fingerprint(read_of(chain))
+    return fingerprint(read_of(chain)), tuple(unnamed)
 
 
 def _corpus_reads(phases: Phases) -> dict[str, list[tuple[int, Pipeline]]]:
     """A cursor key and its occurrences in phase order. Distinct unnamed stores with identical content
     get disjoint ordinals; appending a phase never changes an earlier occurrence's key."""
-    names: dict[str, dict[str, str]] = {}
+    names: dict[str, dict[tuple[int, ...], str]] = {}
     assigned: dict[int, str] = {}
     reads: dict[str, list[tuple[int, Pipeline]]] = {}
     for index, pipeline in enumerate(phases.pipelines):
         for chain in _corpora(pipeline):
             store = id(chain.source)
             if store not in assigned:
-                content = _corpus_key(chain)
-                local = _corpus_key(chain, local=True)
+                content, local = _corpus_key(chain)
                 aliases = names.setdefault(content, {})
                 if local not in aliases:
                     aliases[local] = (fingerprint({"content": content, "place": len(aliases)})
@@ -86,22 +84,19 @@ def _order_keys(phases: Phases, records: Callable[[Pipeline], int | None]) -> _O
     provision theirs. Coordinates translate bounded places back to that corpus's whole order."""
     @functools.cache
     def keys() -> dict[int, str]:
-        # By name, each content and view in the order the phases first read them, a view told from another
-        # by its steps' equivalence (`_same_view`), never by a description of them; each written chain's key
-        # kept by the chain itself, which the phases hold for the read (no key states it).
-        stores: dict[str, list[tuple[str, tuple[Stage, ...]]]] = {}
+        stores: dict[str, list[tuple[_Corpus, tuple[Stage, ...]]]] = {}
         assigned: dict[int, str] = {}
         for pipeline in phases.pipelines:
             for chain in _corpora(pipeline):
-                name, view, content = _name(chain), _view(chain), _corpus_key(chain, local=True)
+                if id(chain) in assigned:
+                    continue
+                name, view, content = _name(chain), _view(chain), _corpus_key(chain)
                 contents = stores.setdefault(name, [])
                 place = next((at for at, (stated, seen) in enumerate(contents)
-                              if stated == content and _same_view(seen, view)), None)
-                if place is None:
-                    place = len(contents)
+                              if stated == content and _same_view(seen, view)), len(contents))
+                if place == len(contents):
                     contents.append((content, view))
-                assigned.setdefault(id(chain), name if place == 0 else fingerprint({"name": name,
-                                                                                    "place": place}))
+                assigned[id(chain)] = fingerprint({"name": name, "place": place}) if place else name
         return assigned
 
     def key(chain: Pipeline) -> str:
@@ -389,7 +384,10 @@ def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained], key: _Order
         return pipeline
     if isinstance(pipeline.source, Mixture):
         return with_children(pipeline, functools.partial(_continued, consumed=consumed, key=key))
-    trained = key.coordinates(pipeline).chain(consumed.get(key(pipeline), _Trained()))
+    held = consumed.get(key(pipeline))
+    if held is None:
+        return pipeline
+    trained = key.coordinates(pipeline).chain(held)
     offset = trained.low
     if not offset and not trained.past:
         return pipeline
