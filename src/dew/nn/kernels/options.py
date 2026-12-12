@@ -750,7 +750,7 @@ class _Kept:
 def _apart(reads: Facts) -> tuple[Facts, Facts]:
     from dew.nn.kernels.templates import report
 
-    refused = _facts.of(report.refusals_of, reads)
+    refused = _facts.of(report.refusals_of, reads) | _facts.of(report.refusal_snapshot, reads)
     return refused, {key: fact for key, fact in reads.items() if key not in refused}
 
 
@@ -1118,7 +1118,7 @@ class OuterProgram:
         from dew.nn.kernels.templates import report
 
         _, refused, reads = joined
-        if refused != report.refusal_snapshot() and not _facts.still(_facts.of(report.refusals_of, reads)):
+        if refused != report.refusal_snapshot() and not _facts.still(_apart(reads)[0]):
             return self.resolved(*args, **kwargs)[0]
         for kept in (answer, *self._kept.get(shapes, ())):
             if kept is None or kept.reads.keys() != reads.keys():
@@ -1736,18 +1736,12 @@ def _price_device(device) -> tuple:
     return "device", *location, deviceless(device)
 
 
-def held_context(*, facts_apart: bool = False) -> Hashable:
-    """The key a trace kept outside the compile point is held by: the state a trace reads of this thread's
-    context (`trace_context`) and the launches the compiles refused, which a template's legality reads as
-    the call traces (`report.refusal_snapshot`, a process's fact a caller names beside the trace's state).
-    A step's candidates (`dew.training._candidates`) and the algebra's held kernel decisions
-    (`fusion.choice_context`, the derivation's context beside it) are each held by it, so a fact added to
-    it reaches both; a launch's derived config is keyed by what its derivation reads
-    (`report.derivation_inputs`, `templates.base`). With `facts_apart`, a trace's held with the facts it
-    read (`trace_context`'s)."""
+def held_context() -> Hashable:
+    """A whole program’s state, including its refusal snapshot. A span held with
+    recorded facts can instead check just the launch identities it queried."""
     from dew.nn.kernels.templates import report
 
-    return trace_context(facts_apart=facts_apart), report.refusal_snapshot()
+    return trace_context(), report.refusal_snapshot()
 
 
 def _signature(leaf) -> Hashable:

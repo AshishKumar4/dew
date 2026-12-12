@@ -1854,14 +1854,12 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     return _CERTIFYING, _TARGETED, _PULLED, _FORM, *compiling.price_settings()
 
 
+@_facts.traced_fact
 def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
-    """Every (launch identity, config, spilled kernels with their roles, `Refused`) refused in this context (a
-    `refusals` scope's, the process's, or the `reading` a trace reads), ordered, read as bookkeeping and no
-    fact: a program's keys of its executables and jits (`options.OuterProgram`), what a plan hands on. A trace
-    reads a launch's own refusals (`refusals_of`), never the whole registry, so a held value is made again
-    only by a refusal of a launch it read. A validated plan can hand them, the roles with them, to another
-    process explicitly (`refuse` within `refusals`); a shared compilation cache alone must not transfer them
-    between programs."""
+    """The ordered refusals in this context, including the roles of spilled kernels. A trace
+    that asks for the whole registry depends on all of it. Ordinary launches ask only for their
+    own entries (`refusals_of`). A validated plan hands these on explicitly (`refuse` within
+    `refusals`). A shared compilation cache alone must never transfer them between programs."""
     with _GUARD:
         return _ordered((_READING.get() or _registry()).refused)
 

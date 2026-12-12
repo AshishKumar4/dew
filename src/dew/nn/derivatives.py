@@ -942,13 +942,16 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     (a custom derivative's `nondiff_argnums`, arrays among them, which its rule takes as constants) bound in,
     so a constant still splits where it is known; a call of no array, `function` itself. A rule `saving`
     residuals is marked so (`marked`)."""
-    signature = inspect.signature(function)
     fixed = frozenset(static)
 
     @functools.wraps(function)
     def call(*args, **kwargs):
-        bound = signature.bind(*args, **kwargs)
-        values, named = bound.args, bound.kwargs
+        # JAX passes its derivative operands in order. Only a keyword call needs binding.
+        # Closing over a Signature made this wrapper unkeyable inside the next span.
+        values, named = args, kwargs
+        if kwargs:
+            bound = inspect.signature(function).bind(*args, **kwargs)
+            values, named = bound.args, bound.kwargs
         operands = [arg for position, arg in enumerate(values) if position not in fixed]
         leaves, structure = jax.tree.flatten((operands, named),
                                              is_leaf=lambda leaf: isinstance(leaf, CustomVJPPrimal))
@@ -959,36 +962,35 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
         statics = tuple((position, arg) for position, arg in enumerate(values) if position in fixed)
         # Only constants and their positions belong in the closure. Capturing a caller's arrays
         # prevents the span from being reused across layers.
+        for index in places:
+            leaves[index] = None
         layout = functools.partial(
-            _bound_span, structure, places,
-            tuple(None if index in places else leaf for index, leaf in enumerate(leaves)),
-            tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held),
-            statics, len(values))
+            _bound_span, structure, places, tuple(leaves),
+            tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held), statics)
         declared = kind
         if isinstance(kind, KernelGlue) and kind.declared is not None:
             declared = dataclasses.replace(kind, statics=statics, layout=layout)
         elif isinstance(kind, Protected) and kind.declared is not None:
             plain = not named and len(leaves) == len(places) == len(operands) and all(
-                leaf is operand for leaf, operand in zip(leaves, operands, strict=True))
+                leaf is operand for leaf, operand in zip(held, operands, strict=True))
             declared = _called(kind, statics, plain)
         return marked(declared, functools.partial(layout, function), saving=saving)(*map(_array, held))
     return call
 
 
 def _bound_span(structure, places: tuple[int, ...], constants: tuple, perturbed: tuple,
-                statics: tuple[tuple[int, object], ...], count: int, function: Callable, *arrays):
+                statics: tuple[tuple[int, object], ...], function: Callable, *arrays):
     """`bound_span`'s span, and with its leading arguments bound, a declared launch's layout
     (`KernelGlue.layout`): `function` over its arguments, those at `places` of the flattened `(operands,
     keywords)` (`structure`) the span's `arrays` (a forward's primal again `CustomVJPPrimal`, its flag
-    `perturbed`), every other leaf its constant, and its first `count` positions those operands with the
-    `statics` (each position and value) among them."""
+    `perturbed`), every other leaf its constant. Reinsert statics in their original order."""
     filled = list(constants)
     for index, array, perturbs in zip(places, arrays, perturbed, strict=True):
         filled[index] = array if perturbs is None else CustomVJPPrimal(array, perturbs)
     operands, named = jax.tree.unflatten(structure, filled)
-    fixed, rest = dict(statics), iter(operands)
-    return function(*(fixed[position] if position in fixed else next(rest) for position in range(count)),
-                    **named)
+    for position, value in statics:
+        operands.insert(position, value)
+    return function(*operands, **named)
 
 
 def _array(leaf):
@@ -1111,10 +1113,9 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     `structure`) reads: its function as an identity states it (`dew._stated.stated`: its code and every value
     it reads, a module global, a closure's dict or array, by value), its arguments' types as the trace takes
     them (`jax.typeof`: shape, dtype, weak type, sharding, the manual axes they vary over), the context a
-    trace reads (`options.held_context`: JAX's traced configuration, its compute_on and XLA metadata among
-    it, the meshes, Dew's contexts, the logical axis rules, Dew's environment and the compiles' refused
-    launches, the key every held trace of Dew's is kept by, less what it reads as a fact, `facts_apart`: the
-    certifying device, which its holding asks again) and NumPy's error policy,
+    trace reads (`options.trace_context`: JAX's configuration, meshes, logical axes and environment,
+    excluding facts such as the certifying device and launch refusals that `_cache.holding` rechecks
+    individually) and NumPy's error policy,
     which a host split reads. None for a function no statement holds (a value of the enclosing trace among its
     reads) or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated
@@ -1133,7 +1134,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
         return None
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat),
-            options.held_context(facts_apart=True), tuple(sorted(np.geterr().items())))
+            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())))
 
 
 _UNHELD_WHILE: list[contextvars.ContextVar] = []
@@ -1393,8 +1394,13 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     def producing(*operands):
         return forward(*operands)
 
-    produced = contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, producing, produced_jvp, symbolic_zeros=True))
+    if traced:
+        level = forward
+    elif nested:
+        level = produced = contracted("test_an_embedding_lookup_holds_every_order")(
+            declared_tangent(kind, producing, produced_jvp, symbolic_zeros=True))
+    else:
+        level = _held_still(forward, portable, kind)
 
     def pulled_by(saved, operands, cotangent, live):
         arguments = (saved, operands, cotangent) if live is None else (saved, operands, cotangent, live)
@@ -1410,7 +1416,6 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
 
     pulled = pulled_by if traced else contracted("test_an_embedding_lookup_holds_every_order")(
         declared_tangent(kind, pulled_by, pulled_jvp, nondiff_argnums=(3,), symbolic_zeros=True))
-    level = forward if traced else produced if nested else _held_still(forward, portable, kind)
 
     def bounded_jvp(primals, tangents):
         # Only the perturbed operands are the linear map's: its transpose takes no known zero.
