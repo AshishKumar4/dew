@@ -860,12 +860,7 @@ def _language_model_tail(bare: str) -> str:
     return tail if tail.startswith(("model.", "lm_head.weight", "mtp.")) else f"model.{tail}"
 
 
-def wrapper_route(name: str, record: WrapperFields) -> tuple[str, str]:
-    """The component and its local name for one source tensor, including a codec sidecar."""
-    return wrapper_router(record)(name)
-
-
-def wrapper_router(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
+def wrapper_route(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
     """Resolve a checkpoint's prefixes once. A projector inside its tower (Qwen's merger) wins
     over the tower. A multi-root audio tower and a bundled decoder keep their local names."""
     from dew.interop.codecs import SIDECARS
@@ -881,6 +876,7 @@ def wrapper_router(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
     text = tuple(record.get("text_unprefixed", ()))
     family = record["model_type"]
     bundled = _bundled(family)
+    qwen35 = wrapper(family).qwen35
 
     def route(name: str) -> tuple[str, str]:
         sidecar = next((suffix for suffix in SIDECARS if name.endswith(suffix)), None)
@@ -905,7 +901,7 @@ def wrapper_router(record: WrapperFields) -> Callable[[str], tuple[str, str]]:
             return "audio_projector", bare.removeprefix("embed_audio.")
         if has_audio and bare.startswith("audio_tower."):
             return "audio_tower", bare.removeprefix("audio_tower.")
-        if bare == "lm_head.weight" or (bare.startswith("mtp.") and wrapper(family).qwen35):
+        if bare == "lm_head.weight" or (qwen35 and bare.startswith("mtp.")):
             return "language_model", bare
         if bundled is not None:
             return ("projector" if bare in bundled.wrapper_projector_names else "language_model"), bare
@@ -956,7 +952,7 @@ def _wrapper_sources(names: Collection[str], read: Callable[[str], Stored], reco
         language = _language_router(record)
         routed = [(name, "language_model", local) for name in names if (local := language(name)) is not None]
     else:
-        route = wrapper_router(record)
+        route = wrapper_route(record)
         routed = [(name, *route(name)) for name in names]
 
     sources: dict[str, dict[str, str]] = {name: {} for name in (
@@ -1028,7 +1024,7 @@ def language_model_quantization(hf_config: Mapping[str, object], record: Wrapper
                                  "names, which this checkpoint states nowhere before its weights load")
         return listed
 
-    route = wrapper_router(record)
+    route = wrapper_route(record)
 
     @functools.cache
     def wrapper_modules() -> list[str]:
@@ -1102,7 +1098,7 @@ def _language_router(record: WrapperFields) -> Callable[[str], str | None]:
     """Keep only text weights. Some decoder leaves serve media alone despite their text prefix."""
     family = _bundled(record["model_type"])
     media = () if family is None else family.wrapper_media_suffixes
-    route = wrapper_router(record)
+    route = wrapper_route(record)
 
     def local(name: str) -> str | None:
         component, held = route(name)
@@ -1249,7 +1245,7 @@ def wrapper_source_depths(record: WrapperFields) -> Callable[[str], int | None]:
     """`source_depths` of a wrapper's tensors: its language model's, each routed as `wrapper_route`
     routes it, of the family `read_wrapper` reads it by; None for a tower's or a projector's."""
     language = source_depths(record["text"], language_family(record))
-    route = wrapper_router(record)
+    route = wrapper_route(record)
 
     def depth(name: str) -> int | None:
         component, local = route(name)

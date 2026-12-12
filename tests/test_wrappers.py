@@ -544,13 +544,13 @@ def test_every_codecs_tensors_beside_a_weight_route_as_the_weight_does():
     from dew.interop.hf_decoders import wrapper_route
 
     config = json.loads((FIXTURES / "qwen35-native-tiny" / "config.json").read_text())
-    record = translate_wrapper_config(config)
+    route = wrapper_route(translate_wrapper_config(config))
     for module in ("lm_head", "model.language_model.layers.0.mlp.down_proj",
                    "model.visual.blocks.0.attn.qkv"):
-        component, weight = wrapper_route(f"{module}.weight", record)
+        component, weight = route(f"{module}.weight")
         stem = weight.removesuffix(".weight")
         for suffix in SIDECARS:
-            assert wrapper_route(module + suffix, record) == (component, stem + suffix)
+            assert route(module + suffix) == (component, stem + suffix)
 
 
 VLM_TEXT = {
