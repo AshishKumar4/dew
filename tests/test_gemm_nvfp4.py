@@ -75,10 +75,8 @@ def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
                                              ("wgmma", "rows")])
 def test_the_mainloops_nvfp4_decode_lowers_for_cuda(family, decoded):
     """`mosaic_gpu.gmm` with `scales`; on Hopper, gathered rows and the decoded buffer under one transform
-    (row 14111: its 16-column stores held it to a narrower swizzle, which layout inference could not
-    assign beside the rows', on a GH200 and in this lowering alike); with `packed_rows` (`rows`), words and
-    scales streamed at the row tile, each stage decoded in registers in the warpgroup MMA's fragment layout
-    as the products' register operand."""
+    (row 14111: its 16-column stores held it to a swizzle layout inference could not assign beside the
+    rows'); `packed_rows` (`rows`): each stage decoded in registers as the warpgroup MMA's operand."""
     packed_rows, gathered = decoded == "rows", decoded == "gathered"
     words = jax.ShapeDtypeStruct((256, 64) if packed_rows else (1, 128, 64), jnp.uint32)
     scales = jax.ShapeDtypeStruct((*words.shape[:-1], 32), jnp.float8_e4m3fn)

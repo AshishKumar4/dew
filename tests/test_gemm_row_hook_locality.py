@@ -12,8 +12,7 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 def _as_xlas(route: str, function, *operands, pinned=None) -> None:
-    """`function`'s outputs on an assumed H100 with the grouped products on `route` (within `pinned`)
-    exactly those with them on XLA."""
+    """`function`'s outputs on an H100 with its products on `route` (within `pinned`) exactly XLA's."""
     results = []
     for name, within in ((route, pinned or contextlib.nullcontext()), ("xla", contextlib.nullcontext())):
         with generation.assumed("sm90"), generation.chosen(grouped_matmul=name), within:

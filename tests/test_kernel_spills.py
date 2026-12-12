@@ -947,8 +947,7 @@ def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept(
 
 
 class Unread(Uncounted):
-    """`Uncounted` whose derivation reads none of its refusals and states none it offers again: a refusal
-    that does not take, as a norm's reverse's did in a cold compile of many programs (row 16057)."""
+    """`Uncounted` reading none of its refusals, stating none it offers again: one not taken (row 16057)."""
 
     def remaining(self, ba):
         # Its offer read under no refusal: the first, spilling tile, whatever a compile refused.
@@ -1013,9 +1012,8 @@ class UncountedOwned(Uncounted):
 def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_program_once(launch, caplog):
     """Where a spilling launch's derivation offers its refused tile again (`Reoffered`), the refusal is kept
     and its function traced once, its spill the program's one miss (row 5556); where it steps past it
-    (`Uncounted`), its fresh trace takes the next tile; where it reads its refusal not (`Unread`), its
-    program is relowered past it, the refusal named once and kept: a second program launching it is traced
-    once, unrelowered (row 16057)."""
+    (`Uncounted`), its fresh trace takes the next tile; where it reads its refusal not (`Unread`), the
+    refusal is kept and named once, a second program launching it traced once (row 16057)."""
     import logging
 
     from dew.nn.kernels import tuning
