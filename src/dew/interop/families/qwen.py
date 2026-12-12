@@ -9,10 +9,9 @@ layer the MTP checkpoints carry past `num_hidden_layers`.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 
 from dew import _records
-from dew.interop.config_records import NativeFields
 from dew.interop.decoder_config import (
     TRAINING_ROUTER,
     DecoderSpelling,
@@ -24,6 +23,8 @@ from dew.interop.decoder_config import (
     kind_mixer,
     kinds_among,
     partial_rope_part,
+    routed_layers,
+    scheduled_experts,
     single_depth,
 )
 from dew.interop.decoder_parts import (
@@ -47,7 +48,6 @@ from dew.interop.decoder_parts import (
 )
 from dew.interop.layouts import ConfigLayout, ConfigPart, Routes, Spelled, Table, constant, unread
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.registry import Configured
 
@@ -119,71 +119,41 @@ def _even_layer_window() -> ConfigPart[CausalTransformer]:
     return ConfigPart(read, _window_switch)
 
 
-def _sparse_step_layers(hf_config: Mapping[str, object], layers: int, used: set[str]) -> tuple[int, ...]:
-    """Return the layer indices a Qwen MoE routes.
-
-    Those are every decoder_sparse_step-th layer counting from one, minus
-    mlp_only_layers (modeling_qwen3_moe.py:309-313,
-    modeling_qwen3_next.py:813-818).
-    """
+def _sparse_step_layers(hf_config: Mapping[str, object], used: set[str], record: DecoderFields
+                        ) -> tuple[int, ...]:
+    """Every decoder_sparse_step-th layer from one, except the named dense layers."""
     used.update(('decoder_sparse_step', 'mlp_only_layers'))
     step = _records.integer(hf_config.get('decoder_sparse_step', 1), 'decoder_sparse_step')
     if step < 1:
         refuse(f"decoder_sparse_step {step}", "the reference counts layers from one")
     dense = set(_records.integers(hf_config.get('mlp_only_layers') or (), 'mlp_only_layers'))
-    return tuple(index for index in range(layers)
-                 if (index + 1) % step == 0 and index not in dense)
+    layers = _records.integer(record['num_layers'], 'num_layers')
+    return tuple(index for index in range(step - 1, layers, step) if index not in dense)
 
 
-def _routes_some(experts: int) -> Callable[[Mapping[str, object]], bool]:
-    """Whether a Qwen MoE config routes any layer: its schedule picks one and its expert count, the
-    class's `experts` where unstated, is positive (`num_experts > 0` gates the routed block,
-    modeling_qwen3_next.py:814); its router keys describe nothing the reference computes otherwise."""
-    def routes(hf_config: Mapping[str, object]) -> bool:
-        count = _records.integer(hf_config.get('num_experts', hf_config.get('num_local_experts', experts)),
-                                 'num_experts')
-        layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-        return count > 0 and bool(_sparse_step_layers(hf_config, layers, set()))
-    return routes
-
-
-def _schedule() -> ConfigPart[CausalTransformer]:
-    """The layers a Qwen MoE routes, both ways: every decoder_sparse_step-th from one minus mlp_only_layers
-    (`_sparse_step_layers`), written as every layer counted from one beside the dense ones."""
-    def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        layers = _sparse_step_layers(hf_config, _records.integer(record['num_layers'], 'num_layers'), used)
-        mixture = record.get('mixture')
-        if mixture is not None:
-            record['mixture'] = NativeFields(Mixture, {**_records.record(mixture, 'mixture'),
-                                                       'layers': layers})
-        return record
-
-    def write(model: CausalTransformer) -> Mapping[str, object]:
-        routed = set(model.sparse_layers)
-        return {'decoder_sparse_step': 1,
-                'mlp_only_layers': [index for index in range(model.num_layers) if index not in routed]}
-    return ConfigPart(read, write)
+def _schedule(model: CausalTransformer) -> Mapping[str, object]:
+    dense = [i for i, active in enumerate(routed_layers(model)) if not active]
+    return {'decoder_sparse_step': 1, 'mlp_only_layers': dense}
 
 
 def qwen_experts(*, count: int, top_k: int, width: int, shared: int | None = None,
                  normalized: bool | None = False, scheduled: bool = True) -> ConfigLayout[CausalTransformer]:
-    """A Qwen MoE's routed experts, both ways, at its class's defaults (`count`, `top_k`, `width`): their
-    count (`num_experts`, `num_local_experts` its alias, the name transformers 5.16.1 writes it back
-    under), softmax top-k and width, renormalized where `norm_topk_prob` says, whose default is
-    `normalized` (None for a router that always renormalizes and reads no such key), a sigmoid-gated
-    shared expert of width `shared` where the family has one, and, where `scheduled`, the layers they route
-    (`_schedule`), none where the config routes none (`_routes_some`)."""
-    return ConfigLayout(
-        experts(integer('num_experts', 'experts', count, 'num_local_experts'),
-                integer('num_experts_per_tok', 'top_k', top_k),
-                integer('moe_intermediate_size', 'expert_features', width),
-                *(() if normalized is None
-                  else (flag('norm_topk_prob', 'norm_topk_prob', default=normalized),)),
-                *(() if shared is None
-                  else (integer('shared_expert_intermediate_size', 'shared_features', shared),
-                        constant('shared_gate', value=True))),
-                present=_routes_some(count) if scheduled else None),
-        TRAINING_ROUTER, *((_schedule(),) if scheduled else ()))
+    """Qwen's softmax experts with optional top-k normalization and sigmoid-gated shared expert.
+    Scheduled models route only when the count is positive (modeling_qwen3_next.py:814)."""
+    def present(source):
+        return _records.integer(source.get('num_experts', source.get('num_local_experts', count)),
+                                'num_experts') > 0
+
+    part = experts(integer('num_experts', 'experts', count, 'num_local_experts'),
+                   integer('num_experts_per_tok', 'top_k', top_k),
+                   integer('moe_intermediate_size', 'expert_features', width),
+                   *(() if normalized is None
+                     else (flag('norm_topk_prob', 'norm_topk_prob', default=normalized),)),
+                   *(() if shared is None else (integer('shared_expert_intermediate_size', 'shared_features',
+                                                        shared), constant('shared_gate', value=True))),
+                   present=present if scheduled else None)
+    return ConfigLayout(scheduled_experts(part, _sparse_step_layers, _schedule) if scheduled else part,
+                        TRAINING_ROUTER)
 
 
 def _interval() -> ConfigPart[CausalTransformer]:

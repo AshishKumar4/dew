@@ -5,15 +5,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING
 
 from dew import _records
 from dew._model_types import SANDWICH_NORMS
-from dew.batch import Variables
 from dew.interop.config_records import NativeFields
 from dew.interop.layouts import ConfigField, ConfigLayout, ConfigPart, Route, Table, mapped, one_of
-from dew.interop.unread import Stored
-from dew.interop.weights import placed
 from dew.nn.vision.gemma4 import Gemma4Projector, Gemma4Vision
 from dew.registry import Record
 
@@ -26,11 +22,7 @@ from .common import (
     integer_field,
     number_field,
     rope_part,
-    written,
 )
-
-if TYPE_CHECKING:
-    from dew.interop.streaming import WeightLayout
 
 _GEMMA4_VISION_TENSORS = {
     "patch_embedder.input_proj.weight": ("patch_embed", "kernel"),
@@ -85,29 +77,6 @@ recomputed from the grid at call time."""
 
 GEMMA4_PROJECTOR_TENSORS = {"embedding_projection.weight": ("projection", "kernel")}
 """The Gemma 4 embedder's tensors past `embed_vision.` (or its audio's), each to its leaf."""
-
-
-def gemma4_tower_layouts(variables: Variables) -> tuple[WeightLayout, ...]:
-    """The layouts that write a Gemma 4 tower's tensors from its collections (`_GEMMA4_ROUTES`)."""
-    return written(_GEMMA4_ROUTES, variables)
-
-
-def gemma4_projector_layouts(params: Variables) -> tuple[WeightLayout, ...]:
-    """The layouts that write a Gemma 4 embedder's projection from its parameters, rooted at `params`."""
-    return GEMMA4_PROJECTOR.written(params)
-
-
-def translate_gemma4_projector_weights(
-    hf_tensors: Mapping[str, Stored], *, param_dtype: str = "float32"
-) -> tuple[Variables, tuple[WeightLayout, ...]]:
-    """A Gemma 4 embedder's map into its parameter tree, with the layouts that write it back.
-
-    The pre-projection norm carries no scale, so the projection weight is
-    the only tensor.
-    """
-    if set(hf_tensors) != set(GEMMA4_PROJECTOR_TENSORS):
-        raise ValueError(f"unknown tensor names {sorted(hf_tensors)}")
-    return placed(hf_tensors, GEMMA4_PROJECTOR_TENSORS.__getitem__, param_dtype)
 
 
 def translate_gemma4_vision_config(hf_config: Mapping[str, object]) -> Record:
@@ -179,8 +148,7 @@ GEMMA4_VISION = TowerLayout("vision_tower.", _GEMMA4_ROUTES, config=_GEMMA4_CONF
                                       model_type="gemma4_vision")
 
 
-GEMMA4_PROJECTOR = ProjectorLayout("embed_vision.", GEMMA4_PROJECTOR_TENSORS,
-                                    read=translate_gemma4_projector_weights)
+GEMMA4_PROJECTOR = ProjectorLayout("embed_vision.", GEMMA4_PROJECTOR_TENSORS, complete=True)
 
 
 

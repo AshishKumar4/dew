@@ -758,41 +758,35 @@ def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(
             assert verdict.headroom < 0 and verdict.temp is not None and verdict.admitted is not None
 
 
-def test_a_split_whose_arguments_alone_miss_is_compiled_at_no_rung_again(monkeypatch):
-    """A split step holds its update window's sums beside its state, which no remat or parting frees. With
-    room past the whole batch's arguments, a little, short of its temporaries and of a split step's
-    arguments alone, the search compiles each split step once, at no later rung again, and refuses; its
-    refusal names the split steps' arguments (row 15669: a split step, short by its arguments alone,
-    compiled again at every rung)."""
-    def arguments(split):
-        # XLA's arguments of the step on a device: its state, its batch and, split, its window's sums.
+def test_argument_shortfalls_rule_out_only_splits_that_exceed_capacity(monkeypatch):
+    """A window adds unavoidable bytes. A temporary lack of free space rules out no split."""
+    from affine_run import Replaying
+
+    from dew.data.dataset import Loader
+
+    def measured(split):
         trainer = lm(split=split)
         needs(monkeypatch, trainer)
-        return trainer.plan["probes"][0]["argument"]
+        return trainer.plan["probes"][0]
 
-    whole, split = arguments(1), arguments(2)
-    assert whole < split, (whole, split)
-    # A device of that capacity, holding what is placed on it.
-    capacity = whole + (split - whole) // 8
+    whole, split = measured(1), measured(2)
+    argument = whole["argument"]
+    assert argument < split["argument"]
+    # Only the unsplit argument tree fits. Pay for each ruled-out split once across all rungs.
+    capacity = argument + (split["argument"] - argument) // 8
     free_until_placed(monkeypatch, capacity, capacity)
-    trainer = lm()
     with pytest.raises(PlanRefused) as refused:
-        trained(trainer, steps=0)
-    # Its splits ruled out by their arguments alone (`PlanRefused.alone`), the whole batch not.
+        trained(lm(), steps=0)
     alone = refused.value.alone
     assert alone and 1 not in alone, alone
     splits = [probe.split for probe in refused.value.probes]
     assert all(splits.count(split) == 1 for split in alone), splits
     assert len({json.dumps(probe.rung, sort_keys=True) for probe in refused.value.probes}) > 1, splits
 
-
-def test_a_step_whose_whole_batch_arguments_alone_miss_is_refused_after_its_one_compile(monkeypatch):
-    """Where a device cannot hold even the whole batch's arguments, no remat, split or parting fits: the
-    search refuses after the one compile that read so, naming its arguments, however many rungs its remat
-    ladder holds (a search that skipped those rungs unrecorded raised a ValueError past them)."""
+    # If even the whole batch's state exceeds capacity, no additional compile can help.
+    free(monkeypatch, LIMIT)
     trainer = lm()
     state, _, _ = trainer.place()
-    # Planned on devices whose capacity is half the state already placed on them.
     held = sum(np.asarray(leaf).nbytes for leaf in jax.tree.leaves(state.variables))
     monkeypatch.setattr(jax.Device, "memory_stats",
                         lambda device: {"bytes_limit": held // 2, "bytes_in_use": 0})
@@ -801,23 +795,8 @@ def test_a_step_whose_whole_batch_arguments_alone_miss_is_refused_after_its_one_
     assert 1 in refused.value.alone, refused.value.alone
     assert [probe.split for probe in refused.value.probes] == [1], refused.value.probes
 
-
-def test_a_search_before_placing_rules_out_nothing_by_room_its_devices_hold_now(monkeypatch):
-    """A fresh fit plans its step before placing its state, while the devices may still hold buffers that
-    placing frees (a start's initializer, `Start.freed`). Read against that live room, the whole batch's
-    arguments would pass for an arguments miss: the search would end at its one compile and stand as
-    exhaustive, a refusal that placing could not lift (`StepCompiler.refuse_unplaced`, the batch's one
-    split). Read against the devices' capacity, which holds the arguments, the search rules nothing out and
-    climbs its remat ladder, whatever it then finds."""
-    from affine_run import Replaying
-
-    from dew.data.dataset import Loader
-
-    probe = (lambda trainer: (needs(monkeypatch, trainer), trainer.plan["probes"][0])[1])(lm(split=1))
-    argument, temp = probe["argument"], probe["temp"]
-    # A device of capacity for the arguments and most of the temporaries, holding a buffer that leaves room
-    # for half its arguments.
-    capacity = argument + 3 * temp // 4
+    # The allocator can hold the arguments but has only half that space free during planning.
+    capacity = argument + 3 * whole["temp"] // 4
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
         "bytes_limit": capacity, "bytes_in_use": capacity - argument // 2})
     rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
@@ -1066,54 +1045,22 @@ def test_a_borrowed_compile_under_autopgle_profiles_beside_the_state_only_where_
         assert profiled["runs"] == 2 and bool(profiled["bytes"]) == bool(owned.plan["pgle"]["bytes"])
         assert copies(state) == held and not any(leaf.is_deleted() for leaf in jax.tree.leaves(state))
 
+    # The profiler can run a separate commit. A sampled program of the same size is irrelevant.
+    class Stepped(Exception):
+        pass
 
-class Stepped(Exception):
-    """A borrowed trial's step was called: the admission before it let the trial run."""
+    def step(state, batch):
+        raise Stepped
 
-
-@dataclasses.dataclass
-class Seen(Trials):
-    """Trials that keep each plan they profile and the mesh it runs on (`seen`)."""
-    seen: list = dataclasses.field(default_factory=list)
-
-    def profiled(self, step, planned, mesh, runs):
-        self.seen.append((planned, mesh))
-        return super().profiled(step, planned, mesh, runs)
-
-
-def profiled_plan(monkeypatch, trainer):
-    """The plan `trainer` compiles for BATCH on its owned trials under AutoPGLE, its mesh, its placed state
-    and the bytes a device needs for its step (`step_fits` with all of LIMIT free) beside the state."""
     free(monkeypatch, LIMIT)
-    state, _, _ = trainer.place()
-    trials = Seen(state, BATCH)
-    with autopgle(2):
-        trainer.compile(state, BATCH, trials)
-    ((planned, mesh),) = trials.seen
-    need = LIMIT - (step_fits(planned.executable, mesh, planned.candidate.held)[1] or 0)
-    return planned, mesh, trials.state, need
-
-
-def raise_stepped(state, batch):
-    raise Stepped
-
-
-@pytest.mark.parametrize("program", ["commit", "sampled"])
-def test_a_borrowed_trial_holds_room_for_the_programs_it_runs_beside_the_copy(monkeypatch, program):
-    """A trial a compile given none borrows steps a copy of the state beside the caller's, running the
-    step and its window's commit, never its sampled step (`Trials.profiled`, row 15985). With room for the
-    step and the copy, it is refused where its commit and the copy overflow it; a sampled step that would
-    overflow it, which the trial never runs, refuses nothing. Each is a program of 64 MiB of outputs in the
-    plan's own, which no room for the step holds."""
-    planned, mesh, state, need = profiled_plan(monkeypatch, lm())
-    wide = jax.jit(lambda: jnp.ones((4096, 4096), jnp.float32)).lower().compile()
-    if program == "commit":
-        planned = dataclasses.replace(planned, commit=Companion(None, wide))
-    else:
-        planned = dataclasses.replace(planned, sampled=Companion(None, wide))
+    planned, mesh = borrowed._compiled.planned, borrowed.device_mesh
+    need = LIMIT - step_fits(planned.executable, mesh, planned.candidate.held)[1]
+    wide = Companion(None, jax.jit(lambda: jnp.ones((4096, 4096), jnp.float32)).lower().compile())
     free(monkeypatch, need + placed_bytes(apart(state)[0]))
-    with pytest.raises(RuntimeError if program == "commit" else Stepped):
-        Trials(state, BATCH, owned=False).profiled(raise_stepped, planned, mesh, 2)
+    for program, outcome in (("commit", RuntimeError), ("sampled", Stepped)):
+        trial = dataclasses.replace(planned, **{program: wide})
+        with pytest.raises(outcome):
+            Trials(state, BATCH, owned=False).profiled(step, trial, mesh, 2)
 
 
 def regression_steps(x, *, pgle: bool):
@@ -1529,50 +1476,39 @@ def lowered_and_compiled(run: Callable[[], object]) -> tuple[int, int]:
     return kinds.count("lowered"), kinds.count("compiled")
 
 
-@pytest.mark.parametrize("stated", [False, True], ids=["planned", "remat-stated"])
-def test_a_fit_whose_step_fits_only_recomputing_searches_it_once_and_compiles_its_plan_once(monkeypatch,
-                                                                                           stated):
-    """A 9B decision run's start on two H100s (2026-11-14), and on four (11-15): a step no
-    recomputation fits, and 'minimal' does, with room for the state beside it. A fit searches its step
-    once, before its state is placed, and its first compile takes that plan: each candidate the search
-    asked is lowered once and compiled once, and the plan's executable, compiled once, is the step the
-    run takes. It searched twice, the second time from the ladder's foot over the placed state, every
-    candidate lowered again (seven candidates, fourteen lowerings; the 9B run's 18 compiles, 71 minutes). A
-    run that states the rung its search ends on lowers and compiles its step once."""
+def test_a_fit_whose_step_fits_only_recomputing_searches_it_once_and_compiles_its_plan_once(monkeypatch):
+    """Measure a tight allocator once. Test both a pinned and an automatic remat policy against it."""
     fields = {"seq": LONG, "width": 32, "layers": 4, "split": 4}
+    minimal = {"remat": REMAT_POLICIES["minimal"]}
 
     def measured(**more) -> int:
         trainer = lm(**fields, **more)
         return needs(monkeypatch, trainer, lambda: trained(trainer, steps=0, batch=LONG_BATCH))
 
-    recomputing, whole = measured(remat=REMAT_POLICIES["minimal"]), measured()
-    # The search runs before the state is placed, beside the step, so the devices hold its bytes free then
-    # and lose them as it is placed (`free_until_placed`): 'minimal' fits and no recomputation misses by
-    # half their needs' difference either way (JAX 0.12.1's XLA left 123 KB between them, short of the
-    # state's 174 KB a reading that holds still counts twice before placing it).
-    state, _, _ = lm(**fields).place()
-    room = (recomputing + whole) // 2 + placed_bytes(state)
-    del state
-    free_until_placed(monkeypatch, room)
-    trainer = lm(**fields, **({"remat": REMAT_POLICIES["minimal"]} if stated else {}))
-    data = Pipeline(Memory({"text": np.asarray(LONG_BATCH["text"])})).repeat().batch(ROWS)
-    lowered, compiled = lowered_and_compiled(lambda: trainer.fit(data, steps=1))
-    probes = trainer.plan["probes"]
-    assert trainer.plan["remat"] is not None and probes[-1]["fits"]
-    # Each candidate asked lowered and compiled once at most, the plan's executable the step the run takes;
-    # a run that states its rung compiles that alone.
-    assert lowered <= len(probes) and compiled <= len(probes), (lowered, compiled, probes)
-    assert not stated or (lowered, compiled, len(probes)) == (1, 1, 1), probes
-    if not stated:
-        assert probes[0]["remat"] is None and not probes[0]["fits"]
-        # Only the rungs at or below the plan's recomputation are asked: a step that fits one remat rung
-        # up asks what a climb to it asks, no heavier rung that fits and is not taken.
-        keys = [tuple(json.dumps(probe[name]) for name in ("split", "remat", "head_tile", "head_fused",
-                                                        "xla_defaults", "narrow")) for probe in probes]
-        assert len(set(keys)) == len(keys), keys
-        order = [None, *(remat_record(policy) for policy in DECODER_REMAT[1:])]
-        assert all(order.index(probe["remat"]) <= order.index(trainer.plan["remat"]) for probe in probes), (
-            [probe["remat"] for probe in probes])
+    # Pre-placement sees the bytes that the state will occupy. Lose them once they are placed.
+    room = (measured(**minimal) + measured()) // 2 + placed_bytes(lm(**fields).place()[0])
+
+    def fit(**more):
+        free_until_placed(monkeypatch, room)
+        trainer = lm(**fields, **more)
+        data = Pipeline(Memory({"text": np.asarray(LONG_BATCH["text"])})).repeat().batch(ROWS)
+        lowered, compiled = lowered_and_compiled(lambda: trainer.fit(data, steps=1))
+        probes = trainer.plan["probes"]
+        assert trainer.plan["remat"] is not None and probes[-1]["fits"]
+        assert lowered <= len(probes) and compiled <= len(probes), (lowered, compiled, probes)
+        if more:
+            assert (lowered, compiled, len(probes)) == (1, 1, 1), probes
+        return trainer.plan
+
+    fit(**minimal)
+    plan = fit()
+    probes = plan["probes"]
+    assert probes[0]["remat"] is None and not probes[0]["fits"]
+    fields_read = ("split", "remat", "head_tile", "head_fused", "xla_defaults", "narrow")
+    keys = [tuple(json.dumps(probe[name]) for name in fields_read) for probe in probes]
+    assert len(set(keys)) == len(keys), keys
+    order = [None, *(remat_record(policy) for policy in DECODER_REMAT[1:])]
+    assert all(order.index(probe["remat"]) <= order.index(plan["remat"]) for probe in probes), probes
 
 
 @pytest.mark.parametrize("earlier", [False, True])

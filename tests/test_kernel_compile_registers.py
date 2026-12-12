@@ -129,6 +129,19 @@ def _cloned(lowered):
 
 
 @lowers("sm90")
+def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
+    """The helper runs first, but its definition follows the main function in the module."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    shape = jax.ShapeDtypeStruct((128,), jnp.float32)
+    nested = jax.jit(kc.triton_kernel(lambda row: row * 2, shape, "inner__l0123456789"))
+    direct = kc.triton_kernel(lambda row: row + 1, shape, "outer__l0123456789")
+    lowered = kc.lowered_for(lambda x: direct(nested(x)), (shape,), "sm90")
+    assert [assembled.kernel_of(call.name)[0] for call in kernel_calls(lowered)] == ["inner", "outer"]
+    assert [binary.kernel for binary in _cloned(lowered)] == ["outer", "inner"]
+
+
+@lowers("sm90")
 def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
     from dew.nn.kernels import tuning
     from dew.nn.kernels.generation import compile_only_gpus
@@ -159,12 +172,12 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
 @lowers("sm100")
 def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_triton_cubins():
     """The same executable can contain a tensor-memory Mosaic kernel and a plain Triton kernel."""
-    from test_mosaic_toolkit import _persisted_operands, _persisted_products
+    from test_mosaic_toolkit import _persisted_products, _persisted_shapes
 
     from dew.nn.kernels.templates import mosaic_sm100
 
     family = mosaic_sm100.RINGS
-    args = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in _persisted_operands(family.rows)]
+    args = _persisted_shapes(family.rows)
     row = jax.ShapeDtypeStruct((1024,), jnp.float32)
     doubled = kc.triton_kernel(lambda x: x * 2, row, "doubled__l0123456789")
 

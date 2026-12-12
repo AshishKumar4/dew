@@ -23,6 +23,7 @@ from recording import RecordingTracker
 
 from dew._cache import autotune_dir
 from dew.data.dataset import Loader
+from dew.telemetry import hlo
 from dew.telemetry.instrumentation import StepFlops, hlo_flops, step_flops
 from dew.training import Layout, Observe, Trainer, TrainerAdvanced
 from dew.training.interval import Interval, logged_scalars
@@ -80,7 +81,8 @@ ENTRY %main (p0: f32[8,16]) -> (f32[8,16], f32[8,16]) {
   %p0 = f32[8,16]{1,0} parameter(0)
   %bounded = f32[8,16]{1,0} custom-call(%p0), custom_call_target="tpu_custom_call", \
 backend_config="{\\"custom_call_config\\": {\\"cost_estimate\\": {\\"flops\\": 3000}}}", \
-frontend_attributes={dew_bounded="1",dew_model_flops="2000"}
+/*"*/ frontend_attributes= /*map*/{/*first*/dew_bounded= "1",dew_model_flops="2000",\
+checkpoint_name/0/o proj="",a/b="one",dew-key-612f62="two"}
   %exact = f32[8,16]{1,0} custom-call(%p0), custom_call_target="tpu_custom_call", \
 backend_config="{\\"custom_call_config\\": {\\"cost_estimate\\": {\\"flops\\": 1000}}}"
   ROOT %pair = (f32[8,16]{1,0}, f32[8,16]{1,0}) tuple(%bounded, %exact)
@@ -92,10 +94,17 @@ def test_a_kernel_declaring_its_statement_the_most_makes_the_count_an_upper_boun
     """A Pallas kernel that declares the work it states the most its data takes (`BOUNDED`: a grouped GEMM's,
     whose groups' sizes are data) is counted at that statement as a bound's (`StepFlops.bounded`, its
     hardware's), its model's share as declared, beside a kernel stating its work exactly: the step's
-    utilizations named upper bounds (row 14274)."""
+    utilizations named upper bounds (row 14274). Its attributes read back whole from its text, as XLA's
+    parser takes them (a space or a comment before the map, a key and a value) and as its printer writes
+    keys the parser cannot read (a JAX checkpoint name's, row 16465), one written as another's encoding."""
     flops = hlo_flops(BOUNDED_KERNEL)
     assert (flops.model, flops.hardware, flops.bounded) == (3000.0, 4000.0, 3000.0)
     assert flops.bound == "_upper_bound"
+    bounded, = (each.proto for each in hlo.instructions(hlo.module_from_text(BOUNDED_KERNEL))
+                if each.name == "bounded")
+    assert dict(bounded.frontend_attributes.map) == {
+        "dew_bounded": "1", "dew_model_flops": "2000", "checkpoint_name/0/o proj": "", "a/b": "one",
+        "dew-key-612f62": "two"}
 
 
 def test_each_bounds_logged_utilization_reads_back_with_its_bound():

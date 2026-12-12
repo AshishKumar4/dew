@@ -45,7 +45,7 @@ from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, tuning
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
-from dew.nn.kernels.lowered import kernel_callers, kernel_calls, triton_kernels, unsynced_commits
+from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
 
@@ -151,7 +151,8 @@ class Report:
 
 
 def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
-            modules: dict[str, str] | None = None) -> list[Report]:
+            modules: dict[str, str] | None = None, *, allocated: Mapping[str, int | None] | None = None
+            ) -> list[Report]:
     """Join Mosaic resource estimates to binaries by body. A Triton launch has no estimate,
     so its own cubin supplies the register and spill counts and disassembly must rule out TMEM."""
     indexed: dict[tuple[bool, str], assembled.Binary] = {}
@@ -172,7 +173,9 @@ def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
             columns = 0 if binary is not None and binary.uses_tmem is False else None
         elif shared and binary is not None and binary.shared is not None:
             size = int(shared.group(1))
-            if size > binary.shared or (not size and binary.shared):
+            # Zero scratch with a nonzero allocation requires independent launch evidence.
+            expected = (allocated or {}).get(name)
+            if size > binary.shared or (not size and (expected or 0) != binary.shared):
                 raise ValueError(f"{name}'s estimate of {size} shared bytes cannot describe "
                                  f"a binary asking for {binary.shared}")
         unread = tuple(field for field, read in (
@@ -412,8 +415,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["trace_evidence"] = evidence(kept[0])
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
     # Synchronization is a property of the module, independent of which launch called it.
-    bodies = dict.fromkeys(call.ir for call in calls)
-    if unsynced := [found for body in bodies for found in unsynced_commits(body)]:
+    bodies = {body: mosaic_launch(body) for body in dict.fromkeys(call.ir for call in calls)}
+    if unsynced := [issue for _, issues in bodies.values() for issue in issues]:
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
     modules = record["modules"] = report.kernel_modules(calls)
@@ -423,6 +426,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                            if modules.get(name) == module}
     if directory is not None:
         record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
+        record["allocated"] = {assembled.launch_name(call.name, call.launch): bodies[call.ir][0]
+                               for call in calls}
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
     mesh = _device(generation, expected.axes) if expected is not None else None
 
@@ -608,7 +613,7 @@ def mosaic_kernels(record: dict, judge: report.Judge) -> list[Report]:
         binary = assembled.Binary(**{**item, "notes": notes})
         entries[str(index)] = (modules.get(binary.traced), binary)
     binaries = [binary for _, binary in judge(entries).values()]
-    return reports(record.get("estimates", {}), binaries, modules)
+    return reports(record.get("estimates", {}), binaries, modules, allocated=record.get("allocated"))
 
 
 _DUMPING = threading.Lock()
@@ -662,7 +667,7 @@ def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> li
         stated = reading._frontend(operation.attributes).get(OUTPUT_DIMS)
         return len(operation.results) - aliased, None if stated is None else json.loads(stated)
 
-    return [call for call, _ in reading._read_calls(lowered, read, unrun=True)]
+    return [call for call, _ in reading._read_calls(lowered, read, unrun=True, weighted=False)]
 
 
 def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool = False, tpu: bool = False,

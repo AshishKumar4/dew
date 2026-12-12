@@ -7,7 +7,6 @@ import functools
 import json
 import os
 import threading
-from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
 
@@ -91,12 +90,6 @@ def stored_here(text: str) -> str:
     return path
 
 
-STORED = """
-import json, sys
-from test_tuning import stored_here
-print(json.dumps([stored_here(sys.argv[1])]))
-"""
-
 FOREIGN = "dew.nn.kernels.another_branch:Kernel"
 """A kernel another checkout stores and this one cannot read."""
 
@@ -123,7 +116,7 @@ with tuning.reading():
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
     with tuning.seen() as traced:
         step().lower(*_shapes(15))
-    settled = tuning._settle(traced, measurer=None) == 0
+    settled = tuning._settle(tuning.Reach(tuple(traced), ()), measurer=None) == 0
 print(json.dumps([found, settled, path]))
 """
 
@@ -234,8 +227,11 @@ def test_a_step_settles_each_distinct_launch_once():
     assert expected and len(set(expected)) == len(expected)
     assert len(two) > len(one)
     for calls in (one, two):
-        choices = signatures(tuning._distinct(calls))
+        reached = tuning.Reach(tuple(calls), ())
+        choices = signatures(reached.launches)
         assert len(choices) == len(expected) and set(choices) == set(expected)
+        _, groups = tuning._agreed_reach(reached)
+        assert signatures(group[0] for group in groups) == choices
 
 
 @pytest.mark.parametrize("capacity", [1, 2])
@@ -285,78 +281,65 @@ VERSIONED_OP = """
 import dataclasses
 from typing import ClassVar
 
-from dew.nn.kernels import tuning
-
-OPERANDS = {operands!r}
-
-
-@dataclasses.dataclass(frozen=True)
-class Rows:
-    rows: int
-    warps: int
-
+from dew.nn.kernels import norm_swiglu, tuning
 
 @dataclasses.dataclass(frozen=True)
 class Versioned(tuning.KernelOp):
-    config_cls: ClassVar[type] = Rows
+    config_cls: ClassVar[type] = norm_swiglu.RowsConfig
 
     def _fwd(self, {parameters}, *, config, return_residuals=False):
         return x, None
 
     def _get_heuristics_config(self, ba):
-        return Rows(1, 4)
-"""
-"""One checkout's version of a kernel launch (`versioned_op.Versioned`): its operands (`OPERANDS`), which
-another checkout's version of the same launch takes one more or fewer of."""
-
-
-def versioned_op(root: Path, operands: tuple[str, ...]) -> Path:
-    """A directory holding a version of `versioned_op` whose launch takes `operands`."""
-    root.mkdir(parents=True)
-    (root / "versioned_op.py").write_text(VERSIONED_OP.format(operands=operands,
-                                                              parameters=", ".join(operands)))
-    return root
-
-
-STORES = """
-import json, sys
-sys.path.insert(0, sys.argv[2])
-import jax
-import tokamax
-import versioned_op
-from dew import _cache
-from dew.nn.kernels import tuning
-shape = jax.ShapeDtypeStruct((16, 64), jax.numpy.float32)
-launch = versioned_op.Versioned().bind(*(shape for _ in versioned_op.OPERANDS))
-timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
-                               metadata={})
-pick = tuning.Timings({versioned_op.Rows(*json.loads(sys.argv[1])): timing})
-tuning._store(jax.devices()[0].device_kind, {tuning._launch_key(launch): (tuning._described(launch), pick)})
-path = _cache.kernel_picks_path(jax.devices()[0].device_kind)
-read, foreign = tuning._read(path)
-picks = {json.dumps(sorted(ba.arguments)): [timings.fastest_config.rows, timings.fastest_config.warps]
-         for ba, timings in read.values() if type(ba.op) is versioned_op.Versioned}
-print(json.dumps([path, picks, len(foreign)]))
+        return norm_swiglu.RowsConfig(1, 4)
 """
 
 
-def test_a_checkout_whose_kernel_drops_an_operand_keeps_the_others_picks_of_it(tmp_path):
-    """Two checkouts sharing a store, one's kernel taking an operand more, each store and read back only their
-    own pick, each write leaving the other's entry as it was."""
-    flags = keeping_picks()
-    cache_dir = tmp_path / "cache"
-    wide = str(versioned_op(tmp_path / "wide", ("x", "shift")))
-    narrow = str(versioned_op(tmp_path / "narrow", ("x",)))
-    path, theirs, _ = fresh(STORES, "[4, 2]", wide, cache_dir=cache_dir, flags=flags)
-    assert theirs == {json.dumps(["return_residuals", "shift", "x"]): [4, 2]}
-    with open(path) as file:
-        [entry] = json.load(file)["data"]
-    _, ours, foreign = fresh(STORES, "[2, 8]", narrow, cache_dir=cache_dir, flags=flags)
-    assert (ours, foreign) == ({json.dumps(["return_residuals", "x"]): [2, 8]}, 1)
-    with open(path) as file:
-        assert entry in json.load(file)["data"]
-    _, theirs, foreign = fresh(STORES, "[4, 2]", wide, cache_dir=cache_dir, flags=flags)
-    assert (theirs, foreign) == ({json.dumps(["return_residuals", "shift", "x"]): [4, 2]}, 1)
+def _checkout_pick(path, op, operands, rows, warps):
+    """Write a measurement, then return all picks this checkout can read and the foreign count."""
+    from unittest.mock import patch
+
+    from dew import _cache
+
+    launch = op.bind(*([jax.ShapeDtypeStruct((16, 64), jnp.float32)] * operands))
+    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
+                                   metadata={})
+    pick = tuning.Timings({norm_swiglu.RowsConfig(rows, warps): timing})
+    with patch.object(_cache, "kernel_picks_path", return_value=path):
+        tuning._store("gpu", {tuning._launch_key(launch): (tuning._described(launch), pick)})
+    read, foreign = tuning._read(path)
+    return [[sorted(ba.arguments), dataclasses.astuple(times.fastest_config)]
+            for ba, _, times in read.values()], len(foreign)
+
+
+def test_a_checkout_whose_kernel_drops_an_operand_keeps_the_others_picks_of_it(tmp_path, monkeypatch):
+    """Two independent checkouts share a file. Each writer must preserve the other's exact record."""
+    import sys
+    from importlib.machinery import SourceFileLoader
+    from types import ModuleType
+
+    path = tmp_path / "picks.json"
+    wide = tmp_path / "wide.py"
+    wide.write_text(VERSIONED_OP.format(parameters="x, shift"))
+    module = ModuleType("versioned_op")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    SourceFileLoader(module.__name__, str(wide)).exec_module(module)
+    expected = [[["return_residuals", "shift", "x"], (4, 2)]]
+    op = vars(module)["Versioned"]()
+    assert _checkout_pick(str(path), op, 2, 4, 2) == (expected, 0)
+    [entry] = json.loads(path.read_text())["data"]
+    (tmp_path / "versioned_op.py").write_text(VERSIONED_OP.format(parameters="x"))
+    narrow = fresh("""
+import json, sys, versioned_op
+from test_tuning import _checkout_pick
+print(json.dumps(_checkout_pick(sys.argv[1], versioned_op.Versioned(), 1, 2, 8)))
+""", str(path), cwd=tmp_path, flags=keeping_picks())
+    assert narrow == [[[["return_residuals", "x"], [2, 8]]], 1]
+    written = json.loads(path.read_text())["data"]
+    assert entry in written
+    [other] = [record for record in written if record != entry]
+    assert _checkout_pick(str(path), op, 2, 4, 2) == (expected, 1)
+    assert other in json.loads(path.read_text())["data"]
 
 
 def test_a_launch_is_chosen_for_the_gpu_its_mesh_names():
@@ -412,10 +395,10 @@ class _Facted(norm_swiglu.RmsForward):
 def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.Observed]:
     """One call of `_Facted` at each of `placements`, of a step of `rows` rows (its key's 16 of 13 to 16):
     its keyed arguments its key's, its own the call's."""
-    [norm] = [ba for ba in recorded(step(), *_shapes(16)) if type(ba.op) is norm_swiglu.RmsForward]
     with tuning.seen() as traced:
         jax.make_jaxpr(step())(*_shapes(rows))
-    [own] = [observed.arguments for observed in traced if type(observed.op) is norm_swiglu.RmsForward]
+    [call] = [observed for observed in traced if type(observed.op) is norm_swiglu.RmsForward]
+    norm, own = call.keyed, call.arguments
     fields = {field.name: getattr(norm.op, field.name) for field in dataclasses.fields(norm.op) if field.init}
     op = _Facted(**fields)
     # Two of the configs an RTX 4080's catalog placement spaces, neither placement's heuristic (which every
@@ -437,7 +420,7 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     candidate there (`KernelOp.pinnable`), timing no config that GPU lacks or refuses, and compiles each on
     a pool worker under that target and mesh, where they were read at the caller's context."""
     catalog, own = _rtx_4080_placements()
-    [call] = _facted_calls(own)
+    plain, call = _facted_calls(catalog, own)
     _Facted.asked.clear()
 
     def compiled(config):
@@ -449,10 +432,12 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     assert all(thread != threading.get_ident() for thread, _, _ in ran)
     assert all((assumed, mesh) == (own.assumption, own.abstract) for _, assumed, mesh in ran)
     assert {_Facted.REFUSED, _Facted.UNSPACED}.isdisjoint(accepted)
-    [plain] = _facted_calls(catalog)
     allowed = tuning._candidate_compiles(plain.op, plain.keyed, [plain], compiled)
     assert {_Facted.REFUSED, _Facted.UNSPACED} <= set(allowed)
     assert all(place[1:] == (catalog.assumption, catalog.abstract) for place in allowed.values())
+    _, [calls] = tuning._agreed_reach(tuning.Reach((plain, call, plain), ()))
+    shared = tuning._candidate_compiles(plain.op, plain.keyed, calls, compiled)
+    assert set(shared) == set(accepted) & set(allowed)
 
 
 @pytest.mark.parametrize("viewed", [False, True], ids=["list", "read-only view of a dict"])

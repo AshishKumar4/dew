@@ -7,7 +7,6 @@ from __future__ import annotations
 import dataclasses
 
 import jax
-from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.dense import Dense
@@ -15,12 +14,12 @@ from dew.nn.norms import RMSNorm
 from dew.nn.precision import float32_dot_general
 from dew.nn.text_encoders import tower_activation
 
-from .common import ProjectorBase, TowerBase, TowerGeometry, head_width
-from .vit import LearnedPositions, VisionTransformer, ViTLayout
+from .common import ProjectorBase, TowerGeometry, head_width
+from .vit import LearnedPositions, ViTLayout, ViTTower
 
 
 @dataclasses.dataclass(frozen=True)
-class SiglipVision(TowerBase):
+class SiglipVision(ViTTower):
     """A SigLIP trunk's geometry, under the reference's field names."""
 
     hidden_size: int = 768
@@ -45,9 +44,6 @@ class SiglipVision(TowerBase):
             positions=LearnedPositions(self.image_size // self.patch_size, "fixed"),
             patch_projection="conv", image_size=self.image_size, rotary=None, post_norm="layer",
             outer_norm_eps=self.layer_norm_eps, merge_blocks=False)
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
 
     def geometry(self) -> TowerGeometry:
         return TowerGeometry(image_size=self.image_size, patch_size=self.patch_size,

@@ -28,6 +28,8 @@ from __future__ import annotations
 import functools
 import importlib
 import importlib.resources
+import itertools
+import re
 from collections.abc import Iterator, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -96,11 +98,136 @@ def message_class(name: str) -> type[Message]:
     return message_factory.GetMessageClass(pool().FindMessageTypeByName(name))
 
 
+_LEXED_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")
+"""A frontend attribute's key XLA's HLO parser reads (hlo_lexer.cc: an identifier followed by `=`)."""
+
+_ENCODED_KEY = "dew-key-"
+"""The prefix of a key `module_from_text` writes for one XLA's parser cannot read, its UTF-8 bytes in hex."""
+
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+"""A quoted string, its escapes within it."""
+
+_COMMENT = re.compile(r"/\*.*?\*/|//[^\n\r]*", re.S)
+"""An HLO comment, which XLA's lexer skips between any two tokens: `/*...*/`, or `//` to its line's end."""
+
+_SKIPPED_OR_ATTRIBUTES = re.compile(
+    rf"{_STRING.pattern}|{_COMMENT.pattern}|(?<![\w.\-])frontend_attributes=", re.S)
+"""A quoted string or a comment, skipped whole, or a frontend attribute map's name, lexed with its `=` (no
+space between, as XLA's lexer reads an attribute's name)."""
+_PAST_KEY = re.compile(r"[}\n]")
+
+
 def module_from_text(text: str) -> NativeModule:
     """The HLO module `text` writes (an XLA dump file, a test's module), parsed by XLA's own HLO parser, which
-    `instructions` reads as it reads a compiled one."""
+    `instructions` reads as it reads a compiled one.
+
+    XLA's printer writes a frontend attribute's key as it is, but its parser reads only a key `_LEXED_KEY`
+    matches, so a module whose keys hold another character reads back from no text XLA writes of it: JAX
+    names a checkpointed value `checkpoint_name/<result>/<name>` (jax/_src/ad_checkpoint.py). Each such key
+    is parsed as `_ENCODED_KEY` and its bytes in hex (`_readable_keys`), and the parsed module is given its
+    own keys back through its proto, so a reader finds the names its program stated."""
     # jaxlib's binding of XLA's parser (`jaxlib._hlo`), which no typed module states.
-    return importlib.import_module("jaxlib._hlo").hlo_module_from_text(text)
+    native = importlib.import_module("jaxlib._hlo")
+    readable, written = _readable_keys(text)
+    module = native.hlo_module_from_text(readable)
+    if not written:
+        return module
+    proto: Any = module_proto(module)
+    instructions = (instruction.frontend_attributes
+                    for computation in proto.computations for instruction in computation.instructions)
+    for attributes in itertools.chain((proto.frontend_attributes,), instructions):
+        held = attributes.map
+        # Only a key the scan wrote is restored. Every one is taken out before any is given back: a key
+        # restored may itself begin with the prefix (one written so), and so be another's encoding held.
+        encodings = [key for key in held if key in written]
+        restored = {bytes.fromhex(key[len(_ENCODED_KEY):]).decode(): held[key] for key in encodings}
+        for key in encodings:
+            del held[key]
+        for key, value in restored.items():
+            held[key] = value
+    return native.XlaComputation(proto.SerializeToString()).get_hlo_module()
+
+
+def _readable_keys(text: str) -> tuple[str, set[str]]:
+    """`text` with each key of its frontend attributes (`frontend_attributes={key="value",key={...}}`, the
+    module's and its instructions') that XLA's parser cannot read written `_ENCODED_KEY` and its UTF-8 bytes
+    in hex, as is a key already so prefixed; all else, a quoted string's and a comment's contents among it,
+    as it is. And the keys so written. Whitespace and comments are passed between tokens as XLA's lexer
+    passes them. A key the lexer reads ends at its `=`, as XLA's parser reads it, whatever follows; another
+    at the first `=` a value follows, as XLA's printer writes it. Where an attribute is not one the parser
+    would read, the rest is left as it is."""
+    pieces: list[str] = []
+    kept = 0
+    written: set[str] = set()
+    found = _SKIPPED_OR_ATTRIBUTES.search(text)
+    while found is not None:
+        at = found.end()
+        if found.group() == "frontend_attributes=" and text.startswith("{", brace := _past_space(text, at)):
+            at = brace + 1
+            while (at := _past_space(text, at)) < len(text) and text[at] != "}":
+                lexed = _LEXED_KEY.match(text, at)
+                if lexed is not None and text.startswith("=", lexed.end()):
+                    end = lexed.end()
+                elif (end := _key_end(text, at)) is None:
+                    break
+                key = text[at:end]
+                if not _LEXED_KEY.fullmatch(key) or key.startswith(_ENCODED_KEY):
+                    encoding = _ENCODED_KEY + key.encode().hex()
+                    pieces += [text[kept:at], encoding]
+                    kept = end
+                    written.add(encoding)
+                value = _past_space(text, end + 1)
+                if not text.startswith(('"', "{"), value):
+                    break
+                at = _past_space(text, _value_end(text, value))
+                if not text.startswith(",", at):
+                    break
+                at += 1
+        found = _SKIPPED_OR_ATTRIBUTES.search(text, at)
+    return "".join([*pieces, text[kept:]]), written
+
+
+def _key_end(text: str, at: int) -> int | None:
+    """The `=` ending the key at `at` that XLA's lexer cannot read: the first a value follows (past whitespace
+    and comments), within the key's line and its map; None where there is none."""
+    equals = text.find("=", at)
+    while equals >= 0 and _PAST_KEY.search(text, at, equals) is None:
+        if text.startswith(('"', "{"), _past_space(text, equals + 1)):
+            return equals
+        equals = text.find("=", equals + 1)
+    return None
+
+
+def _past_space(text: str, at: int) -> int:
+    """The index of the first character of `text` at or past `at` neither whitespace nor in a comment
+    (`_COMMENT`), as XLA's lexer passes them between tokens."""
+    while at < len(text):
+        if text[at].isspace():
+            at += 1
+        elif (comment := _COMMENT.match(text, at)) is not None:
+            at = comment.end()
+        else:
+            break
+    return at
+
+
+def _value_end(text: str, start: int) -> int:
+    """The index past the frontend attribute value `text` holds at `start`: a quoted string (its escapes
+    skipped) or a JSON dict (its strings skipped, its braces counted)."""
+    if text.startswith('"', start):
+        string = _STRING.match(text, start)
+        return len(text) if string is None else string.end()
+    depth, at = 0, start
+    while at < len(text):
+        if text[at] == '"':
+            string = _STRING.match(text, at)
+            at = len(text) if string is None else string.end()
+            continue
+        depth += {"{": 1, "}": -1}.get(text[at], 0)
+        at += 1
+        if depth == 0:
+            break
+    return at
 
 
 def collective_groups(module: NativeModule | bytes, collectives: AbstractSet[tuple[str, str]]

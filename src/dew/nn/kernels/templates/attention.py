@@ -1886,7 +1886,9 @@ def beneath_shift(dout: jax.Array, value: jax.Array,
     if hooks.initial is not None:
         hooks = dataclasses.replace(hooks, initial=dataclasses.replace(
             hooks.initial, acc=shifted(hooks.initial.acc, -by_head[:, :, None, None])))
-    return by_head, _shifted_heads(-shift, value)[0], residuals, hooks
+    # A branch returning V must copy it even on an identity path. Select per head
+    # so XLA can consume V directly and keep the original bits at zero shift.
+    return by_head, shifted(value, -shift[:, None, :, None]), residuals, hooks
 
 
 def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.Array], peak: jax.Array,

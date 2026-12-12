@@ -4,16 +4,14 @@
 
 import dataclasses
 
-from flax import linen as nn
-
 from dew.nn.text_encoders import TOWER_ACTIVATIONS
 
-from .common import ProjectorBase, TowerBase, TowerGeometry, head_width
-from .vit import LearnedPositions, MergeProjector, VisionTransformer, ViTLayout
+from .common import ProjectorBase, head_width
+from .vit import LearnedPositions, MergeProjector, ViTLayout, ViTTower
 
 
 @dataclasses.dataclass(frozen=True)
-class Qwen35Vision(TowerBase):
+class Qwen35Vision(ViTTower):
     """A Qwen 3.5 trunk's geometry, under the reference's field names.
 
     Its layout (`ViTLayout`): a biased patch map, the learned table resampled with aligned corners,
@@ -45,13 +43,6 @@ class Qwen35Vision(TowerBase):
             patch_bias=True,
             attention=("full",) * self.depth, order=("patches",) * self.depth, sinks=(False,) * self.depth,
             positions=LearnedPositions(round(self.num_position_embeddings ** 0.5)))
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
-
-    def geometry(self) -> TowerGeometry:
-        return TowerGeometry(patch_size=self.patch_size, block_size=self.spatial_merge_size,
-                             channels=self.in_channels)
 
 
 class Qwen35Projector(MergeProjector, ProjectorBase):

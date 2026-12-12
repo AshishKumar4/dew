@@ -19,8 +19,8 @@ import numpy as np
 from dew.algebra import scan
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
-from dew.nn.kernels.recurrence_algebra import suffix_sums, sums_before
-from dew.nn.precision import at_least_fp32, compensated_add, compensated_difference
+from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
+from dew.nn.precision import at_least_fp32, compensated_add
 from dew.nn.scatter import gather_positions
 from dew.nn.sharding import rows_like
 
@@ -279,8 +279,11 @@ def _crossing_tiles(d_out, value, ids, teams, log, beta, *, group, scale):
     scores = jnp.einsum('...piv,...pjv->...pij', left, right)
     kept = ((side(teams, dst, 0)[..., :, None] > side(teams, src, 0)[..., None, :])
             & (side(ids, dst, 0)[..., :, None] == side(ids, src, 0)[..., None, :]))
-    lag = compensated_difference(tuple(side(g, dst, 0)[..., :, None] for g in log),
-                                 tuple(side(g, src, 0)[..., None, :] for g in log))
+    # The prefixes' difference exact, its high word rounded once (`prefix_difference`): their high words a
+    # compensated scan's, the difference of two lying past a factor of two of each other (a pair from its
+    # chunk's first token) rounded, and the pair's decay off by that rounding (row 16485).
+    lag = prefix_difference(tuple(side(g, dst, 0)[..., :, None] for g in log),
+                            tuple(side(g, src, 0)[..., None, :] for g in log))[0]
     weight = jnp.where(kept, scale * side(beta, src, 0)[..., None, :], 0.)
     return jnp.where(kept, scores, 0.) * jnp.exp(jnp.where(kept, lag, -jnp.inf)) * weight
 
@@ -309,7 +312,7 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
     (row 7672), and each bisection level slices its own disjoint diagonal blocks so off-block tangents never
     enter a block's contraction. `query` and `key` `[..., C, 2 A]` unrotated, `phi` the chunk's within-chunk
     double-float turn prefix `(high, low)` `[..., C, A]`, `value` and `d_out` `[..., C, V]`, `log` the log
-    decays' prefix `G` as a double float (`precision.compensated_difference` its pairs') and `beta` `[...,
+    decays' prefix `G` as a double float (`prefix_difference` its pairs') and `beta` `[...,
     C]`, `ids` and `teams` `[..., C]` broadcast against them."""
     length = query.shape[-2]
     total = jnp.zeros((*query.shape[:-1], query.shape[-1] // 2), query.dtype)
@@ -491,7 +494,7 @@ def _sides(q, k, phi, log, b, reads, writes, scale: float):
     abs_q = jax.lax.stop_gradient(jnp.abs(w_q) <= half)
     readers = q_open * jnp.where(abs_q, w_q * inv_q, w_q)
     rem_q = jnp.where(abs_q, one, inv_q)
-    lag = compensated_difference(tuple(part[..., -1:] for part in log), log)
+    lag = prefix_difference(tuple(part[..., -1:] for part in log), log)[0]
     w_k = (b * jnp.exp(jnp.where(writes, lag, -jnp.inf)))[..., None]
     abs_k = jax.lax.stop_gradient(jnp.abs(w_k) <= half)
     writers = k_close * jnp.where(abs_k, w_k * inv_k, w_k)

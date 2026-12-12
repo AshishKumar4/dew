@@ -18,7 +18,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import DagCostModel, EGraph, Schedule, String, Vec, i64, seq, set_
+from egglog import DagCostModel, EGraph, Schedule, Vec, seq
 from jax._src import ad_util
 
 from dew.algebra import _bind, extract, rules, terms
@@ -173,7 +173,7 @@ def dtype_parameter(region: terms.Region, index: int, primitive, params):
             return _bind.fact(rules.same_dtype, index)
     else:
         return None
-    return set_(rules.param_dtype(i64(index))).to(String(np.dtype(dtype).name))
+    return _bind.sets(rules.param_dtype, index, to=np.dtype(dtype).name)
 
 
 def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, terms.Term]:
@@ -191,7 +191,7 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
         graph.register(*registered)
     binder = _bind.Binder(graph)
     bound = binder.bind
-    int_, text_, shape_vec = _bind.int_lit, _bind.str_lit, _bind.shape_vec
+    holds, sets, shape_vec = _bind.holds, _bind.sets, _bind.shape_vec
     facts: list = []
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
@@ -201,12 +201,11 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
             facts.append(fact)
         if primitive is jax.lax.broadcast_in_dim_p and (axis := terms.inserted_axis(params)) is not None:
             facts.append(_bind.fact(rules.along, index, axis))
-    facts += [set_(rules.stock(text_(name))).to(int_(index)) for name, index in region.stock.items()]
+    facts += [sets(rules.stock, name, to=index) for name, index in region.stock.items()]
     facts += _products(region, bound)
     sizes = {size for _, extent in region.shapes for size in extent}
-    facts += [set_(rules.log2_of(int_(size))).to(int_(max(size - 1, 0).bit_length()))
-              for size in sorted(sizes)]
-    facts += [rules.exact_roundtrip(bound(narrow), bound(original))
+    facts += [sets(rules.log2_of, size, to=max(size - 1, 0).bit_length()) for size in sorted(sizes)]
+    facts += [holds(rules.exact_roundtrip, bound(narrow), bound(original))
               for narrow, original in region.exact_roundtrips]
     widened = {np.dtype(narrow): f"convert_{np.dtype(narrow).name}" for narrow in terms.WIDENED}
     seen_terms: set[Hashable] = set()
@@ -216,32 +215,32 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
             continue
         seen_terms.add(named)
         handle = bound(term)
-        facts.append(set_(rules.shape(handle)).to(shape_vec(tuple(extent))))
+        facts.append(sets(rules.shape, handle, to=shape_vec(tuple(extent))))
         magnitude = region.magnitudes.get(named)
         dtype = region.dtypes.get(named)
         cast = terms.args_of(term, terms.Term.convert) if dtype == jnp.float32 else None
         if cast is not None and region.dtypes.get(terms.key(cast[0])) in (jnp.int8, jnp.uint8):
-            facts.append(rules.int8_values(handle))
+            facts.append(holds(rules.int8_values, handle))
             magnitude = 8 if magnitude is None else min(8, magnitude)
         if magnitude is not None:
-            facts += rules.made(handle, int_(magnitude))
+            facts += rules.made(handle, magnitude)
         held = region.floors.get(named)
         if held is not None and held.floor is not None:
-            facts.append(set_(rules.log2_floor(handle)).to(int_(held.floor)))
+            facts.append(sets(rules.log2_floor, handle, to=held.floor))
             if held.positive:
-                facts.append(rules.positive(handle))
+                facts.append(holds(rules.positive, handle))
             if held.dyadic_scale:
-                facts.append(rules.dyadic_scale(handle))
+                facts.append(holds(rules.dyadic_scale, handle))
         if dtype is not None:
             if terms._extended_dtype(dtype) is None and dtype != jax.dtypes.float0:
-                facts.append(set_(rules.dtype(handle)).to(text_(np.dtype(dtype).name)))
+                facts.append(sets(rules.dtype, handle, to=np.dtype(dtype).name))
             if (back := widened.get(dtype)) is not None:
-                facts.append(set_(rules.narrowed(handle)).to(int_(region.stock[back])))
+                facts.append(sets(rules.narrowed, handle, to=region.stock[back]))
         if (summed := reduced(region, term)) is not None:
             power, counting = summed
-            facts.append(set_(rules.sum_length(handle)).to(int_(power)))
+            facts.append(sets(rules.sum_length, handle, to=power))
             if counting:
-                facts.append(rules.counting_sum(handle))
+                facts.append(holds(rules.counting_sum, handle))
     # holds where the program's values are: a new intermediate under the narrowest float's largest power of
     # two is finite wherever the program is. A bound over an unbounded operand would bound nothing: the
     # program's value may sit far below it while a new intermediate overflows (0.5 x + 0.5 y at 3e38
@@ -250,10 +249,10 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
     if floats:
         # The largest power of two under the float's largest, exactly (float64's log2 rounds to 1024); the
         # least normal power of the narrowest float, its smallest normal's.
-        facts.append(set_(rules.reach()).to(int_(math.frexp(float(min(floats)))[1] - 1)))
+        facts.append(sets(rules.reach, to=math.frexp(float(min(floats)))[1] - 1))
         narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
                         key=lambda dtype: jnp.finfo(dtype).minexp)
-        facts.append(set_(rules.least()).to(int_(int(jnp.finfo(narrowest).minexp))))
+        facts.append(sets(rules.least, to=int(jnp.finfo(narrowest).minexp)))
     binder.register(*facts)
     return binder.handles
 
@@ -302,11 +301,11 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
     accumulation wider than their operands they round back from), which of those are matrix products
     (`rules.matrix_product`), which values are matrices (`rules.matrix`), and the broadcasts of a vector to
     each matrix's extent along either axis (`rules.lifted`), their parameters added to the region's table."""
-    int_, shape_vec = _bind.int_lit, _bind.shape_vec
+    holds, sets, shape_vec = _bind.holds, _bind.sets, _bind.shape_vec
     facts: list = []
     for term, extent in region.shapes:
         if len(extent) == 2:
-            facts.append(rules.matrix(bound(term)))
+            facts.append(holds(rules.matrix, bound(term)))
         if (args := terms.args_of(term, terms.Term.dot)) is None:
             continue
         handle = bound(term)
@@ -318,13 +317,12 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
         slack = terms.product_slack(region, index)
         if slack is None:
             continue
-        parameter = int_(index)
-        facts.append(set_(rules.mode_power(parameter)).to(int_(slack)))
+        facts.append(sets(rules.mode_power, index, to=slack))
         # Its contracted length's power, the elements each output sums, and its mode's beside it
         # (`rules.contracted_length`): what a product a rule makes in its place, in its mode, adds to its
         # operands' bounds (a split-precision product's one power more, as its own traced bound takes).
         power, small = contracted(region, term) or (0, False)
-        facts.append(set_(rules.contracted_length(handle)).to(int_(power + slack)))
+        facts.append(sets(rules.contracted_length, handle, to=power + slack))
         wanted = params.get("preferred_element_type")
         operands = {left, right}
         # Plain only of one dtype: a product of two makes neither's (`terms.Product.made`), no plain one a
@@ -334,34 +332,34 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
             if len(extent) == 2 and len(region.shape(args[0])) == len(region.shape(args[1])) == 2:
                 (left_axes, right_axes), batches = jax.tree.map(int, params["dimension_numbers"])
                 if left_axes == (1,) and right_axes in ((0,), (1,)) and batches == ((), ()):
-                    facts.append(set_(rules.matrix_product(parameter)).to(int_(1 - right_axes[0])))
+                    facts.append(sets(rules.matrix_product, index, to=1 - right_axes[0]))
                     # Each |byte| < 256: K <= 256 keeps arbitrary integer partial sums below 2**24.
                     if (right_axes == (1,) and small and operands == {np.dtype(jnp.float32)}
                             and terms.key(term) in region.unplaced_full_fp32):
-                        facts.append(rules.exact_int8_product(handle))
+                        facts.append(holds(rules.exact_int8_product, handle))
     matrices = {tuple(extent) for _, extent in region.shapes if len(extent) == 2}
     for extent in sorted(matrices):
         lifted_shape = shape_vec(extent)
         for axis in (0, 1):
             region.params.append((jax.lax.broadcast_in_dim_p, {
                 "shape": extent, "broadcast_dimensions": (axis,), "sharding": None}))
-            facts.append(set_(rules.lifted(lifted_shape, int_(axis))).to(int_(len(region.params) - 1)))
+            facts.append(sets(rules.lifted, lifted_shape, axis, to=len(region.params) - 1))
     for index, value in enumerate(region.literals):
         # A typed key's literal (a key a selection or a layout moves) states no number.
         if terms.typed_key(value):
             continue
-        literal = bound(terms.Term.literal(int_(index)))
+        literal = bound(terms.Term.literal(_bind.int_lit(index)))
         # A finite positive real alone: an infinite scale keeps no order (a zero times it is NaN, where the
         # maximum taken first is finite), so an extremum takes it out of none (spec alignment, 8992); and a
         # normal one alone for an extremum (`rules.normal_scale`): a subnormal one a flushing multiply reads
         # as zero (`[1, -inf]` times it `[0, NaN]`), which a scaled exponential's walk still takes.
         if (np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value > 0
                 and np.isfinite(value)):
-            facts.append(rules.positive_scale(literal))
+            facts.append(holds(rules.positive_scale, literal))
             if value >= jnp.finfo(np.asarray(value).dtype).tiny:
-                facts.append(rules.normal_scale(literal))
+                facts.append(holds(rules.normal_scale, literal))
         if np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value == 1:
-            facts.append(rules.unit(literal))
+            facts.append(holds(rules.unit, literal))
     return facts
 
 

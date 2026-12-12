@@ -814,14 +814,15 @@ def test_a_delayed_nvfp4_expert_layer_quantizes_each_projection_at_its_own_scale
     np.testing.assert_array_equal(np.asarray(noted[0]).view(np.uint16), np.asarray(hidden).view(np.uint16))
 
 
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
 @pytest.mark.parametrize("activation", ["gelu", "swiglu"])
-def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart(activation):
+def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart(activation, recipe):
     """`projections.recipe_chain`: ungated, up and down (row 8547); gated, gate, up and down, the gated
     product in up's epilogue (row 12689). One `Surrogate` region; rows any count, laid in whole blocks."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
-    fp8 = RECIPE_NUMERICS["blockwise_fp8"]
+    fp8 = RECIPE_NUMERICS[recipe]
     mlp = GatedMLP(hidden_features=256, out_features=128, activation=activation, dtype=jnp.bfloat16)
     x = jax.random.normal(jax.random.key(0), (2, 100, 128), jnp.bfloat16)
     variables = nn.unbox(mlp.init(jax.random.key(1), x))

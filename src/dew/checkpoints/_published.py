@@ -75,12 +75,10 @@ def published_records(checkpoints: Checkpoints, steps: Iterable[int]) -> dict[in
             if path.stem.isdigit()}
     records = {}
     for step in steps:
-        unread = step not in checkpoints._committed and step not in checkpoints._staged
-        if unread and checkpoints._complete(step):
+        if checkpoints._known(step) is None and checkpoints._complete(step):
             checkpoints._cache_step(step, checkpoints._open())
-        if step in checkpoints._committed:
-            metrics, custom, _ = checkpoints._committed[step]
-            records[step] = merged(metrics, custom, late.get(step))
+        if (saved := checkpoints._committed.get(step)) is not None:
+            records[step] = merged(saved.metrics, saved.custom, late.get(step))
     return records
 
 
@@ -104,7 +102,7 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         scores = dict(metrics)
         rules = checkpoints._ranked(rankings, scores)
         late = {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
-                "save": checkpoints._committed[step][1].get("save"),
+                "save": checkpoints._committed[step].custom.get("save"),
                 **({} if control is None else {"control": dict(control)})}
 
         def write() -> None:

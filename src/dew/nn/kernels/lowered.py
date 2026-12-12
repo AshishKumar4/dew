@@ -9,7 +9,7 @@ import dataclasses
 import json
 import math
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable, Iterator
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 
 import jax
@@ -92,154 +92,121 @@ class CustomCall:
     operand_types: tuple[str, ...] = ()
 
 
+def _functions(module: ir.Module) -> dict[str, ir.Operation]:
+    return {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
+            for op in module.body.operations if op.operation.name == "func.func"}
+
+
 def _read[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None], *,
-             unrun: bool = False, every_branch: bool = False) -> list[tuple[T, float]]:
-    """What `read` makes of each operation of a lowered program's StableHLO module, each once with the times
-    it runs a call of the program: its function's runs from the entry times each loop's around it (`_walked`:
-    a `stablehlo.while` body its static trip count, a scan of like layers its length); infinite where a loop
-    around it states no static count. In the order JAX lowered them: the entry's operations in turn, a
-    function's where its first call is (each lowered once, however many calls reach it), so a kernel's
-    compile reports printed as it lowered come in this order. A function no run reaches (behind a loop of no
-    trips, or no call at all) runs none and is left out, or with `unrun` given at 0 times, as JAX lowers and
-    compiles it all the same. With `every_branch`, each conditional's every branch runs as often as the
-    conditional: the operations any run may reach, at the times they may run."""
+             unrun: bool = False, every_branch: bool = False, weighted: bool = True,
+             calls_only: bool = False) -> list[tuple[T, float]]:
+    """Visit an operation once, at its first call in lowering order. Callers that only
+    inspect the compiled inventory need neither branch costs nor execution counts."""
     module = lowered.compiler_ir(dialect="stablehlo")
     assert module is not None, "a lowered program always has its StableHLO module"
-    found: list[tuple[T, float]] = []
     with module.context:
-        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
-                     for op in module.body.operations if op.operation.name == "func.func"}
-        assert "main" in functions, "a lowered program's entry is its module's main"
-        # Each function's stated FLOPs (computed once; its conditionals' branches are ranked by them) and
-        # its conditionals' largest branches in program order (`_Branches`).
-        branches = _Branches(functions)
-        callees: dict[str, dict[str, float]] = {name: {} for name in functions}
-        def chosen(name: str) -> Iterator[int] | None:
-            return None if every_branch else branches.of(name)
-
-        for name, function in functions.items():
-            for operation, times in _walked(function, 1.0, chosen(name)):
-                if operation.name == "func.call":
-                    callee = ir.FlatSymbolRefAttr(operation.attributes["callee"]).value
-                    callees[name][callee] = callees[name].get(callee, 0.0) + times
-        runs = call_weights(callees, "main")
-        entered: set[str] = set()
-
-        def lower(name: str) -> None:
-            entered.add(name)
-            if not runs.get(name, 0.0) and not unrun:
-                return
-            for operation, times in _walked(functions[name], runs.get(name, 0.0), chosen(name)):
-                if (made := read(operation)) is not None:
-                    found.append((made, times))
-                if operation.name == "func.call":
-                    callee = ir.FlatSymbolRefAttr(operation.attributes["callee"]).value
-                    if callee in functions and callee not in entered:
-                        lower(callee)
-
-        lower("main")
+        functions = _functions(module)
+        walks = _Functions(functions, calls_only, weighted, every_branch)
         for name in functions:
-            if name not in entered:
-                lower(name)
-    return found
+            walks.function(name)
+        runs = call_weights(walks.callees, "main") if weighted else {}
+        found: list[tuple[T, float]] = []
+
+        def visit(name: str) -> None:
+            steps = walks.steps.pop(name, ())
+            times = runs[name] if weighted else 1.0
+            if not times and not unrun:
+                return
+            for operation, count, callee in steps:
+                if (made := read(operation)) is not None:
+                    found.append((made, times * count if times and count else 0.0))
+                if callee in walks.steps:
+                    visit(callee)
+
+        visit("main")
+        for name in tuple(walks.steps):
+            if name in walks.steps:
+                visit(name)
+        return found
 
 
-def _walked(operation: ir.Operation, times: float, largest: Iterator[int] | None
-            ) -> Iterator[tuple[ir.Operation, float]]:
-    """`operation`, which runs `times`, and every operation its regions hold, in program order, each with
-    the times it runs: a `stablehlo.while`'s condition as often as the loop, its body its trips more
-    (`_trips`); of a conditional's branches (`stablehlo.case`'s or `stablehlo.if`'s regions) the one
-    `largest` gives next (`_Branches.of`, its conditionals' in this order: the branch whose kernels state
-    the most FLOPs) as often as the conditional and every other none (both as `hlo_flops` counts them);
-    with no `largest`, every branch as often as the conditional; a conditional whose selector is a constant
-    (a `lax.cond` its trace decided, whose arms JAX lowers both) its selected branch alone, whatever
-    `largest` gives; any other region as often as its operation."""
-    yield operation, times
-    ranked = next(largest) if largest is not None and _branched(operation) else None
-    chosen = selected if _branched(operation) and (selected := _selected(operation)) is not None else ranked
-    for index, region in enumerate(operation.regions):
-        within = times
-        if operation.name == "stablehlo.while" and index == 1:
-            trips = _trips(operation)
-            within = 0.0 if not trips or not times else times * trips
-        if chosen is not None and index != chosen:
-            within = 0.0
-        for block in region.blocks:
-            for nested in block.operations:
-                yield from _walked(nested.operation, within, largest)
+class _Functions:
+    """One StableHLO traversal. Record local multiplicities before propagating caller counts.
+    Each function's cost is available to an enclosing conditional as soon as its body returns."""
 
+    def __init__(self, functions, calls_only, weighted, every_branch):
+        self.functions = functions
+        self.calls_only = calls_only
+        self.weighted = weighted
+        self.every_branch = every_branch
+        self.steps: dict[str, list] = {}
+        self.flops: dict[str, float] = {}
+        self.callees: dict[str, dict[str, float]] = {}
 
-def _branched(operation: ir.Operation) -> bool:
-    """Whether `operation` is a conditional of more than one branch, which runs one (`_walked`)."""
-    return operation.name in ("stablehlo.case", "stablehlo.if") and len(operation.regions) > 1
+    def function(self, name: str) -> float:
+        if name not in self.flops:
+            self.flops[name] = 0.0
+            steps = self.steps[name] = []
+            self.flops[name] = self._visit(self.functions[name], steps, 1.0)
+            if self.weighted:
+                calls = self.callees[name] = {}
+                for _, count, callee in steps:
+                    if callee is not None:
+                        calls[callee] = calls.get(callee, 0.0) + count
+        return self.flops[name]
+
+    def _visit(self, op: ir.Operation, steps: list, count: float) -> float:
+        name = op.name
+        callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value if name == "func.call" else None
+        if not self.calls_only or callee is not None or name == "stablehlo.custom_call":
+            steps.append((op, count, callee))
+        if len(op.regions) == 0:
+            if not self.weighted or self.every_branch:
+                return 0.0
+            if callee is not None and callee in self.functions:
+                return self.function(callee)
+            if name == "stablehlo.custom_call":
+                target = ir.StringAttr(op.attributes["call_target_name"]).value
+                kind = custom_call_kind(target)
+                if kind == "mosaic_gpu":
+                    return _stated_flops(ir.DictAttr(op.attributes["mhlo.backend_config"])) or 0.0
+                if kind == "mosaic_tpu":
+                    return _tpu_config(op.attributes).get("cost_estimate", {}).get("flops") or 0.0
+            return 0.0
+
+        branch = self.weighted and name in ("stablehlo.case", "stablehlo.if") and len(op.regions) > 1
+        costs, starts = [], []
+        for index, region in enumerate(op.regions):
+            starts.append(len(steps))
+            factor = _trips(op) if self.weighted and name == "stablehlo.while" and index == 1 else 1.0
+            within = count * factor if count and factor else 0.0
+            cost = sum(self._visit(inner.operation, steps, within)
+                       for block in region.blocks for inner in block.operations)
+            costs.append(cost * factor if cost and factor else 0.0)
+        if branch:
+            chosen = _selected(op)
+            if chosen is None and not self.every_branch:
+                chosen = costs.index(max(costs))
+            if chosen is not None:
+                # A conditional can lower both arms even when its selector is a constant.
+                starts.append(len(steps))
+                for index, start in enumerate(starts[:-1]):
+                    if index != chosen:
+                        for i in range(start, starts[index + 1]):
+                            inner, _, called = steps[i]
+                            steps[i] = inner, 0.0, called
+                return costs[chosen]
+        return sum(costs)
 
 
 def _selected(conditional: ir.Operation) -> int | None:
-    """The branch a conditional runs where its selector is a constant: a `stablehlo.case`'s index (one past
-    its branches its last, as the case clamps it), a `stablehlo.if`'s predicate its first branch where true;
-    None where the selector is decided as it runs."""
+    """A constant selector picks just one branch, including when querying possible reach."""
     held = _constant(conditional.operands[0])
     if held is None:
         return None
     if conditional.name == "stablehlo.if":
         return 0 if held else 1
     return held if 0 <= held < len(conditional.regions) else len(conditional.regions) - 1
-
-
-class _Branches:
-    """A module's `functions`' stated FLOPs (`KernelCall.flops`, a library call's none) a run, each
-    function's computed once with every function it calls, and each function's conditionals' largest
-    branches, in the program order `_walked` meets them: a loop's body counted its trips, a conditional
-    its branch of the most stated FLOPs (a constant selector's, its own), a call its callee's own."""
-
-    def __init__(self, functions: dict[str, ir.Operation]):
-        self.functions = functions
-        self.flops: dict[str, float] = {}
-        self.chosen: dict[str, list[int]] = {}
-
-    def of(self, name: str) -> Iterator[int]:
-        """Function `name`'s conditionals' largest branches, in program order."""
-        self._function(name)
-        return iter(self.chosen[name])
-
-    def _function(self, name: str) -> float:
-        """Function `name`'s stated FLOPs a run, computed once (a recursive call's 0 while it is)."""
-        if name not in self.flops:
-            self.flops[name] = 0.0
-            chosen: list[int] = []
-            self.flops[name] = self._stated(self.functions[name], chosen)
-            self.chosen[name] = chosen
-        return self.flops[name]
-
-    def _stated(self, operation: ir.Operation, chosen: list[int]) -> float:
-        """`operation`'s stated FLOPs a run, its conditionals' largest branches appended to `chosen` in
-        program order, a conditional's before those its branches hold."""
-        total = 0.0
-        if operation.name == "stablehlo.custom_call":
-            target = ir.StringAttr(operation.attributes["call_target_name"]).value
-            kind = custom_call_kind(target)
-            if kind != "no_matmul":
-                total = _kernel_call(kind, target, operation).flops or 0.0
-        elif operation.name == "func.call":
-            callee = ir.FlatSymbolRefAttr(operation.attributes["callee"]).value
-            if callee in self.functions:
-                total = self._function(callee)
-        slot = None
-        if _branched(operation):
-            slot = len(chosen)
-            chosen.append(0)
-        regions = [sum(self._stated(nested.operation, chosen) for block in region.blocks
-                       for nested in block.operations) for region in operation.regions]
-        if slot is not None:
-            # A constant selector's branch runs whatever the others state (`_walked`), and is charged so.
-            taken = _selected(operation)
-            chosen[slot] = regions.index(max(regions)) if taken is None else taken
-            return total + regions[chosen[slot]]
-        if operation.name == "stablehlo.while":
-            trips = _trips(operation)
-            body = 0.0 if not trips or not regions[1] else regions[1] * trips
-            return total + regions[0] + body
-        return total + sum(regions)
 
 
 def _trips(loop: ir.Operation) -> float:
@@ -308,7 +275,8 @@ def _constant(value: ir.Value) -> int | None:
 
 
 def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operation], T | None], *,
-                   unrun: bool = False, every_branch: bool = False) -> list[tuple[T, float]]:
+                   unrun: bool = False, every_branch: bool = False, weighted: bool = True
+                   ) -> list[tuple[T, float]]:
     """What `read` makes of each custom call a lowered program makes, given its target and its
     operation, in the order JAX lowered them, each once with the times it runs (`_read`, `unrun` its):
     the calls it makes something of."""
@@ -317,13 +285,13 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
             return None
         return read(ir.StringAttr(operation.attributes["call_target_name"]).value, operation)
 
-    return _read(lowered, call, unrun=unrun, every_branch=every_branch)
+    return _read(lowered, call, unrun=unrun, every_branch=every_branch, weighted=weighted, calls_only=True)
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
     """What `read` makes of each operation it makes something of in a lowered program's StableHLO module,
     every region's (an unreached function's too), each once, in the order JAX lowered them (`_read`)."""
-    return [made for made, _ in _read(lowered, read, unrun=True)]
+    return [made for made, _ in _read(lowered, read, unrun=True, weighted=False)]
 
 
 def frontend_attributes(operation: ir.Operation) -> dict[str, str]:
@@ -360,7 +328,7 @@ def kernel_calls(lowered: jax.stages.Lowered, *, unrun: bool = False) -> list[Ke
     (`instrumentation.custom_call_kind`), the launches one dispatch expands into, forward and backward,
     which only the lowered program shows (a dispatch's `generation.Route` holds its decision alone); with
     `unrun`, also those no run reaches, which JAX compiles all the same."""
-    return [call for call, _ in kernel_launches(lowered, unrun=unrun)]
+    return [call for call, _ in _read_calls(lowered, kernel_call, unrun=unrun, weighted=not unrun)]
 
 
 def kernel_launches(lowered: jax.stages.Lowered, *, unrun: bool = False) -> list[tuple[KernelCall, float]]:
@@ -388,6 +356,17 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
                                signature=(typed(operation.operands), typed(operation.results)))
 
 
+def _stated_flops(config: ir.DictAttr) -> float | None:
+    """Read a branch's cost without copying the GPU module or decoding its launch name."""
+    if "cost_estimate_json" not in config:
+        return None
+    return json.loads(ir.StringAttr(config["cost_estimate_json"]).value).get("flops")
+
+
+def _tpu_config(attributes) -> dict:
+    return json.loads(ir.StringAttr(attributes["backend_config"]).value)["custom_call_config"]
+
+
 def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> KernelCall:
     """The `KernelCall` of a custom call `operation` of `kind` to `target`."""
     attributes = operation.attributes
@@ -396,24 +375,22 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
         return KernelCall(kind, ir.StringAttr(config["name"]).value, ir.StringAttr(config["ir"]).value_bytes,
                           f"warps={ir.IntegerAttr(config['num_warps']).value} "
                           f"stages={ir.IntegerAttr(config['num_stages']).value}", None)
+    metadata = _frontend(attributes)
     if kind == "mosaic_gpu":
         config = ir.DictAttr(attributes["mhlo.backend_config"])
-        stated = (json.loads(ir.StringAttr(config["cost_estimate_json"]).value)
-                  if "cost_estimate_json" in config else {})
         hashed = ir.StringAttr(config["kernel_hash"]).value_bytes.hex()[:16]
         named = _kernel_name(operation.location)
         # A call whose location names no kernel is named by its kernel's hash, apart from every other.
         return KernelCall(kind, named[0] if named else hashed, ir.StringAttr(config["module"]).value_bytes,
-                          hashed, stated.get("flops"), named[1] if named else None, _model_flops(attributes),
-                          bounded=_frontend(attributes).get(BOUNDED) == "1",
-                          caller=_frontend(attributes).get(LAUNCH))
+                          hashed, _stated_flops(config), named[1] if named else None, _model_flops(metadata),
+                          bounded=metadata.get(BOUNDED) == "1", caller=metadata.get(LAUNCH))
     if kind == "mosaic_tpu":
-        config = json.loads(ir.StringAttr(attributes["backend_config"]).value)["custom_call_config"]
+        config = _tpu_config(attributes)
         return KernelCall(kind, ir.StringAttr(attributes["kernel_name"]).value, config["body"].encode(), "",
-                          config.get("cost_estimate", {}).get("flops"), None, _model_flops(attributes),
-                          bounded=_frontend(attributes).get(BOUNDED) == "1")
+                          config.get("cost_estimate", {}).get("flops"), None, _model_flops(metadata),
+                          bounded=metadata.get(BOUNDED) == "1")
     # Another's (an FFI kernel's) launch its frontend attribute's (`instrumentation.LAUNCH`).
-    return KernelCall(kind, target, b"", "", None, caller=_frontend(attributes).get(LAUNCH))
+    return KernelCall(kind, target, b"", "", None, caller=metadata.get(LAUNCH))
 
 
 def _frontend(attributes) -> dict[str, str]:
@@ -427,7 +404,7 @@ def _frontend(attributes) -> dict[str, str]:
 def _model_flops(attributes) -> float | None:
     """The model's FLOPs a call's frontend attributes declare (`instrumentation.MODEL_FLOPS`), None where
     they declare none."""
-    declared = _frontend(attributes).get(MODEL_FLOPS)
+    declared = attributes.get(MODEL_FLOPS)
     return None if declared is None else float(declared)
 
 
@@ -505,44 +482,58 @@ def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
 
 
 def unsynced_commits(module: bytes) -> list[str]:
-    """Each tensor-core commit (`TENSOR_CORE_COMMIT`) in a Mosaic GPU kernel's `module` (`KernelCall.ir`) that
-    arrives at a barrier its thread waited at (`BARRIER_WAIT`), which another warp of its warpgroup waits at
-    too, with no warpgroup sync between (`_Walk.syncs`: the block's or the warpgroup's own): an elected
-    thread commits after its own wait while its warpgroup's other warps may still wait at the phase its
-    arrival completes past. A warp alone in its role's waits passes no other warp's. Each warp's path is
-    its own (`_Walk`): a branch on the thread's index takes the warp's case, any other branch every case,
-    the union after; a loop to its fixed point; a call through its callee, its barrier arguments its
-    caller's. A barrier is its array in shared memory and its slot (`_barrier`), slots a run's value
-    picks maybe one (`_aliases`). Each finding names its function, warp and barrier."""
+    """Each tensor-core commit that can pass another warp's wait on the same barrier."""
+    return mosaic_launch(module)[1]
+
+
+def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
+    """Read the typed launch allocation and the commit hazards from one Mosaic module.
+    An array scratch estimate excludes the allocation for barriers. A tensor-core commit can
+    pass a wait when the warpgroup does not synchronize after waiting. Check each warp's own
+    paths, including conditional arms, loop back edges and callee arguments."""
     kernel = mgpu.deserialized(module)
     found: list[str] = []
     with kernel.context:
-        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op.operation
-                     for op in kernel.body.operations if op.operation.name == "func.func"}
-        if not any(map(_commits, functions.values())):
-            return []
+        functions = _functions(kernel)
+        launches: list[tuple[str, gpu.LaunchOp]] = []
+        commits = False
+
+        def inspect(name, op):
+            nonlocal commits
+            if op.name == "gpu.launch":
+                launches.append((name, op.opview))
+            elif not commits and _commit(op) is not None:
+                commits = True
+            return ir.WalkResult.ADVANCE
+
         for name, function in functions.items():
-            for launch in _launches(function):
-                sizes = [_value(size, None)
-                         for size in (launch.blockSizeX, launch.blockSizeY, launch.blockSizeZ)]
-                block = tuple(size for size in sizes if size is not None)
-                if len(block) != len(sizes):
-                    raise ValueError(f"{name}'s block states no constant size")
-                walks = []
-                for first in range(0, math.prod(block), mgpu_utils.WARP_SIZE):
-                    walks.append(_Walk(functions, _Thread(first, block)))
-                    walks[-1].region(launch.regions[0], frozenset())
-                for warp, walk in enumerate(walks):
-                    # A barrier another warp of its warpgroup waits at too, whose wait the commit may pass.
-                    lead = warp - warp % mgpu_utils.WARPS_IN_WARPGROUP
-                    group = walks[lead:lead + mgpu_utils.WARPS_IN_WARPGROUP]
-                    shared = set().union(*(other.waits for other in group if other is not walk))
-                    found += [f"{name}, warp {warp}: a tensor-core commit arrives at barrier {barrier} after "
-                              f"its wait there, which another warp of its warpgroup waits at too, with no "
-                              f"warpgroup sync between"
-                              for barrier in sorted(walk.unsynced, key=str)
-                              if any(_aliases(barrier, each) for each in shared)]
-    return found
+            function.walk(lambda op, name=name: inspect(name, op), ir.WalkOrder.PRE_ORDER)
+        allocated = None
+        if len(launches) == 1 and (size := launches[0][1].dynamicSharedMemorySize) is not None:
+            allocated = _value(size, None)
+        if not commits:
+            return allocated, []
+        for name, launch in launches:
+            sizes = [_value(size, None)
+                     for size in (launch.blockSizeX, launch.blockSizeY, launch.blockSizeZ)]
+            block = tuple(size for size in sizes if size is not None)
+            if len(block) != len(sizes):
+                raise ValueError(f"{name}'s block states no constant size")
+            walks = []
+            for first in range(0, math.prod(block), mgpu_utils.WARP_SIZE):
+                walks.append(_Walk(functions, _Thread(first, block)))
+                walks[-1].region(launch.regions[0], frozenset())
+            for warp, walk in enumerate(walks):
+                # A barrier another warp of its warpgroup waits at too, whose wait the commit may pass.
+                lead = warp - warp % mgpu_utils.WARPS_IN_WARPGROUP
+                group = walks[lead:lead + mgpu_utils.WARPS_IN_WARPGROUP]
+                shared = set().union(*(other.waits for other in group if other is not walk))
+                found += [f"{name}, warp {warp}: a tensor-core commit arrives at barrier {barrier} after "
+                          f"its wait there, which another warp of its warpgroup waits at too, with no "
+                          f"warpgroup sync between"
+                          for barrier in sorted(walk.unsynced, key=str)
+                          if any(_aliases(barrier, each) for each in shared)]
+    return allocated, found
 
 
 @dataclass(frozen=True)
@@ -736,21 +727,6 @@ def _value(value: ir.Value, thread: _Thread | None) -> int | None:
     return None
 
 
-def _commits(operation: ir.Operation) -> bool:
-    """Whether `operation` holds a tensor-core commit (`TENSOR_CORE_COMMIT`): a kernel with none has none
-    to walk to."""
-    return any(_commit(inner.operation) is not None or _commits(inner.operation)
-               for each in operation.regions for block in each.blocks for inner in block.operations)
-
-
-def _launches(operation: ir.Operation) -> Iterator[gpu.LaunchOp]:
-    """The `gpu.launch` operations within `operation`."""
-    for each in operation.regions:
-        for block in each.blocks:
-            for inner in block.operations:
-                if isinstance(inner, gpu.LaunchOp):
-                    yield inner
-                yield from _launches(inner.operation)
 
 
 def _barrier(value: ir.Value, arguments: dict, seen: frozenset = frozenset()
@@ -894,20 +870,18 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     module = lowering.stablehlo()
     operations: dict[KernelCall, ir.Operation] = {}
 
-    def walk(operation) -> None:
-        for region in operation.regions:
-            for block in region.blocks:
-                for inner in block.operations:
-                    inner = inner.operation
-                    target = (ir.StringAttr(inner.attributes["call_target_name"]).value
-                              if inner.name == "stablehlo.custom_call" else None)
-                    if target in (TRITON_TARGET, MOSAIC_CALL):
-                        called = kernel_call(target, inner)
-                        if called is not None and wanted(called):
-                            operations.setdefault(called, inner)
-                    walk(inner)
+    def select(operation):
+        # Unlike a launch report, clone indices follow definition order, independent of calls.
+        if operation.name == "stablehlo.custom_call":
+            target = ir.StringAttr(operation.attributes["call_target_name"]).value
+            if target in (TRITON_TARGET, MOSAIC_CALL):
+                called = kernel_call(target, operation)
+                if called is not None and wanted(called):
+                    operations.setdefault(called, operation)
+        return ir.WalkResult.ADVANCE
 
-    walk(module.operation)
+    with module.context:
+        module.operation.walk(select, ir.WalkOrder.PRE_ORDER)
     # A Mosaic name identifies one body. XLA assigns Triton indices only at compile time,
     # so clone each distinct call here even when several shapes share the same name.
     bodies = kernel_bodies(call for call in operations if call.kind == "mosaic_gpu")
