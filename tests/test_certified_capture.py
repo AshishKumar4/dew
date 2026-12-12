@@ -14,6 +14,7 @@ import jax.numpy as jnp
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.templates import report
 
 def loss(query, key, value):
@@ -21,22 +22,28 @@ def loss(query, key, value):
     return attended.astype(jnp.float32).sum()
 
 shapes = [jax.ShapeDtypeStruct((1, 512, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)]
-step = jax.value_and_grad(loss, argnums=(0, 1, 2))
+step = owned_program(jax.value_and_grad(loss, argnums=(0, 1, 2)))
 """
 
 TEMPLATE_GRADIENT = GRADIENT + """
-from kernel_compile import lowered_for
+import contextlib
+from jax.sharding import NamedSharding, PartitionSpec
+from kernel_compile import compiling_for, _device
 from dew.nn.kernels.lowered import kernel_calls
 
-with report.certifying(compile_only_gpus("sm90")[0]):
-    if sys.argv[1] == "captured":
-        with report.certifying_aside():
-            lowered = lowered_for(step, shapes, "sm90")
-        assert not report.refused_launches()
-    else:
-        lowered = lowered_for(step, shapes, "sm90")
+mesh = _device("sm90")
+shapes = [shape.update(sharding=NamedSharding(mesh, PartitionSpec())) for shape in shapes]
+mode = report.certifying_aside() if sys.argv[1] == "captured" else contextlib.nullcontext()
+with report.certifying(mesh.devices.flat[0]), compiling_for("sm90", mesh):
+    # Only the captured trace defers certification. Let it settle and retrace a refused tile
+    # before comparing it with the trace that certifies each launch immediately.
+    with mode:
+        traced = step.trace(*shapes)
+    lowered = traced.lower()
+    assert not report.refused_in(lowered), report.refused_launches()
     # Each kernel by its binary's typed facts: its registers, its frame, its threads.
-    found = sorted([each.op, each.pulled, sorted((name, binary.registers, binary.frame, binary.threads)
+    found = sorted([each.op, each.pulled, sorted((name, binary.registers, binary.frame, binary.threads,
+                                                  binary.spills, binary.refused)
                                                  for name, (_, binary) in each.kernels.items())]
                    for each in report.certifications())
 # The program as its typed lowering states it: each kernel call's kind, name, config and types.
@@ -47,12 +54,12 @@ print(json.dumps({"program": calls, "certified": found,
 
 
 def test_a_templates_gradient_certified_aside_lowers_as_certified_in_turn_and_certifies_its_kernels(tmp_path):
-    """Compare the program and all kernel resources at a shape where neither trace must step down."""
+    """The settled program and all certifications, including any refused rungs, must match."""
     captured, certified = (fresh(TEMPLATE_GRADIENT, mode, platforms="cpu", cache_dir=tmp_path / mode,
                                  flags=keeping_picks()) for mode in ("captured", "certified"))
     assert captured["program"] == certified["program"]
     assert captured["certified"] and captured["certified"] == certified["certified"], (captured, certified)
-    assert not captured["uncertified"], captured["uncertified"]
+    assert not captured["uncertified"] and not certified["uncertified"], (captured, certified)
 
 
 PROGRAM_LOWERING = GRADIENT + """
@@ -61,7 +68,6 @@ from jax.experimental.mosaic.gpu import core as mgpu_core
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew.nn.kernels.generation import assumed, gpu_target
-from dew.nn.kernels.options import owned_program
 from dew.training.runtime import ready_process
 
 events = {"hit": 0, "miss": 0}
@@ -78,7 +84,6 @@ jax.monitoring.register_event_listener(heard)
 ready_process()
 mesh = Mesh(np.array(compile_only_gpus("sm90")), ("devices",))
 shapes = [shape.update(sharding=NamedSharding(mesh, PartitionSpec())) for shape in shapes]
-step = owned_program(step)
 # On the step's mesh, as a run's trace is (`jax.set_mesh`), which its replays are lowered on.
 with (report.certifying(compile_only_gpus("sm90")[0]), assumed("sm90"), jax.set_mesh(mesh),
       mgpu_core.artificial_shared_memory_limit(gpu_target("sm90").shared_limit)):
