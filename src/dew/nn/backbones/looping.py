@@ -1375,18 +1375,23 @@ class _Passes:
         keep("last", bank_point(bank))
         keep("lanes_last", bank_lanes(bank))
         if self.estimates:
-            estimates = jnp.concatenate(self.estimates)
+            history = jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates)
+            estimates = bank_point(history)
             keep("before", first if len(estimates) == 1 else estimates[-2])
             keep("estimates", estimates)
+            keep("lanes_history", bank_lanes(history))
         if self.mid is not None:
+            plan = evaluation_plan(self.loop.sampler, self.loop.steps, self.loop.horizon)
+            times = jnp.asarray([0.0, *(row.tau for row in plan)], jnp.float32)
             keep("mid", bank_point(self.mid))
             keep("lanes_mid", bank_lanes(self.mid))
+            keep("mid_time", times[self.mid_step])
             keep("mid_step", jnp.asarray(self.mid_step, jnp.int32))
             keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
 
     def remember(self, bank, step):
         if self.estimates is not None:
-            self.estimates.append(jax.lax.stop_gradient(bank_point(bank))[None])
+            self.estimates.append(jax.tree.map(lambda leaf: jax.lax.stop_gradient(leaf)[None], bank))
         if self.mid_step is not None and step == self.mid_step:
             self.mid = jax.lax.stop_gradient(bank)
 
@@ -1925,7 +1930,7 @@ class _Passes:
                 if mid is not None:
                     take = step_inputs[1] == self.mid_step
                     mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
-                return (ran, mid), (exits, bank_point(current) if self.estimates is not None else None)
+                return (ran, mid), (exits, current if self.estimates is not None else None)
             ((x, bank), self.mid), (exits, estimates) = self.scan(keeping, steps, ((x, bank), self.mid), xs)
             if self.estimates is not None:
                 self.estimates.append(estimates)

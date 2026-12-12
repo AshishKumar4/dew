@@ -154,7 +154,9 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
     with jax.enable_x64(new_val=True):
         initial, middle, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 5))
     np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
-    assert "estimates" not in end
+    assert end["mid_time"][0] == np.float32(1 / 3) and not {"estimates", "lanes_history"} & end.keys()
+    fixed = many.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+    np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
     np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
     np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
     start = MemoryBank(end["mid"][0], end["lanes_mid"][0])
