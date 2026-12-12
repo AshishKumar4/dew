@@ -143,8 +143,8 @@ class Exponents:
         return raised_exponent(outward(difference - spread, difference + spread), lane)
 
     def pairs(self, lane: Lane) -> Iv:
-        """`algebra.decayed(hi, lo, hi, lo)` `[C, C]`: each pair's decay `exp2(E_s - E_t)` (`between`), the
-        upper triangle's left to the caller's mask."""
+        """`algebra.decayed((hi, lo), (hi, lo))` `[C, C]`: each pair's decay `exp2(E_s - E_t)` (`between`),
+        the upper triangle's left to the caller's mask."""
         return between(self.exact[:, None], self.bound[:, None], self.exact[None, :], self.bound[None, :],
                        lane)
 

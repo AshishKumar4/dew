@@ -22,6 +22,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     building,
     chunk_liveness,
     f32,
+    head_names,
     held_tile,
     launch_kernel,
     masks,
@@ -448,11 +449,10 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
                 else staged[place])
 
     def scored(r, b, behind: int, carry=None):
-        gate, low = rows_of(r)
         gated = family.columns_of(beta_ref.at[h, pl.ds(first + b * pair, pair)]) if call.gated_keys else None
         operands.staged(call, algebra.chunk_scores(
             functools.partial(tile, "queries", call.given, r),
-            functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
+            functools.partial(tile, "keys", call.given, b), columns, rows_of(r), held.dtype,
             Issuer(call), laid=columns_of(b), column_scale=gated,
             apart=call.apart, behind=behind, plain=call.plain_decays), pairs(r, b))
         return carry
@@ -554,7 +554,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         # A decay a head's prefix a block of rows at a time (`mainloop.prefix_reader`), from global memory:
         # streamed, four more rings' bookkeeping spills a wide value block's output.
         prologue = None if call.per_key else functools.partial(prefix_reader(
-            call, dict(zip(("gate", "low", "column_gate", "column_low"), prefix_refs, strict=True)), h,
+            call, dict(zip(head_names(call) + head_names(call, column=True), prefix_refs, strict=True)), h,
             streamed=False, first=first), None)
 
         def produced(index, slots, loaded, store):

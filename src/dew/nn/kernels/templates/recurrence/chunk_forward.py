@@ -349,9 +349,10 @@ class _Run:
     k: jax.Array
     v: jax.Array
     prefix: tuple
-    """The decay's prefix within each chunk: under a decay a head its compensated halves, a head's row of
-    vectors each `[HV, R]` (`algebra.prefix`'s pair); under one a key dimension its limbs `[R, HV * Dk]` each
-    (`intra._prefix`'s, `Call.prefix_limbs`: its rounded sum alone where its decays are bounded)."""
+    """The decay's prefix within each chunk, its limbs (`Call.prefix_limbs`): under a decay a head a head's
+    row of vectors each `[HV, R]` (`_scalar_prefix`'s: a rounded call's one sum, else the compensated pair);
+    under one a key dimension `[R, HV * Dk]` each (`intra._prefix`'s: its rounded sum alone where its decays
+    are bounded)."""
     beta: jax.Array
     a: jax.Array | None
     w: jax.Array | None
@@ -392,20 +393,20 @@ class _Run:
 
 
 def _scalar_prefix(g, decays, taken, chunks, chunk, heads, *, rounded: bool):
-    """Lay both scalar prefix words out for each head's walkers, `[heads, chunks * chunk]` each, a token's
-    decays laid a head's chunks a row before the prefix is summed, so it is written in the walkers' layout
-    (transposing two outputs after it took launches of XLA's own). A `rounded` call's (the run's fast forms'
-    numbers, fla's and mamba_ssm's) one plain fp32 cumulative sum of its base-2 decays within each chunk, as
-    fla's chunk_local_cumsum and mamba_ssm's _chunk_cumsum sum them, its low word zero; else the compensated
-    pair (`algebra.prefix`), whose reduce-window ran as launches of XLA's own in an SSD's forward. A slope a
-    head (`g.ndim == 1`) takes its exact count's product either way (`algebra.constant_prefix`)."""
+    """Lay a decay a head's prefix's limbs out for each head's walkers, `[heads, chunks * chunk]` each
+    (`mainloop.Call.prefix_limbs`), a token's decays laid a head's chunks a row before the prefix is summed,
+    so it is written in the walkers' layout (transposing its outputs after it took launches of XLA's own). A
+    `rounded` call's (the run's fast forms' numbers, fla's and mamba_ssm's) one plain fp32 cumulative sum of
+    its base-2 decays within each chunk, as fla's chunk_local_cumsum and mamba_ssm's _chunk_cumsum sum them;
+    else the compensated pair (`algebra.prefix`), whose reduce-window ran as launches of XLA's own in an
+    SSD's forward. A slope a head (`g.ndim == 1`) takes its exact count's product's pair either way
+    (`algebra.constant_prefix`)."""
     if g.ndim == 1:
         count = jnp.minimum(jnp.arange(1, chunk + 1), taken[:, None]).astype(g.dtype)
         return tuple(x.reshape(chunks * chunk, heads).T for x in algebra.constant_prefix(g, count))
     by_head = decays.reshape(chunks, chunk, heads).transpose(2, 0, 1)
     if rounded:
-        summed = jnp.cumsum(by_head * np.float32(algebra.LOG2_E), axis=2).reshape(heads, chunks * chunk)
-        return summed, jnp.zeros_like(summed)
+        return jnp.cumsum(by_head * np.float32(algebra.LOG2_E), axis=2).reshape(heads, chunks * chunk),
     return tuple(x.reshape(heads, chunks * chunk) for x in algebra.prefix(by_head[..., None]))
 
 
@@ -514,7 +515,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
                 residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
-                grouped_terms=tiles.grouped_terms, alone=not keeps, runs=aligned)
+                grouped_terms=tiles.grouped_terms, alone=not keeps, runs=aligned, rounded=rounded)
     # Recorded where an `observed()` block is active outside tile planning (`PLANNED`).
     if (observing := _OBSERVED.get()) is not None and PLANNED.get() is None:
         observing.append(call)
@@ -542,7 +543,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
         prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads, rounded=rounded)
         if solves:
             separate = _solves_apart(call)
-            a, *applied = _solved(k, v, *prefix, beta, taken, call, applies=not separate,
+            a, *applied = _solved(k, v, prefix, beta, taken, call, applies=not separate,
                                   keeps=keeps or separate, reads=reads)
             if applied:
                 w, u = applied
