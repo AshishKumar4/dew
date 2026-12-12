@@ -65,21 +65,21 @@ def backward_unrolled(lanes_: int, count: int, family: mosaic.Family, *, registe
     whose turn's live values a thread holds within `registers` (`resources.live_registers`, a thread's
     `lanes_ // THREADS` channels a value): the turn's tokens' inputs and output gradients, two a token; the
     walk's carry, its window's `count - 1` inputs and later tokens' `count - 1` gradients, its compensated
-    tap and bias sums (two each of `count + 1`) and its taps' stage's plain ones (`count`), and its `count`
-    taps; and a token's gradient's own values in
-    flight (the pre-activation, the activation and its gate, the gradient, its input's gradient and a window
-    product), and a `normed` piece's head's two sums a token (`_norm_sums`). Capped at eight channel-tokens a
-    thread, two 16-bit channels a thread walked four tokens a turn, slower on a GH200 and an A100 than the
-    eight they hold. None where a turn of one token passes them: the conv's taps more than its walk carries
-    (`short_conv.CONV`'s 'taps')."""
+    tap and bias sums (two each of `count + 1`) and its taps' stage's plain ones (`count`), its `count` taps,
+    and its window's and later tokens' documents, a scalar a thread each (`_Piece.read`, ten taps' spilled
+    unstated); and a token's gradient's own values in flight (the pre-activation, the activation and its
+    gate, the gradient, its input's gradient and a window product), and a `normed` piece's head's two sums a
+    token (`_norm_sums`). Capped at eight channel-tokens a thread, two 16-bit channels a thread walked four
+    tokens a turn, slower on a GH200 and an A100 than the eight they hold. None where a turn of one token
+    passes them: the conv's taps more than its walk carries (`short_conv.CONV`'s 'taps')."""
     from dew.nn.kernels.templates import resources
 
-    value = (1, lanes_, jnp.float32)
+    value, documents = (1, lanes_, jnp.float32), [(1, scan.THREADS, jnp.int32)] * (2 * (count - 1))
     walk = 2 * (count - 1) + 2 * (count + 1) + 2 * count
     flight = 6 + 2 * normed
     return next((unrolled for unrolled in (UNROLLED, 4, 2, 1)
-                 if resources.live_registers(family, [value] * (2 * unrolled + walk), [value] * flight)
-                 <= registers), None)
+                 if resources.live_registers(family, [value] * (2 * unrolled + walk) + documents,
+                                             [value] * flight) <= registers), None)
 
 
 def lanes(parts, dtype) -> int:
