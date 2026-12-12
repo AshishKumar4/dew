@@ -707,12 +707,12 @@ class Planned:
         return [jax.device_put(np.int32(part), NamedSharding(mesh, P())) for part in range(self.split)]
 
     def dispatch(self, moving: TrainState, frozen, batch: Batch, parts: Sequence[jax.Array],
-                 count: WindowCount | None, *, sampled: bool = False):
+                 count: WindowCount | None, *, sampled: bool = False,
+                 outputs: list[tuple] | None = None) -> TrainState:
         """Run a step's microbatches. AutoPGLE records these same calls without the metrics reduction."""
         executable = self.judged if sampled else self.executable
         if count is not None:
             count.read(moving.accumulation)
-        outputs = []
         for part in parts:
             moving, loss, metrics, finite, accepted, last = communicators.called(
                 executable, functools.partial(executable, moving, frozen, batch, part))
@@ -723,11 +723,13 @@ class Planned:
                 commit = self.commit.executable
                 moving, loss, finite, committed = communicators.called(
                     commit, functools.partial(commit, moving, frozen, loss, finite))
-                last = dataclasses.replace(committed, own=last.own, unfinite_layer=last.unfinite_layer)
-            outputs.append((loss, metrics, finite, accepted, last))
+                if outputs is not None:
+                    last = dataclasses.replace(committed, own=last.own, unfinite_layer=last.unfinite_layer)
+            if outputs is not None:
+                outputs.append((loss, metrics, finite, accepted, last))
         if count is not None:
             count.returned(moving.accumulation)
-        return moving, outputs
+        return moving
 
     def guided(self, profile: bytes, runs: int, mesh: Mesh, relower: Callable[[], Candidate]) -> Planned:
         """This plan with its program compiled again under the options its executable compiled under, guided
@@ -827,7 +829,7 @@ class Trials:
 
             def once() -> None:
                 nonlocal current
-                current, _ = planned.dispatch(current, held, self.batch, parts, count)
+                current = planned.dispatch(current, held, self.batch, parts, count)
                 jax.block_until_ready(current)
 
             return profile_of(once, runs)

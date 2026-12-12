@@ -1229,7 +1229,9 @@ class StepCompiler[L, E](Ladder[L, E]):
             with stepping.traced_on(mesh):
                 current = held_beside(planned.candidate, current, window, donor)
                 moving, frozen = apart(current)
-                moving, outputs = planned.dispatch(moving, frozen, batch, parts, count, sampled=sampled)
+                outputs = []
+                moving = planned.dispatch(moving, frozen, batch, parts, count,
+                                          sampled=sampled, outputs=outputs)
                 stepped = together(moving, frozen)
                 returned = stepped.window_size
                 return (stepped, *(whole(outputs) if planned.split > 1 else outputs[0]))
