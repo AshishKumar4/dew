@@ -1151,14 +1151,24 @@ class _Barrier(NamedTuple):
     arrived: int
 
 
+@dataclasses.dataclass(eq=False, slots=True)
+class _Barriers:
+    """One distinct vector of slots in this exploration. A wait reads the vector but never changes
+    it. An arrival changes one slot independently of instruction positions and other pending work.
+    """
+    slots: tuple[_Barrier, ...]
+    after: dict = dataclasses.field(default_factory=dict)
+
+
 class _Action(NamedTuple):
     """One synchronization event and the local events after it, at their original positions."""
     at: int | None
     issue: int
     drain: int
     wait: tuple[int, int] | None
-    arrive: int | None
+    arrival: tuple | None
     following: int
+    event: tuple
 
 
 class _Program:
@@ -1189,7 +1199,8 @@ class _Program:
             if kind in ("fill", "committed", "load", "copy"):
                 # Independent bits even for two still-outstanding loads to the same barrier.
                 issue = issued[position] = 1 << len(flights)
-                flights.append((thread, position, at, kind == "committed"))
+                landing = (at, thread, 0) if kind == "committed" else (at, None, -1)
+                flights.append((("landed", (thread, position)), None if at is None else landing))
                 if kind == "load":
                     arrive = 1
             elif kind == "fill_wait":
@@ -1218,7 +1229,9 @@ class _Program:
         self.actions: dict[int, _Action] = {}
         self.upcoming: dict[int, dict] = {self.end: {}}
         for position, (at, issue, drain, wait, arrive, completion) in reversed(actions.items()):
-            self.actions[position] = _Action(at, issue, drain, wait, arrive, self.start)
+            arrival = None if arrive is None else (at, thread, arrive)
+            self.actions[position] = _Action(at, issue, drain, wait, arrival, self.start,
+                                              (thread, (thread, position)))
             upcoming = self.upcoming[self.start]
             self.upcoming[position] = upcoming if wait is None else {**upcoming, at: completion}
             self.start = position
@@ -1240,23 +1253,31 @@ class _Protocol:
         self.flights: list = []
         self.programs = [_Program(i, events, slots, self.flights) for i, events in enumerate(threads)]
         self.slots = tuple(slots)
-        self.initial = tuple(_Barrier(0, arrivals[slot[0]], 0, 0) for slot in self.slots)
+        self.initial = _Barriers(tuple(_Barrier(0, arrivals[slot[0]], 0, 0) for slot in self.slots))
+        self.vectors = {self.initial.slots: self.initial}
         self.end = tuple(program.end for program in self.programs)
 
-    def arrive(self, barriers, at, thread, trace, transaction: int, count: bool = True):
-        phase, pending, outstanding, arrived = barriers[at]
-        # A producer can arrive with several loads per phase. A plain arrival twice is early.
-        bit = (1 << thread) if count else 0
+    def arrive(self, before: _Barriers, arrival, trace):
+        """Share a slot transition across schedules. Merge vectors only when all their fields agree."""
+        at, thread, transaction = arrival
+        phase, pending, outstanding, arrived = before.slots[at]
+        bit = 0 if thread is None else 1 << thread
         if not transaction and arrived & bit:
             raise Violation("early", f"thread {thread} arrives twice on {self.slots[at]} in phase {phase}",
                             trace)
-        pending -= count
+        pending -= thread is not None
         outstanding += transaction
         if pending < 0:
             raise Violation("early", f"{self.slots[at]}: too many arrivals in phase {phase}", trace)
-        updated = (_Barrier(phase, pending, outstanding, arrived | bit) if pending or outstanding else
-                   _Barrier(phase + 1, self.initial[at].pending, 0, 0))
-        return (*barriers[:at], updated, *barriers[at + 1:])
+        if pending or outstanding:
+            update = _Barrier(phase, pending, outstanding, arrived | bit)
+        else:
+            update = _Barrier(phase + 1, self.initial.slots[at].pending, 0, 0)
+        slots = (*before.slots[:at], update, *before.slots[at + 1:])
+        after = self.vectors.setdefault(slots, _Barriers(slots))
+        edge = after, at if update.phases != phase else None
+        before.after[arrival] = edge
+        return edge
 
     def moves(self, state, trace) -> Iterator:
         positions, barriers, flight = state
@@ -1264,57 +1285,38 @@ class _Protocol:
         while remaining:
             bit = remaining & -remaining
             remaining ^= bit
-            issuer, position, at, commit = self.flights[bit.bit_length() - 1]
-            moved = trace, ("landed", (issuer, position))
-            changed = (barriers if at is None else
-                       self.arrive(barriers, at, issuer, moved, 0 if commit else -1, commit))
-            yield (positions, changed, flight ^ bit), moved, None, at
+            event, arrival = self.flights[bit.bit_length() - 1]
+            yield positions, flight ^ bit, event, arrival
 
         for thread, position in enumerate(positions):
             program = self.programs[thread]
             if position == program.end:
                 continue
-            at, issue, drain, wait, arrive, following = program.actions[position]
+            at, issue, drain, wait, arrival, following, event = program.actions[position]
             if flight & drain:
                 continue
-            moved = trace, (thread, (thread, position))
             if wait is not None:
                 parity, expected = wait
-                phase = barriers[at].phases
+                phase = barriers.slots[at].phases
                 if phase % 2 == parity:
                     continue
                 if phase != expected:
                     raise Violation("aliased", f"thread {thread} waits for completion {expected} on "
-                                    f"{self.slots[at]} but passes at phase {phase}", moved)
-            changed = barriers if arrive is None else self.arrive(barriers, at, thread, moved, arrive)
-            next_positions = (*positions[:thread], following, *positions[thread + 1:])
-            yield (next_positions, changed, flight | issue), moved, thread, at if arrive is not None else None
+                                    f"{self.slots[at]} but passes at phase {phase}", (trace, event))
+                # Only passing a wait can expose a new next wait, and only on this slot.
+                self.check(thread, following, at, phase, (trace, event))
+            yield (*positions[:thread], following, *positions[thread + 1:]), flight | issue, event, arrival
 
-    def check(self, state, trace, mover, changed):
-        """Only a changed barrier or the thread that moved can pass an upcoming completion."""
-        positions, barriers, _ = state
-        for thread, position in enumerate(positions):
-            if mover != thread and changed is None:
-                continue
-            upcoming = self.programs[thread].upcoming[position]
-            if mover == thread:
-                for at, completion in upcoming.items():
-                    if barriers[at].phases > completion:
-                        break
-                else:
-                    continue
-            else:
-                at = changed
-                completion = upcoming.get(at)
-                if completion is None or barriers[at].phases <= completion:
-                    continue
+    def check(self, thread, position, at, phase, trace):
+        completion = self.programs[thread].upcoming[position].get(at)
+        if completion is not None and phase > completion:
             raise Violation("aliased", f"{self.slots[at]} runs past completion {completion}, which thread "
                             f"{thread}'s next wait on it awaits", trace)
 
     def whole(self, barriers, trace):
         """Every phase completed and was observed. A tracked wait must observe every completion."""
         for at, state in enumerate(barriers):
-            if state.pending != self.initial[at].pending or state.transactions:
+            if state.pending != self.initial.slots[at].pending or state.transactions:
                 raise Violation("unfinished", f"{self.slots[at]} still awaits {state.pending} arrivals and "
                                 f"{state.transactions} transactions", trace)
             seen = set()
@@ -1339,29 +1341,40 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
     first = None
     for thread, position in enumerate(start):
         first = _advance(first, thread, 0, position)
-    seen: set = set()
-    stack: list = [((start, protocol.initial, 0), first)]
+    initial = (start, protocol.initial, 0)
+    seen = {initial}
+    stack = [(initial, first)]
     completed = None
     while stack:
         state, trace = stack.pop()
-        if state in seen:
-            continue
-        seen.add(state)
+        before = state[1]
         if len(seen) > limit:
             raise Violation("bounds", f"more than {limit} states: the bounds are past the checker's", trace)
         moved = False
-        for made, checked, mover, changed in protocol.moves(state, trace):
+        for positions, flight, event, arrival in protocol.moves(state, trace):
             moved = True
+            if arrival is None:
+                after, changed = before, None
+            else:
+                after, changed = before.after.get(arrival) or protocol.arrive(before, arrival, (trace, event))
+            made = positions, after, flight
             if made in seen:
                 continue
-            protocol.check(made, checked, mover, changed)
-            if mover is not None:
-                checked = _advance(checked, mover, state[0][mover] + 1, made[0][mover])
+            seen.add(made)
+            checked = trace, event
+            if changed is not None:
+                # An arrival can invalidate any thread's next wait only when a phase completes.
+                phase = after.slots[changed].phases
+                for thread, position in enumerate(positions):
+                    protocol.check(thread, position, changed, phase, checked)
+            mover = event[0]
+            if mover != "landed":
+                checked = _advance(checked, mover, state[0][mover] + 1, positions[mover])
             stack.append((made, checked))
         if not moved:
             if state[0] != protocol.end or state[2]:
                 raise Violation("deadlock", "no warpgroup can move and some has not ended", trace)
-            protocol.whole(state[1], trace)
+            protocol.whole(before.slots, trace)
             if completed is None:
                 completed = trace
     _races(threads, _trace_list(completed), arrivals)
