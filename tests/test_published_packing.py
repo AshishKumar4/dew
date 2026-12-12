@@ -1,6 +1,8 @@
 """A published packing plan reproduces memory packing and stays indexable."""
 
 
+import contextlib
+
 import numpy as np
 import pytest
 
@@ -69,6 +71,31 @@ def test_a_published_best_fit_pack_reads_the_windows_grains_best_fit_packer_pack
     chunked = prefix.flat_map(Chunks(9)).pack(9, bins=bins, segments=segments, policy="best-fit")
     assert windows(prefix.cache(generation).flat_map(Chunks(9)).pack(
         9, bins=bins, segments=segments, policy="best-fit"), "indexed") == windows(chunked, "memory")
+
+
+def test_a_best_fit_stream_resumes_grains_multi_field_bin_assignment():
+    import grain
+    from grain.experimental import BestFitPackIterDataset
+
+    from dew.data.packing import packed_documents
+    from dew.data.pipeline import Pack
+
+    # The third document fits either bin; with two aligned token fields the second is fuller,
+    # whereas counting only one token field would choose the first bin's auxiliary entries.
+    docs = [{k: np.full(n, ident, np.int32) for k, n in (("text", t), ("role", t), ("extra", e))}
+            for ident, (t, e) in enumerate(((2, 6), (5, 1), (2, 0)), start=1)]
+    parent = grain.MapDataset.source(docs).to_iter_dataset()
+    pack = Pack(8, ("text", "role"), bins=2, policy="best-fit", along=(("extra", 6),))
+    grain_windows = BestFitPackIterDataset(parent, length_struct={"text": 8, "role": 8, "extra": 6},
+                                           num_packing_bins=2, shuffle_bins=False, meta_features=("role",))
+    with contextlib.closing(iter(grain_windows)) as reference, contextlib.closing(
+            iter(packed_documents(parent, pack))) as restored:
+        next(reference)
+        restored.set_state(reference.get_state())
+        expected, actual = next(reference), next(restored)
+        np.testing.assert_array_equal(actual["text"], [2, 2, 2, 2, 2, 3, 3, 0])
+        for key in expected:
+            np.testing.assert_array_equal(actual[key], expected[key])
 
 
 @pytest.mark.parametrize("segments", [2, None])

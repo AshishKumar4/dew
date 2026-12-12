@@ -18,7 +18,7 @@ class FirstFit:
     (`grain/_src/python/dataset/transformations/packing.py:250-266`).
 
     The one placement both of Dew's first-fit packers follow: a plan over documents' lengths alone
-    (`first_fit`), and the packer of a stream of them (`dew.data.packing.FirstFitPacked`)."""
+    (`first_fit`), and the packer of a stream of them (`dew.data.packing._FittingPacked`)."""
 
     def __init__(self, rooms: Sequence[int], bins: int, segments: int | None = None):
         if bins < 1:
@@ -67,25 +67,25 @@ class FirstFit:
 
 
 class BestFit(FirstFit):
-    """Grain's best-fit placement over one field's lengths (`BestFitPackedBatch.try_add_to_batch`, grain
-    0.2.18), which a published best-fit plan follows: a document goes to the open window it fills most, the
-    first where they tie; where none has room, the packer emits every window that holds a document and
-    starts afresh, as first-fit's does. A window takes a document only once every window before it has, so
-    the windows holding one are the first ones (`holding`)."""
+    """Grain's best-fit placement: among the bins fitting every field, pick the one with the
+    most occupied cells summed over the fields, the first on ties. A saturated segment cap admits
+    a further empty document only into an otherwise token-empty bin, as Grain's capacity mask does."""
 
-    def __init__(self, room: int, bins: int, segments: int | None = None):
-        super().__init__((room,), bins, segments)
+    def __init__(self, room: int, bins: int, segments: int | None = None, *, along: Sequence[int] = ()):
+        super().__init__((room, *along), bins, segments)
 
     def _chosen(self, sizes: Sequence[int]) -> int | None:
-        (size,), room, cap = sizes, self.rooms[0], self.segments
+        size, rest = sizes[0], sizes[1:]
+        capacity = sum(self.rooms) if rest else self.rooms[0]
         chosen, fullest = None, -1
         for window, free in enumerate(self.free):
-            used = room - free
-            # A window at its documents' cap takes one only where it then holds no token, as grain adds
-            # its capacity to such a window's (`max_sequences_per_bin`): an empty document beside empty
-            # ones.
-            capped = cap is not None and self.held[window] >= cap
-            if used + size <= (0 if capped else room) and used > fullest:
+            other = self.others[window]
+            if size > free or (rest and any(n > left for n, left in zip(rest, other, strict=True))):
+                continue
+            used = capacity - free - (sum(other) if rest else 0)
+            if self.segments is not None and self.held[window] >= self.segments and (used or any(sizes)):
+                continue
+            if used > fullest:
                 chosen, fullest = window, used
         return chosen
 

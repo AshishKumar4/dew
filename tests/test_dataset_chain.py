@@ -306,6 +306,13 @@ def test_a_nested_records_numbers_stack_beside_its_opaque_messages():
     assert batch["meta"]["id"].tolist() == [0, 1, 2] and batch["meta"]["lang"].tolist() == ["en"] * 3
     assert batch["meta"]["messages"] == [row["meta"]["messages"] for row in rows]
 
+    # A numeric column crossing a loading-worker boundary is written in place. Its first row's
+    # storage cannot narrow later rows, even when no single signed dtype covers the input types.
+    ids = np.full(8192, 2**63 + 7, np.uint64)
+    values = record_batch([{"ids": ids}, {"ids": np.ones(ids.shape, np.int32)}], shared=True)["ids"]
+    values.unlink_on_del()
+    assert int(values[0, -1]) == 2**63 + 7 and int(values[1, -1]) == 1
+
 
 def test_a_token_holdouts_spans_are_resolved_by_one_scan_of_its_order():
     """A token holdout's spans are resolved once, by one scan of the order before it, which the plan's

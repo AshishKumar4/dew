@@ -19,6 +19,7 @@ from dew.data.pipeline import ACCOUNTS, CONSUMED, DOCUMENT, Documents, Windows
 from dew.data.sources.base import Read, Rows, ShardManifest, Stated, View, _indexed_manifest
 from dew.data.sources.tokens import TokenFiles
 from dew.data.steps.generic import aligned
+from dew.data.tokens import concatenate_columns
 
 
 class TokenSpan(Protocol):
@@ -41,7 +42,7 @@ class IndexedWindows:
     def from_records(cls, rows: Sequence[Batch], windows: Windows) -> IndexedWindows:
         held = [aligned(row, windows.fields) for row in rows]
         tokens = {
-            name: np.concatenate([row[name] for row in held]) if held else np.zeros(0, np.int32)
+            name: concatenate_columns([row[name] for row in held]) if held else np.zeros(0, np.int32)
             for name in windows.fields
         }
         return cls(tokens, windows.seq_len, windows.stride or windows.seq_len)
@@ -172,7 +173,7 @@ class _WindowIterator(grain.DatasetIterator[Batch]):
                 break
             # A field's carry takes its rows' dtype: the empty one it starts from is no row's.
             self._held = {
-                name: np.concatenate([self._held[name], row[name]]) if len(self._held[name])
+                name: concatenate_columns((self._held[name], row[name])) if len(self._held[name])
                 else np.asarray(row[name])
                 for name in self._windows.fields
             }
