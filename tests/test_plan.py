@@ -1491,8 +1491,14 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     assert compiles.count == 1 and warm.plan["split"] == between[1]
     if between == (1, 2):
         free(monkeypatch, LIMIT)
+        # Replan on the same placed batch without the disk record. Only this trainer knows the split.
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "empty"))
+        cold_run._planned_afresh()
+        trained(cold_run, steps=0)
+        assert cold_run.plan["probes"][0]["split"] == between[1]
         with chosen(narrow_copies="off"):
-            cold_run.fit(Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS), steps=1)
+            cold_run._planned_afresh()
+            trained(cold_run, steps=1)
         assert cold_run.plan["probes"][0]["split"] == 1
 
 
