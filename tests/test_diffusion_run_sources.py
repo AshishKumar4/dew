@@ -95,28 +95,29 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipel
         trainer = TrainerConfig(name=name, checkpoint_dir=str(tmp_path / "runs"),
                                 steps=steps, log_every=1, eval_every=None,
                                 checkpoint_every=None, multi_host=False, mesh=MeshSpec())
-        return dataclasses.replace(run, trainer=trainer).prepare().train(name)
+        prepared = dataclasses.replace(run, trainer=trainer).prepare()
+        return prepared.train(name), prepared.objective
 
-    first = trained(1)
+    first, objective = trained(1)
     assert int(first.step) == 1
     # A REPA-E run's child trains its denoiser alone over the run's tuned autoencoder, frozen.
-    denoiser = ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(), guidance=None, steps=2,
-                                                 unconditional_prob=0.0, ema_decay=None))
-    child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "resumed"), objective=denoiser)
     if tuned:
-        assert int(trained(1, child, "child").step) == 1
+        denoiser = ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(), guidance=None,
+                                                     steps=2, unconditional_prob=0.0, ema_decay=None))
+        child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "resumed"), objective=denoiser)
+        assert int(trained(1, child, "child")[0].step) == 1
     def refused(path, *args, **kwargs):
         raise AssertionError(f"a resumed run read {path}'s tensors")
 
     with monkeypatch.context() as patch:
         for module in (safetensors_io, sources):
             patch.setattr(module, "read_file", refused)
-        resumed = trained(2)
+        resumed, _ = trained(2)
         assert int(resumed.step) == 2
         if tuned:
-            assert int(trained(2, child, "child").step) == 2
+            assert int(trained(2, child, "child")[0].step) == 2
     if tuned:
-        assert_tuned_autoencoder(config, first, resumed, tmp_path)
+        assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
 
 
 def value(objective, params, batch) -> float:
@@ -203,9 +204,8 @@ def test_a_run_fine_tunes_a_published_pipeline_and_rebinds_it_without_weights(
         assert written.dtype == source.dtype and written.tobytes() == source.tobytes(), name
 
 
-def assert_tuned_autoencoder(config, before, trained, tmp_path):
+def assert_tuned_autoencoder(config, objective, before, trained, tmp_path):
     """Resuming trains the posterior and its alignment, and the held autoencoder publishes as trained."""
-    objective = config.build()
     for name in (AUTOENCODER, "proj_out"):
         assert any(not np.array_equal(start, end) for start, end in zip(
             jax.tree.leaves(before.variables["params"][name]),

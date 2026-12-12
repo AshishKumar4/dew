@@ -436,6 +436,28 @@ def assert_reaches_its_data(case, solver, steps=100):
     reaches(Walk(*build(), solver, steps, shape))
 
 
+def _heun_denoiser_at_the_endpoint(solver):
+    """A traced grid calls the Linen head at the trial point, never at its singular zero-time endpoint."""
+    from jax.experimental import checkify
+
+    class Clean(nn.Module):
+        @nn.compact
+        def __call__(self, x, time):
+            checkify.check(jnp.all(time > 0), "denoiser called at zero sigma")
+            return nn.Dense(1, use_bias=False, kernel_init=nn.initializers.constant(0.5))(x)
+
+    model, x = Clean(), jnp.full((1, 1), 8., jnp.float32)
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    weights = model.init(jax.random.key(0), x, jnp.ones(1))
+    def walked(grid):
+        return sample(process.denoiser(model, weights, {}), x, solver=solver, times=grid, initial=(),
+                      final_denoise=False, key=0, record=lambda x, state, denoised: x)[1]
+    error, states = jax.jit(checkify.checkify(walked))(jnp.array([1., 0.5, 0.]))
+    error.throw()
+    # Slopes 4 at x=8 and 6 at the trial x=6 give 5.5. The final Euler step returns its clean prediction.
+    np.testing.assert_array_equal(states[:, 0, 0], [5.5, 2.75])
+
+
 @pytest.mark.parametrize("name", sorted(solvers))
 def test_every_registered_solver_samples_its_processes_and_refuses_the_rest(name):
     """Each solver `dew.registry.solvers` names, at its defaults, walks every
@@ -443,6 +465,8 @@ def test_every_registered_solver_samples_its_processes_and_refuses_the_rest(name
     confidence reveal its case to a full reveal (`CONFIDENCE`), and a
     solver of one process family refuses every other continuous case."""
     solver = solvers.build(name)
+    if name == "heun":
+        _heun_denoiser_at_the_endpoint(solver)
     if name in CONFIDENCE:
         build, shape, _ = PROCESS_CASES[CONFIDENCE[name]]
         counts = np.bincount(np.asarray(generate(*build(), solver, 100, shape=shape)).ravel(),

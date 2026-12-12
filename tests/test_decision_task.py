@@ -1,22 +1,17 @@
 """`Decide`: batching, tournaments, calibration and Jev's wire form, against Laya's own agent."""
 
-import io
 import json
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 from decision_support import decision_rows
 from model_support import attending
 
-from dew.artifacts import Decisions
-from dew.decision import Calibration, Choice, Decide, Example, Question, Scored
-from dew.decision.calibration import softmax
+from dew.decision import Calibration, Decide, Example, Question
 from dew.decision.layout import SegmentLayout
-from dew.decision.metrics import Answered
 
 FIXTURES = Path(__file__).parent / "fixtures" / "laya"
 TINY = FIXTURES / "tiny"
@@ -30,38 +25,8 @@ def decide() -> Decide:
     return Decide.from_pretrained(TINY, param_dtype="float32")
 
 
-def png(color: tuple[int, int, int]) -> bytes:
-    from PIL import Image
-
-    buffer = io.BytesIO()
-    Image.new("RGB", (4, 3), color).save(buffer, format="PNG")
-    return buffer.getvalue()
-
-
 PACKED_SEEDS = 16
 """Check 1's declared seeds for a packed pass against its rows alone."""
-
-
-def synthetic(temperature: float, count: int, options: int, seed: int) -> list[Scored]:
-    """Answers whose labels are drawn from softmax(z / temperature)."""
-    rng = np.random.default_rng(seed)
-    question = Choice("pick", [f"o{index}" for index in range(options)])
-    scored = []
-    for _ in range(count):
-        logits = rng.normal(0.0, 3.0, options)
-        label = int(rng.choice(options, p=softmax(logits, temperature)))
-        scored.append(Scored(question.kind, logits, np.eye(options)[label]))
-    return scored
-
-
-def log_loss(scored: list[Scored], temperature: float) -> float:
-    return float(np.mean([-np.log(softmax(held.logits, temperature)[held.label]) for held in scored]))
-
-
-def served(calibration, question, scored):
-    """The answers `calibration` serves rather than abstains on."""
-    return [held for held in scored
-            if not calibration.abstains(question, calibration.probabilities(question, held.logits))]
 
 
 def answered():
@@ -71,60 +36,8 @@ def answered():
             for request in CASES.values()]
 
 
-def passed(objective, variables, examples):
-    """Each held-out row's laid-out batch fields, raw logits and evaluated
-    probabilities, over its real option slots, in the pass's order."""
-    import jax
-
-    from dew.batch import VALID_ROWS
-    from dew.data.dataset import DataPartition
-    from dew.decision.task import laid_out
-    from dew.objectives.base import Step
-
-    step = Step(jnp.asarray(0), jax.random.key(0), None)
-    found = []
-    from dew.data import Memory
-    from dew.data.compile import held
-    from dew.decision import decisions
-
-    rows = Memory([{"example": example} for example in examples]).pipe(decisions).read("memory")
-    reader = held(rows, objective=objective.data(), batch=8)
-    for batch in reader(DataPartition()):
-        probabilities = np.asarray(objective.evaluate(variables, batch, step).probabilities)
-        logits = np.asarray(objective._logits(variables, laid_out(batch, objective.bounds.segments)))
-        # A batch the pass filled with repeats marks its real windows.
-        for window in np.flatnonzero(batch.get(VALID_ROWS, np.ones(len(batch["kinds"]), bool))):
-            for slot in np.flatnonzero(batch["questions"][window]):
-                count = int(batch["options"][window, slot].sum())
-                found.append((int(batch["kinds"][window, slot]), logits[window, slot, :count],
-                              probabilities[window, slot, :count]))
-    return found
-
-
 MESH_SEEDS = 8
 """Check 1's declared seeds for a task's logits on a mesh against one device's."""
-
-
-@dataclass(frozen=True)
-class Recorded:
-    """A metric that records each answered question's probabilities over its real options as a pass
-    evaluates them (`Answered`), in the pass's order, and scores nothing."""
-
-    found: list
-    name = "recorded"
-    reads = Decisions
-
-    def __call__(self, artifact, batch, /) -> float:
-        answered = Answered.of(artifact)
-        self.found.extend(row[real] for row, real in zip(answered.probabilities, answered.options,
-                                                         strict=True))
-        return 0.0
-
-    def merge(self, accumulated: float, contribution: float, /) -> float:
-        return accumulated
-
-    def finalize(self, accumulated: float, /) -> float:
-        return accumulated
 
 
 def trained_runs(decide, tmp_path, count: int, *, name: str = "run", examples=None) -> list[str]:

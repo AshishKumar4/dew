@@ -2,6 +2,7 @@
 before the first record but the first file's, each file resumed within it, and a position saved under
 version 9 read by 9."""
 
+import contextlib
 from typing import ClassVar
 
 import numpy as np
@@ -88,13 +89,10 @@ def test_a_streamed_parquet_file_read_by_more_shares_than_files_places_each_reco
     read = compile(chain, read="streamed", loading=READ, epochs=1)
     placed = []
     for share in range(2):
-        stream = read.train(DataPartition(share, 2))
-        try:
+        with contextlib.closing(read.train(DataPartition(share, 2))) as stream:
             mine = [(int(batch["id"][at]), int(batch["place"][at])) for batch in stream for at in range(2)]
             assert len(mine) == (2 - share) * ROWS
             placed += mine
-        finally:
-            stream.close()
     assert sorted(placed) == [(row, row) for row in range(GROUPS * ROWS)]
 
 
@@ -113,11 +111,8 @@ def test_a_concatenation_of_parquet_files_reads_through_more_shares_than_files()
     read = compile(Pipeline(Concatenate(tuple(stores))).batch(4), read="streamed", loading=READ, epochs=1)
     seen = []
     for share in range(4):
-        stream = read.train(DataPartition(share, 4))
-        try:
+        with contextlib.closing(read.train(DataPartition(share, 4))) as stream:
             seen += ids(stream)
-        finally:
-            stream.close()
     assert sorted(seen) == [number * 100 + row for number in range(2) for row in range(GROUPS * ROWS)]
 
 
@@ -256,11 +251,8 @@ def test_a_parquet_stream_read_by_more_shares_than_files_publishes_its_fill(tmp_
     read_ids = []
     shares = 2 * stores
     for share in range(shares):
-        stream = read.train(DataPartition(share, shares))
-        try:
+        with contextlib.closing(read.train(DataPartition(share, shares))) as stream:
             read_ids += ids(stream)
-        finally:
-            stream.close()
     assert sorted(read_ids) == list(range(total))
     rows = iterate(Pipeline(store()).map(reading).cache(cache), read="streamed")
     assert sorted(int(row["value"]) for row in rows) == [row + 10 for row in range(total)]

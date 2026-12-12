@@ -2038,11 +2038,7 @@ def costed(launch: Callable, cost: pl.CostEstimate | Stated | None,
     @functools.wraps(launch)
     def counted(*operands):
         traced, shape = jax.make_jaxpr(launch, return_shape=True)(*operands)
-        filled = traced if stated is None else _filled(traced, stated)
-        if counting is not None:
-            for kernel in programs.equations(filled.jaxpr):
-                if kernel.primitive in programs.NATIVE_KERNELS:
-                    counting(launched_of(kernel))
+        filled = _filled(traced, stated, counting)
         with set_xla_metadata(**declared):
             return jax.tree.unflatten(jax.tree.structure(shape),
                                       jax_core.eval_jaxpr(filled, filled.consts, *jax.tree.leaves(operands)))
@@ -2050,18 +2046,20 @@ def costed(launch: Callable, cost: pl.CostEstimate | Stated | None,
     return counted
 
 
-def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
-    """`jaxpr` with its kernel's estimate counted (`_estimate`), the calls holding it (a custom batching
-    rule's, `plgpu.kernel`'s) rewritten around it."""
+def _filled(jaxpr: jax_core.Jaxpr, stated: Stated | None, counting: Callable | None) -> jax_core.Jaxpr:
+    """Stop at a native launch. A warp map inside its body is part of the count, not another
+    launch. Publish each launch once, including a register-only count when it states no walk."""
     def rewritten(equation):
-        if equation.primitive in programs.NATIVE_KERNELS:
+        if equation.primitive not in programs.NATIVE_KERNELS:
+            return None
+        if stated is not None:
             launched = _LAUNCHED[_body(equation)] = _counted_once(equation, stated)
-            work = launched.work
-            return equation.replace(params={**equation.params, "cost_estimate": _estimate(work)})
-        return equation.replace(params={name: _filled(value, stated) if isinstance(value, jax_core.Jaxpr)
-                                        else value for name, value in equation.params.items()})
+            equation = equation.replace(params={**equation.params, "cost_estimate": _estimate(launched.work)})
+        if counting is not None:
+            counting(launched_of(equation))
+        return equation
 
-    return jaxpr.replace(eqns=[rewritten(equation) for equation in jaxpr.eqns])
+    return report.rewrite_calls(jaxpr, rewritten)
 
 
 def _counted_once(kernel, stated: Stated) -> "Launched":

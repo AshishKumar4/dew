@@ -77,7 +77,9 @@ def source_gradient_over_orders(final, initial, cotangent) -> None:
     # A sequential map executes each original reduction with its own pixel order, not a larger batch.
     actual = np.asarray(jax.lax.map(gradient, jnp.asarray(orders)))
     truth = SOURCE_ARRAYS["cfg.epsilon.grad"]
-    distances = [distance(result, moved(truth, order)) for result, order in zip(actual, orders, strict=True)]
+    truth = truth.reshape(initial.shape[0], -1)
+    distances = [distance(result, truth[:, order].reshape(initial.shape))
+                 for result, order in zip(actual, orders, strict=True)]
     assert_as_exact_over_orders(distances, SOURCE_ROUNDING["cfg.epsilon.distances"], "cfg.epsilon")
 
 
@@ -130,7 +132,7 @@ def test_source_config_rebuilds_its_scheduler_trajectory_and_gradient(name):
         expected = SOURCE_ARRAYS[f"{name}.latents"]
         latents = walk(schedule.solver, process, SourceOracle(), x_T, times)
         assert_rows_near(latents, expected, f"{name}'s whole walk", scaled=1e-4)
-    walked, grid = schedule.sampling(seeded_steps)
+    walked, grid = (process, times) if seeded_steps == len(times) - 1 else schedule.sampling(seeded_steps)
     arm = source_walked(schedule, walked, grid, rescale, SOURCE["label"], SOURCE["guidance_scale"],
                         gradient=name != "cfg.epsilon")
     draw, recorded, truth = indexed_recording(source_seeded(), name, seeds)

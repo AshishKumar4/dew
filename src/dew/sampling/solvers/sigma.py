@@ -14,7 +14,16 @@ from dew.nn.precision import divided, summed_once, two_sum
 from dew.nn.programs import on_host
 from dew.nn.sharding import summed_like
 
-from .common import _check_gaps, _grid_levels, _history_gaps, _push, _sigma_integrator, _unit_noise, holds
+from .common import (
+    Stateless,
+    _check_gaps,
+    _grid_levels,
+    _history_gaps,
+    _push,
+    _sigma_integrator,
+    _unit_noise,
+    holds,
+)
 
 
 def _flowed_value(x, coefficient, denoised, dt, sigma_t):
@@ -125,12 +134,9 @@ def _euler_step(x, denoised, source, target, *, flow: bool = False):
 
 
 @struct.dataclass
-class Euler:
+class Euler(Stateless):
     """The DDIM update written as an Euler step of the probability flow ODE.
     On a variance exploding schedule it is dx/dsigma = eps."""
-
-    def init(self, x, times, process, *, key):
-        return ()
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         stepped, _, _, _ = _euler_step(x, denoised, process.rates(t, like=x), process.rates(t_next, like=x),
@@ -139,16 +145,13 @@ class Euler:
 
 
 @struct.dataclass
-class EulerAncestral:
+class EulerAncestral(Stateless):
     """Euler with k-diffusion's ancestral noise injection (`get_ancestral_step`, eta 1).
 
     Each step goes down to sigma_down, then adds fresh noise of standard
     deviation sigma_up to bring the marginal back to sigma_s. It integrates a
     `GeneralizedNoiseScheduler`.
     """
-
-    def init(self, x, times, process, *, key):
-        return ()
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         _sigma_integrator("EulerAncestral", process)
@@ -252,15 +255,12 @@ class Heun:
 
 
 @struct.dataclass
-class RK4:
+class RK4(Stateless):
     """Classical fourth-order Runge-Kutta over dx/dsigma = eps on a variance-exploding schedule.
 
     The half-step stages evaluate the model at the time the schedule maps
     their sigma back to. This is FlaxDiff's `RK4Sampler`.
     """
-
-    def init(self, x, times, process, *, key):
-        return ()
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         schedule = _sigma_integrator("RK4", process)
@@ -279,7 +279,7 @@ class RK4:
 
 
 @struct.dataclass
-class KDPM2:
+class KDPM2(Stateless):
     """k-diffusion's DPM-Solver-2 (`sample_dpm_2`), the update of Diffusers
     0.34.0's `KDPM2DiscreteScheduler`, and with `ancestral` its
     `sample_dpm_2_ancestral` and `KDPM2AncestralDiscreteScheduler`.
@@ -293,9 +293,6 @@ class KDPM2:
     """
 
     ancestral: bool = struct.field(pytree_node=False, default=False)
-
-    def init(self, x, times, process, *, key):
-        return ()
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         schedule = _sigma_integrator("KDPM2", process)

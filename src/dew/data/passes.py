@@ -4,13 +4,66 @@ corpus, a pass that yields no row refused where that is certain to repeat."""
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import grain.python as pygrain
 
+from dew.data.analysis import _identity, _volatile
 from dew.data.handoff import _Barren
-from dew.data.mixing import rewound
+from dew.data.mixing import Streak, rewound
+from dew.data.pipeline import (
+    Artifact,
+    Configured,
+    Filter,
+    Limit,
+    Map,
+    MapWithIndex,
+    Native,
+    Prefetch,
+    RandomMap,
+    Shuffle,
+    Slice,
+    Stage,
+    Workers,
+)
 
 _log = logging.getLogger("dew.data.lowering")
+
+
+def varies(stage: Stage) -> bool:
+    return (isinstance(stage, (RandomMap, Native)) or (isinstance(stage, Configured) and stage.random)
+            or _volatile(stage))
+
+
+def barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: int,
+                 shares: int) -> Streak | None:
+    """Prove a bound only for an endless indexed pass with record-preserving geometry. A shuffle
+    changes order, but not membership unless a subsequent cut depends on physical places. A volatile
+    step can make a later pass differ: warn on its streak, never reject it as permanently empty."""
+    if passes is None:
+        return None
+    at, rows = passes
+    before = stages[:max(at, 0)]  # -1 is an implicit repeat at the root.
+    eligible = (Shuffle, Slice, Limit, Map, MapWithIndex, Filter, Prefetch, Workers, Artifact)
+    if not rows or not all(isinstance(stage, eligible) for stage in before):
+        return None
+    # Each window permutes only its own rows. The two ends of a rejection streak may each move
+    # by at most window - 1 places; the displacements add across successive shuffles.
+    slack = 0
+    for stage in stages[at + 1:ran]:
+        if isinstance(stage, Shuffle) and stage.window is not None:
+            slack += 2 * (stage.window - 1)
+        elif not isinstance(stage, (Map, Filter, Prefetch)) or _volatile(stage):
+            return None
+    shuffled, certain = False, True
+    for stage in before:
+        if isinstance(stage, Shuffle):
+            shuffled = True
+        elif varies(stage) or (shuffled and isinstance(stage, (Slice, Limit))):
+            certain = False
+    varying = () if certain and (not shuffled or shares == 1) else tuple(
+        _identity(stage).name for stage in before if varies(stage) or isinstance(stage, Shuffle))
+    return Streak(rows, varying, slack)
 
 
 class Passes(pygrain.IterDataset):

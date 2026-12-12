@@ -9,10 +9,8 @@ import numpy as np
 import optax
 import pytest
 from decision_support import decision_rows
-from flax import linen as nn
 from model_support import attending
 
-from dew.artifacts import Decisions
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
@@ -37,18 +35,6 @@ FIXTURES = Path(__file__).parent / "fixtures" / "laya"
 RULES = [LogLoss(), Brier(), Spherical(), RankedProbability()]
 
 
-def decisions(tops, correct):
-    """Two-option questions, one per row and a second unanswered one beside it,
-    whose top probability is `tops` and whose label is right where `correct`."""
-    tops = np.asarray(tops)
-    probabilities = np.stack([np.stack([tops, 1 - tops], axis=1), np.full((len(tops), 2), 0.5)], axis=1)
-    labels = np.stack([np.where(correct, 0, 1), np.ones(len(tops), int)], axis=1)
-    scored = np.stack([np.ones(len(tops), bool), np.zeros(len(tops), bool)], axis=1)
-    return Decisions(probabilities=probabilities, options=np.ones((len(tops), 2, 2), bool),
-                     labels=labels, targets=np.eye(2)[labels], ordinal=np.zeros((len(tops), 2), bool),
-                     scored=scored)
-
-
 TOKENIZER = ByteTokenizer()
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 LAYOUT = SegmentLayout.state_first_row(max_len=96, head_max_len=48, option_tokens=8)
@@ -58,12 +44,6 @@ EXAMPLES = [Example(state, {"team": INTENT}, {"team": label})
                                  ("how much is pro", "sales"), ("refund please", "billing"),
                                  ("error 500", "technical"), ("upgrade cost", "sales"),
                                  ("double charge", "billing"), ("cannot log in", "technical"))]
-
-
-def drawn_variables(objective: DecisionObjective):
-    """A draw of the objective's variables a seed, by one compiled init: the gate's draw."""
-    init = jax.jit(objective.init)
-    return lambda seed: (nn.unbox(init(jax.random.key(seed))),)
 
 
 @attending("xla")
