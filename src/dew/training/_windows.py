@@ -62,24 +62,29 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
             if handed else jax.tree.map(summed, params))
     mutable = None if shared or aux.variables is None else {k: state.variables[k] for k in aux.variables}
     batch_stats = batch_statistics_shapes(objective, state, records, window, split)
-    pooled = None if batch_stats is None else tuple(map(summed, batch_stats))
 
-    def maxima(qk, amax):
-        return compact_qk(qk, sampled), largest_recorded(amax)
+    def statistics():
+        def zeros(leaf):
+            return jnp.zeros(leaf.shape, summed(leaf).dtype)
 
-    qk, amax = aux.qk_stats, aux.amax
-    if qk is not None or amax is not None:
-        qk, amax = jax.eval_shape(maxima, jax.tree.map(summed, qk), jax.tree.map(summed, amax))
-    mean = shape((), mean_dtype)
-    pending = Accumulation(
-        gradient=gradient, mass=mean if shared else None,
-        statistics=(mean,) if shared else tuple(map(summed, jax.tree.leaves(stats))),
-        effects=tuple(map(summed, jax.tree.leaves(aux.effects))),
-        qk_stats=qk, amax=amax, batches=None if shared else buffer(records), variables=buffer(mutable),
-        attempts=None if shared else shape((window - 1,), jnp.int32),
-        tokens=shape((2,), jnp.uint32) if TOKENS in batch else None,
-        batch_statistics=pooled, replayed_statistics=None if shared else buffer(pooled),
-        statistics_stamp=None if pooled is None else shape((2,), jnp.int32), fill=shape((), jnp.int32))
+        mean = jnp.zeros((), mean_dtype)
+        pooled = None if batch_stats is None else tuple(map(zeros, batch_stats))
+        return Accumulation(
+            gradient=None, mass=mean if shared else None,
+            statistics=(mean,) if shared else tuple(map(zeros, jax.tree.leaves(stats))),
+            effects=tuple(map(zeros, jax.tree.leaves(aux.effects))),
+            qk_stats=compact_qk(jax.tree.map(zeros, aux.qk_stats), sampled),
+            amax=largest_recorded(jax.tree.map(zeros, aux.amax)),
+            batches=None, variables=None, attempts=None if shared else jnp.zeros((window - 1,), jnp.int32),
+            tokens=jnp.zeros((2,), jnp.uint32) if TOKENS in batch else None,
+            batch_statistics=pooled, fill=jnp.zeros((), jnp.int32),
+            statistics_stamp=None if pooled is None else jnp.full((2,), -1, jnp.int32))
+
+    # Only statistics need a trace. All replay trees reserve one slot for each prior microbatch.
+    stats_window = jax.eval_shape(statistics)
+    pending = stats_window.replace(
+        gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
+        replayed_statistics=None if shared else buffer(stats_window.batch_statistics))
     return state if kept_window(state.accumulation, pending, read=False) else state.with_window(pending)
 
 

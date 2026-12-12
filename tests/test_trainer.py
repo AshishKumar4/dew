@@ -403,8 +403,8 @@ def test_a_tree_of_any_kind_of_mapping_is_held_as_dicts_where_it_enters(tmp_path
     supplied = None
     if entry == "supplied":
         initial = trainer.initial_state()
-        stats = held_counts(True, initial.variables["stats"])
-        supplied = initial.replace(variables={**initial.variables, "stats": stats})
+        stats = held_counts(mixed=True, stats=initial.variables["stats"])
+        supplied = dataclasses.replace(initial, variables={**initial.variables, "stats": stats})
     state = trainer.fit(dataset(), steps=3, log_every=1, state=supplied)
     others = [node for node in jax.tree.leaves(
         state, is_leaf=lambda node: isinstance(node, Mapping) and type(node) is not dict)

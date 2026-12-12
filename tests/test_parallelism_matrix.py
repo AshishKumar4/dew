@@ -7,6 +7,7 @@ import pytest
 from process_support import REPO_ROOT, relayed, worker_env
 from tool_support import load
 
+
 # Group placements by model so they share the one-device reference and every float64 draw.
 # JEPA pools two draws because its shift-invariant key bias has a near-zero gradient.
 @pytest.mark.mesh(devices=8)

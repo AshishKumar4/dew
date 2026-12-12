@@ -732,14 +732,17 @@ class MemoryMiss:
     shortfall: int
     factor: int
     profile: LiveProfile | None = None
+    _peaks: dict[int, int] = dataclasses.field(default_factory=dict, init=False, compare=False, repr=False)
 
     def room_at(self, split: int) -> int:
         """Predicted headroom with scaled buffers at their new share and allocator stranding included."""
         freed = self.scaled - self.scaled * self.split // split
         if self.profile is not None and split > self.split:
             # Shrinking the first peak can expose a later one, for example the optimizer's workspace.
-            peak = self.profile.peak(split=split, forecast_from=self.split)
-            freed = min(freed, self.profile.most - peak)
+            # The subsequent keep decision reuses the room quoted by the walk.
+            if split not in self._peaks:
+                self._peaks[split] = self.profile.peak(split=split, forecast_from=self.split)
+            freed = min(freed, self.profile.most - self._peaks[split])
         return self.factor * freed - self.shortfall
 
 

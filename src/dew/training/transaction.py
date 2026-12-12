@@ -180,8 +180,8 @@ def window_dropped(microstep: jax.Array, acc: Accumulation) -> tuple[jax.Array, 
 
 def _reset(acc: Accumulation) -> Accumulation:
     """Keep the large buffers the first microbatch overwrites, on commit and rejection alike."""
-    return cleared(acc.replace(gradient=None, batch_statistics=None)).replace(
-        gradient=acc.gradient, batch_statistics=acc.batch_statistics)
+    empty = cleared(dataclasses.replace(acc, gradient=None, batch_statistics=None))
+    return dataclasses.replace(empty, gradient=acc.gradient, batch_statistics=acc.batch_statistics)
 
 
 def _only_when(due, taken, kept, operand):

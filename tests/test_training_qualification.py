@@ -96,9 +96,9 @@ def source_gradients(directory: Path) -> tuple[torch.Tensor, dict[str, np.ndarra
 
 def source_model(kind: str, vocab: int):
     """Both sources have the same decoder geometry. Each MoE layer routes to two of four experts."""
-    fields = dict(vocab_size=vocab, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
-                  num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=worker.SEQUENCE,
-                  tie_word_embeddings=False)
+    fields = {"vocab_size": vocab, "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+              "num_attention_heads": 4, "num_key_value_heads": 2, "max_position_embeddings": worker.SEQUENCE,
+              "tie_word_embeddings": False}
     if kind == "dense":
         return LlamaForCausalLM(LlamaConfig(**fields))
     return Qwen3MoeForCausalLM(Qwen3MoeConfig(

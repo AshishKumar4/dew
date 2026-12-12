@@ -1229,14 +1229,8 @@ def _of(instruction, operands, operand_shapes, parameters,
         return operands[0][instruction.tuple_index]
     if opcode in _SAME_POSITIONS:
         return _same_positions(shape, operands)
-    if opcode == "sort":
-        # Every sorted array has the keys' extent. In an argsort the iota has no row provenance
-        # of its own, but its permutation and every gather it indexes shrink with the keys.
-        if shape.tuple_shapes:
-            return [_same_positions(shape.tuple_shapes[0], operands)] * len(shape.tuple_shapes)
-        return operands[0]
-    if opcode == "scatter":
-        return operands[0] if not shape.tuple_shapes else list(operands[:len(shape.tuple_shapes)])
+    if opcode in ("sort", "scatter"):
+        return _reordered(opcode, shape, operands)
     if opcode == "broadcast":
         dims: list[Any] = [frozenset()] * len(shape.dimensions)
         for axis, placed in enumerate(instruction.dimensions):
@@ -1280,6 +1274,16 @@ def _of(instruction, operands, operand_shapes, parameters,
     if opcode == "custom-call":
         return _custom(instruction, operands, shape)
     return _filled(shape, None)
+
+
+def _reordered(opcode, shape, operands):
+    """Scatter updates each destination independently. Sort permutes arrays of a common shape.
+    An argsort's iota and every gather it indexes shrink with the keys."""
+    if not shape.tuple_shapes:
+        return operands[0]
+    if opcode == "scatter":
+        return list(operands[:len(shape.tuple_shapes)])
+    return [_same_positions(shape.tuple_shapes[0], operands)] * len(shape.tuple_shapes)
 
 
 def _parameter(number: int | None, shape, index: tuple[int, ...]):

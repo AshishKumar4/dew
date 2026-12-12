@@ -236,7 +236,7 @@ def test_a_probe_calling_any_library_but_the_one_asked_alone_is_never_run(call, 
     else:
         assert list(unmade.values()) == [frozenset({call})] and not runs
     # Each probe releases its charge before the next program's admission, including a probe never run.
-    assert charged and not any(charged) and after == 0
+    assert (charged, after) == ([0] * (4 if unmade else 2), 0)
 
 
 # A fresh process holding a sizing: a program solving a triangular system, compiled as Dew compiles it,

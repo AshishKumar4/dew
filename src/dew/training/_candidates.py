@@ -717,6 +717,7 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     it reads and neither donates nor returns, so the frozen arrays stay the ones the run (and the
     objective's held tree) holds, and no output copies them."""
     settings = stepping.settings
+    body: Callable
     if settings.step is None:
         separate = commits_apart(stepping, shapes, shardings, placement, split, sampled)
         body = stepping.transaction(shapes, split, sampled=sampled, separate=separate,
@@ -725,10 +726,11 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         refuse_unpassed_progress(settings.objective, passes=isinstance(settings.step, PassesProgress))
         custom = settings.step(settings.objective, settings.optimizer)
 
-        def body(current, batch, part, tokens, closes=None, whole=None):
-            advanced, loss, aux = custom(current, batch)
+        def run(state, batch, part, tokens, closes=None, whole=None):
+            advanced, loss, aux = custom(state, batch)
             return advanced, loss, aux, None
 
+        body = run
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
     moving, frozen = apart(shardings)
 
