@@ -14,13 +14,15 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
+from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from low_precision_support import StageRef, decoded_weight_dot, routed
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, equations
 
-from dew.nn import precision
-from dew.nn.kernels import formats, gemm, generation, grouped_matmul
-from dew.nn.kernels.templates.gemm import packed
+from dew.nn import precision, sharding
+from dew.nn.dense import QUANTIZATION, Dense
+from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
+from dew.nn.kernels.templates.gemm import packed, ternary, tiling
 
 
 def test_ternary_weights_pack_decode_and_stage_match_bitwise():
@@ -69,8 +71,6 @@ def test_ternary_weights_pack_decode_and_stage_match_bitwise():
 def test_a_depth_split_ternary_matrix_decodes_on_an_explicit_mesh(devices):
     """`formats._unstaged`: a 256-deep group's staged order undone where it lies, whole or half per device,
     as an NVFP4 matrix's (row 14097's class: a gather across the split depth had no placement)."""
-    from jax.sharding import AxisType, PartitionSpec
-
     rng = np.random.default_rng(14098)
     weights = formats.TernaryWeights.of(jnp.asarray(rng.standard_normal((512, 64)), jnp.float32))
     expected = np.asarray(weights.unscaled(jnp.float32))
@@ -155,8 +155,6 @@ def test_a_grouped_ternary_weight_product_is_exact_at_every_scale_shape():
 def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_explicit_mesh():
     """`gemm.ternary_weight_product`'s pullback; outside `jax.set_mesh` the placed arguments' types
     carry the mesh."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
     rng = np.random.default_rng(14261)
     values = rng.integers(-1, 2, (256, 6146)).astype(np.float32)
     scale = np.exp2(rng.integers(-2, 3, (6146,))).astype(np.float32)
@@ -187,8 +185,6 @@ def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_expli
 def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mesh():
     """`gemm.ternary_weight_product`: the pullback's seed made on the rows' own devices (an eager
     allocation at an abstract mesh had no devices)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
     rng = np.random.default_rng(14264)
     values = rng.integers(-1, 2, (256, 64)).astype(np.float32)
     weights = formats.TernaryWeights.of(values, scale=jnp.float32(1.0))
@@ -210,10 +206,6 @@ def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mes
 @pytest.mark.mesh(devices=2)
 def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
     """`sharding.unbroadcast`: a pullback traced from plain zeros refused the split cotangent."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn import sharding
-
     rng = np.random.default_rng(14373)
     cotangent = rng.integers(-3, 4, (8, 16, 64)).astype(np.float32)
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
@@ -335,7 +327,6 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                                   trans_rhs=(gpu == "sm90"), interpret=False, dense=False, exact_sums=True)
         assert gmm_launch.derived(high_ba, target) is None
         from jax.core import ShapedArray
-        from reference_error import equations
 
         with generation.chosen(grouped_matmul="mosaic"):
             closed_high = jax.make_jaxpr(
@@ -482,9 +473,6 @@ def test_a_packed_products_input_gradient_differentiates_in_its_scale():
 def test_swapped_register_decode_holds_for_ternary_at_skinny_rows():
     """`ternary.MosaicTernaryPackedGmm`: `TernaryWeights` decode directly into `wgmma` register operand A
     (`packed_rows=True`, zero SMEM staging), compiling spill-free on sm90 (row 5387)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates.gemm import ternary, tiling
-
     rng = np.random.default_rng(5387)
     x = jnp.asarray(rng.integers(-3, 4, size=(13, 256)), jnp.bfloat16)
     w_raw = jnp.asarray(rng.integers(-2, 3, size=(256, 128)), jnp.float32)
@@ -528,8 +516,6 @@ def test_swapped_register_decode_holds_for_ternary_at_skinny_rows():
 def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale():
     """`factored`: the scale multiplies the product after the launch, which reads only rows and words;
     admission once read the scale and refused the named launch."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     rng = np.random.default_rng(14071)
     values = rng.integers(-1, 2, (256, 64)).astype(np.float32)
@@ -554,8 +540,6 @@ def test_a_named_ternary_launch_takes_whole_rows_and_words_beside_a_split_scale(
 def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as_it(grouped):
     """`gemm.ternary_weight_product`'s pullback: the transpose's adjoint kept the rows' variation and
     placement, which JAX refused for the replicated scale."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
     rng = np.random.default_rng(14093)
     shape = (2, 256, 64) if grouped else (256, 64)
     codes = jnp.asarray(rng.integers(-1, 2, shape), jnp.float32)
@@ -599,8 +583,6 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
 def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use_bias):
     """`formats.TernaryWeights` in `Dense`'s `quantization` collection: a checkpoint's weight served as
     its codes (row 1464), no kernel parameter; its inputs' gradient straight through."""
-    from dew.nn.dense import QUANTIZATION, Dense
-
     rng = np.random.default_rng(1464)
     codes = rng.integers(-127, 128, size=(16, 256)).astype(np.float32)
     codes[:, 0] = 127
@@ -636,8 +618,6 @@ def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use
 def test_a_dense_layer_of_no_depth_serves_its_packed_ternary_kernel():
     """A Dense layer over inputs of no width and a packed ternary kernel of no depth (`[0, 64]`) is its
     bias: the empty contraction's zeros (row 1464: its rows inferred from no width failed)."""
-    from dew.nn.dense import QUANTIZATION, Dense
-
     weights = formats.TernaryWeights.of(jnp.zeros((0, 64), jnp.float32))
     bias = jnp.arange(64, dtype=jnp.float32)
     out = Dense(64, dtype=jnp.float32).apply({QUANTIZATION: {"kernel": weights}, "params": {"bias": bias}},

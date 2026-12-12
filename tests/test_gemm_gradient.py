@@ -12,7 +12,7 @@ import pytest
 from generation_support import INTERPRETS
 from jax.sharding import Mesh
 
-from dew.nn.kernels import generation, grouped_launch
+from dew.nn.kernels import generation, grouped_launch, grouped_matmul
 from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
 
 pytestmark = pytest.mark.kernel
@@ -78,8 +78,6 @@ def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
     # in parts (`allocations.column_parts`: 128 at the widest swizzle, 32 at their own), a product and an
     # accumulator a part; and the swapped launch at that tile (`(dy.T x).T`): each the product bitwise, both
     # lowered for a GH200.
-    from dew.nn.kernels import grouped_matmul
-
     wide = jnp.asarray(draw.integers(-2, 3, (256, 320)), jnp.bfloat16)
     parted = tiling.Tiles(128, 160, 64, 2, 1, warpgroups=2, family="wgmma", staging=(32, 2))
     swapped = grouped_matmul.MosaicTgmm().replace(config=dataclasses.replace(parted, swapped=True))
@@ -106,8 +104,6 @@ def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
 def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
     """`tgmm_call`'s `beside`, a split refused by `beside.refusal` as `MosaicTgmm._legal` judges it:
     a split's runs would write partials no side-by-side output takes."""
-    from dew.nn.kernels import grouped_matmul
-
     target = generation.gpu_target("NVIDIA H100 80GB HBM3")
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch, groups = grouped_matmul.MosaicTgmm(), jax.ShapeDtypeStruct((1,), jnp.int32)

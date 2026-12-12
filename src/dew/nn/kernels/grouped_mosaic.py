@@ -1198,7 +1198,7 @@ class MosaicGmm(_Mosaic):
     def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int:
         from .templates.gemm import row_tiles
 
-        rows = walked_rows(ba.args, gradient=False)
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         return row_tiles.output_rows(rows, config, family, self._operand_dtype(ba))
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
@@ -1907,7 +1907,8 @@ class MosaicTgmm(_Mosaic):
             return None
         groups = call['sizes'].shape[0]
         m, _, n = self._generated_extents(ba)
-        return mosaic_tgmm.tgmm_walked(config, family, rows=walked_rows(ba.args, gradient=True), m=m, n=n,
+        rows = walked_rows(call['tokens'], call.get('gather'), gradient=True)
+        return mosaic_tgmm.tgmm_walked(config, family, rows=rows, m=m, n=n,
                                       groups=groups, per=None if self.K_MAJOR or whole_steps else groups,
                                       dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
                                       interpret=bool(call['interpret'])).steps
@@ -2088,7 +2089,8 @@ class MosaicTgmm(_Mosaic):
         depth, _, width = self._generated_extents(ba)
         tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
         itemsizes = (tokens.dtype.itemsize, cotangent.dtype.itemsize)
-        rows, groups = walked_rows(ba.args, gradient=True), ba.arguments['sizes'].shape[0]
+        rows = walked_rows(tokens, ba.arguments.get('gather'), gradient=True)
+        groups = ba.arguments['sizes'].shape[0]
         whole_steps = bool(ba.arguments.get('whole_steps'))
         # Its steps whole where its runs' are or its operands lie rows-contiguous (`mosaic_tgmm.tgmm`'s).
         whole = whole_steps or self.K_MAJOR

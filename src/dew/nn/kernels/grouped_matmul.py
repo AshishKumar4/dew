@@ -420,7 +420,9 @@ def _extents_of(launches, arguments, options) -> tuple[int, int, int]:
 def _rows_of(launches, arguments) -> int:
     """The rows a call's product walks (`grouped_launch.walked_rows`), a kernel gradient's where `launches`
     are `_TGMMS`."""
-    return walked_rows(arguments, gradient=launches is _TGMMS)
+    gather = 4 if launches is _TGMMS else 7
+    return walked_rows(arguments[0], arguments[gather] if len(arguments) > gather else None,
+                       gradient=launches is _TGMMS)
 
 
 def _output_launch(call, route, arguments, options
