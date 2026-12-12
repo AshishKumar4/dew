@@ -347,8 +347,7 @@ def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
     if not spec.reaches:
         return finished(spec, carry)
     state = carry if isinstance(carry, Partial) else carry[0]
-    rows = reached(state.m, unseen=spec.form == "spans") >= FOLD_REACH
-    natural = unfolded(spec)
+    rows, natural = rewalks(spec, state.m)
 
     def rewalked():
         def row_of(folded, rewalk):
@@ -558,18 +557,14 @@ def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[int |
 
 
 def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, Forward]:
-    """The rows a plain launch's fold guard walks again (`walked_launches`), from its rows' running `maxima`
-    at their query `rows` (the last axis' own where None: a whole call's), and the form they walk in
-    (`rewalked_form`): those of the call's queries whose maximum passes `FOLD_REACH` (`reached`: a row that
-    reads nothing, as a slice's of no keys). A query past a full or causal call's own (`padded_queries`, a
-    padded tile's) walks nothing again: it sees no key, which `reached` reads, where every row sees one, as a
-    row whose products all passed fp32 below zero, which would otherwise trigger an unnecessary natural
-    rewalk on padded trailing tiles. A launch's programs state them so of their own rows."""
+    """Select rows past the fold guard, ignoring padded queries even when an empty row
+    otherwise signals overflow below the fp32 range.
+    """
     walked = reached(maxima, unseen=spec.form == "spans") >= FOLD_REACH
     if spec.queries is not None:
         rows = jax.lax.broadcasted_iota(jnp.int32, maxima.shape, maxima.ndim - 1) if rows is None else rows
         walked = walked & (rows < spec.queries)
-    return walked, rewalked_form(spec)
+    return walked, unfolded(spec)
 
 
 def padded_queries(spec: Forward) -> int | None:
@@ -578,11 +573,6 @@ def padded_queries(spec: Forward) -> int | None:
     'spans' call, whose rows read their spans, a padded one none, which `reached` reads, or a call of no
     padding."""
     return None if spec.form == "spans" else spec.queries
-
-
-def rewalked_form(spec: Forward) -> Forward:
-    """The form a plain launch's fold guard walks its rows again in (`rewalks`): the natural form."""
-    return unfolded(spec)
 
 
 def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
@@ -598,16 +588,15 @@ def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
     via `once`."""
     held = None if into is None else jax.tree.map(jax.new_ref, into)
     plain = launch(spec, None) if held is None else launch(spec, None, into=held, active=active)
-    outputs = plain[0]
+    outputs, maxima, flags = plain
     if not spec.reaches:
         return outputs if held is None else jax.tree.map(jax.freeze, held)
     if in_place:
-        live, form = (plain[2], rewalked_form(spec)) if plain[1] is None else rewalks(spec, plain[1])
+        live, form = (flags, unfolded(spec)) if maxima is None else rewalks(spec, maxima)
         target = jax.tree.map(jax.new_ref, outputs) if held is None else held
         launch(form, live, into=target, **({} if held is None else {"active": active}))
         return jax.tree.map(jax.freeze, target)
     assert held is None, "a device-active in-place launch that reaches must rewalk in place"
-    maxima = plain[1]
     assert maxima is not None, "a launch states its rows' rewalk flags in a masked walk alone"
     live, natural = rewalks(spec, maxima)
     return once(jnp.any(live), lambda folded: select(live, launch(natural, None)[0], folded), outputs)

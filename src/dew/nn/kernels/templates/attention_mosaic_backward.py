@@ -22,10 +22,8 @@ from dew.nn.kernels.templates.attention import (
     Hooks,
     Kind,
     PaddedCall,
-    anchor_multipliers,
     by_power,
     interpreted_rows,
-    kept,
 )
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_launch
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_launch
@@ -77,34 +75,6 @@ def _row_stats(walk: _Backward, peak, total):
     return *_prepared_rows(peak, total, accurate=walk.accurate), dataclasses.replace(walk, inverted=True)
 
 
-def _backward_delta(query, dout, peak0, total0, maximum, key_index, anchor_value, shift, others, own,
-                    others_total, forward_total, *, value_width: int, interpret: bool,
-                    drop: Dropout | None) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Compute `(anchor, delta, chosen, state_total)` for `_launch_backward`: direct fused `output_delta` on
-    compact `OutputResiduals` (`anchor_value is None`), else `split_delta` over anchored split sums."""
-    rows_fn = interpreted_rows if interpret else gradient.summed_rows
-    if anchor_value is None:
-        q_len, v_len = others.shape[1], others.shape[3]
-        raw_delta = gradient.output_delta(others, dout[:, :q_len, :, :v_len], shift, rows=rows_fn)
-        delta = jnp.pad(raw_delta, ((0, 0), (0, 0), (0, query.shape[1] - q_len)))
-        return jnp.zeros_like(delta), delta, jnp.full(delta.shape, -1, jnp.int32), total0
-    _, state_total = gradient.off_anchor_start(peak0, total0, maximum, value_width, shift)
-    cotangent = jnp.swapaxes(dout, 1, 2).astype(jnp.float32)
-    values = jnp.swapaxes(anchor_value, 1, 2)
-    if drop is not None:
-        # A dropping call's D from the forward's dropped split sums too, about its anchor's value where its
-        # draw keeps it (`algebra.kept`; its multiplier `split_delta`'s, as the forward's output takes it).
-        values = kept(values, anchor_multipliers(drop, key_index)[..., None])
-    # D's and the anchor's products with dO, summed as the launch's issuer sums dP
-    # (`gradient.off_anchor_delta`), the numerators that read the split sums in one product (`together`).
-    # The forward's split sums hold its multiplier's reach (`algebra.Forward.units`).
-    bound, reach = (1.0, 1.0) if drop is None else (drop.bound, drop.reach)
-    anchor, delta, chosen = gradient.split_delta(
-        others, own, others_total, forward_total, state_total, values, cotangent, key_index, shift,
-        rows=rows_fn, dropped=bound, power=reach, together=True)
-    return anchor, delta, chosen, state_total
-
-
 def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, score_params, peak0, total0,
                      initial_term, maximum, key_index, anchor_value, shift, others, own, others_total,
                      forward_total, offset, *, score_mod, score_kinds, score_dtypes, scale: float,
@@ -120,11 +90,10 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
         dout, value, offset, scale=scale * prescale, accurate=accurate and not tiles.fused,
         keys_dtype=key.dtype, score_kinds=score_kinds, reach=1.0 if drop is None else drop.reach,
         dq_heads_first=True)
-    anchor, delta, chosen, state_total = _backward_delta(
-        query, queried, peak0, total0, maximum, key_index, anchor_value, shift, others, own, others_total,
-        forward_total, value_width=value_width, interpret=interpret, drop=drop)
-    if offset is not None:
-        delta = delta - offset
+    anchor, delta, chosen, state_total = attention_program.backward_delta(
+        queried, peak0, total0, maximum, key_index, anchor_value, shift, others, own, others_total,
+        forward_total, offset, rows=interpreted_rows if interpret else gradient.summed_rows,
+        drop=drop, together=True)
     # The family's swizzled tiles hold whole rows (`Family.column_unit`).
     query, key, value, dout, queried = (_columns(array, family.column_unit(array.dtype))
                                         for array in (query, key, value, dout, queried))

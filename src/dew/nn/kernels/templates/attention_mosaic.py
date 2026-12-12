@@ -45,7 +45,6 @@ from dew.nn.kernels.templates.attention import (
     kept_dtype,
     key_prologue_taken,
     kinds_of,
-    logit_scale,
     prescale,
     prologued,
     prologues_taken,
@@ -58,10 +57,10 @@ from dew.nn.kernels.templates.attention_mosaic_coop import coop_products, coop_s
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
     _band_held,
+    _candidates,
     _column_blocks_of,
     _columns_legal,
     _computed,
-    _derived,
     _fewer_hooked,
     _keys,
     _page,
@@ -85,13 +84,12 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     SplitOutput,
     _codes_of,
     _forward_allocations,
-    _inference_walk,
-    _training_walk,
     certified_walk,
     column_slices,
     folded_form,
     forward_products,
     forward_stream_blocks,
+    forward_walk,
     logits_ahead,
     ring_stages,
     scaled_forward,
@@ -154,6 +152,7 @@ from dew.nn.kernels.templates.attention_mosaic_registers import (
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.attention_mosaic_trig import holds_prologue, prologue_out_widths
+from dew.nn.kernels.templates.attention_program import forward_options, score_options
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, Template, derivation_contexts
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
 from dew.nn.precision_values import asks_default_precision
@@ -464,19 +463,13 @@ class MosaicForward(_Mainloop[Tiles]):
             raise NotImplementedError(reason)
 
         def dispatched(*, into=None, active=None, raw=False):
-            if residuals is Kept.SPLIT:
-                if scales is not None:
-                    raise NotImplementedError("a quantized cache's keys are read by inference alone")
-                walk = _training_walk(query, key, value, spans, hooks, scaled=scaled,
-                                      out_dtype=self.out_dtype or query.dtype, **form)
-            else:
-                walk = _inference_walk(
-                    query, key, value, spans, hooks, rows=residuals is Kept.OUTPUT, out_dtype=self.out_dtype,
-                    masked=self.masked, splits=self.splits, table=table, sources=sources,
-                    subtracted=self.subtracted, scales=scales, parts=self.parts, scaled=scaled,
-                    decides=decides, flagged=self.rewalks_in_place(family, config, query, value, target),
-                    in_key=self.reads_key_slot(family), products=products, **form)
-            spec, launch, finished, in_place, select = walk
+            spec, launch, finished, in_place, select = forward_walk(
+                query, key, value, spans, hooks, residuals=residuals, out_dtype=self.out_dtype,
+                masked=self.masked, splits=self.splits, table=table, sources=sources,
+                subtracted=self.subtracted, scales=scales, parts=self.parts, scaled=scaled,
+                decides=decides, in_key=self.reads_key_slot(family), products=products, **form,
+                flagged=residuals is not Kept.SPLIT and self.rewalks_in_place(
+                    family, config, query, value, target))
             if pricing:
                 return launch(spec, None)
             outputs = algebra.walked_launches(spec, launch, in_place=in_place, into=into, active=active,
@@ -723,7 +716,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return page is None or all(_pages_hold(page, tile, family) for tile in tiles)
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
-        """Derive forward tiles from hardware and call facts (`_derived`): pick the first family in `layouts`
+        """Derive forward tiles from hardware and call facts (`_candidates`): pick the first family in `layouts`
         order (placed roles first, then ranked by row fill) whose config and natural rewalk (`_relaunched`)
         are both legal as launched (`_launchable`), so compile refusals step past the exact launch config."""
         return self._tiles(ba, target)
@@ -893,49 +886,30 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _searched(self, ba: tokamax.BoundArguments, family: mosaic.Family, fits: Callable[[Tiles], bool], *,
                   choose: Callable[[list[Tiles]], Tiles] | None = None) -> Tiles | None:
-        """The derivation's search of `family`'s configs for the call of `ba` (`_derived`, over the value
-        columns whole and then in blocks, `_column_blocks_of`): the first `fits` takes, or None."""
+        """Try the full value width first, then column splits. A shared walk can also use
+        one stage when the same tile didn't fit at two.
+        """
         query = ba.arguments["query"]
-        shared_single = family.walks_scoped and family.shared_consumers > 1
+        search = functools.partial(
+            _candidates, family, query.dtype, query.shape[1], _keys(ba), overlapped=True, walks=self._walked,
+            least_walked=lambda rows: WARPGROUP_WARPS * 16 if rows < family.role_rows else 1,
+            priced=choose is not None)
         for columns in _column_blocks_of(family, query.dtype, ba.arguments["value"].shape[3]):
             def tiles(rows: int, walked: int, consumers: int, narrow: bool, columns=columns,
                       stages: int = 2) -> Tiles:
                 return Tiles(rows, walked, stages, consumers, family=family.name, columns=columns,
                              narrow=narrow)
 
-            def least_keys(rows: int) -> int:
-                return WARPGROUP_WARPS * 16 if rows < family.role_rows else 1
-
-            search = functools.partial(_derived, family, query.dtype, query.shape[1], _keys(ba),
-                                       overlapped=True, walks=self._walked, least_walked=least_keys)
-            if not shared_single:
-                if (config := search(tiles, fits, choose=choose)) is not None:
-                    return config
-                continue
-            picked: list[Tiles] = []
-
-            def collect(candidates: list[Tiles], picked=picked) -> Tiles:
-                picked.extend(candidates)
-                return candidates[0]
-
-            pick = collect if choose is not None else None
-            first = search(tiles, fits, choose=pick)
-            if first is not None and choose is None:
-                return first
-            if first is not None and not picked:
-                picked.append(first)
-            seen = {(c.block_q, c.block_k, c.consumers) for c in picked}
-            before = len(picked)
-            second = search(
-                functools.partial(tiles, stages=1),
-                lambda c, seen=seen: (c.consumers > 1 and (c.block_q, c.block_k, c.consumers) not in seen
-                                      and fits(c)),
-                choose=pick)
-            if second is not None and len(picked) == before:
-                picked.append(second)
+            picked = search(tiles, fits)
+            if family.walks_scoped and family.shared_consumers > 1 and (not picked or choose is not None):
+                seen = {(c.block_q, c.block_k, c.consumers) for c in picked}
+                picked.extend(search(functools.partial(tiles, stages=1),
+                                     lambda c, seen=seen: c.consumers > 1 and (
+                                         c.block_q, c.block_k, c.consumers) not in seen and fits(c)))
             if picked:
                 return picked[0] if len(picked) == 1 or choose is None else choose(picked)
         return None
+
 
     def _launchable(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
@@ -1440,17 +1414,11 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     query_dtypes = tuple(jnp.dtype(param.value.dtype).name for param in hooks.query.sides)
     query_widths = tuple(head_width(param.value.shape[-1]) if param.value.ndim else 0
                          for param in hooks.query.sides)
-    op = MosaicForward(score_mod=hooks.score.fn, output_mod=hooks.output.fn,
-                       score_kinds=kinds_of(hooks.score.sides),
-                       output_kinds=kinds_of(hooks.output.sides),
-                       score_dtypes=tuple(kept_dtype(param.value.dtype) for param in hooks.score.sides),
-                       output_dtypes=tuple(kept_dtype(param.value.dtype) for param in hooks.output.sides),
-                       score_reduces=hook_reduces(hooks), output_width=head_width(value.shape[3]),
-                       form=spans.form, keys=spans.keys,
-                       scale=logit_scale(query.shape[3], scale), natural=natural,
-                       out_dtype=None if out_dtype is None else jnp.dtype(out_dtype).name, masked=masked,
-                       splits=splits, subtracted=subtracted, per_span=spans.per_span, excluded=spans.excluded,
-                       parts=parts, rounds=hooks.rounds, scaled=scaled, bounded=bounded, in_key=in_key,
+    op = MosaicForward(**forward_options(query, spans, hooks, scale, natural, out_dtype,
+                                         head_width(value.shape[3])),
+                       score_reduces=hook_reduces(hooks), masked=masked, splits=splits,
+                       subtracted=subtracted, per_span=spans.per_span, parts=parts, rounds=hooks.rounds,
+                       scaled=scaled, bounded=bounded, in_key=in_key,
                        query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
                        query_widths=query_widths, query_width=query.shape[3],
                        query_dtype=jnp.dtype(query.dtype).name)
@@ -1944,7 +1912,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         holds."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         fits = self._fits_cache(ba, target) if fits is None else fits
-        derive = functools.partial(_derived, least_held=_role_rows)
 
         # Search column splits (`BackwardTiles.columns`), `fewer_rows` (whole columns before column splits so
         # scores are not recomputed per share, gated by `_fewer_hooked`), and `staged_logits`, preferring >=2
@@ -1984,9 +1951,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                         return BackwardTiles(walked, rows, stages, consumers, family=dq.name,
                                              columns=columns, staged_logits=staged, narrow=narrow, **dkv)
 
-                    if config := derive(dq, query.dtype, key.shape[1], query.shape[1], tiles, wanted,
-                                          overlapped=False, walks=walks, rows=rows, choose=choose):
-                        return config
+                    picked = _candidates(dq, query.dtype, key.shape[1], query.shape[1], tiles, wanted,
+                                         overlapped=False, walks=walks, rows=rows, least_held=_role_rows,
+                                         priced=choose is not None)
+                    if picked:
+                        return picked[0] if len(picked) == 1 or choose is None else choose(picked)
         return first_fit
 
     def _scopes_with_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
@@ -2205,13 +2174,9 @@ def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     interval a query (`KeySpans.per_query`); its certify form's (`CertifiedBackward`) where `certify`."""
     hooks, spans = Hooks() if hooks is None else hooks, spans.per_query()
     walked_initial(hooks.initial)
-    op = (CertifiedBackward if certify else MosaicBackward)(score_mod=hooks.score.fn,
-                        score_kinds=kinds_of(hooks.score.sides),
-                        score_dtypes=tuple(kept_dtype(param.value.dtype) for param in hooks.score.sides),
-                        score_reduces=hook_reduces(hooks), form=spans.form, keys=spans.keys,
-                        scale=logit_scale(query.shape[3], scale), natural=natural,
-                        accurate=accurate, rounded=rounded, score_reads=score_places(hooks),
-                        score_slopes=varying_slopes(hooks))
+    op = (CertifiedBackward if certify else MosaicBackward)(
+        **score_options(query, spans, hooks, scale, natural), score_reduces=hook_reduces(hooks),
+        accurate=accurate, rounded=rounded, score_reads=score_places(hooks), score_slopes=varying_slopes(hooks))
     return op, (query, key, value, dout, spans.start, spans.end, spans.query_ids, spans.key_ids,
                 tuple(param.value for param in hooks.score.sides), hooks.initial, residuals, hooks.drop,
                 offset)

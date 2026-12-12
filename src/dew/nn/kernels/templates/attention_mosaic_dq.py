@@ -246,7 +246,7 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                                first, index)
             stats = tuple(_rows(family, ref, row, head, first, block_q)
                           for ref in (peak_ref, prior_ref, anchor_ref, delta_ref, index_ref))
-            lo, hi, whole = program.reach(first, spans_of, row)
+            lo, hi, whole, run, tile = program.reach(first, spans_of, row)
             nothing = family.zeros((block_q,))
             operands = family.held(q_smem.at[index]), family.held(do_smem.at[index])
             base_coords = functools.partial(
@@ -256,7 +256,7 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                 _score_params, family, score_refs, kinds, row, head, first,
                 held=held_params(family, score_refs, kinds, row, head, first, block_q),
                 streamed=riding(family, kinds, "keys"), at=(index * block_q, 0))
-            relayed, tile = _relayed(walk, relay, index), program.tile_of(first, spans_of, row)
+            relayed = _relayed(walk, relay, index)
             step = (functools.partial(_placed_dq_step, relayed, stats, base_coords, tile)
                     if family.places_on_role else functools.partial(
                         _dq_step, relayed, operands, stats,
@@ -264,7 +264,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                         params_of, whole, share, tile))
             start = (nothing, nothing, (nothing,) * len(kinds), (nothing,) * len(kinds), nothing,
                      nothing + gradient.NO_SHIFT)
-            run = program.forward_whole_run(first, spans_of) if not family.budgets_registers else None
+            if family.budgets_registers:
+                run = None
             (residual, mass, grads, weighed, keyed_mass, keyed_shift), accumulated = family.walk_own(
                 streams, views, (lo, hi), streamed, index,
                 lambda streams, lo, hi, counted: walk_held(

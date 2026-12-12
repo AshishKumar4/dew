@@ -19,6 +19,7 @@ from dew.nn.kernels.templates import (
     after_walk,
     attention_algebra as algebra,
     attention_mosaic_launch as mosaic_launch,
+    attention_program,
     bodies,
     mosaic,
     operands,
@@ -45,7 +46,6 @@ from dew.nn.kernels.templates.attention import (
     kind_of,
     kinds_of,
     output_hooked_rows,
-    output_split,
     prescale,
     prologued,
     shared_place,
@@ -458,47 +458,55 @@ class _Flags(NamedTuple):
         return cls(status[:, 1], status[:, 2], granule)
 
 
-def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
-                    scale: float, natural: bool, tiles: Tiles, interpret: bool, rows: bool = False,
-                    out_dtype=None, masked: bool = False, splits: int = 1, table: jax.Array | None = None,
-                    sources: jax.Array | None = None, subtracted: bool = False,
-                    flagged: bool = False, scales: tuple[jax.Array, jax.Array] | None = None,
-                    parts: int = 1, scaled: bool = True, counts: bool = True,
-                    registered: ForwardRegisters | None = None, in_key: bool = False, decides: bool = False,
-                    tmem_columns: int | None = None, products: tuple | None = None):
-    """Prepare an inference or output-only walk, including its natural rewalk when flagged."""
-    if masked and hooks.output.fn is not None:
+def forward_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
+                 scale: float, natural: bool, tiles: Tiles, interpret: bool, residuals: Kept,
+                 out_dtype=None, masked: bool = False, splits: int = 1, table: jax.Array | None = None,
+                 sources: jax.Array | None = None, subtracted: bool = False,
+                 flagged: bool = False, scales: tuple[jax.Array, jax.Array] | None = None,
+                 parts: int = 1, scaled: bool = True, counts: bool = True,
+                 registered: ForwardRegisters | None = None, in_key: bool = False, decides: bool = False,
+                 tmem_columns: int | None = None, products: tuple | None = None):
+    """Bind the call once. Each form uses its own tiles, scale and span map."""
+    training = residuals is Kept.SPLIT
+    rows = residuals is Kept.OUTPUT
+    if training and scales is not None:
+        raise NotImplementedError("a quantized cache's keys are read by inference alone")
+    if not training and masked and hooks.output.fn is not None:
         raise ValueError("a masked walk rewalks in place, which an output hook formed past its launch does "
                          "not take")
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
-        table=table, subtracted=subtracted, scales=scales, scaled=scaled, allow_unpadded_query=parts == 1)
-    # A paged call's table, its rows' pages whole blocks of the call's, and its pools' page (`_launch`'s
-    # `table`).
+        table=None if training else table, subtracted=not training and subtracted, scales=scales,
+        scaled=scaled, allow_unpadded_query=not training and parts == 1)
     paged = (None if call.table is None or call.page is None
              else paged_reads(call.table, call.page, tiles.block_k))
-    def launch(form: algebra.Forward, live: "jax.Array | _Flags | None", into: tuple | None = None,
-               active: jax.Array | None = None
-               ) -> "tuple[tuple, jax.Array, None] | tuple[tuple, None, _Flags | None]":
-        # The natural form's rewalk at its own tiles (`Tiles.relaunch`), its spans' block map of them.
+
+    def launch(form, live, into=None, active=None):
         at, at_spans = _form_tiles(spec, call, form, tiles, spans_of)
-        q, form = _rewalked(spec, form, raw, taken, hooks, bundle_of(at, raw.dtype), parts=parts)
+        layout = bundle_of(at, raw.dtype)
+        q, form = _rewalked(spec, form, raw, taken, hooks, layout, parts=parts)
+        run = functools.partial(mosaic_launch._launch, q, k, spec=form, tiles=at, family=layout,
+                                interpret=interpret, counted=counts and form.natural == spec.natural,
+                                registered=registered, tmem_columns=tmem_columns)
+        if training:
+            return _trained_launches(run, v, at_spans, hooked, hooks, form, at, query.shape[2],
+                                     out_dtype or query.dtype)
         # A rewalk's flags: those the plain launch stated of its rows (`flagged`), else its live rows'.
         flags = (None if live is None else live if isinstance(live, _Flags)
                  else _Flags.of(live.reshape(*live.shape[:2], -1), at.block_q))
-        # A rewalk into existing outputs (`algebra.walked_launches`' `in_place` or `active`): masked when
-        # `flags` names live rows, else unmasked under `active` (`_Read.into`, `_Read.active`).
-        in_place = ({"into": into, "keeping": None if flags is None else flags.rows}
-                    if into is not None else {})
         stated = flagged and live is None and (into is None or active is not None)
-        # The launch on the family arranged for its own tiles (`bundle_of`), as its derivation priced it: a
-        # natural rewalk's key tile its own (`Tiles.relaunch`).
-        walk = _InferenceWalk(bundle_of(at, query.dtype), spec, call, hooks, hooked, k, v, interpret, rows,
-                              out_dtype, masked, splits, paged, sources, parts, counts, registered, in_key,
-                              decides, tmem_columns, products)
-        return _plain_launches(walk, q, form, at, at_spans, flags, in_place, stated=stated, into=into,
-                               active=active)
+        return _plain_launches(run, layout, q, k, v, hooks, hooked, form, at, at_spans, flags,
+                               stated=stated, active=active, rows=rows, masked=masked, splits=splits,
+                               paged=paged, sources=sources, parts=parts, decides=decides,
+                               in_key=in_key, products=products if form.natural == spec.natural else None,
+                               out_dtype=out_dtype, into=into)
+
+    if training:
+        finish = functools.partial(attention_program.unpad_forward, kept=residuals, queries=call.queries,
+                                   value_width=value.shape[-1])
+        return spec, launch, finish, False, attention_program.select_forward
+
     def select(mask: jax.Array, natural: tuple, folded: tuple) -> tuple:
         row_mask = (jnp.broadcast_to(jnp.any(mask, axis=2, keepdims=True), mask.shape)
                     .reshape(*mask.shape[:2], -1) if splits > 1 else mask)
@@ -513,52 +521,22 @@ def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: K
             flagged, select)
 
 
-class _InferenceWalk(NamedTuple):
-    family: mosaic.Family
-    spec: algebra.Forward
-    call: PaddedCall
-    hooks: Hooks
-    hooked: _Hooked
-    k: jax.Array
-    v: jax.Array
-    interpret: bool
-    rows: bool
-    out_dtype: str | None
-    masked: bool
-    splits: int
-    paged: tuple | None
-    sources: jax.Array | None
-    parts: int = 1
-    counts: bool = True
-    registered: ForwardRegisters | None = None
-    in_key: bool = False
-    decides: bool = False
-    tmem_columns: int | None = None
-    products: tuple | None = None
-
-
-def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, at: Tiles, at_spans,
-                    flags: "_Flags | None", in_place: dict, *, stated: bool, into: tuple | None,
-                    active: jax.Array | None = None
-                    ) -> "tuple[tuple, jax.Array, None] | tuple[tuple, None, _Flags | None]":
-    """Execute one or more value-column block launches for an inference or masked-rewalk pass."""
-    family, spec, hooks, hooked, k, v = walk.family, walk.spec, walk.hooks, walk.hooked, walk.k, walk.v
-    interpret, rows, out_dtype, splits = walk.interpret, walk.rows, walk.out_dtype, walk.splits
-    paged, sources, parts = walk.paged, walk.sources, walk.parts
+def _plain_launches(run, family, q, k, v, hooks, hooked, form, at, at_spans, flags, *, stated, active, rows,
+                    masked, splits, paged, sources, parts, decides, in_key, products, out_dtype,
+                    into):
+    """Schedule the inference column stores, optionally in place."""
     plan = forward_block_plan((at.block_q, v.shape[-1]), at.columns, out_dtype, _output_spec(hooks))
     split = plan.split
     blocks = _column_blocks(v, hooked, at.columns,
                             output_kinds=kinds_of(hooks.output.sides) if not split and into is None else None)
     # A scaled launch's keys' magnitudes the call's (`_largest`) but a cache walk's, which its value slots
     # give (a masked or paged walk's, or one over a cache's rows or codes, whose rows its views gather).
-    if form.headroom and not walk.masked and paged is None and sources is None and hooked.scales is None:
+    if form.headroom and not masked and paged is None and sources is None and hooked.scales is None:
         blocks = [(first, values, held._replace(magnitudes=_magnitudes(values, parts)))
                   for first, values, held in blocks]
     # In place, a block of the columns reads them where they lie and writes its own of the whole
     # output's (`_launch`'s `column_width`).
-    planned = (walk.products if (walk.products is not None and walk.family.places_on_role
-                                 and form.natural == spec.natural)
-               else (None,) * len(blocks))
+    planned = products if products is not None and family.places_on_role else (None,) * len(blocks)
     padded_q = whole(max(q.shape[1], 1), at.query_multiple)
     # Anchor the in-place status buffer to the launch's operands (`launches.filled`) so a nested trace
     # (`derivatives.marked` under `lax.scan`) creates and freezes its ref inside that trace and HloCSE never
@@ -567,47 +545,33 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
         (q.shape[0] // parts, 3 if stated and len(blocks) == 1 else 1, q.shape[2], padded_q * splits),
         jnp.float32, q, k, v, *(() if active is None else (active,))))
         if into is not None and flags is None and form.reaches else None)
-    launched = [mosaic_launch._launch(q, k, v if into is not None and first is not None else values, at_spans,
-                        held._replace(output=()) if split else held,
-                        spec=form, hooks=dataclasses.replace(hooks, output=NO_HOOK) if split else hooks,
-                        tiles=at, family=family, training=False, interpret=interpret, parts=parts,
-                        counted=walk.counts and form.natural == spec.natural, finishes=rows, columns=first,
-                        splits=splits, registered=walk.registered, in_key=walk.in_key,
-                        decides=walk.decides, tmem_columns=walk.tmem_columns,
-                        products=block_products,
-                        table=paged, sources=sources,
-                        out_dtype=plan.out_dtype, walks=flags,
-                        shared_by=len(blocks),
-                        column_width=(values.shape[-1] if into is not None and first is not None
-                                      else None), flags=stated and len(blocks) == 1,
-                        status=status_ref, active=active, total_value_width=v.shape[-1], **in_place)
+    keeping = flags.rows if into is not None and flags is not None else None
+    launched = [run(v if into is not None and first is not None else values, at_spans,
+                    held._replace(output=()) if split else held,
+                    hooks=dataclasses.replace(hooks, output=NO_HOOK) if split else hooks, training=False,
+                    finishes=rows, columns=first, splits=splits, in_key=in_key, decides=decides,
+                    products=block_products, table=paged, sources=sources, out_dtype=plan.out_dtype,
+                    walks=flags, shared_by=len(blocks), column_width=values.shape[-1]
+                    if into is not None and first is not None else None, flags=stated and len(blocks) == 1,
+                    status=status_ref, active=active, total_value_width=v.shape[-1], into=into, keeping=keeping)
                 for (first, values, held), block_products in zip(blocks, planned, strict=True)]
     if into is not None:
-        if flags is not None:
+        if flags is not None or status_ref is None:
             return (), None, flags
-        assert active is not None, "an unmasked in-place launch requires an active predicate"
-        if status_ref is None:
-            return (), None, None
-        status = jax.freeze(status_ref)
-        if stated and len(blocks) == 1:
-            return (), None, _Flags.stated(status, at.block_q)
-        maxima = status[:, 0]
-        return (), maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
-    status, _, *finished = launched[0]
-    if len(launched) == 1:
-        out = launched[0][1]
+        status, result = jax.freeze(status_ref), ()
     else:
-        joined = jnp.concatenate([head_unlayout(family, block[1], q.shape[2]) for block in launched], axis=-1)
-        if split:
-            joined = _output_hooked(joined, hooks, hooked).astype(out_dtype or q.dtype)
-        out = head_layout(family, joined)
+        status, out, *finished = launched[0]
+        if len(launched) > 1:
+            joined = jnp.concatenate([head_unlayout(family, block[1], q.shape[2]) for block in launched],
+                                     axis=-1)
+            if split:
+                joined = _output_hooked(joined, hooks, hooked).astype(out_dtype or q.dtype)
+            out = head_layout(family, joined)
+        result = (out, *finished)
     if stated and len(blocks) == 1:
-        # Its rows' rewalk flags as its programs stated them (`algebra.walked_launches`' contract).
-        return (out, *finished), None, _Flags.stated(status, at.block_q)
-    # Its rows' maxima a slice at a time, `[B, H, S, Qp]`, as `algebra.walked_launches` reads a launch's
-    # (its last axis a slice's queries, which the guard's own rows and padding are positions along).
+        return result, None, _Flags.stated(status, at.block_q)
     maxima = status[:, 0]
-    return (out, *finished), maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
+    return result, maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
 
 
 class SplitOutput(NamedTuple):
@@ -622,11 +586,10 @@ def _walked_outputs(walked: tuple, *, queries: int, heads: int, width: int, rows
     if splits > 1:
         return SplitOutput(out.reshape(out.shape[0], splits, -1, *out.shape[2:]),
                            rows_of[0].reshape(*rows_of[0].shape[:3], splits, -1))
-    out = out[:, :queries, :, :width]
     if not rows:
-        return out
-    maximum, total = rows_of[0][:, 0, :, :queries], rows_of[0][:, 1, :, :queries]
-    return out, maximum, total, jnp.full(maximum.shape, -1, jnp.int32), output_split(out)
+        return out[:, :queries, :, :width]
+    return attention_program.unpad_forward((out, rows_of[0][:, 0], rows_of[0][:, 1]),
+                                           Kept.OUTPUT, queries, width)
 
 
 def uniform_columns(total: int, columns: int | None) -> bool:
@@ -677,87 +640,47 @@ def _output_hooked(out: jax.Array, hooks: Hooks, hooked: _Hooked) -> jax.Array:
     return output_hooked_rows(out, hooks.output.fn, params)
 
 
-def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
-                   scale: float, natural: bool, tiles: Tiles, interpret: bool, scaled: bool = False,
-                   counts: bool = True, registered: ForwardRegisters | None = None,
-                   tmem_columns: int | None = None, out_dtype):
-    """Two-pass anchored training forward walk (peaks then split sums), always out of place."""
-    family = bundle_of(tiles, query.dtype)
-    call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
-        query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
-        scaled=scaled)
-    value_width = value.shape[3]
-    def launch(form: algebra.Forward, live: jax.Array | None, into=None, active=None):
-        del live, into, active
-        # The natural form's rewalk at its own tiles (`Tiles.relaunch`), its spans' block map of them.
-        at, at_spans = _form_tiles(spec, call, form, tiles, spans_of)
-        q, form = _rewalked(spec, form, raw, taken, hooks, bundle_of(at, raw.dtype))
-        counted = counts and form.natural == spec.natural
-        # The launches on the family arranged for their own tiles (`bundle_of`), as their derivation priced
-        # them: a natural rewalk's key tile its own (`Tiles.relaunch`).
-        launching = bundle_of(at, query.dtype)
-        found = mosaic_launch._launch(q, k, v, at_spans, hooked, spec=form, hooks=hooks, tiles=at,
-                                      family=launching, training=False, interpret=interpret, peaks=True,
-                                      counted=counted, registered=registered, tmem_columns=tmem_columns)
-
-        # A training launch per value-column block when blocked (`Tiles.columns`), joining split sums.
-        # Scaled launches carry per-key value magnitudes (`_largest`).
-        launched = [mosaic_launch._launch(q, k, values, at_spans,
-                            held._replace(magnitudes=_magnitudes(values, 1)) if form.headroom else held,
-                            spec=form, hooks=hooks, tiles=at, family=launching, training=True,
-                            interpret=interpret, anchors=found, counted=counted, columns=first,
-                            registered=registered, tmem_columns=tmem_columns)
-                    for first, values, held in _column_blocks(v, hooked, at.columns)]
-        status, rows, anchors, _ = launched[0]
-        if form.headroom and len(launched) > 1:
-            # Each block's rows scale by its own columns' values: its split sums and rows' weights taken to
-            # the largest of the blocks' shifts, a power of two on each.
-            shift = functools.reduce(jnp.maximum, [block[1][:, 4] for block in launched])
-            others = jnp.concatenate([power2(block[3], (block[1][:, 4] - shift)[..., None],
-                                             reach=TWO_FACTOR_REACH) for block in launched], axis=-1)
-            rows = rows.at[:, 2:4].set(power2(rows[:, 2:4], (rows[:, 4] - shift)[:, None],
-                                              reach=TWO_FACTOR_REACH))
-            rows = rows.at[:, 4].set(shift)
-        else:
-            others = jnp.concatenate([block[3] for block in launched], axis=-1)
-        split = Split(others, rows[:, 2], rows[:, 3], rows[:, 4])
-        # Each row's anchor's value row (`[B, H, Qp, Dv]`): its key head's at its key, gathered.
-        batch, kv_heads, keys_count = v.shape[0], v.shape[2], v.shape[1]
-        kv_of = jnp.arange(q.shape[2]) // (q.shape[2] // kv_heads)
-        places = ((jnp.arange(batch)[:, None, None] * kv_heads + kv_of[None, :, None]) * keys_count + anchors)
-        value_rows = jnp.take(jnp.swapaxes(v, 1, 2).reshape(-1, v.shape[-1]), places, axis=0)
-        # Under dropout the anchor's own weight where its draw keeps it, by the sums' units, as
-        # `algebra.joined` takes it.
-        own = (split.own if hooks.drop is None
-               else kept(split.own, anchor_multipliers(hooks.drop, anchors), form.units))
-        acc = algebra.split_output(split.others, own, value_rows)
-        # The joined sums over the denominator at their rows' scale (`algebra.split_residuals`), a dropping
-        # call's over the rest of its multiplier too, in the one division (`algebra.dropped_total`), stored as
-        # the finish stores it (`algebra.settled_store`), in XLA.
-        total = rows[:, 1] if not form.headroom else power2(rows[:, 1], -split.shift, reach=TWO_FACTOR_REACH)
-        dropped, divisor = algebra.dropped_total(form, acc, total)
-        out = algebra.output_of(dropped, divisor, guarded=form.guarded or hooks.initial is not None,
-                                held=form.largest)
-        stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(out_dtype), registered=False)
-        out = algebra.settled_store(stored, out, dropped, divisor, hooked=hooks.output.fn is not None)
-        out = _output_hooked(jnp.swapaxes(out, 1, 2), hooks, hooked)
-        return (out.astype(out_dtype), rows[:, 0], rows[:, 1], anchors, split), status[:, 0], None
-
-    def finished(walked):
-        out, maximum, total, anchors, split = walked
-        queries = call.queries
-        split = Split(split.others[:, :, :queries, :value_width], split.own[:, :, :queries],
-                      split.others_total[:, :, :queries], split.shift[:, :, :queries])
-        return (out[:, :queries, :, :value_width], maximum[:, :, :queries], total[:, :, :queries],
-                anchors[:, :, :queries], split)
-
-    def select(mask: jax.Array, natural: tuple, folded: tuple) -> tuple:
-        out = algebra.select_row(mask, natural[0], folded[0], (0, 2, 1))
-        rest = jax.tree.map(lambda n, f: algebra.select_row(mask, n, f, (0, 1, 2)),
-                            natural[1:], folded[1:])
-        return (out, *rest)
-
-    return spec, launch, finished, False, select
+def _trained_launches(run, v, at_spans, hooked, hooks, form, at, heads, out_dtype):
+    """Find the anchors once and reuse them across every value slice."""
+    run = functools.partial(run, hooks=hooks)
+    found = run(v, at_spans, hooked, training=False, peaks=True)
+    launched = [run(values, at_spans, held._replace(magnitudes=_magnitudes(values, 1))
+                    if form.headroom else held, training=True, anchors=found, columns=first)
+                for first, values, held in _column_blocks(v, hooked, at.columns)]
+    status, rows, anchors, _ = launched[0]
+    if form.headroom and len(launched) > 1:
+        # Each block's rows scale by its own columns' values: its split sums and rows' weights taken to
+        # the largest of the blocks' shifts, a power of two on each.
+        shift = functools.reduce(jnp.maximum, [block[1][:, 4] for block in launched])
+        others = jnp.concatenate([power2(block[3], (block[1][:, 4] - shift)[..., None],
+                                         reach=TWO_FACTOR_REACH) for block in launched], axis=-1)
+        rows = rows.at[:, 2:4].set(power2(rows[:, 2:4], (rows[:, 4] - shift)[:, None],
+                                          reach=TWO_FACTOR_REACH))
+        rows = rows.at[:, 4].set(shift)
+    else:
+        others = jnp.concatenate([block[3] for block in launched], axis=-1)
+    split = Split(others, rows[:, 2], rows[:, 3], rows[:, 4])
+    # Each row's anchor's value row (`[B, H, Qp, Dv]`): its key head's at its key, gathered.
+    batch, kv_heads, keys_count = v.shape[0], v.shape[2], v.shape[1]
+    kv_of = jnp.arange(heads) // (heads // kv_heads)
+    places = ((jnp.arange(batch)[:, None, None] * kv_heads + kv_of[None, :, None]) * keys_count + anchors)
+    value_rows = jnp.take(jnp.swapaxes(v, 1, 2).reshape(-1, v.shape[-1]), places, axis=0)
+    # Under dropout the anchor's own weight where its draw keeps it, by the sums' units, as
+    # `algebra.joined` takes it.
+    own = (split.own if hooks.drop is None
+           else kept(split.own, anchor_multipliers(hooks.drop, anchors), form.units))
+    acc = algebra.split_output(split.others, own, value_rows)
+    # The joined sums over the denominator at their rows' scale (`algebra.split_residuals`), a dropping
+    # call's over the rest of its multiplier too, in the one division (`algebra.dropped_total`), stored as
+    # the finish stores it (`algebra.settled_store`), in XLA.
+    total = rows[:, 1] if not form.headroom else power2(rows[:, 1], -split.shift, reach=TWO_FACTOR_REACH)
+    dropped, divisor = algebra.dropped_total(form, acc, total)
+    out = algebra.output_of(dropped, divisor, guarded=form.guarded or hooks.initial is not None,
+                            held=form.largest)
+    stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(out_dtype), registered=False)
+    out = algebra.settled_store(stored, out, dropped, divisor, hooked=hooks.output.fn is not None)
+    out = _output_hooked(jnp.swapaxes(out, 1, 2), hooks, hooked)
+    return (out.astype(out_dtype), rows[:, 0], rows[:, 1], anchors, *split), status[:, 0], None
 
 
 def _unpadded_query(query: jax.Array, hooks: Hooks, plan: _WalkPlan, family: mosaic.Family,
@@ -815,9 +738,7 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     hooked = _hooked_of(hooks, call, unit)
     if scales is not None:
         # As long as the call's padded keys (a paged call's slots), which every walk's tiles lie within.
-        keys = (call.key.shape[1] if call.table is None or call.page is None
-                else call.table.shape[1] * call.page)
-        keys = max(keys, whole(scales[0].shape[-1], tiles.block_k))
+        keys = max(call.key_rows, whole(scales[0].shape[-1], tiles.block_k))
         hooked = hooked._replace(scales=tuple(
             jnp.pad(array.astype(jnp.float32), ((0, 0), (0, 0), (0, keys - array.shape[-1])))
             for array in scales))
@@ -1189,10 +1110,9 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
     if relay is not None:
         # Its weights reach the values' product through its own tile (`relays`).
         family = family.relaying(relay)
-    lo, hi, whole, whole_run = program.reach_segmented(first, spans, row)
+    lo, hi, whole, whole_run, tile = program.reach(first, spans, row)
     if reach is not None:
         lo, hi = reach
-    tile = program.tile_of(first, spans, row)
     q = _query_of(program, spec, q_view, q_smem, q_loaded, hooks, hooked, place, first, interpret=interpret)
     # The weighted values' running sums live in the family's accumulator (`Family.walk`), from the initial
     # state's where there is one; the walk carries the maxima and denominators, the state's `acc` an empty
@@ -1844,8 +1764,7 @@ def _peak_consumer(program: _Program, spec: algebra.Forward, consumer, q_view, s
     Its turns on the tensor cores and the slots its partner alone reads are the training walk's own
     (`_consumer`)."""
     family, tiles = program.family, program.tiles
-    lo, hi, whole = program.reach(first, spans, place[0])
-    tile = program.tile_of(first, spans, place[0])
+    lo, hi, whole, _, tile = program.reach(first, spans, place[0])
     q = _query_of(program, spec, q_view, q_smem, q_loaded, hooks, hooked, place, first, interpret=interpret)
     # Every consumer but the first a turn ahead, as `_consumer`'s.
     pl.when(consumer > 0)(turn)

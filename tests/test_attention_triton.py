@@ -489,108 +489,58 @@ def test_triton_irregular_tiles_and_padding_hooks():
         draw_nan, "triton walk's bound beside nan head", seeds=SEEDS)
 
 
-def _check_zero_qkv_dv(draw, label: str, *, tokens: int, chunk: int | None = None,
-                       interpret: bool = not ON_GPU) -> None:
-    def ours(zeros, dout):
-        spans = template.spans(tokens, tokens, 1, chunk=chunk)
-        with tuning.pinned({attention_triton.TritonBackward: joint(PINNED[0])}):
-            return attention_triton.backward(zeros, zeros, zeros, spans, None, dout, scale=1.0,
-                                             interpret=interpret).value
+def _check_dv(draw, label, *, chunk=None, interpret=not ON_GPU, cancellation=False):
+    """dV against the reference pullback, including any resumed denominator."""
+    def evaluate(q, k, v, dout, initial=None, *, triton):
+        spans = template.spans(q.shape[1], k.shape[1], 1, chunk=chunk)
+        hooks = None if initial is None else template.Hooks(initial=template.Initial(*initial))
+        if triton:
+            with tuning.pinned({attention_triton.TritonBackward: joint(PINNED[0])}):
+                return attention_triton.backward(q, k, v, spans, hooks, dout, scale=1.0,
+                                                 interpret=interpret).value
+        return jax.vjp(lambda x: template.reference(q, k, x, spans, hooks, scale=1.0), v)[1](dout)[0]
 
-    def theirs(zeros, dout):
-        spans = template.spans(tokens, tokens, 1, chunk=chunk)
-        return jax.vjp(lambda value: template.reference(zeros, zeros, value, spans, scale=1.0),
-                       zeros)[1](dout)[0]
+    ours, reference = (jax.jit(functools.partial(evaluate, triton=flag)) for flag in (True, False))
+    assert_as_exact(ours, reference, draw, label, seeds=8)
+    if cancellation:
+        import tier_wire
 
-    assert_as_exact(jax.jit(ours), jax.jit(theirs), draw, label, seeds=8)
+        if not tier_wire.preparing():
+            zeros = jnp.zeros((1, 3, 1, 1), draw(0)[0].dtype)
+            dout = jnp.asarray([1.0, 2.0, -3.0], zeros.dtype).reshape(zeros.shape)
+            for run in (ours, reference):
+                found = run(zeros, zeros, zeros, dout)
+                assert_fp32_reduction_bound(np.zeros(zeros.shape), np.asarray(found, np.float64),
+                                            np.full(zeros.shape, 2.0), terms=3)
 
 
 @pytest.mark.parametrize("interpret", [
     pytest.param(True, marks=pytest.mark.cpu(reason="interpreted on the CPU lane"), id="interpreted"),
     pytest.param(False, marks=pytest.mark.gpu(reason="native on a GPU"), id="native")])
 def test_many_fp16_cotangents_too_small_once_normalized_still_sum_into_dv(interpret):
-    """32 small fp16 cotangents (2^-24) sum to dV = 2^-24 without underflow."""
-    _check_zero_qkv_dv(
-        lambda _s: (np.zeros((1, 32, 1, 1), np.float16), np.full((1, 32, 1, 1), 2.0 ** -24, np.float16)),
-        "many small fp16 cotangents", tokens=32, interpret=interpret)
+    zeros = np.zeros((1, 32, 1, 2), np.float16)
+    dout = np.broadcast_to(np.asarray([2.0, 2.0**-24], np.float16), zeros.shape).copy()
+    _check_dv(lambda _: (zeros, zeros, zeros, dout), "small fp16 cotangent channel", interpret=interpret)
 
 
 def test_triton_subnormal_and_cancelling_dv_contracts():
-    """Cancelling cotangents within fp32 reduction bound, fp32/fp16 subnormal weights, and small fp16
-    channels/keys beside large ones."""
-    import tier_wire
-
     for dtype in attention_triton.DTYPES:
-        def ours(value, dout):
-            zeros = jnp.zeros((1, 3, 1, 1), value.dtype)
-            with tuning.pinned({attention_triton.TritonBackward: joint(PINNED[0])}):
-                return attention_triton.backward(zeros, zeros, value, template.spans(3, 3, 1), None, dout,
-                                                 scale=1.0, interpret=not ON_GPU).value
-
-        def theirs(value, dout):
-            zeros = jnp.zeros((1, 3, 1, 1), value.dtype)
-            return jax.vjp(lambda v: template.reference(zeros, zeros, v, template.spans(3, 3, 1), scale=1.0),
-                           value)[1](dout)[0]
-
-        def draw_cancel(seed: int, dt=dtype):
+        def draw(seed, dt=dtype):
+            q = jnp.zeros((1, 3, 1, 1), dt)
             drawn = jax.random.normal(jax.random.key(seed), (1, 2, 1, 8), jnp.float32)
-            return jnp.zeros((1, 3, 1, 8), dt), jnp.concatenate(
-                [drawn, -drawn.sum(axis=1, keepdims=True)], axis=1).astype(dt)
+            dout = jnp.concatenate([drawn, -drawn.sum(axis=1, keepdims=True)], axis=1).astype(dt)
+            return q, q, jnp.zeros_like(dout), dout
+        _check_dv(draw, f"cancelling cotangents {jnp.dtype(dtype).name}", cancellation=True)
 
-        assert_as_exact(jax.jit(ours), jax.jit(theirs), draw_cancel,
-                        f"cancelling cotangents {jnp.dtype(dtype).name}", seeds=8)
-        if not tier_wire.preparing():
-            zeros = jnp.zeros((1, 3, 1, 1), dtype)
-            dout = jnp.asarray([1.0, 2.0, -3.0], dtype).reshape(1, 3, 1, 1)
-            shares = np.full((1, 3, 1, 1), np.abs(np.asarray(dout, np.float64)).sum() / 3)
-            for found in (ours(zeros, dout), theirs(zeros, dout)):
-                assert_fp32_reduction_bound(np.zeros((1, 3, 1, 1)), np.asarray(found, np.float64),
-                                            shares, terms=3)
-
-    # Small fp16 channels & keys beside large ones.
-    _check_zero_qkv_dv(
-        lambda _s: (np.zeros((1, 32, 1, 2), np.float16),
-                    np.broadcast_to(np.asarray([2.0, 2.0 ** -24], np.float16), (1, 32, 1, 2)).copy()),
-        "small fp16 cotangent channel", tokens=32)
-    _check_zero_qkv_dv(
-        lambda _s: (np.zeros((1, 2, 1, 1), np.float16),
-                    np.asarray([65504.0, 2.0 ** -24], np.float16).reshape(1, 2, 1, 1)),
-        "small fp16 cotangent beside large", tokens=2, chunk=1)
-
-    # fp32 & fp16 weights below subnormal once normalized still reach dV.
-    def f32_ours(zeros, im, it, ia, dout):
-        hooks = template.Hooks(initial=template.Initial(im, it, ia))
-        with tuning.pinned({attention_triton.TritonBackward: joint(PINNED[0])}):
-            return attention_triton.backward(zeros, zeros, zeros, template.spans(1, 1, 1), hooks, dout,
-                                             scale=1.0, interpret=not ON_GPU).value
-
-    def f32_ref(zeros, im, it, ia, dout):
-        hooks = template.Hooks(initial=template.Initial(im, it, ia))
-        return jax.vjp(lambda v: template.reference(zeros, zeros, v, template.spans(1, 1, 1), hooks,
-                                                    scale=1.0), zeros)[1](dout)[0]
-
-    assert_as_exact(
-        jax.jit(f32_ours), jax.jit(f32_ref),
-        lambda _s: (np.zeros((1, 1, 1, 1), np.float32), np.full((1, 1, 1), 87.0, np.float32),
-                    np.full((1, 1, 1), 2.0 ** 25, np.float32), np.zeros((1, 1, 1, 1), np.float32),
-                    np.full((1, 1, 1, 1), 2.0 ** 100, np.float32)),
-        "fp32 weight below subnormal", seeds=8)
-
-    def f16_ours(q, k, v, dout):
-        with tuning.pinned({attention_triton.TritonBackward: joint(PINNED[0])}):
-            return attention_triton.backward(q, k, v, template.spans(1, 3, 1), None, dout, scale=1.0,
-                                             interpret=not ON_GPU).value
-
-    def f16_ref(q, k, v, dout):
-        return jax.vjp(lambda v_in: template.reference(q, k, v_in, template.spans(1, 3, 1), scale=1.0),
-                       v)[1](dout)[0]
-
-    assert_as_exact(
-        jax.jit(f16_ours), jax.jit(f16_ref),
-        lambda _s: (np.ones((1, 1, 1, 1), np.float16),
-                    np.asarray([0.0, 0.0, -16.75], np.float16).reshape(1, 3, 1, 1),
-                    np.zeros((1, 3, 1, 1), np.float16), np.full((1, 1, 1, 1), 2.0, np.float16)),
-        "fp16 weight below subnormal", seeds=8)
+    zeros = np.zeros((1, 2, 1, 1), np.float16)
+    _check_dv(lambda _: (zeros, zeros, zeros, np.asarray([65504.0, 2.0**-24], np.float16).reshape(zeros.shape)),
+              "small fp16 cotangent beside large", chunk=1)
+    one = np.ones((1, 1, 1, 1), np.float32)
+    initial = (one[..., 0] * 87, one[..., 0] * 2.0**25, one * 0)
+    _check_dv(lambda _: (one * 0, one * 0, one * 0, one * 2.0**100, initial), "fp32 weight below subnormal")
+    q = one.astype(np.float16)
+    k = np.asarray([0.0, 0.0, -16.75], np.float16).reshape(1, 3, 1, 1)
+    _check_dv(lambda _: (q, k, np.zeros_like(k), q * 2), "fp16 weight below subnormal")
 
 
 STAGED_CALLS = {
@@ -674,9 +624,8 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
             op = attention_triton.TritonForward(score_kinds=score_kinds, scaled=kernel.endswith("_scaled"))
             staging = op.staging(tokamax.BoundArguments(op, arrays), launch.config, target)
         else:
-            counted = {"attention_dq": attention_triton._dq_staging,
-                       "attention_dkv": attention_triton._dkv_staging}[kernel]
-            staging = counted(backward, launch.config, target, score_kinds)
+            staging = attention_triton._backward_staging(
+                backward, launch.config, target, score_kinds, dq=kernel == "attention_dq")
         staged[(kernel, launch.config)] = (binary["shared"], staging)
     walks = ("attention_forward",) if natural else ("attention_forward", "attention_forward_natural")
     required = {(kernel, cfg) for cfg in configs for kernel in walks}

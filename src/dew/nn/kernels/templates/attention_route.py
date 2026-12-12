@@ -532,22 +532,22 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
     def mosaic():
         return admitted()[2]
 
+    @functools.cache
     def expanded():
         return output_residuals_split(residuals) if isinstance(residuals, OutputResiduals) else residuals
 
-    def unfitted(**check):
+    @functools.cache
+    def triton():
         from dew.nn.kernels.templates import attention_triton
 
-        return attention_triton.backward_unfitted(*call, residuals=expanded(), **form, **check)
+        return attention_triton.bind_backward(*call, residuals=expanded(), rounded=rounded,
+                                              interpret=interpret, offset=offset, **form)
 
-    mainloop = _mainloop(mosaic, spans, hooks, unfitted, interpret=interpret)
-    if mainloop == 'mosaic':
+    mainloop = _mainloop(mosaic, spans, hooks, lambda **check: triton()[0](**check), interpret=interpret)
+    if mainloop == "mosaic":
         op, ba, _ = admitted()
         return op.run_bound(ba)
-    if mainloop == 'triton':
-        from dew.nn.kernels.templates import attention_triton
-
-        return attention_triton.backward(*call, residuals=expanded(), rounded=rounded, interpret=interpret,
-                                         offset=offset, **form)
+    if mainloop == "triton":
+        return triton()[1]()
     portable, plain = _plain()
     return portable.backward(plain, *call, residuals=expanded(), rounded=rounded, offset=offset, **form)

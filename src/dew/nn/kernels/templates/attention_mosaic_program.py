@@ -907,12 +907,9 @@ class _Hooked(NamedTuple):
 def _hooked_of(hooks: Hooks, call: PaddedCall, unit: int) -> _Hooked:
     """`hooks` at the padded call's shapes (`padded_call`), the value widths of the output hook's parameters
     and the initial state's sums in whole rows of `unit` entries (`_columns`), as the launch's values are."""
-    initial = None
-    if hooks.initial is not None:
-        state = hooks.initial
-        widened = ((0, 0),) * 3 + ((0, call.value.shape[-1] - state.acc.shape[-1]),)
-        acc = jnp.pad(call.rows(state.acc), widened)
-        initial = call.rows(state.m, -jnp.inf), call.rows(state.total), _columns(acc, unit)
+    initial = call.initial(hooks.initial, -jnp.inf)
+    if initial is not None:
+        initial = (*initial[:2], _columns(initial[2], unit))
     output = tuple(_columns(value, unit) if param.axes == Kind.OUTPUT else value
                    for value, param in zip(call.output_params, hooks.output.sides, strict=True))
     return _Hooked(call.score_params, output, initial,
@@ -1463,18 +1460,16 @@ class _Program[T: (Tiles, BackwardTiles)]:
                           self.tiles.block_k, self.keys, self.queries)
 
     def reach(self, first, spans: _Spans | None, row):
-        """The key tiles a query block from `first` reads, `[lo, hi)`, and whether it sees tile `index` whole
-        (`whole(index)`, a tile that takes no mask): a full or causal call's from its places (`walked`,
-        `whole`), a spans call's from its block map (`spans`, batch row `row`), whole where the ids of
-        both blocks agree too."""
+        """Return this query block's step bounds, mask predicate, unmasked run and step-to-tile map."""
         if spans is None:
             walked = self.walked(first)
             count = self.seen_whole(first, walked)
-            return *self._sliced(jnp.int32(0), walked), lambda index: index < count
-        if spans.lo is None or spans.hi is None or spans.full_lo is None or spans.full_hi is None:
-            # Read by position (`_spans_of`): no block map.
+            run = (None, count) if self.causal else None
+            return *self._sliced(jnp.int32(0), walked), lambda index: index < count, run, None
+        if spans.lo is None:
             lo, hi, full_lo, full_hi = self._positions_bounds(first, spans, row)
-            return *self._sliced(lo, hi), lambda index: (index >= full_lo) & (index < full_hi)
+            run = None if self.training else (full_lo, full_hi)
+            return (*self._sliced(lo, hi), lambda i: (i >= full_lo) & (i < full_hi), run, None)
         block = lax.div(first, self.tiles.block_q)
         at = functools.partial(self._entry, row=row)
         full_lo, full_hi = at(spans.full_lo, block), at(spans.full_hi, block)
@@ -1486,14 +1481,11 @@ class _Program[T: (Tiles, BackwardTiles)]:
             doc = at(spans.query_doc, block)
             return inside & (doc != 0) & (doc == at(spans.key_doc, index))
 
-        if spans.walk_count is not None:
-            # An indexed walk's steps (`indexed_walk`): its pair's selected tiles, each step's read through
-            # `tile_of`.
-            tile = self.tile_of(first, spans, row)
-            assert tile is not None
-            count = at(spans.walk_count, lax.div(first, self.tiles.consumers * self.tiles.block_q))
-            return *self._sliced(jnp.int32(0), count), lambda index: whole(tile(index))
-        return *self._sliced(at(spans.lo, block), at(spans.hi, block)), whole
+        tile = self.tile_of(first, spans, row)
+        if tile is None:
+            return *self._sliced(at(spans.lo, block), at(spans.hi, block)), whole, None, None
+        count = at(spans.walk_count, lax.div(first, self.tiles.consumers * self.tiles.block_q))
+        return *self._sliced(jnp.int32(0), count), lambda i: whole(tile(i)), None, tile
 
     def tile_of(self, first, spans: _Spans | None, row) -> Callable | None:
         """The key tile a walk's step `index` reads for the query block from `first` (batch row `row`): None
@@ -1564,20 +1556,6 @@ class _Program[T: (Tiles, BackwardTiles)]:
             full_hi = jnp.where(self.padded(first), full_lo, full_hi)
         return lo, hi, full_lo, full_hi
 
-    def reach_segmented(self, first, spans: _Spans | None, row):
-        """`reach` paired with `forward_whole_run` from one `_positions_bounds` scan on per-position decode
-        spans (`spans.lo is None`), avoiding a duplicate span-ref scan."""
-        if spans is not None and spans.lo is None:
-            lo, hi, full_lo, full_hi = self._positions_bounds(first, spans, row)
-
-            def whole(index):
-                return (index >= full_lo) & (index < full_hi)
-
-            run = None if self.training else (full_lo, full_hi)
-            return *self._sliced(lo, hi), whole, run
-        lo, hi, whole = self.reach(first, spans, row)
-        return lo, hi, whole, self.forward_whole_run(first, spans)
-
     def bounds(self, first, spans: _Spans, row) -> tuple[tuple, jax.Array | None]:
         """A query block's intervals and its ids as `_coords` reads them (`_query_bounds`), read once before
         its walk; a call whose intervals each hold `per_span` queries its rows' from their positions', a
@@ -1631,13 +1609,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
 
     def segmented(self, step: Callable, run: tuple[jax.Array | None, jax.Array | None] | None, lo, hi
                   ) -> tuple:
-        """A key block's walk of query tiles `[lo, hi)` as `Family.walk`'s segments, `step` each: where its
-        whole tiles run unbroken (`run`, `whole_run`), those one segment of their own, unmasked, and the
-        tiles around them masked, so no step chooses at run time, whose two branches' registers join
-        (FlashAttention 3's masked and unmasked iterations); where `run[0]` is None (`forward_whole_run`),
-        the unmasked run starts at `lo`, and where `run[1]` is None it ends at `hi`, so only two segments
-        emit; else one segment choosing a tile at a time. A causal call's masked tail only where a query
-        tile its blocks read holds padding rows (`read_tiles`): none walks it elsewhere."""
+        """Split off the unmasked interior so ptxas needn't join both branches' registers.
+        None at either end extends the interior to that boundary.
+        """
         if run is None:
             return ((step, lo, hi),)
         raw_start, raw_end = run
@@ -1656,15 +1630,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
 
     def whole_run(self, k_first, q_steps: int, spans: _Spans | None
                   ) -> tuple[jax.Array | None, jax.Array | None] | None:
-        """The query tiles `[a, b)` that see the key block from `k_first` whole (`readers`' `whole`), one run
-        of them: a causal call's, from its diagonal to its first tile holding padding rows, and a padded full
-        call's, before its first tile holding padding rows, none where the block holds padding keys; None
-        for a spans call, whose whole tiles need not run unbroken, and for a full call of whole tiles, every
-        tile whole. Padded full-call edge tiles take their mask via segments rather than runtime selection
-        (which can fail layout inference on single-warpgroup fused backwards); paired holders keep theirs
-        (`attention_mosaic_fused._walked_run`). A full call's whole tiles a prefix of its readers, `(None,
-        end)` (`segmented`'s two segments, its masked body traced once; `end` 0 where the block holds padding
-        keys); a causal call's whose query tiles hold no padding rows to its last reader, `(start, None)`."""
+        """Return a contiguous unmasked run only for dense and causal readers.
+        Padding requires separate masked segments on single-warpgroup fused backwards.
+        """
         if spans is not None or not (self.causal or self.padded_edges):
             return None
         start, end = self._whole_run(k_first, read_tiles(self.queries, self.tiles.block_q, q_steps))
@@ -1674,14 +1642,6 @@ class _Program[T: (Tiles, BackwardTiles)]:
     def padded_edges(self) -> bool:
         """Whether the call's last key or query tile holds padding (its keys or queries no whole tiles')."""
         return self.keys % self.tiles.block_k != 0 or self.queries is not None
-
-    def forward_whole_run(self, first, spans: _Spans | None) -> tuple[jax.Array | None, jax.Array] | None:
-        """The key tiles `[0, whole_end)` a causal inference forward/dQ query block from `first` sees whole
-        (`reach`), one unbroken run for `segmented`; per-position decode interior runs come from
-        `reach_segmented`."""
-        if spans is not None or not self.causal:
-            return None
-        return None, self.seen_whole(first, self.walked(first))
 
     def _first_reader(self, k_first, q_steps: int) -> jax.Array:
         """The first query tile that sees the key block from `k_first` (`first_reader`)."""

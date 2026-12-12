@@ -86,7 +86,7 @@ def _forward(spec: algebra.Forward, call: PaddedCall, hooks: Hooks, *, block_q: 
     query, key, value = call.query, call.key, call.value
     start, end, query_ids, key_ids = call.start, call.end, call.query_ids, call.key_ids
     score_kinds = kinds_of(hooks.score.sides)
-    initial = attention_program.padded_initial(call, hooks.initial)
+    initial = call.initial(hooks.initial, algebra.LEAST)
     training = residuals or spec.rounds is not None
     batch, queries, heads, _ = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
@@ -222,11 +222,12 @@ def _seen(spans: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
 def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
                sums, spans, score_params, *, score_mod, score_kinds: tuple[Kind, ...], scale: float,
                prescale: float, grad_scale: float, how: algebra.Recompute, block_q: int, block_k: int,
-               split: bool, accurate: bool, drop=None, offset=None):
+               split: bool, accurate: bool, blocks, drop=None, offset=None):
     """Run the plain-JAX dQ program across query blocks and heads."""
     batch, queries, heads, _ = query.shape
     keys = key.shape[1]
-    factor, group, bounds = _launched(query, key, spans, scale, how, block_q, block_k)
+    factor, group, bounds = scale if how.factor is None else 1.0, heads // key.shape[2], blocks
+    query = by_power(query, prescale)
     blocks = queries // block_q
 
     def program(index):
@@ -245,9 +246,9 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
             k_tile = _head_slice(key, row, kv_head, j * block_k, block_k)
             v_tile = _head_slice(value, row, kv_head, j * block_k, block_k)
             seen = _seen(spans, row, rows, columns)
-            logits, slope = gradient.tile_logits(score_mod, interpreted_dot(q, k_tile.T), seen,
-                                                 q_pos, columns[None, :], params, scale=factor, slopes=slopes)
-            return columns[None, :], seen, k_tile, v_tile, logits, slope
+            return attention_program.scored_keys(
+                q, k_tile, v_tile, q_pos, columns[None, :], seen, params, dot=interpreted_dot,
+                scale=factor, score_mod=score_mod, slopes=slopes)
 
         found_rows = attention_program.DqRows(
             q, _head_slice(dout, row, head, i * block_q, block_q),
@@ -261,10 +262,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
             prescale=prescale, grad_scale=grad_scale, how=how, accurate=accurate, dot=interpreted_dot,
             row_products=interpreted_rows, keys=keys, value_width=value.shape[-1], split=split,
             draw=None if draw is None else functools.partial(draw, q_pos), most=keys // block_k)
-        written = tuple(jnp.sum(grad)[None] if kind == Kind.HEAD else grad
-                        for grad, kind in zip(found.grads, score_kinds, strict=True) if kind in DQ_GRADS)
-        softmax = (found.delta, found.anchor, found.peak, found.total, found.mass, found.lost)
-        return found.dq, softmax, found.chosen, written
+        return found.dq, found[1:7], found.chosen, found.written(score_kinds)
 
     dq, rows_out, chosen, written = jax.lax.map(program, jnp.arange(blocks * batch * heads))
     queried = functools.partial(_ungrid, blocks=blocks, batch=batch, heads=heads)
@@ -272,14 +270,6 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
     grads = [next(held).reshape(blocks, batch, heads, 1) if kind == Kind.HEAD else queried(next(held))
              for kind in score_kinds if kind in DQ_GRADS]
     return (jnp.swapaxes(queried(dq), 1, 2), *(queried(x) for x in rows_out), queried(chosen), *grads)
-
-
-def _launched(query, key, spans: tuple, scale: float, how: algebra.Recompute, block_q: int, block_k: int
-              ) -> tuple[float, int, BlockMap]:
-    """Return `(logit_scale, group_size, block_map)` for a backward launch."""
-    start, end, query_ids, key_ids = spans
-    return (scale if how.factor is None else 1.0, query.shape[2] // key.shape[2],
-            block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1]), block_q, block_k))
 
 
 def _query_tile(i, *, block_q: int, row, head, columns: jax.Array, k_tile: jax.Array, query: jax.Array,
@@ -291,22 +281,20 @@ def _query_tile(i, *, block_q: int, row, head, columns: jax.Array, k_tile: jax.A
     do = _head_slice(dout, row, head, i * block_q, block_q)
     seen = _seen(spans, row, rows, columns)
     params = _tile_params(score_params, score_kinds, row, head, rows, columns)
-    logits, slopes = gradient.tile_logits(score_mod, interpreted_dot(by_power(q, prescale), k_tile.T), seen,
-                                          rows[:, None], columns[None, :], params, scale=factor, slopes=True)
-    return attention_program.query_tiles(
-        logits, slopes, seen, q, do, tuple(part[row, head, rows] for part in statistics),
-        columns[None, :] == key_index[row, head, rows][:, None],
-        None if draw is None else draw(rows[:, None], columns[None, :]))
+    return attention_program.scored_query(
+        q, do, k_tile, rows[:, None], columns[None, :], seen, params,
+        tuple(part[row, head, rows] for part in statistics), key_index[row, head, rows],
+        dot=interpreted_dot, prescale=prescale, scale=factor, score_mod=score_mod, draw=draw)
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans, score_params, *,
                 score_mod, score_kinds: tuple[Kind, ...], scale: float, prescale: float, grad_scale: float,
                 how: algebra.Recompute, block_q: int, block_k: int, accurate: bool, drop=None,
-                fused: bool = False):
+                blocks, fused: bool = False):
     """Run the plain-JAX dK/dV program across key blocks and query heads."""
     batch, queries, heads, _ = query.shape
     keys = key.shape[1]
-    factor, group, ranges = _launched(query, key, spans, scale, how, block_q, block_k)
+    factor, group, ranges = scale if how.factor is None else 1.0, heads // key.shape[2], blocks
     blocks = keys // block_k
 
     def add_dq(i, dq, tile):
@@ -325,30 +313,15 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
             statistics=(peak, total, anchor, delta), key_index=key_index, score_params=score_params,
             score_kinds=score_kinds, draw=draw)
 
-        def pulled(i, hooks, pieces):
-            tiled, *grads = hooks
-            tiled = tuple(jax.lax.dynamic_update_slice_in_dim(entries, piece, i * block_q, axis=0)
-                          for entries, piece in zip(tiled, (piece for kind, piece in zip(score_kinds, pieces,
-                                                                                       strict=True)
-                                                            if kind in TILED), strict=True))
-            return (tiled, *(grad + piece if kind == Kind.KEY else grad
-                             for grad, kind, piece in zip(grads, score_kinds, pieces, strict=True)))
+        def write(i, place, entries, piece):
+            return jax.lax.dynamic_update_slice_in_dim(entries, piece, i * block_q, axis=0)
 
-        tiled = tuple(jnp.zeros((queries, block_k), jnp.float32) for kind in score_kinds if kind in TILED)
-        hooks = (tiled, *(jnp.zeros((block_k,) if kind == Kind.KEY else (), jnp.float32)
-                          for kind in score_kinds))
-        dk, dv, carried = attention_program.dkv_sums(
+        matrix = jnp.zeros((queries, block_k), jnp.float32) if any(k in TILED for k in score_kinds) else None
+        return attention_program.dkv_sums(
             formed, k_tile, v_tile, ranges.q_lo[row, j], ranges.q_hi[row, j],
-            add_dq if fused else pulled, dq if fused else hooks, fused=fused,
+            add_dq if fused else write, dq if fused else matrix, fused=fused,
             hooked=score_mod is not None, dropped=draw is not None, grad_scale=grad_scale, how=how,
             accurate=accurate, score_kinds=score_kinds, dot=interpreted_dot, most=queries // block_q)
-        if fused:
-            return dk, dv, carried
-        tiled, *grads = carried
-        keyed = iter(grad for grad, kind in zip(grads, score_kinds, strict=True) if kind == Kind.KEY)
-        columns_of = iter(tiled)
-        return dk, dv, tuple(next(keyed) if kind == Kind.KEY else next(columns_of)
-                             for kind in score_kinds if kind in DKV_GRADS)
 
     if fused:
         def per_head(index):
@@ -414,30 +387,22 @@ def _launch(query, key, value, dout, start, end, query_ids, key_ids, score_param
     how = attention_program.recompute_for(scale, score_mod, natural=natural, initial=initial,
                                           prescale=prescale)
     shared = {"score_mod": score_mod, "score_kinds": score_kinds, "scale": scale, "prescale": prescale,
-              "grad_scale": scale * prescale, "how": how,
-              "block_q": block_q, "block_k": block_k, "accurate": accurate, "drop": drop}
-    sums = others, own, others_total, forward_total
+              "how": how, "block_q": block_q, "block_k": block_k, "accurate": accurate}
     if not accurate and split and not score_kinds and drop is None:
-        _, state_total = gradient.off_anchor_start(peak, total, maximum, value.shape[-1], shift)
-        values = jnp.swapaxes(anchor_value, 1, 2)
-        anchor, delta, chosen = gradient.split_delta(others, own, others_total, forward_total, state_total,
-                                                     values, jnp.swapaxes(dout, 1, 2).astype(jnp.float32),
-                                                     key_index, shift, rows=interpreted_rows)
-        if offset is not None:
-            delta = delta - offset
+        anchor, delta, chosen, _ = attention_program.backward_delta(
+            dout, peak, total, maximum, key_index, anchor_value, shift, others, own, others_total,
+            forward_total, offset, rows=interpreted_rows)
         dq, dk, dv = _dkv_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
-                                 spans, score_params, fused=True, **shared)
+                                 spans, score_params, fused=True, grad_scale=scale * prescale,
+                                 blocks=block_map(KeySpans(*spans, key.shape[1]), block_q, block_k), **shared)
         mass = gradient.split_mass(own, others_total, forward_total, shift)
         return (dq, delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen, dk, dv)
-    return attention_program.two_pass_backward(
-        lambda queried, off: _dq_launch(
-            by_power(query, prescale), key, value, queried, peak, total, initial_term, maximum, key_index,
-            anchor_value, shift, sums, spans, score_params, split=split, offset=off, **shared),
-        lambda m, tot, anc, dlt, ch: _dkv_launch(
-            query, key, value, dout, m, tot, anc, dlt, ch, spans, score_params, **shared),
-        dout, value, offset, scale=scale * prescale, accurate=accurate, keys_dtype=key.dtype,
-        score_kinds=score_kinds, reach=1.0 if drop is None else drop.reach,
-        per_head=Kind.HEAD in score_kinds)
+    # Portable can recompute D while retaining normalized rows' saved denominator.
+    return attention_program.backward_program(
+        query, key, value, dout, *spans, score_params, peak, total, initial_term, maximum, key_index,
+        anchor_value, shift, others, own, others_total, forward_total, offset, **shared,
+        dq=functools.partial(_dq_launch, split=split, drop=drop), dkv=functools.partial(_dkv_launch, drop=drop),
+        keep_sums=True, reach=1.0 if drop is None else drop.reach)
 
 
 def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -454,8 +419,7 @@ def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, 
     split = split or not spans.excluded
     launch = functools.partial(_launch, block_q=block_q, block_k=block_k, split=split, natural=natural,
                                accurate=accurate, initial=initial, drop=None if hooks is None else hooks.drop)
-    return attention_program.backward_call(
-        lambda q, k, v, sp, h: xla_mainloop(config, q, k, v, sp, h, scale=scale, residuals=True,
-                                            natural=natural),
-        launch, query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale, rounded=rounded,
-        offset=offset, keep_drop=True)
+    arrays, params, finish = attention_program.bind_backward(
+        functools.partial(xla_mainloop, config, scale=scale, residuals=True, natural=natural),
+        query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale, rounded=rounded, offset=offset)
+    return finish(launch(*arrays, **params))
