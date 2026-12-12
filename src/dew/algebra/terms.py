@@ -414,7 +414,7 @@ class Region[Node: (Term, Skeleton)]:
     source's)."""
     literal_keys: frozenset[Hashable] = frozenset()
     """Each literal's term's key (`literals`' terms)."""
-    indexed: dict[Hashable, int] = dataclasses.field(default_factory=dict)
+    indexed: dict[tuple, int] = dataclasses.field(default_factory=dict)
     """Each interned entry of `params` by what makes two entries one (`interned`)."""
     held: dict[jcore.Var, Magnitude | None] = dataclasses.field(default_factory=dict)
     """Each value's magnitude (`magnitudes`') by the jaxpr's variable that names it: what a window cut from
@@ -439,11 +439,17 @@ class Region[Node: (Term, Skeleton)]:
         for term, extent in self.shapes:
             self.extents.setdefault(key(term), extent)
 
-    def interned(self, primitive: jcore.Primitive, values: Mapping, product: Product | None = None) -> int:
+    @property
+    def layouts(self) -> dict[int, tuple]:
+        """Operand layouts that distinguish otherwise identical parameter slots."""
+        return {index: key[-1] for key, index in self.indexed.items()}
+
+    def interned(self, primitive: jcore.Primitive, values: Mapping, product: Product | None = None, *,
+                 layout: tuple = ()) -> int:
         """The index of `primitive` at `values` in the region's table (`params`), added where it holds none
         (`_interned`): a rule set's own parameters (a transposed product's plain one) by the rule the
         region's equations were interned by."""
-        return _interned(self.params, self.products, self.indexed, primitive, values, product)
+        return _interned(self.params, self.products, self.indexed, primitive, values, product, layout=layout)
 
     @functools.cached_property
     def made_by(self) -> dict[int, Opaque[Node]]:
@@ -536,13 +542,16 @@ class Product(NamedTuple):
     made: np.dtype
 
 
-def _interned(params: list, products: dict[int, Product], indexed: dict[Hashable, int],
-              primitive: jcore.Primitive, values: Mapping, product: Product | None = None) -> int:
+def _interned(params: list, products: dict[int, Product], indexed: dict[tuple, int],
+              primitive: jcore.Primitive, values: Mapping, product: Product | None = None, *,
+              layout: tuple = ()) -> int:
     """The index of `primitive` at `values` in a region's table `params`, added where it holds none: two
     entries are one where their primitive and parameters are (`parameters_key`) and, of a product, its
     dtypes too (`Product`), kept in `products` (`Region.products`). The one interning of a region's
     parameters, while it is built (`_region`) and after (`Region.interned`)."""
-    entry = (*parameters_key(primitive, values), product)
+    # The walk attaches axis movements to the parameter slot. Identical primitive
+    # arguments can move an axis differently at different operand ranks.
+    entry = (*parameters_key(primitive, values), product, layout)
     if entry not in indexed:
         indexed[entry] = len(params)
         params.append((primitive, dict(values)))
@@ -1361,7 +1370,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
     """`region`'s terms, each of `forms`."""
     jaxpr = closed.jaxpr
     params: list[tuple[jcore.Primitive, Mapping]] = []
-    indexed: dict[Hashable, int] = {}
+    indexed: dict[tuple, int] = {}
     literals: list = []
     shapes: list[tuple[Node, tuple[int, ...]]] = []
     depths: dict[jcore.Var, int] = {}
@@ -2252,7 +2261,8 @@ def _term[Node: (Term, Skeleton)](equation: jcore.JaxprEqn, operation: Operation
         return write(param(primitive, equation.params))
     if operation.kind == "reduction":
         axes = Vec[i64](*(i64(int(axis)) for axis in equation.params["axes"]))  # the reduced axes
-        return write(operation.monoid, axes, param(primitive, equation.params))
+        rank = len(programs.shape_of(equation.invars[0]))
+        return write(operation.monoid, axes, param(primitive, equation.params, layout=(rank,)))
     if operation.kind == "product":
         given = dict(equation.params)
         dtypes = {var.aval.dtype for var in equation.invars if isinstance(var.aval, ShapedArray)}
@@ -2262,7 +2272,11 @@ def _term[Node: (Term, Skeleton)](equation: jcore.JaxprEqn, operation: Operation
         operands = tuple(np.dtype(var.aval.dtype) if isinstance(var.aval, ShapedArray) else None
                          for var in equation.invars)
         (traced,) = (var.aval for var in equation.outvars if isinstance(var.aval, ShapedArray))
-        return write(others[0], param(primitive, given, Product(operands, np.dtype(traced.dtype))))
+        ranks = tuple(len(programs.shape_of(atom)) for atom in equation.invars)
+        return write(others[0], param(primitive, given, Product(operands, np.dtype(traced.dtype)), layout=ranks))
+    if primitive in (jax.lax.reshape_p, jax.lax.squeeze_p):
+        shape = programs.shape_of(equation.invars[0])
+        return write(operation.symbol, param(primitive, equation.params, layout=shape))
     return write(operation.symbol, *others, param(primitive, equation.params))
 
 

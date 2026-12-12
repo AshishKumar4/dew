@@ -1,7 +1,6 @@
-"""The fusion search (docs/design/algebra.md §2 "Fusion", `dew.algebra.fusion`): a program's products and
-their elementwise producers and consumers fused into the GEMM template's prologue and epilogue by the
-compile-time pass, where the template takes the product and its price says fused wins. Every program
-computes what it does as written, its gradients too, whatever the pass fuses."""
+"""The fusion search (docs/design/algebra.md §2, `dew.algebra.fusion`): products and their elementwise
+neighbours fused into the GEMM template's prologue and epilogue where its price wins; every program computes
+what it does as written, gradients too."""
 
 import functools
 
@@ -18,9 +17,8 @@ from dew.nn.numerics import Numerics
 
 
 def draw(seed: int = 7):
-    """Integer operands whose sums pass bf16's 256, so a dot's own rounding to bf16 matters, every product
-    and fp32 sum exact: host arrays, NumPy's, which a GPU tier part's prepare places nowhere (testing.md, GPU
-    landing: a draw of JAX's ran on its compile-only device, rows 10096 on)."""
+    """Integer operands whose sums pass bf16's 256, every product and fp32 sum exact, as host arrays (rows 10096
+    on: a JAX draw ran on a prepare's compile-only device)."""
     rng = np.random.default_rng(seed)
     return (rng.integers(-7, 8, (256, 512)).astype(jnp.bfloat16),
             rng.integers(-7, 8, (512, 256)).astype(jnp.bfloat16),
@@ -29,18 +27,14 @@ def draw(seed: int = 7):
 
 
 def ran(fn, label: str, *operands):
-    """`fn` jitted over host arrays `operands`, as a GPU tier part's prepare compiles it ahead and its run
-    runs it (`reference_error.ahead_arm`: a bitwise check's program, computing nothing in the prepare);
-    outside a part, run as it is."""
+    """`fn` jitted over host arrays, as a GPU tier part prepares it ahead; outside a part, run as it is."""
     from reference_error import ahead_arm
 
     return ahead_arm(jax.jit(fn), label)(*operands)
 
 
 def _passed(fn, *operands, kernels: bool = True):
-    """`fn` under the algebra pass (`algebra.rewritten`, its kernels too where `kernels`), made where it is
-    traced: a program of it is stated by `fn` (`truths_ahead.arm_role`), where the pass's own closure holds
-    JAX's token, which no statement holds."""
+    """`fn` under the algebra pass (`algebra.rewritten`, its kernels too where `kernels`), made where traced."""
     return algebra.rewritten(fn, kernels=kernels)(*operands)
 
 
@@ -70,8 +64,7 @@ def chained(x, w, bias, other):
 
 
 def gated(x, w, bias, other):
-    """A projection's float32 product through Dew's one logistic (`activations.logistic`, a marked span with
-    its declared derivative), rounded to bf16: a sigmoid gate, the span the launch's epilogue opens."""
+    """A float32 projection through Dew's one logistic, rounded to bf16: a sigmoid gate."""
     from dew.nn import activations
 
     del bias, other
@@ -102,8 +95,7 @@ def grouped(x, w, bias, other):
 
 
 def grouped_kernel_gradient(x, w, bias, other):
-    """Each group's rows of x contracted with its rows of dy, `[groups, depth, columns]`: the grouped
-    kernel gradient's form (`lax.ragged_dot_general`, the rows ragged within the contraction)."""
+    """Each group's rows of x contracted with its rows of dy: the grouped kernel gradient's form."""
     del w, bias
     numbers = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((0,), (0,)), ((), ())),
                                                lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
@@ -111,25 +103,20 @@ def grouped_kernel_gradient(x, w, bias, other):
 
 
 def scaled_by_its_first_bias(x, w, bias, other):
-    """A projection times a scalar the program reads from its bias: an epilogue capturing an array that
-    follows no launch axis, which the template refuses, so its product is weighed alone (row 8996)."""
+    """A projection times a scalar read from its bias: an epilogue the template refuses (row 8996)."""
     del other
     return (x @ w) * bias[0]
 
 
 def formed_and_added_back(x, w, bias, other):
-    """Rows formed before a square projection (its prologue), its product scaled by a scalar after it (an
-    epilogue the template refuses) and the rows added back: the region without its epilogue keeps the rows
-    its restored consumer reads (row 8996)."""
+    """Rows formed before a square projection, its product scaled after and the rows added back (row 8996)."""
     del x, w
     rows = other * jnp.bfloat16(2)
     return (rows @ other) * bias[0] + rows
 
 
 def formed_and_returned(x, w, bias, other):
-    """Rows formed before a projection and returned beside it, its product scaled by a scalar after it: a
-    prologue the region replays though the program keeps it, whose operand the region without its epilogue
-    reads (row 8996)."""
+    """Rows formed before a projection and returned beside it, its product scaled after (row 8996)."""
     del other
     rows = x * jnp.bfloat16(2)
     return (rows @ w) * bias[0], rows
@@ -145,10 +132,7 @@ def as_written(layer, *operands):
 
 
 def under_the_pass(layer, *operands):
-    """`layer` under the pass with its kernels over `operands`, prepared ahead where a part prepares
-    (`ran`). Named apart from `algebra.rewritten`, which `_passed` calls: a statement reads each name a
-    function's code holds, an attribute's too (`dew._sources.names_read`), so a global of that name is
-    read, and this one reads `ran`'s store (rows 10064 on: an arm no statement held)."""
+    """`layer` under the pass with its kernels, prepared ahead where a part prepares (rows 10064 on)."""
     return ran(functools.partial(_passed, layer), f"{layer.__name__} under the pass", *operands)
 
 
@@ -161,19 +145,12 @@ ARMS = [pytest.param(name, named, marks=lowers(name), id=label)
         for name, named, label in (("sm90", {"grouped_matmul": "mosaic"}, "sm90-named"),
                                    ("sm80", {"grouped_matmul": "mosaic"}, "sm80-named"),
                                    ("sm90", {}, "sm90"), ("sm80", {}, "sm80"))]
-"""Each GPU and the kernels a call names: an H100's template named for its projections (an A/B's arm, where
-the pass fuses their consumers into its epilogue), an A100's (whose template takes no side operand, so the
-pass keeps the program as traced), and an H100's and an A100's selectors, which give a dense projection
-XLA's dot. Each runs where this process lowers its generation's Mosaic kernels as it does (`lowers`): a
-CPU interprets every one; a GPU runs its own (an A100 refuses an H100's tile, past its shared memory, and an
-H100 an A100's copies)."""
+"""An H100's and an A100's template named for its projections, and their selectors, each where this process
+lowers its generation's Mosaic kernels (`lowers`)."""
 
 
 def test_a_program_writing_a_ref_inside_a_nested_body_computes_as_written():
-    """A program one of whose equations makes no value but writes a ref in its nested body, which binds the
-    anchors the pass reads regions around (an exponential, an inverse square root, a sigmoid: a launch that
-    rewalks into its outputs in place, a fused backward's dQ), under the pass with its kernels: the
-    recognizer reads no region around it, and the program computes as written, bitwise."""
+    """A program writing a ref in a nested body around the pass's anchors computes as written, bitwise."""
     def written(x):
         out = jax.new_ref(jnp.zeros_like(x))
 
@@ -191,9 +168,7 @@ def test_a_program_writing_a_ref_inside_a_nested_body_computes_as_written():
 @pytest.mark.parametrize("layer", LAYERS, ids=lambda layer: layer.__name__)
 @pytest.mark.parametrize(("generation_name", "named"), ARMS)
 def test_a_layer_under_the_pass_computes_what_it_does_as_written(layer, generation_name, named):
-    """Each layer under the pass computes what it does as written, bitwise, in each arm (`ARMS`): an
-    epilogue reads its product as the dot rounds it, a product read after its consumers is still its own,
-    a widened product widens the dot's rounding."""
+    """Each layer under the pass computes what it does as written, bitwise, in each arm (`ARMS`)."""
     operands = draw()
     with generation.assumed(generation_name), generation.chosen(**named):
         assert_equal(under_the_pass(layer, *operands), as_written(layer, *operands))
@@ -201,8 +176,7 @@ def test_a_layer_under_the_pass_computes_what_it_does_as_written(layer, generati
 
 @pytest.mark.parametrize("layer", [biased, chained, gated], ids=lambda layer: layer.__name__)
 def test_a_layers_gradient_under_the_pass_is_its_gradient_as_written(layer):
-    """The gradient of each layer's sum against a fixed cotangent, under the pass on a GPU whose template a
-    call names (its backward's products candidates of their own), is the gradient as written, bitwise."""
+    """Each layer's gradient under the pass on an H100 naming the template is its gradient as written, bitwise."""
     operands = draw()
     cotangent = np.random.default_rng(11).integers(-2, 3, (256, 256)).astype(jnp.bfloat16)
 
@@ -220,11 +194,8 @@ def test_a_layers_gradient_under_the_pass_is_its_gradient_as_written(layer):
 @pytest.mark.parametrize("layer", [bare, kernel_gradient, grouped, grouped_kernel_gradient],
                          ids=lambda layer: layer.__name__)
 def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms):
-    """A plain JAX program's product of each form the template takes (`fusion.Form`: alone, a kernel
-    gradient's, each group's rows times its matrix, a grouped kernel gradient's), under the pass on an H100
-    whose template a call names, runs the template's launch (its route reported as the selector's), where
-    the program as written runs XLA's dot; under the accurate forms too, which limit the pass's
-    reassociation alone (row 4730)."""
+    """Each product form the template takes runs its launch on an H100 naming it, where the program as written
+    runs XLA's dot; under the accurate forms too (row 4730)."""
     operands = draw()
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
           generation.run_precision(Numerics(forms=forms))):
@@ -277,11 +248,8 @@ def batched_cast(x, w, bias, other):
                          ids=lambda layer: layer.__name__)
 @lowers("sm90")
 def test_a_product_of_rows_in_several_axes_runs_the_template_and_computes_as_written(layer):
-    """A product whose rows a program holds in several axes (`[batch, sequence, features]`, as Dew's own
-    layers trace their projections and gradients), under the pass on an H100 whose template a call names,
-    runs the template's launch over its rows flattened and computes what it does as written, bitwise, its
-    bias and a side a reshape reorders after it read by one layout plan, and a float32 product's cast the
-    launch's epilogue (row 16004's step held both)."""
+    """A product of rows held in several axes runs the launch over its rows flattened and computes as written,
+    bitwise, its bias, a reordered side and a float32 cast in one layout plan (row 16004)."""
     operands = draw()
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         with generation.routes() as passed:
@@ -299,11 +267,7 @@ def batched_product(x, w):
 
 @pytest.mark.parametrize("kept", ["an empty axis", "two meshes"])
 def test_a_product_no_region_holds_stays_as_written(kept):
-    """A product no region holds, under the pass on an H100 whose template a call names, stays as written:
-    of rows held in several axes with an empty axis (`[2, 3, 0] @ [0, 4]`, a valid dot of no depth),
-    computing its zeros (`fusion._flattens`: no row count is inferred from an empty axis); of operands typed
-    on two fully Auto meshes of one device under other names, whose product JAX's all-Auto rule takes,
-    traced to its type (`fusion._one_mesh`: no region is replayed on two meshes)."""
+    """A product of an empty axis, or of operands typed on two Auto meshes of one device, stays as written."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
@@ -337,8 +301,7 @@ def normed_twice(x, w):
 
 
 def module_normed(x, w):
-    """An RMSNorm's rows through a model's own norm on its XLA path (`norms.rms_normalized`: a launch of its
-    arithmetic, bound for its weight's gradient), projected."""
+    """An RMSNorm's rows through a model's own norm on its XLA path, projected."""
     from dew.nn.norms import rms_normalized
 
     return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
@@ -348,12 +311,8 @@ def module_normed(x, w):
 @pytest.mark.parametrize("layer", [normed, normed_twice, module_normed], ids=lambda layer: layer.__name__)
 @lowers("sm90")
 def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
-    """An RMSNorm's rows projected, under the pass on an H100 whose template a call names: each product's
-    prologue is the normalization (the row statistic outside it), which the template runs on each loaded
-    tile (its 'gemm_prologue' route the fused kernel's), each projection of one normalized row its own,
-    where the pass took the normalized row as a given operand, a model's norm bound as a launch of its
-    arithmetic opened in place (`fusion._opened_where_fused`); and the program computes as written,
-    gradients too (check 1)."""
+    """An RMSNorm's normalization runs in each projection's prologue on an H100 naming the template, a model's
+    norm opened in place, and the program holds check 1, gradients too."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
@@ -380,9 +339,7 @@ def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
 
 
 def named_gate(x, w, up):
-    """A gate projection named for remat (`checkpoint_name`, as Dew's models name gate_proj) and its SwiGLU
-    with `up` after it, the activation written entry by entry (`jax.nn.silu`'s own derivative rule is a call
-    no epilogue enters)."""
+    """A gate projection named for remat and its entrywise SwiGLU with `up` after it."""
     from jax.ad_checkpoint import checkpoint_name
 
     gate = checkpoint_name(x @ w, "gate_proj")
@@ -391,11 +348,7 @@ def named_gate(x, w, up):
 
 @lowers("sm90")
 def test_a_named_products_consumers_are_its_epilogue_its_name_the_launchs_residual():
-    """A product named for remat, its SwiGLU after the name, under the pass on an H100 whose template a call
-    names: the SwiGLU is the product's epilogue (its 'gemm_epilogue' route the fused kernel's), where the
-    name ended the region; the name is the launch's own, on a value the fused call hands out (its residual,
-    `fused_gemm._named`), no product of XLA's left to name; the program computes as written, gradients too
-    (check 1)."""
+    """A named product's SwiGLU is its epilogue and the name the launch's residual; the program holds check 1."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
@@ -418,9 +371,7 @@ def test_a_named_products_consumers_are_its_epilogue_its_name_the_launchs_residu
 
 
 def gated_mlp_product(x, w, up):
-    """A gated MLP's gate projection, named for remat (`gate_proj`), and its SwiGLU with `up` as a model takes
-    it (`activations.gated_product`: one marked region, `derivative_kinds.Activation`, whose body is SwiGLU's
-    Pallas kernel where an H100's selector chooses it)."""
+    """A model's named gate projection and its marked SwiGLU region (`activations.gated_product`)."""
     from jax.ad_checkpoint import checkpoint_name
 
     from dew.nn import activations
@@ -430,11 +381,8 @@ def gated_mlp_product(x, w, up):
 
 @lowers("sm90")
 def test_a_models_gated_product_is_its_gate_projections_epilogue():
-    """A model's SwiGLU (`gated_product`, its region marked `Activation`, its body SwiGLU's Pallas kernel on
-    an H100) after its named gate projection, under the pass on an H100 whose template a call names: the
-    region is the product's epilogue (its 'gemm_epilogue' route the fused kernel's), replayed as the
-    activation's arithmetic on the tile (`activations.gated_hook`), no region of it or dot left in the
-    program; the program computes as written, gradients too (check 1 against float64)."""
+    """A model's SwiGLU region after its named gate projection is the launch's epilogue, replayed as its
+    arithmetic on the tile, and the program holds check 1 against float64."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
@@ -472,9 +420,7 @@ def gated_projection(gate, up, down):
 
 
 def test_a_gated_product_of_no_product_stays_its_region():
-    """A model's SwiGLU (`gated_product`) over projections the program takes as inputs, no product before it:
-    the pass leaves its region whole (`derivative_kinds.Activation`, its body the route its dispatcher chose
-    on an H100), the activation fused into no launch, and the program computes it bit for bit as written."""
+    """A model's SwiGLU over input projections stays its region and computes as written, bit for bit."""
     from dew.nn import activations, derivative_kinds
 
     product = activations.gated_product("swiglu")
@@ -498,12 +444,8 @@ def named_rows(x, w):
 @pytest.mark.compiles_at_run(reason="a template's certification compiles its configs as the call traces, "
                                    "no check-1 site")
 def test_a_name_on_a_products_rows_stays_outside_its_prologue():
-    """A remat name on the value a product's prologue reads (`named_rows`) bounds the prologue, which still
-    fuses the exp2 after it on an H100 whose template a call names: a producer's stage runs no name (a name
-    pulled into it was refused there, and the exp2's operand formed whole). Its launch is certified as an
-    H100's start certifies it, against a compile-only one, and a config is taken. (An accurate sine, whose
-    form no count prices, is no free fused work, `test_a_consumer_its_launch_prices_no_work_of_is_never_
-    fused_for_free`; a frame its range reduction keeps refuses no config, test_kernel_spills, row 9649.)"""
+    """A remat name on a prologue's rows bounds the prologue, which still fuses the exp2 after it; its launch is
+    certified against a compile-only H100 and a config taken."""
     shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
     [device] = generation.compile_only_gpus("sm90")
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), \
@@ -516,11 +458,7 @@ def test_a_name_on_a_products_rows_stays_outside_its_prologue():
 
 @pytest.mark.mesh(devices=2)
 def test_a_product_mapped_per_shard_runs_the_template_and_computes_as_written():
-    """A projection, its bias and a scale (`biased`) mapped per shard (`jax.shard_map` over rows split two
-    ways, each device's program its own rows' product, as `dew.nn.sharding.on_shards` maps a layer) under
-    the pass on an H100 whose template a call names: the map's body is rewritten in the map's own context,
-    so its product runs the template's launch per shard (row 6578: an opaque body ran XLA's dot), and the
-    program computes as written, as every program under the pass does (`assert_equal`)."""
+    """A projection mapped per shard runs the template per shard (row 6578) and computes as written."""
     from jax.sharding import Mesh, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
@@ -535,11 +473,7 @@ def test_a_product_mapped_per_shard_runs_the_template_and_computes_as_written():
 
 
 def test_a_starts_forward_nothing_reads_is_never_written_as_a_kernel():
-    """A start-like program (row 6783): a region that makes a parameter and computes a grouped product from
-    it, as a flax init's block makes its parameters inside its forward (here a checkpointed one), the
-    product's result read by nothing. Through `dew.jit` on an H100 whose template a call names, no route is
-    taken and no launch traced for it, so nothing of it is certified or built; the same program reading the
-    product runs the template's launch."""
+    """A start's grouped product nothing reads takes no route and traces no launch (row 6783)."""
     import dew
     from dew.nn.kernels import tuning
 
@@ -592,22 +526,13 @@ for named in json.loads(sys.argv[1]):
                             "calls": sorted(str(equation.primitive) for equation in traced.jaxpr.jaxpr.eqns)}
 print(json.dumps(written))
 """
-"""A process writing `chained` under the pass on an H100 in each context its argument lists (the choices its
-calls name, `generation.chosen`), printing for each how many regions it weighed (`fused_gemm.analysis`) and
-the calls its program wrote."""
+"""A process writing `chained` under the pass on an H100 in each context, printing its weighed regions."""
 
 
 @pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
 def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_path):
-    """One program written under the pass in two contexts whose regions print alike and price apart (no call
-    naming the template; a call naming it), in one process, then in a second keeping its cache in the same
-    place: the first weighs regions in each context, the second weighs none, its every price read from the
-    store, each context's its own (the program it writes the first's in that context, the two contexts'
-    programs apart); so too in processes making 64-bit arrays, whose 16-bit regions are weighed with x64 off
-    (no call naming the template there, which x64 refuses: its group offsets are int32). Row 15691: a
-    trainer's compile keyed no fusion price, so every process weighed its every region again for a 4B step
-    on a GH200; row 15711: a price's x64 re-asked in the process's setting, not the one its region was
-    weighed in, missed on every restart of an x64 process."""
+    """Regions priced in two contexts in one process are read from the store by a restarted one, each context's
+    its own, with x64 on too (rows 15691, 15711)."""
     import json
 
     from process_support import fresh
@@ -633,17 +558,8 @@ def attended(query, key, value):
 @pytest.mark.parametrize("case", ["written products", "declined products",
                                   "declined products in an x64 process", "attention by hand"])
 def test_a_region_records_the_facts_its_trace_and_probes_read_wherever_it_is_lowered(case):
-    """A step lowered twice in one process on an H100 (`dew.jit`), each within a recording
-    (`_facts.recording`), whose regions the pass writes (its products the template's where a call names it)
-    or weighs and declines (its products XLA's where no call names the template; attention written by hand,
-    which recognition weighs and leaves): the second writes its regions from the traces the first made
-    (`fusion._traced`) and reads its decisions from those the first held (`_cache.holding`), and its
-    recording holds the facts their traces and probes read (a launch's legality, `report.refused`,
-    `report.refusals_of`; FlashAttention's lowering and the device a call is placed on) as the first's did,
-    and so does one around it, each answering so where it is lowered, an x64 process's 16-bit regions weighed
-    with x64 off among them (`fusion.weighed_widths`). Rows 6708 and 7167: a held region and a declined
-    region's held decision dropped them, so a warm lowering's recording could not tell when they no longer
-    held."""
+    """A step lowered twice in one process writes or declines its regions from the first's traces and decisions,
+    and its recording holds the facts their traces and probes read, as the first's did."""
     import dew
 
     rng = np.random.default_rng(0)
@@ -671,12 +587,7 @@ def _template_routes(trace) -> list:
 
 @pytest.mark.parametrize("order", ["float16 by bfloat16", "bfloat16 by float16"])
 def test_a_product_of_two_16_bit_formats_is_jaxs_own_through_dew_jit(order):
-    """A product of a float16 and a bfloat16 matrix, no preferred type stated, in either order: through
-    `dew.jit` (the algebra's pass, which prices it) its value is `512 2^-8 2^16 = 2^17` exactly, every product
-    and partial sum a power of two; under the pass on an H100 whose template a call names, it is no launch of
-    the template, which casts its right operand to its left's dtype (a bfloat16 `2^16` an infinite
-    float16), but JAX's own product, which multiplies each as it is. Pricing it, NumPy's promotion of the
-    pair raised."""
+    """A float16 by bfloat16 product through `dew.jit` is JAX's own, exactly 2^17, never the template's launch."""
     import dew
 
     small, large = np.full((256, 512), 2.0 ** -8, np.float16), np.full((512, 256), 2.0 ** 16, jnp.bfloat16)
@@ -698,10 +609,7 @@ def test_a_product_of_two_16_bit_formats_is_jaxs_own_through_dew_jit(order):
 @pytest.mark.gpu(reason="a mixed product through dew.jit, Mosaic's template named, on an H100")
 @pytest.mark.parametrize("order", ["float16 by bfloat16", "bfloat16 by float16"])
 def test_a_product_of_two_16_bit_formats_through_dew_jit_naming_mosaic_holds_check_1(order):
-    """A product of a float16 and a bfloat16 matrix in either order, through `dew.jit` on an H100 whose
-    grouped products' template a call names (Mosaic's): no launch of the template (its route unreported),
-    and its value on par with JAX's own product from float64 (check 1), drawn over the formats' range: the
-    CPU witness traces it under the pass and never runs it through `dew.jit` there."""
+    """On an H100 naming Mosaic's template, a float16 by bfloat16 product takes no launch and holds check 1."""
     from reference_error import as_given, assert_as_exact
 
     import dew
@@ -736,12 +644,8 @@ def test_a_product_of_two_16_bit_formats_through_dew_jit_naming_mosaic_holds_che
 
 @lowers("sm90")
 def test_a_plain_programs_gradient_runs_the_template_in_either_order_through_dew_jit():
-    """`dew.jit` over a plain JAX loss on an H100 whose template a call names: its gradient's products run
-    the template whether `jax.grad` is taken of the compiled program (inside a plain jit, the pass reads the
-    program as it traces) or the program compiles the gradient (the pass reads the joint program), each
-    the gradient as written, bitwise. The loss contracts its projection whole with a fixed cotangent, so
-    the projection is a product alone: a fused epilogue's derivative recomputes its sums in IEEE fp32,
-    which the template does not take, and a call naming it refuses."""
+    """A plain loss's gradient runs the template whether `jax.grad` wraps the compiled program or the program
+    compiles the gradient, bitwise as written."""
     import dew
 
     operands = draw()
@@ -765,12 +669,7 @@ def test_a_plain_programs_gradient_runs_the_template_in_either_order_through_dew
 
 @pytest.mark.mesh(devices=2)
 def test_a_mapped_products_written_casts_are_replayed_as_written():
-    """A manual mesh's product of row-split operands by a scale and a weight the program cast to vary itself
-    (`pcast`, JAX writing no cast of its own: `jax_auto_pcast` off) under the pass on an H100 whose template
-    a call names: the fusion analysis's replay of the region binds each operand as the program typed it, the
-    casts' results among them (row 6578: a cast replayed as the value it cast, the multiply's
-    operands varied apart and JAX refused it), its product the template's launch per shard, and the program
-    computes as written."""
+    """A manual mesh's product of cast operands replays each as typed (row 6578) and computes as written."""
     from jax._src import config as jax_config
     from jax.sharding import Mesh, PartitionSpec
 
@@ -798,10 +697,7 @@ def attended_then_projected(q, k, v, w):
 
 
 def test_a_search_weighs_the_product_regions_the_pass_weighs():
-    """The product regions the pass weighs (`fusion.eligible`), on an H100: none holds an equation of the
-    attention region the pass writes as Dew's attention call (`recognize.ATTENTION`), the projection of its
-    output's rows is one, and each one's decision holds the analysis it was priced by
-    (`RegionDecision.analysis`, its product's launch routed)."""
+    """The search weighs the regions the pass weighs, none holding the attention it writes as Dew's call."""
     from dew.algebra import fusion
     from dew.nn.kernels.templates import layers
 
@@ -830,9 +726,7 @@ def doubled_product(x, w):
 
 
 def test_a_platform_choice_sharing_one_body_is_weighed_by_its_branches():
-    """A platform choice whose two branches are one function (`lax.platform_dependent`, CUDA's and the
-    default's, `doubled_product`): the pass weighs each branch by its own number however one body they share
-    (`program.fused_bodies`), and a search for CUDA the branch its lowering runs, once."""
+    """A platform choice whose branches share one body is weighed by each branch, CUDA's once."""
     from dew.algebra import program
 
     shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
@@ -849,8 +743,7 @@ def test_a_platform_choice_sharing_one_body_is_weighed_by_its_branches():
 
 
 def normed_and_terms(x, scale, w, *terms):
-    """An RMS norm feeding a bf16 projection (the norm the product's prologue, as a measured cell times it)
-    whose consumers add float32 arrays of its product's shape (`terms`)."""
+    """An RMS norm feeding a bf16 projection whose consumers add float32 arrays of its shape."""
     wide = x.astype(jnp.float32)
     inverse = jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
     out = jnp.dot((wide * inverse * scale).astype(x.dtype), w, preferred_element_type=jnp.float32)
@@ -858,11 +751,7 @@ def normed_and_terms(x, scale, w, *terms):
 
 
 def test_a_neighbour_costing_a_selected_launch_a_program_stays_outside_it():
-    """KERNEL-TEMPLATES-13 (row 9032) where the selector, no call, takes the template: on an A100, the normed
-    q/k/v projection of Qwen3.5-0.8B (its prologue's cell measured the template faster, the product unnormed
-    XLA's dot) whose consumers read four float32 arrays of its product's shape is not fused, its launch at one
-    program a multiprocessor where the template's launch of the product alone takes two; with one array,
-    which keeps its programs, it is."""
+    """On an A100 the selector's launch keeps consumers outside where they halve its programs (row 9032)."""
     x, scale = jax.ShapeDtypeStruct((12288, 1024), jnp.bfloat16), jax.ShapeDtypeStruct((1024,), jnp.float32)
     w = jax.ShapeDtypeStruct((1024, 5120), jnp.bfloat16)
     term = jax.ShapeDtypeStruct((12288, 5120), jnp.float32)
@@ -875,8 +764,7 @@ def test_a_neighbour_costing_a_selected_launch_a_program_stays_outside_it():
 
 
 def four_float32_terms(x, w, a, b, c, d):
-    """A projection whose consumers read four float32 arrays of its product's shape: on an A100 its epilogue's
-    side tiles derive the launch at one program a multiprocessor, where the product alone takes two."""
+    """A projection whose consumers read four float32 arrays of its product's shape."""
     return ((x @ w).astype(jnp.float32) * a + b * c + d).astype(jnp.bfloat16)
 
 
@@ -888,11 +776,8 @@ def one_float32_term(x, w, a):
 @pytest.mark.parametrize(("doubled", "shape", "listed"), [(False, (512, 768, 1024), False),
                          (True, (12288, 4096, 4096), True), (False, (12288, 4096, 4096), False)])
 def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled, shape, listed):
-    """A product with a stage after it on an H100, the selector giving its launch to XLA with the epilogue
-    stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`), so the
-    search weighs the region without it too (`fusion._fewer`; row 15741), a launch the call names XLA's never.
-    The region is a step A/B's candidate (`RegionDecision.candidate`: a `step_ab` route, kept sealed) where a
-    receipt timed its bare product's dtypes (a 4096 -> 4096 bf16 forward) and prices it fused cheaper."""
+    """A region XLA takes with its epilogue is weighed without it too (row 15741), a step A/B candidate where a
+    receipt timed its bare product."""
     from dew.algebra import fusion, fusion_prices
     from dew.nn.kernels import tuning
 
@@ -927,15 +812,9 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled,
 @pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",
                                         "protected"])
 def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
-    """A product's activation before its convert on an H100 whose template the call names: `jax.nn.silu`
-    (a call JAX jits as it defines it, of entrywise equations alone), GELU's tanh form (traced inline) and
-    Dew's one logistic (`activations.logistic`, its span bound with its declared derivative) are each the
-    launch's epilogue (`fusion._entrywise_called`, row 15741: the SiLU's call and the logistic's span ended
-    their product's region); the same SiLU in a call kept apart past lowering (`jax.Inline.XLA_LATE`), or
-    with a no-contraction directive on its equations inside the call (`set_xla_metadata`), which a fused
-    consumer would drop, and a protected span of entrywise equations stating the logistic's operation but
-    declared with a rule of its own (protection is the marker's) are each the region's boundary, the product
-    a launch of its own and the call after it."""
+    """`jax.nn.silu`'s jitted call, GELU's tanh form and Dew's one logistic are each the launch's epilogue (row
+    15741); a SiLU kept apart past lowering, one under a no-contraction directive, and a protected span with a
+    rule of its own each end the region."""
     from jax.experimental.xla_metadata import set_xla_metadata
 
     from dew.nn import activations
@@ -971,11 +850,8 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
 
 
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
-    """A neighbour joins the kernel where the kernel with it keeps its residency (KERNEL-TEMPLATES-13, row
-    9032). On an A100 whose template a call names: a projection whose consumers read four float32 arrays of
-    its product's shape is not fused, though its price favours it, its product the template's launch at the
-    programs a multiprocessor the product alone takes and its consumers XLA's after it; one float32 array,
-    which keeps the launch's programs, is its epilogue."""
+    """On an A100 naming the template, consumers that halve its programs stay outside; one array is its epilogue
+    (row 9032)."""
     from dew.nn.kernels import tuning
 
     x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)

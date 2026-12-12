@@ -26,8 +26,7 @@ from dew.nn.derivatives import linear_tangent
 
 
 class _Recorded:
-    """A generated module whose forms record each call by their body's name (`taken`): a test holds a composed
-    surrogate to have run its generated bodies, not the written ones its declaration falls back to."""
+    """A generated module whose forms record each call by their body's name (`taken`)."""
 
     def __init__(self, module, tables: dict | None = None):
         self.taken: list[str] = []
@@ -91,21 +90,15 @@ def _plain(outputs, totals, anchors):
 
 
 def _merged(outputs, totals, anchors):
-    """The merge of finished states the contract holds, one function at every edge, so the cell's programs
-    compiled at one edge serve the others (`contract_support._mesh_program`)."""
+    """The merge of finished states, one function at every edge so a cell's programs serve the others."""
     return means.merged_output(outputs, totals, anchors, windows.Units(), 0)
 
 
 @pytest.mark.parametrize("taken", ORDER_SETS)
 def test_the_convex_mean_holds_every_order(taken):
-    """The merge of finished states (`means.merged_output`, its derivative the law's own over scaled values,
-    `dew.algebra.scaled`'s `applied` and `_split` within it): every order, forward and reverse, under a nested
-    jit and a scan, in the outputs, the totals and the anchors, finite wherever its own float64 run is a
-    normal float32 and the plain mean is, its outputs and totals at each scale (`SCALES`, the algebra's laws'
-    witness of the fast default finite at adversarial inputs): the law runs in
-    float64 too, its construct of its operands' format. The order set `taken` (`ORDER_SETS`), at every edge,
-    each order's programs compiled once a cell (`contract_support._mesh_program`): a cell an order set, where
-    sets sharing a cell ran past the CI group target (row 11720)."""
+    """The merge of finished states (`means.merged_output`, its derivative the law's own over scaled values)
+    holds every order of `taken` at every edge, under a nested jit and a scan, finite wherever its float64 run
+    and the plain mean are, at each scale (`SCALES`); one cell an order set (row 11720)."""
     outputs, totals, anchors = normal_draw(6096, (3, 4, 8), (3, 4), (3, 4))
     along = normal_draw(6097, (3, 4, 8), (3, 4), (3, 4))
     (cotangent,) = normal_draw(6098, (4, 8))
@@ -126,11 +119,8 @@ def _declared_tangents() -> list[str]:
 
 @pytest.mark.parametrize("name", _declared_tangents())
 def test_every_derived_tangent_holds_its_bound_orders(name):
-    """Each tangent the engine derived (`dew.algebra.tangents.derived`, its generated form), bound to its
-    declaration's meaning over a leading axis of its own (a site's batch, which the binder maps the form
-    over) at extents of no case: a bound seam's orders (`BOUND_ORDERS`, its compositions the binder's
-    witness's), finite wherever its float64 run is a normal float32 and the meaning's own JAX derivatives
-    are, at each scale (`SCALES`: the derived tangents' witness of the range the engine derives)."""
+    """Each derived tangent (`tangents.derived`) bound to its meaning over a leading batch axis holds a bound
+    seam's orders (`BOUND_ORDERS`), finite wherever float64 and the meaning's JAX derivatives are, at each scale."""
     from dew.algebra import generate, tangent_cases, tangents
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
@@ -153,11 +143,9 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
 
 @pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "split over a reduced axis"])
 def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
-    """Row 15327: a reduction over more axes than any declared case (a rank-five FP32 operand reduced whole)
-    runs the derived tangent's one form over its rank (`_generated.reduced`), in reverse mode through both
-    public operators: the compensated sum's gradient is ones, the largest peak's the float maximum's, shared
-    between its two tied maxima; and where an Explicit mesh splits a reduced axis, each gradient keeps the
-    operand's placement (no axis merged into another, `tangents.tangent`)."""
+    """A rank-five reduction runs the derived tangent's one form over its rank in reverse mode (row 15327): the
+    compensated sum's gradient is ones, the peak's the maximum's shared between ties, and a split reduced axis
+    keeps the operand's placement."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn import precision
@@ -187,9 +175,7 @@ def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
 
 
 def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
-    """A derived tangent's form on an operand an explicit mesh splits (softplus's, whose form selects
-    between its operand and a broadcast zero, `printed.formed`'s `borrow_placement`): its forward and
-    reverse derivatives the same bits as unplaced."""
+    """Softplus's derived tangent on an explicitly split operand: forward and reverse the same bits as unplaced."""
     from dew.nn import precision
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
@@ -208,10 +194,7 @@ def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
 
 
 def test_a_derived_tangent_runs_in_a_shard_map_that_checks_varying_axes():
-    """A derived tangent's form inside a `shard_map` that checks its values' varying axes (its default): the
-    logistic's, whose form subtracts its value from a literal one, a constant varying along no axis beside a
-    value varying along the map's: its gradient the same bits as unmapped, the form's operands cast to vary
-    alike before each operation binds, as JAX's own operations cast them (`_generated.bound`)."""
+    """The logistic's derived tangent in a checked `shard_map`: its gradient the same bits as unmapped."""
     from jax.sharding import Mesh, PartitionSpec
 
     from dew.nn import activations
@@ -228,10 +211,7 @@ def test_a_derived_tangent_runs_in_a_shard_map_that_checks_varying_axes():
 
 
 def test_a_generated_fp8_decode_runs_in_a_shard_map_that_checks_varying_axes():
-    """A generated FP8 decode (`format_cases_derived.decode_e4m3`, `decode_e5m2`), whose shifts a shared
-    helper takes as an argument (`printed.PrimitiveRef`), inside a `shard_map` that checks its values'
-    varying axes: every code's word the same bits as unmapped, each shift's operands cast to vary alike
-    before it binds (`_generated.bound`)."""
+    """The generated FP8 decodes in a checked `shard_map`: every code's word the same bits as unmapped."""
     from jax.sharding import Mesh, PartitionSpec
 
     from dew.algebra import format_cases_derived
@@ -248,8 +228,7 @@ def test_a_generated_fp8_decode_runs_in_a_shard_map_that_checks_varying_axes():
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn])
 def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype):
-    """A derived tangent of a float its forms are not generated for (`tangent_cases.FLOATS`): worked in
-    float32 and rounded once, as its value is, the float32 tangent of the same widened operands rounded."""
+    """A float with no generated forms works its tangent in float32 and rounds once."""
     from dew.nn import precision
 
     x = jnp.linspace(-6.0, 6.0, 64).astype(dtype)
@@ -263,9 +242,8 @@ def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype)
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
 def test_a_float64_derived_tangent_takes_its_float64_form_by_policy(forms):
-    """A float64 derived tangent is its generated float64 form (`tangent_cases.WIDE`), by policy as the
-    kernels' slope is (`precision.logistic_and_slope`): the logistic's at 40 under the accurate forms
-    `s(40) s(-40)`, about 4.25e-18, and under the fast ones `s (1 - s)`, which rounds it to zero."""
+    """A float64 derived tangent takes its float64 form by policy: the logistic's slope at 40 is about 4.25e-18
+    under the accurate forms and zero under the fast ones."""
     from dew.nn import activations, precision
     from dew.nn.kernels import generation
 
@@ -279,11 +257,8 @@ def test_a_float64_derived_tangent_takes_its_float64_form_by_policy(forms):
 
 
 def _launch(realized: str = "launch"):
-    """A launch bound to its eager twin's meaning (`dew.nn.derivatives.bind`) in a realization whose rule the
-    binder makes (a plain value's, a launch's, a launch stating its own pullback, the twin's): a normed
-    product over its parameters `(gain, weight)`, its value the launch's (here the twin's plus a term of its
-    rows, so a rule taking the twin's value or the launch's derivatives fails); the bound seam, the twin and
-    the launch."""
+    """A normed product over `(gain, weight)` bound to its eager twin in `realized`'s realization, its value the
+    twin's plus a term of its rows; the bound seam, the twin and the launch."""
     from dew.nn.derivatives import Realization, Statement, bind
 
     def eager(x, parameters):
@@ -308,9 +283,8 @@ def _launch(realized: str = "launch"):
 @pytest.mark.parametrize("realized", ["plain", "launch", "launch stating its pullback", "tile"])
 @pytest.mark.parametrize("edge", list(EDGES))
 def test_a_launch_bound_to_its_twin_holds_every_order(edge, realized):
-    """The binder's witness (docs/design/testing.md): a seam bound to its eager twin in each realization the
-    binder makes (`_launch`'s; a tile's of `x tanh(y)`): its value the realization's, its tangent the twin's,
-    every order, the compositions among them, finite wherever float64 is (`contract_support.BOUND_ORDERS`)."""
+    """The binder's witness: a seam bound to its twin in each realization holds every order of
+    `contract_support.BOUND_ORDERS`, its value the realization's, its tangent the twin's."""
     from dew.nn.derivatives import LogicalShape, Realization, Statement, bind
 
     if realized == "tile":
@@ -341,9 +315,7 @@ def test_a_launch_bound_to_its_twin_holds_every_order(edge, realized):
 
 
 def test_a_launchs_second_order_is_as_exact_as_its_twins():
-    """A launch bound to its twin (`_launch`): its second order and its pullback with the gain frozen (one
-    parameter leaf live) as exact as its eager twin's (check 1), its own sums, cancelling ones among them,
-    rounded apart from the twin's."""
+    """A launch's second order and its pullback with the gain frozen are as exact as its twin's (check 1)."""
     bound, eager, _ = _launch()
 
     def orders(site):
@@ -366,10 +338,7 @@ def test_a_launchs_second_order_is_as_exact_as_its_twins():
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
 def test_a_generated_body_takes_its_float_literal_at_its_operands_width(dtype):
-    """One emitted body run at float32 and at float64 (the logistic's tangent, `s (1 - s) dx`, whose literal
-    one is written over its operand's dtype): its output in the operands' dtype, and its value exact on
-    operands its arithmetic holds exactly at either width. A literal fixed at float32 meets a float64
-    operand in a primitive that takes one dtype, and the body refuses it."""
+    """One emitted body (the logistic's tangent) runs at float32 and float64, its literal at its operands' width."""
     from dew.algebra import tangent_cases_derived
 
     with jax.enable_x64(new_val=dtype == jnp.float64):
@@ -393,11 +362,8 @@ def test_a_decayed_pair_holds_its_derivatives():
 
 
 def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():
-    """Two groups of decayed pairs at once (`scan._portable_pairs`, bound by its meaning), the first's left
-    factor moving and the second wholly held with zero pairs: the second's tangent stays a symbolic zero
-    (`derivatives.held_tangent`), so a square root of its zero pairs adds nothing to the derivative, which
-    is the first pair's own, 1, forward and reverse, where an instantiated zero met the root's infinite
-    slope as NaN."""
+    """A wholly held group of decayed pairs keeps a symbolic zero tangent, so a root of its zero pairs adds
+    nothing: the derivative is 1 forward and reverse, where an instantiated zero gave NaN."""
     # A block of one row, one key and one channel each (`[block, rows, channels]`, the decay's
     # `[block, rows, keys, channels]`), the groups joined along their blocks as a walk joins them.
     ones, decay = jnp.ones((1, 1, 1), jnp.float32), jnp.ones((1, 1, 1, 1), jnp.float32)
@@ -412,10 +378,7 @@ def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():
 
 
 def test_a_bound_meanings_output_its_directions_never_reach_keeps_its_symbolic_zero():
-    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that drops its
-    tangent (zeros of its own): that output's tangent is a symbolic zero, read from the tangent's own program
-    (`derivatives.held_tangent`), so a square root of its zero value adds nothing and the derivative is the
-    first output's, `2 x dx`, where an instantiated zero met the root's infinite slope as NaN."""
+    """An output whose custom rule drops its tangent keeps a symbolic zero, so the derivative is `2 x dx`."""
     from dew.nn.derivatives import Realization, Statement, bind
 
     @jax.custom_jvp
@@ -440,11 +403,7 @@ def test_a_bound_meanings_output_its_directions_never_reach_keeps_its_symbolic_z
 
 @pytest.mark.parametrize("effect", ["a Ref", "an ordered callback"])
 def test_a_bound_meanings_tangent_through_an_effect_keeps_every_output(effect):
-    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that carries its
-    direction through an effect, written into a Ref and read back frozen, or saved on the host by one ordered
-    callback and returned by another (operands and results arrays alone): that output's tangent is the
-    direction, kept (`derivatives._reached` holds every output of a tangent program holding a Ref or an
-    effect), never a symbolic zero a walk over the values alone would read it as."""
+    """An output whose rule carries its direction through a Ref or ordered callbacks keeps that direction."""
     from jax.experimental import io_callback
 
     from dew.nn.derivatives import Realization, Statement, bind
@@ -480,8 +439,7 @@ def test_a_bound_meanings_tangent_through_an_effect_keeps_every_output(effect):
 
 
 def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
-    """A surrogate assembled over a generated module whose table lacks a declared case, or holds one no
-    longer declared, is refused (a stale module), never run by one lookup as if current."""
+    """A surrogate over a generated module whose table lacks or adds a declared case is refused."""
     from dew.algebra import format_cases_derived
 
     for change in ("missing", "extra"):
@@ -501,13 +459,9 @@ def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
 
 
 def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
-    """A launch called with a tuple of sides beside its parameter (gemm's prologue and epilogue sides, its
-    tables), differentiated: every span declared with its statement (`KernelGlue.layout`) is one a reader
-    replays as the meaning, the statement's meaning called through its layout over the span's own operands
-    making the span's own outputs, and the launch's value is among them, the one its value-producing span
-    makes; the rule's spans (its forward's residuals, its pullback) are declared as none (row 13588's typed
-    replay). A launch whose value closes over a value of the enclosing trace, which its span lifts to lead
-    its operands, is declared as none: no layout of its meaning's call reads that prefix."""
+    """A launch over a tuple of sides declares each span its reader replays as the meaning through its layout,
+    its value among them, and its rule's spans as none (row 13588); one closing over the enclosing trace's
+    value is declared as none."""
     from jax.core import ShapedArray
     from reference_error import equations
 
@@ -559,10 +513,8 @@ def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
 
 
 def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place():
-    """A launch bound with its own first-order reverse (`Realization.pulled`, a kernel's pullback: gemm's
-    templates) and the `forward` it saves from: its gradient is that pullback's, reading the forward's saved
-    value (`w + 1` where the meaning's derivative reads `w`), while forward mode stays the meaning's; a
-    pullback's saved values or dropped outputs without a pullback of its own are refused (row 15786)."""
+    """A launch stating its own reverse takes it, reading its forward's saved value, while forward mode stays the
+    meaning's; saved values or dropped outputs without a pullback are refused (row 15786)."""
     from dew.nn.derivatives import Realization, Statement, bind
 
     def forward(x, w):
@@ -588,10 +540,8 @@ def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place(
 
 
 def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
-    """A launch bound with `Realization.live_forward` (its levels not nested, as `linear_tangent` takes
-    it): its forward is told the leaves a derivative reaches (`live`), a weight the gradient holds still
-    absent, its gradient its pullback's, and undifferentiated it runs its realization's value; a launch's
-    policy on a realization that is no launch, and a live forward nested, are refused."""
+    """A launch with `Realization.live_forward` is told the leaves a derivative reaches; its policy on no launch
+    and nested are refused."""
     from dew.nn.derivatives import Realization, Statement, bind
 
     told = []
@@ -634,8 +584,7 @@ def _gathered_twice(tokens, matrix):
 
 
 def _tokens_cotangent(meaning, tokens, matrix):
-    """The cotangent of `tokens` under `meaning(tokens, matrix)`, two routes' rows of 4 at output cotangents
-    256 and -255.5: their sum 0.5 bf16 holds, where -255.5 rounded to bf16 first (-256) sums 0."""
+    """The cotangent of `tokens` under `meaning`, two routes' rows at output cotangents 256 and -255.5."""
     cotangent = jnp.zeros((2, 4), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
     return jax.vjp(lambda tokens: meaning(tokens, matrix), tokens)[1](cotangent)[0]
 
@@ -646,40 +595,33 @@ def _second_order(meaning, tokens, matrix):
                                    (matrix,))[1])()
 
 
-@pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
-def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
-    """A launch bound by its meaning (`_launch`) whose meaning reads one bf16 token's row by two routes (a
-    gather) into an fp32 product: the token's cotangent the routes' cotangents 256 and -255.5 summed in
-    float32 and rounded once, 0.5, as a kernel's pullback sums its routes, where the routes' cotangents
-    each rounded to bf16 first (-255.5 to -256) summed 0 (a launch's wide pullback,
-    `widening.wide_pullback`)."""
+def _projected(tokens, matrix):
+    from dew.nn.kernels import xla_products
 
-    matrix = jnp.eye(4, dtype=jnp.bfloat16)
-    staged = jax.jit if jitted else (lambda function: function)
-    pulled = staged(lambda tokens: _tokens_cotangent(bound_launch(_gathered_twice), tokens, matrix))(
-        jnp.ones((1, 4), jnp.bfloat16))
-    assert pulled.dtype == jnp.bfloat16
-    assert float(pulled[0, 0]) == 0.5
+    return xla_products.portable_projection(tokens[jnp.asarray([0, 0])], matrix, jnp.asarray([2], jnp.int32),
+                                            jnp.bfloat16, None, jnp.float32)
 
 
-def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_rest_typed():
-    """Forward over reverse through a launch bound by its meaning (`_launch`): the
-    tangent of a bf16 token's cotangent along its matrix, the token's row read by two routes whose
-    cotangents are 256 and -255.5, sums those routes in float32 and rounds once, 0.5, as the launch's first
-    order does (`derivatives.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
-    `widening.wide_pullback`, row 13588), where each rounded to bf16 first summed 0. A launch whose routes
-    meet nowhere (one row each, no gather) has the second order JAX's own, bit for bit."""
+@pytest.mark.parametrize("routes", ["a gather", "a declared tangent's rule"])
+def test_a_launchs_routes_sum_their_cotangents_wide_at_every_order(routes):
+    """A token read by two routes, gathered or into the portable grouped projection through its declared
+    rule's span, sums its cotangents 256 and -255.5 in float32 and rounds once to 0.5, eager, jitted and
+    forward over reverse, where rounding each to bf16 first summed 0 (rows 15786, 13588); routes that meet
+    nowhere give JAX's own second order, bit for bit."""
+    meaning, matrix = ((_gathered_twice, jnp.eye(4, dtype=jnp.bfloat16)) if routes == "a gather"
+                       else (_projected, jnp.eye(4, dtype=jnp.bfloat16)[None]))
+    launched, tokens = bound_launch(meaning), jnp.ones((1, 4), jnp.bfloat16)
+    found = [_tokens_cotangent(launched, tokens, matrix),
+             jax.jit(functools.partial(_tokens_cotangent, launched))(tokens, matrix),
+             _second_order(launched, tokens, matrix)]
+    assert [(value.dtype, float(value[0, 0])) for value in found] == [(jnp.bfloat16, 0.5)] * 3, found
+    if routes == "a gather":
+        def apart(tokens, matrix):
+            return jnp.dot(tokens.astype(jnp.float32), matrix.astype(jnp.float32))
 
-    def apart(tokens, matrix):
-        return jnp.dot(tokens.astype(jnp.float32), matrix.astype(jnp.float32))
-
-    matrix = jnp.eye(4, dtype=jnp.bfloat16)
-    found = _second_order(bound_launch(_gathered_twice), jnp.ones((1, 4), jnp.bfloat16), matrix)
-    assert found.dtype == jnp.bfloat16
-    assert float(found[0, 0]) == 0.5, found
-    rows = jnp.asarray([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(_second_order(bound_launch(apart), rows, matrix)),
-                                  np.asarray(_second_order(apart, rows, matrix)))
+        rows = jnp.asarray([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], jnp.bfloat16)
+        np.testing.assert_array_equal(np.asarray(_second_order(bound_launch(apart), rows, matrix)),
+                                      np.asarray(_second_order(apart, rows, matrix)))
 
 
 def _unread_outputs_launch(case: str):
@@ -708,52 +650,21 @@ def _unread_outputs_launch(case: str):
 
 UNREAD_OUTPUTS = ("a structural None", "a second output", "an unreached output, wide",
                   "an unreached output, typed")
-"""Launches whose loss reads one output, with a structural None or a second
-output beside the value, its pullback reading one cotangent an array output (`widening.wide_pullback`, row
-15871: a structural None read as a leaf gave one output two); and one whose own pullback takes an output
-no reverse pass reached as None (`zero_cotangents`), a structural None beside two outputs, its higher
-order's pullback summing its routes wide (`wide_orders`) or JAX's own."""
+"""Launches whose loss reads one output beside a structural None or a second output (row 15871), and one whose
+own pullback takes an unreached output as None, its higher order summing its routes wide or JAX's own."""
 
 
 @pytest.mark.parametrize("case", UNREAD_OUTPUTS)
 def test_a_launchs_second_order_reads_the_cotangents_of_its_outputs_alone(case):
-    """Forward over reverse through a launch whose loss reads its first output alone (`UNREAD_OUTPUTS`): the
-    gradient's tangent is the value's own (`2 dx` of `x^2`), an unreached output's cotangent zeros of its
-    type, a structural None none."""
+    """Forward over reverse through a launch whose loss reads its first output alone gives `2 dx`."""
     launch = _unread_outputs_launch(case)
     x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
     _, second = jax.jvp(jax.grad(lambda x: jnp.sum(launch(x)[0])), (x,), (dx,))
     np.testing.assert_array_equal(np.asarray(second), np.asarray(2 * dx))
 
 
-def test_a_launchs_routes_sum_wide_through_a_declared_tangents_rule():
-    """A launch whose meaning reads one bf16 token's row by two routes into the portable grouped projection
-    (`xla_products.portable_projection`, a declared tangent whose rule, a marked span, rounds each route's
-    cotangent to the row's bf16): its first order and its second along the matrix sum the routes' 256 and
-    -255.5 in float32 and round once, 0.5, the wide pullback entering the rule's span
-    (`widening.WIDENED_CALLS`), where the span bound typed rounded -255.5 to -256 first and summed 0 (rows
-    15786, 13588)."""
-    from dew.nn.kernels import xla_products
-
-    def projected(tokens, matrix):
-        rows = tokens[jnp.asarray([0, 0])]
-        return xla_products.portable_projection(rows, matrix, jnp.asarray([2], jnp.int32), jnp.bfloat16,
-                                                None, jnp.float32)
-
-    tokens, matrix = jnp.ones((1, 4), jnp.bfloat16), jnp.eye(4, dtype=jnp.bfloat16)[None]
-    launched = bound_launch(projected)
-    first = jax.jit(functools.partial(_tokens_cotangent, launched))(tokens, matrix)
-    second = _second_order(launched, tokens, matrix)
-    assert (first.dtype, second.dtype) == (jnp.bfloat16, jnp.bfloat16)
-    assert (float(first[0, 0]), float(second[0, 0])) == (0.5, 0.5), (first, second)
-
-
 def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():
-    """A launch whose meaning takes overlapping maximum windows (width 2, stride 1) over bf16 `[1, 2, 1]` into
-    float32, both windows selecting the middle input: its cotangent the windows' 256 and -255.5 summed in
-    float32 and rounded once, 0.5 (JAX's reverse of a windowed maximum, `select_and_scatter_add`, among the
-    sums `widening.SUMS`), where each rounded to bf16 first summed 0; its selection compares the operand's
-    exact upcast, choosing as it did (row 15786)."""
+    """Overlapping maximum windows selecting one input sum their cotangents wide to 0.5 (row 15786)."""
 
     def windows(x):
         return jax.lax.reduce_window(x, -jnp.inf, jax.lax.max, (2,), (1,), "VALID").astype(jnp.float32)
@@ -765,10 +676,7 @@ def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():
 
 
 def test_a_launchs_widened_checkpoint_replays_the_custom_derivative_its_recomputation_reads():
-    """A launch whose meaning checkpoints a body reading `x` twice (a sum of routes in its reverse) through a
-    custom derivative (`jax.nn.relu`'s): its widened checkpoint replays the recomputation's staged custom
-    call as JAX binds one (`get_bind_params`, `programs.bound`), so its gradient is JAX's own, under
-    `jax.jit` (row 15786)."""
+    """A widened checkpoint replays its recomputation's custom derivative; its gradient is JAX's (row 15786)."""
     from contract_support import normal_drawn
 
     def meaning(x, w):
@@ -785,10 +693,7 @@ def test_a_launchs_widened_checkpoint_replays_the_custom_derivative_its_recomput
 
 
 def test_a_launchs_widened_branch_keeps_its_platforms_arms_unlowered():
-    """A launch whose meaning chooses its arm by platform (`jax.lax.platform_dependent`), its CUDA arm reading
-    a primitive no CPU lowers and each arm reading `x` twice (a sum of routes in its reverse): its widened
-    `cond` is bound again with its branches' platforms (`programs._widened_cond`), so its gradient on a CPU
-    lowers the CPU arm alone and is that arm's (row 15786)."""
+    """A widened platform choice keeps its arms' platforms: its gradient on a CPU lowers the CPU arm alone."""
     from jax.extend import core as jcore
     from jax.interpreters import ad, mlir
 
@@ -808,11 +713,8 @@ def test_a_launchs_widened_branch_keeps_its_platforms_arms_unlowered():
 
 @pytest.mark.mesh(devices=2)
 def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
-    """A launch in a checked `shard_map` whose parameter, held whole, meets a split operand (`x w`: its
-    reverse sums the shards' routes across devices) and is read locally too (`2 w`), both in bf16: the two
-    routes meet in a local sum the wide pullback widens, while the collective stays a typed boundary
-    (`widening.COLLECTIVES`): every collective of the gradient's program communicates bf16, never the
-    float32 a widened route would carry (row 15786)."""
+    """In a checked `shard_map`, a local route is widened while every collective of the gradient communicates
+    bf16 (row 15786)."""
     from jax.core import ShapedArray
     from jax.sharding import AxisType, PartitionSpec
     from reference_error import equations
@@ -840,12 +742,8 @@ def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
 
 @pytest.mark.mesh(devices=2)
 def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_reads_it():
-    """A launch of `x w` bound by its meaning, its rows split over a data axis as fully sharded data
-    parallelism splits them and its weight split over it as its layout places it, stating that placement
-    (`Realization.placed`): the weight's gradient, a sum over the split rows, is constrained to that
-    placement before the gradients' formation tie reads it (row 15877; the compiled step a projection's
-    caller gates, `test_projection_shards`); unplaced, no constraint meets the tie. A placement of another
-    count of parameter leaves is refused."""
+    """A placed weight's gradient is constrained to its placement before the gradients' formation reads it
+    (row 15877); a placement of another leaf count is refused."""
     from jax.extend import core as jcore
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -889,9 +787,7 @@ def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_
 
 @pytest.mark.mesh(devices=2)
 def test_a_launchs_widened_jit_keeps_its_shardings():
-    """A launch whose meaning holds a jit placing its result replicated over a split operand, reading it twice
-    (a sum of routes in its reverse): its widened jit is bound again with its own shardings
-    (`programs._widened_call`), so its gradient is placed as JAX's own and holds its values (row 15786)."""
+    """A widened jit is bound again with its own shardings, its gradient placed as JAX's (row 15786)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
@@ -914,16 +810,9 @@ def test_a_launchs_widened_jit_keeps_its_shardings():
 @pytest.mark.parametrize("inner", ["inline", "jit"])
 @pytest.mark.parametrize("staging", ["jax.jit", "dew.jit"])
 def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(staging, inner):
-    """A gated MLP launched by its meaning (`_launch`), which rounds its hidden value and
-    its output to bf16, its pullback wide (`widening.wide_pullback`), its gradients traced by JAX's jit and
-    by Dew's: each product of its backward whose operands are bf16 values or their exact upcasts (the
-    pre-activations and the output recomputed, the hidden value's cotangent, the down projection's weight
-    gradient) reads bf16 inputs and sums in float32 as the derivative is derived (`widening.narrowed`, row
-    15786), where it read the upcast float32 values; the gate's and up's weight gradients and the input's
-    cotangent read SwiGLU's float32 cotangent (no upcast's) as it is, summed in float32. Each product is
-    told by its operands' shapes, each pair one product's. Each product its own `jax.jit` (`inner`), which the
-    widening keeps a jit, is narrowed within it alike (row 15862). Its value and gradients hold check 1
-    against float64."""
+    """A gated MLP launched by its meaning, under JAX's jit and Dew's: each backward product whose operands are
+    bf16 values or their exact upcasts reads bf16 and sums in float32 (row 15786); the products reading
+    SwiGLU's float32 cotangent read it as it is."""
     from contract_support import normal_drawn
     from reference_error import equations, with_gradients
 
@@ -983,12 +872,8 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
 
 
 def test_a_launchs_derivatives_read_its_meanings_own_roundings():
-    """nGPT's hidden activations (`ngpt.normed_hidden`, a launch of its meaning,
-    `derivatives.bind`'s launch arm), whose meaning rounds each gained gate to the gate's float16: a gate of 1
-    by a gain of 2^-26 is 0 there, so the up projection's direction moves nothing it multiplies. Forward mode
-    and the wide pullback read the meaning as typed (`widening.wide_pullback`): the frozen features' tangent
-    and the up projection's cotangent there are 0, where a meaning retraced over float32 operands kept 2^-26
-    and moved both (row 15786). The live features' tangent moves."""
+    """nGPT's hidden activations read their meaning's float16 roundings forward and in the wide pullback: a gate
+    of 1 by a gain of 2^-26 moves nothing (row 15786)."""
     from dew.nn import ngpt
 
     frozen, width = 4, 8
@@ -1012,10 +897,7 @@ def test_a_launchs_derivatives_read_its_meanings_own_roundings():
 
 @pytest.mark.mesh(devices=2)
 def test_a_placed_upcast_a_product_reads_narrow_keeps_its_placement():
-    """A product of a bf16 matrix and a bf16 operand whose upcast also places it (its rows split over two
-    devices, gathered whole as float32), narrowed (`widening.narrowed`): the product reads the placed upcast
-    rounded back where it lies, never its row-split source, so its result is placed as the program places it
-    (whole) and holds its values (row 15786)."""
+    """A narrowed product reads its placed upcast rounded back where it lies, placed as written (row 15786)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn import widening
@@ -1037,10 +919,8 @@ def test_a_placed_upcast_a_product_reads_narrow_keeps_its_placement():
 
 
 def test_narrowing_reaches_the_bodies_the_widening_keeps_and_leaves_a_kernels_and_a_rules_as_written():
-    """A product of two bf16 values' upcasts within a jit, a checkpoint and a marked span reads them in bf16
-    once narrowed (`widening.narrowed_products`, by each body's own binders: row 15862), its sum float32;
-    within a Pallas kernel, whose body XLA never sees, and a custom rule's primal, whose rule is its own, it
-    reads the float32 upcasts as written."""
+    """Narrowing reaches products in a jit, a checkpoint and a marked span (row 15862), and leaves a Pallas
+    kernel's body and a custom rule's primal as written."""
     from jax.core import ShapedArray
     from jax.experimental import pallas as pl
     from jax.extend import core as jcore
@@ -1084,10 +964,7 @@ def test_narrowing_reaches_the_bodies_the_widening_keeps_and_leaves_a_kernels_an
 
 
 def test_a_products_narrowing_rounds_back_in_the_products_own_context():
-    """An exact upcast made in a caller's name scope and read by a product within a jit, in the product's
-    own: the narrowing rounds the binder back beside the product (`widening.narrowed_products`, row 15862),
-    the product reading bf16, and the cast takes the product's equation context and source, never the
-    caller's upcast's."""
+    """The narrowing rounds back beside the product, in its own equation context (row 15862)."""
     from jax.core import ShapedArray
     from jax.extend import core as jcore
 
@@ -1116,12 +993,8 @@ def test_a_products_narrowing_rounds_back_in_the_products_own_context():
 
 
 def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
-    """A launch whose meaning marks its product of a token's row read by two routes as a protected span
-    naming its operation (`Protected.computes`), which JAX differentiates as a call: the wide pullback enters
-    the span's transpose, so the routes' 256 and -255.5 sum to 0.5 where the span bound typed rounded
-    -255.5 to -256, and binds it with its classification alone (`derivative_kinds.undeclared`): its body's
-    cotangent is float32 where the operation it named returned bf16 rows, so it names none. The forward's
-    span, recomputed typed, keeps its name (row 13588)."""
+    """A protected span's transpose takes the wide pullback and is bound with its classification alone, its
+    forward's span keeping its name (row 13588)."""
     from jax.core import ShapedArray
 
     from dew.nn import programs

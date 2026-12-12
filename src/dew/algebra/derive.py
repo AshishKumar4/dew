@@ -790,11 +790,8 @@ def _role(reduction: Term) -> str:
 
 def _traced(declaration: Reduction, names: tuple[str, ...], shapes: Mapping, context: tuple,
             traces: collections.OrderedDict) -> tuple:
-    """`declaration` traced at one tile's `shapes` (a model's intercepted quantized products not among it: a
-    declaration is the algebra's statement), and its region (`terms.region`). The trace is held for the
-    declaration by its operands' shapes and dtypes and the derivation's `context` (its caller's), with the
-    facts it read (`_cache.holding`): a tile a certification or a size class reads again is traced once. Its
-    region is made afresh each time, a derivation appending to its tables."""
+    """Keep the trace and its typed terms together. Extraction and record binding append
+    to the three output tables, so each use starts with fresh copies of just those tables."""
     ranges = declaration.indexed_ranges
 
     def traced():
@@ -803,11 +800,13 @@ def _traced(declaration: Reduction, names: tuple[str, ...], shapes: Mapping, con
 
         avals = [jax.ShapeDtypeStruct(*shapes[name]) for name in names]
         with jax.disable_jit():
-            return jax.make_jaxpr(unintercepted(inlined(named, ranges=ranges)))(*avals)
+            closed = jax.make_jaxpr(unintercepted(inlined(named, ranges=ranges)))(*avals)
+        return closed, terms.region(closed, ranges)
 
     operands = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
-    closed = _cache.holding(traces, (operands, context), traced, FORMS_HELD)
-    return closed, terms.region(closed, ranges)
+    closed, region = _cache.holding(traces, (operands, context), traced, FORMS_HELD)
+    return closed, dataclasses.replace(region, params=list(region.params), literals=list(region.literals),
+                                       shapes=list(region.shapes))
 
 
 def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
@@ -936,16 +935,11 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
         if is_along and term is not None and not _holds(graph, local(ref(term))):
             raise Refused("an output along the walked axis reads a walked reduction: no tile holds it")
     def derivation_roots(sub: Callable[[Term], Term]) -> list[Term]:
-        return ([sub(reduction).stepped() for reduction in reductions]
-                + [moment_anchor(sub(term)).stepped() for term in anchors]
-                + [moment_hi(sub(term)).stepped() for term in scales]
-                + [moment_scale(sub(term)).stepped() for term in scales]
-                + [sub(reduction).merged() for reduction in reductions]
-                + [moment_anchor(sub(term)).merged() for term in anchors]
-                + [moment_hi(sub(term)).merged() for term in scales]
-                + [moment_scale(sub(term)).merged() for term in scales]
-                + [sub(term).finished() for term, is_along in zip(outputs, along, strict=True)
-                   if term is not None and not is_along])
+        states = [*map(sub, reductions), *(moment_anchor(sub(term)) for term in anchors),
+                  *(moment_hi(sub(term)) for term in scales), *(moment_scale(sub(term)) for term in scales)]
+        return [*(state.stepped() for state in states), *(state.merged() for state in states),
+                *(sub(term).finished() for term, is_along in zip(outputs, along, strict=True)
+                  if term is not None and not is_along)]
 
     roots = derivation_roots(ref)
     declared_roots = [ref(root) for root in region.roots()]
@@ -1344,8 +1338,8 @@ def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
     to a derivation of its own there (`_held`: stored where the oracle held one, else derived afresh): the
     tables it appends are the ones the class's bound (each fact it states of these sizes the one the class's
     canonical sizes stated, mapped); `Diverged` otherwise."""
-    # The class binding appended to this tile's region. Rebuild its tables from the original trace.
-    own = dataclasses.replace(tile, region=terms.region(tile.closed, tile.declaration.indexed_ranges))
+    _, original = _traced(tile.declaration, tile.names, tile.shapes, tile.context, tile.traces)
+    own = dataclasses.replace(tile, region=original)
     made, fresh = _held(own, admitted)
     if fresh is None:
         try:
@@ -1379,31 +1373,20 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
 
     anchored_keys = {terms.key(term) for term in anchors}
     facts: list = []
-    sides = (i64(0), i64(1))
-    for index, reduction in enumerate(reductions):
-        handle = ref(reduction)
-        slot_id = i64(index)
-        facts.append(set_(slot(handle)).to(slot_id))
-        if _holds(graph, local_of(handle)) and terms.key(reduction) not in anchored_keys:
-            facts.append(plain_local(handle))
-        region.params.append((jax.lax.convert_element_type_p, {
-            "new_dtype": region.dtypes[terms.key(reduction)], "weak_type": False, "sharding": None}))
-        facts.append(set_(retype(slot_id)).to(i64(len(region.params) - 1)))
-        extent = Vec[i64](*(i64(size) for size in region.shape(reduction)))
-        facts.extend(set_(rules.shape(Term.state(slot_id, side))).to(extent) for side in sides)
-    for offset, term in enumerate(anchors):
-        a_index = i64(len(reductions) + offset)
-        facts.append(set_(anchor_slot(ref(term))).to(a_index))
-        extent = Vec[i64](*(i64(size) for size in region.shape(term)))
-        facts.extend(set_(rules.shape(Term.state(a_index, side))).to(extent) for side in sides)
-    for offset, term in enumerate(scales):
-        h_index = i64(len(reductions) + len(anchors) + offset)
-        s_index = i64(len(reductions) + len(anchors) + offset + len(scales))
-        handle = ref(term)
-        facts.extend((set_(hi_slot(handle)).to(h_index), set_(scale_slot(handle)).to(s_index)))
-        extent = Vec[i64](*(i64(size) for size in region.shape(term)))
-        facts.extend(set_(rules.shape(Term.state(slot_index, side))).to(extent)
-                     for slot_index in (h_index, s_index) for side in sides)
+    sides = (_bind.int_lit(0), _bind.int_lit(1))
+    slots = ((assigned, term) for assigned, group in (
+        (slot, reductions), (anchor_slot, anchors), (hi_slot, scales), (scale_slot, scales)) for term in group)
+    for index, (assigned, term) in enumerate(slots):
+        handle, place = ref(term), _bind.int_lit(index)
+        facts.append(set_(assigned(handle)).to(place))
+        if assigned is slot:
+            if _holds(graph, local_of(handle)) and terms.key(term) not in anchored_keys:
+                facts.append(plain_local(handle))
+            region.params.append((jax.lax.convert_element_type_p, {
+                "new_dtype": region.dtypes[terms.key(term)], "weak_type": False, "sharding": None}))
+            facts.append(set_(retype(place)).to(_bind.int_lit(len(region.params) - 1)))
+        extent = _bind.shape_vec(region.shape(term))
+        facts.extend(set_(rules.shape(Term.state(place, side))).to(extent) for side in sides)
     facts.extend(_lift_facts(graph, region, reductions, bound))
     if facts:
         graph.register(*facts)
@@ -1419,6 +1402,7 @@ def _param_move_facts(region: terms.Region) -> list:
     indices alone (`_bind.fact`)."""
     fact = _bind.fact
     facts = []
+    layouts = region.layouts
     for index, (primitive, params) in enumerate(region.params):
         declared = terms.OPERATIONS.get(primitive)
         kind = None if declared is None else declared.kind
@@ -1431,14 +1415,14 @@ def _param_move_facts(region: terms.Region) -> list:
             permutation = list(params["permutation"])
             facts.extend(fact(lays, index, axis, permutation.index(axis)) for axis in range(len(permutation)))
         elif primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-            facts.extend(fact(lays, index, axis, to) for axis, to in _moved(primitive, params, region, index))
+            facts.extend(fact(lays, index, axis, to) for axis, to in _moved(primitive, params, layouts[index]))
         elif kind == "reduction":
             reduced = {int(axis) for axis in params["axes"]}
             facts.extend(fact(reduces, index, axis, axis - sum(r < axis for r in reduced))
-                         for axis in range(_rank_before(region, index, reduced)) if axis not in reduced)
+                         for axis in range(layouts[index][0]) if axis not in reduced)
         elif kind == "product":
             (left_contracted, right_contracted), (left_batch, right_batch) = params["dimension_numbers"]
-            left_rank, right_rank = _dot_ranks(region, index)
+            left_rank, right_rank = layouts[index]
             left_free = [axis for axis in range(left_rank) if axis not in left_contracted and
                          axis not in left_batch]
             right_free = [axis for axis in range(right_rank) if axis not in right_contracted and
@@ -1521,39 +1505,18 @@ def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
     return facts
 
 
-def _moved(primitive, params, region: terms.Region, index: int) -> list[tuple[int, int]]:
-    """A squeeze's or a reshape's moves of its operand's axes, where each axis of extent
-    other than one keeps its order: each such axis's place before and after."""
-    before, after = _operand_and_result_shapes(region, index)
-    if before is None or after is None:
+def _moved(primitive, params, before: tuple) -> list[tuple[int, int]]:
+    """The surviving axes of a squeeze or a reshape that only moves unit axes."""
+    if primitive is jax.lax.squeeze_p:
+        kept = [axis for axis in range(len(before)) if axis not in params["dimensions"]]
+        return list(zip(kept, range(len(kept)), strict=True))
+    after = params["new_sizes"]
+    order = params["dimensions"] if params.get("dimensions") is not None else range(len(before))
+    source = [axis for axis in order if before[axis] != 1]
+    target = [axis for axis, size in enumerate(after) if size != 1]
+    if [before[axis] for axis in source] != [after[axis] for axis in target]:
         return []
-    kept_before = [axis for axis, extent in enumerate(before) if extent != 1]
-    kept_after = [axis for axis, extent in enumerate(after) if extent != 1]
-    if [before[axis] for axis in kept_before] != [after[axis] for axis in kept_after]:
-        return []
-    return list(zip(kept_before, kept_after, strict=True))
-
-
-def _operand_and_result_shapes(region: terms.Region, index: int):
-    """The shapes of the operand and the result of a single-operand term of parameters `index`."""
-    for term, extent in region.shapes:
-        args = terms.args_of(term, Term.shaped) or terms.args_of(term, Term.reduce)
-        if args is not None and terms.integer(args[-1]) == index:
-            return region.extents.get(terms.key(args[0])), extent
-    return None, None
-
-
-def _rank_before(region: terms.Region, index: int, reduced: set[int]) -> int:
-    before, after = _operand_and_result_shapes(region, index)
-    return len(before) if before is not None else (len(after) + len(reduced) if after is not None else 0)
-
-
-def _dot_ranks(region: terms.Region, index: int) -> tuple[int, int]:
-    for term, _ in region.shapes:
-        args = terms.args_of(term, Term.dot)
-        if args is not None and terms.integer(args[-1]) == index:
-            return len(region.shape(args[0])), len(region.shape(args[1]))
-    return 0, 0
+    return list(zip(source, target, strict=True))
 
 
 def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Schedule,

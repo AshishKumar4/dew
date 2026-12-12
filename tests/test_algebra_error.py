@@ -56,10 +56,8 @@ def gate(function, draw, seeds: int = 8):
 
 
 def test_the_accurate_policy_takes_the_log_sum_exp_fold_whose_error_its_written_form_misses():
-    """Under `--precision accurate` the softmax through its saved log-sum-exp takes `exp(s - m) / t`, which
-    never rounds the logarithm of the total into a logit-sized value: no logarithm left, as exact as the form
-    as written and the form as written not as exact as it; under default numerics the cheapest candidate the
-    gate admits against the form as written is taken."""
+    """Under the accurate policy the softmax through its log-sum-exp takes `exp(s - m) / t`, no logarithm left;
+    under default numerics the cheapest admitted candidate."""
     admits = gate(softmax_with_lse, logits)
     accurate = choose(softmax_with_lse, OPERANDS * 3, accurate=True, saturation=algebra.SATURATION,
                       admits=admits)
@@ -75,9 +73,8 @@ def test_the_accurate_policy_takes_the_log_sum_exp_fold_whose_error_its_written_
 @pytest.mark.parametrize("function", [lambda x: jnp.log(1.0 + x), lambda x: jnp.exp(x) - 1.0],
                          ids=["log of one plus", "exp minus one"])
 def test_a_small_values_digits_are_kept_by_its_stable_form(function, target):
-    """`log(1 + x)` and `exp(x) - 1` of a millionth lose most of its digits; the accurate policy takes a form
-    the one as written is not as exact as (the gate's, check 1), priced here or for a TPU, whose vector
-    units' rate no fact states: the stable proposal's risk is seconds of its own."""
+    """`log(1 + x)` and `exp(x) - 1` of a millionth take their stable forms under the accurate policy, priced
+    here or for a TPU."""
     admits = gate(function, small)
     with algebra.passes(target=target):
         choice = choose(function, OPERANDS, accurate=True, saturation=algebra.SATURATION, admits=admits)
@@ -85,9 +82,7 @@ def test_a_small_values_digits_are_kept_by_its_stable_form(function, target):
 
 
 def test_a_form_an_equation_outside_the_language_reads_is_the_one_its_candidate_computes():
-    """`log(1 + x)` read by a strided slice (an equation outside the language, `terms.Region.opaque`): the
-    accurate policy prices the slice's input in a stable form and its candidate computes it, keeping a
-    millionth's digits (the form as written is not as exact as it, check 1)."""
+    """`log(1 + x)` read by a strided slice is priced and computed in its stable form."""
     def sliced(x):
         return jnp.log(1.0 + x)[:, ::2]
 

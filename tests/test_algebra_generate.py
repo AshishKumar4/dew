@@ -41,9 +41,7 @@ def on_its_platform():
 
 
 def test_the_written_modules_are_what_generation_writes(on_its_platform):
-    """Every generated module is what generation writes with no product precision configured (`--check`,
-    the texts a process kept for the same inputs, `generate._kept`, held as regenerated ones: one that
-    differs refused): a changed rule, declaration or chooser lands as a reviewed diff of generated code."""
+    """Every generated module is what generation writes (`--check`), so a changed rule lands as reviewed code."""
     with jax.default_matmul_precision(None):
         made = generate.generate(check=True)
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
@@ -54,10 +52,7 @@ def test_the_written_modules_are_what_generation_writes(on_its_platform):
 
 
 def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
-    """A candidate as an FTZ target computes it, compiled as the range check runs it (`generate._flushing`
-    under the compile point, the pass off): fp32's least normal halved is subnormal, flushed to zero, so
-    doubled it stays zero, never the least normal again as a compiler fusing the halving into the doubling
-    would leave it."""
+    """A compiled FTZ replay flushes fp32's least normal halved to zero before the doubling reads it."""
     from dew import algebra
     from dew.nn.kernels import options
 
@@ -68,11 +63,8 @@ def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
 
 
 def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects():
-    """Component sharing (`_component_sharing.shared`) factors one helper of two forms whose operations are
-    the same: one whose float literals are written over the dtype of the value it selects (`printed.DtypeOf`
-    of that operand) and one over another operand. A literal's dtype anchor is a slot of its own, joined
-    with another only where every copy fills them alike (row 15684: a second helper repeated a positive
-    mask's whole body where its anchor was its selected value)."""
+    """Component sharing joins a literal's dtype anchor with another slot only where every copy fills them alike
+    (row 15684)."""
     from dew.algebra import _component_sharing, printed
 
     def masked(gate, value):
@@ -113,12 +105,8 @@ def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects
 
 
 def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_written():
-    """The range gate (`generate.in_range`) refuses a derived tangent whose second order overflows as
-    written though its float64 truth is finite: `a * da + barrier(b * db)` at zero primals and directions
-    `[2^64, 2^64]` and `[2^63, -2^64]` (its second direction each rolled along its row) has the second-order
-    term `2^64 * 2^64 - 2^127`, whose product overflows float32 before its sum. A multiply-add contracting
-    the two rounds once to the finite `2^127`; the gate compiles the second order as op-by-op execution
-    rounds it (`_as_written`), so it refuses the tangent as that execution did."""
+    """The range gate refuses a tangent whose second order overflows op by op (`2^64 * 2^64 - 2^127`) though a
+    multiply-add would round it finite."""
     big = 2.0 ** 64
 
     def tangent(a, b, da, db, value):
@@ -138,9 +126,7 @@ def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_writte
 
 @pytest.mark.parametrize(("name", "policy"), FORMS, ids=[f"{name}-{policy}" for name, policy in FORMS])
 def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
-    """Each generated form at each of its declaration's cases is on par with the declaration as written
-    against its float64 truth (check 1), on the declaration's own draws and each adversarial family it states
-    (`Cases.judged`), each judged apart, as its admission judged it."""
+    """Each generated form holds check 1 against its declaration on its own draws and each adversarial family."""
     form = generate.DECLARATIONS[name]
     if isinstance(form, generate.TangentForm):
         _assert_tangent_on_par(name, form, policy)
@@ -157,11 +143,8 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
 
 
 def _assert_tangent_on_par(name: str, form: generate.TangentForm, policy: str) -> None:
-    """A derived tangent's (`name`, its declaration's qualified name) generated form, run through its binder
-    (`tangents.tangent`) at its declaration's extents with its rows doubled, beside its transpose, on par with
-    its reference against the float64 truth (check 1): JAX's derivative of its meaning, or the site's former
-    arithmetic where the declaration states it (`TangentForm.baseline`), on the declaration's draws and each
-    of its families, as its admission judged it."""
+    """A derived tangent's generated form through its binder, rows doubled, beside its transpose, holds check 1
+    against JAX's derivative of its meaning or the site's former arithmetic, on each of its families."""
     for case in form.cases.operands:
         wide = any(jnp.dtype(primal.dtype) == jnp.float64 for primal in case)
         # A float64 case typed, and held, with 64-bit values on, as its generation chose it.

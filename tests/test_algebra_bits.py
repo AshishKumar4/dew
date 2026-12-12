@@ -42,17 +42,12 @@ FORMS = {
     "encode-e2m1": lambda: bits.encode_form(bits.E2M1),
     "e4m3-scale": lambda: bits.E4M3_SCALE_FORM,
 }
-"""Forms whose steps together take every instruction a form's PTX writes (`BitForm.ptx_registers`): a
-rotation, left and right shifts on either pipe, and a mask of one value and of two values' XOR; and an
-encode's (every instruction that is not linear: logic of any table, three-way adds, minima, compares,
-selects and shifts by a value)."""
+"""Forms whose steps take every instruction a form's PTX writes, an encode's among them."""
 
 
 @pytest.mark.parametrize("name", FORMS)
 def test_a_forms_traced_decode_is_its_decode(name):
-    """A form traced in JAX's integer operations (`BitForm.traced`, a kernel's portable path and its
-    interpreter's) gives every register of every drawn stored word as the form's own decode does, under a
-    jit."""
+    """A form traced in JAX's integer operations decodes every register of every drawn word as its own decode."""
     form = FORMS[name]()
     words = np.random.default_rng(3733).integers(0, 1 << 32, size=4096, dtype=np.uint64)
     traced = ahead_arm(jax.jit(form.traced), f"{name}'s traced decode")(words.astype(np.uint32))
@@ -65,9 +60,8 @@ DECODED = (64, 16)
 
 
 def _inlined(form: bits.BitForm, generation: str):
-    """A Mosaic GPU kernel decoding `DECODED` stored words (uint32) through the form's PTX, every register in
-    one inline block (`inline_forms.registers`, `BitForm.ptx_registers`), in `generation`'s family's register
-    layout, as a packed GEMM's mainloop inlines it."""
+    """A Mosaic GPU kernel decoding `DECODED` words through the form's PTX in one inline block, in
+    `generation`'s family's register layout."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn.kernels.templates import bundles, inline_forms
@@ -86,13 +80,8 @@ def _inlined(form: bits.BitForm, generation: str):
 @pytest.mark.parametrize("name", FORMS)
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_forms_ptx_compiles_for_the_gpu(generation, name):
-    """A form's PTX inlined in a Mosaic GPU kernel (`inline_forms.registers`, a compiled epilogue's packing,
-    `gemm.quantized.encode_tile`), lowered and compiled by XLA for a compile-only GPU of `generation`
-    (`tests/kernel_compile.py`): ptxas takes every instruction PTX writes for a form (`FORMS` take them all).
-    What a form computes on a GPU is held where a kernel consumes it, never a unit test on a GPU:
-    the NVFP4 form in the packed GEMM's mainloop, decoded by `traced` compiled (row 3733), through
-    tests/test_gpu_gemm.py's NVFP4 product cells (every order, sm80 and sm90) and its NVFP4 matrix (a
-    training step with the matrix decoded in the mainloop, check 1)."""
+    """A form's PTX inlined in a Mosaic GPU kernel compiles for a compile-only GPU of `generation`: ptxas takes
+    every instruction a form writes (`FORMS`). Its values are held where a kernel consumes it (row 3733)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import generation as generations
@@ -111,10 +100,8 @@ SLICES = 64
 
 
 def reference_codes(words: np.ndarray, minifloat: bits.Minifloat, dtype) -> np.ndarray:
-    """ml_dtypes' round-to-nearest-even cast of fp32 `words` (uint32 bits) saturated first to the largest
-    finite value (the satfinite cvt's semantics), as uint8 codes, a minifloat's one byte; a NaN the
-    minifloat's NaN code (whose payload ml_dtypes chooses otherwise: e5m2's quiet 0x7E) with its sign, e2m1's
-    its largest, set where the words are NaNs alone (a slice of finite words holds none)."""
+    """ml_dtypes' round-to-nearest-even cast of fp32 `words` saturated to the largest finite value, as uint8
+    codes, a NaN the minifloat's NaN code with its sign (e2m1's its largest)."""
     x = words.view(np.float32)
     largest = np.uint32(minifloat.largest_float32).view(np.float32)
     codes = np.clip(x, -largest, largest).astype(dtype).view(np.uint8)
@@ -127,9 +114,7 @@ def reference_codes(words: np.ndarray, minifloat: bits.Minifloat, dtype) -> np.n
 
 @functools.cache
 def _encodes(name: str):
-    """A slice of fp32 words (`SLICES`) through `name`'s encode and its instruction form as a kernel traces
-    them (`bits.encoded`, `BitForm.traced`), one compiled program: each word's code, whether the form
-    differs from the encode on any, and the first word it does on."""
+    """A slice of fp32 words through `name`'s encode and its instruction form in one compiled program."""
     minifloat, _ = MINIFLOATS[name]
     form = bits.encode_form(minifloat)
 
@@ -145,10 +130,8 @@ def _encodes(name: str):
 
 @pytest.mark.shards(units=192, per_task=96)
 def test_each_encode_is_the_reference_cast_on_every_fp32_word():
-    """Each of e4m3's, e5m2's and e2m1's encodes (`bits.encoded`) is ml_dtypes' round-to-nearest-even cast
-    saturated to its largest finite value on every one of the 2^32 fp32 words, a NaN as its NaN code, and its
-    instruction form (`bits.encode_form`) is the encode on every word: a proof by exhaustion (row 4050), of
-    the encode and the form as a kernel traces them, each slice of words one compiled program's."""
+    """e4m3's, e5m2's and e2m1's encodes and their instruction forms are the saturating reference cast on every
+    one of the 2^32 fp32 words: a proof by exhaustion (row 4050)."""
     cases = list(itertools.product(MINIFLOATS, range(SLICES)))
     assert len(cases) == 192, "the shards mark counts each slice of each encode"
 
@@ -175,9 +158,7 @@ def _spread_tile() -> np.ndarray:
 
 
 def _quantized_values() -> np.ndarray:
-    """An NVFP4 tile's values (each code times its block's scale and the tensor scale, rounded to fp32):
-    quotients on and beside e2m1's midpoints and e4m3's values, where an inexact division lands across (XLA's
-    took 186 of its 1024 scales a step and 2760 of its codes across a midpoint)."""
+    """An NVFP4 tile's values with quotients on and beside e2m1's midpoints and e4m3's values."""
     # Drawn on the host: a GPU tier part's prepare computes nothing on its compile-only GPU (row 8617).
     drawn = drawn_on_the_host(lambda seed: np.asarray(spread(seed, (256, 64), 16), np.float32), 0)
     words, scales, tensor = ahead_arm(jax.jit(bits.nvfp4_quantized), "an NVFP4 tile's values, quantized")(
@@ -189,12 +170,8 @@ def _quantized_values() -> np.ndarray:
 
 @pytest.mark.parametrize("tile", [_spread_tile, _quantized_values], ids=["spread", "quantized values"])
 def test_an_nvfp4_quantized_tile_takes_each_blocks_least_scale_and_decodes_to_its_rounding(tile):
-    """An fp32 tile quantized to NVFP4 (`bits.nvfp4_quantized`): its tensor scale its largest magnitude over
-    6 * 448, each block's scale the least e4m3 at or above the block's largest over it over 6 (at most
-    e4m3's largest), and its decode (`nvfp4_decoded`, times `NVFP4_OWED`) each value over the tensor scale
-    over its block's scale rounded to e2m1 times its block's scale, exactly, every quotient IEEE fp32
-    division's as NumPy divides (row 4050; row 5456: an NVFP4 tile's own values, whose quotients land on
-    the formats' boundaries, took codes and scales across them by XLA's inexact division)."""
+    """An NVFP4-quantized tile takes its tensor scale and each block's least e4m3 scale, and decodes to each
+    value's e2m1 rounding exactly, every quotient IEEE division's (rows 4050, 5456)."""
     x = tile()
 
     def quantized(x):

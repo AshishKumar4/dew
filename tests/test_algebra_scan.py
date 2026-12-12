@@ -43,9 +43,7 @@ def walk(forms, values, chunks: range, state, axes: dict, size: int = CHUNK):
 
 
 def gated_delta(h, q, k, v, g, beta, exponential=jnp.exp):
-    """The gated delta rule: the state decayed and its key's old value corrected toward the new one,
-    `h = exp(g) (h - beta k (k^T h)) + beta k v^T`, its decay `exponential(g)` (`jnp.exp2`: in base 2, fla's
-    gates)."""
+    """The gated delta rule `h = exp(g) (h - beta k (k^T h)) + beta k v^T`, its decay `exponential(g)`."""
     del q
     return exponential(g) * (h - beta * k[:, None] * (k @ h)[None, :]) + beta * k[:, None] * v[None, :]
 
@@ -73,9 +71,8 @@ def gated_draw(seed, *, key: int = KEY, value: int = VALUE):
 
 
 def gated_tokenwise(update_fn, reads: str = "after", readout_fn=gated_readout):
-    """A gated rule `update_fn` token by token, its outputs and final state, each token reading the state
-    (`readout_fn`) after its update or, `reads` "apart", after its decay before its own write (`Scan.reads`
-    at a group of one: `exp(g) h`, each key's row by its own decay where `g` is a key's)."""
+    """A gated rule token by token: outputs and final state, each token reading the state after its update or,
+    `reads` "apart", after its decay before its own write."""
     def run(q, k, v, g, beta):
         def one(h, token):
             decayed = jnp.reshape(jnp.exp(token[3]), (-1, 1)) * h
@@ -127,9 +124,7 @@ def gated_walk(forms, axes: dict, size: int = CHUNK):
 @pytest.mark.parametrize(("update_fn", "operands", "draw_fn"), [
     (gated_delta, GATED, gated_draw), (kimi_delta, KIMI, kimi_draw)], ids=["gated_delta", "kimi_delta"])
 def test_two_delta_rule_walks_merged_give_the_final_state(update_fn, operands, draw_fn):
-    """The gated delta rule's and Kimi's delta attention's tokens walked in two halves, the second from a zero
-    state carrying its transfer (the corrections' keys-by-keys map of the state entering it), merged: the
-    final state on par with the token-by-token scan's, against the float64 truth (check 1)."""
+    """Two halves of a delta rule walk merged through the second's transfer hold check 1 against the token scan."""
     forms = scan.derive_scan(scan.Scan(update_fn, gated_readout, operands, walked="time",
                                        state=((KEY, VALUE), jnp.float32)), saturation=SATURATION)
     half = TOKENS // CHUNK // 2
@@ -149,11 +144,8 @@ def test_two_delta_rule_walks_merged_give_the_final_state(update_fn, operands, d
     (gated_delta, GATED, gated_draw), (delta_before, GATED, gated_draw), (delta_before, KIMI, kimi_draw)],
     ids=["gated_delta", "before its decay, a head's", "before its decay, a key's"])
 def test_a_chunk_form_any_target_extracts_computes_the_token_scan(update_fn, operands, draw_fn, target):
-    """The gated delta rule's chunks, and the delta rule's correcting the state a token enters
-    (`delta_before`, a decay a head's or each key's: the WY system's decays a token back), derived under an
-    A10 (its step's latency unstated, so the token loop is priced at its work alone and extracted) and an
-    H100 (WY's): on par with the token scan, outputs and final state, against the float64 truth (check
-    1)."""
+    """The gated delta rule's and `delta_before`'s chunks, extracted for an A10 and an H100, hold check 1
+    against the token scan, outputs and final state."""
     with generation.assumed(target):
         forms = scan.derive_scan(scan.Scan(update_fn, gated_readout, operands, walked="time",
                                            state=((KEY, VALUE), jnp.float32)), saturation=SATURATION)
@@ -176,10 +168,7 @@ def scalar_gla(h, q, k, v, g, beta):
 @pytest.mark.parametrize(("update_fn", "operands"), [(scalar_gla, GATED), (gla, KIMI)],
                          ids=["a decay a head's", "a decay a key's"])
 def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands):
-    """GLA's dual form (an H100's) over one chunk whose every log decay is -80, so the span from token 0 to
-    token 2 underflows to a live zero, and whose first key is NaN: token 2 reads NaN, as the recurrence does
-    (its state NaN from token 0 on), the pair kept where only a crossed decay (`scan._crossed`'s negative
-    zero) drops one, never one that underflows (row 8808: a pair dropped on any zero read finite)."""
+    """GLA's dual form reads a NaN key through a decay that underflows as NaN, as the recurrence does (row 8808)."""
     declared = scan.Scan(update_fn, gated_readout, operands, walked="time", state=((KEY, VALUE), jnp.float32))
     rng = np.random.default_rng(8808)
     keys = rng.standard_normal((CHUNK, KEY))
@@ -197,10 +186,7 @@ def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands
 
 @pytest.mark.parametrize("placed", ["reduced state", "split apart"])
 def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement(placed):
-    """A scaled read (`contraction.scaled_contract`) on an Explicit mesh, differentiated in the reader and
-    then in the state, traces to its einsum's types: a state held reduced holds no reduced axis in the
-    product (`ratios._ratio_abstract`); a reader split along its summed axis beside a state split along its
-    kept one is read whole (`ratios._placed_alike`: their broadcast split two axes along one mesh axis)."""
+    """A scaled read's second order on an Explicit mesh traces to its einsum's types."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     from dew.algebra import contraction
@@ -229,10 +215,31 @@ def test_a_scaled_reads_second_order_keeps_a_reduced_states_placement(placed):
                 == jax.eval_shape(second(written), reader, state, reader, state))
 
 
+@pytest.mark.parametrize("wide", [False, True], ids=["default", "x64"])
+def test_a_replayed_reads_mixed_derivative_keeps_cancellation_and_ieee_products(wide):
+    """The bilinear read's mixed derivative is the same contraction of its two directions."""
+    from dew.algebra import contraction
+
+    read = contraction.scaled_contract("i,ij->j", np.float32(0.5), np.dtype(np.float32))
+
+    @jax.jit
+    def mixed(dq, dh):
+        def first(q):
+            return jax.jvp(lambda h: read(q, h), (jnp.zeros_like(dh),), (dh,))[1]
+        return jax.jvp(first, (jnp.zeros_like(dq),), (dq,))[1]
+
+    # Opposite products beyond binary32 cancel. The remaining term needs the
+    # subnormal reader bit. A nonfinite product in a different column stays local.
+    with jax.enable_x64(new_val=wide):
+        q = jnp.asarray([2.0 ** 75, 2.0 ** -130, -2.0 ** 75, 0], jnp.float32)
+        h = jnp.asarray([[2.0 ** 70, 0, 0], [2.0 ** 80, np.inf, 0],
+                         [2.0 ** 70, 0, 0], [0, 0, np.inf]], jnp.float32)
+        found = mixed(q, h)
+    np.testing.assert_array_equal(found, np.asarray([2.0 ** -51, np.inf, np.nan], np.float32))
+
+
 def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions():
-    """A scaled read's mixed second order (scale 2^-80, directions 2^100 and 2^-80) is the finite 2^-60; a
-    site's dot's orders are the plain product's bit for bit, a power-of-two scale met where its range holds
-    (1/4 of a query's direction 2^127 against a key's -4 is -2^127, `ratios._contracted`)."""
+    """A scaled read's mixed second order at scale 2^-80 is the finite 2^-60; a site's dot is the plain product's."""
     from dew.algebra import contraction
 
     read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
@@ -272,11 +279,7 @@ def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions(
 
 
 def test_a_decayed_values_mixed_second_order_meets_its_decay_with_both_directions():
-    """`scan.scaled_exp` of a value of one at an exponent of -60 differentiated in its exponent (a direction
-    of 2^100) and then in its value (one of 2^-100): its mixed second derivative, the decay times both
-    directions, is the normal `e^-60`, the decay never met with the value's direction alone (`2^-100 e^-60`,
-    past float32's least subnormal: every derivative above the first the range-exact scaled product's,
-    `ratios._decayed`)."""
+    """`scan.scaled_exp`'s mixed second derivative at an exponent of -60 is the normal `e^-60`."""
     value, exponent = jnp.ones(1, jnp.float32), jnp.full(1, -60.0, jnp.float32)
 
     def in_exponent(value):
@@ -298,9 +301,7 @@ _SUM = ((1.0, (("v", 0),)), (1.0, (("v", 1),)))
 ], ids=["kept", "summed", "owed terms across a broadcast"])
 def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its_extent(
         terms, settings, operands, directions, tangent, pulled):
-    """A float32 ratio (`ratios.Ratio`, IEEE products) moved along `directions` (None still): its tangent and
-    where `pulled` its cotangents along `x`'s direction, over its extent, `dx` once summed (`Ratio.over`),
-    owed forms summed across an axis landed once (`Ratio.across`)."""
+    """A ratio's tangent and cotangents along a narrower operand hold its extent, summed once."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), ieee_products=True, **settings)
@@ -318,11 +319,7 @@ def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its
 
 
 def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read():
-    """A ratio `x + y` of IEEE products (`ratios.Ratio`), `x` of one entry and `y` of three, differentiated in
-    `x` alone along zero (a first derivative a plain evaluation holds, `ratios._plain_tangent`, reading `y`
-    for its extent alone), then that tangent's square root differentiated in `y`: no term of the tangent
-    reads `y`, so its derivative there is a symbolic zero, which the root's own (`0.5 / 0` at zero) never
-    multiplies: zero, never `0 * inf`'s NaN."""
+    """A first derivative's term reading no direction is a symbolic zero: its root's derivative is zero, not NaN."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(((1.0, (("v", 0),)), (1.0, (("v", 1),))), (), 0, reduced=False, units=windows.Units(),
@@ -338,22 +335,15 @@ def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read
 
 
 def _plain_between(g):
-    """A chunk's decays between positions as their declaration states them, with no compensation:
-    `exp(G_s - G_t)` of the plain prefix sums `G` of its log decays `g` `[T, K]`, on and below the diagonal
-    (`_Decays.between`'s), every other pair zero."""
+    """A chunk's decays between positions with no compensation, every pair above the diagonal zero."""
     below = jnp.asarray(np.tril(np.ones((g.shape[0],) * 2, bool)))[..., None]
     prefix = jnp.cumsum(g, axis=0)
     return jnp.where(below, jnp.exp(jnp.where(below, prefix[:, None] - prefix[None, :], 0.0)), 0.0)
 
 
 def test_the_decay_takes_the_same_tangent_forward_as_backward():
-    """The decays a chunk reads (`scan._Decays.between`, each key's log decays drawn in [-3, -1]): forward
-    mode takes the decay gradient's tangent, a drawn tangent's forward-mode decays paired with a drawn
-    cotangent, and the cotangent's gradient paired with the tangent, each on par with JAX's own derivatives
-    of the plain decays (`_plain_between`) from them in float64 (check 1), each batch row's and key
-    dimension's pairing a value of its own (each walks its own decays; row 5858). The two pairings are not
-    held to each other: the forward one sums 64 x 64 products in float32 where the reverse one sums 64, and
-    errs further for that alone."""
+    """A chunk's decays take forward and reverse derivatives on par with JAX's of the plain decays (check 1),
+    each batch row's and key's pairing its own (row 5858)."""
     rows, tokens, keys = 4, 64, 16
 
     def draw(seed):

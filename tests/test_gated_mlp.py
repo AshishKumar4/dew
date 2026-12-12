@@ -35,13 +35,9 @@ def _apart(activation, limit, *, truth: bool = False):
 
 
 def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
-    """The fused MLP's selector reads the dtype its products run at, the promotion of the input and the
-    kernels (`gated_case`, `canonicalize_dtype`): fp32 for bf16 rows over fp32 kernels with no dtype set,
-    bf16 where the layer states it. Its own pick is its price's (`gated_mlp.priced`): a 4B MLP over a
-    microbatch of bf16 rows (`TOKENS`) on an H100 fused, its paired product's epilogue writing the gated
-    product where apart writes both projections and reads them back, priced once for its layers alike, a
-    biased one apart unpriced. And a `GatedMLP` named apart asks no launch of its products fused: its routes
-    are those of the same products where nothing could fuse them (a scaled gate, never asking a selector)."""
+    """The fused MLP's selector reads the dtype its products run at (fp32 for bf16 rows over fp32 kernels, bf16
+    where the layer states it) and routes by its price (`gated_mlp.priced`): a 4B MLP on an H100 fused, priced
+    once for its layers, a biased one apart unpriced; a `GatedMLP` named apart asks no fused launch."""
     from dew.nn.gated_mlp import _paired_cheaper, gated_case
     from dew.nn.mlp import GatedMLP
     from tools.timing_cases import DENSE, TOKENS
@@ -163,10 +159,8 @@ def _held_to_check_1(fn, label: str) -> None:
 
 
 def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_on_every_generation():
-    """Under `minimal` remat with XLA's products, `wide_products` through its `jax.checkpoint` boundary (CPU
-    Mosaic's interpreter emits an ordered effect remat refuses, so the template's launches are held apart,
-    below) is one program on sm80, sm90 and sm100, its value, gradients and forward-over-reverse alike, so
-    it holds check 1 once for all three."""
+    """Under `minimal` remat with XLA's products the wide form is one program on sm80, sm90 and sm100, so it
+    holds check 1 once for all three."""
     from jax.extend.core import ClosedJaxpr
 
     from dew.algebra.terms import jaxpr_digest
@@ -224,10 +218,7 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
 
 
 def test_a_wide_mlps_training_multiplies_its_16_bit_operands_in_16_bits():
-    """Row 1958: the wide form's training step on an sm80 (its packed pull, `_wide_packed_rule`) multiplies
-    no 16-bit operand in a wider dtype: every product of its reverse mode takes 16-bit operands, as a 16-bit
-    layer's does (`dense._sixteen_bit_widened`), where its dense pull's fp32 sum transposed into fp32 GEMMs
-    behind upcasts."""
+    """Row 1958: every product of the wide form's sm80 reverse takes 16-bit operands."""
     from dew.nn.mlp import GatedMLP
     from dew.nn.programs import equations
     from dew.nn.residuals import recomputing
@@ -566,11 +557,8 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
 def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_handoff_gates(generation_name):
-    """Grouped expert MLPs (`gated_mlp.fuses_grouped`, row 12847) default to `'apart'`, no price stating
-    their gathered region,
-    run `'fused'` when named on supported 3D expert kernels (both under the default grouped selector and
-    under `grouped_matmul='mosaic'`), and hand off cleanly to `'apart'` when `paired`, `down_prologue`,
-    `hook`, `whole`, or `launched` fails."""
+    """Grouped expert MLPs default apart (row 12847), run fused when named on supported 3D expert kernels, and
+    hand off apart when any fused piece fails."""
     from dew.nn import gated_mlp
 
     rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)

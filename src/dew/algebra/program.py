@@ -317,7 +317,12 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
             storing = storing_choices
         scope = _scope_for(accurate, saturation, kernels)
         with storing() if storing is not None else contextlib.nullcontext():
-            made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
+            # A compile point may lower the same trace for multiple candidates. A
+            # closed body without captures can replay its rewrites and launch reports.
+            if kernels and not closed.constvars and _rewritable(closed) and scope.structural_safe:
+                made = _closed(closed, accurate, saturation, kernels, _scope=scope)
+            else:
+                made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
     records.record_pass(time.perf_counter() - began)
     return made
 
@@ -400,14 +405,14 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
     share an equation: a value both yield is made by the first's form (`_splices`' `taken`), each form
     writing the value it replaces under its own name, so readers of either read one value. Its splices are
     kept in `spliced`, by the id of the equation each replaces, where given (`_reclosed` reads them)."""
+    windows = _window_clusters(jaxpr, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
+    if not windows:
+        return jaxpr
     made_by = {var: equation for equation in jaxpr.eqns for var in equation.outvars}
     spliced = {} if spliced is None else spliced
-    windows = _window_clusters(jaxpr, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
-    deriving = ((_deriving(accurate, saturation) if _deriving_key is None else _deriving_key)
-                if windows else None)
+    deriving = _deriving(accurate, saturation) if _deriving_key is None else _deriving_key
     # The facts the windows read (`_declared`: their inputs and their equations' values) and nothing else.
-    held = (fusion.proven_ranges(jaxpr, {var for window, _, origins in windows
-                                         for var in (*window.invars, *origins)}) if windows else None)
+    held = fusion.proven_ranges(jaxpr, {var for window, _, origins in windows for var in (*window.invars, *origins)})
     for window, yielded, origins in windows:
         began = time.perf_counter()
         done, reused = _derived(window, accurate, saturation, deriving, _declared(window, held, origins))
@@ -1278,7 +1283,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     # (`_cache.holding`), not its key (row 12296). Not fusion's whole choice context: its trace context holds
     # every context variable set, a call's arrays among them, which this cache, held as long as the body is,
     # would keep alive.
-    key = (scope.deriving, kernels, scope.kernels_key)
+    key = (scope.deriving, kernels, scope.kernels_key, _cleaned)
     fresh = False
 
     def rewrite() -> _Body:
@@ -1296,7 +1301,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
         body_digest = terms.body_key(closed)
         if body_digest is None:
             return rewrite()
-        struct_key = (body_digest, key, scope.fusion_base, bool(_cleaned))
+        struct_key = (body_digest, key, scope.fusion_base)
         name = None
 
         def kept_or_rewritten() -> _Body:

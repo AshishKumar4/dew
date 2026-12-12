@@ -1,12 +1,9 @@
 """The laws of every form a shipped declaration's derivation emits at a device's kernel tiles, certified
-(`algebra_laws`, docs/design/algebra.md §6.9). The mainloops' tile search spaces on each device whose issuers
-name families of their own (`DEVICES`) lie in `ROWS`, `KEYS` and `WIDTHS`. Over them each declaration's forms
-take a few distinct structures (`laws.skeletons`: extraction is priced, so a tile's extents can choose
-another form), and each is certified at a small tile of the same structure (`witness`), proven over the
-reals. A witness keeps every axis past one and its extents equal and unequal as the kernel tile's are, so a
-form that confuses two axes of one extent shows it in its values (the keys-first forward's broadcast did, at
-square tiles alone). The proofs are reduced-tile proofs, shared by the kernel tiles of their structure
-(`algebra_laws`)."""
+(`algebra_laws`, docs/design/algebra.md §6.9). Each declaration's forms take a few structures over the
+mainloops' tiles (`laws.skeletons`: extraction is priced, so a tile's extents can choose another form), each
+certified over the reals at a small tile of the same structure whose extents are equal and unequal as the
+kernel tile's are (`witness`), so a form that confuses two axes of one extent shows it in its values (the
+keys-first forward's broadcast did, at square tiles alone)."""
 
 import contextlib
 import dataclasses
@@ -32,18 +29,12 @@ from dew.nn.kernels.templates import (
 
 ROWS, KEYS = (16, 32, 48, 64, 128, 256), (16, 32, 64, 96, 128, 160, 192, 224, 256)
 WIDTHS = (16, 32, 64, 128, 256)
-"""A kernel tile's extents: its queries, its keys (the walked axis) and its head widths, each mainloop's
-(`test_every_mainloop_s_tiles_lie_in_the_kernel_extents`)."""
-
+# The devices whose issuers name the Mosaic mainloop's families (`targets.architecture`).
 DEVICES = ("sm80", "sm90", "sm100", "sm120", "v5e", "v6e")
-"""The devices whose issuers name the Mosaic mainloop's families (`targets.architecture`): an A100's mma.sync
-(an sm86's and an sm89's alike), an H100's wgmma (and its fed mma.sync), a B200's tcgen05 rows and chunks (a
-B300's alike), an RTX PRO 6000's mma.sync, and a TPU core's MXU."""
 DTYPES = (jnp.bfloat16, jnp.float16, jnp.float32)
 
 
 def test_every_mainloop_s_tiles_lie_in_the_kernel_extents():
-    """No mainloop emits a forward tile outside `ROWS`, `KEYS` and `WIDTHS` (`emitted`'s, at every dtype)."""
     for dtype in DTYPES:
         outside = [tile for tile in emitted(dtype)
                    if tile[0] not in ROWS or tile[1] not in KEYS or tile[2] not in WIDTHS]
@@ -65,11 +56,9 @@ def _forward(base2: bool, keys_first: bool, dtype, factor: float | None = None):
     return _tiles(attention_algebra.declaration(base2=base2, keys_first=keys_first, factor=factor), dtype)
 
 
+# The forward's logits as the mainloop gives them: formed (None, under a hook), or raw products and their
+# factor (`Forward.factor`): one, a power of two, and a scale times log2(e) folded.
 FACTORS = (None, 1.0, 0.125, float(np.float32(128 ** -0.5 * np.log2(np.e))))
-"""The forward's logits as the mainloop gives them (`Keys.products`, `logits_of`): its formed logits (None,
-under a hook), or its raw products and their factor (`Forward.factor`): one where the accurate form keeps them
-raw, a power of two's scale, and a scale times log2(e) folded (an fp32's): every factor a softmax's scale
-takes."""
 
 
 def _backward(walked: str, hooked: bool, dropped: bool, dtype, width: int):
@@ -94,26 +83,22 @@ def _recurrence(name: str):
 
 
 def _pattern(tile: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
-    """Which of a tile's axes have equal extents."""
     return tuple(tuple(index for index, other in enumerate(tile) if other == extent) for extent in tile)
 
 
+# Two keys a tile, where a law's maxima compare every key of two tiles, and three, so a step lawful at two
+# elements a tile alone shares no kernel's certificate (row 3518).
 WALKED = (2, 3)
-"""The walked extents each structure is proven at: two, where a law's maxima compare every key of two tiles,
-and three, so a step that holds its laws at two elements a tile and breaks them at more (a sum as its
-maximum plus its minimum) shares no kernel's certificate (row 3518)."""
 
 
 def small(walked: int) -> tuple[tuple[int, int, int], ...]:
-    """A witness's candidate tiles at `walked` keys a tile, (rows, keys, width): every other axis past one (an
-    axis of one broadcasts as a kept axis does), smallest first."""
+    """A witness's candidate tiles, (rows, keys, width), every other axis past one, smallest first."""
     return tuple(sorted(itertools.product((2, 3, 4, 5), (walked,), (2, 3, 4, 5)),
                         key=lambda tile: (sum(tile), tile)))
 
 
 def witness(skeleton, kernel_tile: tuple[int, int, int], found: tuple, walked: int) -> tuple[int, int, int]:
-    """The smallest tile of `walked` keys whose extents are equal and unequal as the kernel tile's are (an
-    unused axis, 0, apart) and whose forms' structure (`skeleton`, a tile's, each read once) is `found`."""
+    """The smallest tile of `walked` keys of the kernel tile's equal extents whose structure is `found`."""
     for rows, keys, width in small(walked):
         tile = (rows, keys, width if kernel_tile[2] else 0)
         if _pattern(tile) == _pattern(kernel_tile) and skeleton(tile) == found:
@@ -123,10 +108,7 @@ def witness(skeleton, kernel_tile: tuple[int, int, int], found: tuple, walked: i
 
 @contextlib.contextmanager
 def _greedy():
-    """Derivations extracted greedily alone, the extractor's oracle off (`dew._cache.Passes.checked`): the
-    forms are the greedy extraction's whether or not the oracle holds it to the exact optimum, which a
-    structure's first kernel tile has it do (`_certify_every_structure`). The oracle's exact optimum, a
-    HiGHS solve each derivation, took most of a forward case's scan of its kernel tiles."""
+    """The extractor's oracle off (`Passes.checked`): its exact solve at every derivation took most of a case."""
     from dew._cache import ALGEBRA
 
     with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False)):
@@ -134,12 +116,10 @@ def _greedy():
 
 
 def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...] = WALKED) -> None:
-    """Each distinct structure `declaration`'s forms take over the kernel `tiles`, with each pattern of equal
-    extents it takes it at, certified at its witness of each of `walked` keys a tile, and its extraction
-    held to the exact optimum at the first kernel tile that takes it (the oracle, `exact_oracle`), whose
-    forms are the greedy extraction's it holds: the witnesses, no kernel's tiles, derived greedily alone.
-    Each tile's forms are the ones `walks.derive` binds there, one derivation a size class of the
-    declaration's (`laws.skeletons`)."""
+    """Each structure `declaration`'s forms take over the kernel `tiles` (the forms `walks.derive` binds
+    there, one derivation a size class), with each pattern of equal extents it takes it at, certified at its
+    witness of each of `walked` keys a tile; and its greedy extraction held to the exact optimum (the oracle,
+    `exact_oracle`) at the first kernel tile that takes it."""
     structures: dict = {}
     made, at = walks._binding(declaration, accurate=False, saturation=SATURATION)
     skeleton = functools.cache(lambda tile: laws.skeletons(declaration, shapes(*tile), at))
@@ -157,10 +137,9 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
 
 @functools.cache
 def emitted(dtype) -> tuple[tuple[int, int, int], ...]:
-    """The forward's tiles a mainloop emits at `dtype`, each `(rows, keys, width)` its declaration's forms
-    walk: the Pallas-Triton mainloop's (its extents along its queries and keys, the plain-JAX mainloop's
-    `BLOCK` among them, each head width's power of two), the Mosaic mainloop's on each of `DEVICES`
-    (`mosaic_tiles`) and the decode loop's (`decode_tiles`)."""
+    """The forward's tiles `(rows, keys, width)` a mainloop emits at `dtype`: the Pallas-Triton mainloop's
+    (the plain-JAX mainloop's `BLOCK` among them), the Mosaic mainloop's on each of `DEVICES` and the decode
+    loop's."""
     widths = {template.power_of_two(width) for width in range(1, 257)}
     found = set(itertools.product(attention_triton.EXTENTS, attention_triton.EXTENTS, widths))
     for name in DEVICES:
@@ -169,14 +148,11 @@ def emitted(dtype) -> tuple[tuple[int, int, int], ...]:
 
 
 def mosaic_tiles(name: str, dtype) -> set[tuple[int, int, int]]:
-    """The Mosaic forward mainloop's tiles on device `name` at `dtype`: on each family its launch takes
-    (`attention_mosaic_program.layouts` of a launch's rows, every issuer's group), a consumer's query block
-    (each consumer walks its own; their count multiplies the launch's rows alone): the family's unit (its
-    least extent), the issuer's rows a decode step's few rows pad to (`few_rows`), twice the unit where a
-    register-budgeted family widens its tile, every extent where registers bound none (a TPU core's), the
-    issuer's rows where a family places its products on a role (tcgen05's rows); its walked keys
-    (`walked_extents`, a parted fp32 head's too); each head width's staging (`_width`) and its column-split
-    launches' shares of it (`_column_blocks_of`)."""
+    """The Mosaic forward mainloop's tiles on device `name` at `dtype`: on each family its launch takes, a
+    consumer's query block (the family's unit, the issuer's rows a decode step pads to, twice the unit where a
+    register-budgeted family widens its tile, every extent where registers bound none, the issuer's rows where
+    a family places its products on a role), its walked keys (a parted fp32 head's too), and each head
+    width's staging and its column-split launches' shares of it."""
     program = attention_mosaic_program
     found: set[tuple[int, int, int]] = set()
     for family in program.layouts(name, dtype, rows=1):
@@ -203,9 +179,8 @@ def mosaic_tiles(name: str, dtype) -> set[tuple[int, int, int]]:
 
 
 def decode_tiles(dtype) -> set[tuple[int, int, int]]:
-    """The decode loop's tiles at `dtype` (`decode_attention.step_keys`): its packed queries, each power of
-    two head width from 16, and a step's keys: a compensated walk's one chain where it compensates, else
-    any whole `BLOCK`s up to those a step's bytes hold (the most that divide its cache)."""
+    """The decode loop's tiles at `dtype`: its packed queries, each power of two head width from 16, and a
+    step's keys (a compensated walk's one chain, else whole `BLOCK`s up to a step's bytes)."""
     tiles = set()
     for width in {template.power_of_two(width) for width in range(16, 257)}:
         most = decode_attention.step_keys(dtype, width)
@@ -216,24 +191,16 @@ def decode_tiles(dtype) -> set[tuple[int, int, int]]:
 
 
 FORWARD_LAWS = tuple(itertools.product((False, True), (False, True), FACTORS))
-"""The forward's declarations (`test_every_structure_of_the_forward_is_certified`, a case each): its base, its
-order and its logits' factor, each at every dtype (`DTYPES`), whose forms compute the same reals, so a case
-proves each of its laws once (`algebra_laws._PROVEN`)."""
-
 BACKWARD_LAWS = tuple(itertools.product(("keys", "rows"), (False, True), (False, True)))
-"""The backward's laws (`test_every_structure_of_the_backward_is_certified`, a case each): its walked axis and
-whether it is hooked and dropping, each at every head width's scale (`WIDTHS`) and every dtype."""
 
 
 @pytest.mark.parametrize(("base2", "keys_first", "factor"), FORWARD_LAWS,
                          ids=[f"{'2' if base2 else 'e'}-{'keys' if keys_first else 'rows'}-{factor}"
                               for base2, keys_first, factor in FORWARD_LAWS])
 def test_every_structure_of_the_forward_is_certified(base2, keys_first, factor):
-    """The forward's softmax walk (`attention_algebra.declaration`) in base `base2`, queries or keys first,
-    over its formed logits or its raw products at `factor`, at every dtype: its structures over the kernel
-    tiles found once a dtype, each certified at every walked extent (`WALKED`), the dtypes' shared laws
-    proven once (every device's tiles, the decode loop's among them, most of a case's seconds). A case a
-    declaration, each well inside a task's bound cold, where the forward whole was not."""
+    """The forward's softmax walk in base `base2`, queries or keys first, over formed logits or raw products
+    at `factor`, at every dtype over its kernel tiles; the dtypes' forms compute the same reals, so a case
+    proves each of its laws once (`algebra_laws._PROVEN`)."""
     for dtype in DTYPES:
         _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
@@ -242,13 +209,9 @@ def test_every_structure_of_the_forward_is_certified(base2, keys_first, factor):
                          ids=[f"{walked}-{'hooked' if hooked else 'plain'}-{'dropped' if dropped else 'kept'}"
                               for walked, hooked, dropped in BACKWARD_LAWS])
 def test_every_structure_of_the_backward_is_certified(walked, hooked, dropped):
-    """The backward (`attention_backward_algebra.backward_declaration`) walked over keys or queries, hooked
-    and dropping or not, at the scale of each head width and at every dtype, at the tiles the mainloops that
-    take its forms (`derived_backward`, through `attention_program`'s sums) walk: the Pallas-Triton
-    mainloop's extents along its queries and its keys (`attention_triton.EXTENTS`), the plain-JAX mainloop's
-    `BLOCK` among them; the Mosaic backward issues its own sums (`attention_mosaic_dq`). A case a law, each
-    well inside a task's bound cold (its derivations keyed by the derivation's code, so a change to the
-    binder derives every one again), where the backward whole took past it."""
+    """The backward walked over keys or queries, hooked and dropping or not, at each head width's scale and
+    every dtype, at the Pallas-Triton mainloop's tiles (the plain-JAX `BLOCK` among them) that take its forms;
+    the Mosaic backward issues its own sums."""
     extents = attention_triton.EXTENTS
     for width, dtype in itertools.product(WIDTHS, DTYPES):
         declaration, shapes = _backward(walked, hooked, dropped, dtype, width)
@@ -259,7 +222,6 @@ def test_every_structure_of_the_backward_is_certified(walked, hooked, dropped):
 @pytest.mark.parametrize(("keys_first", "dropped", "masked"),
                          list(itertools.product((False, True), repeat=3)), ids=lambda value: str(value))
 def test_every_structure_of_the_backward_tile_is_certified(keys_first, dropped, masked):
-    """The backward tile's softmax algebra (`attention_backward_algebra.softmax_cotangents`)."""
     declaration, shapes = _cotangents(keys_first, dropped, masked)
     _certify_every_structure(declaration, shapes, tuple((rows, keys, 0) for rows, keys in
                                                         itertools.product(ROWS, KEYS)))
@@ -267,51 +229,10 @@ def test_every_structure_of_the_backward_tile_is_certified(keys_first, dropped, 
 
 @pytest.mark.parametrize("name", list(recurrence_algebra.TILES))
 def test_every_structure_of_the_recurrence_s_tiles_is_certified(name):
-    """The recurrence's tile declarations (`recurrence_algebra.TILES`), at its chunks' extents."""
     declaration, shapes = _recurrence(name)
     chunks = (16, 32, 64)
     _certify_every_structure(declaration, shapes, tuple((rows, columns, 0) for rows, columns in
                                                         itertools.product(chunks, chunks)))
-
-
-def test_a_form_that_breaks_a_law_is_refused():
-    """The certifier refuses forms that break a law: a forward whose merge keeps its first state whatever
-    the second holds breaks the identity (a merge of the empty state and a state is the state)."""
-    declaration, shapes = _forward(base2=False, keys_first=False, dtype=jnp.float32)
-    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
-
-    def kept(a, b, operands=None, *, shapes):
-        del b, operands, shapes
-        return a
-
-    with pytest.raises(laws.Unlawful) as raised:
-        laws.certify(init=forms.init, step=forms.step, merge=kept, finish=forms.finish,
-                     declared=declaration.function, shapes=shapes(3, 2, 4), walked={"logits": 1, "values": 0})
-    assert raised.value.law == "identity"
-
-
-def test_a_step_lawful_at_two_keys_a_tile_alone_is_refused_at_three():
-    """A sum's walk whose step reduces each tile by its maximum plus its minimum, its sum at two keys a tile
-    and at no more, is refused by its certificate at its witness of three keys (`WALKED`), which a law proven
-    at two would share with a kernel's tile (row 3518)."""
-    def summed(values):
-        return jnp.sum(values, axis=0)
-
-    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e")
-    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
-
-    def two_only(state, tiles):
-        values = tiles["values"]
-        return (state[0] + jnp.max(values, axis=0) + jnp.min(values, axis=0),)
-
-    def certified(keys):
-        return laws.certify(init=forms.init, step=two_only, merge=forms.merge, finish=forms.finish,
-                            declared=declaration.function, shapes={"values": ((keys, 2), jnp.float32)},
-                            walked={"values": 0})
-
-    certified(min(WALKED))
-    with pytest.raises(laws.Unlawful):
-        certified(max(WALKED))
 
 
 def _biased(start: int):
@@ -331,41 +252,53 @@ def _biased(start: int):
     return declaration, shapes
 
 
-def test_forms_sliced_at_two_places_share_no_certificate():
-    """Two declarations that slice an operand one place apart have forms of two structures at a kernel's
-    tile, so neither's certificate is the other's: a window's place is no shape's (`laws.SHAPES`)."""
-    (first, shapes), (second, _) = _biased(0), _biased(1)
-    assert laws.skeletons(first, shapes(64, 64, 128)) != laws.skeletons(second, shapes(64, 64, 128))
-
-
-def test_forms_sliced_off_by_one_are_refused():
-    """The forms of a declaration that slices one place on, certified against the declaration that slices
-    where they should: the declared function's law breaks."""
-    (declared, shapes), (shifted, _) = _biased(0), _biased(1)
-    forms = walks.derive(shifted, accurate=False, saturation=SATURATION)
-    with pytest.raises(laws.Unlawful) as raised:
-        laws.certify(init=forms.init, step=forms.step, merge=forms.merge, finish=forms.finish,
-                     declared=declared.function, shapes=shapes(3, 2, 4), walked={"logits": 1, "values": 0},
-                     mapped=forms.mapped)
-    assert raised.value.law == "declared"
-
-
-def test_forms_whose_output_is_laid_out_otherwise_are_refused():
-    """The forward's forms with their output reshaped from rows by width to width by rows, its elements the
-    same in the same order: the declared function's law breaks on the output's shape."""
+def test_forms_that_break_a_law_are_refused():
+    """The certifier refuses a forward whose merge keeps its first state (the identity breaks), forms of a
+    declaration that slices one place on certified against the one that slices where they should, and the
+    forward's output reshaped from rows by width to width by rows, its elements in the same order (the
+    declared function's law breaks for both)."""
     declaration, shapes = _forward(base2=False, keys_first=False, dtype=jnp.float32)
-    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+    forward = walks.derive(declaration, accurate=False, saturation=SATURATION)
+    (declared, biased), (shifted, _) = _biased(0), _biased(1)
+    sliced = walks.derive(shifted, accurate=False, saturation=SATURATION)
+
+    def kept(a, b, operands=None, *, shapes):
+        del b, operands, shapes
+        return a
 
     def reshaped(*args, **kwargs):
-        output = forms.finish(*args, **kwargs)
+        output = forward.finish(*args, **kwargs)
         return jnp.reshape(output, output.shape[::-1])
 
-    with pytest.raises(laws.Unlawful) as raised:
-        laws.certify(init=forms.init, step=forms.step, merge=forms.merge, finish=reshaped,
-                     declared=declaration.function, shapes=shapes(3, 2, 4), walked={"logits": 1, "values": 0},
-                     mapped=forms.mapped)
+    for law, forms, changed, function, tile in (
+            ("identity", forward, {"merge": kept}, declaration.function, shapes),
+            ("declared", sliced, {}, declared.function, biased),
+            ("declared", forward, {"finish": reshaped}, declaration.function, shapes)):
+        parts = {"init": forms.init, "step": forms.step, "merge": forms.merge, "finish": forms.finish, **changed}
+        with pytest.raises(laws.Unlawful) as raised:
+            laws.certify(**parts, declared=function, shapes=tile(3, 2, 4), walked={"logits": 1, "values": 0},
+                         mapped=forms.mapped)
+        assert raised.value.law == law
 
-    assert raised.value.law == "declared"
+
+def test_a_step_lawful_at_two_keys_a_tile_alone_is_refused_at_three():
+    """A sum's walk whose step reduces each tile by its maximum plus its minimum, its sum at two keys a tile
+    and at no more, is refused at its witness of three keys (row 3518)."""
+    declaration = derive.Reduction(lambda values: jnp.sum(values, axis=0), {"values": ("keys", "width")},
+                                   walked="keys", exponent="e")
+    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+
+    def two_only(state, tiles):
+        return (state[0] + jnp.max(tiles["values"], axis=0) + jnp.min(tiles["values"], axis=0),)
+
+    def certified(keys):
+        return laws.certify(init=forms.init, step=two_only, merge=forms.merge, finish=forms.finish,
+                            declared=declaration.function, shapes={"values": ((keys, 2), jnp.float32)},
+                            walked={"values": 0})
+
+    certified(min(WALKED))
+    with pytest.raises(laws.Unlawful):
+        certified(max(WALKED))
 
 
 @jax.custom_jvp
@@ -379,10 +312,14 @@ def _scaled_jvp(primals, tangents):
     return _scaled(bias, scale), dbias * scale + bias * dscale
 
 
-def test_forms_whose_opaque_literal_differs_share_no_structure():
-    """A declaration adding a bias through an equation outside the language (a custom JVP's) whose literal
-    scale changes with the tile's width (1 at a small one, 2 at a kernel's) has two structures: an opaque
-    equation's literal is its own slot's, so the small tile's certificate is not the kernel tile's."""
+def test_forms_whose_window_or_opaque_literal_differs_share_no_structure():
+    """Two declarations slicing an operand one place apart take two structures at a kernel's tile (a window's
+    place is no shape's, `laws.SHAPES`); and a declaration adding a bias through a custom JVP's equation
+    whose literal scale changes with the tile's width takes two, an opaque equation's literal its own slot's,
+    so the small tile's certificate is not the kernel tile's."""
+    (first, sliced), (second, _) = _biased(0), _biased(1)
+    assert laws.skeletons(first, sliced(64, 64, 128)) != laws.skeletons(second, sliced(64, 64, 128))
+
     def function(logits, values, bias):
         p = jnp.exp(logits - jnp.max(logits, axis=-1)[:, None])
         scale = jnp.float32(2 if values.shape[-1] >= 8 else 1)
@@ -399,10 +336,8 @@ def test_forms_whose_opaque_literal_differs_share_no_structure():
 
 
 def test_the_oracle_proves_an_extremum_one_argument_of_which_dominates_another():
-    """The laws oracle's equality (`algebra_laws._equal`) over an extremum as it builds one (`_extremum`,
-    every argument kept): `max(exp(x), 0)` is `exp(x)` over the reals, though an order of its arguments no
-    real value takes (`exp(x) < 0`) leaves a residue, as SymPy's own evaluation drops the dominated `0`;
-    `max(x, 0)` against `x` is refuted."""
+    """`max(exp(x), 0)` is `exp(x)` over the reals though an order of its arguments no real value takes leaves
+    a residue (SymPy drops the dominated `0`); `max(x, 0)` against `x` is refuted."""
     from sympy.core.symbol import Symbol
     from sympy.functions.elementary.exponential import exp
     from sympy.functions.elementary.miscellaneous import Max

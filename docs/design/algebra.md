@@ -468,12 +468,13 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   universe. Each stated magnitude must cover the table's bound at the first 64 instantiations and
   each assignment of the input bounds 2^3, 2^5 and 2^0.
 
-  `tests/test_algebra_rules_sound.py` checks shape facts throughout that universe. For rewrites it
-  checks an admissible symbolic instance and a representative assignment of bounds per rule.
-  `tests/test_algebra_bounds.py` checks the finite-input requirement and interval corners. These
-  checks leave the full range and layout matrices open. The adversarial families and check 2 use each
-  registered family's instance (`rules.instances`). (Today the decoupled set's rules, a derivation's
-  own, are held through the forms they derive (tests/algebra_laws.py), not rule by rule.)
+  `tests/test_algebra_rules_sound.py` reads both sides from the declaration. It uses each admitted
+  layout for the real identity and range checks above, then lifts the largest admitted operand
+  shapes from extents 2 and 3 to 16 and 24 for check 1. `tests/test_algebra_bounds.py` runs the
+  range transfers together by input dtype. It checks each 8-bit integer pair and each 16-bit unary
+  input, wider integer corners, floating point edges and draws, sign transfers and interval floors.
+  Adversarial families and check 2 use the registered family's instance (`rules.instances`).
+  The decoupling rules are checked through the forms they derive (`tests/algebra_laws.py`).
 - **Each program site the pass changes,** in one of two ways:
   - at a site the gate compiles itself: `assert_as_exact(rewritten(fn), fn, draw, label, seeds=...)`, its truth
     `fn` on the inputs widened to float64;

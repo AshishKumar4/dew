@@ -1,6 +1,5 @@
-"""Compile-point region recognition (`dew.algebra.recognize`, docs/design/algebra.md §2), split out of
-`tests/test_algebra_fusion.py` so each file prepares well under the GPU tier's train bound (row 12643):
-plain-program attention, norms, SwiGLU recognition, barrier refusals, and unwritten-region reporting."""
+"""Compile-point region recognition (`dew.algebra.recognize`, docs/design/algebra.md §2): plain-program
+attention, norms, SwiGLU and recurrences, barrier refusals, and unwritten-region reporting."""
 
 import contextlib
 import functools
@@ -15,7 +14,7 @@ from dew.nn.kernels import generation
 
 
 def jax_attention(*, causal: bool):
-    """jax.nn's attention as a plain program writes it (its XLA form)."""
+    """jax.nn's attention as a plain program writes it."""
     def attend(q, k, v):
         return jax.nn.dot_product_attention(q, k, v, is_causal=causal, implementation="xla")
     return attend
@@ -87,9 +86,7 @@ def input_bias(q, k):
 
 
 def _wide(x):
-    """The dtype a plain program computes `x`'s logits or statistics in: float32 over bfloat16 or float32
-    operands, as its author writes it, and the operands' own where they are wider, so the program run on
-    float64 operands is its float64 truth and no second fp32 run."""
+    """float32 over bfloat16 or float32 operands, the operands' own where wider (float64 is its own truth)."""
     return jnp.promote_types(x.dtype, jnp.float32)
 
 
@@ -125,11 +122,8 @@ def masked_attention(mask):
 
 
 def jax_nn_written(*, mask=None, bias=None, scale=1, causal=False, window=None):
-    """`jax.nn.dot_product_attention` under those arguments, written out at its operands' width: its logits
-    scaled (`scale` times the default), biased, then filled with jax.nn's large negative (`JAX_FILL`)
-    wherever the mask of the inputs, causality or a local window of `window` keys back drops a key. jax.nn's
-    own runs its softmax in float32 whatever its operands' (`_dot_product_attention_core`), so on float64
-    operands it is a second fp32 run and no truth of itself; this is the function it computes."""
+    """`jax.nn.dot_product_attention` under those arguments written out at its operands' width (jax.nn's own
+    runs its softmax in float32 whatever its operands', no float64 truth of itself)."""
     def attend(q, k, v):
         logits = jnp.einsum("bqhd,bkhd->bhqk", q, k, preferred_element_type=_wide(q))
         logits = logits * q.shape[-1] ** -0.5 * scale
@@ -147,8 +141,6 @@ def jax_nn_written(*, mask=None, bias=None, scale=1, causal=False, window=None):
 
 
 WINDOW = 16
-"""The causal window's keys a query sees, itself among them (jax.nn's lookback of WINDOW - 1): one width its
-program, Dew's call and the oracle's keep set read."""
 
 FORMS = {
     "a mask of its inputs": (
@@ -175,20 +167,9 @@ FORMS = {
                   lambda q, k, v: {"causal": True, "softcap": SOFTCAP, "mask_fill": -jnp.inf},
                   softcapped_attention, None),
 }
-"""Each plain program's attention under a form beside the default scale and a causal mask, the arguments
-Dew's own attention takes for it, its fill the program's (None where no call of Dew's computes it: a scale
-other than the default is another constant, which the compile point keeps as written), the program whose
-run on float64 operands is its truth (itself where it is written at its operands' width, jax.nn's written
-out, `jax_nn_written`, where it is jax.nn's), and the kernels of Dew's own (none of `recognize.KEPT`) that
-read each row of the form's call as its program does, None where every one does. The masks leave rows
-partly masked (a window, causality, -inf's mask) and wholly masked (jax.nn's mask, uniform rows under its
-finite fill); a row -inf masks wholly is NaN, as written, which check 1 does not compare. A mask of the
-inputs can hide a row wholly: the program reads it as its fill makes it (jax.nn's finite fill, its values'
-mean; -inf, NaN), the template's masked walk, FlashAttention and cuDNN zero. A bias of the inputs can put
--inf on a row's every key, NaN as written: the template reads it NaN (row 14116), and so the inference
-route, its forward the template's and its derivatives xla's softmax op for op; FlashAttention and cuDNN
-zero. A causal window or causality over as many queries as keys hides no row, every key a row sees a finite
-logit."""
+"""Each form's program, Dew's arguments for it (None where none computes it), its float64 truth, and the
+kernels that read each row as it does (None: every one). A row -inf masks wholly is NaN as written; a
+finite fill reads it as its values' mean; the template reads it NaN, FlashAttention and cuDNN zero."""
 
 
 @pytest.mark.parametrize("form", list(FORMS))
@@ -220,9 +201,8 @@ def biased_without_mass(q, k, v):
 
 
 def test_a_plain_programs_row_of_no_mass_reads_as_written_under_the_pass():
-    """A plain program's attention whose bias is -inf on every key of a row, unmasked (`biased_without_mass`):
-    on an H100 whose call names the template, which reads such a row NaN as the program does (row 14116),
-    `dew.jit` writes it as Dew's call, and on this host computes NaN exactly where the program does."""
+    """A row a bias makes -inf at every key is written as Dew's call on an H100 naming the template, and reads
+    NaN exactly where the program does (row 14116)."""
     from contract_support import normal_drawn
 
     import dew
@@ -239,9 +219,7 @@ def test_a_plain_programs_row_of_no_mass_reads_as_written_under_the_pass():
 
 
 def windowed_without_fill(q, k, v):
-    """A causal window of WINDOW keys written out over the queries and keys as they come (each query `i` the
-    keys `i - WINDOW < j <= i`), its hidden logits -inf: a row its window passes every key of NaN, as
-    written."""
+    """A causal window of WINDOW keys over the queries and keys as they come, its hidden logits -inf."""
     logits = jnp.einsum("bqhd,bkhd->bhqk", q, k, preferred_element_type=_wide(q)) * q.shape[-1] ** -0.5
     rows, keys = jnp.arange(q.shape[1])[:, None], jnp.arange(k.shape[1])[None, :]
     weights = jax.nn.softmax(jnp.where((keys <= rows) & (rows < keys + WINDOW), logits, -jnp.inf),
@@ -251,11 +229,8 @@ def windowed_without_fill(q, k, v):
 
 @pytest.mark.parametrize(("queries", "taken"), [(65, True), (79, True), (80, False), (96, False)])
 def test_a_window_over_more_queries_than_keys_runs_the_template_where_every_row_sees_a_key(queries, taken):
-    """`windowed_without_fill` over 64 keys, traced with a compile-only H100 the default device (a prepare's
-    trace, where no array can be placed) and the template named: up to 79 queries (the last, 78, seeing keys
-    63 and none past) take the template, and on this host its output and gradients are on par with the
-    program as written (check 1, the keys each query keeps); from 80, whose rows past 78 see no key and read
-    NaN as written where the template's read zero, they run as written, NaN exactly where the program is."""
+    """Over 64 keys traced for a compile-only H100: up to 79 queries take the template and hold check 1; from 80,
+    whose last rows see no key, the program runs as written, NaN exactly where it is."""
     from attention_oracle import attention_on_par, kept
     from contract_support import normal_drawn
 
@@ -285,8 +260,7 @@ def test_a_window_over_more_queries_than_keys_runs_the_template_where_every_row_
 
 
 def _kernels_taken(trace) -> list[str]:
-    """The attention kernels `trace()` writes calls of: its routes', or the GPU's this host refuses to write
-    (`Unlowerable`); none where the program runs as written."""
+    """The attention kernels `trace()` writes calls of, or the one this host refuses to write."""
     from dew.nn.kernels.selection import Unlowerable
 
     try:
@@ -297,14 +271,9 @@ def _kernels_taken(trace) -> list[str]:
 
 @pytest.mark.parametrize(("form", "queries"), [("unmasked", 64), ("a causal window", 72)])
 def test_a_plain_programs_attention_differentiated_forward_takes_no_reverse_only_kernel(form, queries):
-    """`jax.jvp` of one retained `dew.jit(program)` over 64 keys, traced for any H100 whose call names cuDNN
-    (`generation.assumed`'s portable target, where cuDNN does not lower), which defines its reverse-mode
-    derivative alone (`attention_kernels.reverse_only`): the program is rewritten as it traces, a forward-mode
-    derivative taken past it, so cuDNN takes no call of it and its JVP traces as the program's as written does
-    (72 queries over a causal window the rectangular case), before and after the same jit
-    is traced under `forward_mode_attention`, where Dew's call supplies cuDNN's JVP and takes it, and at its
-    compile point (`trace`), past which nothing differentiates; and of a `dew.jit` around a `jax.jit` of the
-    program its own compile point's program shares, after that compile point."""
+    """`jax.jvp` of a retained `dew.jit` traced for an H100 naming cuDNN (reverse-mode only): cuDNN takes no call
+    of it outside `forward_mode_attention` and takes it inside, before and after the compile point, and of a
+    `dew.jit` around the program's `jax.jit` after that compile point."""
     import dew
     from dew.nn.attention import forward_mode_attention
 
@@ -331,11 +300,8 @@ def test_a_plain_programs_attention_differentiated_forward_takes_no_reverse_only
 
 
 def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
-    """On this GPU, its calls naming cuDNN: `jax.jvp` of a retained `dew.jit(unbiased)` in both orders, and of
-    a `dew.jit` around a `jax.jit(unbiased)` whose compile point's program ran first, outside
-    `forward_mode_attention` (the program as written, cuDNN taking none of it) and inside it (cuDNN's value,
-    the reference's JVP): its primal and tangent on par with the written program's JVP (check 1; cuDNN
-    loading on no CPU host)."""
+    """On this GPU naming cuDNN: `jax.jvp` of a retained `dew.jit` in both orders around `forward_mode_attention`,
+    and of a `dew.jit` around a `jax.jit`, on par with the written program's JVP (check 1)."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact
 
@@ -379,12 +345,8 @@ def unbiased(q, k, v):
 
 
 def test_a_plain_programs_attention_compiled_for_cudnn_is_written_where_cudnn_keeps_its_rows():
-    """Plain programs traced for any H100 whose call names cuDNN (`generation.assumed`'s portable target, on
-    which cuDNN does not lower, whatever library this host holds), on this host: `biased_without_mass`, whose
-    row of no mass cuDNN reads 0 where the program reads NaN, is left as written, XLA's
-    (`attention_kernels.keeps_reference_rows`), where probing its kernel refused the whole compile; and
-    `unbiased`, whose rows cuDNN reads as the program does, is written as Dew's call, whose compile here
-    refuses as the GPU's own cuDNN program (`Unlowerable`, row 4616)."""
+    """For an H100 naming cuDNN: a row of no mass, which cuDNN reads 0, stays XLA's; `unbiased` is written as
+    Dew's call, refused here as the GPU's own cuDNN program (row 4616)."""
     import dew
     from dew.nn.kernels.selection import Unlowerable
 
@@ -396,10 +358,8 @@ def test_a_plain_programs_attention_compiled_for_cudnn_is_written_where_cudnn_ke
 
 
 def a_plain_programs_row_of_no_mass_is_left_off_cudnn() -> None:
-    """On this GPU, `biased_without_mass` under a call naming cuDNN: Dew's own biased call takes cuDNN, whose
-    row of no mass reads a number where the program reads NaN, and `dew.jit` leaves the program as written
-    (`attention_kernels.keeps_reference_rows`), NaN exactly where it is (row 14116;
-    tests/test_gpu_attention.py's fused routes' cell, cuDNN loading on no CPU host)."""
+    """On this GPU naming cuDNN: Dew's own biased call takes cuDNN, whose row of no mass reads a number, and
+    `dew.jit` leaves the program as written, NaN where it is (row 14116)."""
     from contract_support import normal_drawn
 
     import dew
@@ -421,13 +381,9 @@ def a_plain_programs_row_of_no_mass_is_left_off_cudnn() -> None:
 
 def written_out(*, fill=-jnp.inf, logits_cast=None, initial=-jnp.inf, other_rows=False, sum_cast=None,
                 root=None):
-    """Causal softmax attention as a program writes it out (its products as einsums, a causal where, the
-    safe softmax), each keyword a way it computes something other than attention: a finite fill keeping the
-    future keys' weight, logits truncated or narrowed through `logits_cast`, a maximum's initial value above
-    the logits, each row divided by another row's sum (heads and rows swapped in its broadcast), the sum
-    narrowed through `sum_cast` (to float16, where 65536 keys' sum overflows), the queries divided by a
-    `root` near sqrt(D) but not it (Flax's division, its divisor another scale). Under a `root` it is
-    Flax's attention as Flax writes it, its masked logits its dtype's least value before they widen."""
+    """Causal softmax attention written out, each keyword a way it computes something else: a finite fill, logits
+    cast through `logits_cast`, an initial maximum above the logits, a row over another row's sum, the sum cast
+    through `sum_cast`, or queries divided by `root` (Flax's form, its masked logits its dtype's least)."""
     def attend(q, k, v):
         if root is not None:
             # Flax's (`dot_product_attention_weights`): the queries divided before the product, no scale after
@@ -453,10 +409,7 @@ def written_out(*, fill=-jnp.inf, logits_cast=None, initial=-jnp.inf, other_rows
 
 
 def test_a_programs_own_choice_by_the_platform_stays_as_written():
-    """A plain program's attention whose weights pass through a choice by the platform it lowers for, which
-    doubles them on CUDA alone, is no call of Dew's on an H100: its choice computes another function there,
-    so the compile point keeps the program as written, XLA's, where the same attention without it runs Dew's
-    kernel."""
+    """Attention whose weights a platform choice doubles on CUDA alone stays XLA's on an H100."""
     import dew
 
     def attend(doubled):
@@ -477,9 +430,8 @@ def test_a_programs_own_choice_by_the_platform_stays_as_written():
 
 @pytest.mark.mesh(devices=2)
 def test_a_plain_programs_masked_attention_compiles_under_a_sequence_axis():
-    """A plain program's causal attention, its masked logits filled, compiled through `dew.jit` on a mesh
-    that splits the sequence, where Dew's call takes no fill (its exchanges weigh a masked key nothing):
-    no candidate the call refuses is tried, and the program computes as written."""
+    """Causal attention with filled masked logits on a mesh splitting the sequence, where Dew's call takes no
+    fill, computes as written."""
     import dew
     from dew.training import MeshSpec
 
@@ -505,13 +457,8 @@ def test_a_plain_programs_masked_attention_compiles_under_a_sequence_axis():
                                                   ("a root near sqrt(D)", {"root": 32 ** 0.5 * 1.0005,
                                                                            "dtype": jnp.float32})])
 def test_only_attention_written_out_is_rewritten_as_dews(variant, options):
-    """Causal softmax attention written out runs Dew's kernel through `dew.jit` on an H100, scaled after its
-    product or its queries divided by sqrt(D) before it (Flax's), its masked logits filled with -inf or a
-    finite constant (Dew's call's `mask_fill`, the future keys weighed as that fill weighs them); written out
-    with any step computing otherwise (a NaN fill, which no call of Dew's takes, truncated or narrowed logits,
-    an initial maximum above the logits, a row normalized by another's sum, a sum narrowed past its range, a
-    divisor near sqrt(D) but not it, in float32, where bfloat16 holds no value that near), it stays as
-    written, XLA's."""
+    """Attention written out, scaled after its product or its queries divided by sqrt(D), filled with -inf or a
+    finite constant, runs Dew's kernel on an H100; any other step keeps it XLA's."""
     import dew
 
     options = dict(options)
@@ -524,10 +471,7 @@ def test_only_attention_written_out_is_rewritten_as_dews(variant, options):
 @pytest.mark.parametrize("order", [("xla", "template"), ("template", "xla")],
                          ids=["xla first", "template first"])
 def test_a_bodys_attention_takes_each_scopes_kernel_choice(order):
-    """Written-out attention inside a scanned body of a program held as a jaxpr, which every trace of it
-    binds again as the same body, traced through `dew.jit` under one kernel choice and then another, in
-    either order: each trace takes its own scope's choice, the template's kernel under
-    `attention="template"` and none under `attention="xla"`, not the body the earlier scope rewrote."""
+    """Attention in a scanned body of a held jaxpr takes each trace's own kernel choice, in either order."""
     from jax.extend.core import jaxpr_as_fun
 
     import dew
@@ -570,33 +514,27 @@ def offset_rms(x, w):
 
 
 def gated_product_of(a, b):
-    """A gated MLP's product as a plain program writes Dew's (torch's) math: the activation in float32,
-    rounded once to the gate's dtype, then times the up projection."""
+    """Dew's (torch's) gated product: the activation in float32, rounded once, times the up projection."""
     return jax.nn.silu(a.astype(_wide(a))).astype(a.dtype) * b
 
 
 def dews_gated_product(a, b):
-    """A gated MLP's product written with Dew's own silu (`activations.silu`: its sigmoid Dew's one logistic,
-    a declared derivative over a span stating it), as Dew's layers write theirs (TSSM's, Mamba-3's gate)."""
+    """A gated product with Dew's own silu (one logistic, a declared derivative)."""
     from dew.nn.activations import silu
 
     return silu(a) * b
 
 
 def _norms_rewritten(fn, *operands):
-    """`fn` with its norms written as the compile point writes them on an H100 (`_norms_written`), its first
-    output, made where it is traced at `operands`' shapes: a program of it is stated by `fn`
-    (`truths_ahead.arm_role`), where the written jaxpr's function holds JAX's token, which no statement
-    holds."""
+    """`fn`'s first output with its norms written as the compile point writes them on an H100."""
     shapes = [jax.ShapeDtypeStruct(jnp.shape(x), jnp.result_type(x)) for x in operands]
     written, _ = _norms_written(fn, *shapes)
     return written(*operands)[0]
 
 
 def _norms_written(fn, *shapes, families=None):
-    """`fn` with each region the compile point takes on an H100 under `families` (`recognize.NORMS` by
-    default) written as Dew's call (`recognize.recognized`), decided under the H100 and written on this
-    host, whose calls run their portable arithmetic: what the compile point's rewrite computes, run here."""
+    """`fn` with each region the compile point takes on an H100 under `families` (`recognize.NORMS`) written as
+    Dew's call, run here on its portable arithmetic; and how many were written."""
     from jax.extend.core import jaxpr_as_fun
 
     from dew.algebra import fusion, recognize
@@ -609,23 +547,20 @@ def _norms_written(fn, *shapes, families=None):
 
 
 def residual_rms(x, branch, w):
-    """A pre-norm block's seam as a plain program writes it: the stream `x + branch`, its RMSNorm, and the
-    stream read on after it."""
+    """A pre-norm block's seam: the stream, its RMSNorm, and the stream read on after it."""
     stream = x + branch
     return widened_rms(stream, w) + stream
 
 
 def gated_rms(x, gate, w):
-    """Qwen3-Next's gated RMSNorm as a plain program writes it: fp32 statistics, the weight, then the gate's
-    SiLU, cast once."""
+    """Qwen3-Next's gated RMSNorm: fp32 statistics, the weight, then the gate's SiLU, cast once."""
     widened = x.astype(_wide(x))
     inverse = jax.lax.rsqrt(jnp.mean(widened * widened, axis=-1, keepdims=True) + 1e-6)
     return (widened * inverse * w.astype(_wide(w)) * jax.nn.silu(gate.astype(_wide(gate)))).astype(x.dtype)
 
 
 def packed_swiglu(gate_up):
-    """A packed gate|up projection's SwiGLU as a plain program writes Dew's math (`gated_product_of`): its
-    two halves sliced out."""
+    """A packed gate|up projection's SwiGLU, its two halves sliced out."""
     gate = gate_up[..., 0, :]
     return jax.nn.silu(gate.astype(_wide(gate))).astype(gate.dtype) * gate_up[..., 1, :]
 
@@ -679,12 +614,8 @@ NORM_FORMS = {
 
 @pytest.mark.parametrize("form", list(NORM_FORMS))
 def test_a_plain_programs_norms_run_the_kernel_dews_own_call_takes(form):
-    """A plain program's RMSNorm (Flax's, a plain one, Gemma's offset weight after the cast, a residual
-    stream's read on after it, Qwen3-Next's gated one) or SwiGLU (two projections, its sigmoid Dew's one
-    logistic too, which no anchor read before, or one packed one's halves), compiled
-    through `dew.jit` on an H100, runs the kernel Dew's own call routes it to (none where
-    that is XLA's arithmetic), where the program as written runs XLA's; on this host, its output and
-    gradients on par with the program as written (check 1)."""
+    """Each plain RMSNorm or SwiGLU runs, through `dew.jit` on an H100, the kernel Dew's own call routes it to,
+    and holds check 1 against the program as written."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
@@ -714,8 +645,7 @@ def test_a_plain_programs_norms_run_the_kernel_dews_own_call_takes(form):
 
 
 def checkpointed_swiglu(a, b):
-    """A SwiGLU whose sigmoid of the fp32-widened gate alone is checkpointed (`jax.checkpoint`): what the
-    derivative saves is the user's choice at that boundary."""
+    """A SwiGLU whose sigmoid alone is checkpointed: what its derivative saves is the user's choice."""
     widened = a.astype(_wide(a))
     return (widened * jax.checkpoint(jax.nn.sigmoid)(widened)).astype(a.dtype) * b
 
@@ -753,8 +683,6 @@ NEAR_NORMS = {
         x.astype(_wide(x)) * _rows_inverse(x)[:, None]
         * (w.astype(_wide(w)) * 1.001).astype(jnp.bfloat16).astype(_wide(w))).astype(x.dtype),
 }
-"""Programs a norm's recogniser reads almost as an RMSNorm or SwiGLU and computes otherwise (a square row,
-so every axis has the feature axis's extent)."""
 
 
 def _two_results(x):
@@ -779,10 +707,7 @@ def _second_normed(x, w):
 
 
 def _divided_by(divisor):
-    """A norm-shaped program whose statistic divides by `divisor`, a constant array it closes over: the host's
-    (NumPy's), which a statement of the program states by its values alone, where JAX's is stated by its
-    device too, the prepare's CPU and the run's GPU two programs (rows 10008, 10009: the run found no
-    reference its prepare compiled)."""
+    """A norm-shaped program dividing by a host constant it closes over (rows 10008, 10009)."""
     held = np.asarray([divisor], np.float32)
 
     def program(x, w):
@@ -814,17 +739,12 @@ WRITTEN_AS_PROGRAMS = {
     "a statistic over twice the width": (_divided_by(512.0), 0),
     "a statistic of the elements in another order": (_permuted_statistic, 0),
 }
-"""Programs the compile point writes, each with the norms it writes in it: the same structure apart only
-in which result is normed or in a constant it closes over, each weighed for its own (row 4783)."""
 
 
 @pytest.mark.parametrize("name", list(WRITTEN_AS_PROGRAMS))
 def test_the_compile_point_writes_a_program_by_its_own_values(name):
-    """Each program (`WRITTEN_AS_PROGRAMS`), written after the others in either order, writes the norms it
-    holds and computes what it does as written, on par from float64 (check 1: the norm's call, a GPU's kernel
-    summing in its own order, and the program as written are two programs XLA promises no common bits): a
-    region is the call's only where the call computes the region's own arithmetic, a statistic over twice the
-    width or of permuted elements written as the norm off by its whole factor."""
+    """Each program, written after the others in either order, writes the norms it holds and holds check 1 (row
+    4783): a statistic over twice the width or of permuted elements is no norm."""
     from contract_support import normal_draw
     from reference_error import as_given, assert_as_exact
 
@@ -844,9 +764,7 @@ def test_the_compile_point_writes_a_program_by_its_own_values(name):
 
 
 def test_a_stream_read_before_its_norm_computes_as_written():
-    """A residual stream another value reads before its norm, compiled through the rewrite, computes as
-    written, on par from float64 (check 1, two programs: the norm's call and the stream's sum as written):
-    the stream's sum stays where its first reader needs it."""
+    """A residual stream another value reads before its norm holds check 1 once its norm is written."""
     from contract_support import normal_draw
     from reference_error import as_given, assert_as_exact
 
@@ -888,17 +806,12 @@ KEPT_AS_WRITTEN = {
         jax.grad, lambda x, w: _norm_of(jax.jit(_doubled_identity)(x), w).astype(jnp.float32)[0, 0],
         lambda: _drawn_rows(4786, jnp.bfloat16)),
 }
-"""Norms and SwiGLUs a program reads through what it states itself: a transform of the program, the program,
-and its operands. A row whose gradient the program stops passes it none; a SwiGLU whose gate is `g - (-0.0)`,
-at a gate of -0.0, is positive zero, since subtracting a negative zero makes it positive, which no rewrite
-drops; a row a nested program's own derivative rule makes (a jitted custom JVP doubling its tangent) keeps
-the rule, its gradient twice the norm's own."""
+"""Programs reading a norm or SwiGLU through what they state themselves (a transform, the program, its
+operands): a stopped gradient, a gate less a negative zero at -0.0, and a custom JVP doubling its tangent."""
 
 
 @pytest.mark.parametrize("case", list(KEPT_AS_WRITTEN))
 def test_a_norm_read_through_the_programs_own_statement_computes_as_written(case):
-    """Each program (`KEPT_AS_WRITTEN`), its norms written as the compile point writes them, computes its
-    transform as written, bit for bit."""
     transform, program, drawn = KEPT_AS_WRITTEN[case]
     operands = drawn()
     np.testing.assert_array_equal(
@@ -908,10 +821,7 @@ def test_a_norm_read_through_the_programs_own_statement_computes_as_written(case
 
 
 def test_a_norm_of_a_row_an_effect_reads_keeps_the_effect():
-    """A norm of a row a nested program passes through a host callback, rewritten, keeps the callback: the
-    program's effects are the program's as written, the callback's, which XLA runs as written. Nothing
-    computes: a program holding a callback of this process's compiles for no compile-only GPU (a GPU tier
-    part's prepare) and runs from no executable another process compiled."""
+    """A norm of a row a nested program passes through a host callback keeps the callback once rewritten."""
     from jax.experimental import io_callback
 
     def recorded(x):
@@ -929,14 +839,7 @@ def test_a_norm_of_a_row_an_effect_reads_keeps_the_effect():
 
 @pytest.mark.parametrize("program", list(NEAR_NORMS))
 def test_a_plain_program_near_a_norm_computes_as_written(program):
-    """A program whose arithmetic resembles an RMSNorm or SwiGLU without being one (the statistics or the
-    weight laid along another axis, a nested program only named silu, a mean scaled by zero, the region's own
-    sum read as its weight, a weight rounded by a cast the norm would drop, its statistics left in bfloat16,
-    the weight applied to the row before its statistic, a SwiGLU rounding its sigmoid and each product to
-    bfloat16 where Dew's rounds once after a float32 activation), compiled through `dew.jit` on an H100,
-    computes what it does as written: its output and gradients on par with the program's (check 1),
-    whatever of it the compile point writes as Dew's norm (an unweighted RMSNorm inside it, its product with
-    another axis's weight left as written)."""
+    """A program resembling an RMSNorm or SwiGLU without being one holds check 1 through the compile point."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
@@ -951,9 +854,8 @@ def test_a_plain_program_near_a_norm_computes_as_written(program):
 
 @pytest.mark.parametrize("enclosing", ["jit", "grad"])
 def test_a_norm_whose_epsilon_an_enclosing_trace_closes_over_compiles_through_dew_jit(enclosing):
-    """A plain RMSNorm in `dew.jit` whose epsilon an enclosing `jax.jit` or `jax.grad` traces (a value with no
-    number until it runs, which no fused call takes as its own) compiles on an H100, and on this host
-    computes what the program as written computes, bitwise."""
+    """An RMSNorm whose epsilon an enclosing `jax.jit` or `jax.grad` traces compiles on an H100 and computes as
+    written, bitwise."""
     import dew
 
     def norm(x, w, epsilon):
@@ -965,7 +867,6 @@ def test_a_norm_whose_epsilon_an_enclosing_trace_closes_over_compiles_through_de
     w = np.random.default_rng(6).standard_normal(WEIGHT).astype(jnp.bfloat16)
 
     def enclosed(compiled):
-        """The enclosing program, its norm compiled by `compiled` over the epsilon it traces."""
         def normed(epsilon):
             return compiled(lambda x, w: norm(x, w, epsilon))(x, w)
 
@@ -996,9 +897,7 @@ def _no_tangent(primals, tangents):
 
 
 def held_logistics_swiglu(a, b):
-    """A SwiGLU whose sigmoid states Dew's one logistic's operation (`Protected.computes`) but is declared
-    with a rule of its own, no tangent: one a fused call written in its place would not keep (the primal
-    alone read as Dew's logistic would have fused it)."""
+    """A SwiGLU whose sigmoid states Dew's logistic but declares a rule of its own: no tangent."""
     from dew.nn.derivative_kinds import Protected
     from dew.nn.derivatives import declared_tangent
     from dew.nn.precision import logistic_value
@@ -1009,8 +908,7 @@ def held_logistics_swiglu(a, b):
 
 
 def batched_by_its_rule(a, b):
-    """A SwiGLU whose SiLU carries a custom batching rule of its own (`jax.custom_batching.custom_vmap`),
-    one a fused call written in its place would not keep."""
+    """A SwiGLU whose SiLU carries a batching rule of its own."""
     from jax.custom_batching import custom_vmap
 
     silu = custom_vmap(jax.nn.silu)
@@ -1019,8 +917,7 @@ def batched_by_its_rule(a, b):
 
 
 def swiglu_traced(program):
-    """`program` over two bf16 operands traced through `dew.jit` on an assumed H100: its trace, and whether
-    a SwiGLU in it runs Dew's fused kernel (`generation.routes`)."""
+    """`program` traced through `dew.jit` on an H100, and whether a SwiGLU in it runs Dew's fused kernel."""
     import dew
 
     shapes = [jax.ShapeDtypeStruct(ROWS, jnp.bfloat16)] * 2
@@ -1033,11 +930,8 @@ def swiglu_traced(program):
                          ids=["a checkpointed sigmoid", "an activation's own batching rule",
                               "a logistic declared with a rule of its own"])
 def test_a_gated_product_across_a_barrier_is_never_fused(barred):
-    """A SwiGLU across a barrier runs as written through `dew.jit` on an H100, where the same product
-    without it runs Dew's fused kernel: a checkpoint (`checkpointed_swiglu`), whose boundary decides what
-    its derivative saves (§6.2), its program keeping the checkpoint; an activation's own batching rule
-    (`batched_by_its_rule`), and a logistic stating Dew's operation declared with a derivative of its own
-    (`held_logistics_swiglu`), which a fused call written in its place would not keep."""
+    """A SwiGLU across a checkpoint, its own batching rule or a logistic with a rule of its own runs as written
+    on an H100, where the bare product runs Dew's fused kernel."""
     from jax.extend.core import primitives
 
     from dew.nn.programs import equations
@@ -1075,9 +969,8 @@ def _bounded_box(x, limit: float = 1.0):
 
 
 def _gdn_scan_natural(state, q, k, v, g, beta):
-    """Plain-JAX `jax.lax.scan` gated delta rule written with natural `[K, V]` outer product, flipped
-    `state * (k * decay)` order, L2-normalized Q/K, sigmoid `beta`, bf16-lossless bounded state, bounded V,
-    and `minimum(g, 0.0)`."""
+    """A gated delta rule scan with a natural `[K, V]` outer product, flipped decay order, L2-normalized Q/K,
+    sigmoid beta, a bf16-lossless bounded state, bounded V and `minimum(g, 0)`."""
     s_in, v_in = _bounded_box(state, 0.125).astype(q.dtype).astype(jnp.float32), _bounded_box(v)
     q_n, k_n, neg_g, b_n = _l2norm(q), _l2norm(k), jnp.minimum(g, 0.0), jax.nn.sigmoid(beta)
 
@@ -1091,9 +984,7 @@ def _gdn_scan_natural(state, q, k, v, g, beta):
 
 
 def _gdn_scan_grouped_scaled(state, g, v, q, beta, k):
-    """Plain-JAX `jax.lax.scan` gated delta rule with permuted operand order, grouped key/value heads
-    (`Hv = 2 * Hk`), explicit query scaling `Dk ** -0.5`, L2-normalized Q/K, sigmoid `beta`, bf16-lossless
-    bounded state, bounded V, and `-jax.nn.softplus(g)` nonpositive decay."""
+    """As `_gdn_scan_natural` with permuted operands, grouped key heads, query scaling and `-softplus(g)`."""
     scale = 64.0 ** -0.5
     s_in, v_in = _bounded_box(state, 0.125).astype(q.dtype).astype(jnp.float32), _bounded_box(v)
     q_n, k_n, neg_g, b_n = _l2norm(q), _l2norm(k), -jax.nn.softplus(g), jax.nn.sigmoid(beta)
@@ -1127,8 +1018,7 @@ def _gdn_scan_f64_truth(state, q, k, v, g, beta, *, scale: float | None = None, 
 
 
 def _recurrence_rewritten(fn, *operands):
-    """`fn` with its recognized recurrence scans lowered as on an H100 (`recognize.RECURRENCES`) and run on
-    this host's portable math (same pattern as `_norms_rewritten`)."""
+    """`fn` with its recurrence scans written as on an H100 (`recognize.RECURRENCES`), run here."""
     from dew.algebra import recognize
 
     shapes = [jax.ShapeDtypeStruct(jnp.shape(x), jnp.result_type(x)) for x in operands]
@@ -1180,9 +1070,8 @@ def _gdn_make_scan(step_fn, *, clamp_g: bool = True, reverse: bool = False,
 
 
 def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
-    """`RECURRENCES` preserves unbounded bf16 `Q=K=2^80, beta=2^-80` token scans (avoiding FLA `Q @ K^T`
-    overflow), handles closed-over outer tracers without `TracerArrayConversionError`, skips effect-free
-    token-carry scans, and leaves forward-only forced Mosaic training routes intact so `jax.vjp` succeeds."""
+    """Unbounded bf16 `Q=K=2^80` scans stay token scans; closed-over tracers, effect-free token carries and
+    accurate numerics trace; a forward-only per-key GLA route leaves `jax.vjp` of the scan as written."""
     import dew
     from dew.nn.numerics import Numerics
 
@@ -1286,12 +1175,8 @@ def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
 
 
 def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardings():
-    """A program typed under an Explicit mesh and traced again at its operands' types
-    (`normal_form.canonical`, as recognition reads a region: `forms.typed`, `forms.meshed`), under another
-    context's mesh (a pass run under an Auto mesh), keeps each operand's sharding and its mesh: a dot whose
-    batch axis one operand carries in and the program reshards the other to holds them alike, and a reshape
-    of its product binds under the operands' mesh, where an operand traced again unsharded met the resharded
-    one, and a typed one met the context's Auto mesh (a looped decoder's gathered block, every remat)."""
+    """A program typed under an Explicit mesh and traced again under an Auto mesh (`normal_form.canonical`)
+    keeps each operand's sharding."""
     from dew.algebra import normal_form
     from dew.algebra.forms import aval
 
@@ -1312,10 +1197,7 @@ def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardin
 
 @pytest.mark.mesh(devices=2)
 def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operands():
-    """A recurrence's kernel probes (`recognize._recurrence_kernels`) over operands of one shape and dtype
-    on one Explicit mesh, replicated and split, in either order: each placement's probe traces its call at
-    its own types (`forms.typed`), where a key of shapes and dtypes alone handed the second placement the
-    first's probe, traced at the other's types (row 15820)."""
+    """Each placement's kernel probe traces its call at its own types, in either order (row 15820)."""
     from jax.core import ShapedArray
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -1346,10 +1228,7 @@ def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operand
 
 @pytest.mark.mesh(devices=2)
 def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten():
-    """A plain program's RMSNorm over rows split on an Explicit axis, through `dew.jit` on an H100, traces:
-    its normal form types each value it erases or lifts by its own sharding (`normal_form._erased`,
-    `_lifted`), and its region's call, traced at its inputs as typed (`fusion._held_trace`), makes the
-    region's own `bfloat16[256@data,1024]`: written, its route reported (row 10691: dropped unreported)."""
+    """An RMSNorm over rows split on an Explicit axis is written and its route reported (row 10691)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     import dew
@@ -1367,11 +1246,8 @@ def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten(
 
 @pytest.mark.parametrize("taken", ["kernel", "xla"])
 def test_a_region_whose_call_makes_other_types_is_reported_as_each_route_ran(taken):
-    """A region the compile point writes (a norm Dew's kernel takes on an H100, `recognize.recognized`) whose
-    written call makes other types than the region's own (`jax_core.typematch`: here its outputs widened to
-    float32) is not written, its equations kept as traced, and every route its call took is reported: one
-    to a kernel of Dew's as XLA's, refused for it (`fusion.UNWRITTEN`, row 10719: dropped with no report),
-    and one its call took to XLA already as it ran, which reaches no other report (row 10879)."""
+    """A written call making other types than its region's is not written, and every route its call took is
+    reported (rows 10719, 10879)."""
     from dew.algebra import fusion, recognize
 
     closed = jax.make_jaxpr(_norm_of)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
@@ -1394,10 +1270,8 @@ def test_a_region_whose_call_makes_other_types_is_reported_as_each_route_ran(tak
 
 @pytest.mark.parametrize("case", ["natural", "grouped_scaled"])
 def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_jit(case):
-    """A plain-JAX `jax.lax.scan` gated delta rule compiled through `dew.jit` on an assumed H100 lowers to
-    Dew's chunked recurrence kernel (`RECURRENCES`, row 3450) across operand orders, grouped heads, query
-    scales, and natural non-`swapaxes` outer products; under the interpreted template it matches Dew's own
-    chunked call bit-for-bit, and its rewritten portable math holds check 1 against the plain scan."""
+    """A plain gated delta rule scan runs Dew's chunked kernel through `dew.jit` on an H100 (row 3450), bitwise
+    Dew's own call interpreted, and its portable form holds check 1."""
     from reference_error import assert_as_exact
 
     from dew.algebra.recognize import KEPT
@@ -1466,10 +1340,8 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
 
 
 def test_non_matching_or_barred_recurrence_scans_stay_as_written():
-    """Reverse scans, narrow bf16 state carries, checkpointed step bodies, mismatched step arithmetic,
-    unconstrained or partially concatenated decays, unbounded Q/K/beta ranges, fp32 write gates beside bf16
-    operands, and transposed-iota perturbations never lower through `RECURRENCES`; deep diamond DAGs before
-    transpose canonicalize in linear time."""
+    """Scans the recurrence recogniser must refuse stay as written; a deep diamond before a transpose
+    canonicalizes in linear time."""
     import dew
     from dew.algebra import normal_form
 

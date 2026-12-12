@@ -1,33 +1,22 @@
-"""Bottom-up egglog `Term` DAG binding and cached atom helpers for `dew.algebra`.
-
-Uses only pinned public `egglog` APIs (`EGraph.let`, `expr_parts`, `get_callable_fn`, `get_callable_args`,
-`BaseExpr`, `String`, `Vec`, `i64`; identical on `egglog==14.0.0.post2` on Linux and `egglog==14.0.0`
-elsewhere). Each `Binder` allocates ephemeral per-graph let names with a private nonce prefix; handles stay
-inside that single `EGraph` and never enter compile keys, stored records, public signatures, or cross-rank
-state.
-"""
+"""Bind a region's egglog terms and facts together, with one local name per shared term."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import uuid
 from collections.abc import Callable, Hashable
+from typing import cast
 
-from egglog import BaseExpr, EGraph, String, Vec, expr_parts, get_callable_args, get_callable_fn, i64
+from egglog import BaseExpr, EGraph, String, Vec, expr_parts, i64, let
+from egglog.declarations import CallDecl, LetRefDecl, TypedExprDecl
+from egglog.runtime import RuntimeExpr
 
 from dew.algebra import terms
 from dew.algebra.terms import Term
 
-_TERM_CONSTRUCTORS = frozenset(terms.LANGUAGE) | {
-    Term.leaf,
-    Term.literal,
-    Term.bundle,
-    Term.state,
-    Term.held,
-    Term.stepped,
-    Term.merged,
-    Term.finished,
-}
+_CONSTRUCTORS = frozenset(map(terms.ref, (*terms.LANGUAGE, Term.leaf, Term.literal, Term.bundle,
+                                          Term.state, Term.held, Term.stepped, Term.merged, Term.finished)))
 
 
 @functools.lru_cache(maxsize=4096)
@@ -57,66 +46,47 @@ def fact(made: Callable[..., BaseExpr], *indices: int) -> BaseExpr:
 
 
 class Binder:
-    """Bind ground `Term` constructor DAGs once bottom-up via public `EGraph.let` for one `EGraph`.
+    """Share typed subexpressions without resolving their constructors again.
 
-    Each binder draws a fresh private nonce prefix so its ephemeral global let names avoid committed
-    symbols, explicit `egg_fn` names, pending batch `let(...)` actions, and later caller bindings on the
-    same graph. Only `Term` constructors are bound; handles never escape the graph's saturation.
+    The declaration tree already carries the type arguments of every call. Replace
+    each term with the same typed reference as EGraph.let and register its definition
+    before any use, including uses inside vectors. The nonce is local to this batch.
     """
 
     def __init__(self, graph: EGraph) -> None:
         self._graph = graph
         self._prefix = f"_dew_{uuid.uuid4().hex}_"
-        self._next = 0
+        self._pending: list = []
+        self._known: dict[TypedExprDecl, TypedExprDecl] = {}
         self.handles: dict[Hashable, Term] = {}
 
-    def _fresh_name(self) -> str:
-        name = f"{self._prefix}{self._next}"
-        self._next += 1
-        return name
+    def register(self, *actions) -> None:
+        if self._pending or actions:
+            self._graph.register(*self._pending, *actions)
+            self._pending.clear()
 
     def bind(self, term: Term) -> Term:
-        """Bind `term` and its `Term` constructor descendants, returning its depth-0 handle."""
-        root_key = expr_parts(term)
-        if (held := self.handles.get(root_key)) is not None:
-            return held
-        rebuilt: dict[Hashable, BaseExpr] = {}
-        stack: list[tuple[BaseExpr, Hashable, tuple[BaseExpr, ...] | None]] = [(term, root_key, None)]
+        root = expr_parts(term)
+        source = cast(RuntimeExpr, term)
+        stack = [(root, False)]
         while stack:
-            node, key, args = stack.pop()
-            if key in self.handles or key in rebuilt:
+            node, ready = stack.pop()
+            if node in self._known:
                 continue
-            if args is None:
-                found_args = get_callable_args(node)
-                if found_args is None:
-                    rebuilt[key] = node
-                    continue
-                pending: list[tuple[BaseExpr, Hashable, tuple[BaseExpr, ...] | None]] = [
-                    (arg, arg_key, None)
-                    for arg in reversed(found_args)
-                    if (arg_key := expr_parts(arg)) not in self.handles and arg_key not in rebuilt
-                ]
-                if pending:
-                    stack.append((node, key, found_args))
-                    stack.extend(pending)
-                    continue
-                args = found_args
-            fn = get_callable_fn(node)
-            new_args = tuple(
-                self.handles[ak] if (ak := expr_parts(arg)) in self.handles else rebuilt.get(ak, arg)
-                for arg in args
-            )
-            if all(new is old for new, old in zip(new_args, args, strict=True)) or not callable(fn):
-                shallow: BaseExpr = node
-            else:
-                shallow = fn(*new_args)
-            if isinstance(node, Term) and isinstance(shallow, Term) and fn in _TERM_CONSTRUCTORS:
-                self.handles[key] = self._graph.let(self._fresh_name(), shallow)
-            else:
-                rebuilt[key] = shallow
-        if (held := self.handles.get(root_key)) is not None:
-            return held
-        lowered = rebuilt.get(root_key, term)
-        if not isinstance(lowered, Term):
-            raise TypeError(f"{lowered!r} is no Term")
-        return lowered
+            call = node.expr
+            if not isinstance(call, CallDecl):
+                self._known[node] = node
+                continue
+            if not ready:
+                stack.append((node, True))
+                stack.extend((arg, False) for arg in reversed(call.args) if arg not in self._known)
+                continue
+            args = tuple(self._known[arg] for arg in call.args)
+            made = TypedExprDecl(node.tp, dataclasses.replace(call, args=args))
+            if call.callable in _CONSTRUCTORS:
+                name = f"{self._prefix}{len(self.handles)}"
+                self._pending.append(let(name, source.__with_expr__(made)))
+                made = TypedExprDecl(node.tp, LetRefDecl(name))
+                self.handles[node] = cast(Term, source.__with_expr__(made))
+            self._known[node] = made
+        return self.handles.get(root, term)

@@ -1,13 +1,13 @@
-"""Check the facts and rewrites the pass actually registers with egglog.
-
-Shape facts range over every admissible layout below. For each other rule one admissible layout
-exercises the declared union over real symbols, its carried dependencies or the bound it publishes.
-The numerical gate also tests each registered family's independent examples in test_algebra.py."""
+"""One traversal of the registered declarations. Prove the real identities at all admitted shapes,
+check the published bounds at the first 64, and run check 1 in both declared directions at the
+largest admitted shape. Shape and dtype facts have independent NumPy and JAX oracles."""
 
 import functools
 import itertools
 import math
+import zlib
 
+import algebra_laws as laws
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,58 +15,41 @@ import pytest
 import sympy
 from egglog import EGraph, Ruleset, String, Vec, declarations as decl, i64, set_
 from jax import lax
+from reference_error import assert_as_exact
 from sympy.core.sympify import sympify
-from sympy.functions.elementary.exponential import exp
-from sympy.simplify.simplify import simplify
 
 from dew.algebra import carry, cost, engine, rules, terms
 
 SHAPES = ((), (2,), (3,), (2, 3), (3, 2), (2, 2), (2, 3, 2), (2, 2, 3))
-"""The universe of shapes each term of a rule takes."""
-
 DOTS = ({"dimension_numbers": (((1,), (0,)), ((), ()))},
         {"dimension_numbers": (((0,), (0,)), ((), ()))},
         {"dimension_numbers": (((2,), (1,)), ((0,), (0,)))},
         {"dimension_numbers": (((1,), (1,)), ((), ()))})
-"""The products' parameters each product of a rule takes: a plain one, its left operand's first axis
-contracted (`x^T @ y`), and a batched one."""
 
 PLAIN = DOTS[0]["dimension_numbers"]
 
 
 BROADCASTS = [{"shape": shape, "broadcast_dimensions": dims} for shape in SHAPES
               for rank in range(len(shape)) for dims in itertools.combinations(range(len(shape)), rank)]
-
 ELEMENTWISE = ({},)
-"""An elementwise equation's parameters: none a real identity reads (its dtype's)."""
 
 
 class Inadmissible(Exception):
     """An instantiation a rule's conditions or its terms' shapes do not admit."""
 
 
+# Conditions a real identity reads nothing of: magnitudes (every instantiation admits them), dtypes, exactness.
 RANGE_FACTS = frozenset({"log2_bound", "reach", "log2_of", "sum_length", "contracted_length", "mode_power",
                          "log2_floor", "least"})
-"""The facts a magnitude condition reads: rounding's, which a real identity reads nothing of."""
 ROUNDING_FACTS = frozenset({"plain", "counting_sum", "narrowed", "same_dtype", "int8_values",
                             "exact_roundtrip"})
-"""Dtype and exactness conditions, which a real identity reads nothing of."""
-
-
-class _Magnitude:
-    """A magnitude condition's value (`RANGE_FACTS`), which every instantiation admits."""
-
-
-MAGNITUDE = _Magnitude()
+MAGNITUDE = object()
 
 
 @functools.cache
 def _unary(name: str):
     """The real function a unary equation named `name` computes, over SymPy and over NumPy."""
-    symbolic = {"exp": exp, "log": sympy.log, "log1p": lambda x: sympy.log(1 + x),
-                "expm1": lambda x: exp(x) - 1, "neg": lambda x: -x, "tanh": sympy.tanh,
-                "abs": sympy.Abs, "sqrt": sympy.sqrt, "rsqrt": lambda x: 1 / sympy.sqrt(x),
-                "logistic": lambda x: 1 / (1 + exp(-x))}[name]
+    symbolic = laws._ELEMENTWISE[name]
     numeric = {"exp": np.exp, "log": np.log, "log1p": np.log1p, "expm1": np.expm1, "neg": np.negative,
                "tanh": np.tanh, "abs": np.abs, "sqrt": np.sqrt, "rsqrt": lambda x: 1 / np.sqrt(x),
                "logistic": lambda x: 1 / (1 + np.exp(-x))}[name]
@@ -97,18 +80,7 @@ def _dot(x, y, params):
     if [x.shape[a] for a in contracted] != [y.shape[a] for a in other_contracted] or (
             [x.shape[a] for a in batch] != [y.shape[a] for a in other_batch]):
         raise Inadmissible("a product's axes of other extents")
-    free_x = [a for a in range(x.ndim) if a not in (*contracted, *batch)]
-    free_y = [a for a in range(y.ndim) if a not in (*other_contracted, *other_batch)]
-    left = np.transpose(x, (*batch, *free_x, *contracted))
-    right = np.transpose(y, (*other_batch, *other_contracted, *free_y))
-    count = math.prod(x.shape[a] for a in contracted)
-    batches = math.prod(x.shape[a] for a in batch)
-    rows, columns = math.prod(x.shape[a] for a in free_x), math.prod(y.shape[a] for a in free_y)
-    left = left.reshape(batches, rows, count)
-    right = right.reshape(batches, count, columns)
-    out = left @ right
-    return out.reshape((*(x.shape[a] for a in batch), *(x.shape[a] for a in free_x),
-                        *(y.shape[a] for a in free_y)))
+    return laws._dot(x, y, params["dimension_numbers"])
 
 
 def _broadcast(x, params):
@@ -116,10 +88,7 @@ def _broadcast(x, params):
     target, dims = params["shape"], params["broadcast_dimensions"]
     if len(dims) != x.ndim or any(x.shape[i] not in (1, target[d]) for i, d in enumerate(dims)):
         raise Inadmissible("a broadcast of another rank or extent")
-    laid = [1] * len(target)
-    for i, d in enumerate(dims):
-        laid[d] = x.shape[i]
-    return np.broadcast_to(x.reshape(laid), target)
+    return laws._shaped("broadcast_in_dim", params, [x])
 
 
 TERM_METHODS = frozenset(form.constructor for form in terms.WRITTEN.values())
@@ -397,35 +366,39 @@ CANDIDATES = {
 
 
 def _instantiations(matched, conditions, *, symbolic: bool):
-    """Reject invalid shapes in NumPy before constructing the corresponding real symbols."""
+    """Filter layouts with NumPy. Once admitted, a symbolic failure is a proof failure."""
     name, pattern = matched
     roles = _variables(pattern, {})
     roles.update(dict.fromkeys(_free(conditions, roles, name), "axis"))
     units = _named(conditions, "unit")
-    positive = (_named(conditions, "positive_scale") | _named(conditions, "positive")
-                | _named(conditions, "normal_scale") | POSITIVE)
+    positive = _named(conditions, "positive_scale") | _named(conditions, "positive") | _logged(pattern)
     inputs = sorted(n for n, role in roles.items() if role == "term" and n not in units)
     parameters = sorted(n for n, role in roles.items() if role != "term" and n not in units)
 
-    def evaluate(shapes, params, *, real):
-        arrays = {n: _operand(n, shape, symbolic=real, positive=n in positive)
-                  for n, shape in zip(inputs, shapes, strict=True)}
-        arrays.update({n: np.asarray(1, dtype=object if real else float) for n in units})
-        run = Evaluated(arrays, params, symbolic=real)
-        value = run.bound[name] = run.value(pattern)
-        return (run, value) if all(run.holds(fact) for fact in conditions) else None
+    def operands(shapes, real):
+        return {n: _operand(n, shape, symbolic=real, positive=n in positive)
+                for n, shape in zip(inputs, shapes, strict=True)} | {
+                    n: np.asarray(1, dtype=object if real else float) for n in units}
 
     for shapes in itertools.product(SHAPES, repeat=len(inputs)):
+        concrete = operands(shapes, False)
+        symbols = None
         for chosen in itertools.product(*(CANDIDATES[roles[n]] for n in parameters)):
             params = dict(zip(parameters, chosen, strict=True))
+            run = Evaluated(concrete, params, symbolic=False)
             try:
-                found = evaluate(shapes, params, real=False)
-                if symbolic and found is not None:
-                    found = evaluate(shapes, params, real=True)
+                run.bound[name] = run.value(pattern)
+                if not all(run.holds(fact) for fact in conditions):
+                    continue
             except (Inadmissible, ValueError, IndexError):
                 continue
-            if found is not None:
-                yield found
+            if symbolic:
+                if symbols is None:
+                    symbols = operands(shapes, True)
+                run = Evaluated(symbols, params, symbolic=True)
+                run.bound[name] = run.value(pattern)
+                assert all(run.holds(fact) for fact in conditions)
+            yield run, run.bound[name]
 
 
 def _named(conditions, fact: str) -> set[str]:
@@ -446,11 +419,11 @@ def _named(conditions, fact: str) -> set[str]:
 
 @functools.cache
 def _operand(name: str, shape: tuple, symbolic: bool, *, positive: bool = False):
-    """A term's value: an array of fresh real symbols (positive ones where `positive`), or of distinct floats
-    (a fresh shape's check), cached read-only."""
+    """A term's value: an array of fresh real symbols (positive ones where `positive`), or of positive floats
+    distinct across elements and names, so a layout or an operand confused shows in the values; read-only."""
     count = math.prod(shape)
     if not symbolic:
-        arr = np.asarray(np.arange(1.0, count + 1.0).reshape(shape) + 0.5)
+        arr = np.random.default_rng(zlib.crc32(name.encode())).uniform(0.5, 1.5, shape)
     else:
         symbols = sympy.symbols(f"{name}_0:{count}", real=True, positive=positive or None) if count else ()
         arr = np.asarray(symbols, dtype=object).reshape(shape)
@@ -458,20 +431,22 @@ def _operand(name: str, shape: tuple, symbolic: bool, *, positive: bool = False)
     return arr
 
 
-POSITIVE = frozenset({"t"})
-"""Terms a rule takes the logarithm of: positive, the logarithm's domain."""
+def _logged(expr) -> set[str]:
+    call = _inner(expr)
+    if not isinstance(call, decl.CallDecl):
+        return set()
+    if (isinstance(call.callable, decl.MethodRef) and call.callable.method_name == "unary"
+            and getattr(_inner(call.args[1]), "value", None) == "log"):
+        return {name for name, role in _variables(call.args[0], {}).items() if role == "term"}
+    return set().union(*map(_logged, call.args))
 
 
 def _extreme(x: np.ndarray, axes, monoid: str, *, symbolic: bool) -> np.ndarray:
     """The maximum or minimum of `x` over `axes`, each axis folded in turn (SymPy's `Max`/`Min` over
     symbols)."""
-    pick = {"max": (sympy.Max, np.maximum), "min": (sympy.Min, np.minimum)}[monoid][0 if symbolic else 1]
-    for axis in sorted(axes, reverse=True):
-        parts = np.moveaxis(x, axis, 0)
-        x = parts[0]
-        for part in parts[1:]:
-            x = np.vectorize(pick, otypes=[object])(x, part) if symbolic else pick(x, part)
-    return np.asarray(x, dtype=object if symbolic else float)
+    if symbolic:
+        return laws._shaped(f"reduce_{monoid}", {"axes": axes}, [x])
+    return np.asarray(getattr(np, monoid)(x, axis=tuple(axes)))
 
 
 def _ordered(expression):
@@ -530,16 +505,29 @@ class Traced(Evaluated):
         return super().value(expr)
 
     def _method(self, name: str, values: list):
-        # Trace only terms a rule assigns a new magnitude.
-        if name == "binary":
+        if name in ("binary", "compare"):
             x, op, y, _ = values
-            return {"add": jnp.add, "sub": jnp.subtract, "mul": jnp.multiply}[op](x, y)
+            return getattr(lax, rules.BOUND_AS.get(op, op))(x, y)
+        if name == "unary":
+            x, op, param = values
+            if op == "integer_pow" and param == "reciprocal":
+                return lax.integer_pow(x, -1)
+            return getattr(lax, op)(x)
         if name == "dot":
             return lax.dot_general(values[0], values[1], values[2]["dimension_numbers"])
         if name == "shaped":
-            return jnp.transpose(values[0], values[2]["permutation"])
+            x, op, params = values
+            if op == "transpose":
+                return lax.transpose(x, params["permutation"])
+            return lax.broadcast_in_dim(x, params["shape"], params["broadcast_dimensions"])
         if name == "reduce":
-            return jnp.sum(values[0], axis=tuple(values[2]))
+            x, op, axes, _ = values
+            return getattr(lax, f"reduce_{op}")(x, tuple(axes))
+        if name == "select":
+            predicate, false, true = values
+            return jnp.where(predicate, true, false)
+        if name == "clamp":
+            return lax.clamp(*values)
         return super()._method(name, values)
 
 
@@ -601,17 +589,32 @@ def _shape_fact(matched, conditions, actions):
     assert proven, "no admissible shapes"
 
 
-def _dtypes():
-    """Seed just the leaf and parameter types. Compare inferred result types with JAX's."""
-    def layer(x, w):
-        wide = x.astype(jnp.float32)
-        total = jnp.broadcast_to(jnp.sum(wide, axis=-1, keepdims=True), wide.shape)
-        selected = lax.select(wide < total, -(wide + wide), total)
-        return (lax.clamp(jnp.float32(-1), selected, jnp.float32(1)), jnp.isfinite(selected),
-                lax.dot(x, w, preferred_element_type=jnp.float32), lax.bitcast_convert_type(wide, jnp.uint32))
+DTYPES = (jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64, jnp.int8, jnp.uint8, jnp.int16, jnp.uint16,
+          jnp.int32, jnp.uint32, jnp.int64, jnp.uint64)
 
-    region = terms.region(jax.make_jaxpr(layer)(jax.ShapeDtypeStruct((4, 8), jnp.bfloat16),
-                                                jax.ShapeDtypeStruct((8, 4), jnp.bfloat16)))
+
+def _dtypes(dtype):
+    """Each term's dtype the facts infer from its leaves' and its parameters' alone is JAX's, over a program
+    of `dtype` operands that sums, selects, clamps, converts, bitcasts and multiplies accumulating wider."""
+    dtype = jnp.dtype(dtype)
+    wider = {2: jnp.float32} if jnp.issubdtype(dtype, jnp.floating) else {1: jnp.int32, 2: jnp.int32}
+    if jnp.issubdtype(dtype, jnp.unsignedinteger):
+        wider = {1: jnp.uint32, 2: jnp.uint32}
+    other = {1: jnp.int8, 2: jnp.int16, 4: jnp.int32, 8: jnp.int64}[dtype.itemsize]
+    if jnp.issubdtype(dtype, jnp.signedinteger):
+        other = {1: jnp.uint8, 2: jnp.uint16, 4: jnp.uint32, 8: jnp.uint64}[dtype.itemsize]
+
+    def layer(x, w):
+        total = jnp.broadcast_to(jnp.sum(x, axis=-1, keepdims=True, dtype=x.dtype), x.shape)
+        selected = lax.select(x < total, -(x + x), total)
+        return (lax.clamp(jnp.zeros((), x.dtype), selected, jnp.ones((), x.dtype)),
+                jnp.isfinite(selected.astype(jnp.float32)),
+                lax.dot(x, w, preferred_element_type=wider.get(dtype.itemsize, dtype)),
+                lax.bitcast_convert_type(selected, other))
+
+    with jax.enable_x64(new_val=True):
+        region = terms.region(jax.make_jaxpr(layer)(jax.ShapeDtypeStruct((4, 8), dtype),
+                                                    jax.ShapeDtypeStruct((8, 4), dtype)))
     graph = EGraph()
     facts = []
     for term, _ in region.shapes:
@@ -622,27 +625,31 @@ def _dtypes():
                      if (fact := engine.dtype_parameter(region, i, primitive, params)) is not None))
     graph.run(rules.FACTS.saturate())
     for term, _ in region.shapes:
-        assert cost.dtype_of(graph, term) == region.dtypes[terms.key(term)], term
+        assert cost.dtype_of(graph, term) == region.dtypes[terms.key(term)], (dtype, term)
 
 
 def _magnitude(action, evaluated, matched, conditions):
-    """A rewrite's intermediate must fit its published range, including contraction length."""
+    """A rewrite's new intermediate fits the range it publishes under every assignment of its inputs' bounds
+    (a counting sum's operands bounded by one), all read from one traced region, each assignment's operands
+    its own."""
     names = sorted(evaluated.arrays)
     counted = _named(conditions, "counting_sum")
-    powers = {name: 0 if name in counted else power
-              for name, power in zip(names, itertools.cycle((3, 5, 0)), strict=False)}
-
+    assignments = sorted({tuple(0 if name in counted else power for name, power in zip(names, chosen, strict=True))
+                          for chosen in itertools.product((3, 5, 0), repeat=len(names))})
     bound = {matched[0]: matched[1], **_bound(conditions)}
 
     def compute(*operands):
-        return Traced(evaluated, dict(zip(names, operands, strict=True)), bound).value(action.call.args[0])
+        return [Traced(evaluated, dict(zip(names, operands[at:at + len(names)], strict=True)), bound).value(
+            action.call.args[0]) for at in range(0, len(operands), len(names))]
 
-    shapes = [jax.ShapeDtypeStruct(evaluated.arrays[name].shape, jnp.float32) for name in names]
+    shapes = [jax.ShapeDtypeStruct(evaluated.arrays[name].shape, jnp.float32) for name in names] * len(assignments)
     region = terms.region(jax.make_jaxpr(compute)(*shapes),
-                          {i: 2.0 ** powers[name] for i, name in enumerate(names)})
-    required = region.magnitudes[terms.key(region.outputs[0])]
-    stated = _power(action.rhs, bound, powers, evaluated)
-    assert required is not None and stated >= required, (stated, required)
+                          {at: 2.0 ** power for at, power in enumerate(itertools.chain(*assignments))},
+                          forms=terms.Skeleton)
+    for output, powers in zip(region.outputs, assignments, strict=True):
+        required = region.magnitudes[terms.key(output)]
+        stated = _power(action.rhs, bound, dict(zip(names, powers, strict=True)), evaluated)
+        assert required is not None and stated >= required, (stated, required, powers)
 
 
 def _symbols(value):
@@ -650,41 +657,103 @@ def _symbols(value):
             for symbol in sympify(entry).free_symbols}
 
 
-def _check_rule(name, rule):
+def _identity(difference):
+    return all(laws._zero(case) for case in _ordered(sympify(difference)))
+
+
+def _on_par(label, matched, conditions, unions, admitted, both):
+    """Lift a small layout from 2 and 3 to 16 and 24 without changing any axis relation."""
+    units = _named(conditions, "unit")
+    positive = _named(conditions, "positive_scale") | _named(conditions, "positive") | _logged(matched[1])
+    counted = _named(conditions, "counting_sum")
+    exact = _named(conditions, "dyadic_scale")
+    integers = _named(conditions, "int8_values")
+    names = sorted(admitted.arrays.keys() - units)
+    named = {matched[0]: matched[1], **_bound(conditions)}
+
+    def widened(shape):
+        return tuple(8 * size for size in shape)
+
+    params = {k: dict(p, shape=widened(p["shape"])) if isinstance(p, dict) and "shape" in p else p
+              for k, p in admitted.params.items()}
+    arrays = {n: _operand(n, widened(x.shape), symbolic=False) for n, x in admitted.arrays.items()}
+    arrays.update({n: np.asarray(1.) for n in units})
+    wide = Evaluated(arrays, params, symbolic=False)
+    wide.bound[matched[0]] = wide.value(matched[1])
+    assert all(wide.holds(condition) for condition in conditions), label
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        operands = []
+        for name in names:
+            shape = arrays[name].shape
+            value = 2.0 ** rng.integers(-3, 4, shape) if name in exact else rng.standard_normal(shape)
+            if name in counted:
+                value = rng.integers(0, 2, shape)
+            if name in integers:
+                value = rng.integers(-128, 128, shape)
+            operands.append(jnp.asarray(np.abs(value) + 0.5 if name in positive else value, jnp.float32))
+        return tuple(operands)
+
+    def side(expr):
+        @jax.jit
+        def computed(*operands):
+            given = dict(zip(names, operands, strict=True))
+            given.update({unit: jnp.ones((), operands[0].dtype) for unit in units})
+            return Traced(wide, given, named).value(expr)
+        return computed
+
+    left = side(matched[1])
+    for action in unions:
+        right = side(action)
+        assert_as_exact(right, left, draw, label, seeds=16)
+        if both:
+            assert_as_exact(left, right, draw, f"{label} back", seeds=16)
+
+
+def _check_rule(name, index, rule):
     matched, conditions, actions = _parts(rule)
     if name == "facts":
         if not any(kind == "set" and _set_name(action) == "dtype" for kind, action in actions):
             _shape_fact(matched, conditions, actions)
         return
-    witness = next(_instantiations(matched, conditions, symbolic=True), None)
-    assert witness is not None, "no admissible shapes"
-    evaluated, value = witness
+    unions = [action for kind, action in actions if kind == "union"]
+    stated = [action for kind, action in actions if kind == "set" and _set_name(action) == "log2_bound"]
+    label = f"{name}[{index}]"
+    reader = None
     if name == "carrying":
         dependency, = conditions
         source = _inner(_sides(dependency)[0])
-        if not isinstance(source, decl.CallDecl) or not isinstance(
-                operand := _inner(source.args[0]), decl.UnboundVarDecl):
-            raise TypeError(f"no operand of {dependency}")
-        reader = operand.name
-        assert _symbols(evaluated.arrays[reader]) & _symbols(value), reader
-    for kind, action in actions:
-        if kind == "set" and _set_name(action) == "log2_bound":
-            _magnitude(action, evaluated, matched, conditions)
-        elif kind == "union":
+        reader = _inner(source.args[0]).name
+    largest = None
+    size = ()
+    for number, (evaluated, value) in enumerate(_instantiations(matched, conditions, symbolic=True)):
+        if reader is not None:
+            assert _symbols(evaluated.arrays[reader]) & _symbols(value), (label, reader, number)
+        # A tie keeps the first admitted layout in declaration order.
+        shape = tuple(x.size * 8 ** x.ndim for x in evaluated.arrays.values())
+        if largest is None or shape > size:
+            largest, size = evaluated, shape
+        for action in unions:
             other = evaluated.value(action)
-            assert np.shape(value) == np.shape(other)
-            for difference in np.asarray(value - other, dtype=object).flat:
-                if difference != 0:
-                    assert all(simplify(expr) == 0 for expr in _ordered(sympify(difference)))
+            assert np.shape(value) == np.shape(other), (label, number)
+            for delta in np.asarray(value - other, dtype=object).flat:
+                assert delta == 0 or _identity(delta), (label, number, delta)
+        if number < 64:
+            for action in stated:
+                _magnitude(action, evaluated, matched, conditions)
+    assert largest is not None, label
+    if unions:
+        _on_par(label, matched, conditions, unions, largest, isinstance(rule, decl.BiRewriteDecl))
 
 
 @pytest.mark.parametrize("name", SETS)
 def test_each_rule_holds_at_its_admitted_shapes(name):
-    """Use each declaration directly, so a layout or direction cannot hide behind its family."""
     if name == "facts":
-        _dtypes()
+        for dtype in DTYPES:
+            _dtypes(dtype)
     group = SETS[name]
     if not isinstance(group, Ruleset):
         raise TypeError(f"{name} contains a schedule instead of rule declarations")
-    for rule in group.__egg_ruleset__.rules:
-        _check_rule(name, rule)
+    for index, rule in enumerate(group.__egg_ruleset__.rules):
+        _check_rule(name, index, rule)

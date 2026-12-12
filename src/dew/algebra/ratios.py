@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src.lax import lax as lax_internal
-from jax.interpreters import ad, batching
+from jax.interpreters import ad, batching, mlir
 from jax.sharding import PartitionSpec, UnreducedKind
 
 from dew.algebra import bands, scaled, windows
@@ -35,7 +35,7 @@ from dew.algebra.windows import (
 )
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.float_bits import raw_fields
+from dew.nn.float_bits import raw_fields, widened_exactly
 from dew.nn.precision import at_least_fp32
 
 
@@ -439,7 +439,37 @@ def _exceptional_products(operands, form: Ratio, rank: int):
     return jnp.squeeze(total, form.axis) if form.reduced else total
 
 
-def _ratio_value(*operands, form: Ratio):
+def _wide_products(operands, form: Ratio, rank: int):
+    """One binary64 window for a higher derivative of a binary32 contraction on CPU.
+
+    A replay read has up to three factors per term and one common scale. Each factor,
+    including the scale, lies between 2^-149 and 2^128 in magnitude when nonzero.
+    Binary64 holds all four exponents together, even with a machine word of headroom
+    for the reduction, and multiplies two binary32 significands exactly. Keep the
+    compensation through cancellation and multiply the common scale only once.
+    """
+    with jax.enable_x64():
+        wide = [_laid_to(widened_exactly(x, jnp.float64), rank) for x in operands]
+        products = [functools.reduce(jnp.multiply, (wide[i] for _, i in factors))
+                    for _, factors in form.numerator]
+        axes = (*form.over, *form.across)
+        pairs = [windows._halved_compensated(product, axes) for product in products]
+        high, low = functools.reduce(lambda a, b: scaled.compensated_pair(*a, *b), pairs)
+        value = (high + low) * form.numerator[0][0]
+        return value.astype(jnp.float32)
+
+
+def _fits_wide(form: Ratio) -> bool:
+    if (form.order < 2 or form.products or form.denominator or form.reduced or form.store_subnormal
+            or not form.numerator or form.owed):
+        return False
+    coefficient = form.numerator[0][0]
+    return (2.0 ** -149 <= abs(coefficient) < 2.0 ** 128 and
+            all(scale == coefficient and 1 <= len(factors) <= 3 and all(kind == "v" for kind, *_ in factors)
+                for scale, factors in form.numerator))
+
+
+def _ratio_value(*operands, form: Ratio, cpu: bool = False):
     """A ratio's value (`Ratio`): its sum (`_ratio_sum`) landed once (`_landed`), over its operands' whole
     extent (`_ratio_abstract`'s), each of its sums broadcast to it, at every order (the law's `u^2` before its
     one landing, docs/design/algebra.md §6): a first derivative a plain evaluation holds is no ratio's
@@ -447,7 +477,11 @@ def _ratio_value(*operands, form: Ratio):
     rank = max(operand.ndim for operand in operands)
     if form.ieee_products:
         finite = tuple(jnp.where(jnp.isfinite(operand), operand, 0.0) for operand in operands)
-        total = _landed(_ratio_sum(finite, form), operands[0].dtype, store_subnormal=form.store_subnormal)
+        if cpu and all(x.dtype == jnp.float32 for x in operands) and _fits_wide(form):
+            total = _wide_products(finite, form, rank)
+            total = jnp.where(total == 0, jnp.zeros_like(total), total)
+        else:
+            total = _landed(_ratio_sum(finite, form), operands[0].dtype, store_subnormal=form.store_subnormal)
         special = _exceptional_products(operands, form, rank)
         landed = jnp.where(jnp.isfinite(special), total, special)
     else:
@@ -1238,6 +1272,8 @@ under differentiation (`_ratio_jvp`) and transposition (`_ratio_transpose`): the
 every derivative is one, its terms formed exactly and summed compensated at a power of two common to the
 row, landed once, so no tangent is a float formed apart from its sum (the degenerate sweep's class: a
 coefficient's tangent flushed or overflowed apart from the terms it cancels against)."""
+mlir.register_lowering(ratio_p, mlir.lower_fun(scaled._alike(functools.partial(_ratio_value, cpu=True)),
+                                              multiple_results=False), platform="cpu")
 ad.primitive_jvps[ratio_p] = _ratio_jvp
 ad.primitive_transposes[ratio_p] = _ratio_transpose
 

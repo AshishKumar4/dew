@@ -256,8 +256,7 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
         narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
                         key=lambda dtype: jnp.finfo(dtype).minexp)
         facts.append(set_(rules.least()).to(int_(int(jnp.finfo(narrowest).minexp))))
-    if facts:
-        graph.register(*facts)
+    binder.register(*facts)
     return binder.handles
 
 

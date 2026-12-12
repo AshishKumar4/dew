@@ -18,11 +18,8 @@ def _merge(outputs, totals, anchors):
 
 
 def _ways(fn, label: str):
-    """`fn` each way a cell runs the law (`WAYS`): op by op, eagerly, and jitted as an arm a GPU tier part's
-    prepare compiles ahead at its host inputs and its run runs from that program (`reference_error.ahead_arm`,
-    `fn` jitted outside a part), under `label`, one program a label. A cell of several arms runs each before
-    it judges any: a prepare's arm gives zeros, and a check between two would fail there, the arms after it
-    never compiled ahead."""
+    """`fn` each way a cell runs the law (`WAYS`): op by op, eagerly and jitted ahead as a GPU tier part runs it,
+    each run before any is judged."""
     def eager(*args):
         with jax.disable_jit():
             return fn(*args)
@@ -41,15 +38,12 @@ WAYS = [pytest.param("jitted", marks=CPU_LANE), pytest.param("op by op", marks=C
 tiers, each from the programs its tier's prepare compiled ahead (`_ways`)."""
 
 FLOAT64_WAYS = [way for way in WAYS if way.values != ("on a tpu",)]
-"""The ways a float64 law runs (`WAYS`), a TPU's apart: a TPU keeps float64 as pairs of float32s within
-float32's range (`arm_arithmetic.float64_host`), where 2^900 is none, and a float64 truth computes on its
-host's CPU, the CPU lane's way (rows 10664, 10759: the TPU tiers' float64 merge was red on v5e and v6e)."""
+"""The ways a float64 law runs, a TPU's apart: it keeps float64 as float32 pairs (rows 10664, 10759)."""
 
 
 def _gradients_derivatives_along(o, w, along_outputs, along_masses):
-    """The gradient of the first merged channel as to the totals (anchors 0), differentiated along
-    `along_outputs` and along `along_masses` forward over reverse and reverse over reverse: one program for
-    every case of its shapes, its directions arguments, so a jit compiles it once."""
+    """The first merged channel's gradient as to the totals differentiated along outputs and masses, forward and
+    reverse over reverse, one program for every case of its shapes."""
     def gradient(o, w):
         return jax.grad(lambda each: _merge(o, each, jnp.zeros_like(each))[0])(w)
 
@@ -72,11 +66,8 @@ GRADIENTS = {
 @pytest.mark.parametrize("case", list(GRADIENTS))
 @pytest.mark.parametrize("way", WAYS)
 def test_the_derivatives_of_the_merges_gradient_are_the_laws(case, way):
-    """The gradient as to the totals, differentiated along the outputs and along the masses, forward over
-    reverse and reverse over reverse, the law's (`merged_p`, its derivative and its terms' primitives of
-    their own, which a reverse pass keeps): at a zero gap 1/4 where a reverse pass that inlined the
-    derivative's primal differentiated its frexp to 2; a state of no mass moved by its own total and gap
-    (-1, and the Hessian's product 1 and 3); a subnormal gap finite."""
+    """The merge's gradient differentiated along outputs and masses is the law's: 1/4 at a zero gap, a massless
+    state moved by its own total and gap, a subnormal gap finite."""
     outputs, totals, along_outputs, along_masses, mixed, hessian = (np.asarray(x, np.float32)
                                                                     for x in GRADIENTS[case])
     along_o, forward, reverse = (np.asarray(x) for x in _ways(
@@ -88,9 +79,8 @@ def test_the_derivatives_of_the_merges_gradient_are_the_laws(case, way):
 
 @pytest.mark.parametrize("way", FLOAT64_WAYS)
 def test_a_float64_merge_keeps_what_float64_holds(way):
-    """A merge of float64 states (a truth's) sums its terms placed beneath float64's largest power, not
-    float32's: outputs 2^900, -2^900 and 2^-900 at unit totals and one anchor merge to 2^-900 / 3, bit for
-    bit, which a sum placed by float32's range shifted beneath float64's least, to zero."""
+    """A float64 merge places its terms beneath float64's largest power: 2^900, -2^900 and 2^-900 merge to
+    2^-900 / 3, bit for bit."""
     with jax.enable_x64(new_val=True):
         outputs = np.asarray([[2.0 ** 900], [-(2.0 ** 900)], [2.0 ** -900]])
         merged = _ways(_merge, "a float64 merge")[way](outputs, np.ones(3), np.zeros(3))

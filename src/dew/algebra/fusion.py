@@ -75,6 +75,7 @@ from dew.nn.programs import (
     entrywise,
     equations,
     inlined,
+    interpreted,
     ragged_layout,
     shape_of,
     with_bodies,
@@ -131,33 +132,28 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
         return jaxpr
     base = choice_context(_base)
-    index = Index(jaxpr)
-    front = _front(index, base)
+    eligible_products, front = eligible(index, _base=base)
     held = {place for region in front for place in region.places}
     products = []
-    for found in _outside(index, held):
-        selected = taken(index, found, _base=base)
-        if selected is not None:
-            products.append(selected)
-        if selected != found and (made := decided(index, found, _base=base)).candidate is not None:
-            _listed(made)
-    # A norm a product's prologue replays is the product's (`_prologue`), as an epilogue's norm is.
-    held |= {place for region in products for place in region.replayed}
-    written = front + recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
-    if not products and not written:
-        return jaxpr
-    written += [_written_product(jaxpr, index, region, base) for region in products]
-    return _spliced(jaxpr, written, _base=base)
+    for found in eligible_products:
+        if (selection := _taken(index, found, base, report=True)) is not None:
+            region, decision = selection
+            held.update(region.replayed)
+            products.append(_written_product(index, region, decision))
+    # A norm taken by a product cannot also be written as a separate launch.
+    norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
+    return _spliced(jaxpr, [*front, *norms, *products], _base=base)
 
 
-def _written_product(jaxpr: jcore.Jaxpr, index: Index, region: Region, base: tuple[Hashable, Hashable]
-                     ) -> Written:
-    """A product region the pass takes as its splice writes it (`_spliced`): its call (`_fusing`, its bare
-    product's launch the one its weighing decided, `_launch_of`), keyed by its structure."""
+def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
+    """A bare product can run the launch selected while pricing it."""
     from dew.nn.kernels import fused_gemm
 
+    launch = None
+    if _is_direct(region) and not region.form.transpose_lhs and decision.analysis is not None:
+        launch = decision.analysis.launch
     return Written(region.places, region.inputs, region.outputs, region.at,
-                   _fusing(jaxpr, region, fused_gemm, _launch_of(index, region, base)),
+                   _fusing(index.jaxpr, region, fused_gemm, launch),
                    ("product", index.structure(region.inputs, region.replayed, region.outputs)))
 
 
@@ -188,14 +184,22 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
         return jaxpr
     trial, made = _opened(jaxpr, meanings)
     index = Index(trial)
-    held = {place for region in _front(index, base) for place in region.places}
-    fused = {place for found in _outside(index, held)
-             if (selected := taken(index, found, _base=base)) is not None
-             and _writes(written := _written_product(trial, index, selected, base),
-                         _held_trace(written, base))
-             for place in selected.replayed}
-    kept = {place: meanings[place] for place, laid in made.items() if fused.intersection(laid)}
-    return _opened(jaxpr, kept)[0] if kept else jaxpr
+    products, _ = eligible(index, _base=base)
+    opened = {place for places in made.values() for place in places}
+    fused = set()
+    for product in products:
+        # Dropping stages cannot introduce a use of an opened launch. Trace only
+        # replacements that can affect whether this trial changes the program.
+        if opened.isdisjoint(product.replayed):
+            continue
+        selection = _taken(index, product, base)
+        if selection is None or opened.isdisjoint(selection[0].replayed):
+            continue
+        written = _written_product(index, *selection)
+        if _writes(written, _held_trace(written, base)):
+            fused.update(selection[0].replayed)
+    kept = {place: meanings[place] for place, laid in made.items() if not fused.isdisjoint(laid)}
+    return trial if len(kept) == len(made) else _opened(jaxpr, kept)[0] if kept else jaxpr
 
 
 def _launched_arithmetic(equation: jcore.JaxprEqn
@@ -296,17 +300,6 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
     return with_equations(jaxpr, written, outvars=[read(atom) for atom in jaxpr.outvars]), made
 
 
-def _launch_of(index: Index, region: Region, base: tuple[Hashable, Hashable]):
-    """The launch a bare product's weighing decided (`decided`'s analysis, `fused_gemm.analysis`'s
-    `launch`), which its written call runs as it is (`gemm.gemm`'s `selected`: its selection, a kernel's
-    derivation and certification, made once a region, not again where it is written; re-selected there
-    where the call no longer fits it); None for any other region and a decision holding no analysis."""
-    if not _is_direct(region) or region.form.transpose_lhs:
-        return None
-    analysis = decided(index, region, _base=base).analysis
-    return None if analysis is None else analysis.launch
-
-
 def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
              ) -> tuple[tuple[Region, ...], list[Written]]:
     """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
@@ -329,13 +322,15 @@ def _outside(index: Index, held: set[int]) -> Iterator[Region]:
     return (found for found in regions(index) if held.isdisjoint(found.places))
 
 
-def _taken(index: Index, found: Region, decided: Callable[[Region], RegionDecision]) -> Region | None:
-    """`found`, or where a stage keeps it from fusing (a prologue or an epilogue the template refuses, or one
-    that does not pay), the region with the most stages of fewer the template takes (`_fewer`, each
-    `decided` once for its structure), its product the template's where it can be and the stages it drops
-    left as the program wrote them, XLA's beside the launch; None where none is taken (row 8996: a refused
-    epilogue left the product a plain dot)."""
-    return next((region for region, decision in _walked(index, found, decided) if decision.taken), None)
+def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable], *,
+           report: bool = False) -> tuple[Region, RegionDecision] | None:
+    """Keep the first accepted decision beside its region, including the bare launch."""
+    for region, decision in _walked(index, found, lambda r: decided(index, r, _base=base)):
+        if decision.taken:
+            return region, decision
+        if report and region is found and decision.candidate is not None:
+            _listed(decision.candidate)
+    return None
 
 
 def _walked(index: Index, found: Region, decided: Callable[[Region], RegionDecision]
@@ -398,7 +393,7 @@ def _is_direct(region: Region) -> bool:
 
 def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None) -> Callable:
     """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), its bare
-    product running the launch `selected` where given (`_launch_of`), else `fused_gemm.fused` over the
+    product running the launch `selected` where given (`_written_product`), else `fused_gemm.fused` over the
     region as the program wrote it (`_replayed`)."""
     replay = _replayed(jaxpr, region, fused_gemm, selected)
     return _laid(region, replay if _is_direct(region) else (
@@ -922,8 +917,8 @@ def taken(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | No
     a written region: `fused_program` sets aside first a region an attention or recurrence region
     `recognize` writes holds an equation of (`regions`), and writes no selected region whose call's traced
     types differ from the program's (`_traced`, `_unwritten`)."""
-    base = choice_context(_base)
-    return _taken(index, region, lambda found: decided(index, found, _base=base))
+    selection = _taken(index, region, choice_context(_base))
+    return None if selection is None else selection[0]
 
 
 def _regions(index: Index) -> list[Region]:
@@ -1019,44 +1014,32 @@ def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[i
     return tuple(place for place in prologue if place not in held)
 
 
+def window(jaxpr: jcore.Jaxpr, inputs: Sequence, places: Sequence[int], outputs: Sequence) -> jcore.Jaxpr:
+    """The open portion of a body evaluated by a recognition proof or replayed by a launch."""
+    debug = (jaxpr.debug_info._replace(arg_names=None, result_paths=None) if jaxpr.debug_info is not None
+             else jcore.DebugInfo("algebra", "window", None, None))
+    return jcore.Jaxpr([], list(inputs), list(outputs), [jaxpr.eqns[place] for place in places], debug_info=debug)
+
+
 def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None):
-    """The region as the program wrote it, a function of its inputs returning its outputs, its product
-    `fused_gemm.product` where stages may fuse, or `gemm.gemm` / `gemm.gemm_t` directly for direct regions
-    (`_is_direct`), declared at its dot's precision and result dtype, a bare product's launch `selected`
-    where given. Its rows held in several axes, it replays over them flattened as its plan lays each value
-    (`_Laid`), as a matrix's region replays: `_laid` lays the region's own values onto it."""
-    direct = _is_direct(region)
-    plan = region.laid
+    """Run a product's region with the template product and the tile's layout rules."""
+    body = window(jaxpr, region.inputs, region.replayed, region.outputs)
+    product = jaxpr.eqns[region.product]
+    issue = bound if region.laid is None else region.laid.bound
+
+    def stage(equation, operands):
+        if equation is product:
+            (traced,) = _shapes(equation.outvars)
+            return [_product(region.form, operands, equation.params["precision"], traced.dtype,
+                             fused_gemm, direct=_is_direct(region), selected=selected)]
+        if (activation := activation_name(equation)) is not None:
+            from dew.nn import activations
+
+            return [activations.gated_hook(activation)(*operands)]
+        return issue(equation, operands)
 
     def replay(*inputs):
-        values = dict(zip(region.inputs, inputs, strict=True))
-
-        def read(atom):
-            return atom.val if isinstance(atom, jcore.Literal) else values[atom]
-
-        for place in region.replayed:
-            equation = jaxpr.eqns[place]
-            operands = [read(atom) for atom in equation.invars]
-            if place == region.product:
-                # At its traced result's dtype, the dot's own (JAX's rule, not a promotion of its operands').
-                (traced,) = _shapes(equation.outvars)
-                made = [_product(region.form, operands, equation.params["precision"], traced.dtype,
-                                 fused_gemm, direct=direct, selected=selected)]
-            elif (activation := activation_name(equation)) is not None:
-                # A gated product's arithmetic as an epilogue traces it, whatever route its span's body took.
-                from dew.nn import activations
-
-                made = [activations.gated_hook(activation)(*operands)]
-            elif plan is not None:
-                made = plan.bound(equation, operands)
-            else:
-                # As written, a manual mesh's casts among them (`pvary`, its axes the program's): on whole
-                # arrays a cast is the program's own, and a kernel's tile reads it as the value it casts (the
-                # Pallas fuser's rule for it). Bound as `jax.core.eval_jaxpr` binds it (`bound`: a declared
-                # derivative's rule rebuilt from its programs, Dew's logistic's).
-                made = bound(equation, operands)
-            values.update(zip(equation.outvars, made, strict=True))
-        return tuple(values[var] for var in region.outputs)
+        return tuple(interpreted(body, (), inputs, stage))
 
     return replay
 
@@ -1362,14 +1345,12 @@ def _candidate(index: Index, region: Region, found) -> Candidate | None:
     return Candidate(timed[1], timed[0], fused * timed[1], apart)
 
 
-def _listed(made: RegionDecision) -> None:
+def _listed(candidate: Candidate) -> None:
     """The route a region not fused reports where it is a whole step's A/B candidate
     (`RegionDecision.candidate`): its epilogue XLA's beside the fused launch it prefers, refused for that A/B
     with its receipt's ratio and both prices, so the step's routes list it (`generation.routes`)."""
     from dew.nn.kernels.selection import Refusal
 
-    candidate = made.candidate
-    assert candidate is not None
     generation.route(generation.Choice.GEMM_EPILOGUE, kernel="xla", preferred="fused", refusal=Refusal(
         "step_ab", f"estimated from its matrix's nearest receipt ({candidate.timed_rows} rows: the template "
         f"{candidate.ratio:.3f}x XLA's dot), fused {candidate.fused * 1e6:.1f} us against "

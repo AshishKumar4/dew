@@ -27,9 +27,7 @@ def rows(seed: int, *shapes) -> tuple[jax.Array, ...]:
 
 
 def traces_cheaper(traced, *operands) -> bool:
-    """Whether tracing `traced` splices a form the model prices cheaper than the region as traced (the
-    rewrite report's `spliced` and `before`/`after`): what a rewrite is, read from the pass's own record, not
-    from the operations the rewritten program happens to hold."""
+    """Whether tracing `traced` splices a form priced cheaper than as traced, read from the rewrite report."""
     with report.refusals():
         jax.make_jaxpr(traced)(*operands)
         return any(made.spliced and made.after < made.before for made in report.rewrites())
@@ -57,11 +55,8 @@ def test_each_rule_holds_its_right_side_to_its_left_side():
 
 
 def test_each_rule_holds_its_rounding_class_on_its_adversarial_families():
-    """Each registered rule on its adversarial families (`rules.Drawn.adversarial`: rows of zero, one
-    element a row, cancelling and near-equal operands), by its set's rounding class (docs/design/algebra.md
-    §3): an `exact` or `bounded` rule's right side is on par with its left against the float64 truth
-    (check 1) on every one; a `reorders` rule's is finite wherever its left side is and exactly zero wherever
-    its left side is."""
+    """Each registered rule on its adversarial families, by its rounding class: `exact` and `bounded` right sides
+    hold check 1 on every one; a `reorders` right side is finite and zero wherever its left side is."""
     for name, (left, right, draw) in algebra.rules.instances().items():
         rounding = algebra.rules.qualified()[name.split(": ", 1)[0]].rounding
         written, made = jax.jit(left), jax.jit(right)
@@ -77,9 +72,7 @@ def test_each_rule_holds_its_rounding_class_on_its_adversarial_families():
 
 
 def test_each_rewrites_right_side_holds_check_2():
-    """Each registered rewrite's right side (`rules.instances`), run one operation at a time, holds every
-    element within its operation's certified contract (check 2, tests/certified.py; docs/design/algebra.md
-    §3: at each rule's site), on the first rows of its own draws."""
+    """Each registered rewrite's right side holds check 2 on its first draws, one operation at a time."""
     from certified import assert_certified
 
     for name, (_, right, draw) in algebra.rules.instances().items():
@@ -156,10 +149,8 @@ def _verdicts_in_a_process(store, *arguments, **options) -> dict:
 
 def _ran_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None,
                       changed_as: str | None = None) -> list:
-    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests
-    of the programs it solved, the form it took, its price and its solves by their verdicts' outcome. With
-    `changed` (a function's name and the directory `CHANGED_CODE` is written to), that function's code is
-    `CHANGED_CODE`'s (its function `changed_as` where named)."""
+    """`EXTRACTED_IN_A_PROCESS` in a process of its own keeping the store at `store`: digests, form, price and
+    solves by verdict; `changed` swaps a function's code for `CHANGED_CODE`'s."""
     env = {**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)}
     if changed is not None:
         function, directory = changed
@@ -195,33 +186,15 @@ exec(compile("def _solved(*arguments):\\n    return _solved_before(*arguments)\\
      {"_solved_before": _solved_before}, _unsourced)
 _solved_unsourced = _unsourced["_solved"]
 '''
-"""Functions of the extraction's with their code changed (`_extracted_in_a_process`'s `changed`): a lane's
-tree beside main's, each computing what the function it stands for computes, and the verdict's writer with
-no source to read (`_solved_unsourced`)."""
+"""Extraction functions with their code changed, each computing what it stands for."""
 
 
 def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_same(tmp_path):
-    """The exact extractor (`extract.extracted`, the oracle's solver), each run a process of its own:
-    - it states one integer program for one e-graph in every process, and so takes one of its equal-priced
-      forms in every one: its rows read each node's child classes in the order the node reads them, where a
-      set's order, its members' hashes', moved with the process's (`PYTHONHASHSEED`) and HiGHS's choice among
-      a tie with it;
-    - its verdict on an integer program (`extract._Program._least`) is kept in the derived store and read by
-      another process keeping the store in the same place, which solves no program and takes the first's
-      form at its price; a process whose solves set another option (a time limit) solves the programs again
-      (`extract.oracle`), and one keeping its store elsewhere solves them again too (row 15743: models' tests
-      under the oracle solved the same programs again in every test, most of a session's time);
-    - the verdict is named by the code that solves and keeps it (`extract._solved`, the store's verdict codec:
-      `stored.verdict_code`): a process whose verdict writer's code differs (a lane's tree sharing the store
-      with main's) solves every program again, while one whose code only states the program differently
-      (`_Program._least`), the same arrays, reads them and solves none (row 15797);
-    - a process whose verdict writer's source cannot be read (a sourceless import, a checkout whose file is
-      gone: `stored.verdict_code` None) reads none of the verdicts kept, solving every program, and keeps
-      none, taking the same form at the same price (row 15797's review);
-    - each solve is recorded by its verdict's outcome (`records.verdicts`, a session's receipt's): solved cold
-      over an empty store, held warm over the store it kept, unkeyable where the writer's source is unread,
-      and solved again past verdicts the store holds but refuses (their text not their own); never a solve
-      uncounted (row 15830: a fallback to the solver no receipt told from reuse)."""
+    """The exact extractor, a process each run: one integer program for one e-graph in every process whatever
+    its hash seed; its verdict kept in the store and read by a process sharing it (another option or another
+    store solves again: row 15743); named by the code that solves and keeps it, so another writer solves again
+    and a restated program does not (row 15797); an unreadable writer source reads and keeps none; every
+    solve recorded by its outcome (row 15830)."""
     store = tmp_path / "shared"
     *made, cold = _ran_in_a_process(store)
     programs, form, price = made
@@ -244,10 +217,7 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
 
 
 def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold(tmp_path, monkeypatch):
-    """An integer program whose verdict another process keeps just after this one's read found none
-    (`stored.verdict` missing, then `keep_verdict` from elsewhere): its solve counts as cold (`solved`), the
-    outcome of the one read it made, never `refused`, which a second look at the store, finding the
-    newcomer's file, called it (row 15830's review)."""
+    """A verdict another process keeps after this one's miss counts this solve as cold (row 15830's review)."""
     from scipy.sparse import csr_array
 
     from dew.algebra import extract, records, stored
@@ -268,10 +238,7 @@ def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold
 
 
 def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
-    """A reciprocal squared 16 times (`x^-65536`) read by the factored view (`factored.normalized`, an error
-    search's `normalized` candidate): its quotient's divisors pass the view's degree (`factored.DEGREE`), so
-    it is read as an atom and its form divides at most that often, where it wrote 65,536 nested divisions
-    before any candidate was judged (row 15818)."""
+    """A reciprocal squared 16 times is read as an atom past the factored view's degree (row 15818)."""
     from dew.algebra import factored, terms
 
     def chain(x):

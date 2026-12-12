@@ -529,11 +529,7 @@ def _window(index: fusion.Index, places: Sequence[int], inputs: Sequence[jcore.V
     closing over them computes them."""
     reading = set(places)
     held = [var for var in index.consts if index.readers[var] & reading]
-    win_debug = (index.jaxpr.debug_info._replace(arg_names=None, result_paths=None)
-                 if index.jaxpr.debug_info is not None
-                 else jcore.DebugInfo("algebra_recognize", "window", None, None))
-    window = jcore.Jaxpr([], [*held, *inputs], list(outputs), [index.jaxpr.eqns[place] for place in places],
-                         debug_info=win_debug)
+    window = fusion.window(index.jaxpr, [*held, *inputs], places, outputs)
     return jcore.jaxpr_as_fun(jcore.Jaxpr(window, [])), [index.consts[var] for var in held]
 
 

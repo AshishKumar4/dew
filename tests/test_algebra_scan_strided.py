@@ -31,9 +31,8 @@ def _operands(parts, first, direction, stride, *, strided):
     (2, 2, 21), (3, 3, 20), (3, 2, 21),
 ], ids=["s2-aligned", "s3-aligned", "s3-offstride"])
 def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin, through):
-    """Forked document segments (`prepare(chunk, window=(origin, through))`, `replay` and `backward` with
-    `walked` hooks) under `readout_stride > 1`, including a declared `reset` operand (`_unreset`) and
-    off-stride boundaries, keep update-space indices while emitting and differentiating `T // stride` rows."""
+    """Forked document segments with walked hooks under `readout_stride > 1`, a declared reset among them, keep
+    update-space indices while emitting and differentiating `T // stride` rows."""
     chunk = 24
     readouts = chunk // stride
     forms_full, forms_strided = _forms(stride)
@@ -132,11 +131,9 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
 
 @pytest.mark.parametrize("stride", [2, 3], ids=["s2", "s3"])
 def test_a_strided_replays_hook_rescales_the_query_its_emitting_row_reads(stride):
-    """A walk's `before` hook takes a token's operands and returns those the token uses (`scan._replayed`):
-    under `readout_stride > 1` an emitting row's readout-only query is among them, so a hook that rescales
-    the query rescales that row's readout and its cotangent, as the unstrided replay's does; and a hook that
-    takes a declared reset's flag (a document's memory loaded where it starts, the replay's own reset off)
-    returns the row's operands without it, at a substep and at an emitting row alike."""
+    """Under `readout_stride > 1` a `before` hook rescales an emitting row's readout-only query and its
+    cotangent as the unstrided replay does, and a hook taking a reset's flag returns the row's operands
+    without it."""
     chunk = 12
     readouts = chunk // stride
     forms_full, forms_strided = _forms(stride)

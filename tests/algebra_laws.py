@@ -15,20 +15,16 @@ in any chunking, merged in any tree (a split walk's fix-up, a split decode's com
 and by `declared` its finish is the function; `finish` commuting with any split follows, as it is applied to
 equal states. A metamorphic test then only samples what this proves.
 
-The proof is over the reals: each form traced (`jax.make_jaxpr`) and its program evaluated over SymPy
-symbols, every element its own symbol, a dtype's largest magnitude read as a finite value below every other
-(`LEAST`: the empty state's anchor, whose weights vanish); each comparison the sides hold (a mask's position
-against a key's) decided each way in turn (`_cases`), each maximum and minimum by each order of the values it
-compares (`_orderings`), and the two sides' difference zero as a rational function of exponentials
-(`_zero`). A certificate is a reduced-tile proof: the laws hold of the forms at the small tile they were
-proven at. A kernel's tile shares it where its forms' structure (`skeleton`) is that tile's and its extents
-are equal and unequal as that tile's are (tests/test_algebra_laws.py), so a broadcast or reshape that confuses
-two axes shows the same at both; each structure is proven at two and at three walked elements a tile, so a
-form that holds its laws at two and breaks them at more (a sum as a tile's maximum plus its minimum) shares
-no kernel's certificate. That a law proven at three holds at a kernel's extents is not proven: a form whose
-reductions treat their elements alike holds its laws at any extent in every case the suite has seen."""
+The proof is over the reals: each form traced and its program evaluated over SymPy symbols, every element
+its own symbol, a dtype's largest magnitude read as a finite value below every other (`LEAST`: the empty
+state's anchor, whose weights vanish, as its exponentials underflow); each comparison the sides hold decided
+each way in turn (`_cases`; a row that sees no key, where the declared softmax is 0/0, is no case), each
+maximum and minimum by each order of the values it compares (`_orderings`), and the two sides' difference
+zero as a rational function of exponentials (`_zero`). A certificate is a reduced-tile proof, shared by a
+kernel's tile whose forms' structure (`skeleton`) and pattern of equal extents are the small tile's
+(tests/test_algebra_laws.py); that a law proven at three walked elements holds at a kernel's extents is not
+proven."""
 
-import dataclasses
 import functools
 import itertools
 import math
@@ -49,17 +45,6 @@ from dew.algebra import SATURATION, forms, walks
 from dew.nn import programs
 
 LAWS = ("identity", "associative", "consistent", "declared")
-"""The laws a certificate proves, in the order it proves them."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Certificate:
-    """A derived algebra's laws, proven over the reals (`LAWS`), at the tile `shapes` (by operand: its shape
-    and dtype), with the side conditions the proof read (`conditions`)."""
-
-    laws: tuple[str, ...]
-    shapes: tuple
-    conditions: tuple[str, ...]
 
 
 class Unlawful(ValueError):
@@ -70,25 +55,10 @@ class Unlawful(ValueError):
         self.law = law
 
 
-EMPTY_ROWS = ("a row that sees no key, where the declared function has no value (its softmax 0/0), is no "
-              "case of a law: the walk's own value there is its template's")
-"""The rows a certificate's laws read nothing of (`_cases`)."""
-
-EMPTY_CONDITION = ("a float's largest magnitude is read as a value past every other (`LEAST`): an anchor at "
-                   "a dtype's least weighs its unseen logits zero, as its exponentials underflow")
-
-
-def reduced(shapes: Mapping, walked: Mapping[str, int]) -> dict:
-    """The tile a certificate is proven at: extent 2 along each operand's walked axis (`walked`, by name),
-    1 along every other, each dtype as given."""
-    return {name: (tuple(2 if axis == walked.get(name) else 1 for axis in range(len(shape))), dtype)
-            for name, (shape, dtype) in shapes.items()}
-
-
 def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable, declared: Callable,
-            shapes: Mapping, walked: Mapping[str, int], mapped: Callable | None = None) -> Certificate:
+            shapes: Mapping, walked: Mapping[str, int], mapped: Callable | None = None) -> None:
     """`LAWS` proven for forms `init(shapes)`, `step(state, tiles)`, `merge(a, b, shapes=)` and
-    `finish(state, tiles, shapes=)` at `shapes` (`reduced`'s), `declared(**operands)` the function over the
+    `finish(state, tiles, shapes=)` at `shapes`, `declared(**operands)` the function over the
     whole operands, each traced at its operands' own dtypes; `Unlawful` where a law fails. An output along the
     walked axis, which `finish` gives as None, is each tile's own (`mapped(tiles)`, `Derived.mapped`): the
     tiles' joined along it are the declared function's."""
@@ -100,8 +70,7 @@ def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable
         tile = _symbolic_tiles(shapes, "t0")
         _equal("declared", _outputs(_evaluate(mapped, (tile_types,), (tile,))),
                _outputs(_evaluate(lambda given: declared(**given), (tile_types,), (tile,))))
-        return Certificate(("declared",), tuple((name, shape, str(dtype)) for name, (shape, dtype)
-                                                in shapes.items()), (EMPTY_CONDITION, EMPTY_ROWS))
+        return
     state_types = tuple(jax.ShapeDtypeStruct(np.shape(part), part.dtype) for part in empty)
     # Each tile's walked operands its own, its others whole and shared, as a walk's tiles hold them.
     first = _symbolic_tiles(shapes, "t0")
@@ -148,8 +117,6 @@ def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable
                         in enumerate(zip(parts[0].shape, np.shape(their), strict=True)) if one != both)
             mine = np.concatenate(parts, axis=axis)
         _equal("declared", mine, their)
-    return Certificate(LAWS, tuple((name, shape, str(dtype)) for name, (shape, dtype) in shapes.items()),
-                       (EMPTY_CONDITION, EMPTY_ROWS))
 
 
 def _outputs(value) -> tuple:
@@ -163,14 +130,14 @@ def skeletons(declaration, shapes: Mapping, at=None) -> tuple[str, ...]:
         _, at = walks._binding(declaration, accurate=False, saturation=SATURATION)
     made = at(shapes)
     terms = (*made.steps, *made.merges, *made.finishes, *made.outputs)
-    return tuple(skeleton(term, made.region) for term in terms if term is not None)
+    return _skeletons(terms, made.region)
 
 
-def certified(declaration, shapes: Mapping, made) -> Certificate:
+def certified(declaration, shapes: Mapping, made) -> None:
     """Certify the same walk that supplied the witness's structure."""
-    return certify(init=made.init, step=made.step, merge=made.merge, finish=made.finish,
-                   declared=declaration.function, shapes=shapes, walked=declaration.walked_axes,
-                   mapped=made.mapped)
+    certify(init=made.init, step=made.step, merge=made.merge, finish=made.finish,
+            declared=declaration.function, shapes=shapes, walked=declaration.walked_axes,
+            mapped=made.mapped)
 
 
 SHAPES = frozenset({"shape", "new_sizes", "sizes"})
@@ -180,10 +147,11 @@ A window's parameters (a slice's starts, limits and sizes) are no type's: they s
 form sliced at one place shares no certificate with a form sliced at another."""
 
 
-def skeleton(term, region) -> str:
+def _skeletons(roots, region) -> tuple[str, ...]:
     """A term's structure in `region` (`terms.Region`): its constructors, operation names, literals and each
     parameter but the shapes it holds (`SHAPES`), so the forms of two tiles of one declaration whose extents
     are equal and unequal alike have one skeleton exactly where they compute alike up to their extents."""
+    @functools.cache
     def parameter(index: int) -> str:
         primitive, params = region.params[index]
         kept = {name: value for name, value in sorted(params.items()) if name not in SHAPES}
@@ -201,6 +169,7 @@ def skeleton(term, region) -> str:
                   for term, literal in zip(opaque.inputs, opaque.literals, strict=True)]
         return f"{opaque.equation.primitive.name}{kept}({','.join(inputs)})[{place}]"
 
+    @functools.cache
     def walk(expr, method: str | None, place: int) -> str:
         inner = expr.expr if isinstance(expr, declarations.TypedExprDecl) else expr
         if isinstance(inner, declarations.LitDecl):
@@ -223,7 +192,7 @@ def skeleton(term, region) -> str:
             return f"{name}({','.join(walk(arg, name, index) for index, arg in enumerate(inner.args))})"
         return type(inner).__name__
 
-    return walk(term.__egg_typed_expr__, None, 0)
+    return tuple(walk(term.__egg_typed_expr__, None, 0) for term in roots if term is not None)
 
 
 def _inner_literal(expr):
@@ -260,10 +229,13 @@ def _program(function: Callable, types: tuple) -> Callable:
     leaves, structure = jax.tree.flatten(types)
 
     def flat(*values):
-        return function(*jax.tree.unflatten(structure, values))
+        nonlocal made
+        result = function(*jax.tree.unflatten(structure, values))
+        made = jax.tree.structure(result)
+        return result
 
+    made = None
     closed = jax.make_jaxpr(forms.inlined(flat))(*leaves)
-    made = jax.tree.structure(jax.eval_shape(function, *types))
 
     def run(*arguments):
         return jax.tree.unflatten(made, evaluate(closed.jaxpr, closed.consts, jax.tree.leaves(arguments)))
@@ -298,7 +270,7 @@ def evaluate(jaxpr: jcore.Jaxpr, consts, arguments) -> list:
 
 LARGEST = frozenset(float(jnp.finfo(dtype).max) for dtype in (jnp.float16, jnp.bfloat16, jnp.float32,
                                                                jnp.float64))
-"""The floats' largest values, which the real evaluation reads as `LEAST`'s magnitude (`EMPTY_CONDITION`)."""
+"""The floats' largest values, which the real evaluation reads as `LEAST`'s magnitude."""
 
 LEAST = -sympy.Symbol("largest", positive=True)
 """A float's least value over the reals: finite, below every other value a law compares (`_orderings`), so
@@ -443,6 +415,8 @@ def _shaped(name: str, params: Mapping, values) -> np.ndarray:
             laid[axis] = operand.shape[index]
         return np.broadcast_to(operand.reshape(laid), params["shape"])
     if name == "reshape":
+        if params.get("dimensions") is not None:
+            operand = np.transpose(operand, params["dimensions"])
         return operand.reshape(params["new_sizes"])
     if name == "transpose":
         return np.transpose(operand, params["permutation"])
@@ -471,9 +445,7 @@ def _dot(x, y, dimension_numbers) -> np.ndarray:
     count = math.prod(x.shape[axis] for axis in contracted)
     rows, columns = math.prod(x.shape[a] for a in free_x), math.prod(y.shape[a] for a in free_y)
     left, right = left.reshape(batches, rows, count), right.reshape(batches, count, columns)
-    out = np.empty((batches, rows, columns), object)
-    for index in range(batches):
-        out[index] = np.dot(left[index], right[index]) if count else sympy.Integer(0)
+    out = left @ right if count else np.full((batches, rows, columns), sympy.Integer(0), object)
     return out.reshape((*(x.shape[a] for a in batch), *(x.shape[a] for a in free_x),
                         *(y.shape[a] for a in free_y)))
 
@@ -530,7 +502,7 @@ def _evaluated(pair) -> tuple:
 def _cases(mine, theirs):
     """Both sides with each comparison they hold (a mask's position against a key's, a sign) decided each way
     in turn: an identity of every assignment is one of every realizable one. An assignment under which the
-    right side, the declared or the law's own, has no value is no case of the law (`EMPTY_ROWS`)."""
+    right side, the declared or the law's own, has no value is no case of the law."""
     relations = sorted((mine - theirs).atoms(sympy.core.relational.Relational), key=str)
     for truths in itertools.product((sympy.true, sympy.false), repeat=len(relations)):
         decided = dict(zip(relations, truths, strict=True))
