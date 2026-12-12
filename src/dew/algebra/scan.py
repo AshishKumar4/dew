@@ -52,21 +52,9 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA
-from dew.algebra import (
-    carry,
-    contraction,
-    cost,
-    derive,
-    engine,
-    linear_scan,
-    ratios,
-    scaled,
-    setting,
-    terms,
-    windows,
-)
+from dew.algebra import carry, contraction, cost, derive, engine, linear_scan, setting, terms
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
-from dew.nn import float_bits, sharding
+from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.nested import nested
 from dew.nn.precision import (
@@ -1295,50 +1283,6 @@ def _paired(left, right, between, issue: Callable | None = None, role: str = "sc
                                        stride=stride), 0.0)
 
 
-def _pair_sum(factors: tuple[jax.Array, ...]) -> jax.Array:
-    """Contract the leading key axis, keeping the crossed mask as a held last factor."""
-    term = (*(("v", i) for i in range(len(factors) - 1)), ("m", len(factors) - 1))
-    form = ratios.Ratio(((1.0, term),), (), 0, reduced=True, units=windows.Units(), ieee_products=True)
-    return ratios.ratio(list(factors), form)
-
-
-def _pair_factors(left, right, decay, after):
-    """Contract channels first; a crossed key contributes neither a value nor a tangent."""
-    left, right = (jnp.moveaxis(part, -1, 0) for part in (left, right))
-    first, second = jnp.moveaxis(decay, -1, 0), None if after is None else jnp.moveaxis(after, -1, 0)
-    if second is None:
-        active, factors = ~_crossed(first), (first,)
-    else:
-        factors = (first[..., :, None], second[..., None, :])
-        active = ~(_crossed(factors[0]) | _crossed(factors[1]))
-    # Keep the broadcast axes on the numeric inputs: the ratio's transpose reduces them before landing.
-    return left[..., :, None], right[..., None, :], *factors, active.astype(left.dtype)
-
-
-def _laid_factors(left, right, decay, after):
-    """One group's factors (`_pair_factors`) laid as every group's of a call of several (`_exact_pairs`):
-    its first decay whole `[K, ..., i, j]` and its second `[K, ..., 1, j]`, one where the group's pairs
-    decay by one factor alone (exactly: the sum holds every factor's product until it lands). A value's
-    layout alone: a derivative takes each group's own factors (`_exact_groups`), whose broadcast axes
-    the ratio's transpose reduces before landing."""
-    left, right, *factors, active = _pair_factors(left, right, decay, after)
-    second = factors[1] if after is not None else jnp.ones_like(right)
-    return left, right, jnp.broadcast_to(factors[0], active.shape), second, active
-
-
-def _exact_pairs(groups: tuple[tuple, ...]) -> tuple[jax.Array, ...]:
-    """Each group's pairs by the portable contraction that holds every factor until the sum lands
-    (`_pair_sum`), several groups' blocks joined along their blocks' axis in one sum: its lowering is most
-    of a portable walk's program (row 14108: 13k to 15k StableHLO ops each, 56k of a GLM-5 tiny walk's 65k
-    in four of them, two a `_factored`)."""
-    if len(groups) == 1:
-        return (_exact_group(*groups[0]),)
-    laid = [_laid_factors(*group) for group in groups]
-    summed = _pair_sum(tuple(jnp.concatenate(parts, axis=-3) for parts in zip(*laid, strict=True)))
-    edges = np.cumsum([factors[-1].shape[-3] for factors in laid])[:-1]
-    return tuple(jnp.split(summed, edges, axis=-3))
-
-
 def _ordinary_pairs(left, right, decay, after) -> jax.Array:
     """One group's pairs by a dot of its decayed factors, as a reference forms them: a decayed factor that
     flushes is the reference's flush."""
@@ -1347,40 +1291,75 @@ def _ordinary_pairs(left, right, decay, after) -> jax.Array:
     return contraction.portable_einsum("...ik,...jk->...ij", left * decay, right * after)
 
 
-def _exact_groups(*groups) -> tuple:
-    """The pairs' meaning: each group's exact sum at its own factors (`_exact_group`), whose derivative's
-    transpose sums the earlier blocks' row decay's cotangents over the key positions before they land, a
-    leaf no direction moves held and a group none moves a symbolic zero (`derivatives.held_tangent`): laid
-    with the others' (`_laid_factors`), that row-side decay landed a cotangent a key in fp32 first (two
-    cancelling 2^130 landed as two infinities), and a held group's zero tangent met an infinite factor as
-    NaN (row 14108)."""
-    return tuple(_exact_group(*group) for group in groups)
+def _meant_pairs(left, right, decay, after) -> jax.Array:
+    """One group's pairs as the walk means them: the dot of its factors' finite parts, a crossed key's term
+    zero, selected (`_crossed`), so a NaN or infinite factor beside a reset reaches no derivative, and a live
+    +0 decay multiplies as it is."""
+    def finite(x):
+        return jnp.where(jnp.isfinite(x), x, 0.0)
+
+    if after is None:
+        decayed = jnp.where(_crossed(decay), 0.0, finite(right)[..., None, :, :] * decay)
+        return contraction.portable_einsum("...ik,...ijk->...ij", finite(left), decayed)
+    first, second = (jnp.where(_crossed(scale), 0.0, finite(factor) * scale)
+                     for factor, scale in ((left, decay), (right, after)))
+    return contraction.portable_einsum("...ik,...jk->...ij", first, second)
 
 
-def _exact_group(left, right, decay, after):
-    """One group's exact sum at its own factors (`_pair_factors`)."""
-    return _pair_sum(_pair_factors(left, right, decay, after))
+def _row_power(x: jax.Array) -> jax.Array:
+    """Each row's power of two of its largest finite magnitude along its last axis (kept), one where that is
+    no normal float: the scale a rescued pair's factor is taken by (`_rescued_pairs`), exact."""
+    largest = jax.lax.stop_gradient(jnp.max(jnp.where(jnp.isfinite(x), jnp.abs(x), 0.0), axis=-1,
+                                            keepdims=True))
+    normal = largest >= jnp.finfo(x.dtype).tiny
+    power = float_bits.exact_power2(jnp.where(normal, float_bits.binade_of(largest), 0), x.dtype)
+    return jnp.where(normal, power, jnp.ones_like(power))
+
+
+def _rescued_pairs(left, right, decay, after) -> jax.Array:
+    """One group's pairs where a dot passed the format before its terms cancelled: each row of each factor by
+    its largest's power of two (`_row_power`), the products summed (a crossed key's none, `_crossed`), the
+    powers applied again in turn, so a pair overflows only where its value does."""
+    if after is None:
+        first, second, crossed = left, right, _crossed(decay)
+    else:
+        first, second = left * decay, right * after
+        crossed = _crossed(decay)[..., :, None, :] | _crossed(after)[..., None, :, :]
+    rows, columns = _row_power(first), _row_power(second)
+    terms = (first / rows)[..., :, None, :] * (second / columns)[..., None, :, :]
+    if after is None:
+        terms = terms * decay
+    summed = jnp.sum(jnp.where(crossed, 0.0, terms), axis=-1)
+    return summed * rows * jnp.swapaxes(columns, -1, -2)
 
 
 @custom_vmap
 def _pair_dispatch(*groups):
     ordinary = tuple(_ordinary_pairs(*group) for group in groups)
-    # A dot can overflow one channel before another cancels it. Keep the ordinary finite path, but let the
-    # existing scaled sum decide any group's nonfinite result, every group's at once: the default's
-    # finiteness.
-    repair = functools.reduce(jnp.logical_or, (jnp.any(~jnp.isfinite(pairs)) for pairs in ordinary))
-    return lax.cond(repair, lambda: _exact_pairs(groups), lambda: tuple(ordinary))
+    # A dot can overflow one channel before another cancels it: its nonfinite entries alone take the rescued
+    # sum (`_rescued_pairs`), every group's formed at once where any is nonfinite, the default's finiteness.
+    nonfinite = functools.reduce(jnp.logical_or, (jnp.any(~jnp.isfinite(pairs)) for pairs in ordinary))
+    rescued = lax.cond(nonfinite, lambda: tuple(_rescued_pairs(*group) for group in groups),
+                       lambda: ordinary)
+    return tuple(jnp.where(jnp.isfinite(pairs), pairs, kept)
+                 for pairs, kept in zip(ordinary, rescued, strict=True))
 
 
 _pair_dispatch.def_vmap(functools.partial(scalar_case_batch, _pair_dispatch))
 
 
-_portable_pairs = bind(Statement("test_a_decayed_pair_holds_its_derivatives", meaning=_exact_groups),
+def _meant_groups(*groups) -> tuple:
+    """Each group's pairs as the walk means them (`_meant_pairs`): the pairs' meaning, its derivatives the
+    dots' own."""
+    return tuple(_meant_pairs(*group) for group in groups)
+
+
+_portable_pairs = bind(Statement("test_a_decayed_pair_holds_its_derivatives", meaning=_meant_groups),
                        Realization(_pair_dispatch))
 """Pairs `sum_k left_ik right_jk decay_ijk` (or `left_ik decay_ik right_jk after_jk` where `after` is
 given) of each of its groups `(left, right, decay, after)`, a tuple of each group's: a dot of the decayed
-factors, or where any group's ends nonfinite, every group's exact sum in one
-(`_exact_pairs`); each group's tangent its own exact sum's (`_exact_groups`)."""
+factors, its nonfinite entries rescued with a crossed key's terms out (`_rescued_pairs`); its derivatives
+the meant dots' (`_meant_pairs`)."""
 
 
 def _factored(left, right, between, joined, issue: Callable, role: str, *, back: bool = False,
@@ -1763,18 +1742,11 @@ def _kept_decay(base2: bool, exponent, kept) -> jax.Array:
 
 def scaled_exp(value, exponent):
     """`value` times `exp(exponent)`, `exponent` in natural units and at most 0 (a decay's: a walk's, a
-    span's): one exponential to fp32's rounding (`precision.accurate_exp`), as a reference decays a value; an
-    exponent of -inf zeroes a finite value and keeps a NaN or an infinite one NaN. Its derivatives are the
-    algebra's (`_scaled_exp`): the value's tangent and cotangent decayed alike, and the exponent's the
-    direction or the cotangent times the decayed value, as the plain formula's."""
-    return _scaled_exp(value, exponent)
-
-
-def _scaled_exp_value(value, exponent):
-    """`scaled_exp`'s value: the value times its decay, the exponential taken in the exponent's dtype, or in
-    the product's where that is wider (an operand of another dtype, the product's as its arithmetic makes
-    it), widened to it first: a wider value's decay in a 16-bit exponent's dtype rounded to zero a factor its
-    product keeps (the 2026-11-27 audit's K01)."""
+    span's): one exponential to fp32's rounding (`precision.accurate_exp`), as a reference decays a value, its
+    derivatives JAX's; an exponent of -inf zeroes a finite value and keeps a NaN or an infinite one NaN. The
+    exponential is taken in the exponent's dtype, or in the product's where that is wider (an operand of
+    another dtype, the product's as its arithmetic makes it), widened to it first: a wider value's decay in a
+    16-bit exponent's dtype rounded to zero a factor its product keeps (the 2026-11-27 audit's K01)."""
     exponent = exponent if isinstance(exponent, jax.Array) else jnp.asarray(exponent)
     held = value if isinstance(value, jax.Array) else jnp.asarray(value)
     if held.dtype != exponent.dtype:
@@ -1792,173 +1764,6 @@ def _by_exp(value, exponent):
     """`value` by `exponent`'s exponential (`scaled_exp`'s product): the type it has (one callable, so its
     type trace is reused)."""
     return value * accurate_exp(exponent)
-
-
-def _times_decayed_value(exponent, value, *factors):
-    """`value` decayed by `exp(exponent)` (`scaled_exp`), then times each of `factors` in turn: the decay
-    applied before any factor meets the value, and the product zero where a factor is (an overflowed
-    decayed value times a zero cotangent or direction, `inf * 0`, was NaN: a reset's zero cotangent met
-    an overflowed read's decay)."""
-    product = functools.reduce(jnp.multiply, factors, _scaled_exp_value(value, exponent))
-    # A factor storing a zero (`float_bits.stored_zero`, a complex direction's both parts).
-    vanishing = functools.reduce(jnp.logical_or, map(float_bits.stored_zero, factors), jnp.zeros((), bool))
-    return jnp.where(vanishing, jnp.zeros_like(product), product)
-
-
-
-
-def _decayed_ratio(terms, exponent, *operands):
-    """The sum over `terms` of its operands' products times `exp(exponent)` as the decayed rules mean it:
-    the exponential and the operands unlanded factors of one ratio (`ratios.Ratio`, each term's one `e`
-    factor the exponent's, no denominator), every derivative and transpose of which the algebra derives a
-    ratio again (`ratios._ratio_jvp`, `_ratio_transpose`), its first as the rules' values are
-    (`ratios._plain_tangent`), so no order forms a product past the format before the decay meets it, and a
-    term one of whose operands is zero is zero whatever the others. In the operands' promoted dtype, at least
-    fp32, landed to their own; an exponent of -inf a decay past every factor's floor."""
-    dtype = jnp.result_type(exponent, *operands)
-    work = jnp.promote_types(dtype, jnp.float32)
-    placed = sharding.placed_alike([jnp.asarray(x).astype(work) for x in (*operands, exponent)],
-                                   broadcast=True)
-    *factors, exponent = (jnp.atleast_1d(x) for x in sharding.varied_alike(jnp.broadcast_arrays(*placed)))
-    exponent = jnp.where(exponent == -jnp.inf, np.asarray(-2.0 ** 18, work), exponent)
-    count = len(factors)
-    form = ratios.Ratio(tuple((1.0, (*(("v", index) for index in term), ("e", count, count + 1)))
-                              for term in terms), (), 0, reduced=False, units=windows.Units())
-    found = ratios.ratio([*factors, exponent, jnp.zeros((), work)], form)
-    shape = jnp.broadcast_shapes(*(jnp.shape(x) for x in placed))
-    return found.reshape(shape).astype(dtype)
-
-
-@functools.cache
-def _decayed_products(terms: tuple) -> Callable:
-    """The sum over `terms` of its operands' products times `exp(exponent)` (`_decayed_terms_value`), bound to
-    its meaning (`_decayed_ratio`, `derivatives.bind`): every derivative the algebra's."""
-    return bind(Statement("test_a_decayed_sum_of_products_holds_every_order",
-                          meaning=functools.partial(_decayed_ratio, terms)),
-                Realization(functools.partial(_decayed_terms_value, terms)))
-
-
-_times_decayed = bind(
-    Statement("test_a_decayed_value_times_factors_holds_every_order",
-              meaning=lambda exponent, *operands: _decayed_ratio((tuple(range(len(operands))),), exponent,
-                                                                 *operands)),
-    Realization(_times_decayed_value))
-"""`value` decayed by `exp(exponent)` then times each of `factors` (`_times_decayed_value`), bound to its
-meaning, one decayed product (`_decayed_ratio`): its derivatives, `scaled_exp`'s second ones, the
-algebra's, so no grouping of two directions and a factor leaves the range where the whole is in it."""
-
-
-_scaled_exp = bind(Statement("test_scaled_exp_holds_every_order",
-                             meaning=lambda value, exponent: _decayed_ratio(((0,),), exponent, value)),
-                   Realization(_scaled_exp_value))
-"""`scaled_exp`'s rule: its value the decayed product (`_scaled_exp_value`), bound to its meaning,
-one decayed value (`_decayed_ratio`), every derivative the algebra's: the value's direction and cotangent
-decayed by the same factors, the exponent's times the decayed value as one decayed product's, as the plain
-formula's (row 13750: finite wherever it is)."""
-
-
-def _decayed_terms(terms, exponent, *operands):
-    """A sum of products times exp(exponent), widened before any Explicit partial sum is taken."""
-    dtype = jnp.result_type(exponent, *operands)
-    work = jnp.promote_types(dtype, jnp.float32)
-    # A partial sum can overflow in its storage dtype before the scale rescues it. Take it outside the
-    # nonlinear rule, so JAX also transposes this reshard back to the original operand's cotangent type.
-    inputs = (exponent, *operands)
-    wide = work == jnp.float32 and any(_wide_partial(x) for x in inputs)
-    if wide:
-        with jax.enable_x64():
-            arrays = map(_widened_sum, inputs)
-            found = float_bits.narrowed_float32(_decayed_products(terms)(*arrays))
-            return found.astype(dtype)
-    arrays = (sharding.resolved_sum(jnp.asarray(x).astype(work)) for x in inputs)
-    return _decayed_products(terms)(*arrays).astype(dtype)
-
-
-def _widened_sum(value):
-    """Keep the partial sum and cast in one linear map, with no partial tag on its result."""
-    if not sharding.holds_sum(value):
-        return float_bits.widened_exactly(value, jnp.float64)
-
-    from dew.nn.kernels import generation
-
-    source = jax.typeof(value)
-
-    def applied(_, moving):
-        with jax.enable_x64():
-            return sharding.resolved_sum(float_bits.widened_exactly(moving, jnp.float64))
-
-    def transposed(_, cotangent):
-        # Take the transpose of the collective with an ordinary FP32 value: the native transpose
-        # restores the dual tag. No shard_map transpose gets a float64 tile outside its x64 context.
-        returned = float_bits.narrowed_float32(cotangent).astype(source.dtype)
-        return jax.linear_transpose(sharding.resolved_sum, source)(returned)[0]
-
-    return generation.linear_map(applied, transposed, (), value, summed_first=True)
-
-
-def _wide_partial(value) -> bool:
-    """A float32 sum can exceed float32 before a following scale lowers it; float64 holds the collective."""
-    aval = jax.typeof(value)
-    if aval.dtype != jnp.float32:
-        return False
-    placed = sharding.explicit_placement(aval)
-    return placed is not None and bool(placed.spec.unreduced)
-
-
-def _decayed_terms_value(terms, exponent, *operands):
-    """The sum over `terms` (each a tuple of indices into `operands`) of its operands' product, times
-    `exp(exponent)` (`exponent` at most 0, every array broadcast together), with one rounding into the
-    format, a scaled value's (`dew.algebra.scaled`): each operand exact as a significand and a power of two,
-    the decay a power of two and the exponential of its remainder (`scaled.base2`), each term's product with
-    the decay formed apart, the terms summed as scaled values (`scaled.add`), landed once. No partial
-    product or sum leaves the format's range where the whole is in it: 2^127 by 2^127 under `e^-90`, 2^120
-    by 1 under `e^-120`, 2^100 by 2^-120 under `e^-25`, a term past the range beside one it cancels. An
-    exponent past the cutoff, -inf or fp32's most negative among them, decays a finite sum to zero (a
-    non-finite one to NaN, no product of the operands formed: 2^127 by 2^127 at -inf is zero). A term one of
-    whose operands is zero is zero, whatever the others (`_times_decayed_value`'s rule at every order)."""
-    exponent, *operands = sharding.placed_alike([exponent, *operands], broadcast=True)
-    return _decayed_core(terms, exponent, *operands)
-
-
-def _decayed_core(terms, exponent, *operands):
-    """`_decayed_terms_value` of operands placed alike, as a ratio's evaluation reads them too
-    (`ratios._decayed`)."""
-    used = sorted({index for term in terms for index in term})
-    # The decomposition and the sum stay wide: in fp16 the decay's base-two split doubled -10 and its
-    # two-product splitter (4097) overflowed.
-    work = exponent.dtype
-    form = scaled.format_of(work)
-    # The least power of two the decay holds: beneath it every sum of `terms` in the format (each product
-    # below `2^(n (largest + 1))`, `n` its factors, the sum below the count of them) decays below the
-    # format's least subnormal (`2^-reach`).
-    cutoff = (max(map(len, terms)) * (form.largest + 1) + (len(terms) - 1).bit_length()) + form.reach + 1
-    # A decay past the cutoff (-inf among them) decays every finite sum to zero, detected in natural units
-    # before the base-two conversion, whose head overflowed at fp32's most negative exponent (its remainder
-    # then -inf less -inf, NaN).
-    gone = exponent < -(cutoff + 2) * math.log(2.0)
-    high, low = scaled.base2(jnp.where(gone, 0.0, exponent))
-    whole = jnp.round(high)
-    # The remainder's exponential in [2^-1/2, 2^1/2], its power of two apart.
-    remainder = accurate_exp(((high - whole) + low) * np.asarray(math.log(2.0), work))
-    decay = scaled.normalized(remainder, jnp.clip(whole, -cutoff, 0).astype(jnp.int32), cutoff + 1)
-    parts = {index: scaled.scaled(operands[index]) for index in used}
-    # Each term zero where one of its factors stores a zero (its scaled significand's, read from its bits: a
-    # subnormal a flushing comparison reads as zero is no zero), whatever the others (an overflowed value
-    # times a zero cotangent, `inf * 0`, at any order of `_times_decayed`'s derivatives).
-    zeros = [functools.reduce(jnp.logical_or, [parts[index].significand == 0 for index in term])
-             for term in terms]
-
-    def product(term, zero) -> scaled.Scaled:
-        formed = functools.reduce(scaled.mul, [parts[index] for index in term], decay)
-        return scaled.Scaled(jnp.where(zero, 0.0, formed.significand), jnp.where(zero, 0, formed.exponent),
-                             formed.reach)
-
-    found = scaled.landed(functools.reduce(scaled.add, map(product, terms, zeros)))
-    # A spent decay's sum NaN where a term no zero annihilates holds a non-finite operand.
-    unbounded = functools.reduce(jnp.logical_or, [
-        functools.reduce(jnp.logical_or, [~jnp.isfinite(operands[index]) for index in term]) & ~zero
-        for term, zero in zip(terms, zeros, strict=True)])
-    return jnp.where(gone, jnp.where(unbounded, np.asarray(np.nan, work), 0), found)
 
 
 def _decays_of(exponents, base2: bool) -> _Decays:

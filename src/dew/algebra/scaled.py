@@ -4,8 +4,8 @@ a product, a quotient or a sum whose factors reach past the format's range, or b
 every intermediate within it. Its one rounding into the format is its landing
 (`landed`, `applied`), the value's own; an intermediate leaves the normal range only where the value does.
 
-The construct is the engine's: any form whose terms' factors span more than the format is written over it
-(`dew.algebra.ratios`). Each value carries the bound its
+The construct serves the forms whose terms' factors span more than the format (a recurrence's scaled reads,
+a scaled contraction's bands). Each value carries the bound its
 exponent is proven within (`Scaled.reach`), from its operands' as it is formed; a form whose bound passes
 `REACH` is refused (`forms.Refused`), never emitted.
 
@@ -13,19 +13,16 @@ The construct is values alone: no program differentiates through a scaled value.
 scaled value is lost wherever it leaves the format (read in its significand's units, `dx 2^-e` overflowed
 where a tangent passed its primal by the format's range and flushed where it fell below; read in its
 value's, a coefficient's tangent flushed beside the terms it cancels against: the degenerate sweep), so a
-law over scaled values states its derivatives as one of its
-own operations whose derivative is that operation again, its tangents its float operands' and its values'
-(`dew.algebra.ratios.ratio_p`). Its primitives (`split_p`, `applied_p`) carry no derivative rule: a program
-differentiating one is refused by JAX, never silently differentiated through `frexp`. A subnormal operand
-is read from its bits, its value kept where XLA:CPU's arithmetic flushes it (`scaled`), and a zero is +0:
-no scaled value, nor a float the construct lands (`applied`, `landed`: a flushed landing's too), holds a
-zero's sign, which no law over them reads (a ratio lands its zero +0, `ratios.Ratio`)."""
+form over scaled values states its derivatives apart. Its primitives (`split_p`, `applied_p`) carry no
+derivative rule: a program differentiating one is refused by JAX, never silently differentiated through
+`frexp`. A subnormal operand is read from its bits, its value kept where XLA:CPU's arithmetic flushes it
+(`scaled`), and a zero is +0: no scaled value, nor a float the construct lands (`applied`, `landed`: a
+flushed landing's too), holds a zero's sign."""
 
 from __future__ import annotations
 
 import dataclasses
 import enum
-import importlib
 import math
 import types
 from collections.abc import Callable, Mapping, Sequence
@@ -156,7 +153,7 @@ def _valued(parameter) -> bool:
         return all(map(_valued, parameter))
     if dataclasses.is_dataclass(parameter):
         # The parameters `dataclasses` kept on the nearest class it made, beside its fields; each field a
-        # value too (a law's form holding the units a call passed, `ratios.Ratio`).
+        # value too.
         frozen = next(vars(made)["__dataclass_params__"] for made in type(parameter).__mro__
                       if "__dataclass_params__" in vars(made)).frozen
         fields = dataclasses.fields(parameter)
@@ -180,21 +177,17 @@ class _Primitive(core.Primitive):
 
 
 MADE: dict[core.Primitive, tuple[Callable, bool]] = {}
-"""Every operation of the construct's own (`primitive`), `dew.algebra.ratios`' among them: its
-value, the function its default lowering runs, and whether it returns several values, by the primitive,
-so a lowering of a launch that runs the construct's functions (a kernel template's) holds each as it is
-made. Read whole through `made`."""
+"""Every operation of the construct's own (`primitive`): its value, the function its default lowering runs,
+and whether it returns several values, by the primitive, so a lowering of a launch that runs the construct's
+functions (a kernel template's) holds each as it is made. Read whole through `made`."""
 _TRITON_REGISTERED: set[core.Primitive] = set()
 
 
 def made() -> Mapping[core.Primitive, tuple[Callable, bool]]:
-    """Every operation of the construct's own (`MADE`), whatever the process has imported: each module making
-    one (`ratios`' ratio) imported first. A kernel registers their lowerings from it at its
+    """Every operation of the construct's own (`MADE`). A kernel registers their lowerings from it at its
     first launch (`dew.nn.kernels.launches`), every one a later kernel reaches among them, so no registry a
     lowering is keyed by changes once a kernel has lowered (the Pallas Mosaic GPU lowering cache's identity,
     made again and read by thread timing where a rule was registered at a later launch: row 13752)."""
-    # The modules making the construct's operations beside this one, each as it is imported.
-    importlib.import_module("dew.algebra.ratios")
     return MADE
 
 
@@ -234,12 +227,10 @@ def _alike(value: Callable) -> Callable:
 
 def primitive(name: str, value: Callable, typed: Callable, batched: Callable | None = None, *,
               several: bool = False) -> core.Primitive:
-    """An operation of its own of the construct's (`split_p`, `applied_p`, and `dew.algebra.ratios`'):
-    computed by `value` (its lowering, and eagerly one dispatch of it, as JAX's own
-    primitives run), typed by `typed`, batched by `batched` (entrywise, by broadcasting, where none is
-    named), returning `several` values; a derivative and a transpose, where it has them, registered beside
-    it (`ratios.ratio_p`). Its parameters are values, held at bind (`_Primitive`); it is recorded with its
-    value (`MADE`)."""
+    """An operation of its own of the construct's (`split_p`, `applied_p`): computed by `value` (its
+    lowering, and eagerly one dispatch of it, as JAX's own primitives run), typed by `typed`, batched by
+    `batched` (entrywise, by broadcasting, where none is named), returning `several` values. Its parameters
+    are values, held at bind (`_Primitive`); it is recorded with its value (`MADE`)."""
     operation = _Primitive(name)
     operation.multiple_results = several
     operation.def_impl(partial(dispatch.apply_primitive, operation))
@@ -440,7 +431,7 @@ def compensated_pair(a: jax.Array, a_error: jax.Array, b: jax.Array, b_error: ja
                      ) -> tuple[jax.Array, jax.Array]:
     """One step of a compensated sum's cascade: two partial sums added exactly (`precision.two_sum`), the
     rounded sum and its error carried with the halves' errors, `error + a_error + b_error` in that order.
-    The one pair step `compensated` and a sum over an axis in halves (`windows._halved_compensated`) take."""
+    The one pair step `windows.joined` takes."""
     summed, error = two_sum(a, b)
     return summed, error + a_error + b_error
 

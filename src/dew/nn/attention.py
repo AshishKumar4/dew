@@ -756,9 +756,8 @@ def range_safe(subscripts: str, product: Callable[[jax.Array, jax.Array], jax.Ar
     raw NaN or infinity the prescaled product keeps is its own (a NaN key's, an infinite one's). The prescaled
     products are formed only where some raw one is not finite (`lax.cond`).
 
-    Its derivatives at every order are the contraction's as one ratio of its operands with the scale its
-    coefficient (`dew.algebra.contraction.contracted_ratio`, at `subscripts` and its site's own `dot`):
-    IEEE products, finite wherever the scaled logit is, its first jax.nn's own grouping at a normal scale.
+    Its derivatives at every order are the plain contraction's (`dew.algebra.contraction.contracted`, at
+    `subscripts` and its site's own `dot`), JAX's own.
     Its value is the range-safe form above."""
     from .kernels.templates import attention as template
 
@@ -784,13 +783,13 @@ def range_safe(subscripts: str, product: Callable[[jax.Array, jax.Array], jax.Ar
         return jax.lax.cond(jnp.all(finite), lambda: raw,
                             lambda: jnp.where(finite, raw, prescaled(query, key)))
 
-    from dew.algebra.contraction import contracted_ratio
+    from dew.algebra.contraction import contracted
 
     inputs, output = subscripts.split("->")
     formed = jax.eval_shape(product, query, key).dtype
 
     def meaning(query, key):
-        return contracted_ratio(inputs.split(","), output, (query, key), scale, formed, einsum=dot)
+        return contracted(inputs.split(","), output, (query, key), scale, formed, einsum=dot)
 
     return bind(Statement("test_jax_nns_range_safe_form_holds_every_order", meaning=meaning),
                 Realization(safe, kind=Protected()))(query, key)

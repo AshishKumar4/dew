@@ -112,10 +112,7 @@ a moving factor contributes once to the tangent. Its transpose groups those term
 rounding, including contributions pooled across devices.
 
 Some linear maps need a specific numerical implementation of their adjoint. The compensated span sum
-in §6.9 avoids cancellation. The partition of moment rows selects the cotangent on the active
-support because adding zero can flush a subnormal. A widened partial sum narrows its cotangent before
-JAX transposes the collective, restoring the dual sharding. A ratio's transpose follows its symbolic
-form and keeps products unrounded until they can be summed safely.
+in §6.9 avoids cancellation.
 
 JAX differentiates nGPT's join and normed hidden as written. The engine derives the derivative of
 `precision.l2_normed` for both (`tangent_cases.unit_rows`). The unit norm's law proposes `r (t - y <y, t>)` and
@@ -1678,8 +1675,11 @@ construct is values alone: no program differentiates through a scaled value. A f
 is lost wherever it leaves the format, in either reading of it: in its significand's units (`dx 2^-e`) it
 overflowed where a tangent passed its primal by the format's range and flushed where it fell below, in its
 value's a coefficient's tangent flushed beside the terms it cancels against (the degenerate sweep found the
-class at about thirty cells an operation). A law over scaled
-values states its derivatives as one of its own operations whose derivative is that operation again.
+class at about thirty cells an operation). A form over scaled values (a recurrence's scaled read, a scaled
+contraction's bands) states its derivatives apart. The algebra's own derivative meanings are plain formulas
+JAX differentiates, as references do: a decay's (`scan.scaled_exp`), a contraction's (`contraction`), a
+pair's dot (its nonfinite entries alone rescued by each factor's rows taken by their largest's power of two),
+the central moments' walks.
 
 The merge of finished states (`dew.algebra.means`) is no user of it: a finished state of a row is `(o, m, l)`,
 its output, a mean over its channels, its anchor and its total there, and states of disjoint walks join as a
@@ -1692,57 +1692,17 @@ and `f_k = exp(s (m_k - M))` folded to base 2 as a kernel weighs a key. Each out
 share `w_k / W`, as FlashAttention's split-KV combine weighs it, every sum a plain float sum in at least
 float32, its masses taken relative to a power of two beneath the row's largest (`means._held`) so their sum is
 at least 2: no term, sum or derivative leaves the format where the masses and outputs are inside it. The states
-whole (XLA's merge, the one a program differentiates) take the mean's derivative as each output's half gap
-from it weighed again, so a derivative along a mass is a cotangent of its gap, `(o_k - o) / W`. A natural
-walk's factor is `exp(s (m_k - M))` and a fold's `exp2((m_k - M) s log2(e))`, as each weighs a key. One function (`merged_state_chunked`) serves XLA and the decode merge's kernels, in two
+whole (XLA's merge, the one a program differentiates) take the mean's derivative as each mass times its
+output's gap from the mean over their sum, so a derivative along a mass is a cotangent of its gap,
+`(o_k - o) / W`. A natural
+walk's factor is `exp(s (m_k - M))` and a fold's `exp2((m_k - M) s log2(e))`, as each weighs a key. One
+function (`merged_state_chunked`) serves XLA and the decode merge's kernels, in two
 passes over its chunks: the anchors' join, then the shares' sums, the mean so far weighed by its masses' share
 of the grown sum. A zero total weighs none but moves the masses' sum along its own total;
 an empty walk's nonfinite anchor and its stored total, output and directions are ignored.
 
-**Ratios.** A ratio's numerator is in general a sum of products of sums,
-`P = sum_t c_t prod_j S_tj` (`Ratio.products`, each sum a `Summed` over the states or a state at a time), over
-its denominator's sum raised, `D^q`; one sum alone is the simplest. Its derivative is a ratio again, over
-its operands and their tangents, by the products' rule and, where the denominator moves, the quotient's closed
-rule, no quotient in it:
-
-    d (P / D^q) = (dP D - q P dD) / D^(q+1),   dP = sum_t c_t sum_j dS_tj prod_(l != j) S_tl,
-
-each term's derivative its product rule's (an exponential's `s f` times its anchor's tangent, the units' scale a
-factor of its own so its powers multiply exactly), each sum formed once and unlanded (`_products_summed`: a
-double float at its power of two, the products multiplied and joined so, `_times`). The work of an ordinary
-product of sums is linear in their states. No quotient, nor a tangent of one, is landed apart from the
-terms it cancels against (a quotient of `2^-156`, landed, lost a derivative of `-2^-66`). Every term of it
-holds one tangent, so it is linear in them and its transpose is a ratio again
-(`_ratio_jvp`, `_ratio_transpose`), its tangent's sum taken a state at a time, summed over the axes its operand
-is broadcast along and landed once: within that sum where the form sums its terms each over its own extent
-(`Ratio.over`, every other factor one along them), else its quotients' sum, `sum_c N_c / D_c`, each quotient
-unlanded until the sum lands (`Ratio.across`). A derivative keeps its operands' whole domain, an operand none of
-its terms reads kept where it alone spans it (`_compacted`). Every order of a ratio,
-forward and reverse, is so one ratio, no tangent a float formed apart from its sum: terms past the format
-that cancel are its value. The ratio lowers through XLA as its value,
-batches along its axis, keeps its operands' weak type and sharding, and runs eagerly as one dispatch. Every
-ratio's equation is so, at every order. A site's first derivative whose form a plain evaluation holds (a
-contraction's one einsum, a decayed sum's plain order: `ratios._realized`), the training step's tangent and its
-transpose, is no ratio's equation: the program holds that evaluation's own operations, each under its own
-contract, its transpose's cotangents evaluated so, and every order above the first the forms' ratios
-(`ratios._plain_tangent`).
-
-**Independent moment directions.** Products in a mixed covariance derivative can hold independent
-directional sums. A single active sum combines each direction with all its signed coefficients before
-reducing states. When a product holds independent active sums, or a pullback subtracts an active sum from
-an entrywise value, the sums hold their dyadic bins separately (`dew.algebra.bands`). Each bin accumulates
-signed integer digits and becomes a significand with its power of two; a large total that needs two floating
-words is normalized before joining a product. The evaluator visits the occupied bin combinations in bounded
-chunks and reduces the signed products before dividing and landing. This preserves lower terms when a
-stationary coefficient cancels without materializing a grid of sample pairs (row 13063).
 Weighted moments exclude nonfinite observations of exactly zero weight, including their weight
 directions. A finite observation at zero weight retains its one-sided weight derivative.
-For a finite row with a nonzero stored subnormal weight, weighted moments keep the mass and its
-weighted products unlanded in the same ratios used for their derivatives. Other rows keep their
-ordinary path. The float-mass monoid requires zero or normal weights. A generic declaration may
-substitute the protected weighted law only after proving that domain, not as a bitwise rewrite or
-canonical recognition. A selection can prove every weight zero or normal even when its zero arm
-prevents any strict positive bound.
 
 Direct covariance returns each variable's own marginal mean, independent of the other marginal's shape
 or missing observations. Its covariance term centers and differentiates only pairs that are present.
