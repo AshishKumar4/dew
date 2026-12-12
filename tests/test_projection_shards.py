@@ -134,6 +134,20 @@ def _kernel(name: str, shape: tuple, dtype) -> PartitionSpec:
     return LAYOUT.leaf_spec(jax.sharding.get_abstract_mesh(), path, jax.ShapeDtypeStruct(shape, dtype))
 
 
+def _placed(axis, shapes, *, memory=2**30):
+    """The compiled Dense step's operands, with whole bias and the kernel at its declared placement."""
+    from kernel_compile import _device
+
+    mesh = _device("sm90", ((axis, 2),), memory=memory)
+    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          _declared()):
+        weight = _kernel("first", shapes[1], jnp.bfloat16)
+    specs = (PartitionSpec(axis), weight, PartitionSpec(), PartitionSpec(axis))
+    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
+              for shape, spec in zip(shapes, specs, strict=True)]
+    return mesh, placed
+
+
 def _specs(case: dict, mesh: Mesh) -> list:
     """Where `case`'s arguments live on `mesh`: the rows on a data or fsdp axis, each kernel where the
     layout places it, the biases whole; on a tensor axis, the kernels' outputs and the cotangent's."""
@@ -159,16 +173,11 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
     each compiled for H100s stating 128 MiB, below the step's need, so XLA's scheduler holds the least it can
     and the temporaries are the route's alone (an H100's 80 GB lets it hold the step's twice over, 99.6 MB
     against the partitioner's 49.8 MB; a compile-only GPU stated 0 bytes before row 8768)."""
-    from kernel_compile import _device
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
 
-    mesh = _device("sm90", ((axis, 2),), memory=2**27)
     shapes = ((8, 4096, 2560), (2560, 9728), (9728,), (8, 4096, 9728))
-    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-          _declared()):
-        weight = _kernel("first", shapes[1], jnp.bfloat16)
-    specs = (PartitionSpec(axis), weight, PartitionSpec(), PartitionSpec(axis))
-    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
-              for shape, spec in zip(shapes, specs, strict=True)]
+    mesh, placed = _placed(axis, shapes, memory=2**27)
     dense = _call({"axis": axis})
 
     def compiled(fn, arguments):
@@ -176,25 +185,28 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
               nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared()):
             return jax.jit(fn).lower(*arguments).compile()
 
-    def ops(executable):
-        return {op for op, _ in collectives(executable)}
-
     def partitioned(x, kernel, bias):
         return (jnp.dot(x, kernel) + bias).astype(jnp.bfloat16)
 
-    split = any(weight)
-    assert ops(compiled(dense, placed[:3])) == ({"all-gather"} if split else set())
-    summed = {"all-gather", "reduce-scatter"} if split else {"all-reduce"}
+    split = any(placed[1].sharding.spec)
+    forward = collectives(compiled(dense, placed[:3]))
+    assert {op for op, _ in forward} == ({"all-gather"} if split else set())
     step = compiled(with_gradients(dense), placed)
-    assert summed <= ops(step) <= summed | {"all-reduce"}, ops(step)
-    moved = [(op, shapes) for op, shapes in collectives(step) if op in MOVES]
+    transfers = [(kind, op) for op in hlo_instructions(step).values()
+                 if (kind := collective(op.op)) and not op.op.endswith("-start")]
+    expected = {"all-gather", "reduce-scatter", "all-reduce"} if split else {"all-reduce"}
+    assert {kind for kind, _ in transfers} == expected
+    # The bias's gradient is summed across the devices once in fp32, before its final rounding.
+    reductions = [dtype for kind, op in transfers if kind == "all-reduce"
+                  for shape, dtype in zip(op.shapes, op.arrays or (op.element,), strict=True)
+                  if math.prod(shape) == shapes[2][0]]
+    assert reductions == ["f32"]
+    moved = [(kind, op.shapes) for kind, op in transfers if kind in MOVES]
     # The weight's gather alone, whatever dimension XLA gathers it on: its whole elements.
     assert all(op == "all-gather" and [math.prod(each) for each in found] == [math.prod(shapes[1])]
                for op, found in moved), moved
     partitioner = compiled(with_gradients(partitioned), placed).memory_analysis().temp_size_in_bytes
     assert step.memory_analysis().temp_size_in_bytes <= partitioner
-
-
 
 
 def test_a_projection_no_launch_takes_reduce_scatters_its_weight_gradient_to_its_placement():
@@ -203,17 +215,9 @@ def test_a_projection_no_launch_takes_reduce_scatters_its_weight_gradient_to_its
     layout places the kernel (`Realization.placed`, `projections._in_layer_product`), so the step
     reduce-scatters it there and sums no weight-shaped value whole on every device, where a gradient formed
     unconstrained before its formation tie was all-reduced whole and sliced past it (row 15877)."""
-    from kernel_compile import _device
-
-    mesh = _device("sm90", (("fsdp", 2),), memory=2**30)
     shapes = ((8, 256, 512), (512, 1024), (1024,), (8, 256, 1024))
-    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-          _declared()):
-        weight = _kernel("first", shapes[1], jnp.bfloat16)
-    assert any(weight), weight
-    specs = (PartitionSpec("fsdp"), weight, PartitionSpec(), PartitionSpec("fsdp"))
-    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
-              for shape, spec in zip(shapes, specs, strict=True)]
+    mesh, placed = _placed("fsdp", shapes)
+    assert any(placed[1].sharding.spec)
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),
           nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared()):
         step = jax.jit(with_gradients(_call({"axis": "fsdp"}))).lower(*placed).compile()
@@ -232,19 +236,12 @@ def test_a_projection_no_launch_takes_in_a_tied_layer_runs_per_shard():
     kernel its layout replicates in a tied layer, which has no gather to defer (row 15908)."""
     import contextlib
 
-    from kernel_compile import _device
     from reference_error import equations
 
     from dew.nn.sharding import tied_at_layer
 
-    mesh = _device("sm90", (("fsdp", 2),), memory=2**30)
     shapes = ((8, 256, 512), (512, 1024), (1024,), (8, 256, 1024))
-    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-          _declared()):
-        weight = _kernel("first", shapes[1], jnp.bfloat16)
-    specs = (PartitionSpec("fsdp"), weight, PartitionSpec(), PartitionSpec("fsdp"))
-    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
-              for shape, spec in zip(shapes, specs, strict=True)]
+    mesh, placed = _placed("fsdp", shapes)
 
     def traced(tied: bool, layout=LAYOUT, operands=placed):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),

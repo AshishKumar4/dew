@@ -809,12 +809,23 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
                                                                      precision)) is not None:
             split, gathered = shards
 
-            def local(lhs, rhs, tensor_scale):
-                # Each device's rows at the run's delayed scale, which the map hands on whole (row 15194).
-                return product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
-                               tensor_scale=tensor_scale)
+            # A column bias is whole on each device. Widen it BEFORE the map so its transpose sums
+            # the partial gradients over devices in fp32 before rounding back to the stored dtype.
+            side = None
+            if (columns is None and bias is not None and bias.dtype == out_dtype and bias.shape
+                    and bias.shape[-1] == bias.size == rhs.shape[1]):
+                side = bias.astype(at_least_fp32(bias.dtype))
 
-            return added(on_shards(local, split, (lhs, rhs, tensor_scale), whole=(2,), gathered=gathered))
+            def local(lhs, rhs, tensor_scale, side):
+                if side is not None and _supported_bias(lhs, rhs, side, out_dtype, precision) is not None:
+                    return _launched_biased(lhs, rhs, side, out_dtype, precision, rounded_once=False)
+                # Each device's rows at the run's delayed scale, which the map hands on whole (row 15194).
+                out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
+                              tensor_scale=tensor_scale)
+                return out if side is None else biased(out, side).astype(out_dtype)
+
+            out = on_shards(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3), gathered=gathered)
+            return added(out) if side is None else out
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
         if columns is not None:
@@ -1107,6 +1118,11 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
         return None
     if recipe_takes(*rhs.shape) or not launched_whole(lhs, rhs, bias):
         return None
+    return _supported_bias(lhs, rhs, bias, out_dtype, precision, rounded_once=rounded_once)
+
+
+def _supported_bias(lhs, rhs, bias, out_dtype, precision, *, rounded_once: bool = False) -> Hook | None:
+    """The bias epilogue a device's product accepts, with its side as held on that device."""
     hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
     if hook is None:
         return None
