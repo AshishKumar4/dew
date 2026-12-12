@@ -23,6 +23,7 @@ from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run,
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
+    Laid,
     Operand,
     Rows,
     Tiles,
@@ -37,11 +38,12 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     fitting_block,
     fp32_operand,
     held_tile,
+    laid_launch,
     launch_fits,
     launch_kernel,
-    launch_plan,
     lowered_once,
     masks,
+    named,
     prefix_reader,
     product_fragments,
     product_results,
@@ -386,7 +388,8 @@ def _read_gradients(run, do, dv, dh, *, grouped):
     call = run.call
     if grouped:
         return _grouped_read_gradients(run, do, dh)
-    if call.fuse_scores and _query_key_split(call)[0] == call.value_width:
+    # The query/key launch's own call (`Call.at`, as its lowering narrows it), so both choose once.
+    if call.fuse_scores and _query_key_split(query_key_call(call))[0] == call.value_width:
         ds, pairs = None, None
     else:
         ds, pairs = _scores_back(run.q, run.k, run.corrected, do, *run.prefix, run.taken, run.beta,
@@ -1226,20 +1229,33 @@ def _memory_sum(call: Call, issue: Issuer, entered: Parts, leaving: Parts) -> ja
     return jnp.sum(entered.value().astype(jnp.float32) * leaving.value().astype(jnp.float32), axis=1)
 
 
+def query_key_call(call: Call) -> Call:
+    """`call` as `_query_key`'s lowering gives it (`lowered_once`'s `Call.at`): its own producers', residents'
+    and keys' caps alone."""
+    return call.at([named("recurrence_query_key", call)])
+
+
+QUERY_KEY_CHOSEN_KEPT = 64
+"""The calls `_query_key_chosen` keeps its choice and laid launch for, the least recently read given way
+first: a model's distinct gated layer geometries, each chosen once however many layers and products read
+it."""
+
+
 def _query_key_split(call: Call) -> tuple[int, int]:
     """`_query_key`'s value split and value block (`_query_key_chosen`'s)."""
     vq, vb, _ = _query_key_chosen(call)
     return vq, vb
 
 
+@functools.lru_cache(maxsize=QUERY_KEY_CHOSEN_KEPT)
 def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     """`_query_key`'s value columns a program takes of each value head, the value block its products step over
-    and its launch there (`_query_key_launch`): of the whole numbers of value tiles (`Call.value_block`)
+    and its launch there (`query_key_launch`): of the whole numbers of value tiles (`Call.value_block`)
     dividing the value width whose streams (each step's values, output gradient and corrected values' gradient
     `[C, vq]`, its memories `[block, vq]`, the queries', keys' and scores' gradient's blocks) fit the block's
     shared memory (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block
-    that holds them (`_query_key_blocks`), the one whose launch, planned as it launches (`_query_key_launch`,
-    `mainloop.launch_plan`: at its tiles' cap on its residents), hides the most latency (`resources.hidden` of
+    that holds them (`_query_key_blocks`), the one whose launch, planned as it launches (`query_key_launch`,
+    `mainloop.laid_launch`: at its tiles' cap on its residents), hides the most latency (`resources.hidden` of
     its programs a multiprocessor and ring depth), the widest among equals; a tile where none fits: an fp32
     call's two parts and a 256-wide value row overflow an A100's block. A split of whole tiles, not a half
     (192 columns would take 96, a block and a half), so its programs read no column past their first block's.
@@ -1247,33 +1263,47 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     deep, its landing). Natively as interpreted: ptxas's fold of the weights' gradient's sign flip into a
     zero-register HGMMA is the JAX fork's float-sign-ops lowering's to avoid (row 4346)."""
     blocks = _query_key_blocks(call)
+    splits = query_key_splits(call)
+    launched = {vq: query_key_launch(call, vq, vb) for vq, vb in splits.items()}
+    if not launched:
+        return call.value_block, blocks[0], query_key_launch(call, call.value_block, blocks[0])
+    laid = {vq: laid_launch(call, "recurrence_query_key", **launch.arguments)
+            for vq, launch in launched.items()}
+    ranks = query_key_ranks(call.family, {vq: found[0] for vq, found in laid.items()})
+    vq = max(launched, key=lambda vq: (ranks[vq], vq))
+    # Its launch takes the winner as laid here: planned once, chosen once a call (cached).
+    return vq, splits[vq], launched[vq]._replace(laid=laid[vq])
+
+
+def query_key_splits(call: Call) -> dict[int, int]:
+    """`_query_key_chosen`'s candidates: each value split of whole value tiles whose streams fit, with the
+    widest value block that holds them (`_query_key_blocks`, `_query_key_fits`)."""
+    blocks = _query_key_blocks(call)
     fitting = {vq: next((vb for vb in blocks if _query_key_fits(call, vq, vb, holds=False)), None)
                for vq in whole_blocks(call.value_width, call.value_block)}
-    splits = {vq: vb for vq, vb in fitting.items() if vb is not None}
-    launched = {vq: _query_key_launch(call, vq, vb) for vq, vb in splits.items()}
-    if not launched:
-        return call.value_block, blocks[0], _query_key_launch(call, call.value_block, blocks[0])
-    order = resources.hidden(call.family, 1)
+    return {vq: vb for vq, vb in fitting.items() if vb is not None}
 
-    def ranked(vq: int) -> tuple:
-        found = launch_plan(call, "recurrence_query_key", **launched[vq].arguments)
-        return (order(found.programs, found.stages) if found else (0, 0), vq)
 
-    vq = max(launched, key=ranked)
-    return vq, splits[vq], launched[vq]
+def query_key_ranks(family, plans: dict) -> dict:
+    """Each value split's latency hidden (`resources.hidden` of its plan's programs a multiprocessor and ring
+    depth; none where no plan holds it), as `_query_key_chosen` ranks `plans`, a split's plan each."""
+    order = resources.hidden(family, 1)
+    return {vq: order(found.programs, found.stages) if found else (0, 0) for vq, found in plans.items()}
 
 
 class QueryKeyLaunch(NamedTuple):
-    """`_query_key`'s launch at a value split (`_query_key_launch`): whether it holds its sums
-    (`_query_key_holds`) and `launch_kernel`'s planning arguments."""
+    """`_query_key`'s launch at a value split (`query_key_launch`): whether it holds its sums
+    (`_query_key_holds`), `launch_kernel`'s planning arguments, and where `_query_key_chosen` chose it, the
+    launch as it laid and planned it (`mainloop.laid_launch`), which `launch_kernel` takes as given."""
 
     holds: bool
     arguments: dict
+    laid: Laid | None = None
 
 
-def _query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
+def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     """`_query_key`'s launch at value split `vq` and value block `vb` as its plan reads it (`launch_kernel`'s
-    arguments, which `_query_key_split` plans each split by, `mainloop.launch_plan`): its grid, its streams
+    arguments, which `_query_key_split` plans each split by, `mainloop.laid_launch`): its grid, its streams
     and those its walk loads once (`_walked_once`), its sums held where they fit (`_query_key_holds`), its
     landing, staging and register model. Persistent (a program a tile pays each tile's setup), but without
     the delta rule where products read registers (a forked SSD spills there at every rung); two deep, a
@@ -1558,7 +1588,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
         live=chunk_liveness(10 if ds is not None else 9), grid_names=("values", "blocks", "chunks", "heads"),
         steps=call.group,
         model=_query_key_model(call) / splits + (2 * chunk * chunk * value_width if ds is None else 0),
-        block=vb if family.operands_in_registers else None, **launched.arguments)(
+        block=vb if family.operands_in_registers else None, laid=launched.laid, **launched.arguments)(
         q, k, corrected, do, dv, h, dh, *((ds,) if ds is not None else ()), hi, lo, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
     weights, decayed = rest[:call.delta], rest[call.delta:]

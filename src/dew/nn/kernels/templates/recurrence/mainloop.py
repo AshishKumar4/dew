@@ -1336,13 +1336,18 @@ def _product_widths(blocks: dict, staging: tuple, chunk: int) -> tuple[int, ...]
     return tuple(sorted(width for width in found if 16 <= width <= 256 and width % 16 == 0))
 
 
+Laid = tuple[resources.LaunchPlan | None, int, resources.Launch, int, Callable[[int], dict],
+             Callable[[int], resources.Scope], tuple, dict, tuple]
+"""A launch laid and planned (`_laid_launch`'s): `(plan, programs, planning, registers, allocations, scope,
+staging, landing, after_walks)`."""
+
+
 def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, *, staging: tuple = (),
                  landing: dict | None = None, once: dict | None = None, consumers: int = 1,
                  swizzles: dict[str, int] | None = None, reduces: bool = True, after: tuple = (),
                  issues: bool = True, together: tuple[int, ...] = (), sums: tuple[int, ...] = (),
                  reducing: bool = False, after_walks: tuple = (), persistent: bool = False
-                 ) -> tuple[resources.LaunchPlan | None, int, resources.Launch, int, Callable[[int], dict],
-                            Callable[[int], resources.Scope], tuple, dict, tuple]:
+                 ) -> Laid:
     """A launch's tiles laid and planned (`launch_kernel`'s, its arguments' meanings theirs): `(plan,
     programs, planning, registers, allocations, scope, staging, landing, after_walks)`, its consumer
     registers its `held` model's beside its addresses, its shared memory `shared_allocation`'s, planned by
@@ -1365,12 +1370,12 @@ def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, s
     return found, programs, planning, registers, allocations, scope, staged, landed, after_walks
 
 
-def launch_plan(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, **laid
-                ) -> resources.LaunchPlan | None:
-    """The plan of the launch `name` (`recurrence...`, as `named` names it for `call`) as `launch_kernel`
-    plans it from the same description (`_laid_launch`): its ring depth and the programs a multiprocessor
-    holds, at most its tiles' cap on it (`Call.residents`); None where none holds it."""
-    return _laid_launch(call, named(name, call), held, blocks, grid, stages, **laid)[0]
+def laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, **laid) -> Laid:
+    """The launch `name` (`recurrence...`, as `named` names it for `call`) laid and planned as `launch_kernel`
+    lays it from the same description (`_laid_launch`'s tuple, its plan first: its ring depth and the programs
+    a multiprocessor holds, at most its tiles' cap on it, `Call.residents`; None where none holds it), which
+    `launch_kernel` takes as given (`laid`) where its caller planned it to choose it."""
+    return _laid_launch(call, named(name, call), held, blocks, grid, stages, **laid)
 
 
 def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: dict, stages: int | tuple, live,
@@ -1381,7 +1386,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
                   block: int | None = None, rows: int | None = None,
-                  walks_roles: bool = False):
+                  walks_roles: bool = False, laid: Laid | None = None):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs, entry)` holds (`entry` the family's read of a table's entry,
     `Issuer.entry_of`; a laid call's chunks and sequences are as many as its
@@ -1423,15 +1428,19 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     (`Issuer.summed_together`), each its own accumulator in the products' scratch; `sums` the widths of the
     sums its walk holds across its steps (`mosaic.Walk.sums`), which a family keeping them in memory of its
     own scopes there (`Issuer.keeps_sums`). A `reducing` program's roles reduce across their warps
-    implicitly (`own_pairs._anchored_step`'s guard), each its share of scratch (`reducing_warpgroups`)."""
+    implicitly (`own_pairs._anchored_step`'s guard), each its share of scratch (`reducing_warpgroups`).
+    `laid`, where given, is this launch already laid and planned by its caller (`laid_launch`'s, at these
+    arguments), which it launches as laid."""
     family = call.family
     name = named(name or f"recurrence{program.__qualname__.split('.')[0]}", call)
     producer = call.producers.of(name)
     assert not after_walks or (consumers == 1 and not persistent), "a walk of one role reads past its walk"
-    found, programs, planning, registers, allocations, scope, staging, landing, after_walks = _laid_launch(
-        call, name, held, blocks, grid, stages, staging=staging, landing=landing, once=once,
-        consumers=consumers, swizzles=swizzles, reduces=reduces, after=after, issues=issues,
-        together=together, sums=sums, reducing=reducing, after_walks=after_walks, persistent=persistent)
+    # Laid once: where the caller planned it to choose it (`laid_launch`, at these arguments), as it did.
+    laid = laid or _laid_launch(call, name, held, blocks, grid, stages, staging=staging, landing=landing,
+                                once=once, consumers=consumers, swizzles=swizzles, reduces=reduces,
+                                after=after, issues=issues, together=together, sums=sums, reducing=reducing,
+                                after_walks=after_walks, persistent=persistent)
+    found, programs, planning, registers, allocations, scope, staging, landing, after_walks = laid
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
@@ -1443,10 +1452,10 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     collected = PLANNED.get()
     if collected is not None:
         stepped = sum(math.prod(shape) * jnp.dtype(dtype).itemsize for shape, dtype in blocks.values())
-        laid = scope(stages)
-        record = Launch(name, programs, threads, resources.shared_bytes(family, laid), registers, stages,
+        scoped = scope(stages)
+        record = Launch(name, programs, threads, resources.shared_bytes(family, scoped), registers, stages,
                         stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing, block, walks_roles, scope=laid)
+                        planning if ringed else None, consumers * reducing, block, walks_roles, scope=scoped)
         return functools.partial(_recorded, collected, record, out_type)
 
     # The products' own memory where the family's issuer keeps each (`Family.scoped`'s `products`): a
