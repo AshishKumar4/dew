@@ -43,12 +43,14 @@ from dew.nn.sharding import (
     RESIDUAL,
     automatic_axes,
     constrained,
+    explicit_placement,
     explicit_spec,
     logical_spec,
     on_shards,
     placed_layout,
     shard_shapes,
     spread_apart,
+    stacked_axes,
     stored_path,
 )
 
@@ -860,7 +862,9 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         placeable = plain and path is not None and columns is None and not keeps_gathered()
         placement = shard_placement(lhs, (rhs,), (path,)) if placeable else None
         kernel = None if placement is None else placement[1][1]
-        placed = () if kernel is None else (kernel, *(() if bias is None else (None,)))
+        # A gathered parameter's gradient is already typed unreduced. Its primal's reduced
+        # placement would force a sum before the gather's transpose.
+        placed = () if kernel is None or kernel.reduced else (kernel, *(() if bias is None else (None,)))
         taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed, **kwargs)
         return taken(lhs, (rhs,) if bias is None else (rhs, bias))
 
@@ -1015,30 +1019,47 @@ def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) ->
         return matrices
     _, gathered, _ = placement
     return tuple(checkpoint_name(constrained(each, jax.sharding.PartitionSpec()), GATHERED_WEIGHTS)
-                 if any(mesh_axes(entry) for entry in gathered[1 + index]) else each
+                 if spec_axes(gathered[1 + index]) else each
                  for index, each in enumerate(matrices))
 
 
 def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple
                     ) -> tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None:
-    """How products of `lhs` by `matrices` (each the parameter at its variables `path`) run per shard where
-    they do, whichever launch takes them (`mapped_shards`' for one projection, `dew.nn.gated_mlp`'s for a
-    fused MLP's three): the rows as `rows_split` splits them, each matrix where the traced program's layout
-    places it (`placing`, `Layout.leaf_spec`), by its index among the map's operands after the rows, gathered
-    whole in the map (`on_shards`' `gathered`), and the rows each shard holds, flattened to a matrix's;
-    None where no rows split alone or no layout is traced under."""
-    split, layout = rows_split(lhs), placed_layout()
-    if split is None or layout is None:
+    """The row split, matrix specs by operand index, and flat local rows, if eligible.
+    Ordinary FSDP gathers shards inside the map. A gathered loop already holds each
+    matrix whole and reduced. Carry that type into the map so its transpose leaves
+    the device's partial gradient unreduced until the loop's one reduce-scatter."""
+    layout = placed_layout()
+    if layout is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
+    if explicit := stacked_axes(mesh, mesh.explicit_axes):
+        axes = frozenset(explicit)
+        placed = explicit_placement(jax.typeof(lhs))
+        if placed is None or lhs.ndim < 2 or stacked_axes(mesh, mesh.auto_axes):
+            return None
+        split = placed.spec
+        partitions = split.partitions
+        if (split.reduced or split.unreduced or stacked_axes(mesh, spec_axes(split)) != explicit
+                or (len(partitions) == lhs.ndim and partitions[-1] is not None)):
+            return None
+        gathered = {}
+        for index, matrix in enumerate(matrices, start=1):
+            weight = explicit_placement(jax.typeof(matrix))
+            if (weight is None or matrix.ndim != 2 or weight.spec.reduced != axes
+                    or weight.spec.unreduced or any(weight.spec.partitions)):
+                return None
+            gathered[index] = weight.spec
+    else:
+        split = rows_split(lhs)
+        if split is None:
+            return None
+        # Read the stored path, or a scanned layer can reshard its full bank every iteration.
+        gathered = {index: layout.leaf_spec(mesh, stored_path(path), each)
+                    for index, (path, each) in enumerate(zip(paths, matrices, strict=True), start=1)}
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
-    # Each matrix where the layout placed it, read at the path it is stored at (`stored_path`): by its
-    # declared axes, or by its shape where it declares none, as the layout placed the stored leaf; read
-    # elsewhere it is resharded on each call, a scanned run's whole bank on each iteration. The
-    # parameters' axes are Auto (`Layout`'s), so the operand's type carries no sharding to read.
-    return split, {1 + index: layout.leaf_spec(mesh, stored_path(path), each)
-                   for index, (path, each) in enumerate(zip(paths, matrices, strict=True))}, rows
+    return split, gathered, rows
 
 
 def kernel_path(layer) -> tuple:
