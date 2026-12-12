@@ -1314,7 +1314,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(portable(lhs, kernel, sizes, row_scales, column_scales), sides, epilogue, dtypes,
                          out_forms)
 
-    case = _scaled_case(launch, None, bound, forward=not several)
+    case = _scaled_case(launch, None, lambda: bound, forward=not several)
     if selection.select(BLOCKWISE_FP8, case).kernel == 'mosaic':
         assert case.tile is not None, "the selector names the template where it plans a tile"
         return xla_products.dispatched(mosaic, portable_finished, interpret, lhs, kernel, group_sizes,
@@ -1382,16 +1382,20 @@ def _abstract(*arrays) -> tuple:
                  for array in arrays)
 
 
-def _scaled_case(launch, product, bound, *, forward: bool = False) -> ScaledCase:
-    """`launch`'s scaled call `bound` (None where no launch takes it) as its selector reads it (`ScaledCase`):
-    its tile planned where the selector weighs the template."""
+def _scaled_case(launch, product, binding, *, forward: bool = False) -> ScaledCase:
+    """`launch`'s scaled call as its selector reads it (`ScaledCase`), bound by `binding` (None where no
+    launch takes it) and its tile planned only where the selector weighs the template."""
+    bound = functools.cache(binding)
+
     def handed(tile) -> bool:
         # A scaled launch hands no epilogue off (`HANDED_EPILOGUE`): one no fragment computes runs on XLA's
         # sums (row 15323), as one the launch's fragment cannot span does (row 15063).
-        return bound is not None and (bound.arguments['hooks'].handed is not None or (
-            tile is None and launch.lacks_hook_span(bound, generation.gpu_target())))
+        call = bound()
+        return call is not None and (call.arguments['hooks'].handed is not None or (
+            tile is None and launch.lacks_hook_span(call, generation.gpu_target())))
 
-    return ScaledCase(lambda: None if bound is None else _planned(launch, bound), product, handed, forward)
+    return ScaledCase(lambda: None if (call := bound()) is None else _planned(launch, call), product, handed,
+                      forward)
 
 
 def _planned(launch, bound) -> tiling.Tiles | None:
@@ -1499,10 +1503,12 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows_dim, cols_dim)), spec.dtype)
 
     scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
-    bound = None if scales_spec is None else launch.bind(
-        *_abstract(lhs.codes, matrices.codes), sizes_spec, (), _abstract(*sides), None, None,
-        *_abstract(*tables), out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
-        hooks=hooks, dense=dense)
+
+    def bound():
+        return None if scales_spec is None else launch.bind(
+            *_abstract(lhs.codes, matrices.codes), sizes_spec, (), _abstract(*sides), None, None,
+            *_abstract(*tables), out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
+            hooks=hooks, dense=dense)
 
     def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
@@ -1525,8 +1531,12 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    # Its cell read only where a receipt declares cells and no choice names the kernel (`selection.Op`).
-    declared = op.declared and selection.forced(op.choice) is None
+    # Its cell read only where no choice names the kernel and this generation declares a cell of the call's
+    # extents, walk and epilogue presence (`selection.Op`): no other call traces its epilogue's program.
+    shape, scope = _block_shape(lhs, matrices, gather, dense), generation.device_generation()
+    declared = selection.forced(op.choice) is None and any(
+        where == scope and kind._replace(epilogue=None) == shape
+        and (kind.epilogue is None) == (epilogue is None) for where, kind in op.declared)
     cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
                               dtypes=dtypes, out_forms=out_forms) if declared else None)
     case = _scaled_case(launch, cell, bound)
@@ -1549,19 +1559,24 @@ def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilog
     from . import tuning_evidence
     from .templates.gemm import quantized
 
-    rows = lhs.codes.shape[0] if gather is None else gather.shape[0]
-    groups, width = matrices.codes.shape[-3:-1]
+    shape = _block_shape(lhs, matrices, gather, dense)
     finish = None
     if epilogue is not None:
         values = tuple(jax.ShapeDtypeStruct(side.shape, side.dtype) for side in sides)
         traced = jax.make_jaxpr(lambda *read: epilogue(read[-1], *read[:-1]))(
-            *values, jax.ShapeDtypeStruct((rows, width), jnp.float32))
+            *values, jax.ShapeDtypeStruct((shape.rows, shape.width), jnp.float32))
         if any(isinstance(value, Tracer) for value in traced.consts):
             return None
         finish = (tuning_evidence.fingerprint(traced), tuple(jnp.dtype(dtype).name for dtype in dtypes),
                   quantized.forms_of(out_forms, dtypes))
-    return BlockScaled(rows, lhs.codes.shape[-1], width, groups, gathered=gather is not None, dense=dense,
-                       epilogue=finish)
+    return shape._replace(epilogue=finish)
+
+
+def _block_shape(lhs, matrices, gather, dense: bool) -> BlockScaled:
+    """A block-scaled call's walked rows, depth, width, groups and walk, no epilogue (`block_scaled_cell`)."""
+    rows = lhs.codes.shape[0] if gather is None else gather.shape[0]
+    groups, width = matrices.codes.shape[-3:-1]
+    return BlockScaled(rows, lhs.codes.shape[-1], width, groups, gathered=gather is not None, dense=dense)
 
 
 NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product", NVFP4_BLOCK_CELLS)
