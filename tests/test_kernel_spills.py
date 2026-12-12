@@ -712,10 +712,12 @@ def test_a_draw_within_a_draw_takes_the_draws_program():
     np.testing.assert_array_equal(np.asarray(warm), np.asarray(cold))
 
 
-def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill():
-    """Both calls in one thunk need a binary. Losing one must fail inspection."""
+def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill(capfd):
+    """A valid envelope carries binary bytes in field five. No native UTF-8 parser should read them."""
     kernels = [_kernel_proto("dew_gmm__l0123456789", 168, 0), _kernel_proto("dew_tgmm", 255, 344)]
     both = assembled.carried_entries([("", _thunk(2, kernels))])
+    errors = capfd.readouterr().err
+    assert not errors, errors
     read = [(k.kernel, k.launch, k.registers, k.frame, k.shared) for k, _ in both]
     assert read == [("dew_gmm", "0123456789", 168, 0, 1024), ("dew_tgmm", None, 255, 344, 1024)]
     with pytest.raises(ValueError):
