@@ -49,7 +49,6 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 
-
 ARM = 0.17 * 0.5 ** 0.5
 """A rotor's offset along x and y from the centre, metres: Flightmare's 0.17 m arm in an X."""
 POSITIONS = ((ARM, -ARM), (-ARM, -ARM), (-ARM, ARM), (ARM, ARM))

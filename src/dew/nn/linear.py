@@ -805,7 +805,8 @@ def _shard_bias_forward(bias):
 def _shard_bias_backward(_, cotangent):
     """A replicated weight's cotangent summed over the sequence shards: the shards' partial sums gathered
     and added (`fp32_sum`), the total given on the first shard and zero on the others, so the boundary's
-    sum (`manual_map`'s transpose of a weight every shard reads) adds only zeros to it. Its partials stay the shard's own reductions, XLA's at the shard's shape."""
+    sum (`manual_map`'s transpose of a weight every shard reads) adds only zeros to it. Its partials stay the
+    shard's own reductions, XLA's at the shard's shape."""
     partials = jax.lax.all_gather(cotangent, SEQUENCE_AXIS)
     total = fp32_sum(partials, (0,))
     return (jnp.where(jax.lax.axis_index(SEQUENCE_AXIS) == 0, total, jnp.zeros_like(total)),)
