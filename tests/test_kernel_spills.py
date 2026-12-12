@@ -1040,14 +1040,13 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
     assert misses and len({repr(miss.config) for miss in misses}) == 1, misses
     assert all(miss.spilled for miss in misses), misses
     untaken = [record for record in caplog.records if "did not take" in record.getMessage()]
+    stepped = [miss.stepped for miss in misses]
     if isinstance(launch, Reoffered):
-        assert len(traced) == 1 and not any(miss.stepped for miss in misses) and not untaken, (
-            traced, misses, untaken)
+        assert len(traced) == 1 and not any(stepped) and not untaken, (traced, misses, untaken)
     elif isinstance(launch, Unread):
-        assert first > 1 and len(traced) == first + 1 and len(untaken) == 1, (traced, first, untaken)
-        assert not any(miss.stepped for miss in misses), misses
+        assert first > 1 and len(traced) == first + 1 and len(untaken) == 1 and not any(stepped), traced
     else:
-        assert len(traced) > 1 and all(miss.stepped for miss in misses), (traced, misses)
+        assert len(traced) > 1 and all(stepped), (traced, misses)
 
 
 class UncountedStepped(Uncounted):
@@ -1346,6 +1345,9 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
         def scaled(self, x):
             return x * self.held
 
+        def times(self, acc):
+            return acc * self.held[1]
+
     def reading(held: Owner):
         return lambda x: x + held.held
 
@@ -1358,7 +1360,7 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
     bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
     call = grouped_matmul.MosaicGmm().bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
                                            out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                                           hooks=Hooks(epilogue=lambda acc: acc * owner.held[1]))
+                                           hooks=Hooks(epilogue=owner.times))
     with generation.assumed("sm90"):
         assert grouped_matmul.MosaicGmm().derived(call, generation.gpu_target()) is not None
     del owner, closure, bound, call

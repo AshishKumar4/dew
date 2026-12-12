@@ -727,8 +727,7 @@ def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_on
     """`resources.band` at Qwen3-30B-A3B's H100 gate forward; a dense snake dividing by a non-power-of-two
     count spilled a 128 x 256 kernel gradient; a narrower band read a grouped product's rows again."""
     band = resources.band(132, 256, 128, columns, row_tiles=6, grouped=grouped, cluster=2)
-    assert 1 <= band <= columns, band
-    assert band == columns if grouped else band & (band - 1) == 0, band
+    assert 1 <= band <= columns and (band == columns if grouped else band & (band - 1) == 0), band
 
 
 @pytest.mark.parametrize("form", ["static", "traced", "host"])
