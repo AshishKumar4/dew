@@ -435,11 +435,6 @@ class Miss:
         return " and ".join(reasons) or "is refused"
 
 
-_IDENTIFIED: collections.OrderedDict = collections.OrderedDict()
-"""Each call's identity (`_identity`), held (`_cache.holding`) by its op, bound arguments and target: a
-derivation reads it at each config it weighs (a 4B step's analyses described their operands 177,000 times)."""
-
-
 def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarget | None") -> str:
     """A launch's identity apart from its config, the same in every process: its op as its picks name it
     (`tuning._identity`) and its arguments exactly, its arrays by their own shapes and dtypes (no key's
@@ -447,7 +442,8 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     they compute (`tuning.KernelOp.identified`: every launch reads it, so it traces nothing), and the
     capacities of the `target` it is for that size its generated program (None for no GPU's). Clock rates
     are not code inputs once its config is chosen: an attached device and its compile-only target may
-    report different rates while emitting exactly that config. Described once a call (`_IDENTIFIED`)."""
+    report different rates while emitting exactly that config. Described once a kernel call's making
+    (`tuning.once_a_call`: a derivation reads it at each config it weighs), its arguments held no longer."""
     def described(name, value):
         if name in op.HOOKS:
             return op.identified(name, value)
@@ -457,9 +453,9 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     from dew.nn.kernels import tuning
 
     hardware = _hardware(target)
-    return _cache.holding(_IDENTIFIED, (_cache.Same(op), _cache.Same(arguments), hardware), lambda: repr((
+    return tuning.once_a_call(arguments, ("launch identity", id(op), hardware), lambda: repr((
         hardware, tuning._identity(op),
-        tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items())))), 4096)
+        tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items())))))
 
 
 def _hardware(target: "targets.GpuTarget | None") -> tuple:

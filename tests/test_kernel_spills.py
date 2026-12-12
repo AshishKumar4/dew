@@ -743,11 +743,10 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
         exponentials = jnp.exp(x - jnp.max(x, axis=1, keepdims=True))
         o_ref[...] = exponentials / jnp.sum(exponentials, axis=1, keepdims=True)
 
-    def normed(x, branch, scale):
-        summed, out = stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
-                                            scale_after_cast=False, fp32_statistics=True,
-                                            implementation="pallas")
-        return jnp.sum(summed.astype(jnp.float32)) + jnp.sum(out.astype(jnp.float32))
+    def normed(*operands):
+        return sum(jnp.sum(out.astype(jnp.float32)) for out in stream_rms_normalized(
+            *operands, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True,
+            implementation="pallas"))
 
     lowered, devices = _triton_launch(softmax, (64, 512), "dew_softmax__l0123456789", warps=1)
     rows, scale = (jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
@@ -1339,7 +1338,8 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
     """A program over a closure or a bound method its caller owns (`owned_program`), as a run's placement
     and its host phases compile, keeps no reference of Dew's: once the caller lets it go, the owner the
     closure holds (a trainer, its objective and their arrays) is released, as no process-wide cache holds
-    the closure. A program over a module's function (`program`) is kept for every caller alike."""
+    the closure; so is a launch's call of its arrays once derived (`report._identity`, once a call's making).
+    A program over a module's function (`program`) is kept for every caller alike."""
 
     class Owner:
         """A run's stand-in, holding an array its closure reads."""
@@ -1359,9 +1359,15 @@ def test_a_program_its_caller_owns_is_released_with_its_caller():
     bound = owned_program(owner.scaled)
     np.testing.assert_array_equal(np.asarray(closure(jnp.ones(4))), np.arange(4.0) + 1)
     np.testing.assert_array_equal(np.asarray(bound(jnp.ones(4))), np.arange(4.0))
-    del owner, closure, bound
+    bf16 = functools.partial(jnp.ones, dtype=jnp.bfloat16)
+    call = grouped_matmul.MosaicGmm().bind(bf16((128, 64)), bf16((1, 64, 128)), jnp.asarray([128], jnp.int32),
+                                           out_dtype="bfloat16", interpret=False)
+    with generation.assumed("sm90"):
+        assert grouped_matmul.MosaicGmm().derived(call, generation.gpu_target()) is not None
+    calls = weakref.ref(call)
+    del owner, closure, bound, call
     gc.collect()
-    assert released() is None
+    assert released() is None and calls() is None
     assert program(jnp.sum) is program(jnp.sum)
 
 

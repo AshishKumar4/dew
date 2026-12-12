@@ -1,5 +1,7 @@
 """A grouped hook runs the public whole-array program, including across an unaligned group boundary."""
 
+import contextlib
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -7,6 +9,17 @@ import pytest
 
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
+
+
+def _as_xlas(route: str, function, *operands, pinned=None) -> None:
+    """`function`'s outputs on an assumed H100 with the grouped products on `route` (within `pinned`)
+    exactly those with them on XLA."""
+    results = []
+    for name, within in ((route, pinned or contextlib.nullcontext()), ("xla", contextlib.nullcontext())):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=name), within:
+            results.append(jax.jit(function)(*operands))
+    for got, want in zip(*map(jax.tree.leaves, results), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
 
 
 def _adds_its_rows_sum(a, b):
@@ -28,11 +41,7 @@ def test_a_declared_local_hook_reads_its_broadcast_side_at_its_own_shape(route):
         epilogue = Hook(ColumnLocal(_adds_its_rows_sum, rows_local=True), (Side(bias, (None, "columns")),))
         return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
-        expected = jax.jit(product)(x, w, bias)
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul=route):
-        actual = jax.jit(product)(x, w, bias)
-    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+    _as_xlas(route, product, x, w, bias)
 
 
 def _asserts_its_rows(a):
@@ -55,12 +64,7 @@ def test_a_keyed_pin_never_traces_a_grouped_epilogue_at_a_tiles_rows(route):
         return gemm.gemm(x, w, sizes, epilogue=Hook(_asserts_its_rows), out_dtype=jnp.float32,
                          interpret_on_cpu=True)
 
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
-        expected = jax.jit(product)(x, w)
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul=route),
-          tuning.pinned({(grouped_triton.Gmm(), "elsewhere"): 0})):
-        actual = jax.jit(product)(x, w)
-    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+    _as_xlas(route, product, x, w, pinned=tuning.pinned({(grouped_triton.Gmm(), "elsewhere"): 0}))
 
 
 def _plus_first_row(v):
@@ -91,12 +95,7 @@ def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked, route):
                         **{hooked: Hook(_plus_first_row, ())})
         return jnp.sum(out * cotangent), out
 
-    results = {}
-    for name in (route, "xla"):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=name):
-            results[name] = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(x, w)
-    for got, want in zip(jax.tree.leaves(results[route]), jax.tree.leaves(results["xla"]), strict=True):
-        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+    _as_xlas(route, jax.value_and_grad(loss, argnums=(0, 1), has_aux=True), x, w)
 
 
 @pytest.mark.parametrize("route", ["mosaic", "triton"])
@@ -110,9 +109,4 @@ def test_a_dense_epilogue_reducing_across_its_columns_is_xlas_on_a_named_route(r
         out = gemm.gemm(x, w, None, epilogue=Hook(_centred, ()), out_dtype=jnp.float32, interpret_on_cpu=True)
         return jnp.sum(out * cotangent), out
 
-    results = {}
-    for name in (route, "xla"):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=name):
-            results[name] = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(x, w)
-    for got, want in zip(jax.tree.leaves(results[route]), jax.tree.leaves(results["xla"]), strict=True):
-        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+    _as_xlas(route, jax.value_and_grad(loss, argnums=(0, 1), has_aux=True), x, w)
