@@ -53,6 +53,7 @@ _log = logging.getLogger(__name__)
 
 COLLECTIVES = {
     'xla_gpu_enable_latency_hiding_scheduler': True,
+    'xla_gpu_experimental_parallel_collective_overlap_limit': 2,
     'xla_gpu_all_reduce_combine_threshold_bytes': 1 << 30,
     'xla_gpu_all_gather_combine_threshold_bytes': 1 << 30,
     'xla_gpu_reduce_scatter_combine_threshold_bytes': 1 << 27,

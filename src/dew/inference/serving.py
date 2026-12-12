@@ -1174,35 +1174,17 @@ class Server:
 
     def reload(self, variables: Variables, progress: Progress | None = None, *,
                borrowed: bool = False) -> None:
-        """Serve `variables` from the next step on, in place of the current weights, at the run's
-        `progress` where one is given (a run's version, `NativeRolloutServer.load`), else at the one it
-        served. A progress takes the place of one of its kind: a server built at the run's end serves
-        that end, and one built at a run's progress serves a run's progress, its steps compiled for it.
+        """Install a new snapshot before the next step. Serialize this call with `step`. Shapes,
+        static fields and nonfloating dtypes must match. Floating leaves are cast to the served
+        dtype. Give `progress` only in the form the server was built with.
 
-        The tree must match the served one leaf for leaf in shape, and a leaf
-        that is not floating point must match its dtype too. A floating leaf
-        is cast to the served precision, so the compiled step keeps running
-        without a recompile. The leaves are copied onto the served placement,
-        so the caller may donate its buffers right after; `borrowed`, a leaf
-        already on that placement and in the served dtype, in the tree's own
-        layout of its projections (each group's members apart) and its runs
-        laid out as the served tree holds them (stacked by stage where it does),
-        is served as it is, for a caller that holds the
-        tree unchanged until the server is released (an episode collector's
-        cohort, run whole between its trainer's updates,
-        `dew.objectives.rl.EpisodeCollector`): a tree held a layer at a time
-        over a served store holding its runs stacked (`tasks.resident`) has its
-        runs stacked into banks of the server's, its other leaves served as
-        they are. Running rows keep
-        their cache and draw their next token from the new weights, and
-        prefix pages the old weights wrote are no longer shared. `reload` is
-        not thread-safe against `step`, so the caller must serialize the two.
-        A server drawing speculative blocks reloads between requests alone: a
-        running row's next block opens on the boundary logits its last block
-        verified under the old weights, which no next-step draw recomputes. A
-        released server (`release`) places the weights where its own were and
-        opens its cache anew.
-        """
+        By default the server owns its copy and callers can donate the inputs immediately. Set
+        `borrowed=True` only if the input buffers remain unchanged until release. Compatible
+        arrays then stay where they are. Banked layers are restacked as needed.
+
+        A running row retains its cache. Old prefixes stop being shared. A speculative server
+        requires every request to finish before reload because it starts its next block with
+        scores from the previous snapshot. A released server opens a fresh cache."""
         if self.rows.placement.plan is not None and self._rows:
             raise ValueError("a server drawing speculative blocks reloads with no row running, as a running "
                              "row's next block opens on logits the old weights scored; settle its requests "
@@ -1210,16 +1192,8 @@ class Server:
         if progress is not None and (progress.updates is None) != (self.progress.updates is None):
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
-        # Each leaf read on its stored layer (a stage-local run's state cut back onto them), checked against
-        # the served leaf's layer and cast where it lies (`normalized`): checked before they stack, a layer's
-        # rows of unlike dtypes (int32 beside float32) never promote into one float bank that reads as a
-        # float cast. A served tree holding its runs stacked by stage (`resident`, row 14219, or a
-        # stage-local state's, over its stages) has the leaves laid out as it holds them (`restaged`: its
-        # runs stacked over its stages, the leaves it keeps on their layers left there), then checked
-        # against it whole, so a layout the rebuild misses is refused, never placed over another's.
-        # Read under the kernel choices the server was made under (`_context`), which plan a stage-local
-        # store's runs as the served layout's were planned (a pipeline's banks a layer each under
-        # `layer_scan="plain"`), whatever thread reloads it.
+        # Check and cast on the stored layers before stacking could promote an integer row into
+        # a float bank. Rebuild the server's layout under the choices it opened with.
         sites, staged, served = self._scanned
         # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
         # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
@@ -1249,34 +1223,18 @@ class Server:
 
     def submit(self, prompt: Prompt, max_new_tokens: int | None = None, *,
                key: int | jax.Array, adapter: str | None = None) -> Ticket:
-        """Queue one request and return a ticket that resolves to its `Generation`.
+        """Queue a single prompt from any thread. The ticket resolves to its `Generation` when all
+        continuations finish. A zero token budget resolves immediately. Without an explicit budget
+        the task's `max_new_tokens` or the remainder of its `max_length` applies.
 
-        `prompt` is one text prompt, `ModelInputs` row or token row, without
-        media or noncanonical positions; a `ModelInputs` row may carry the
-        context a cross-attention decoder reads (`dew.nn.inputs.CONTEXT`) and
-        the image and block groups its layers read whole
-        (`dew.nn.kv_cache.GROUPS`), which slot beside its tokens. It is
-        validated as `TextGeneration` validates it, against the server's
-        capacity in place of the model's context.
-        Without `max_new_tokens`, the task's default budget applies, its
-        `max_new_tokens` or what its `max_length` leaves past the prompt. A
-        request with a zero budget resolves at once, with the prompt alone.
-        Another thread may submit while one steps. The request is validated
-        here and queued at once; a step seats it when a slot is free.
-        `adapter` names the request's adapter where the task's model is an
-        adapter set's (`dew.lora.AdapterSet`), each row drawing under its own:
-        a request draws what a task over that adapter alone draws, and the
-        base model's where it names none.
-        """
+        Use text, a token row or `ModelInputs` with standard positions and no media. Context and
+        block groups travel with the row. Set `adapter` for an `AdapterSet`, or omit it for the base."""
         # One row's key, folded the way `RowPlan.keys` folds row zero.
         return self._enqueued(prompt, max_new_tokens, _seed(key, self.prng), 0, adapter)
 
     def _enqueued(self, prompt: Prompt, max_new_tokens: int | None, seed: int | jax.Array,
                   fold: int, adapter: str | None = None) -> Ticket:
-        """A request queued: one row, or where the task draws `n` continuations of a prompt, `n` rows, each
-        a continuation (`_Row.continuation`) with its own tokens and pages, all on the request's one ticket,
-        which the first seated claims (`_claimed`) and the last finished settles with their generations in
-        order (`_finish`)."""
+        """One ticket covers every continuation in draw order. Each continuation has its own pages."""
         if self.released:
             raise ValueError("a released server admits a request once reload hands it weights")
         first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
@@ -1433,11 +1391,8 @@ class Server:
         return tokens[0, :length]
 
     def step(self) -> None:
-        """Run one device call and read the previous call's draws.
-
-        The call admits the queued requests that fit and runs `decode_steps`
-        iterations. Its own draws are read by the next `step`, or by `run`.
-        """
+        """Advance the running rows, seat new ones and resolve finished requests. One thread owns
+        stepping. The previous call's device results can overlap the current call."""
         (pending, _), said = self._agreed("serving step", self._seated, lambda held: held[1])
         if not any(held["busy"] for held in said):
             # Nothing to run anywhere: the host reads the last call's draws.
@@ -1497,10 +1452,7 @@ class Server:
         self._pending = (error, draws)
 
     def _admitted_types(self) -> StateTypes:
-        """The types an admission's prefill leaves its rows, which the free slots hold zeroed (`opened`):
-        traced once, for them alone, at an admission the server runs, its whole admission of blank pieces at
-        its first width bucket, as its admitting step prefills it, or on the prefill mesh as the program
-        there runs it, whose trace that program's compile at that shape then reads (`admitted_types`)."""
+        """The recurrent state leaves a row carries between prefill and decode."""
         share = self.admission // self.groups
         blank = self._admit([[] for _ in range(self.groups)], share, 1, [])
         assert blank is not None
@@ -1532,8 +1484,7 @@ class Server:
         return stack
 
     def _prefilled_elsewhere(self, admission: Admission) -> Admission:
-        """`admission` with its rows prefilled on the prefill mesh (`Dense.rows_prefilled`) and their decoder
-        state moved onto the decoding mesh's rows, which the admitting step seats."""
+        """Transfer a row from the prefill mesh onto its serving slots."""
         assert isinstance(self.rows.placement, Dense) and self.prefill_mesh is not None
         rows = self._on_prefill_mesh(admission)
         with self._prefilling():

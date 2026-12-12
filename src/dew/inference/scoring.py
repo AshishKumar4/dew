@@ -33,8 +33,9 @@ from typing import Protocol, runtime_checkable
 
 import jax
 
+from dew import _cache
 from dew.batch import Variables
-from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
+from dew.inference.engine import Timed, Waiting, normalized, settled
 from dew.inference.tasks import held
 from dew.nn.inputs import mesh_of
 from dew.nn.protocols import StagedStacks
@@ -175,9 +176,6 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         it, and a reload replaces both at once, so an answer never pairs one task with another's
         weights."""
         self.mesh = mesh_of(placed)
-        # Read off the leaves, which a call's server is built over: no program traced, and no reference
-        # held to the weights a reload replaces.
-        self._source_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), placed)
         self._waiting: Waiting[_Request[Row, Payload, Output, Answer]] = Waiting(
             "the server stopped after a step failed")
         """The requests waiting for a pass, or for the rest of their rows."""
@@ -202,16 +200,10 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
     def from_task(cls, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
                   rows: int | None = None, ahead: bool = False
                   ) -> ScoringServer[Request, Row, Payload, Output, Answer]:
-        """A server over `task`'s passes with `variables`, held resident; a step looks at every waiting
-        request, or at most `rows`. Its first pass compiles its own programs as it runs, and once it has
-        answered, every other program the task states (`Scoring.compile`) compiles behind the steps of its
-        `run` on a thread of its own, so a cold start's first answer waits on its own pass's programs
-        alone, never every shape's. `ahead` compiles every program before it returns (the shapes
-        `ScoringServer.programs` holds), for an offline job compiling none while it serves. Built within
-        `dew.training.ahead.kept`, with the file an earlier process of this task kept its programs in
-        (`dew.training.ahead.keeping`), it loads each program the file holds for a pass in place of
-        compiling it, its trace and lowering proving it. The process's GPU pool is Dew's where JAX has not
-        opened it (`ready_process`)."""
+        """Serve resident variables. By default the first answer waits only on its own programs.
+        Then warm the rest on a background thread. Pass `ahead=True` to warm all known shapes
+        before returning, or use `compile_waiting` for an offline queue. Kept programs are reused
+        when their lowerings match."""
         from dew.training.runtime import ready_process
 
         ready_process()
@@ -275,6 +267,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         rows = [request.scored.rows[index] for request, index in chosen]
         requests = list(dict.fromkeys(request for request, _ in chosen))
         with self._context():
+            waiting = self._behind[0] if self.pooled and self._behind is not None else None
+            token = _WARMING.set(waiting)
             try:
                 ran = finalized(plan, rows)
                 for (request, index), output in zip(chosen, task.forward(variables, ran), strict=True):
@@ -286,6 +280,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 # many; the step's caller does too.
                 self.fail(failure, requests)
                 raise
+            finally:
+                _WARMING.reset(token)
         now = time.perf_counter()
         for request, answer in zip(done, answers, strict=True):
             self._waiting.queue.remove(request)
@@ -315,23 +311,10 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         return placed, plan
 
     def compile_waiting(self, behind: bool = False) -> None:
-        """Compile the program each pass over the requests waiting now runs, as the steps would take them
-        (`_selected`: oldest first, at most `rows` requests looked at a pass), each once and before any
-        step, so serving them compiles none: a known offline workload, submitted whole, then run
-        (`run`), compiles its own passes' programs alone, not every shape the task serves at (row
-        15396), whether the server was built to compile the task's whole ladder behind its first answer
-        (`from_task`) or not: the workload, once known, is its preparation. The task says which programs
-        (`Scoring.compile_passes`): a decision's text passes', a pass of images compiling on its first.
-        `programs` holds their shapes beside those compiled up front.
-
-        `behind`, the first pass's program alone before it returns, so the first step scores at once, and
-        every other pass's on a thread of its own, under one block that compiles them at once
-        (`compiled_together`), behind the steps: a step whose program the block holds waits on the block,
-        never compiling it again, and `run` waits on the block as it ends, raising where it failed. Their
-        shapes join no `programs`: the block answers a program another thread is compiling by its shapes
-        alone, neither owning nor waiting on that compile, so none it states is known compiled; `programs`
-        holds the first pass's. Refused within a block compiling at once, whole or behind: there it would
-        compile nothing before that block ends, and its thread would share that block's calls."""
+        """Warm the programs needed by the queue now without consuming any rows. The warm-up uses
+        the same finalized pass shapes as `step`, including the widths of individual requests.
+        With `behind=True`, compile the first pass here and the rest in the background. `run`
+        waits for that block to finish and propagates its failure before returning."""
         from dew.nn.kernels.options import compiling_together
 
         if compiling_together():
@@ -409,13 +392,9 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                   taken: dict[_Request[Row, Payload, Output, Answer], int],
                   admitted: Callable[[_Request[Row, Payload, Output, Answer]], bool]
                   ) -> tuple[list[tuple[_Request[Row, Payload, Output, Answer], int]], PassPlan[Row] | None]:
-        """The rows of one pass over `requests`, each with its request, oldest first: while the task says
-        they fit, from requests of one pair, a request's rows in order from the `taken` it has taken so
-        far, as many of them as the plan runs now (`PassPlan.taken`), the rest first in the next pass;
-        `taken` advanced past the pass's (a request's own `taken` where it holds none yet). A request is
-        `admitted` at its first row (False drops it, the plan made again without it); and the plan that took
-        them, which finalizes the pass (`finalized`), None where none is placed. The one selection of a
-        pass, a step's (`_chosen`) and a warm-up's (`compile_waiting`)."""
+        """Choose one pass in submission order without mixing weight versions. Advance `taken`
+        only through the prefix the final plan admits. Cancelling a request before its first
+        row rebuilds the plan without it. Steps and warm-ups share this selection."""
         # Each row the plan holds, with its request, in the order the plan took them.
         placed: list[tuple[_Request[Row, Payload, Output, Answer], int]] = []
         plan: PassPlan[Row] | None = None
@@ -472,14 +451,9 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             while self._waiting.queue:
                 self.step()
                 if self._lazy:
-                    # The first pass answered: every other program the task states compiles behind the
-                    # steps, which this run waits on as it ends (a step driven elsewhere compiles each pass's
-                    # own as it runs), after a warm-up's own compiles behind (`compile_waiting`), which it
-                    # settles first, so their failure is this run's.
                     self._lazy = False
                     task, variables = self._served
-                    compiling = functools.partial(task.compile, variables)
-                    self._behind = _behind(self, functools.partial(_after, self._behind, compiling))
+                    self._behind = _behind(self, functools.partial(task.compile, variables))
         except BaseException:
             self._joined(raising=False)
             raise
@@ -500,7 +474,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 raise ValueError(f"a stage-local run's store reloads into a scoring task that names the "
                                  f"model its passes read (ModelScoring); a {type(task).__name__} names none")
             variables = stored_layers(task.model, variables)
-        self._served = (task, reloaded(normalized(variables, self._source_shapes), self.variables))
+        self._served = (task, normalized(variables, self.variables, place=True))
 
     @contextlib.contextmanager
     def _context(self) -> Iterator[None]:
@@ -522,32 +496,27 @@ def _nothing() -> None:
     """No engine to wake."""
 
 
-def _after(earlier: tuple[threading.Thread, Future[None]] | None, compiling: Callable[[], Iterable]
-           ) -> Iterable:
-    """`compiling()`'s programs once the compiles behind `earlier` (`_behind`'s) settled, raising where they
-    failed."""
-    if earlier is not None:
-        thread, settled_by = earlier
-        thread.join()
-        if (failure := settled_by.exception()) is not None:
-            raise failure
-    return compiling()
+_WARMING: contextvars.ContextVar[threading.Thread | None] = _cache.untraced(
+    contextvars.ContextVar("scoring_warmup", default=None))
+
+
+def before_admission() -> None:
+    """Serialize new admission votes with a pool's warm-up. Steps over ready programs never
+    wait here. The caller of `run` observes a warm-up failure after settling the live requests."""
+    if (worker := _WARMING.get()) is not None:
+        worker.join()
 
 
 def _behind(server: ScoringServer, compiling: Callable[[], Iterable]
             ) -> tuple[threading.Thread, Future[None]]:
-    """`compiling()`'s programs compiled on a thread of their own under the server's context and one block of
-    its own (`compiled_together`, which compiles them at once; the caller holds none open, `compile_waiting`,
-    `from_task`): the thread, started, and the future it settles once the block settled, or with its
-    failure."""
-    from dew.nn.kernels.options import compiled_together
-
+    """Run the task's warm-up in the caller's context. As on the foreground path the task
+    owns its compilation batch, so it can measure it and try smaller shapes before returning."""
     settled_by: Future[None] = Future()
     context = contextvars.copy_context()
 
     def compiled() -> None:
         try:
-            with server._context(), compiled_together():
+            with server._context():
                 compiling()
         except BaseException as failure:
             settled_by.set_exception(failure)

@@ -9,8 +9,11 @@ A confidence exit's rows not yet sure run on moved whole into the fewest windows
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
+import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -19,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew import _cache
 from dew.data.packing import first_fit_windows
 from dew.decision.inputs import DecisionInputs
 from dew.decision.model import DecisionModel, ScoringCarry
@@ -27,13 +31,153 @@ from dew.distributed.placement import explicit_axes
 from dew.mesh import SEQUENCE_AXIS
 from dew.nn.backbones import looping
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
-from dew.nn.kernels.options import compiling_together, program
+from dew.nn.kernels.options import calls_staged, compiling_together, program
 from dew.nn.protocols import Looped, WalksInPieces
 
 if TYPE_CHECKING:
     from dew.batch import Batch, Variables
     from dew.data.pipeline import Pack
     from dew.decision.task import ConfidenceExit, Decide
+    from dew.nn.kernels.options import CompiledCall
+
+
+@dataclasses.dataclass
+class _Walk:
+    """Each possible execution of a warmed pass shares the prefix before its exit decision."""
+    answers: tuple = ()
+    branches: list[int] = dataclasses.field(default_factory=list)
+    retained: dict[int, list[tuple]] = dataclasses.field(default_factory=dict)
+    placements: list[tuple[int, jax.ShapeDtypeStruct, jax.ShapeDtypeStruct]] = dataclasses.field(
+        default_factory=list)
+
+    def measure(self, call):
+        token = _MEASURING.set(self)
+        try:
+            self.answers = call()[0]
+        finally:
+            _MEASURING.reset(token)
+
+    def footprints(self, calls: Sequence[CompiledCall]):
+        """Charge each call its largest live set over the continuations it can reach. During a
+        reshard the source stays until the destination is ready. No alternative is held beside it."""
+        from dew.telemetry.instrumentation import compiled_memory
+
+        costs = [(0, 0)] * len(calls)
+        origins = {}
+        for call in calls:
+            produced = jax.tree.leaves(call.outputs)
+            shardings = jax.tree.leaves(call.executable.output_shardings)
+            origins.update((id(leaf), sharding) for leaf, sharding in zip(produced, shardings, strict=True))
+        aliases = {}
+        for _, source, placed in self.placements:
+            layout = origins.get(id(source), source.sharding)
+            if layout is not None and layout.is_equivalent_to(placed.sharding, len(source.shape)):
+                aliases[id(placed)] = aliases.get(id(source), id(source))
+
+        def charges(tree):
+            return _charges(tree, origins, aliases)
+
+        shared = self.branches[0] if self.branches else 0
+        for start, end in itertools.pairwise([*(self.branches or [0]), len(calls)]):
+            live = charges(self.answers)
+            indices = [*range(shared), *range(start, end)]
+            for index in reversed(indices):
+                executable, inputs, outputs = calls[index]
+                # Follow a placement back to its producer, including the final answer.
+                next_call = index + 1
+                live.update(charges(self.retained.get(next_call)))
+                overlap = 0
+                for at, source, placed in reversed(self.placements):
+                    if at != next_call or id(placed) not in live:
+                        continue
+                    overlap += live.pop(id(placed))
+                    live.update(charges(source))
+                for leaf in jax.tree.leaves(outputs):
+                    live.pop(id(leaf), None)
+                given = charges(inputs)
+                live.update(given)
+                peak = sum(live.values()) + overlap
+                stats = compiled_memory(executable)
+                built = min(sum(given.values()), stats.argument) if stats else 0
+                costs[index] = max(costs[index], (peak, built))
+        return [(call.executable, *cost) for call, cost in zip(calls, costs, strict=True)]
+
+
+_MEASURING: contextvars.ContextVar[_Walk | None] = _cache.untraced(
+    contextvars.ContextVar("scoring_walk", default=None))
+
+
+def _charges(tree, origins, aliases) -> dict[int, int]:
+    """Weights are resident. Each host input and staged output is one allocation per shard."""
+    from dew.distributed.placement import allocated_bytes
+
+    def charge(leaf):
+        sharding = origins.get(id(leaf), leaf.sharding)
+        return (math.prod(leaf.shape) * leaf.dtype.itemsize if sharding is None else
+                allocated_bytes(leaf.update(sharding=sharding)))
+
+    return {aliases.get(id(leaf), id(leaf)): charge(leaf) for leaf in jax.tree.leaves(tree)
+            if isinstance(leaf, jax.ShapeDtypeStruct)}
+
+
+def _retained(*values) -> None:
+    """Mark the last call during which the caller still holds these buffers."""
+    if (walk := _MEASURING.get()) is not None:
+        walk.retained.setdefault(calls_staged(), []).append(values)
+
+
+class _NoRoom(MemoryError):
+    """At least one process lacked memory for a scoring compile."""
+
+
+@contextlib.contextmanager
+def _publishing():
+    """Agree before settling any reservation. A rejected batch leaves no rank holding its keys."""
+    from dew._coordination import agreed_count
+    from dew.communicators import CommunicatorRoom
+    from dew.training.memory import refused_for_memory
+
+    error: BaseException | None = None
+    capacity = False
+    try:
+        yield
+    except CommunicatorRoom as room:
+        error, capacity = room, True
+    except jax.errors.JaxRuntimeError as rejected:
+        error, capacity = rejected, refused_for_memory(rejected.error_code_string, str(rejected))
+    except BaseException as failure:
+        error = failure
+
+    def ready_here() -> bool:
+        if error is not None and not capacity:
+            raise error
+        return error is None
+
+    _, ready = agreed_count("scoring warm-up", ready_here, bool)
+    if ready < jax.process_count():
+        raise _NoRoom("scoring programs exceed device memory") from error
+
+
+def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> list[bool]:
+    """Compile all candidates together. Split a refused group to find which pass needs less room."""
+    from dew._coordination import agreed
+    from dew.nn.kernels.options import compiled_passes
+    from dew.training.memory import step_fits
+
+    walks = [_Walk() for _ in attempts]
+    pending = [functools.partial(walk.measure, call) for walk, call in zip(walks, attempts, strict=True)]
+    try:
+        pieces = compiled_passes(pending, publishing=_publishing)
+    except _NoRoom:
+        if len(attempts) == 1:
+            return [False]
+        half = len(attempts) // 2
+        return admitted_passes(mesh, attempts[:half]) + admitted_passes(mesh, attempts[half:])
+    plans = agreed("scoring live buffers", lambda: [walk.footprints(calls)
+                                                     for walk, calls in zip(walks, pieces, strict=True)])
+    return [all(step_fits(piece, mesh, held=held, built=built)[0] for piece, held, built in calls)
+            for calls in plans]
+
 
 type Window = tuple[Batch, tuple[int, ...]]
 """A window's fields by name and the rows it holds, in the order its packer laid them, which its segment
@@ -42,11 +186,8 @@ ids number from 1 (`dew.data.packing.placed_windows`)."""
 
 @dataclasses.dataclass(frozen=True)
 class PackedPass:
-    """A text pass's windows as `Decide._forwarded` laid them, which a confidence exit's walk lays its rows
-    not yet sure again from (`walked`): each row as the pass's packer reads one (`documents`) and the packer
-    (`pack`), each window (`windows`), how the pass reads windows into its fields and inputs (`read`), the
-    windows' fields so read (`batch`, `[W, ...]`), the windows the pass declares (`rows`) and where they sit
-    (`plan`)."""
+    """One packed pass. Each window lists the documents it holds in segment order. `read` lays
+    those documents out again when the continuation compacts the unsure rows."""
 
     documents: Sequence[Batch]
     pack: Pack
@@ -55,6 +196,7 @@ class PackedPass:
     batch: Mapping[str, np.ndarray]
     rows: int
     plan: RowPlan
+    padding: bool = False
 
     @functools.cached_property
     def placed(self) -> np.ndarray:
@@ -68,7 +210,8 @@ class PackedPass:
         """Whether each placed window repeats another `[count]`, whose rows the walk stops as it stops a sure
         row: their answers are read by none."""
         plan = self.plan
-        return plan.place(staged(plan.pad(np.arange(self.rows) >= len(self.windows)) | plan.padding))
+        real = 0 if self.padding else len(self.windows)
+        return plan.place(staged(plan.pad(np.arange(self.rows) >= real) | plan.padding))
 
 
 class _Moved(NamedTuple):
@@ -82,35 +225,22 @@ class _Moved(NamedTuple):
 
 
 def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: ModelInputs | None,
-           confidence_exit: ConfidenceExit | None, laid: PackedPass | None
-           ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """`Decide._forward` over a looped backbone (`walks_in_pieces`), its passes driven here between its
-    programs, each a pass's size, compiled once a pass shape and shared by every reading
-    (`DecisionModel.scoring_opened`, `scoring_later`, `scoring_answered`): each block opened from the one
-    before, its later passes, the head's read. Under
-    `confidence_exit`, after pass `after` the head reads each row (`_unsure_first`, the rows of the windows
-    `laid` repeats sure) and the rows not yet sure run on: each device's moved whole into the fewest windows
-    of its own rows the pass's packer lays them in, the smallest of a device's halvings of its windows that
-    holds every device's (`_documents`, `_moved`), where nothing a moved token reads stays behind
-    (`_movable`); else the windows holding them, taken into the fewest of the task's windows of this length
-    that hold them (`_taken`). Their unsure questions answer at the last pass, the sure ones where they
-    stopped (`_returned`, `_merged`); then each question's 1-based pass and the windows each later pass ran,
-    else None of either; a pass of rows holding media runs on every window, its media's rows apart from its
-    windows'. Within a block compiling at once (`compiled_together`) each program the walk may run is
-    lowered once over the pass's shapes, every continuation's, its values unread, so a warm-up leaves its
-    first unsure row nothing to compile."""
+           confidence_exit: ConfidenceExit | None, laid: PackedPass | None,
+           depths: tuple[int, ...] | None = None
+           ) -> tuple[jax.Array | tuple[jax.Array, ...], jax.Array | None, jax.Array | None]:
+    """Walk the backbone by compiled pieces, sharing earlier passes across depths. With a confidence
+    exit, either compact unsure windows or continue the whole pass. A warm-up visits all possible
+    continuations without reading any device values. Return the logits, optional per-question exit
+    pass and number of windows each later pass evaluated."""
     model, backbone = decide.model, decide.model.backbone
     assert isinstance(backbone, Looped) and backbone.loop is not None, "a looped backbone's walk"
-    # The loop's last block: of its blocks, or its one (`Loop.schedule`), whatever stack holds it (a
-    # multimodal model's language model declares no layer count of its own).
     loop = backbone.loop
     steps, last = loop.steps, 0 if loop.blocks is None else len(loop.blocks) - 1
     after = steps if confidence_exit is None else min(confidence_exit.after, steps)
     opened = program(type(model).scoring_opened, static_argnums=(0,), static_argnames=("block",))
     later = program(type(model).scoring_later, static_argnums=(0,), static_argnames=("block",))
     answered = program(type(model).scoring_answered, static_argnums=(0,))
-    # The media's token fields alone after the first piece, which fuses its images once
-    # (`ScoringCarry.fused`): no later piece holds their payloads.
+    # Only the first pass needs the raw media.
     fields = None if media is None else dataclasses.replace(media, conditioning={})
     offsets = looping.residual_reads(loop) is not None
     # Auto partitioning chooses each piece's output layout only at compile time. Give the next
@@ -118,31 +248,43 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     sharding = inputs.tokens.sharding
     put, put_offsets = _placing(sharding if isinstance(sharding, jax.sharding.NamedSharding) else None)
 
-    def onward(held, inputs, start: int, end: int, block: int):
-        def placed(held):
-            if not isinstance(sharding, jax.sharding.NamedSharding):
-                return held
-            return _by_rows(held, put, put_offsets, reads_offsets=offsets)
+    def placed(value):
+        if not isinstance(sharding, jax.sharding.NamedSharding):
+            return value
+        return _by_rows(value, put, put_offsets, reads_offsets=offsets)
 
-        held = placed(held)
-        # A host scalar each step, one program for every step (`abstract_signature`), no device touched.
-        for step in range(start, end):
-            held = placed(later(model, variables, held, inputs, np.int32(step), media=fields, block=block))
-        return held
+    def advance(value, rows, step, block):
+        return placed(later(model, variables, value, rows, np.int32(step), media=fields, block=block))
 
-    def ran(held, inputs, start: int, end: int):
-        # The last block's passes from `start`, then the head's read.
-        held = onward(held, inputs, start, end, last)
-        return held, _mapped(put, answered(model, variables, held, inputs, media=fields))
-    # Every block before the last walked whole, each later one opened from the walk the one before left.
+    def answer(value, rows):
+        return _mapped(put, answered(model, variables, value, rows, media=fields))
+
+    # The caller of a multi-pass helper would keep its input for the helper's entire lifetime.
+    # Replace the carry at each step, including before opening another block.
     held = opened(model, variables, inputs, media=media)
-    for block in range(1, last + 1):
-        held = opened(model, variables, inputs, media=fields, held=onward(held, inputs, 1, steps, block - 1),
-                      block=block)
-    held, logits = ran(held, inputs, 1, after)
-    staging = compiling_together()
+    reads = depths or (after,)
+    answers = []
+    for block in range(last + 1):
+        if block:
+            held = opened(model, variables, inputs, media=fields, held=held, block=block)
+        held = placed(held)
+        for depth in range(1, (reads[-1] if block == last else steps) + 1):
+            if depth > 1:
+                held = advance(held, inputs, depth - 1, block)
+            if block == last and depth in reads:
+                answers.append(answer(held, inputs))
+    if depths is not None:
+        return tuple(answers), None, None
+    logits, = answers
     if confidence_exit is None:
         return logits, None, None
+
+    def continued(value, rows):
+        value = placed(value)
+        for step in range(after, steps):
+            value = advance(value, rows, step, last)
+        return answer(value, rows)
+
     # The pass's windows where its rows not yet sure move on whole (`_movable`), else None.
     moving = (laid if laid is not None and media is None and after < steps
               and _movable(held, inputs, laid.plan, offsets) else None)
@@ -154,38 +296,39 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     sure, order = _mapped(put, (sure, order))
     merged = program(_merged, static_argnames="count")
 
+    def completed(scores, *kept):
+        _retained(held, inputs, logits, sure, order, going, passes, *kept)
+        return scores
+
     def whole():
-        # Every window runs on as it is.
-        return merged(logits, ran(held, inputs, after, steps)[1], sure)
+        return completed(merged(logits, continued(held, inputs), sure))
 
     def moved(moving: PackedPass, windows: Sequence[Sequence[_Moved]]):
         relaid, source, back, _ = _relaid(moving, windows)
         devices = _devices(moving.plan) * moving.plan.processes
         walk = program(_moved, static_argnames=("devices", "reads_offsets"))(
             held, source, devices=devices, reads_offsets=offsets)
-        gone = ran(walk, relaid, after, steps)[1]
-        return program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
+        gone = continued(walk, relaid)
+        returned = program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
+        return completed(returned, walk, relaid, source)
 
     def taken(plan: RowPlan):
         # The windows running on, placed as a pass of that many is, so its programs are that pass's.
         kept, held_inputs = program(_taken, static_argnames=("count", "reads_offsets"))(
             (held, inputs), order, count=plan.global_rows, reads_offsets=offsets)
-        gone = ran(kept, _mapped(put, held_inputs), after, steps)[1]
-        return merged(logits, gone, sure, order, count=plan.global_rows)
+        gone = continued(kept, _mapped(put, held_inputs))
+        return completed(merged(logits, gone, sure, order, count=plan.global_rows), kept, held_inputs)
 
     width, length = inputs.tokens.shape
 
     def holding(count: int) -> RowPlan | None:
-        # The fewest of a declared pass's windows over every process that hold `count` unsure windows, both
-        # counted over the whole pass (`Decide._plan_holding`); None where that is the pass's every window,
-        # each then running on as it is.
         plan = decide._plan_holding(mesh_of(variables), length, count)
         return plan if plan is not None and plan.global_rows < width else None
 
-    if staging:
+    if compiling_together():
         if after < steps:
             _staged(whole, moved, taken, holding, moving, media is not None, width)
-        return logits, None, None
+        return logits, passes, None
     widths = [width] * (after - 1)
     documents = None if moving is None else _documents(moving, sure)
     if moving is not None and documents is not None:
@@ -206,22 +349,28 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
 def _staged(whole: Callable[[], jax.Array], moved: Callable[[PackedPass, list[list[_Moved]]], jax.Array],
             taken: Callable[[RowPlan], jax.Array], holding: Callable[[int], RowPlan | None],
             moving: PackedPass | None, seen: bool, width: int) -> None:
-    """Every continuation a confidence exit's walk may take after its stop (`walked`), lowered with the
-    pass's own programs within a block compiling at once: each device's windows moved whole at each of its
-    halvings (`moved`), or, a pass of `width` windows not moved (its media's, `seen`, run whole), each
-    bucket's windows taken (`taken`, `holding`); and the pass's every window running on (`whole`)."""
+    """Warm each continuation. Text windows move by device, schema windows by declared count,
+    and image windows stay together."""
+    def branch():
+        if (walk := _MEASURING.get()) is not None:
+            walk.branches.append(calls_staged())
+
     if moving is not None:
-        whole()
         (per, *sizes), devices = _halvings(moving), _devices(moving.plan)
         _agreed(moving.plan, per)
+        branch()
+        whole()
         for size in sizes:
+            branch()
             moved(moving, [[_whole(moving, device * per + index) for index in range(size)]
                            for device in range(devices)])
         return
     plans = {None} if seen else {holding(count) for count in range(1, width + 1)}
     for plan in sorted((plan for plan in plans if plan is not None), key=lambda plan: plan.global_rows):
+        branch()
         taken(plan)
     if None in plans:
+        branch()
         whole()
 
 
@@ -270,12 +419,8 @@ def _halvings(laid: PackedPass) -> list[int]:
 
 
 def _movable(held: ScoringCarry, inputs: DecisionInputs, plan: RowPlan, reads_offsets: bool) -> bool:
-    """Whether a confidence exit's walk `held` may move its rows not yet sure whole into other windows of
-    their device's (`walked`), nothing a moved token reads left behind: rows of no context (whose
-    conditioning lies by window); every array of the walk its windows' tokens' `[W, L, ...]` (a residual
-    read's offsets `[K, W, L, ...]`; no table every window shares, none a window's own) and none of integers
-    (a publication naming tokens by their slots, as MLA's shared top-k does); its windows split over Auto
-    axes of a mesh alone (no Explicit one, no sequence axis splitting their tokens)."""
+    """Only token-local state can follow a document to a new window. Context, indices into
+    other tokens, explicit meshes and sequence partitions require the original windows."""
     mesh = plan.mesh
     if inputs.context is not None or (mesh is not None and (
             mesh.shape.get(SEQUENCE_AXIS, 1) > 1 or set(request_axes(mesh)) & set(explicit_axes(mesh)))):
@@ -291,11 +436,8 @@ def _movable(held: ScoringCarry, inputs: DecisionInputs, plan: RowPlan, reads_of
 
 
 def _documents(laid: PackedPass, sure: jax.Array) -> tuple[list[list[_Moved]], int] | None:
-    """Each of this process's devices' rows of `laid`'s pass not yet sure (`sure` `[count, Q]`, each
-    question's), moved whole and in order into the fewest windows of its own its packer lays them in
-    (`first_fit_windows`), and the smallest of a device's halvings of its windows that holds every device's
-    of every process (`_halvings`), 0 where none moves; None where a device's need more windows than it
-    holds."""
+    """Repack only the unsure documents, keeping device ownership. Return the common width,
+    zero if every row stopped and no plan if any device would need more than its original rows."""
     plan, sizes = laid.plan, _halvings(laid)
     asked, owners = laid.batch["questions"], laid.batch["question_rows"]
     # A device's windows open at once: rows past them lay into more, which it does not hold.
@@ -342,11 +484,8 @@ def _whole(laid: PackedPass, place: int) -> _Moved:
 
 def _relaid(laid: PackedPass, windows: Sequence[Sequence[_Moved]]
             ) -> tuple[DecisionInputs, jax.Array, jax.Array, RowPlan]:
-    """A pass of `windows`, each device's own and as many each, read as `laid`'s pass reads its windows and
-    placed as a pass of that many is (`RowPlan`): its inputs; each of its tokens' place among its device's
-    tokens of `laid`'s pass `[n * L]`, which it moves from (-1 on its padding, `_moved`); and each question
-    of `laid`'s pass its place among its device's questions of this one `[size * Q]` where a window read
-    holds its row, else -1 (`_returned`)."""
+    """Repack the unsure rows into their own device's windows. Keep a map from each new token
+    to its source and from each original question to its new slot. Padding maps to -1."""
     plan, size = laid.plan, len(windows[0])
     per = plan.count // len(windows)
     flat = [window for own in windows for window in own]
@@ -406,11 +545,8 @@ def _returned(logits: jax.Array, gone: jax.Array, back: jax.Array, *, devices: i
 def _unsure_first(logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array,
                   repeats: jax.Array | None, bound: jax.typing.ArrayLike, *, after: int, steps: int
                   ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """A confidence exit's read of the head's `logits` after its pass `after` of `steps` (`walked`): whether
-    each question's row is sure `[B, Q]` (`sure_rows`, a row's every token alike; a window `repeats` marks
-    `[B]`, repeating another to fill the pass, sure as its rows are), the windows in the order they run on,
-    those holding a real row not yet sure first, how many those are, and each question's 1-based pass, the
-    one it answers at."""
+    """Find each question's stop decision. Order windows so those with any continuing row come
+    first, then report their count and the one-based exit pass for every question."""
     from dew.decision.task import sure_rows
 
     rows = sure_rows(logits, inputs, temperatures, bound)
@@ -462,8 +598,17 @@ def _placing(sharding: jax.sharding.NamedSharding | None):
     after = jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(None, *sharding.spec))
 
     def placed(to):
-        return lambda leaf: (leaf.update(sharding=to) if isinstance(leaf, jax.ShapeDtypeStruct)
-                             else jax.device_put(leaf, to))
+        def put(leaf):
+            if leaf.sharding == to:
+                return leaf
+            if isinstance(leaf, jax.ShapeDtypeStruct):
+                updated = leaf.update(sharding=to)
+                if (walk := _MEASURING.get()) is not None:
+                    walk.placements.append((calls_staged(), leaf, updated))
+                return updated
+            return jax.device_put(leaf, to)
+
+        return put
     return placed(sharding), placed(after)
 
 

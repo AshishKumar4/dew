@@ -133,34 +133,10 @@ def cases() -> list[tuple[str, str]]:
             + [("attention", feature) for feature in FEATURES[1:]])
 
 
-def holds(kind: str, feature: str, copies: bool) -> None:
-    """The step users run (`dew.training.Trainer`, its update after its backward) over a decoder of the
-    registered mixer `kind` in blocks holding `feature`'s parameters (`FEATURES`), every block rematerialized,
-    on two compile-only H100s splitting its rows, with the trainer's narrow copies or without them (`copies`):
-    what a device's buffers hold beside its arguments at the step's peak (XLA's heap simulation, apart from
-    the room its temporaries' packing takes, which its message states beside) grows from two blocks to four by
-    no more than what the forward saves (each block's input, as its rematerialization keeps it: the residual
-    stream and any state a block passes the next, `saved_residuals`) and the added blocks' gradients in the
-    dtype the update reads them, which it holds until the update runs, both read from the programs' own trees
-    (`step_bytes`). Each reverse mode that forms a parameter gradient returns its input's cotangent only with
-    it formed (`derivatives.with_gradients_formed`, or its dual for a transposed tangent rule), so XLA puts no
-    block's cotangents off past their layer (rows 6027, 6173, 6471); a mixer or a block's parameter whose
-    reverse mode holds more fails here, its temporaries', arguments' and outputs' growth stated beside. A
-    decoder's layer boundary binds each layer's weight reduce-scatters one layer behind its backward (row
-    15471), the layer above's unreduced gradients in flight while it runs: two blocks hold that layer of them
-    at no depth they reach, four at every depth past the first two, so their growth allows one layer's
-    unreduced weight gradients whole (`step_bytes`' `unreduced`), which deeper decoders add no more of
-    (`grows_by_depth`)."""
-    two, four = (step_bytes(kind, layers, feature, copies) for layers in (2, 4))
-    grown = {key: four[key] - two[key] for key in two}
-    assert grown["live"] <= grown["saved"] + grown["gradients"] + four["unreduced"], f"{grown}"
-
-
-def grows_by_depth(kind: str, feature: str, copies: bool) -> None:
-    """`holds` past its in-flight layer (row 15471): from four blocks to six, what a device's buffers hold at
-    the step's peak grows by no more than what the forward saves and the added blocks' gradients, no
-    allowance beside, the reduce-scatters a layer behind holding one layer of unreduced gradients at any
-    depth."""
-    four, six = (step_bytes(kind, layers, feature, copies) for layers in (4, 6))
-    grown = {key: six[key] - four[key] for key in four}
-    assert grown["live"] <= grown["saved"] + grown["gradients"], f"{grown}"
+def holds(kind: str, feature: str, copies: bool, *, start: int = 2) -> None:
+    """The extra blocks may retain their inputs and parameter gradients. A pipelined backward
+    can hold one further layer's unreduced gradients at four layers, but no more at six."""
+    shallow, deep = (step_bytes(kind, layers, feature, copies) for layers in (start, start + 2))
+    grown = {key: deep[key] - shallow[key] for key in shallow}
+    allowance = deep["unreduced"] if start == 2 else 0
+    assert grown["live"] <= grown["saved"] + grown["gradients"] + allowance, grown

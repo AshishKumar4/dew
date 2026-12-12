@@ -1242,14 +1242,7 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
 
 
 def fp32_result_dot_general(precision: PrecisionLike = None):
-    """A flax layer's `dot_general` for a head whose result stays at least
-    fp32.
-
-    The layer has already promoted both operands when this runs - to its own
-    `dtype`, or to the activations' where it carries none - so the compute
-    dtype is the operands' own. Only the accumulation and the result widen,
-    to `at_least_fp32` of it.
-    """
+    """Use the layer's promoted operand dtype, widening the accumulation and result to at least FP32."""
     requested = precision
 
     def dot_general(lhs, rhs, dimension_numbers, precision=None,
@@ -1338,16 +1331,10 @@ def no_contract() -> str | None:
 
 @contextlib.contextmanager
 def rounding_alone():
-    """Every float add, subtract and multiply traced in the block marked to round on its own, never
-    contracted into a fused multiply-add, where the jaxlib marks so (`no_contract`, `set_xla_metadata`) and
-    the trace is for a platform `TRACED_MARKED` names (the platform a call's code is chosen for,
-    `dew.nn.kernels.generation.backend`): an error-free transform's arithmetic, each step's rounded value the
-    one every later step reads, its operands read without a barrier where the platform the program lowers for
-    fences the mark too (`uncontracted`). Elsewhere, and in the body of a kernel Dew launches
-    (`dew.nn.kernels.launches.interpreting`), nothing is marked and the transforms hold their operands behind
-    a barrier. A raw `pallas_call` outside Dew's launches, traced for a CPU and lowered for CUDA, meets the
-    platform choice, which Triton's lowering refuses by name: no public JAX predicate states a Pallas trace
-    yet (row 10138)."""
+    """Keep adds, subtracts and multiplies separate for error-free transforms. On a target supporting
+    `no_contract`, mark the operations once instead of fencing each operand. Elsewhere, including
+    inside a Pallas kernel, use barriers. Raw Pallas calls outside Dew's launches have no public
+    JAX trace predicate and must avoid tracing the platform choice."""
     from dew.nn.kernels.generation import backend
     from dew.nn.kernels.launches import interpreting
 
@@ -1972,18 +1959,9 @@ def bf16_logits(logits: jax.Array) -> jax.Array:
 
 
 def head_dot_general(dtype: Dtype | None, precision: PrecisionLike = None):
-    """A flax layer's `dot_general` for a vocabulary head: a result at
-    least fp32 whose operands are the compute dtype's values, in both
-    directions.
-
-    `dtype` is the model's compute dtype, not the layer's: the layer
-    promotes the states to at least fp32. Under bf16 compute at the default
-    precision both operands multiply as bf16 and the logits are bf16 values
-    (`head_product`); otherwise the product is the layer's own, in the
-    operands' dtype, at the precision stated, IEEE float32 where none is (`exact_float32`): its
-    logits feed the loss's logsumexp and the sampler, logits tens wide that TF32's part in a thousand
-    moves.
-    """
+    """Flax adapter for `head_product`. Use the model's compute dtype to decide bf16 rounding
+    before the layer promotes operands. Otherwise use the layer's dtype at the requested precision,
+    IEEE float32 by default, so the sampler and loss read the same logits."""
     resolved = operand_precision(dtype, precision)
     rounds = rounds_to_bf16(dtype, precision)
 
@@ -2020,20 +1998,10 @@ def capped_logits(logits: jax.Array, softcap, temperature: float = 1.0) -> jax.A
 
 def head_product(subscripts: str, hidden: jax.Array, head: jax.Array,
                  precision: PrecisionLike = None, *, compute: DTypeLike | None = None) -> jax.Array:
-    """`jnp.einsum(subscripts, hidden, head)` as a vocabulary head computes
-    it, with accumulation and a result at least fp32.
-
-    The product follows the compute dtype, as torch autocast and MaxText
-    (`logits_dot_in_fp32=False`) run it: bf16 states at the default precision
-    multiply the head as bf16 and the logits round to bf16, held in fp32, with
-    the cotangent rounded once alike. Anything else multiplies fp32 states by
-    the head as stored. The rounding cost nothing measurable in 2000-step
-    wikitext-103 runs (validation loss within 4.5e-4 and 1.6e-3 of fp32 logits,
-    below seed noise) and saves 13% of a 3-layer decoder's step. It does move
-    layout parity (a 4 x RTX 3090 bf16 MoE read 5758 of its bound against 0.41
-    in fp32), so a run comparing layouts or resuming onto another mesh sets
-    `matmul_precision` "highest", whose head is fp32. `compute`, the model's
-    compute dtype where the states arrive in another, decides in their place."""
+    """Compute vocabulary logits with at least fp32 accumulation. At default bf16 precision both
+    operands, logits and the logit cotangent round to bf16. Otherwise multiply fp32 or wider
+    states by the head as stored. Set `compute` if states arrived in a different dtype, and
+    `matmul_precision='highest'` for fp32 logits across layouts or a mesh change."""
     if rounds_to_bf16(hidden.dtype if compute is None else compute, precision):
         return bf16_product(subscripts, hidden, head)
     wide = at_least_fp32(hidden.dtype)
@@ -2072,22 +2040,10 @@ def bf16_held_product(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, whol
 
 
 def bf16_dot_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers) -> jax.Array:
-    """`jax.lax.dot_general(lhs, rhs, dimension_numbers)` multiplied as XLA's `BF16_BF16_F32` dot
-    algorithm states the arithmetic: the operands rounded to bf16 (to nearest even), each product
-    exact and summed in fp32 to an fp32 result. Backward, the cotangent rounds to bf16 once and each
-    operand's gradient is the same product of it and the other operand, held in the operand's dtype;
-    forward mode takes the product's own tangent (`bind`'s stated reverse). The one product Dew runs at
-    that algorithm: the dot family's (`float32_dot_general`, `float32_einsum`) and a bf16 head's.
-
-    Its operands are bf16 arrays multiplied at the default precision, whatever a scope configures
-    (an F16 preset would narrow a bf16 operand to fp16), not wider ones under the algorithm; a CPU,
-    which runs no bf16 dot at some layouts, multiplies their values in fp32, exactly. On an
-    A100, XLA's dot under the algorithm with a vector side (one row or one column), or below its
-    GEMM rewrite threshold (6 x 3 x 8), did not round fp32 operands to nearest even, and products
-    of exact bf16 values came out off round-to-nearest-even at their ties; at a vector side bf16
-    operands under the algorithm missed too, at the default precision and at the highest. With bf16
-    operands and no algorithm every shape was exact (node receipts SF-a100-tie-probe3 and 4). A
-    one-token tile of the chunked head and a one-row decode are such dots."""
+    """Multiply bf16 values and accumulate in fp32. Both transposes round the cotangent to bf16 once
+    and return gradients in the original operand dtype. On CPUs use an fp32 dot over the already
+    rounded inputs. Use explicit casts on accelerators too. An algorithm hint alone can miss ties
+    for vector operands and small GEMMs, including one-token decode and the last vocabulary tile."""
 
     (lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch) = dimension_numbers
     numbers = ((tuple(lhs_contracting), tuple(rhs_contracting)), (tuple(lhs_batch), tuple(rhs_batch)))

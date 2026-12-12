@@ -290,6 +290,25 @@ def prefixes_forward(model: nn.Module, prefill: int):
     return lambda variables, ids: as_stepped(lambda held: forward(variables, held), ids, prefill)
 
 
+def serving_truth(served, canonical: nn.Module) -> tuple[nn.Module, dict]:
+    """The unquantized model over its served weights. Multiply integer codes by their scales
+    in float64 before the reference forward, independently of the serving kernels."""
+    from dew.quantization import Annotated
+
+    def value(node):
+        if isinstance(node, Annotated):
+            import qwix
+
+            return np.asarray(qwix.dequantize(node.array.astype(jnp.float64)), np.float64)
+        leaf = np.asarray(node)
+        return leaf.astype(np.float64, copy=False) if np.issubdtype(leaf.dtype, np.floating) else leaf
+
+    with jax.enable_x64(new_val=True):
+        weights = jax.tree.map(value, dict(served.variables),
+                               is_leaf=lambda node: isinstance(node, Annotated))
+    return canonical.clone(dtype=jnp.float64), weights
+
+
 def float64_twin(model: nn.Module) -> nn.Module:
     """`model` computing in float64, its own `dtype` and every module it
     holds: the truth a float32 run's rounding is measured from."""

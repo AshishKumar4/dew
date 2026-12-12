@@ -1354,6 +1354,64 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
     return found
 
 
+class Overlap(NamedTuple):
+    """A collective and the launches scheduled between its start and completion in one computation.
+    The schedule shows opportunities for overlap. A device trace measures what actually overlaps."""
+
+    kind: str
+    computation: str
+    name: str
+    traced: frozenset[Traced]
+    bytes: int
+    asynchronous: bool
+    kernels: int
+    work: float | None
+
+    @property
+    def overlapped(self) -> bool:
+        return self.kernels > 0
+
+
+_UNLAUNCHED = frozenset({"parameter", "constant", "get-tuple-element", "tuple", "bitcast", "after-all",
+                         "partition-id", "replica-id", "opt-barrier"})
+
+
+def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tuple[Overlap, ...]:
+    """Read the scheduled collectives of an executable once each. The called root of a generic
+    async pair identifies its operation and result buffers. Native pairs report sizes at completion."""
+    from dew.telemetry.benchmark import _opcodes
+
+    parsed = hlo_module(source)
+    if parsed is None:
+        return ()
+    module = parsed.as_serialized_hlo_module_proto()
+    instructions = list(hlo.instructions(module))
+    ops = _opcodes(instructions)
+    roots = {op.computation: op.name for op in instructions if op.root}
+    wrapped = {op.name: roots[body] for op in instructions if op.opcode == "async-start"
+               for body in op.called}
+    described = hlo_instructions(module)
+    found = []
+    for computation, order in hlo.scheduled(module).items():
+        if roots.get(computation) in wrapped.values():
+            continue
+        ends = {operand: index for index, name in enumerate(order) if ops[name].endswith("-done")
+                for operand in described[name].operands}
+        for index, name in enumerate(order):
+            op = ops[name]
+            kind = collective(op)
+            if kind is None or op.endswith("-done"):
+                continue
+            end = ends.get(name, index)
+            work = [described[other].flops for other in order[index + 1:end]
+                    if ops[other] not in _UNLAUNCHED and not collective(ops[other])
+                    and not ops[other].endswith(("-start", "-done"))]
+            completed = described[wrapped.get(name, order[end])]
+            found.append(Overlap(kind, computation, name, described[name].traced | completed.traced,
+                                 sum(completed.buffers), op.endswith("-start"), len(work), _summed(work)))
+    return tuple(found)
+
+
 def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
     """Matmul and convolution FLOPs of one call of an optimized HLO module (`hlo_module`: a compiled
     executable's, or one written as text), read and weighted once: the forward a remat recomputes counted

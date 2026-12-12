@@ -54,7 +54,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
-from flax import linen as nn
+from flax import linen as nn, struct
 
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
@@ -302,6 +302,12 @@ class DepthAttention(nn.Module):
         """Only the score contracts a learned matrix; value mixing uses its weights."""
         return projection_flops(lengths, self.emb_features, num_sources)
 
+    def read_parameters(self) -> tuple[jax.Array, jax.Array]:
+        """Keep these small tables whole before contracting with row-sharded token weights.
+        Splitting the width over the same axes would exchange a vector at every token."""
+        whole = jax.sharding.PartitionSpec()
+        return constrained(jnp.stack(self.queries), whole), constrained(self.bias, whole)
+
     def __call__(self, values, at=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
         # mixture recomputed from its operands in the reverse mode (a launch of its meaning, `bind`): XLA
@@ -310,25 +316,58 @@ class DepthAttention(nn.Module):
         # quantization may own or a caller watches runs as it is (`watched_or_owned`). An anchored site's
         # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, and its rows' weights `at`.
         if self.anchored is not None:
-            # The read's queries and biases, a few vectors a row, held whole before the tokens' weights
-            # contract them: placed as a parameter is (its width split over FSDP), their product with the
-            # weights (split by the batch over the same axes) would be resharded token by token, an
-            # all-to-all every read.
-            starts, eps = self.anchored, self.norm_eps
-            whole = jax.sharding.PartitionSpec()
-            operands = (tuple(values), jnp.asarray(at, jnp.float32),
-                        (constrained(jnp.stack(self.queries), whole), constrained(self.bias, whole)))
-
-            attended = functools.partial(_anchored, starts=starts, eps=eps)
+            operands = (tuple(values), jnp.asarray(at, jnp.float32), self.read_parameters())
+            attended = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps)
         else:
             read = depth_rectified if self.rectified else depth_attended
             operands = (values, (self.scale, self.kernel, *((self.bias,) if self.rectified else ())))
             attended = functools.partial(_read, read, norm_eps=self.norm_eps,
                                          normalize_values=self.normalize_values, scaled=self.scaled)
-        if watched_or_owned(self):
-            return attended(*operands)
-        return bind(Statement("test_a_bound_launch_holds_every_order", meaning=attended),
-                    Realization(attended, launch=True))(*operands)
+        return attended(*operands) if watched_or_owned(self) else _bound_read(attended, operands)
+
+
+def _bound_read(attended, operands):
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=attended),
+                Realization(attended, launch=True))(*operands)
+
+
+@struct.dataclass
+class ReadBank:
+    """A run of layers reading the same completed offsets and their own partial offset. The
+    layer's query and bias are the only inputs that vary along the scan axis."""
+
+    sources: tuple[jax.Array, ...]
+    opened: jax.Array
+    weights: jax.Array
+    parameters: tuple[jax.Array, jax.Array]
+    first: int = struct.field(pytree_node=False)
+    starts: tuple[float, ...] = struct.field(pytree_node=False)
+    eps: float = struct.field(pytree_node=False)
+
+    @classmethod
+    def over(cls, sources, opened, weights, first, sites):
+        """Stack the sub-block after its first read, which has no partial offset yet."""
+        tables = jax.tree.map(lambda *values: jnp.stack(values), *(site.read_parameters() for site in sites))
+        return cls(sources, opened, jnp.asarray(weights, jnp.float32), tables, first,
+                   sites[0].anchored, sites[0].norm_eps)
+
+    def rows(self, first: int, count: int):
+        start = first - self.first
+        return jax.tree.map(lambda table: table[start:start + count], self.parameters)
+
+    def departure(self, state, parameters):
+        read = functools.partial(_anchored, starts=self.starts, eps=self.eps)
+        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters))
+
+
+def shifted_input(state, departure):
+    """Apply a read and return the shift the stream actually retained, including its rounding."""
+    shifted = (state.astype(departure.dtype) + departure).astype(state.dtype)
+    return shifted, shifted.astype(departure.dtype) - state.astype(departure.dtype)
+
+
+def unshifted_output(out, applied):
+    return (out.astype(applied.dtype) - applied).astype(out.dtype)
 
 
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,

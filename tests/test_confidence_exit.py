@@ -99,22 +99,25 @@ def _objective(arm: str, dtype) -> DecisionObjective:
 
 
 @functools.cache
-def _drawn(arm: str):
-    """The arm's weights as drawn, flattened."""
-    return jax.tree.flatten(_objective(arm, jnp.float32).init(jax.random.key(0)))
+def _initial(arm: str):
+    return _objective(arm, jnp.float32).init(jax.random.key(0))
 
 
-def _variables(arm: str, seed: int):
-    """The arm's weights, every one moved off its draw by `seed`'s, so the rows' answers differ in how sure
-    they are."""
-    leaves, tree = _drawn(arm)
-    keys = jax.random.split(jax.random.key(seed + 1), len(leaves))
+@jax.jit
+def _perturbed(variables, key):
+    """Draw the whole tree in one call, still with a distinct random key per leaf."""
+    leaves, tree = jax.tree.flatten(variables)
+    keys = jax.random.split(key, len(leaves))
 
     def moved(leaf, key):
         if not jnp.issubdtype(leaf.dtype, jnp.floating):
             return leaf
         return leaf + 0.2 * jax.random.normal(key, leaf.shape, leaf.dtype)
     return jax.tree.unflatten(tree, [moved(leaf, key) for leaf, key in zip(leaves, keys, strict=True)])
+
+
+def _variables(arm: str, seed: int):
+    return _perturbed(_initial(arm), jax.random.key(seed + 1))
 
 
 @functools.cache
@@ -180,26 +183,26 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
     between its rows' least sure answers, the rows of a packed window stopping apart and a pass's windows
     padded by repeats."""
     requests = _requests()
-    rows = [row for laid in _held_tasks(arm, jnp.float32)[0].rows(requests) for row in laid]
+    looped, once = _held_tasks(arm, jnp.float32)
+    rows = [row for laid in looped.rows(requests) for row in laid]
     assert len(rows) == len(requests)
+    plan = looped._planned(rows)
 
     def draw(seed):
         # The threshold a draw's input, as an array the gate reads as it reads every input.
         variables = _variables(arm, seed)
-        _, once = _held_tasks(arm, jnp.float32)
-        threshold = _candidates(_least_sure(requests, rows, once._pass(once._planned(rows), variables)))[0]
+        threshold = _candidates(_least_sure(requests, rows, once._pass(plan, variables)))[0]
         return variables, np.asarray(threshold, np.float32)
 
     @as_given
     def stopped(variables, threshold):
-        looped, _ = _held_tasks(arm, jnp.float32)
-        return _answered(requests, rows, looped._pass(looped._planned(rows), variables,
+        return _answered(requests, rows, looped._pass(plan, variables,
                                                       confidence_exit=ConfidenceExit(float(threshold))))
 
     def gated(variables, threshold, dtype):
         looped, once = _held_tasks(arm, dtype)
-        first = once._pass(once._planned(rows), variables)
-        last = looped._pass(looped._planned(rows), variables)
+        first = once._pass(plan, variables)
+        last = looped._pass(plan, variables)
         sure = _least_sure(requests, rows, first) >= threshold
         return _answered(requests, rows, [alone if held else whole
                                           for alone, whole, held in zip(first, last, sure, strict=True)])
@@ -222,12 +225,12 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
 @attending("xla")
 @pytest.mark.parametrize("arm", ["labels", "driven"])
 def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_later_passes_run(arm):
-    """Under a threshold leaving rows not yet sure in most of a pass's windows, each row answers at its first
-    pass where it is sure and at its last where not, whatever its window's other rows, and each later pass
-    runs over the smallest of the pass's halvings holding the fewest windows a pass of those rows alone
-    takes, fewer than hold the windows they sat in: the rows not yet sure move whole into the fewest windows
-    (`dew.decision.walking`), and a window's sure rows and the windows repeating others to fill the pass run
-    no later pass."""
+    """Moving only the unsure documents uses fewer windows than retaining their original
+    windows. Admission includes the full state while the compacted state runs."""
+    from dew.decision.walking import _Walk
+    from dew.distributed.placement import allocated_bytes
+    from dew.nn.kernels.options import compiled_passes
+
     looped, once = _tasks(arm, _variables(arm, 0))
     requests = _requests()
     rows = [row for laid in looped.rows(requests) for row in laid]
@@ -250,6 +253,15 @@ def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_l
     width = min(size for size in halvings if size >= needed)
     assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
     assert width < min(size for size in halvings if size >= holding(threshold)), (needed, holding(threshold))
+    walk = _Walk()
+    warm = functools.partial(looped._forwarded, planned, confidence_exit=ConfidenceExit(threshold))
+    calls, = compiled_passes([functools.partial(walk.measure, warm)])
+    # The first full batch's states still live in the caller when the narrowest head runs.
+    cost = walk.footprints(calls)
+    full = sum(allocated_bytes(leaf) if leaf.sharding is not None else leaf.size * leaf.dtype.itemsize
+               for leaf in jax.tree.leaves(calls[0].outputs))
+    _, live, _ = cost[walk.branches[-1] + STEPS - 1]
+    assert live >= full
 
 
 @attending("xla")
@@ -272,13 +284,9 @@ def test_a_confidence_exits_stopped_pass_traces_once_at_any_threshold():
 
 @attending("xla")
 def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_at_every_pass():
-    """A server under a confidence exit reads each request at its first pass where every answer a server at
-    one pass gives it is at least the threshold sure (a choice's and a score's likeliest option, a yes or
-    no's likelier side, as the responses state them) and at its last pass where not, each answer reporting
-    that pass; its metrics count the windows each later pass of every pass it ran. Warmed on its waiting
-    requests (`compile_waiting`), every executable released before, serving its unsure ones compiles none of
-    the walk's programs."""
-    from dew.nn.kernels.options import release
+    """A fixed walk followed by a confidence exit shares its compiled pieces with a multi-depth
+    server. Only the unsure rows continue. Fixed depths answer as separate servers do."""
+    from dew.nn.kernels.options import keeping, release
 
     looped, once = _tasks("labels", _variables("labels", 0))
     bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
@@ -288,14 +296,10 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
         server = ScoringServer(*task.scoring(**options))
         futures = [server.submit(body) for body in bodies]
         server.compile_waiting()
-        with Compiles(None) as compiles:
+        compiled = []
+        with keeping(lambda program, *_: compiled.append(program.called)):
             server.run()
-        # The walk's own programs (`walking.walked`), not the eager reads of its answers.
-        walk = ("scoring_", "_unsure_first", "_moved", "_returned", "_merged", "_taken")
-        compiled = collections.Counter(
-            program.name for program in compiles.programs
-            if program.kind == "compiled" and any(part in program.name for part in walk))
-        assert not compiled, " ".join(f"{name}x{count}" for name, count in compiled.items())
+        assert not compiled, compiled
         return [future.result() for future in futures], server
     release()
     jax.clear_caches()
@@ -306,13 +310,24 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     alone, _ = served(once)
     least = np.asarray([least_sure(response) for response in alone])
     threshold = _candidates(least)[0]
-    served(looped)
+    every, _ = served(looped)
     stopped, server = served(looped, confidence_exit=ConfidenceExit(threshold))
     for response, sure in zip(stopped, least >= threshold, strict=True):
         assert {answer["exit_pass"] for answer in response["answers"].values()} == {1 if sure else STEPS}
     metrics = server.metrics()
     later = sum(value for name, value in metrics.items() if "/loop_width/" in name)
     assert later == (STEPS - 1) * sum(value for name, value in metrics.items() if name.endswith("/passes"))
+    second, _ = served(dataclasses.replace(looped, model=dataclasses.replace(
+        looped.model, backbone=looped.model.backbone.with_passes(2))))
+    reads = (1, 2, STEPS)
+    compiled = []
+    with keeping(lambda program, *_: compiled.append(program.called)):
+        answers, _ = served(looped, depths=reads)
+        bodies = [dict(body, state=body["state"][::-1]) for body in bodies]
+        served(looped, depths=(2, STEPS))
+    assert not compiled, compiled
+    assert answers == [dict(zip(map(str, reads), row, strict=True))
+                       for row in zip(alone, second, every, strict=True)]
 
 
 @attending("xla")
@@ -495,13 +510,9 @@ def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
 
 @attending("xla")
 def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
-    """A released decision task over a multimodal backbone (`MultimodalTransformer`: Qwen 3.8's tiny
-    release under a joint schema head), its language model looping its middle layers, stops its rows
-    through the wrapper, which hands the loop's pieces to the language model: at a threshold every answer
-    meets each row answers at its first pass and no later pass runs, at one none meets each answers at the
-    last and every later pass runs over the smallest of the pass's halvings holding the request's windows,
-    the windows repeating them to fill the pass left out; a server's pass of rows holding images, its
-    images read once a walk, records the windows its later passes ran as a text pass does."""
+    """Text rows stop independently. An image pass warms the tower and the rest of the walk,
+    then counts the windows each later pass read."""
+    from dew.nn.kernels.options import keeping
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -527,15 +538,16 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
         assert [held.exit_passes.tolist() for held in stopped] == [[passes] * len(held.logits)
                                                                    for held in stopped]
         assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
-    # A server's pass of rows holding images (`Decide._seen_pass`) records its shape and the windows each
-    # later pass ran, as a text pass does (row 15802: an image pass's were dropped). Under a threshold no
-    # answer meets, every later pass runs over every row of the pass.
     pictures = [Image.fromarray(array) for array in np.load(fixtures / "hf" / "qwen38-dense-tiny" /
                                                             "images.npy")][:2]
     server = ScoringServer(*decide.scoring(confidence_exit=ConfidenceExit(1.0)))
     futures = [server.submit({"state": "the card was charged twice", "questions": {"team": TEAM.wire()},
                               "images": [picture]}) for picture in pictures]
-    server.run()
+    server.compile_waiting()
+    compiled = []
+    with keeping(lambda program, *_: compiled.append(program.called)):
+        server.run()
+    assert not compiled, compiled
     responses: list[dict] = [future.result() for future in futures]
     assert all({answer["exit_pass"] for answer in response["answers"].values()} == {STEPS}
                for response in responses)

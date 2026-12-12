@@ -127,6 +127,18 @@ def collective_groups(module: NativeModule | bytes, collectives: AbstractSet[tup
     return found
 
 
+def scheduled(module: HloModule | bytes) -> dict[str, tuple[str, ...]]:
+    """Each computation of `module`, by name, its instructions' names in the order XLA's schedule runs them
+    (`xla.HloModuleProto.schedule`): a compiled executable's module, which XLA scheduled; none for a module it
+    did not (a lowering's), whose schedule holds no sequence."""
+    proto: Any = module_proto(module)
+    named = {computation.id: (computation.name, {instruction.id: instruction.name
+                                                 for instruction in computation.instructions})
+             for computation in proto.computations}
+    return {named[number][0]: tuple(named[number][1][each] for each in sequence.instruction_ids)
+            for number, sequence in proto.schedule.sequences.items() if number in named}
+
+
 def module_proto(module: HloModule | bytes) -> Message:
     """`module` as XLA's `xla.HloModuleProto`, decoded once: an HLO module (a compiled executable's
     `hlo_modules()`, a lowering's `compiler_ir("hlo")`, `module_from_text`'s) or its serialization."""
