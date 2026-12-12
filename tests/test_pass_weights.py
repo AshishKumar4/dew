@@ -225,12 +225,14 @@ def phased_loader(tokens):
     return Loader(train=lambda partition: PhasedTokens(tokens), val=None, records=None, batch=len(tokens))
 
 
-def phased_trainer(model, seed, phases: tuple[int, ...] | None = (1, STEPS), advanced=None, **options):
-    """A trainer of `model`'s LM over 16 tokens, its loop at 1 pass in phase 0 and STEPS in phase 1 (none
-    where `phases` is None)."""
+def phased_trainer(model, seed, phases: tuple[int, ...] | None = (1, STEPS), advanced=None, pass_weights=None,
+                   **options):
+    """A trainer of `model`'s LM over 16 tokens, its passes weighed by `pass_weights`, its loop at 1 pass in
+    phase 0 and STEPS in phase 1 (none where `phases` is None)."""
     from dew.training import Layout, Trainer
 
-    return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=jax.random.key(int(seed)),
+    return Trainer(LMObjective(model, 16, pass_weights=pass_weights), optax.sgd(0.1),
+                   key=jax.random.key(int(seed)),
                    advanced=dataclasses.replace(advanced or TrainerAdvanced(), layout=Layout(min_shard=1,
                                                                                              tolerance=1.0),
                                                 phase_passes=phases),
@@ -309,7 +311,9 @@ def test_a_phased_runs_later_phase_is_compiled_off_its_loop(monkeypatch, tmp_pat
     JAX holds per thread (`dew._cache.carried`): a run with x64 on, its numerics and a kernel choice of its
     own.
     It lands where the run stopped at the end of its first phase and resumed lands, bit for bit, that run's
-    second phase planned and compiled as it resumes."""
+    second phase planned and compiled as it resumes; a resume under another share of its first pass is
+    refused before it reopens the run (its objective's training record states its pass weights,
+    `PassWeights.setting_record`; row 16521: one trained on unrefused)."""
     from recording import bits
     from test_plan import LIMIT, free
 
@@ -320,16 +324,20 @@ def test_a_phased_runs_later_phase_is_compiled_off_its_loop(monkeypatch, tmp_pat
     free(monkeypatch, LIMIT)
     tokens, _ = phased_draw(0)
     the_runs = Numerics(matmul="highest", forms="accurate")
-    trainer = phased_trainer(looped(), 0)
+    share = {"first": 0.2}
+    trainer = phased_trainer(looped(), 0, pass_weights=share)
     with jax.enable_x64(new_val=True), generation.run_precision(the_runs), generation.chosen(rms_norm="xla"):
         landed = phased_params(trainer, tokens)
     assert [probe["ahead"] for probe in trainer.plan["probes"]] == [True]
     directory = str(tmp_path / "stopped")
     with jax.enable_x64(new_val=True), generation.run_precision(the_runs), generation.chosen(rms_norm="xla"):
-        phased_params(phased_trainer(looped(), 0, checkpoints=Checkpoints(directory)), tokens, steps=2,
-                      checkpoint_every=2)
+        phased_params(phased_trainer(looped(), 0, pass_weights=share, checkpoints=Checkpoints(directory)),
+                      tokens, steps=2, checkpoint_every=2)
+        with pytest.raises(ValueError):
+            phased_params(phased_trainer(looped(), 0, pass_weights={"first": 0.8},
+                                         checkpoints=Checkpoints(directory)), tokens)
         # The resumed run as a process of its own, which plans and compiles its second phase as it resumes.
-        resumed = phased_trainer(looped(), 0, checkpoints=Checkpoints(directory))
+        resumed = phased_trainer(looped(), 0, pass_weights=share, checkpoints=Checkpoints(directory))
         planned = phased_params(resumed, tokens)
     assert [probe["ahead"] for probe in resumed.plan["probes"]] == [False]
     for mine, theirs in zip(bits(landed), bits(planned), strict=True):

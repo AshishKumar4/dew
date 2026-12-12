@@ -656,8 +656,7 @@ def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
             np.testing.assert_array_equal(np.asarray(static, np.float32), grad[:count])
 
 
-@pytest.mark.parametrize("sampler, mid_time", [("fixed", 1.), ("spread", 0.25), ("heun", 0.5)])
-def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory(sampler, mid_time):
+def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
     from dew.nn.pass_rules import MemoryBank
     from dew.objectives.refinement import refinement_sums, walks
 
@@ -667,7 +666,9 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory(sample
     at = jnp.asarray([[0., 0.25, 0.75, 0.25, 0.75]])
     run = dataclasses.replace(step(1), tape={
         "refinement shortcut mode": jnp.asarray([[True, True, False, True]])})
-    model = decoder(Loop(5, horizon=6 if sampler == "spread" else None, step_norm=False, sampler=sampler,
+    # A midpoint inside the walk, its chord's time its own (row 16523: the loop's sampler reads none of it).
+    mid_time = 0.25
+    model = decoder(Loop(5, step_norm=False,
                          rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=1)))
     term = RefinementLoss(1., target="endpoints")
     first = jnp.ones((1, 1, 4, 1), jnp.float32)

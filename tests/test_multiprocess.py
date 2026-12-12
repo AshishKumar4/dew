@@ -1238,12 +1238,14 @@ def test_every_process_writes_its_own_local_checkpoint_every_n_steps(tmp_path, w
 @pytest.mark.parametrize("mode", ["local_made", "local_made_lost"], ids=["held", "lost"])
 def test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote(tmp_path, mode):
     """A local restore preserves supplied arrays and reads the same progress and late score on every
-    rank as the persistent step, including after a replica replaced a missing local copy."""
+    rank as the persistent step, including after a replica replaced a missing local copy; a local write
+    alone at a scored step's number reads none of that score (`retried`)."""
     reports = run_pool(mode, tmp_path / "out", 2, name="made", run_dir=tmp_path / "run", fsdp_size=2,
                        local_dir=tmp_path / "local")
     for report in reports:
         assert report == {"refused": None, "made": [0.0, 1.0, 2.0], "as_written": True,
-                          "control": {"consumed_examples": worker.BATCH, "patience": 3}, "window": 1}, report
+                          "control": {"consumed_examples": worker.BATCH, "patience": 3}, "window": 1,
+                          "retried": {"consumed_examples": worker.BATCH}}, report
 
 
 @pytest.mark.distributed

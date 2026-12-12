@@ -588,6 +588,17 @@ def mode_fit(args) -> dict:
     }
 
 
+def retried_control(config, name: str, state, progress: dict) -> dict:
+    """The control a local write alone at step 4 reads, its persistent save at 4 scored first: a save of its
+    own, the persistent one's late scores none of its (row 16520)."""
+    with config.checkpoints(name) as writer:
+        writer.save(4, state, control=progress)
+        writer.scored(4, {"val/loss": 0.25}, control={"patience": 9})
+        writer.save_local(4, state, None, control=progress)
+    with config.checkpoints(name) as reader:
+        return reader.control(4)
+
+
 def mode_local_made(args, *, lost: bool = False) -> dict:
     """Reopen a scored save on both tiers. A lost local copy reads rank zero's replica."""
     import json
@@ -595,6 +606,7 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     import pytest
 
     from dew._coordination import PeerFailure
+    from dew.checkpoints._published import generation
     from dew.config import TrainerConfig
 
     config = TrainerConfig(checkpoint_dir=args.run_dir, name=args.name,
@@ -605,8 +617,10 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
     state = dataclasses.replace(placed, step=placed.step + 1)
     progress = {"consumed_examples": BATCH}
     with checkpoints:
-        checkpoints.save(1, state, control=progress)
-        checkpoints.save_local(1, state, None, control=progress)
+        # One save on both tiers, as a fit pairs them (`dew.training._written`).
+        paired = generation()
+        checkpoints.save(1, state, control=progress, _save=paired)
+        checkpoints.save_local(1, state, None, control=progress, _save=paired)
         checkpoints.scored(1, {"val/loss": 0.5}, control={"patience": 3})
     if lost:
         if jax.process_index() == 1:
@@ -663,6 +677,9 @@ def mode_local_made(args, *, lost: bool = False) -> dict:
         pytest.fail("reopened a replaced local checkpoint")
     if isinstance(refused.value, PeerFailure):
         assert refused.value.rank == 0 and refused.value.phase == "resume metadata"
+
+    report["retried"] = retried_control(config, args.name, dataclasses.replace(state, step=state.step + 3),
+                                        progress)
 
     def own(tree) -> list[np.ndarray]:
         return [np.asarray(shard.data) for leaf in jax.tree.leaves(tree) for shard in leaf.addressable_shards]

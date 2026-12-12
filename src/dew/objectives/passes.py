@@ -20,6 +20,7 @@ from typing import Literal
 import jax
 from flax import struct
 
+from dew._records import JSON
 from dew.artifacts import Artifacts
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Ratio, Weighted
@@ -109,6 +110,14 @@ class PassWeights:
         held = [jax.numpy.asarray(each, dtype) for each in ran]
         count = 1.0 + functools.reduce(lambda total, each: total + each, held, jax.numpy.zeros((), dtype))
         return (*(each / count for each in held), 1.0 / count)
+
+    def setting_record(self) -> dict[str, JSON]:
+        """How it weighs the passes as an objective's training record states it (`Objective.training_record`),
+        so a direct resume under other shares is refused (row 16521)."""
+        if isinstance(self.stated, tuple):
+            shares: list[JSON] = [*self.stated]
+            return {"stated": shares, "score_first": self.score_first}
+        return {"stated": self.stated, "score_first": self.score_first}
 
     def exits(self, steps: int) -> tuple[int, ...]:
         """The passes before the last (from 0) whose exits the loss weighs over `steps` passes, at any count

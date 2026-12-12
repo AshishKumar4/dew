@@ -43,8 +43,10 @@ class Retained:
 
 def generation() -> str:
     """A save's own id among every save of its step, which its custom metadata holds (`Checkpoints.save`)
-    and the scores published for it name."""
-    return secrets.token_hex(8)
+    and the scores published for it name: process zero's on every process."""
+    from dew._coordination import broadcast_from_process_zero
+
+    return broadcast_from_process_zero(secrets.token_hex(8))
 
 
 def _path(directory: str, step: int) -> epath.Path:

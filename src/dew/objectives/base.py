@@ -48,7 +48,7 @@ from typing_extensions import TypeIs, TypeVar
 
 from dew import _cache, _facts
 from dew._distributions import counter_key
-from dew._records import JSON
+from dew._records import JSON, RecordedSetting
 from dew.artifacts import Artifact, Artifacts
 from dew.batch import (
     EXAMPLE_ROWS,
@@ -2359,7 +2359,10 @@ _UNRECORDED = _Unrecorded()
 
 def _setting_record(value: TracedSetting) -> JSON | _Unrecorded:
     """`value` as a training record states it (`Objective.training_record`): a number, a string, a truth value
-    or None as itself, a sequence of them as a list; anything else `_UNRECORDED`."""
+    or None as itself, a sequence of them as a list, a `RecordedSetting` as it states itself; anything else
+    `_UNRECORDED`."""
+    if isinstance(value, RecordedSetting):
+        return value.setting_record()
     match value:
         case None | bool() | int() | float() | str() if type(value) in (type(None), bool, int, float, str):
             return value
