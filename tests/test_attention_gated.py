@@ -1,6 +1,9 @@
 """Output hooks fused into Mosaic forward's epilogue: chunked vs whole-width gates, nested epilogue register
 liveness, context-keyed caching without tracer leaks, single-trace sharing, and batch-sharded XLA hooks."""
 
+import gc
+import weakref
+
 import jax
 import jax.extend.core
 import jax.numpy as jnp
@@ -137,6 +140,19 @@ def test_epilogue_register_liveness():
     for hook in (prologue, jax.jit(prologue)):
         assert registers.prologue_registers(family, rows, width, jnp.float32, hook, (), (), ()) == expected
 
+    def captured():
+        bias = jnp.asarray(0.125, jnp.float32)
+        hooks = template.Hooks(score=Hook(lambda s, q, k: s + bias))
+        attention_mosaic_program.hook_reduces(hooks)
+        attention_mosaic_program.score_places(hooks)
+        attention_mosaic_program.varying_slopes(hooks)
+        attention_mosaic_program.transposable(hooks)
+        return weakref.ref(bias)
+
+    ref = captured()
+    gc.collect()
+    assert ref() is None
+
 
 def test_epilogue_caching_and_sharded_xla_hook():
     """Numerics-keyed cache, no tracer leaks, single-trace reuse, and collective-free sharded XLA hook."""
@@ -154,28 +170,25 @@ def test_epilogue_caching_and_sharded_xla_hook():
     def num_scaled(out):
         return out * (2.0 if generation.numerics().forms == "accurate" else 3.0)
 
+    def positioned(s, q, k):
+        return s + (q if generation.numerics().forms == "accurate" else k)
+
+    hooks = template.Hooks(score=Hook(positioned))
     default = attention_mosaic_program.entrywise_hook(num_scaled, (), (), tile)
+    assert attention_mosaic_program.score_places(hooks) == (False, True)
     with run_precision(ACCURATE):
         accurate = attention_mosaic_program.entrywise_hook(num_scaled, (), (), tile)
+        assert attention_mosaic_program.score_places(hooks) == (True, False)
     assert float(jax.extend.core.jaxpr_as_fun(default)(ones)[0][0, 0]) == 3.0
     assert float(jax.extend.core.jaxpr_as_fun(accurate)(ones)[0][0, 0]) == 2.0
 
-    for kind in ("default", "attr"):
-        @jax.jit
-        def traced(bias, kind=kind):
-            if kind == "default":
-                def gate(out, *, bias=bias):
-                    return out + bias
-            else:
-                holder = _Box(bias)
-
-                def gate(out, *, box=holder):
-                    return out + box.bias
-
+    @jax.jit
+    def traced(bias):
+        for gate in (lambda out, *, b=bias: out + b, lambda out, *, s=_Box(bias): out + s.bias):
             attention_mosaic_program.entrywise_hook(gate, (), (), tile)
-            return bias
+        return bias
 
-        traced(jnp.float32(1.0))
+    traced(jnp.float32(1.0))
     for held in attention_mosaic_program._ENTRYWISE.values():
         prog = held[0]
         assert not any(isinstance(c, Tracer) for c in (() if prog is None else prog.consts))

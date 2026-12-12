@@ -23,6 +23,7 @@ from kernel_compile import (
     spills,
 )
 from test_attention_mosaic import _abstract_residuals, _bound_backward, _pinned, _residuals, _sd
+from test_attention_mosaic_pricing import _bound_forward
 from test_attention_template import CASES, ROWS, arguments, geometry as core_geometry
 from test_attention_triton import SCORE_HOOKS, score_hooks
 
@@ -461,9 +462,7 @@ def _wide_rows() -> list[Row]:
     for label, kept in (("d256-whole", template.Kept.NONE), ("d256-train", template.Kept.OUTPUT)):
         def sm90_d256(label=label, kept=kept):
             target = generation.gpu_target()
-            op, args = attention_mosaic._forward_call(q_d256, k_d256, k_d256, sp4k, None, scale=None,
-                                                      natural=attention_mosaic.NATURAL)
-            ba = op.bind(*args, residuals=kept, interpret=False)
+            op, ba = _bound_forward(q_d256, k_d256, sp4k, kept=kept)
             whole = None
             if kept is template.Kept.NONE:
                 derived = op.derived(ba, target)
@@ -513,9 +512,7 @@ def _wide_rows() -> list[Row]:
     def sm80_c128():
         sp = template.spans(512, 512, 1, causal=True)
         q, k = _sd(1, 512, 4, 256), _sd(1, 512, 2, 256)
-        op, args = attention_mosaic._forward_call(q, k, k, sp, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        op, ba = _bound_forward(q, k, sp)
         cfg = op._launchable(ba, attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync", columns=128),
                              generation.gpu_target())
         assert cfg is not None
@@ -582,10 +579,8 @@ def _schedule_rows() -> list[Row]:
                 t128 = attention_mosaic.Tiles(128, 128, 2, 1, family="tcgen05.rows")
                 sp1k = template.spans(1024, 1024, 1, causal=True)
                 qn, kn = _sd(1, 1024, 16, 256), _sd(1, 1024, 4, 256)
-                op_f, a_f = attention_mosaic._forward_call(qn, kn, kn, sp1k, None, scale=None, natural=False)
-                op_n, a_n = attention_mosaic._forward_call(qn, kn, kn, sp1k, None, scale=None, natural=True)
-                ba_f = op_f.bind(*a_f, residuals=template.Kept.NONE, interpret=False)
-                ba_n = op_n.bind(*a_n, residuals=template.Kept.NONE, interpret=False)
+                op_f, ba_f = _bound_forward(qn, kn, sp1k, natural=False)
+                op_n, ba_n = _bound_forward(qn, kn, sp1k, natural=True)
                 assert op_n.registers(ba_n, t64, target=target) > op_f.registers(ba_f, t64, target=target)
                 assert op_f.staged_bytes(ba_f, t128, target) > op_f.program_shared(t128, target)
             return KernelCase("prescaled-d256", lambda: (
@@ -604,9 +599,7 @@ def _schedule_rows() -> list[Row]:
     q8k, k8k = _sd(1, 8192, 32, 128), _sd(1, 8192, 8, 128)
     for label, pers, turns in (("128-per-tile", False, None), ("128-paired", None, True)):
         def defer(label=label, pers=pers, turns=turns):
-            op, args = attention_mosaic._forward_call(q8k, k8k, k8k, sp8k, None, scale=None,
-                                                      natural=attention_mosaic.NATURAL)
-            ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+            op, ba = _bound_forward(q8k, k8k, sp8k)
             cfg = op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family="wgmma", ahead=True,
                                                           persistent=pers, turns=turns))
             return KernelCase(f"deferring-{label}", lambda: op.lowering(ba, cfg)), None
@@ -659,9 +652,7 @@ def _prologue_and_ultra_rows() -> list[Row]:
     for form_name, sp in forms.items():
         def ultra_derived(form_name=form_name, sp=sp):
             target = generation.gpu_target()
-            op, args = attention_mosaic._forward_call(q16_256, k4_256, k4_256, sp, None, scale=None,
-                                                      natural=False)
-            ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+            op, ba = _bound_forward(q16_256, k4_256, sp, natural=False)
             cfg = op.derived(ba, target)
             assert cfg and cfg.family == "tcgen05.rows"
             assert all((r := op.registers(ba, e, target=target)) is not None and r > 168
@@ -1050,9 +1041,7 @@ def test_derivation_invariants_and_step_live_tiles():
     with generation.assumed("sm80"):
         sm80 = generation.gpu_target()
         q, k = _sd(1, 512, 4, 128), _sd(1, 512, 2, 128)
-        op, args = attention_mosaic._forward_call(q, k, k, template.spans(512, 512, 1, causal=True), None,
-                                                  scale=None, natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        op, ba = _bound_forward(q, k, template.spans(512, 512, 1, causal=True))
         cfg = op._launchable(ba, attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync"), sm80)
         assert cfg and attention_mosaic_program.bundle_of(cfg, jnp.bfloat16).rows_whole
         assert op.resident(ba, cfg, sm80) >= 2
@@ -1062,28 +1051,20 @@ def test_derivation_invariants_and_step_live_tiles():
         sp = template.spans(4096, 4096, 1, causal=True)
         for h, kvh, w in ((16, 16, 64), (32, 8, 128), (8, 2, 256)):
             q, k = _sd(2, 4096, h, w), _sd(2, 4096, kvh, w)
-            op, args = attention_mosaic._forward_call(q, k, k, sp, None, scale=None,
-                                                      natural=attention_mosaic.NATURAL)
-            ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+            op, ba = _bound_forward(q, k, sp)
             cfg = op.derived(ba, sm90)
             shallow = dataclasses.replace(cfg, stages=2)
             deep = op._deepened(ba, shallow, sm90)
             assert op.takes(ba, deep, sm90) and op.resident(ba, deep, sm90) == op.resident(ba, shallow, sm90)
 
-    h100 = generation.gpu_target("sm90")
     q64, k64 = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
-    saved64 = _abstract_residuals(q64.shape)
     sp4 = template.spans(4096, 4096, 1, causal=True)
-    derived_by_amb = []
-    for amb in ("sm80", "sm90"):
-        with generation.assumed(amb):
-            op, args = attention_mosaic._backward_call(q64, k64, k64, sp4, None, q64, residuals=saved64,
-                                                       scale=None, natural=attention_mosaic.NATURAL,
-                                                       accurate=False)
-            ba = op.bind(*args, interpret=False)
-            derived_by_amb.append((op, ba, op.derived(ba, h100)))
-    assert derived_by_amb[0][2] == derived_by_amb[1][2] and derived_by_amb[0][0].legal(
-        derived_by_amb[0][1], derived_by_amb[0][2], h100)
+    derived = []
+    for ambient in ("sm80", "sm90"):
+        with generation.assumed(ambient):
+            op, ba = _bound_backward(q64, k64, sp4)
+            derived.append(op.derived(ba, sm90))
+    assert derived[0] == derived[1] and op.legal(ba, derived[0], sm90)
 
     qp, pool, tbl = _sd(32, 1, 32, 64), _sd(8, 32 * 16, 16, 64), _sd(32, 16, dtype=jnp.int32)
     sp_p = template.spans(1, 256, 32)
@@ -1103,15 +1084,13 @@ def test_derivation_invariants_and_step_live_tiles():
             jnp.any(logits > 0), lambda x: (jnp.sin(x) + jnp.cos(x)) * jnp.tanh(x + b) + b,
             lambda x: x + b, logits)
 
-    pf = len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec))
-    assert len(attention_mosaic_scores.step_live_tiles(
-        64, 64, spec=spec, score_mod=nested, score_types=((template.Kind.TILE, "float32"),))) > pf
-    assert len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec, dropped=True)) >= pf
-    pb = len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec, backward=True))
-    ab = len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec, backward=True, accurate=True))
-    assert len(attention_mosaic_scores.step_live_tiles(
-        64, 64, spec=spec, backward=True, score_mod=nested,
-        score_types=((template.Kind.TILE, "float32"),))) > pb
+    def live(**options):
+        return len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec, **options))
+
+    hook = dict(score_mod=nested, score_types=((template.Kind.TILE, "float32"),))
+    forward, backward = live(), live(backward=True)
+    assert live(**hook) > forward and live(dropped=True) >= forward
+    assert live(backward=True, **hook) > backward
+    accurate = live(backward=True, accurate=True)
     attention_mosaic_scores._STEP_TILE_CACHE.clear()
-    assert len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec, backward=True, accurate=True)) == ab
-    assert len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec, backward=True)) == pb
+    assert live(backward=True, accurate=True) == accurate and live(backward=True) == backward
