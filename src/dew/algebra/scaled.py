@@ -335,20 +335,16 @@ def mul(a: Scaled, b: Scaled) -> Scaled:
     return normalized(a.significand * b.significand, a.exponent + b.exponent, a.reach + b.reach + 2)
 
 
-def divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike, *,
-            accurate: bool | None = None) -> jax.Array:
-    """`numerator / denominator` as the forms divide: a float32 quotient correctly rounded on every backend
-    under the accurate forms (`precision.correctly_rounded_divide`), else the backend's own division
-    (XLA:GPU's `div.full`, up to 2 ulps off): fast by default, accurate one option away. The algebra's one
-    division of its own and its quantizers'. `accurate` the forms a primitive bound where its call was made
-    (its lowering runs in whatever context lowers it); None reads the run's numerics where the quotient is
-    traced (`generation.numerics`)."""
-    if accurate is None:
-        from dew.nn.kernels.generation import numerics
+def divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike) -> jax.Array:
+    """`numerator / denominator` as the run's numerics divide (`generation.numerics`, read where the quotient
+    is traced): a float32 quotient correctly rounded on every backend under the accurate forms
+    (`precision.correctly_rounded_divide`), else the backend's own division (XLA:GPU's `div.full`, up to 2
+    ulps off): fast by default, accurate one option away. A quantizer's division (`bits.nvfp4_blocks`'s);
+    traced code alone, never a primitive's lowering, which runs in whatever context lowers it."""
+    from dew.nn.kernels.generation import numerics
 
-        accurate = numerics().forms == "accurate"
     numerator, denominator = jnp.asarray(numerator), jnp.asarray(denominator)
-    if accurate and jnp.result_type(numerator, denominator) == jnp.float32:
+    if numerics().forms == "accurate" and jnp.result_type(numerator, denominator) == jnp.float32:
         return correctly_rounded_divide(numerator, denominator)
     return numerator / denominator
 
