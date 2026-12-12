@@ -21,6 +21,7 @@ TINY = FIXTURES / "joint_checkpoint" / "tiny"
 BACKBONE = FIXTURES / "hf" / "qwen38-dense-tiny"
 LAYA_TINY = FIXTURES / "laya" / "tiny"
 CASES = json.loads((FIXTURES / "laya" / "cases.json").read_text())
+CODE_ROWS = np.arange(64, dtype=np.float32).reshape(2, 32)
 
 
 @attending("xla")
@@ -62,6 +63,21 @@ def released(kind: str, directory: Path) -> Path:
     if kind in ("slot", "slot_lm"):
         source, _ = slot_release(directory, "head" if kind == "slot" else "slot_lm")
         return source
+    if kind == "code":
+        from safetensors.numpy import save_file
+
+        from dew.data.text import HFTokenizer
+
+        Pretrained.load(BACKBONE, text_only=True, prediction_depths=0).save(directory)
+        tokenizer = HFTokenizer(str(BACKBONE), local_files_only=True)
+        tokenizer.save_pretrained(directory)
+        codes = ["A", "B"]
+        config = {"format_version": 1, "attention_mode": "noncausal_full_attention", "pooling": "last",
+                  "prompt_format": "quick-empty-think-medium-v1", "codes": codes,
+                  "token_ids": [tokenizer.encode(code, add_special_tokens=False)[0] for code in codes]}
+        (directory / "decision_config.json").write_text(json.dumps(config))
+        save_file({"weight": CODE_ROWS}, str(directory / "readout.safetensors"))
+        return directory
     directory.mkdir()
     for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
         (directory / source.name).symlink_to(source.resolve())
@@ -69,13 +85,33 @@ def released(kind: str, directory: Path) -> Path:
 
 
 @attending("xla")
-@pytest.mark.parametrize("kind", ["joint", "slot", "slot_lm", "laya"])
+@pytest.mark.parametrize("kind", ["joint", "slot", "slot_lm", "laya", "code"])
 def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
     """A release's `export` is every tensor its `save` writes, the readout's beside the backbone's, by
     its name in the release's files, so a weight push (`NCCLPush`) sends the whole task, where an
     inherited export once gave the backbone's tensors alone; `backbone` exports the backbone alone,
     the saved backbone's tensors."""
-    bundle = Pretrained.load(released(kind, tmp_path / "release"), dtype="float32")
+    source = released(kind, tmp_path / "release")
+    bundle = Pretrained.load(source, dtype="float32")
+    if kind == "code":
+        from safetensors.numpy import save_file
+
+        from dew.decision.sources import PretrainedDecision
+
+        assert isinstance(bundle, PretrainedDecision)
+        np.testing.assert_array_equal(bundle.head_variables["params"]["rows"], CODE_ROWS)
+        with pytest.raises(ValueError):
+            bundle.save(tmp_path / "saved")
+        weights = str(source / "readout.safetensors")
+        save_file({"weight": CODE_ROWS[:1]}, weights)
+        with pytest.raises(ValueError):
+            Pretrained.load(source, weights=False)
+        save_file({"weight": CODE_ROWS}, weights)
+        path = source / "decision_config.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "midloop": {"passes": 2, "blocks": [[0]]}}))
+        with pytest.raises(ValueError):
+            Pretrained.load(source, weights=False)
+        return
     exported = bundle.export()
     bundle.save(tmp_path / "saved")
     written = written_tensors(tmp_path / "saved")
@@ -96,33 +132,3 @@ def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
         assert alone.keys() <= exported.keys() and (alone.keys() == exported.keys()) == (kind == "slot_lm")
         for name, tensor in backbone.export().items():
             np.testing.assert_array_equal(alone[name], np.asarray(tensor), err_msg=name, strict=True)
-
-
-def test_a_code_release_loads_its_code_rows_and_refuses_a_different_readout(tmp_path):
-    from safetensors.numpy import save_file
-
-    from dew.data.text import HFTokenizer
-    from dew.decision.sources import PretrainedDecision
-
-    for asset in BACKBONE.iterdir():
-        (tmp_path / asset.name).symlink_to(asset)
-    tokenizer = HFTokenizer(str(tmp_path), local_files_only=True)
-    codes = ["A", "B"]
-    config = {"format_version": 1, "attention_mode": "noncausal_full_attention", "pooling": "last",
-              "prompt_format": "quick-empty-think-medium-v1", "codes": codes,
-              "token_ids": [tokenizer.encode(code, add_special_tokens=False)[0] for code in codes]}
-    path = tmp_path / "decision_config.json"
-    path.write_text(json.dumps(config))
-    rows = np.arange(64, dtype=np.float32).reshape(2, 32)
-    weights = str(tmp_path / "readout.safetensors")
-    save_file({"weight": rows}, weights)
-    bundle = Pretrained.load(tmp_path, dtype="float32", param_dtype="float32")
-    assert isinstance(bundle, PretrainedDecision)
-    np.testing.assert_array_equal(bundle.head_variables["params"]["rows"], rows)
-    save_file({"weight": rows[:1]}, weights)
-    with pytest.raises(ValueError):
-        Pretrained.load(tmp_path, weights=False)
-    save_file({"weight": rows}, weights)
-    path.write_text(json.dumps({**config, "midloop": {"passes": 2, "blocks": [[0]]}}))
-    with pytest.raises(ValueError):
-        Pretrained.load(tmp_path, weights=False)
