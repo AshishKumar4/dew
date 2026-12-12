@@ -396,7 +396,7 @@ class _Reduction:
                 elif partial:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
-                        return held + contribution
+                        return held + (contribution[0] if self.direct else contribution)
                     earlier = self.load(extra, index, start)
                     update = contribution[0] if self.direct else contribution.sum(axis=0)
                     self.write(extra, index, start, earlier + update)
@@ -410,7 +410,12 @@ class _Reduction:
             def clear(c, _):
                 self.write(extra, index, c * self.columns, jnp.zeros((self.columns,), jnp.float32))
             lax.fori_loop(0, steps, clear, None)
-        initial = jnp.zeros((self.height, self.columns), jnp.float32) if partial and steps == 1 else None
+        initial = None
+        if partial and steps == 1:
+            # The Mosaic store consumes one blocked vector. Carry that vector through
+            # every trip, rather than a rank-two value that needs a layout change.
+            initial = (gpu.layout_cast(jnp.zeros(self.columns, jnp.float32), scan.blocked(self.columns))
+                       if self.direct else jnp.zeros((self.height, self.columns), jnp.float32))
         values = step(0, initial) if self.trips == 1 else lax.fori_loop(0, self.trips, step, initial)
         if initial is not None:
-            self.write(extra, index, 0, values[0] if self.direct else values.sum(axis=0))
+            self.write(extra, index, 0, values if self.direct else values.sum(axis=0))
