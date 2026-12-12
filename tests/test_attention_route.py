@@ -14,16 +14,7 @@ from generation_support import here
 from jax.sharding import Mesh, PartitionSpec
 from reference_error import FEWEST_SEEDS, assert_as_exact, equations, with_gradients
 from sharded import MOVES, assert_runs_per_shard
-from test_attention_template import (
-    DTYPES,
-    KEYS,
-    QUERIES,
-    ROWS,
-    SEEDS,
-    SOFTCAP,
-    arguments,
-    geometry,
-)
+from test_attention_template import DTYPES, KEYS, QUERIES, ROWS, SEEDS, SOFTCAP, arguments, geometry
 
 from dew.mesh import DEFAULT_RULES
 from dew.nn import attention
