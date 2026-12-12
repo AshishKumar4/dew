@@ -183,7 +183,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         if family.operands_in_registers:
             phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
         if natural:
-            nat_logits = 3 if shared_operands or (scopes_products(family) and not scaled) else 2
+            nat_logits = 3 if shared_operands or scopes_products(family) else 2
             phases.append([logits] * nat_logits + [bits] + ([*core, *scaled_terms] if scaled else []))
             if residuals:
                 phases.append([logits, weights, weights, bits, bits, *drop_tiles])

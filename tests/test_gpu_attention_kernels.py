@@ -4,12 +4,17 @@ derivatives explicitly composed across the two active parts."""
 
 import functools
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 import test_attention_decode_template as decode_template
 import test_attention_stability as stability
 import test_contracts_attention as contracts
 import test_decode_attention as decode
-from gpu_flow import Cell, run_cells
+from gpu_flow import Cell, repeats_bit_for_bit, run_cells
+
+from dew.nn.attention import scaled_dot_product_attention
 
 pytestmark = pytest.mark.gpu(reason="each kernel's GPU route: Triton, Mosaic and the decode kernels")
 
@@ -65,6 +70,27 @@ def _stability_cells(slot: int) -> list[Cell]:
     ]
 
 
+def a_shared_bias_step_repeats_bit_for_bit() -> None:
+    """Shared-bias bf16 causal training step repeats bit-for-bit under deterministic ops (row 6132)."""
+    rng = np.random.default_rng(2620)
+    shape = (4, 2048, 8, 64)
+
+    def normal(scale: float = 1.0):
+        return jnp.asarray(scale * rng.standard_normal(shape, dtype=np.float32), jnp.bfloat16)
+
+    query, key, value, cotangent = normal(), normal(0.3), normal(), normal()
+    bias = jnp.asarray(0.5 * rng.standard_normal((1, 8, 1, 2048), dtype=np.float32))
+
+    @jax.jit
+    def step(q, k, v, b, cot):
+        _, pull = jax.vjp(lambda q_, k_, v_, b_: scaled_dot_product_attention(
+            q_, k_, v_, bias=b_, causal=True, implementation="template"), q, k, v, b)
+        return pull(cot)
+
+    repeats_bit_for_bit(step, query, key, value, bias, cotangent, runs=6,
+                        names=[f"the {name}'s gradient" for name in ("query", "key", "value", "bias")])
+
+
 def test_the_attention_kernels_run_on_this_gpu_part3():
     run_cells([
         *_paged_cells(),
@@ -72,6 +98,9 @@ def test_the_attention_kernels_run_on_this_gpu_part3():
         Cell(f"the Mosaic backward in two launches is finite at fp32's edges: {SUBNORMAL_SHARE}",
              functools.partial(stability.default_is_finite, SUBNORMAL_SHARE, "mosaic two launches"), "sm90",
              at_run=FINITE_AT_RUN),
+        Cell("a step with a bias every row shares repeats bit for bit: a key bias",
+             a_shared_bias_step_repeats_bit_for_bit,
+             at_run="no check-1 site: six runs of one step its run computes and compares bit for bit"),
         Cell("a decode step's sinks take their gradient and tangent through the dispatch: plain",
              functools.partial(
                  decode.a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch, None)),

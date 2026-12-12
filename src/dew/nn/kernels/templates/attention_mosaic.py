@@ -498,10 +498,9 @@ class MosaicForward(_Mainloop[Tiles]):
     def _scaled_in_place(self, residuals: Kept, table) -> bool:
         return residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
 
-    def _fwd(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
-             drop=None, table=None, sources=None, scales=None, query_params=(), *, residuals: Kept,
-             interpret: bool, config: Tiles, return_residuals: bool = False,
-             into_raw: tuple[jax.Array, ...] | None = None, active: jax.Array | None = None):
+    def _dispatched(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
+                    initial, drop=None, table=None, sources=None, scales=None, query_params=(), *,
+                    residuals: Kept, interpret: bool, config: Tiles):
         hooks, spans, decides, family, products, form, scaled = self._walk_setup(
             query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
             table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config,
@@ -515,6 +514,37 @@ class MosaicForward(_Mainloop[Tiles]):
                 query, key, value, spans, hooks, residuals=residuals, family=family, products=products,
                 form=form, scaled=scaled, decides=decides, table=table, sources=sources, scales=scales,
                 config=config)
+
+        return hooks, decides, family, scaled, dispatched
+
+    def certified_walk(self, ba: tokamax.BoundArguments, config
+                       ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
+        """Common walk alone when the call also guards a nested `scaled_op`, so certifying the common launch
+        never compiles or blames it for the nested scaled launch."""
+        if (self.scales_in_kernel(ba) or self.bounded or self.rounds is not None
+                or not isinstance(config, Tiles)
+                or not algebra.headroom(ba.arguments["value"].dtype)
+                or self.deciding(ba, config, target=self.launch_target())):
+            return None
+
+        def walk_only(args: tuple, kwargs: dict):
+            walk_kwargs = {k: v for k, v in kwargs.items()
+                           if k not in ("return_residuals", "into_raw", "active")}
+            *_, dispatched = self._dispatched(*args, **walk_kwargs, config=config)
+            spec, launch, finished, in_place, select = dispatched()
+            return finished(algebra.walked_launches(spec, launch, in_place=in_place,
+                                                    into=kwargs.get("into_raw"), active=kwargs.get("active"),
+                                                    select=select))
+
+        return walk_only
+
+    def _fwd(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
+             drop=None, table=None, sources=None, scales=None, query_params=(), *, residuals: Kept,
+             interpret: bool, config: Tiles, return_residuals: bool = False,
+             into_raw: tuple[jax.Array, ...] | None = None, active: jax.Array | None = None):
+        hooks, decides, family, scaled, dispatched = self._dispatched(
+            query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
+            table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config)
 
         if scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype):
             spec, launch, finished, in_place, select = dispatched()

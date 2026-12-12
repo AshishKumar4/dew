@@ -187,6 +187,34 @@ def _chosen(seen: Sequence):
                 and not e.op.scaled)]
 
 
+def _kernel_names(jaxpr) -> list[str]:
+    from dew.nn import programs
+
+    names = []
+    for eq in programs.equations(jaxpr):
+        if not programs.opaque(eq):
+            continue
+        meshes = eq.params.get("meshes", ())
+        name = getattr(meshes[0], "kernel_name", None) if meshes else eq.params.get("name")
+        if name:
+            names.append(str(name))
+    return names
+
+
+def _assert_common_walk_only(op, ba, cfg) -> None:
+    from dew.nn import programs
+
+    fn, specs = op.lowering(ba, cfg)
+    walk = op.certified_walk(ba, cfg)
+    assert walk is not None
+    arrays, fill = programs.holes((ba.args, ba.kwargs),
+                                  lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
+    for jaxpr in (jax.make_jaxpr(fn)(*specs).jaxpr,
+                  jax.make_jaxpr(lambda *vs: walk(*fill(vs)))(*arrays).jaxpr):
+        names = _kernel_names(jaxpr)
+        assert any("attention_forward" in n for n in names) and all("scaled" not in n for n in names), names
+
+
 Judge = Callable[[dict], None]
 
 
@@ -590,11 +618,14 @@ def _schedule_rows() -> list[Row]:
         found.append(Row("sm90", f"deferring-{label}", defer))
 
     sp12k = template.spans(12288, 12288, 1, causal=True)
+    docs12k = jnp.concatenate([jnp.ones((1, 6144), jnp.int32), jnp.full((1, 6144), 2, jnp.int32)], axis=1)
+    sp12k_packed = template.spans(12288, 12288, 1, causal=True, segment_ids=docs12k)
     qg, kg = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
     for gen in ("sm100", "sm103"):
         for kept in (template.Kept.NONE, template.Kept.OUTPUT):
-            def gated_b200(kept=kept):
+            def gated_b200(gen=gen, kept=kept):
                 target = generation.gpu_target()
+                sp = sp12k_packed if gen == "sm103" and kept is template.Kept.OUTPUT else sp12k
 
                 def build_hooks(side):
                     return template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
@@ -602,18 +633,24 @@ def _schedule_rows() -> list[Row]:
 
                 bound = [(op, op.bind(*a, residuals=kept, interpret=False)) for sc in (False, True)
                          for op, a in (attention_mosaic._forward_call(
-                             qg, kg, kg, sp12k, build_hooks(qg), scale=None,
+                             qg, kg, kg, sp, build_hooks(qg), scale=None,
                              natural=attention_mosaic.NATURAL, residuals=kept, scaled=sc),)]
                 cfg = bound[0][0].derived(bound[0][1], target)
                 assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family == "tcgen05.chunks"
                 assert cfg.columns is None
                 regs = [op.registers(ba, cfg, target=target) for op, ba in bound]
                 assert None not in regs and regs[1] > regs[0]
+                _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
+
+                def judge(record: dict) -> None:
+                    _spill_free_binaries(record, primary="attention_forward")
+                    fwds = [c for c in record.get("certifications", ()) if c["op"] == "MosaicForward"]
+                    assert fwds and not [k for c in fwds for k in c["kernels"].values() if k[1] or k[2]], fwds
+
                 return (KernelCase(f"d256-gated-{kept.name.lower()}", lambda: (
-                    lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp12k, build_hooks(s),
+                    lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp, build_hooks(s),
                                                                 residuals=kept),
-                    (qg, kg, kg, qg))),
-                        functools.partial(_spill_free_binaries, primary="attention_forward"))
+                    (qg, kg, kg, qg))), judge)
 
             found.append(Row(gen, f"d256-gated-{kept.name.lower()}", gated_b200))
     return found
@@ -640,6 +677,7 @@ def _prologue_and_ultra_rows() -> list[Row]:
             assert cfg and cfg.family == "tcgen05.rows"
             assert all((r := op.registers(ba, e, target=target)) is not None and r > 168
                        for e in (cfg, cfg.relaunch))
+            _assert_common_walk_only(op, ba, cfg)
             return KernelCase(f"sm103-d256-{form_name}", lambda: (
                 lambda q, k, v: attention_mosaic.forward(q, k, v, sp, None, residuals=template.Kept.NONE),
                 (q16_256, k4_256, k4_256))), _spill_free_binaries

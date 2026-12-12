@@ -280,14 +280,25 @@ def test_the_mosaic_template_holds_on_an_h100(part):
     run_cells(parted(covering(mosaic_cells()), part, MOSAIC_PARTS))
 
 
-B200_CELLS = cells_of(_a_gated_call_256_wide_whole_on_par_on_a_b200, "sm100",
-                      fault=lambda backward: "row 15423: the gated forward 256 wide in one launch over every "
-                                             "value column on tcgen05's chunks, native")
+def _blackwell_15423(backward) -> str:
+    del backward
+    return ("row 15423: the gated forward 256 wide in one launch over every "
+            "value column on tcgen05's chunks, native")
+
+
+B200_CELLS = cells_of(_a_gated_call_256_wide_whole_on_par_on_a_b200, "sm100", fault=_blackwell_15423)
+B300_CELLS = cells_of(_a_gated_call_256_wide_whole_on_par_on_a_b200, "sm103", fault=_blackwell_15423)
 
 
 @pytest.mark.usefixtures("without_deterministic_ops")
 @pytest.mark.parametrize("cell", B200_CELLS, ids=lambda cell: cell.label.rsplit(": ", 1)[-1])
 def test_the_mosaic_template_holds_on_a_b200(cell):
+    run_cells([cell])
+
+
+@pytest.mark.usefixtures("without_deterministic_ops")
+@pytest.mark.parametrize("cell", B300_CELLS, ids=lambda cell: cell.label.rsplit(": ", 1)[-1])
+def test_the_mosaic_template_holds_on_a_b300(cell):
     run_cells([cell])
 
 
