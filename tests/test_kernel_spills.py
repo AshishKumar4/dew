@@ -1408,7 +1408,7 @@ def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
         with config.optimization_level("O3"):
             other = compiling.xla_compiled(retained, None)
             assert compiling.xla_compiled(retained, {"optimization_level": "O1"}) is one
-            with config.enable_remat_opt_pass(False):
+            with config.enable_remat_opt_pass(new_val=False):
                 changed = compiling.xla_compiled(retained, None)
             with pytest.raises(jax.errors.JaxRuntimeError):
                 compiling.xla_compiled(retained, {"jax_compiler_enable_remat_pass": False})
