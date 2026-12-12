@@ -1068,12 +1068,16 @@ class MosaicForward(_Mainloop[Tiles]):
         col_blocks = _column_blocks_of(family, query.dtype, value.shape[-1])
         if config.columns is not None:
             col_blocks = [c for c in col_blocks if c is not None and c <= config.columns]
+        blocks = self._walked(family, query.dtype, config.block_k)
+        # A blocked output hook replays for every value slice. Try a smaller score
+        # tile before splitting the values again, down to one half-lane pair.
+        if self.output_mod is not None and self.parts == 1 and scopes_products(family):
+            blocks = (*blocks, family.narrowest_columns(query.dtype))
         relaunches = (dataclasses.replace(config, block_k=block, consumers=consumers, natural_form=True,
                                           columns=columns, ahead=None, turns=None)
                       for columns in col_blocks
                       for consumers in range(config.consumers, 0, -1)
-                      for block in self._walked(family, query.dtype, config.block_k)
-                      if config.block_k % block == 0)
+                      for block in blocks if config.block_k % block == 0)
         in_place = self.rewalks_in_place(family, config, query, value, target)
         for tiles in relaunches:
             if not (self._launch_legal(ba, tiles, target, decides=decides)
