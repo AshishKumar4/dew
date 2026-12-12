@@ -1923,17 +1923,9 @@ state among its arguments, None for one run before any state is placed."""
 
 def started[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start: Start, planned: Planned,
                              plan: FitPlan | None = None) -> Started:
-    """The programs a run of `trainer` compiles besides its step, compiled for the target over their
-    arguments' shapes (`AheadOfTime.starts`): its fresh state's build and placement (`start_compiled`), for
-    a run that starts afresh, the first step's narrowed copies of its weights where the plan reads some
-    (`narrowed`), and what its steps run on their results, each called as the run calls it, over the
-    step's results' shapes (`collecting`): an accumulating window's first allocation (`Trainer._window_of`),
-    a split step's whole (`whole_step`), its counters (`bookkeep`), a sampled step's latest sample
-    (`latest`), its log's copies (`copied`) and its logged tokens' sum (`added_tokens`), and with the plan
-    of its `fit` (`plan`), what its evaluations' warming pass compiles before they run
-    (`Evaluator.warmed_ahead`; row 4752). Each by its program's digest, through the kernel templates'
-    reports as every compile is, with the bytes of the run's state among its arguments, which the run holds
-    while it runs (`_step_programs`): None for the fresh state's build, run before any state is placed."""
+    """Collect the programs for placement, compute copies, counters and evaluation. A fit uses
+    the same builders on real arrays. Each entry states how much resident state it already reads so
+    the planner charges only the remainder beside it."""
     from dew.training.distributed import start_compiled
     from dew.training.narrow import handed_in, narrowing
 

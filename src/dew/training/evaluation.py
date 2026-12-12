@@ -680,30 +680,29 @@ def _metrics_read(metrics: Sequence[Metric], batch: Batch, split: str) -> None:
 
 
 def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes, mesh: Mesh,
-                split: str, metrics: Sequence[Metric] = (), *, warming: bool = False) -> Batch | None:
-    """Admit a suite's first batch, keeping its placed device shapes where it will warm."""
+                split: str, metrics: Sequence[Metric] = (), *, warming: bool = False) -> list[Batch]:
+    """Validate the first batch. Keep only the shape prefix the equivalent offline pass reads."""
+    shapes = []
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
-        return None
-    source = iterator = None
+        return shapes
+    source = agreed(f"{split} iterator construction", lambda: batches(DataPartition.of(mesh)))
+    iterator = None
     try:
-        def open_source() -> None:
-            nonlocal source, iterator
-            source = batches(DataPartition.of(mesh))
-            iterator = iter(source)
-
-        agreed(f"{split} iterator construction", open_source)
-        assert iterator is not None
-        # The phases `_score_split` walks for its first batch, so every rank meets its peers.
-        held, available = _next_batch(iterator, 0)
-        if available:
-            _, _, batch = _covered(mesh, held, None, 0, objective.inputs)
-            _admitted(objective, batch, set())
-            _metrics_read(metrics, batch, split)
+        iterator = agreed(f"{split} iterator", lambda: iter(source))
+        last, seen = None, set()
+        for index in range(WARM_BATCHES if warming else 1):
+            held, available = _next_batch(iterator, index)
+            if not available:
+                break
+            _, last, batch = _covered(mesh, held, last, index, objective.inputs)
+            _admitted(objective, batch, seen)
+            if not index:
+                _metrics_read(metrics, batch, split)
             if warming:
-                return jax.tree.map(shapes_of, split_fields(batch)[0])
-        return None
+                shapes.append(shapes_of(split_fields(batch)[0]))
     finally:
         _close_source(iterator if iterator is not None else source)
+    return shapes
 
 
 WARM_BATCHES = 2
@@ -714,7 +713,7 @@ then a later one, which the accumulators pool into it."""
 def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batches: Split | Dataset | None,
                  mesh: Mesh, *, key: jax.Array, schedule: jax.Array,
                  averaged: Variables | None, metrics: Sequence[Metric], loss: bool,
-                 kept: bool = False, admitted: Batch | None = None) -> None:
+                 kept: bool = False, admitted: list[Batch] | None = None) -> None:
     """Collect the scoring and reduction programs over the first batches, matching the live warm pass.
     Episodic and host-read objectives run only when their inputs are available."""
     context = _context(key, 0, schedule, schedule, averaged)
@@ -725,13 +724,16 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     if isinstance(batches, Dataset):
         from dew.data.compile import held
         batches = held(batches, objective=objective.data())
-    iterator = (iter(batches(DataPartition.of(mesh))) if admitted is None
-                else itertools.repeat(admitted, WARM_BATCHES))
-    try:
-        laid = (placed_abstract(mesh, _validated(batch)) if admitted is None else batch
-                for batch in itertools.islice(iterator, WARM_BATCHES))
-        _compile_scores(objective, variables, laid, context, mesh, loss, evaluating,
+    def prepare(shapes):
+        _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
                         _folded(context.key, _SCORE))
+
+    if admitted is not None:
+        prepare(admitted)
+        return
+    iterator = iter(batches(DataPartition.of(mesh)))
+    try:
+        prepare(placed_abstract(mesh, _validated(batch)) for batch in itertools.islice(iterator, WARM_BATCHES))
     finally:
         _close_source(iterator)
 
@@ -1077,7 +1079,7 @@ class Evaluator[L, E]:
     tracker: Tracker | None
     ranks: bool
 
-    def admitted(self, plan: FitPlan) -> dict[str, Batch] | None:
+    def admitted(self, plan: FitPlan) -> dict[str, list[Batch]] | None:
         """Validate each suite before training. Retain only the input shapes for compile-only warming."""
         shapes = agreed_same("validation warmup", lambda: plan.evaluates_midway and self.preparable(plan))
         scheduled = plan.midway_suites() if shapes else ()
@@ -1085,7 +1087,7 @@ class Evaluator[L, E]:
         for split, suite in plan.suites.items():
             batch = admit_split(self.objective, suite.data, self.mesh, split, suite.metrics,
                                 warming=scheduled is None or split in scheduled)
-            if batch is not None:
+            if batch:
                 batches[split] = batch
         return batches if shapes else None
 
@@ -1098,7 +1100,7 @@ class Evaluator[L, E]:
             for _, suite, loss in self.scored(plan, plan.midway_suites()))
 
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-             links: Mapping[str, Link], batches: Mapping[str, Batch] | None) -> None:
+             links: Mapping[str, Link], batches: Mapping[str, list[Batch]] | None) -> None:
         """Compile an admitted pass. A pool confirms every local program before any rank runs it."""
         with region("evaluate"):
             if batches is None:
@@ -1109,7 +1111,7 @@ class Evaluator[L, E]:
         noted_outside(self.mesh, "the evaluations' programs warmed")
 
     def warmed_ahead(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-                     links: Mapping[str, Link], *, batches: Mapping[str, Batch] | None = None) -> None:
+                     links: Mapping[str, Link], *, batches: Mapping[str, list[Batch]] | None = None) -> None:
         """Use the same program builder for an offline plan and a live run's abstract warm pass.
         Live runs use their already admitted batches. An offline build opens its own validation reads."""
         if not plan.evaluates:
