@@ -232,6 +232,8 @@ def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     algorithm reaches XLA as stated, not as the default product: `F16_F16_F16` over rows whose sum a float16
     accumulator loses (2048 + 1 + ... - 2048: 0 there, 6 in float32) runs, or is refused, as XLA's own dot
     of that algorithm does (XLA:CPU refused it before JAX 0.12.2.post18 and runs it since)."""
+    from dew.nn import programs
+
     preset = jax.lax.DotAlgorithmPreset
 
     def through_dew(x, w, algorithm, out_dtype):
@@ -253,8 +255,10 @@ def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
             except jax.errors.JaxRuntimeError as refused:
                 outcomes.append(str(refused).splitlines()[0])
         assert outcomes[0] == outcomes[1], outcomes
-        stated = jax.jit(through_dew, static_argnums=(2, 3)).lower(x, w, preset.F16_F16_F16, jnp.float16)
-        assert "accumulation_type = f16" in stated.as_text(), "the stated algorithm left the program"
+        stated = jax.make_jaxpr(through_dew, static_argnums=(2, 3))(x, w, preset.F16_F16_F16, jnp.float16)
+        dots = [eqn.params.get("precision") for eqn in programs.equations(stated.jaxpr)
+                if eqn.primitive.name == "dot_general"]
+        assert preset.F16_F16_F16 in dots, dots
         rng = np.random.default_rng(0)
         xb, wb = (jnp.asarray(rng.normal(size=shape), jnp.bfloat16) for shape in ((4, 64), (64, 8)))
         def run(arm):
