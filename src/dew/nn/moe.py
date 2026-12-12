@@ -67,7 +67,7 @@ from .activations import (
     swiglu_clamped,
 )
 from .blocks import normal_kernel
-from .flops import MissingFlopsCount, counted_flops, projection_flops
+from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
 from .kernels.router import ROUTER, RouterCase, routed
@@ -1764,19 +1764,27 @@ class SparseMLP(nn.Module):
     @nn.nowrap
     def model_flops(self, lengths) -> float:
         """Router, active expert assignments and the shared branch, never all experts."""
+        return self._flops(lengths, counted_flops)
+
+    @nn.nowrap
+    def parameter_flops(self, lengths) -> float:
+        return self._flops(lengths, parameter_flops)
+
+    @nn.nowrap
+    def _flops(self, lengths, counter) -> float:
         width = self.out_features if self.latent_features is None else self.latent_features
         expert = ExpertMLP(num_experts=self.num_experts, hidden_features=self.hidden_features,
                            out_features=width, activation=self.activation,
                            capacity_factor=self.capacity_factor, parent=None)
         count = (projection_flops(lengths, self.out_features, self.num_experts)
                  + self.top_k * expert.model_flops(lengths))
-        if not self.scale_inputs:
+        if not self.scale_inputs and counter is counted_flops:
             # The experts' outputs combine at their own width, the latent one before its up projection.
             count += projection_flops(lengths, self.top_k, width)
         if self.latent_features is not None:
             count += 2 * projection_flops(lengths, self.out_features, self.latent_features)
         if self.shared is not None:
-            count += counted_flops(self.shared(parent=None), lengths)
+            count += counter(self.shared(parent=None), lengths)
             if self.shared_gate:
                 count += projection_flops(lengths, self.out_features, 1)
         return count

@@ -33,27 +33,30 @@ if TYPE_CHECKING:
 def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
     """`model`'s trunk's decode cache for `rows` rows: its layers', its loop's passes' and its own
     holders' (the module doc)."""
-    banked = _banked_runs(model)
-    scanned = None if banked is not None else _scanned_runs(model)
-    runs = banked or (None if scanned is None else scanned[0]) or tuple(
-        (index, 1) for index in range(model.num_layers))
-    if banked is not None:
-        # A banked store's layers' specs read each run's first layer where its bank holds it, every layer
-        # of a run alike: one spec a run, its views planned once for every run (row 14302).
-        layers = [spec for (first, count), shapes in zip(banked, model.layer_shapes(), strict=True)
+    storage = model.variables
+    staged = stored_by_stage(storage)
+    banked = not staged and pipeline_stages() == 1 and 'params' in model.banked_collections()
+    if banked:
+        # Bind just the first holder per bank. Its metadata describes every row of the bank.
+        layout = StackView(model.groups)
+        layers = [spec for (first, count), shapes in zip(layout.groups, model.layer_shapes(), strict=True)
                   for spec in [model.layers[first].clone(parent=None).bind(shapes).cache_spec(rows)] * count]
-    elif stored_by_stage(model.variables):
-        # A stage-local store's layers' specs read each layer where its stage's run holds it, a periodic
-        # run's at its position.
-        layers = [layer.clone(parent=None).bind(shapes).cache_spec(rows) for layer, shapes in zip(
-            model.layers, model.layer_shapes(range(model.num_layers)), strict=True)]
     else:
-        layers = [layer.cache_spec(rows) for layer in model.layers]
+        if decoder_stages.scanned() and pipeline_stages() == 1 and "streaming" not in storage and not on_host(
+                storage.get("params", {})):
+            layout = decoder_stages.resident_view(model)
+        else:
+            layout = StackView.plain(0, model.num_layers)
+        if staged:
+            shapes = model.layer_shapes(range(model.num_layers))
+            layers = [layer.clone(parent=None).bind(shape).cache_spec(rows)
+                      for layer, shape in zip(model.layers, shapes, strict=True)]
+        else:
+            layers = [layer.cache_spec(rows) for layer in model.layers]
+    runs = layout.groups
     entries = [(first, first, count) for first, count in runs]
     entries += [] if model.loop is None else pass_entries(model.loop, model.num_layers, runs)
-    periods = {} if scanned is None else dict(zip(*scanned, strict=True))
-    # Each entry's layers' specs under the names it stores them by, stacked as its scan carries them, a
-    # periodic run's by position of its period (`StackView.scan_form`); a layer that caches nothing left out.
+    periods = dict(zip(runs, layout.periods, strict=True)) if layout.periods else {}
     view = StackView(tuple((stored, count) for stored, _, count in entries),
                      periods=tuple(periods.get((first, count), 1) for _, first, count in entries))
     spec = view.scan_form({f'layers_{stored + offset}': held for stored, first, count in entries
@@ -69,35 +72,6 @@ def named_caches(holders: Sequence[nn.Module], rows: int) -> CacheSpec:
     """The decode caches of a decoder's `holders` kept apart from its trunk's, its prediction depths' or its
     block drafter's stages', for `rows` rows, each under its holder's name."""
     return {name: held for holder in holders if (name := holder.name) and (held := holder.cache_spec(rows))}
-
-
-def _scanned_runs(model: CausalTransformer) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]] | None:
-    """The runs a decode's scan reads `model`'s cache in and their periods, the runs its scan on one stage
-    reads its weights in (`decoder_stages.one_stage_runs`, each loop part's apart), whatever store its
-    weights are held in: where its stack scans in context (`decoder_stages.scanned`) on one stage and a step
-    reads its weights where they lie, not a layer at a time from the host or a stream. Held so, each step
-    reads and writes the cache where it lies (the scan's carry, `decoder_stack._scanned_run`), where a cache
-    held a layer at a time was stacked into the run's bank and cut apart again each call (row 14219: 47
-    concatenates a step at `LM_HYBRID`'s first eight layers, the gated delta nets' states among them). None
-    where no run stacks more than one layer."""
-    if (pipeline_stages() > 1 or not decoder_stages.scanned() or 'streaming' in model.variables
-            or on_host(model.variables.get('params', {}))):
-        return None
-    groups, periods = decoder_stages.one_stage_runs(model, 0, model.num_layers)
-    return (groups, periods) if any(count > 1 for _, count in groups) else None
-
-
-def _banked_runs(model: CausalTransformer) -> tuple[tuple[int, int], ...] | None:
-    """The runs a decode over `model`'s store banked by run keeps its cache in, as it keeps the weights:
-    each run's layers one array under the run's name, which the run's scan carries and reads in place,
-    where a cache kept a layer at a time is stacked into the run's bank and cut apart again each call (at
-    Qwen3-30B-A3B's layer shape, 8 layers of 64 rows of 512 slots on an H100, 371 and 317 us a step,
-    OM-1342-cache-base-2474a6e4c); a cache handed in a layer at a time goes back so. None for a store kept
-    a layer at a time, a stage-local one, or one a pipeline splits."""
-    banked = 'params' in model.banked_collections()
-    if not banked or stored_by_stage(model.variables) or pipeline_stages() > 1:
-        return None
-    return model.groups
 
 
 def rebuild_position(decoder: CausalTransformer) -> int | None:

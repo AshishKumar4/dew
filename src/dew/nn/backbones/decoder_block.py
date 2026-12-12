@@ -27,7 +27,8 @@ from ..activations import GatedActivation, gated_product
 from ..attention_residuals import DepthAttention, ResidualSite, closed, sources, zero_read_eps
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
-from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
+from ..engram import Engram
+from ..flops import counted_flops, parameter_flops, projection_flops
 from ..gemma3n import AltUp, AltUpLayer, LaurelBlock
 from ..gemma4_moe import Gemma4Experts
 from ..gpt_oss import GptOssMLP
@@ -838,7 +839,7 @@ class DecoderBlock(nn.Module):
     bank the pass before left (`prior_bank`); None for a block outside such a loop."""
     routed: bool = False  # the feed-forward, or the parallel branch, routes over experts
     media_routed: bool = False  # the feed-forward routes a media span by its own bias
-    engram: Callable[..., nn.Module] | None = None  # the layer's EngramLayer factory
+    engram: Engram | None = None
     engram_index: int | None = None
     cross: Callable[..., nn.Module] | None = None  # the layer's GatedCrossAttention factory
     prediction_target: bool = False  # records its streams' mean for DSpark or a block drafter
@@ -906,8 +907,6 @@ class DecoderBlock(nn.Module):
 
     @nn.nowrap
     def _submodule_flops(self, lengths, counter) -> float:
-        if self.engram is not None:
-            raise MissingFlopsCount("DecoderBlock needs its memory-extension geometry")
         count = counter(self.mixer(parent=None), lengths)
         for factory in (self.feedforward, self.parallel):
             if factory is not None:
@@ -925,6 +924,9 @@ class DecoderBlock(nn.Module):
         if self.altup is not None:
             count += AltUpLayer(self.altup, self.emb_features, parent=None).parameter_flops(lengths)
         if self.hyper_connections is not None:
+            if self.engram is not None:
+                count += self.engram.flops(lengths, self.emb_features, self.hyper_connections.hc_mult,
+                                            parameters=counter is parameter_flops)
             site = (GatedResidual if self.hyper_connections.gated else HyperConnection)(
                 self.hyper_connections, self.emb_features, parent=None)
             count += (1 + (self.feedforward is not None)) * site.parameter_flops(lengths)
@@ -1079,7 +1081,9 @@ class DecoderBlock(nn.Module):
             if self.hyper_connections is None or self.engram_index is None:
                 raise ValueError("an engram lookup gates into mHC's residual streams and reads "
                                  "one engram layer's bucket ids, so it needs both")
-            self.engram_layer = self.engram(name='engram')
+            self.engram_layer = self.engram.layer(
+                self.engram_index, hc_mult=self.hyper_connections.hc_mult, emb_features=self.emb_features,
+                norm_eps=self.norm_eps, dtype=self.dtype, precision=self.precision, name='engram')
         if self.cross is not None:
             self.cross_attention = self.cross(name=CROSS_ATTENTION)
         self.dropout = Dropout(rate=self.dropout_rate)

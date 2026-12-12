@@ -8,6 +8,7 @@ import blockwise_matrix
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
 from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
@@ -345,26 +346,21 @@ def fp8_codes_convert_as_the_rounding_does():
         rounded = jax.jit(lambda x: fake_quant._round_e4m3fn(jnp.clip(x, -448, 448)))(ordered)
         for excess in (False, True):
             converted = jax.jit(code, compiler_options={"xla_allow_excess_precision": excess})(shaped)
-            _same_codes(converted, rounded)
+            # The stored E4M3FN bytes alike, and every value but a NaN's (whose payload no code stores).
+            assert np.asarray(converted).dtype == np.asarray(rounded).dtype == np.float32
+            np.testing.assert_array_equal(np.asarray(converted.astype(jnp.float8_e4m3fn)).view(np.uint8),
+                                          np.asarray(rounded.astype(jnp.float8_e4m3fn)).view(np.uint8))
+            number = ~np.isnan(np.asarray(rounded))
+            np.testing.assert_array_equal(np.isnan(np.asarray(converted)), ~number)
+            np.testing.assert_array_equal(np.asarray(converted)[number].view(np.uint32),
+                                          np.asarray(rounded)[number].view(np.uint32))
         # The casts' native JVP would pass a tangent through; the rounding's derivative is zero.
         differentiated = jax.jit(functools.partial(jax.jvp, code))
         _, tangent = differentiated((shaped,), (jnp.ones_like(shaped),))
         np.testing.assert_array_equal(np.asarray(tangent), np.zeros(ordered.shape, np.float32))
 
 
-def _same_codes(converted, rounded):
-    """`fp8_codes_convert_as_the_rounding_does`' comparison: the stored E4M3FN bytes alike, and every value
-    but a NaN's (whose payload no code stores) alike."""
-    for array in (converted, rounded):
-        assert np.asarray(array).dtype == np.float32
-    np.testing.assert_array_equal(np.asarray(converted.astype(jnp.float8_e4m3fn)).view(np.uint8),
-                                  np.asarray(rounded.astype(jnp.float8_e4m3fn)).view(np.uint8))
-    number = ~np.isnan(np.asarray(rounded))
-    np.testing.assert_array_equal(np.isnan(np.asarray(converted)), ~number)
-    np.testing.assert_array_equal(np.asarray(converted)[number].view(np.uint32),
-                                  np.asarray(rounded)[number].view(np.uint32))
-
-
+@pytest.mark.mesh(devices=2)
 def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     """`grouped_quantized.MosaicStepScaledTgmm`: `mosaic_tgmm.tgmm`'s `dense` keeps its tables static and
     its walk the dense one its planner priced (row 15668: the launch dropped `dense` at its emission,
@@ -387,21 +383,25 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     sizes = flat.invars[2]
     assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
     # Unnamed, a kernel gradient or a finished epilogue no receipt timed takes XLA's arm deriving no tile, a
-    # forward the template's walk at the tile it derives (rows 16214, 16247).
+    # forward the template's at its derived tile (rows 16214, 16247) unless an automatic axis splits its rows.
     from dew.nn.kernels.templates import base
 
     back = (fp8((128, 256)), fp8((128, 256)), np.asarray([2], np.int32), scales((2, 128)), scales((2, 128)))
     ahead = (fp8((256, 256)), fp8((1, 256, 256)), np.asarray([256], np.int32), scales((2, 256)),
              scales((1, 2, 2)))
-    calls = ((functools.partial(gemm.blockwise_fp8_kernel_gradient, out_dtype=jnp.float32), back),
+    forward = functools.partial(gemm.blockwise_fp8_product, out_dtype=jnp.float32)
+    calls = ((functools.partial(gemm.blockwise_fp8_kernel_gradient, out_dtype=jnp.float32), back, 1),
              (functools.partial(gemm.blockwise_fp8_finished, epilogue=Hook(jax.nn.silu),
-                                out_dtypes=(jnp.bfloat16,)), ahead),
-             (functools.partial(gemm.blockwise_fp8_product, out_dtype=jnp.float32), ahead))
+                                out_dtypes=(jnp.bfloat16,)), ahead, 1), (forward, ahead, 1),
+             (forward, ahead, 2))
     unnamed = []
-    for call, operands in calls:
+    for call, operands, devices in calls:
         base._DERIVED.clear()
-        with generation.assumed("sm90"), generation.routes() as routes:
+        mesh = jax.make_mesh((devices,), ("data",), (jax.sharding.AxisType.Auto,),
+                             devices=jax.devices()[:devices])
+        with generation.assumed("sm90"), jax.set_mesh(mesh), generation.routes() as routes:
             jax.eval_shape(call, *operands)
-        kernels = {route.kernel for route in routes if route.choice == "blockwise_fp8"}
-        unnamed.append((kernels, len(base._DERIVED) > 0))
-    assert unnamed == [({"xla"}, False), ({"xla"}, False), ({"mosaic"}, True)], unnamed
+        unnamed.append(({(route.kernel, getattr(route.refusal, "code", None)) for route in routes
+                         if route.choice == "blockwise_fp8"}, len(base._DERIVED) > 0))
+    placed = [({("mosaic", None)}, True), ({("xla", "placement")}, False)]
+    assert unnamed == [({("xla", None)}, False)] * 2 + placed, unnamed
