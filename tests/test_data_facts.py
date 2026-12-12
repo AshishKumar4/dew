@@ -252,11 +252,13 @@ def test_published_holdout_parts_place_their_rows_from_one_file_read(tmp_path):
     from dew.data.compile import publish
 
     source, loading = counted_file(tmp_path), Loading(workers=0)
-    step = Shifted(10)
-    generation = publish(source.map(step), Cache(str(tmp_path / "cache")), read="memory", loading=loading)
+    def shifted_rows(part):
+        return part.map(Shifted(10), identity="plus-ten@1")
+
+    generation = publish(shifted_rows(source), Cache(str(tmp_path / "cache")), read="memory", loading=loading)
     published = len(source.opened)
     source.opened.clear()
-    train, held = (part.map(step).cache(generation).batch(2) for part in source.holdout(records=2))
+    train, held = (shifted_rows(part).cache(generation).batch(2) for part in source.holdout(records=2))
     data = compile(train, validation=held, read="memory", loading=loading)
     for reader, values in ((data.train, [12, 13]), (data.val, [10, 11])):
         with contextlib.closing(reader(DataPartition())) as stream:
