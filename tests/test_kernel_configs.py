@@ -464,6 +464,27 @@ def _compile_tiles(generation_name, launch, ba, tiles):
     assert not (failed := mosaic_failures(found)), failed
 
 
+@COMPILES_ON_CPU
+@lowers("sm103")
+def test_a_grouped_tf32_products_first_tiles_fit_before_certification():
+    """An eight-group product's forward and weight gradient. Compile the planner's first choices
+    directly so a retry after a spill cannot hide a missing operand fragment."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    x, w, dy = (jax.ShapeDtypeStruct(shape, jnp.float32)
+                for shape in ((12288, 2560), (8, 2560, 1024), (12288, 1024)))
+    sizes = jax.ShapeDtypeStruct((8,), jnp.int32)
+    cases = []
+    with generation.assumed("sm103"):
+        for op, rhs, options in ((grouped_matmul.MosaicGmm(), w, {"trans_rhs": False}),
+                                 (grouped_matmul.MosaicTgmm(), dy, {})):
+            ba = op.bind(x, rhs, sizes, out_dtype="float32", interpret=False, **options)
+            tile = op.eligible_tile(ba, generation.gpu_target())
+            assert tile is not None
+            cases.append(_pinned(op.KERNEL, op, ba, tile))
+    assert not (failed := mosaic_failures(compile_mosaic_kernels(cases, "sm103"))), failed
+
+
 def _model(launch, ba, config) -> resources.RegisterModel:
     """The planner's shared bytes, producer register moves and residency at this tile."""
     family = pricing.family_of(config, ba.arguments['tokens'].dtype)
