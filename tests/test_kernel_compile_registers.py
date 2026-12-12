@@ -3,7 +3,6 @@ fails it."""
 
 
 import dataclasses
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -32,73 +31,46 @@ def test_a_cpu_compile_environment_on_an_a10_still_checks_the_b200_toolchain(mon
 
 
 def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_registers_and_spills():
-    """Row 7263: when a public route compiled through `compile_mosaic_kernels` falls back to a
-    Pallas-Triton template launch, `reports` + `inherited` + `mosaic_failures` read its cubin's shared
-    bytes, registers and stack frame (zero unread, tmem 0 when `uses_tmem is False`), refuse spills,
-    preserve XLA-uniquified Triton cubins losslessly apart from independent stems and Mosaic inventories,
-    and mark TMEM unread when `uses_tmem` is True or None."""
-
-    for name, parts in (("probe", ("probe", None, None)),
-                        ("probe__l0123456789", ("probe", "0123456789", None)),
-                        ("probe__l0123456789__1", ("probe", "0123456789", "1")),
-                        ("probe__1__l0123456789", ("probe__1", "0123456789", None))):
+    """The gate distinguishes a uniquified entry from another kernel's stem and from a Mosaic body."""
+    tag = "0123456789"
+    for name, parts in (("probe", ("probe", None, None)), ("probe__l0123456789", ("probe", tag, None)),
+                        ("probe__l0123456789__1", ("probe", tag, "1")), ("probe__1__l0123456789",
+                                                                         ("probe__1", tag, None))):
         assert assembled.kernel_of(name) == parts and assembled.launch_name(*parts) == name
 
-    clean = assembled.Binary("attention_forward", "0123456789", 64, 0, "triton",
-                             shared=16384, sass=(), uses_tmem=False)
-    uniquified_spill = dataclasses.replace(clean, registers=96, frame=24, index="1")
-    distinct_stem = dataclasses.replace(clean, kernel="attention_forward__1", registers=48, shared=8192)
-    tmem_using = dataclasses.replace(clean, kernel="tmem_triton", uses_tmem=True)
-    undecoded = dataclasses.replace(clean, kernel="undecoded_triton", uses_tmem=None)
+    clean = assembled.Binary("attention_forward", tag, 64, 0, "triton", shared=16384, uses_tmem=False)
+    binaries = [clean, dataclasses.replace(clean, registers=96, frame=24, index="1"),
+                dataclasses.replace(clean, kernel="attention_forward__1", registers=48, shared=8192),
+                dataclasses.replace(clean, kernel="tmem_triton", uses_tmem=True),
+                dataclasses.replace(clean, kernel="undecoded_triton", uses_tmem=None)]
+    seen = {assembled.launch_name(r.kernel, r.launch, r.index): kc.inherited(dataclasses.asdict(r), {}, "sm80")
+            for r in kc.reports({}, binaries)}
+    assert len(seen) == len(binaries) and set(seen) == {binary.entry for binary in binaries}
+    good, spill, distinct, tmem, unknown = [seen[binary.entry] for binary in binaries]
+    assert (good["unread"], good["shared"], good["tmem"], good["registers"], good["spilled"]) == (
+        (), 16384, 0, 64, 0)
+    assert (distinct["registers"], distinct["shared"]) == (48, 8192)
+    record = {"name": "decode", "limit": 166912, "tmem_limit": 0, "kernels": [good]}
+    assert not kc.mosaic_failures([record])
+    assert spill["spilled"] == 24 and len(kc.mosaic_failures([{**record, "kernels": [good, spill]}])) == 1
+    for unread in (tmem, unknown):
+        assert unread["tmem"] is None and "tensor memory columns" in unread["unread"]
+        assert kc.mosaic_failures([{**record, "tmem_limit": 512, "kernels": [unread]}])
 
-    found = [kc.inherited(dataclasses.asdict(r), {}, "sm80")
-             for r in kc.reports({}, [clean, uniquified_spill, distinct_stem, tmem_using, undecoded], {})]
-    by_key = {assembled.launch_name(item["kernel"], item["launch"], item["index"]): item for item in found}
-    assert len(by_key) == 5, by_key
-    clean_item = by_key["attention_forward__l0123456789"]
-    assert (clean_item["unread"], clean_item["shared"], clean_item["tmem"], clean_item["registers"],
-            clean_item["spilled"]) == ((), 16384, 0, 64, 0)
-
-    clean_rec = {"name": "decode", "limit": 166912, "tmem_limit": 0, "kernels": [clean_item]}
-    assert kc.mosaic_failures([clean_rec]) == []
-
-    spill_rec = {**clean_rec, "kernels": [clean_item, by_key["attention_forward__l0123456789__1"]]}
-    failures = kc.mosaic_failures([spill_rec])
-    assert len(failures) == 1 and "24 bytes spilled" in failures[0], failures
-
-    for key in ("tmem_triton__l0123456789", "undecoded_triton__l0123456789"):
-        assert "tensor memory columns" in by_key[key]["unread"], by_key[key]
-        assert by_key[key]["tmem"] is None
-        tmem_rec = {**clean_rec, "tmem_limit": 512, "kernels": [by_key[key]]}
-        assert kc.mosaic_failures([tmem_rec]), key
-
-    # Mosaic estimates join only Mosaic binaries: a same-named Triton binary never masks a missing Mosaic
-    # binary and never collides with a same-named Mosaic binary.
-    mosaic_est = {
-        "attention_forward__l0123456789": (
-            "Resources(smem_scratch_bytes=1024, tmem_scratch_cols=0, tmem_collective_scratch_cols=0)"
-        )
-    }
-    mixed = kc.reports(mosaic_est, [clean], {})
-    assert len(mixed) == 2, mixed
-    assert any(r.kind == "mosaic_gpu" and "binary" in r.unread for r in mixed), mixed
-    assert any(r.kind == "triton" and not r.unread for r in mixed), mixed
-    mosaic_bin = assembled.Binary("attention_forward", "0123456789", 64, 0, "mosaic_gpu", shared=1024,
-                                  sass=())
-    both = kc.reports(mosaic_est, [clean, mosaic_bin], {})
-    assert {r.kind for r in both} == {"mosaic_gpu", "triton"}, both
-    # A Mosaic model with a moving producer applies only to the Mosaic kernel, not its clean Triton sibling.
-    mosaic_item = {**dataclasses.asdict(next(r for r in both if r.kind == "mosaic_gpu")),
-                   "registers": 64, "spilled": 0, "decreased": 40, "cap": 255}
-    triton_item = dataclasses.asdict(next(r for r in both if r.kind == "triton"))
-    mixed_rec = {"name": "decode", "limit": 166912, "tmem_limit": 0,
-                 "kernels": [mosaic_item, triton_item],
-                 "models": {"attention_forward": {"shared": 1024, "producer": 40, "moves": True}},
-                 "stated_models": {"attention_forward__l0123456789": [{"shared": 1024, "producer": 40,
-                                                                       "moves": True}]}}
-    assert kc.mosaic_failures([mixed_rec]) == []
-    mixed_rec["stated_models"]["attention_forward__l0123456789"].insert(0, {"shared": 1024, "producer": 32})
-    assert len(kc.mosaic_failures([mixed_rec])) == 1
+    estimate = {clean.traced: "Resources(smem_scratch_bytes=1024, tmem_scratch_cols=0, "
+                               "tmem_collective_scratch_cols=0)"}
+    missing = {r.kind: r for r in kc.reports(estimate, [clean])}
+    assert "binary" in missing["mosaic_gpu"].unread and not missing["triton"].unread
+    mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
+    both = {r.kind: dataclasses.asdict(r) for r in kc.reports(estimate, [clean, mosaic])}
+    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, cap=255)
+    model = {"shared": 1024, "producer": 40, "moves": True}
+    plans = [model]
+    mixed = {**record, "kernels": [both["mosaic_gpu"], both["triton"]],
+             "models": {clean.kernel: model}, "stated_models": {clean.traced: plans}}
+    assert not kc.mosaic_failures([mixed])
+    plans.insert(0, {"shared": 1024, "producer": 32})
+    assert len(kc.mosaic_failures([mixed])) == 1
 
 
 def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
@@ -186,34 +158,23 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
 
 @lowers("sm100")
 def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_triton_cubins():
-    """Row 7263: `assembled.binaries(..., decoded=True)` sets `uses_tmem=True` on an sm100 Mosaic GPU TMEM
-    cubin (tcgen05's persistent walk, its accumulators in tensor memory), `uses_tmem=False` on an sm100
-    Triton cubin that allocates no TMEM (an fp32 row doubled, named as a template launch), and
-    `uses_tmem=None` when `decoded=False`; each the least kernel of its kind, where an attention forward
-    and an fp32 decode's four Triton kernels measured far slower (row 12717)."""
-
-    import numpy as np
+    """The same executable can contain a tensor-memory Mosaic kernel and a plain Triton kernel."""
     from test_mosaic_toolkit import _persisted_operands, _persisted_products
 
-    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import mosaic_sm100
 
     family = mosaic_sm100.RINGS
-    operands = tuple(jax.ShapeDtypeStruct(np.shape(each), each.dtype)
-                     for each in _persisted_operands(family.rows))
-    with generation.assumed("sm100"):
-        exe_m = kc.lowered_for(functools.partial(_persisted_products, family=family, interpret=False),
-                               operands, "sm100").compile()
-    mosaic_decoded = [b for b in assembled.binaries(exe_m, decoded=True) if b.kind == "mosaic_gpu"]
-    mosaic_raw = [b for b in assembled.binaries(exe_m, decoded=False) if b.kind == "mosaic_gpu"]
-    assert mosaic_decoded and any(b.uses_tmem is True for b in mosaic_decoded), mosaic_decoded
-    assert mosaic_raw and all(b.uses_tmem is None for b in mosaic_raw), mosaic_raw
-
+    args = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in _persisted_operands(family.rows)]
     row = jax.ShapeDtypeStruct((1024,), jnp.float32)
-    with generation.assumed("sm100"):
-        doubling = kc.triton_kernel(lambda x: x * 2, row, "doubled__l0123456789")
-        exe_t = kc.lowered_for(doubling, (row,), "sm100").compile()
-    triton_decoded = [b for b in assembled.binaries(exe_t, decoded=True) if b.kind == "triton"]
-    triton_raw = [b for b in assembled.binaries(exe_t, decoded=False) if b.kind == "triton"]
-    assert triton_decoded and all(b.uses_tmem is False for b in triton_decoded), triton_decoded
-    assert triton_raw and all(b.uses_tmem is None for b in triton_raw), triton_raw
+    doubled = kc.triton_kernel(lambda x: x * 2, row, "doubled__l0123456789")
+
+    def both(x, w, y):
+        return _persisted_products(x, w, family=family, interpret=False), doubled(y)
+
+    exe = kc.lowered_for(both, (*args, row), "sm100").compile()
+    raw = assembled.binaries(exe)
+    assert {b.kind for b in raw} == {"mosaic_gpu", "triton"} and all(b.uses_tmem is None for b in raw)
+    decoded = assembled.binaries(exe, decoded=True)
+    assert any(b.uses_tmem is True and b.kind == "mosaic_gpu" for b in decoded)
+    triton = [b for b in decoded if b.kind == "triton"]
+    assert triton and all(b.uses_tmem is False for b in triton)
