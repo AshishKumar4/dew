@@ -391,16 +391,22 @@ class _Run:
                                                                             :self.value_width]
 
 
-def _scalar_prefix(g, decays, taken, chunks, chunk, heads):
-    """Lay both compensated scalar prefix words out for each head's walkers, `[heads, chunks * chunk]` each:
-    a token's decays laid a head's chunks a row before the prefix's reduce-window (`algebra.prefix`), which
-    then writes both words in the walkers' layout, where transposing its two outputs after it took launches
-    of XLA's own."""
+def _scalar_prefix(g, decays, taken, chunks, chunk, heads, *, rounded: bool):
+    """Lay both scalar prefix words out for each head's walkers, `[heads, chunks * chunk]` each, a token's
+    decays laid a head's chunks a row before the prefix is summed, so it is written in the walkers' layout
+    (transposing two outputs after it took launches of XLA's own). A `rounded` call's (the run's fast forms'
+    numbers, fla's and mamba_ssm's) one plain fp32 cumulative sum of its base-2 decays within each chunk, as
+    fla's chunk_local_cumsum and mamba_ssm's _chunk_cumsum sum them, its low word zero; else the compensated
+    pair (`algebra.prefix`), whose reduce-window ran as launches of XLA's own in an SSD's forward. A slope a
+    head (`g.ndim == 1`) takes its exact count's product either way (`algebra.constant_prefix`)."""
     if g.ndim == 1:
         count = jnp.minimum(jnp.arange(1, chunk + 1), taken[:, None]).astype(g.dtype)
         return tuple(x.reshape(chunks * chunk, heads).T for x in algebra.constant_prefix(g, count))
-    by_head = decays.reshape(chunks, chunk, heads).transpose(2, 0, 1)[..., None]
-    return tuple(x.reshape(heads, chunks * chunk) for x in algebra.prefix(by_head))
+    by_head = decays.reshape(chunks, chunk, heads).transpose(2, 0, 1)
+    if rounded:
+        summed = jnp.cumsum(by_head * np.float32(algebra.LOG2_E), axis=2).reshape(heads, chunks * chunk)
+        return summed, jnp.zeros_like(summed)
+    return tuple(x.reshape(heads, chunks * chunk) for x in algebra.prefix(by_head[..., None]))
 
 
 def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool, delta: bool,
@@ -533,7 +539,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
         if solves:
             a, = system
     else:
-        prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads)
+        prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads, rounded=rounded)
         if solves:
             separate = _solves_apart(call)
             a, *applied = _solved(k, v, *prefix, beta, taken, call, applies=not separate,
