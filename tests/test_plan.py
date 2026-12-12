@@ -1490,12 +1490,16 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
         trained(warm, steps=0)
     assert compiles.count == 1 and warm.plan["split"] == between[1]
     if between == (1, 2):
+        from dew.telemetry.compiles import Costs
+
         free(monkeypatch, LIMIT)
         # Replan on the same placed batch without the disk record. Only this trainer knows the split.
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "empty"))
         cold_run._planned_afresh()
-        trained(cold_run, steps=0)
+        with Costs() as reuse:
+            trained(cold_run, steps=0)
         assert cold_run.plan["probes"][0]["split"] == between[1]
+        assert not reuse.built and not reuse.hits, reuse.totals
         with chosen(narrow_copies="off"):
             cold_run._planned_afresh()
             trained(cold_run, steps=1)
