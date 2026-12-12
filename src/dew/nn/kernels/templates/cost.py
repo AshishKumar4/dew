@@ -244,6 +244,10 @@ class Work:
     tf32_flops: float = 0.0
     span: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
     fp8_flops: float = 0.0
+    nvfp4_flops: float = 0.0
+    nvfp4_k96_flops: float = 0.0
+    """Native block-scaled E2M1 FLOPs, separately for the K64 and K96 instructions.
+    A decoded product contributes to the mode its tensor cores issue."""
     kernels: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
     kept_bytes: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
     """The bytes XLA's fusion moves between the vector registers and the on-chip memory its kernels keep their
@@ -387,6 +391,8 @@ class Rates(NamedTuple):
     tensor: float | None
     tf32: float | None
     eight: float | None
+    nvfp4: float | None
+    nvfp4_k96: float | None
     cuda: float | None
     special: float | None
     shared: float | None
@@ -462,6 +468,7 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                        for slower in (half, whole))
     issue = math.inf if device or held is None else rate(held.issue_per_clock)
     return Rates(tensor=tensor, tf32=rate(target.tensor_rate("tf32")), eight=eight,
+                 nvfp4=rate(target.tensor_rate("nvfp4")), nvfp4_k96=rate(target.tensor_rate("nvfp4_k96")),
                  cuda=rate(lanes), special=rate(architecture.exponentials_per_clock),
                  shared=math.inf if device else staged, kept=kept,
                  integer=rate(architecture.integer_per_clock),
@@ -475,6 +482,14 @@ def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
                  pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
                  bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
+
+
+def nvfp4_product(rows_columns: int, depth: int, *, wide: bool) -> Work:
+    """JAX Mosaic GPU's tcgen05.mma emits K96 where supported, then K64, inside each
+    128-byte K tile. A full tile therefore takes 96+96+64 or four 64s."""
+    extended = depth // 256 * 192 if wide else 0
+    return Work(nvfp4_flops=2 * rows_columns * (depth - extended),
+                nvfp4_k96_flops=2 * rows_columns * extended)
 
 
 class UnitSeconds(NamedTuple):
@@ -505,7 +520,8 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
     states, the TMA ones' bytes at theirs), the issue slots every instruction of those units
     takes (`issued`) and the operations no rule prices (`Work.unpriced_operations`, at no rate); and, level
     by level, the work at a rate the target states none of, which no time prices (0 where one does)."""
-    grouped = {"tensor": ((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight)),
+    grouped = {"tensor": ((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight),
+                          (work.nvfp4_flops, at.nvfp4), (work.nvfp4_k96_flops, at.nvfp4_k96)),
                "cuda": ((work.operations + work.conversions, at.cuda), (work.fused_multiply_adds, at.fused),
                         (work.integer_multiply_adds, at.multiply_adds)),
                "special": ((work.exponentials, at.special),),

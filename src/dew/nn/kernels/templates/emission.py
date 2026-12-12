@@ -56,6 +56,7 @@ from dew.nn.kernels.templates.cost import (
     by_buffer,
     issued as issue_slots,
     most,
+    nvfp4_product,
     rates as unit_rates,
     repeated,
     stored,
@@ -451,6 +452,17 @@ def _product(equation) -> Work:
     a `tcgen05.mma`'s, one thread's."""
     m, n, k = _shape(equation)
     dtype = _left_dtype(equation)
+    if dtype == jnp.float4_e2m1fn and equation.primitive is gpu.tcgen05_mma_p:
+        params = equation.params
+        # tcgen05.mma.kind::mxf4nvf4.block_scale.block16 takes two E2M1 operands
+        # and E4M3 scales. Mixed MX, sparse and decoded products issue other instructions.
+        b = equation.invars[2].aval
+        start = 4 + int(params["arrive"])
+        if (params["scaled"] and not params["sparse"] and b.dtype == dtype
+                and all(v.aval.dtype == jnp.float8_e4m3fn for v in equation.invars[start:start + 2])):
+            target = generation.gpu_target()
+            if target.tensor_rate("nvfp4") is not None:
+                return nvfp4_product(m * n, k, wide=target.tensor_rate("nvfp4_k96") is not None)
     work = _tensor(dtype, 2 * m * n * k)
     if equation.primitive is not gpu.wgmma_ref_p:
         return work
@@ -475,7 +487,7 @@ def _columns(equation) -> float:
     """A product's columns as a waited one's latency counts them (`cost.Chain.columns`): its `n` columns, each
     a step of 128 bytes of its depth (a 16-bit operand 64 deep)."""
     _, n, k = _shape(equation)
-    return n * k * jnp.dtype(_left_dtype(equation)).itemsize / 128
+    return n * stored_bytes((k,), _left_dtype(equation)) / 128
 
 
 def _shape(equation) -> tuple[int, int, int]:
@@ -2305,7 +2317,8 @@ def _estimate(work: Work) -> pl.CostEstimate:
     FLOPs), its exponentials and the bytes it states, each the nearest whole count (a share's work at a
     fraction of its steps no binary fraction states, `Stated.issued`, sits a hair under its whole:
     truncated, a unit short)."""
-    return pl.CostEstimate(flops=round(work.flops + work.tf32_flops + work.fp8_flops),
+    return pl.CostEstimate(flops=round(work.flops + work.tf32_flops + work.fp8_flops
+                                       + work.nvfp4_flops + work.nvfp4_k96_flops),
                            transcendentals=round(work.exponentials), bytes_accessed=round(work.device_bytes))
 
 

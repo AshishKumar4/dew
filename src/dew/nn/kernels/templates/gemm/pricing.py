@@ -262,7 +262,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     (`decode_seconds`); None where the target states no tensor rate. A pair's step is a CTA's: its rows by
     the pair's columns (`tile_columns`)."""
     rates = unit_cost.rates(target, device=False)
-    tensor = _tensor_rate(rates, issued)
+    tensor = _tensor_rate(rates, issued, tiles.block_k)
     shared = rates.shared
     if tensor is None:
         return None
@@ -317,10 +317,11 @@ def decode_seconds(tiles: "Tiles", decoded: tuple, rates: unit_cost.Rates) -> fl
     return max(priced)
 
 
-def _tensor_rate(rates, issued) -> float | None:
-    """The multiprocessor's tensor rate (`cost.Rates`) for the operands its MMA issues (`step_seconds`): an
-    FP8 operand's (`product_modes.eight`; a 4-bit float, one byte stored, no rate of its own, the
-    16-bit's)."""
+def _tensor_rate(rates, issued, depth: int) -> float | None:
+    """A step's throughput at the precision issued. Native NVFP4 issues both lengths in sequence."""
+    if jnp.dtype(issued) == jnp.float4_e2m1fn and rates.nvfp4 is not None:
+        product = unit_cost.nvfp4_product(1, depth, wide=rates.nvfp4_k96 is not None)
+        return 2 * depth / unit_cost.units(product, rates)[0].tensor
     if product_of.eight(issued):
         return rates.eight or rates.tensor
     return (rates.tf32 or rates.tensor) if jnp.dtype(issued) == jnp.float32 else rates.tensor

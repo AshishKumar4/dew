@@ -1595,13 +1595,11 @@ MX_BLOCKS = {"experts": (4, 12, 8, 4, 4, 8, 8, 16), "dense": (64,)}
 dense projection's one matrix over its 8192 rows."""
 
 
-def _block_scaled(choice: str, of, blocks: tuple[int, ...]):
-    """A block-scaled projection (`of(formats, gemm)`: its operand form and product, `gemm.mxfp8_product`'s
-    or `gemm.nvfp4_block_product`'s; 2048 deep, 768 wide, `blocks` of 128 rows a matrix), both operands of
-    that form, through the template named for `choice`."""
-    from dew.nn.kernels import formats, gemm
+def _block_scaled(format_: str, blocks: tuple[int, ...]):
+    """One native product with `blocks` of 128 rows a matrix, 2048 deep and 768 wide."""
+    from mx_matrix import FORMATS
 
-    form, product = of(formats, gemm)
+    choice, form, product, _ = FORMATS[format_]
 
     def run(rows, matrices):
         with generation.chosen(**{choice: "mosaic"}):
@@ -1629,9 +1627,8 @@ GATHERED = (
     _projection("gathered projection", _gathered_projection, 4, "dew_gmm"),
     _projection("gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm"),
 )
-MX = tuple(_projection(f"mx {name} projection", functools.partial(
-    _block_scaled, "mxfp8", lambda formats, gemm: (formats.MxFp8, gemm.mxfp8_product), blocks), 2, "dew_gmm")
-           for name, blocks in MX_BLOCKS.items())
+MX = tuple(_projection(f"mx {name} projection", functools.partial(_block_scaled, "mxfp8", blocks), 2,
+                       "dew_gmm") for name, blocks in MX_BLOCKS.items())
 
 
 @pytest.mark.parametrize(("target", "cases"), [
@@ -1649,8 +1646,7 @@ MX = tuple(_projection(f"mx {name} projection", functools.partial(
     ), id="sm90"),
     pytest.param("sm100", (
         *GATHERED, *MX, _projection("nvfp4 projection", functools.partial(
-            _block_scaled, "nvfp4_block", lambda fmt, ops: (fmt.NvFp4Block, ops.nvfp4_block_product),
-            MX_BLOCKS["experts"]), 2, "dew_gmm"),
+            _block_scaled, "nvfp4", MX_BLOCKS["experts"]), 2, "dew_gmm"),
     ), id="sm100"),
     pytest.param("sm103", MX, id="sm103"),
 ])
@@ -1661,6 +1657,35 @@ def test_compiled_projections_launch_their_products_and_gradients(target, cases)
 
     assert route_failures(cases, compile_mosaic_kernels(cases, target)) == []
 
+
+
+@pytest.mark.parametrize("platform", ["sm100", "sm103"])
+def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
+    """Four K64s or K96+K96+K64 cover one E2M1 tile. Only the tensor time changes."""
+    from kernel_compile import _device, compiling_for
+
+    from dew.nn.kernels.templates import cost, emission
+
+    with compiling_for(platform, _device(platform)):
+        rates = cost.rates(generation.gpu_target(), device=False)
+        assert rates.tensor is not None
+        for choice in ("nvfp4", "mxfp8"):
+            run, args = _block_scaled(choice, (2,))
+            launches = emission.launched_kernels(jax.make_jaxpr(run)(*args).jaxpr)
+            assert launches
+            [(eqn, launch)] = launches
+            flops = 2 * 256 * 2048 * 768
+            assert eqn.params["cost_estimate"].flops == flops
+            if choice == "mxfp8":
+                assert launch.work.fp8_flops == flops
+            else:
+                wide = 3 * flops / 4 if platform == "sm103" else 0
+                assert launch.work.nvfp4_flops == flops - wide
+                assert launch.work.nvfp4_k96_flops == wide
+                expected = rates.tensor * (16 / 3 if wide else 4)
+                assert cost.units(launch.work, rates)[0].tensor == pytest.approx(flops / expected)
+                assert pricing._tensor_rate(rates, jnp.float4_e2m1fn, 256) == pytest.approx(expected)
+                assert pricing._tensor_rate(rates, jnp.float4_e2m1fn, 128) == pytest.approx(rates.tensor * 4)
 
 
 def test_each_triton_call_needs_a_launch_of_its_own():
