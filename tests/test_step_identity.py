@@ -935,7 +935,9 @@ def test_a_step_made_inside_a_function_resumes_exactly_only_with_its_closure(mad
         from jax.experimental import pjit
 
         # pjit still reads the ambient resource environment, even with the same defaults as jit.
-        for policy in (pjit.pjit(_bumped), jax.jit(_bumped, inline=True)):
+        with pytest.warns(DeprecationWarning):
+            partitioned = pjit.pjit(_bumped)
+        for policy in (partitioned, jax.jit(_bumped, inline=True)):
             monkeypatch.setattr(sys.modules[__name__], "BUMPED", policy)
             with pytest.raises(ValueError):
                 resumed_changes(reader(same), state)
