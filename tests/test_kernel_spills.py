@@ -731,9 +731,8 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
     """A program of one Pallas-Triton launch, no Mosaic GPU kernel in it, compiled for a compile-only H100:
     its launch's spill (a row softmax of a 64 x 512 block at one warp, 1024 values a thread) is read from its
     binary and recorded as any template launch's is (`report.misses`), whatever kernels share its program
-    (row 3960: the compile read binaries only beside a Mosaic kernel). The 9B's residual stream's norm, 4096
-    wide, and its reverse, at the configs their derivations take, spill nothing a compile refuses (row
-    16057: its reverse's four warps spilled, stepped past on every program)."""
+    (row 3960: the compile read binaries only beside a Mosaic kernel). The 9B's stream norm, 4096 wide, and
+    its reverse at their derived configs spill nothing (row 16057: its reverse's four warps spilled)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.norms import stream_rms_normalized
@@ -1047,7 +1046,6 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
         assert len(traced) == 1 and not any(miss.stepped for miss in misses) and not untaken, (
             traced, misses, untaken)
     elif isinstance(launch, Unread):
-        # The first program relowered past the refusal it does not take; the second, keeping it, traced once.
         assert first > 1 and len(traced) == first + 1 and len(untaken) == 1, (traced, first, untaken)
         assert not any(miss.stepped for miss in misses), misses
     else:

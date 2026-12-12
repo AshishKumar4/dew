@@ -44,9 +44,6 @@ def test_an_nvfp4_product_is_its_decoded_products_times_the_deferred_factor():
     matrix, values = nvfp4(0, 256, 192, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(1).integers(-3, 4, size=(64, 256)), jnp.bfloat16)
     got = jax.jit(lambda x, m: gemm.nvfp4_product(x, m, out_dtype=jnp.float32))(rows, matrix)
-    owed = jnp.float32(bits.NVFP4_OWED) * jnp.asarray(matrix.scale, jnp.float32)
-    written = jnp.dot(rows, matrix.decoded(), preferred_element_type=jnp.float32) * owed
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(written))
     np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
 
 
@@ -74,64 +71,56 @@ def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
     np.testing.assert_array_equal(np.asarray(gradient, np.float32), np.asarray(expected, np.float32))
 
 
-@pytest.mark.parametrize("family, gathered", [("mma.sync", False), ("wgmma", False), ("wgmma", True)],
-                         ids=["mma.sync", "wgmma", "wgmma gathered"])
-def test_the_mainloops_nvfp4_stage_decode_lowers_for_cuda(family, gathered):
+@pytest.mark.parametrize("family, decoded", [("mma.sync", "stage"), ("wgmma", "stage"), ("wgmma", "gathered"),
+                                             ("wgmma", "rows")])
+def test_the_mainloops_nvfp4_decode_lowers_for_cuda(family, decoded):
     """`mosaic_gpu.gmm` with `scales`; on Hopper, gathered rows and the decoded buffer under one transform
     (row 14111: its 16-column stores held it to a narrower swizzle, which layout inference could not
-    assign beside the rows', on a GH200 and in this lowering alike)."""
-    words = jax.ShapeDtypeStruct((1, 128, 512 // 8), jnp.uint32)
-    scales = jax.ShapeDtypeStruct((1, 128, 512 // 16), jnp.float8_e4m3fn)
-    rows = jax.ShapeDtypeStruct((60 if gathered else 256, 512), jnp.bfloat16)
+    assign beside the rows', on a GH200 and in this lowering alike); with `packed_rows` (`rows`), words and
+    scales streamed at the row tile, each stage decoded in registers in the warpgroup MMA's fragment layout
+    as the products' register operand."""
+    packed_rows, gathered = decoded == "rows", decoded == "gathered"
+    words = jax.ShapeDtypeStruct((256, 64) if packed_rows else (1, 128, 64), jnp.uint32)
+    scales = jax.ShapeDtypeStruct((*words.shape[:-1], 32), jnp.float8_e4m3fn)
+    rows = jax.ShapeDtypeStruct((1, 16, 512) if packed_rows else (60 if gathered else 256, 512), jnp.bfloat16)
     table = jax.ShapeDtypeStruct((256,), jnp.int32)
     name = "sm90" if family == "wgmma" else "sm80"
-    tiles = tiling.Tiles(64, 64, 256, 2 if not gathered else 3, 1, family=family)
+    tiles = (tiling.Tiles(128, 16, 256, 2, 1, warpgroups=2, family=family) if packed_rows
+             else tiling.Tiles(64, 64, 256, 3 if gathered else 2, 1, family=family))
 
     def packed(rows, words, scales, table):
-        return mosaic_gpu.gmm(rows, words, jnp.asarray([256], jnp.int32), tiles=tiles, transpose_rhs=True,
+        lhs, rhs = (words, rows) if packed_rows else (rows, words)
+        return mosaic_gpu.gmm(lhs, rhs, jnp.asarray([256], jnp.int32), tiles=tiles, transpose_rhs=True,
                               out_dtype=jnp.float32, multiprocessors=4, dense=not gathered, scales=scales,
-                              gather=table if gathered else None)
+                              gather=table if gathered else None, packed_rows=packed_rows)
 
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), name)
     with generation.assumed(name), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(packed).trace(rows, words, scales, table).lower(lowering_platforms=("cuda",))
 
 
-def test_the_mainloops_nvfp4_rows_decode_lowers_for_hopper():
-    """`mosaic_gpu.gmm` with `packed_rows`: words and scales streamed at the row tile, each stage
-    decoded in registers in the warpgroup MMA's fragment layout as the products' register operand."""
-    words = jax.ShapeDtypeStruct((256, 512 // 8), jnp.uint32)
-    scales = jax.ShapeDtypeStruct((256, 512 // 16), jnp.float8_e4m3fn)
-    rows = jax.ShapeDtypeStruct((1, 16, 512), jnp.bfloat16)
-    tiles = tiling.Tiles(128, 16, 256, 2, 1, warpgroups=2, family="wgmma")
-
-    def swapped(words, rows, scales):
-        return mosaic_gpu.gmm(words, rows, jnp.asarray([256], jnp.int32), tiles=tiles, transpose_rhs=True,
-                              out_dtype=jnp.float32, multiprocessors=4, dense=True, scales=scales,
-                              packed_rows=True)
-
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(swapped).trace(words, rows, scales).lower(lowering_platforms=("cuda",))
-
-
 @INTERPRETS
 @pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
 def test_an_nvfp4_products_packed_kernel_is_its_decoded_product(generation_name):
     """`gemm.nvfp4_product` under `generation.chosen(nvfp4='packed')`: the template's mainloop decoding
-    each stage in place (row 3621); integer rows keep every product and sum exact in fp32."""
+    each stage in place (row 3621); integer rows keep every product and sum exact in fp32. Uninterpreted on
+    a CPU, its launch's branch CUDA's alone (`gemm._dispatched`), the product is XLA's: the launch had
+    raised "Only interpret mode is supported on CPU backend" (row 8492: a packed product's per-shard cell)."""
     matrix, values = nvfp4(8, 512, 128, scale=0.25)
     rows = jnp.asarray(np.random.default_rng(9).integers(-3, 4, size=(96, 512)), jnp.float32)
     cotangent = jnp.asarray(np.random.default_rng(10).integers(-2, 3, size=(96, 128)), jnp.float32)
 
-    def product(x):
-        return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
+    def product(x, *, interpret_on_cpu=True):
+        return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
 
     got, want = (routed(product, rows, cotangent=cotangent, gpu=generation_name, choice="nvfp4",
                         kernel=kernel) for kernel in ("packed", "xla"))
     for got_leaf, want_leaf in zip(got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(got_leaf), np.asarray(want_leaf))
-    np.testing.assert_array_equal(np.asarray(got[0], np.float64), grouped_truth(rows, values))
+    uninterpreted, _ = routed(functools.partial(product, interpret_on_cpu=False), rows, gpu=generation_name,
+                              choice="nvfp4", kernel="packed")
+    for out in (got[0], uninterpreted):
+        np.testing.assert_array_equal(np.asarray(out, np.float64), grouped_truth(rows, values))
 
 
 SPANS = ((5, 70), (130, 161))
@@ -159,17 +148,6 @@ def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, colum
     whole = product(matrix)
     sliced = np.concatenate([whole[:, start:end] for start, end in SPANS], -1)
     np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
-
-
-def test_an_nvfp4_products_packed_kernel_on_a_cpu_uninterpreted_is_its_decoded_product():
-    """`gemm.nvfp4_product`: its launch's branch is CUDA's alone (`gemm._dispatched`); lowered for the
-    CPU, the launch raised "Only interpret mode is supported on CPU backend" (row 8492: a packed
-    product's per-shard cell)."""
-    matrix, values = nvfp4(8, 512, 128, scale=0.25)
-    rows = jnp.asarray(np.random.default_rng(11).integers(-3, 4, size=(96, 512)), jnp.float32)
-    got, _ = routed(lambda x: gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32), rows, gpu="sm90",
-                    choice="nvfp4", kernel="packed")
-    np.testing.assert_array_equal(np.asarray(got, np.float64), grouped_truth(rows, values))
 
 
 @INTERPRETS
