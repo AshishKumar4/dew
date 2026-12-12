@@ -150,19 +150,13 @@ def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
 
 
 def test_a_timed_step_takes_its_seconds_less_its_waits_and_other_work():
-    """A fit's timed step (`reading.Timing.drained`) between two drained steps: the wall seconds between them
-    less the seconds it waited on its batch and spent on other work, whatever the read's own pace, so a step
-    waiting on a slow read times as its own work; never below a microsecond."""
+    """Exclude input waits and other work between drained steps, with a one-microsecond floor."""
     from dew.training.reading import Timing
 
-    # Clocks in binary fractions of a second, each difference exact.
     timing = Timing(votes=10)
     timing.drained((128.0, 4.0, 2.0))
-    # 1/16 s between the steps, 3/64 of it waiting on the read: a 1/64 s step.
     timing.drained((128.0625, 4.046875, 2.0))
-    # 1/32 s, 3/128 waiting and 1/256 of other work (a log's): a 1/256 s step.
     timing.drained((128.09375, 4.0703125, 2.00390625))
-    # Waits the clocks read past the step's own seconds: the floor.
     timing.drained((128.125, 4.25, 2.00390625))
     assert timing.seconds == [0.015625, 0.00390625, 1e-6], timing.seconds
 
