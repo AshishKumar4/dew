@@ -680,14 +680,24 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     d_x = nvfp4_block_product(pulled, NvFp4Block.quantized(as_groups(w), w_scale), group_blocks,
                               out_dtype=x.dtype, interpret_on_cpu=interpret)
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-    # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale,
-    # the tensor scales applied: a 128-row group's blocks hold whole 16s.
-    rows = NvFp4Block.quantized(x, x_scale, transpose=True)
-    cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
-    # An FP4 backward's exact fp32 products: the decoded codes times their scales, held whole.
-    d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
-                 (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes, out_dtype=w.dtype,
-                 precision=EXACT_FLOAT32, interpret_on_cpu=interpret)
+    # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale: a
+    # 128-row group's blocks hold whole 16s.
+    if group_blocks.shape == (1,) and x.shape[1] % SCALE_DEPTH == 0:
+        # One group: the recipe's own NVFP4 product over the tokens, its tensor scales applied once after
+        # the sums as the forward's and the input gradient's are; the cotangent's rows past the group zeroed
+        # (whole scale blocks under its given tensor scale), the group's codes and scales the grouped path's.
+        kept = jnp.where((jnp.arange(cotangent.shape[0]) < sizes[0])[:, None], cotangent, 0)
+        tokens = NvFp4Block.quantized(kept[None], pulled.scale, transpose=True)
+        d_w = nvfp4_block_product(NvFp4Block.quantized(x, x_scale, transpose=True), tokens,
+                                  jnp.asarray([x.shape[1] // SCALE_DEPTH], jnp.int32), out_dtype=w.dtype,
+                                  interpret_on_cpu=interpret)[None]
+    else:
+        rows = NvFp4Block.quantized(x, x_scale, transpose=True)
+        cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
+        # Each group's exact fp32 products: the decoded codes times their tensor scales, held whole.
+        d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
+                     (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes,
+                     out_dtype=w.dtype, precision=EXACT_FLOAT32, interpret_on_cpu=interpret)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
