@@ -1781,9 +1781,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # measured peak over budget, try the unmeasured heads before the copy-only variant.
             dropped = dataclasses.replace(start, narrow=False)
             if dropped not in self.asked and any(self.gather(self.copies_short(named[0]))):
-                for rung in alternatives((False,)):
-                    if rung in self.asked:
-                        continue
+                for rung in (place for place in alternatives((False,)) if place not in self.asked):
                     split = ask(rung, "trying a smaller head before dropping copies: %s") or parted(rung)
                     if split is not None:
                         return split
