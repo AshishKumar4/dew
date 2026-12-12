@@ -463,8 +463,9 @@ def _sampled[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Ca
                            replicated, split, sampled=True)
     part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
     given = placed_shapes(batch, placement)
-    return functools.partial(lambda *arguments: watched.trace(*arguments).lower(lowering_platforms=platforms),
-                             *apart(candidate.prepared), given, part)
+    return functools.partial(
+        lambda *arguments: watched._targeted_trace(*arguments).lower(lowering_platforms=platforms),
+        *apart(candidate.prepared), given, part)
 
 
 def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: Candidate, placement,
@@ -481,7 +482,7 @@ def _committed[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], candidate: 
     loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
                     for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
     return functools.partial(
-        lambda *arguments: committing.trace(*arguments).lower(lowering_platforms=platforms),
+        lambda *arguments: committing._targeted_trace(*arguments).lower(lowering_platforms=platforms),
         *apart(candidate.prepared), loss, finite)
 
 
@@ -561,7 +562,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     programs: list[jcore.Jaxpr] = []
 
     def kept_trace(*arguments):
-        made = jitted.trace(*arguments)
+        made = jitted._targeted_trace(*arguments)
         programs[:] = [made.jaxpr.jaxpr.replace()]
         return made
 
