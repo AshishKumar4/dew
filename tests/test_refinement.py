@@ -375,7 +375,7 @@ def test_pieces_reaching_a_numbered_pack_out_of_order_keep_their_documents_ids()
     the order they come in; a document stamped with none is refused, naming the step that stamps them."""
     import grain.python as pygrain
 
-    from dew.data.packing import numbered, packed_documents
+    from dew.data.packing import numbering, packed_documents
     from dew.data.pipeline import DOCUMENT_ID, Pack
 
     def piece(value: int, ident: int) -> dict:
@@ -383,8 +383,10 @@ def test_pieces_reaching_a_numbered_pack_out_of_order_keep_their_documents_ids()
 
     stage = Pack(8, policy="first-fit", bins=1, numbered=True, fields=("text",))
     interleaved = [piece(1, 70), piece(2, 90), piece(1, 70)]
-    laid, stage, named = numbered(pygrain.MapDataset.source(interleaved).to_iter_dataset(), stage)
-    rows = named and [named(window) for window in packed_documents(laid, stage)]
+    stage, identify, named = numbering(stage)
+    assert identify is not None and named is not None
+    laid = pygrain.MapDataset.source(interleaved).map(identify).to_iter_dataset()
+    rows = [named(window) for window in packed_documents(laid, stage)]
     found: dict[int, set[int]] = {}
     for row in rows:
         for slot, (high, low) in enumerate(np.asarray(row[DOCUMENTS_FIELD])):
@@ -394,7 +396,7 @@ def test_pieces_reaching_a_numbered_pack_out_of_order_keep_their_documents_ids()
     assert found == {1: {70}, 2: {90}}, found
     bare = pygrain.MapDataset.source([{"text": np.ones(3, np.int32)}]).to_iter_dataset()
     with pytest.raises(ValueError):
-        list(numbered(bare, stage)[0])
+        list(bare.map(identify))
 
 
 def test_a_mixtures_raw_records_pass_its_namespacing_unchanged():
@@ -689,4 +691,3 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     assert term.mass == len(asks) and ratio(label).mass == term.mass
     with pytest.raises(ValueError):
         decision_objective(RefinementLoss(1), siblings=True)
-

@@ -162,8 +162,7 @@ def test_unused_chain_cancellation_does_not_open_its_grain_reader(host, operatio
     chain = (from_grain(source, "unused").repeat(1).batch(jax.device_count())
              .grain(source.observe, identity="observed-reader"))
     data = compile(chain.map(dict) if host else chain, read="streamed", loading=READ)
-    reader = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as reader:
         assert source.opened == []
         if operation == "request_stop":
             reader.request_stop()
@@ -171,8 +170,6 @@ def test_unused_chain_cancellation_does_not_open_its_grain_reader(host, operatio
             with DevicePrefetchIterator(reader, MeshSpec().build()):
                 pass
         assert source.opened == source.reads == source.states == source.closed == []
-    finally:
-        reader.close()
 
 
 def test_chain_cancellation_during_opening_keeps_one_reader_on_the_worker():
@@ -257,11 +254,8 @@ def test_chain_statistics_count_the_records_every_worker_read():
     chain = Pipeline(Memory(rows, shard_rows=4), name="rows").repeat(1).filter_map(reject_thirds).batch(2)
     data = compile(chain, read="streamed", loading=Loading(workers=2, threads=1, read_buffer=1,
                                                            worker_buffer=1))
-    reader = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as reader:
         read = [int(value) for batch in reader for value in np.asarray(batch["i"])]
-    finally:
-        reader.close()
     assert sorted(read) == [index for index in range(24) if index % 3]
     published = data.statistics()
     assert published["data/rows/rows"] == len(read)
@@ -298,8 +292,7 @@ def test_chain_statistics_follow_each_corpus_through_direct_reads_and_resume():
     chain = mix([from_grain(source, name).filter_map(reject_thirds)
                  for source, name in zip(sources, ("a", "b"), strict=True)]).batch(4)
     data = compile(chain, read="streamed", loading=READ)
-    first = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as first:
         next(first)
         before = data.statistics()
         saved = first.get_state()
@@ -309,16 +302,11 @@ def test_chain_statistics_follow_each_corpus_through_direct_reads_and_resume():
             return counts[f"data/rows/{name}"] + counts.get(f"data/rejected/{name}/third", 0)
 
         assert all(read(after, name) > read(before, name) for name in ("a", "b"))
-    finally:
-        first.close()
     resumed = compile(chain, read="streamed", loading=READ)
-    reader = resumed.train(DataPartition())
-    try:
+    with contextlib.closing(resumed.train(DataPartition())) as reader:
         reader.set_state(saved)
         np.testing.assert_array_equal(next(reader)["i"], expected)
         assert resumed.statistics() == after
-    finally:
-        reader.close()
 
 
 def test_a_field_no_compiled_step_reads_stays_on_the_host():
@@ -1038,8 +1026,7 @@ def test_a_live_mix_rolled_back_to_where_it_opened_no_corpus_counts_none():
     from dew.data.compile import _diagnostic
     from dew.data.mixing import data_metrics, state_counts
 
-    reader = _diagnostic(mix([counted_source("a"), counted_source("b")]).repeat())
-    try:
+    with contextlib.closing(_diagnostic(mix([counted_source("a"), counted_source("b")]).repeat())) as reader:
         start = reader.get_state()
         for _ in range(6):
             next(reader)
@@ -1049,5 +1036,3 @@ def test_a_live_mix_rolled_back_to_where_it_opened_no_corpus_counts_none():
         kinds = ("data/rows/", "data/rejected/")
         counted = [value for name, value in rolled.items() if name.startswith(kinds)]
         assert all(value == 0 for value in counted)
-    finally:
-        reader.close()

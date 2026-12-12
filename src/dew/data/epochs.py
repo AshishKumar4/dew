@@ -51,32 +51,31 @@ def epoch_records(train: Pipeline, build: _Build) -> int | None:
     # count the read alone resolves (`_Build.tuned`).
     build = dataclasses.replace(build, loading=dataclasses.replace(build.loading, workers=0))
 
-    def passed(pipeline: Pipeline, build: _Build) -> int | None:
-        """The records `pipeline` reads up to its first repeat, as the lowering builds them."""
-        once = pipeline.stages[:_until(pipeline.stages, (Repeat,))]
-        return held_records(dataclasses.replace(pipeline, stages=once), build)
-
+    def prefix(pipeline: Pipeline, owner: _Build, at: int) -> int | None:
+        return held_records(dataclasses.replace(pipeline, stages=pipeline.stages[:at]), owner)
 
     def viewed(pipeline: Pipeline) -> int | None:
-        """Where the first repeat after the last slice or limit of `pipeline` reads the view they
-        bound, past its stages where none follows; None where nothing bounds it."""
-        stages = pipeline.stages
-        bounds = [at for at, stage in enumerate(stages) if ends(stage)]
-        if not bounds:
-            return None
-        return next((at for at, stage in enumerate(stages) if at > bounds[-1] and isinstance(stage, Repeat)),
-                    len(stages))
+        # A repeat after the last bound cycles the bounded rows, not the underlying corpus.
+        cut = None
+        for i, stage in enumerate(pipeline.stages):
+            if ends(stage):
+                cut = len(pipeline.stages)
+            elif isinstance(stage, Repeat) and cut == len(pipeline.stages):
+                cut = i
+        return cut
 
     def covering(pipeline: Pipeline, build: _Build) -> int | None:
         """The records of `pipeline` in which every part it mixes, read on past its end, comes round
         once (`covered`); a corpus's pass."""
         source = pipeline.source
         if not isinstance(source, Mixture):
-            return passed(pipeline, build)
-        sizes = [covered(child, build.child(index)) for index, child in enumerate(source.pipelines)]
-        known = [size for size in sizes if size is not None]
-        if len(known) != len(sizes):
-            return None
+            return prefix(pipeline, build, _until(pipeline.stages, (Repeat,)))
+        known = []
+        for index, child in enumerate(source.pipelines):
+            size = covered(child, build.child(index))
+            if size is None:
+                return None
+            known.append(size)
         return Proportions.of(build.lowering.draws, source.seed).covering(known)
 
     def covered(pipeline: Pipeline, build: _Build) -> int | None:
@@ -86,7 +85,7 @@ def epoch_records(train: Pipeline, build: _Build) -> int | None:
         at = viewed(pipeline)
         if at is None:
             return covering(pipeline, build)
-        return held_records(dataclasses.replace(pipeline, stages=pipeline.stages[:at]), build)
+        return prefix(pipeline, build, at)
 
     repeated, batched = _until(train.stages, (Repeat,)), _until(train.stages, (BatchStage, TokenBudget))
     order = dataclasses.replace(train, stages=train.stages[:batched])
@@ -101,9 +100,9 @@ def epoch_records(train: Pipeline, build: _Build) -> int | None:
         at = viewed(order)
         whole = at == len(order.stages) and not rooted
         count = (covering(train, build) if at is None or whole
-                 else held_records(dataclasses.replace(order, stages=order.stages[:at]), build))
+                 else prefix(order, build, at))
     else:
-        count = passed(train, build)
+        count = prefix(train, build, repeated)
     if count is None or rooted or unending or (not onward and repeated >= batched):
         return count
     # An order that ends holds no more than it reads before its batch, whatever bounds it after its repeat.

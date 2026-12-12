@@ -104,7 +104,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import Places, Skipping, place_of
-from dew.data.passes import Passes
+from dew.data.passes import Passes, barren_bound, varies
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -121,7 +121,6 @@ from dew.data.pipeline import (
     CachedOutputs,
     Combined,
     Concatenated,
-    Configured,
     Documents,
     Expansion,
     Filter,
@@ -143,7 +142,6 @@ from dew.data.pipeline import (
     Shuffle,
     Slice,
     Stage,
-    TokenBudget,
     TokenSplit,
     Windows,
     Workers,
@@ -608,20 +606,10 @@ class _PerInput:
     process by the row's place among the rows handed on, Grain's draw (`_handoff`). A marker of an input
     dropped before the run goes on as it is."""
 
-    stages: tuple[RecordStage, ...]
-    unplaced: bool = False
+    rows: _Rows
 
     def __call__(self, element: Record) -> Record | _Spread:
-        if isinstance(element, Rejected):
-            return element
-        position = _position(element)
-        held: tuple[Record, ...] = (element if position is None else _unplaced(element),)
-        for stage in self.stages:
-            made = functools.partial(_outputs, stage, position, rng=None)
-            held = tuple(output for given in held for output in consumed_by(given, made))
-        if position is not None and not self.unplaced:
-            held = tuple(_placed(output, position) for output in held)
-        return _Spread(held)
+        return element if isinstance(element, Rejected) else _Spread(self.rows.flat_map(element))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -761,11 +749,14 @@ class _GroupedRows(_WrappingDataset):
     def record(self, index: int) -> Batch:
         group = index // self._size
         with self._lock:
-            owner = group not in self._made
-            made = self._made.setdefault(group, concurrent.futures.Future())
-            self._made.move_to_end(group)
-            while len(self._made) > self._held:
-                self._made.popitem(last=False)
+            made = self._made.get(group)
+            owner = made is None
+            if made is None:
+                self._made[group] = made = concurrent.futures.Future()
+                if len(self._made) > self._held:
+                    self._made.popitem(last=False)
+            else:
+                self._made.move_to_end(group)
         if owner:
             try:
                 first = group * self._size
@@ -774,7 +765,8 @@ class _GroupedRows(_WrappingDataset):
             except BaseException as error:
                 made.set_exception(error)
                 with self._lock:
-                    self._made.pop(group, None)
+                    if self._made.get(group) is made:
+                        del self._made[group]
                 raise
         return record(made.result()[index % self._size], "batched row")
 
@@ -927,13 +919,15 @@ class _Ruled(pygrain.IterDataset):
 
     def __iter__(self) -> pygrain.DatasetIterator:
         # Imported where a pack or windows lower, so a chain that packs nothing imports no packer.
-        from dew.data.packing import numbered, packed_documents
+        from dew.data.packing import numbering, packed_documents
         from dew.data.steps.windows import CausalWindows
 
         seen = LayoutRule()
         documents, stage = self._documents.map(seen), self._stage
         # A numbered pack's documents lay their ids beside their tokens (`numbered`).
-        documents, stage, named = numbered(documents, stage)
+        stage, identify, named = numbering(stage)
+        if identify is not None:
+            documents = documents.map(identify)
         held = Documents() if self._consumed and (self._members or self._drawn) else None
         if self._consumed:
             documents = documents.map(_ConsumedAt(stage.fields[0], held))
@@ -986,15 +980,11 @@ class _RuledIterator(pygrain.DatasetIterator):
         window = counted_window(next(self._windows), self._seen.rule, self._field)
         if self._named is not None:
             window = self._named(window)
-        if not self._consumed:
-            return window
-        # The window consumes the source examples its documents' last tokens hold.
-        counted = {**window, **{name: int(np.sum(window[name])) for name in ACCOUNTS}}
         if self._documents is None:
-            return counted
+            return window
         # A mixture's: the examples by member the documents that end in it complete, and its member where its
         # documents are all one member's.
-        ids = np.asarray(counted.pop(DOCUMENT))
+        ids = np.asarray(window[DOCUMENT])
         held = self._documents.held
         present, ends = np.unique(np.abs(ids[ids != 0])).tolist(), np.unique(-ids[ids < 0]).tolist()
         owners = {held[document][0] for document in present if document in held}
@@ -1002,8 +992,13 @@ class _RuledIterator(pygrain.DatasetIterator):
         owner = owners.pop() if len(owners) == 1 else None
         # The draws of the documents that end in it (`DRAWN`), where the run draws any.
         drawn = {DRAWN: tuple(draw for _, _, draws in ended for draw in draws)} if self._drawn else {}
-        return {**counted, MEMBERS: joined(*(members for _, members, _ in ended)), **drawn,
-                **({} if owner is None else {MEMBER: owner})}
+        counted = dict(window)
+        del counted[DOCUMENT]
+        counted[MEMBERS] = joined(*(members for _, members, _ in ended))
+        if owner is not None:
+            counted[MEMBER] = owner
+        counted.update(drawn)
+        return counted
 
     def get_state(self) -> Mapping[str, object]:
         # A mixture's documents' next id: a packer restored lays the documents it reads again anew.
@@ -1039,7 +1034,7 @@ def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, re
     each pass afresh (`reseed`) as Grain's does, unless it stands for a repeat of a stream, whose
     passes replay the first. An endless repeat of a pass that holds nothing is refused, as it
     would read nothing forever: an indexed pass by its length, a stream's when a pass ends without
-    a row and nothing before the repeat drops one, or none before it varies (`certain`, `_varies`: its
+    a row and nothing before the repeat drops one, or none before it varies (`certain`: its
     passes replay the first, its shuffles and its share's cut alike): a share whose records a filter or
     a rejecting step keeps none of, which read on forever. A pass a step emptied that may yield rows next
     time (a fetch that failed for now, a draw, `varying` naming those steps) is read on, saying so at each
@@ -1054,72 +1049,6 @@ def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, re
     parent = _as_iter(rows, loading)
     passes = Passes(parent, name, endless=epochs is None, certain=certain, barren=barren, varying=varying)
     return gx.RepeatIterDataset(passes, epochs)
-
-
-def _varies(stage: Stage) -> bool:
-    """Whether `stage` may hold other records, or other rows of a record, on a later pass of the same
-    input: one that draws, a native Grain step, which states nothing, or one that reads what may change
-    (`_volatile`: a fetch whose failure is transient)."""
-    match stage:
-        case RandomMap() | Native() | Configured(random=True):
-            return True
-        case _:
-            return _volatile(stage)
-
-
-def _varying(stages: Sequence[Stage]) -> tuple[str, ...]:
-    """The steps of `stages` that may hold other records on a later pass (`_same_each_pass`): those that
-    vary (`_varies`) and reseeded shuffles."""
-    return tuple(_identity(stage).name for stage in stages if _varies(stage) or isinstance(stage, Shuffle))
-
-
-def _same_each_pass(stages: Sequence[Stage], shares: int) -> bool:
-    """Whether every pass of an endless repeat after `stages` holds the same records for each of `shares`
-    shares, derived stage by stage from its input's: none that varies (`_varies`); a shuffle reseeded each
-    pass keeps its input's records in another order, so a step after it that keeps records by their place
-    (a limit, a slice, a layout, a batch) holds others, as does the cut of several shares
-    (`index::count`). So a pass that keeps no row keeps none on any (`PassesIterator`, `Accepted`)."""
-    ordered = True
-    for stage in stages:
-        if _varies(stage):
-            return False
-        match stage:
-            case Shuffle():
-                ordered = False
-            case Limit() | Slice() | Pack() | Windows() | BatchStage() | TokenBudget() if not ordered:
-                return False
-    return ordered or shares == 1
-
-
-_UNCHANGING_BEFORE = (Shuffle, Slice, Limit, Map, MapWithIndex, Filter, Prefetch, Workers, Artifact)
-"""Steps before an endless indexed repeat that make each pass the same records, in another order:
-views of the inputs, a cache, and steps of a record alone that draw nothing. Grain's indexed repeat
-draws a random step's values afresh each pass (`_repeated`), so a `RandomMap` there is none."""
-
-_UNCHANGING_AFTER = (Map, Filter, Prefetch)
-"""Steps after an endless indexed repeat, before a filter, that keep its order a pass at a time:
-each record's own, drawing nothing. A shuffle there reads across passes, a slice or take keeps a
-stride of them, an expansion counts its records' pieces, a random step draws by place."""
-
-
-def _barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: int,
-                  shares: int) -> Streak | None:
-    """The run of rejections in a row of the records the steps before `ran` read in order that spans two
-    whole passes of the endless repeat of indexed rows written at `passes[0]`, each of `passes[1]` rows
-    (`Streak`, `Accepted`), where the steps before the repeat are among `_UNCHANGING_BEFORE` and those
-    after it among `_UNCHANGING_AFTER`, none reading what may change (`_volatile`); None elsewhere. It is
-    certain to go on forever where every pass holds the same records for each of `shares`
-    (`_same_each_pass`); else the steps that may hold others on a later pass are named (`varying`)."""
-    if passes is None:
-        return None
-    at, rows = passes
-    before = all(isinstance(stage, _UNCHANGING_BEFORE) for stage in stages[:at])
-    after = all(isinstance(stage, _UNCHANGING_AFTER) and not _volatile(stage)
-                for stage in stages[at + 1 : ran])
-    if not (before and after and rows):
-        return None
-    varying = () if _same_each_pass(stages[:at], shares) else _varying(stages[:at])
-    return Streak(rows, varying)
 
 
 class _ElasticBatches(pygrain.IterDataset):
@@ -1461,19 +1390,20 @@ class _Build:
         key = (self.seed, *self.corpus, drawn, *share)
         return int(np.random.SeedSequence(key).generate_state(1, np.uint32)[0])
 
-    def members(self, pipeline: Pipeline, partition: DataPartition, positioned: bool
-                ) -> tuple[list[_Build], list[Rows]]:
+    def members(self, pipeline: Pipeline, partition: DataPartition, positioned: bool, *,
+                token_bounds: bool = False) -> Iterator[tuple[_Build, Rows, Streak | None]]:
         """The build and the rows of each chain `pipeline` mixes or joins, each by its own analysis
         (`child`). They share its read budget, each reading with its share of the threads and the
         read-ahead: a mix of hundreds of corpora holds what a read of one does, and a corpus whose share
         is no thread reads on the thread that draws from it."""
         nested = children(pipeline)
         builds = self.member_builds(_capacities(self.whole_files(pipeline), partition))
-        builds = [dataclasses.replace(build, loading=dataclasses.replace(
-            build.loading, threads=build.loading.threads // len(nested),
-            read_buffer=build.loading.read_buffer // len(nested))) for build in builds]
-        return builds, [namespaced(build.records(child, partition, carry=positioned), build.corpus)
-                        for build, child in zip(builds, nested, strict=True)]
+        for build, child in zip(builds, nested, strict=True):
+            loading = dataclasses.replace(build.loading, threads=build.loading.threads // len(nested),
+                                          read_buffer=build.loading.read_buffer // len(nested))
+            build = dataclasses.replace(build, loading=loading)
+            rows, streak = build._records(child, partition, carry=positioned, token_bound=token_bounds)
+            yield build, namespaced(rows, build.corpus), streak
 
     def concatenated(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> Rows:
         """The rows of the chains `pipeline` joins (`Concatenated`), one member after another: each as its
@@ -1482,12 +1412,12 @@ class _Build:
         stream (`dew.data.shards._Sequential`, whose position is the member it reads and that member's).
         The join is the read's root: a training read cut per share repeats it unless the pipeline does,
         as it repeats a store's share (`shared`)."""
-        builds, parents = self.members(pipeline, partition, positioned)
-        indexed = [parent for parent in parents if isinstance(parent, pygrain.MapDataset)]
-        if len(indexed) == len(parents):
+        members = list(self.members(pipeline, partition, positioned))
+        indexed = [parent for _, parent, _ in members if isinstance(parent, pygrain.MapDataset)]
+        if len(indexed) == len(members):
             rows: Rows = pygrain.MapDataset.concatenate(indexed)
         else:
-            streams = [_as_iter(parent, build.loading) for parent, build in zip(parents, builds, strict=True)]
+            streams = [_as_iter(parent, build.loading) for build, parent, _ in members]
             rows = _Sequential(pygrain.MapDataset.range(len(streams)), streams.__getitem__, self.loading)
         if self.training and not self.global_order and not self.lowering.repeated:
             rows = _repeated(rows, None, _name(pipeline), self.loading)
@@ -1499,23 +1429,28 @@ class _Build:
             return self.concatenated(pipeline, partition, positioned)
         if not isinstance(source, Mixture):
             raise ValueError("phases need the global phased lowering")
-        builds, parents = self.members(pipeline, partition, positioned)
+        stated = self.lowering.order.get("shares") == STATED_SHARES
+        deficit = source.tokens is not None and not stated
+        members = list(self.members(pipeline, partition, positioned, token_bounds=deficit))
         # A run bounded in examples counts each member's where its rows are delivered: each row says the
         # member it was drawn from (`MEMBER`, `counted_members`).
         keys = self.keys
         tagged = bool(self.counted_members(pipeline))
         # A mix whose members later phases read on draws each by its own read, whose positions it saves by
         # key and whose draws it stamps (`Stamping`).
-        if not self.stamped and all(isinstance(parent, pygrain.MapDataset) for parent in parents):
-            mapped = [parent.map(functools.partial(member_record, member=key)) if tagged else parent
-                      for key, parent in zip(keys, parents, strict=True)
-                      if isinstance(parent, pygrain.MapDataset)]
-            return mixed_indexed(mapped, self.lowering.draws, source.seed)
-        # Each member's position under its key (`Plan.check`); its targets weighed as accepted (row 10784).
-        stated = self.lowering.order.get("shares") == STATED_SHARES
+        if not self.stamped and not deficit:
+            indexed = [parent for _, parent, _ in members if isinstance(parent, pygrain.MapDataset)]
+            if len(indexed) == len(members):
+                if not self.training and any(not len(parent) for parent in indexed):
+                    return pygrain.MapDataset.source(())
+                if tagged:
+                    indexed = [parent.map(functools.partial(member_record, member=key))
+                               for key, parent in zip(keys, indexed, strict=True)]
+                return mixed_indexed(indexed, self.lowering.draws, source.seed)
+        # Each member's position under its key; its targets weighed as accepted.
         weighed: _Counter = {"tokens": source.tokens} if source.tokens is not None and stated else {}
         streams = [build.accepted(_as_iter(parent, build.loading), _name(child), _label(child), **weighed)
-                   for parent, build, child in zip(parents, builds, source.pipelines, strict=True)]
+                   for (build, parent, _), child in zip(members, source.pipelines, strict=True)]
         if tagged:
             streams = [stream.map(functools.partial(member_record, member=key))
                        for key, stream in zip(keys, streams, strict=True)]
@@ -1527,6 +1462,7 @@ class _Build:
                 tokens=source.tokens,
                 names=[_name(child) for child in source.pipelines],
                 labels=[_label(child) for child in source.pipelines],
+                streaks=[streak for _, _, streak in members],
                 stamped=self.stamped,
             )
         # An unseeded mix's end is its members' share-spans, which its indexed read ends at:
@@ -1536,6 +1472,8 @@ class _Build:
                    if source.seed is None and partition.count == 1 else [None])
         known = [length for length in lengths if length is not None]
         weights = self.lowering.draws
+        if not self.training and 0 in known:
+            return pygrain.MapDataset.source(())
         end = len(ProportionalSelection(known, weights)) if len(known) == len(lengths) else None
         # A token mix whose members state their counts weighs each by them (`STATED_SHARES`), as its indexed
         # read does (`mixed_indexed`); a record mix by its weights: the draws its workers are shared by
@@ -1780,6 +1718,10 @@ class _Build:
         """The rows before the batch. A global order comes back indexed,
         whole, for `batches` to cut into shares; a per-share order comes back
         as this share's stream of accepted rows."""
+        return self._records(pipeline, partition, carry=carry, token_bound=False)[0]
+
+    def _records(self, pipeline: Pipeline, partition: DataPartition, *, carry: bool, token_bound: bool
+                 ) -> tuple[Rows, Streak | None]:
         pipeline = _for_read(pipeline, self.read)
         source = pipeline.source
         last, layout, root_last = position_span(pipeline.stages, carry,
@@ -1802,7 +1744,7 @@ class _Build:
             if not quota:
                 # Nothing to read, counted as the share's rows are, so every share's position is alike.
                 empty = pygrain.MapDataset.source(()).to_iter_dataset()
-                return self.delivered(empty, pipeline, counting=False, examples=False)
+                return self.delivered(empty, pipeline, counting=False, examples=False), None
         # A cache read as a stream of each input's outputs marks what it drops from the start, as do
         # the steps a streamed read runs inside each shard.
         marked = self.lowering.cache is not None and (self.read == "streamed" or not self.lowering.one_to_one)
@@ -1888,7 +1830,8 @@ class _Build:
         if carried == len(pipeline.stages) and pool is not None:
             rows = self.handed_on(rows, pipeline, partition, pool, carried, spread,
                                   streak=self.barren_bound(pipeline, passes, carried, partition))
-        return self.delivered(rows, pipeline, counting=counting, examples=examples)
+        streak = self.token_streak(pipeline, partition, passes) if token_bound else None
+        return self.delivered(rows, pipeline, counting=counting, examples=examples), streak
 
     def skipping(self, rows: pygrain.MapDataset, pipeline: Pipeline, at: int) -> pygrain.MapDataset:
         """`rows` at `pipeline`'s stage `at`, past the places of its corpus the run trained already where the
@@ -1924,7 +1867,7 @@ class _Build:
         run = tuple(stage for stage in pipeline.stages[at:carried] if record_stage_of(stage))
         assert len(run) == carried - at, "a spread runs record steps alone"
         assert isinstance(rows, pygrain.MapDataset), "a spread read's rows are indexed to its expansion"
-        spread = rows.map(_PerInput(run, unplaced=at <= last < carried))
+        spread = rows.map(_PerInput(_Rows(run, unplaced=at <= last < carried)))
         return spread, (at, counted and not counting), examples, counting, carried
 
     def handed_on(self, rows: Rows, pipeline: Pipeline, partition: DataPartition, pool: Workers, carried: int,
@@ -1989,10 +1932,25 @@ class _Build:
         before any stage, so its passes hold its own records whatever a shuffle draws."""
         return partition.count if self.global_order else 1
 
+    def token_streak(self, pipeline: Pipeline, partition: DataPartition, passes: tuple[int, int] | None
+                     ) -> Streak | None:
+        """An endless member's complete local pass, as seen by the token filter after its last stage."""
+        if (passes is None and self.training and self.read != "streamed" and not self.global_order
+                and not self.lowering.repeated and not isinstance(pipeline.source, Combined)):
+            raw = base.asked(pipeline.source, ("rows",)).get("rows")
+            if isinstance(raw, int):
+                passes = -1, len(range(raw)[partition.cut()])
+        streak = self.barren_bound(pipeline, passes, len(pipeline.stages), partition)
+        pool = self.owning(pipeline).pool
+        if streak is not None and pool is not None and not self.in_order:
+            size = partition.rows(self.grouped or self.batch)
+            streak = streak.reordered(pool.count, size)
+        return streak
+
     def barren_bound(self, pipeline: Pipeline, passes: tuple[int, int] | None, ran: int,
                      partition: DataPartition) -> Streak | None:
-        """`_barren_bound` of `pipeline`'s stages for `partition`'s share (`cut_after`)."""
-        return _barren_bound(pipeline.stages, passes, ran, self.cut_after(partition))
+        """The rejection bound for this stage and the share its root deals."""
+        return barren_bound(pipeline.stages, passes, ran, self.cut_after(partition))
 
     def stage(self, rows: Rows, stage: Stage, pipeline: Pipeline, partition: DataPartition, at: int) -> Rows:
         """`rows` through `stage`, written at `at` in `pipeline`, a shuffle as this build orders it
@@ -2006,9 +1964,9 @@ class _Build:
             return self.block_shuffle(rows, stage, blocks, pipeline, partition)
         if isinstance(stage, Repeat):
             # A stream's passes replay its first (`PassesIterator`), its shuffles and its share's cut alike:
-            # only a step that varies (`_varies`) may make another row on a later pass.
+            # only a step that varies may make another row on a later pass.
             before = pipeline.stages[:at]
-            moving = tuple(_identity(written).name for written in before if _varies(written))
+            moving = tuple(_identity(written).name for written in before if varies(written))
             certain = not any(_drops(written) for written in before) or not moving
             varying = () if certain else moving
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
@@ -2139,7 +2097,7 @@ class _Build:
         """`rows`, read by this corpus's loading workers (`pool`), each handing on every row with
         a marker in place of each record its steps dropped, which the reading process drops here,
         before the stage at `at` (`_counts_rows`), counting each by its reason, and refusing a run of
-        rejections of inputs read in order two passes long (`_barren_bound`, `Streak`) as certain to go on
+        rejections of inputs read in order two passes long (`Streak`) as certain to go on
         forever."""
         # A worker hands on its rows and markers a share's batch count at a time, the fields that
         # stack stacked as a batch's are, as many groups in flight as it had batches; an elastic read's
@@ -2164,7 +2122,7 @@ class _Build:
                 # Each of Grain's W workers reads every W-th input a group at a time, and the reading
                 # process takes their groups in turn, so each round of W groups holds W consecutive
                 # groups' inputs in another order: a run of rejections spans two rounds more.
-                streak = dataclasses.replace(streak, slack=streak.slack + 2 * pool.count * size)
+                streak = streak.reordered(pool.count, size)
         flat = gx.FlatMapIterDataset(_as_iter(handed, self.loading), _Ungrouped(size))
         return self.accepted(flat, _name(pipeline), _label(pipeline), streak=streak,
                         rows=_counts_rows(pipeline, at))

@@ -118,33 +118,32 @@ def identified(document: Batch, field: str) -> Batch:
     (`DOCUMENT_INDEX`), which a window it lays names it by (`named_window`). A document that carries none is
     refused: a numbered pack's documents are stamped by their source positions
     (`map_with_index(document_ids)`), never by the order they reach it, which a shuffle or a cut changes."""
-    document = dict(document)
     if DOCUMENT_ID not in document:
         raise ValueError("a numbered pack names each document by its id, and this one carries none: stamp "
                          "its documents with map_with_index(document_ids) before the pack, as "
                          "presets.lm(numbered=True) does")
-    ident = int(document.pop(DOCUMENT_ID))
-    return {**document, DOCUMENT_INDEX: np.full(len(document[field]), ident + 1, np.int64)}
+    marked = dict(document)
+    marked[DOCUMENT_INDEX] = np.full(len(document[field]), int(marked.pop(DOCUMENT_ID)) + 1, np.int64)
+    return marked
 
 
-def numbered(documents: pygrain.IterDataset, stage: Pack | Windows
-             ) -> tuple[pygrain.IterDataset, Pack | Windows, Callable[[Batch], Batch] | None]:
-    """A numbered pack's documents (`Pack.numbered`) as `stage` packs them: each laying its id beside its
-    tokens (`identified`), the stage laying it too (`DOCUMENT_INDEX`), and what makes each window it lays name
-    its documents (`named_window`); any other stage's as they are, naming none."""
-    if not (isinstance(stage, Pack) and stage.numbered):
-        return documents, stage, None
-    return (documents.map(functools.partial(identified, field=stage.fields[0])),
-            dataclasses.replace(stage, fields=(*stage.fields, DOCUMENT_INDEX)),
-            functools.partial(named_window, field=stage.fields[0], slots=stage.slots))
+def numbering[Layout: Pack | Windows](stage: Layout) -> tuple[Layout, Callable[[Batch], Batch] | None,
+                                                               Callable[[Batch], Batch] | None]:
+    """The stage, document transform and window transform for a numbered pack in either read mode."""
+    if isinstance(stage, Pack) and stage.numbered:
+        return (dataclasses.replace(stage, fields=(*stage.fields, DOCUMENT_INDEX)),
+                functools.partial(identified, field=stage.fields[0]),
+                functools.partial(named_window, field=stage.fields[0], slots=stage.slots))
+    return stage, None, None
 
 
 def named_window(window: Batch, *, field: str, slots: int) -> Batch:
     """A numbered pack's `window` with the documents it holds, a slot a segment (`DOCUMENTS_FIELD`), its
     tokens' ids (`DOCUMENT_INDEX`) dropped."""
-    held = {name: value for name, value in window.items() if name != DOCUMENT_INDEX}
-    segments = np.asarray(window[f"{field}_segment_ids"])
-    return {**held, DOCUMENTS_FIELD: document_slots(np.asarray(window[DOCUMENT_INDEX]), segments, slots)}
+    held = dict(window)
+    ids = np.asarray(held.pop(DOCUMENT_INDEX))
+    held[DOCUMENTS_FIELD] = document_slots(ids, np.asarray(window[f"{field}_segment_ids"]), slots)
+    return held
 
 
 class FirstFitPacked(pygrain.IterDataset[Batch]):

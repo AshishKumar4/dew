@@ -1,5 +1,6 @@
 """Record boundaries through packing, batching, encodings and threaded orders."""
 
+import contextlib
 import dataclasses
 import pickle
 import sys
@@ -56,23 +57,17 @@ def test_batch_keeps_ragged_object_columns_for_host_steps_and_resumes(read, pres
     stored = Memory(object_records(4)).repeat()
     chain = stored.pipe(presets.images, 2, batch=2) if preset else stored.batch(2)
     data = compile(chain.map(InspectObjects()), read=read, loading=READ)
-    reader = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as reader:
         first = next(reader)
         saved = reader.get_state()
         expected = next(reader)
         np.testing.assert_array_equal(first["id"], [0, 1])
         np.testing.assert_array_equal(expected["id"], [2, 3])
-    finally:
-        reader.close()
-    resumed = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as resumed:
         resumed.set_state(saved)
         restored = next(resumed)
         for name, values in expected.items():
             np.testing.assert_array_equal(restored[name], values)
-    finally:
-        resumed.close()
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
@@ -83,13 +78,10 @@ def test_validation_shares_and_padding_preserve_whole_object_records(read):
     for count in (1, 2, 4):
         seen = []
         for share in range(count):
-            reader = data.val(DataPartition(share, count))
-            try:
+            with contextlib.closing(data.val(DataPartition(share, count))) as reader:
                 for batch in reader:
                     mask = batch.get(VALID_ROWS, np.ones(len(batch["id"]), bool))
                     seen.extend(batch["id"][mask].tolist())
-            finally:
-                reader.close()
         assert sorted(seen) == list(range(5))
 
 
@@ -100,8 +92,7 @@ def test_ramped_batches_keep_object_columns_and_restore_their_row_order():
 
     data = compile(Memory(object_records(8)).repeat().batch(4), read="indexed", loading=READ)
     stages = (Stage(batch=2, records=0), Stage(batch=4, records=4))
-    reader = RampedStream(data.train(DataPartition()), stages, DataPartition())
-    try:
+    with contextlib.closing(RampedStream(data.train(DataPartition()), stages, DataPartition())) as reader:
         first = InspectObjects()(next(reader))
         second = InspectObjects()(next(reader))
         saved = reader.get_state()
@@ -109,16 +100,11 @@ def test_ramped_batches_keep_object_columns_and_restore_their_row_order():
         np.testing.assert_array_equal(first["id"], [0, 1])
         np.testing.assert_array_equal(second["id"], [2, 3])
         np.testing.assert_array_equal(expected["id"], [4, 5, 6, 7])
-    finally:
-        reader.close()
-    resumed = RampedStream(data.train(DataPartition()), stages, DataPartition())
-    try:
+    with contextlib.closing(RampedStream(data.train(DataPartition()), stages, DataPartition())) as resumed:
         resumed.set_state(saved)
         actual = InspectObjects()(next(resumed))
         for name, values in expected.items():
             np.testing.assert_array_equal(actual[name], values)
-    finally:
-        resumed.close()
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])

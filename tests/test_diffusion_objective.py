@@ -13,7 +13,6 @@ import optax
 import pytest
 from diffusion_stubs import RES, StubText
 from diffusion_support import applied, float64_gradient, moved_weights
-from flax import linen as nn
 from model_support import attending
 from reference_error import as_given
 
@@ -48,28 +47,12 @@ def make_objective(*, guidance: CFG | None = _DEFAULT_MAKE_OBJECTIVE_GUIDANCE, *
                               solver=Euler(), **fields)
 
 
-def make_batch(count=8):
-    images = np.tile(np.linspace(0, 255, RES, dtype=np.float32)[None, :, None, None],
-                     (count, 1, RES, 3)).astype(np.uint8)
-    encoder = StubText.from_pretrained("stub")
-    return {"image": images,
-            "text": encoder.tokenize(["a bird", "cat", "", "two dogs", "x", "y", "zz", "w"][:count])}
-
-
 def make_batch_of(count: int):
     """`count` rows of drawn images and captions, as `make_batch` makes eight."""
     images = np.random.default_rng(count).integers(0, 256, (count, RES, RES, 3), dtype=np.uint8)
     captions = ["a bird", "cat", "", "two dogs", "x", "y", "zz", "w"]
     return {"image": images,
             "text": StubText.from_pretrained("stub").tokenize([captions[row % 8] for row in range(count)])}
-
-
-class Zero(nn.Module):
-    """A model that outputs zero, so the loss is a closed form of the process."""
-
-    @nn.compact
-    def __call__(self, x, temb, textcontext=None, train=False):
-        return jnp.zeros_like(x) * self.param("w", nn.initializers.ones, ())
 
 
 @pytest.mark.parametrize(("preset", "solver"), [
@@ -210,10 +193,3 @@ def test_a_host_master_step_draws_each_examples_noise_as_the_resident_step_does(
     assert_as_exact(host, resident, moved_weights(template.variables), "host-master update",
                     seeds=HOST_MASTER_SEEDS,
                     truth_fn=as_given(lambda variables: truth(variables, float64_pixels(batch))))
-
-
-def captioned(count):
-    """`count` records as a source holds them: an image and its caption, which a diffusion objective
-    encodes a batch at a time (`EncodeCaptions`)."""
-    images = np.random.default_rng(count).integers(0, 256, (count, RES, RES, 3), dtype=np.uint8)
-    return {"image": images, "caption": np.asarray(["a bird", "cat", "two dogs", "x"] * (count // 4))}

@@ -1104,43 +1104,40 @@ class Workers:
 @functools.lru_cache(maxsize=256)
 def allocation(count: int, weights: tuple[float, ...], capacities: tuple[int | None, ...] = ()
                ) -> tuple[int, ...]:
-    """`count` workers shared by corpora read at `weights` (`Workers.shared`), worked out once for them all,
-    which every member's build and the read's topology read (a thousand members each worked it out whole):
-    in proportion to the weights by their largest remainders (the earlier corpus first among equal ones),
-    then one each a drawn corpus given none, taken from the corpus holding the most, so a corpus drawn from
-    97% of the time reads in nearly every worker where an equal share gave a 3% corpus as many; where there
-    are fewer workers than drawn corpora (a weight above zero), one each the heaviest. A corpus holds no more
-    workers than its `capacities` entry where one is stated (a stream of whole compressed files deals each
-    worker a file of its own), those past it given to the corpora with room, the heaviest first, and any no
-    corpus has room for left unused. A corpus given none reads in the reading process."""
-    drawn = [at for at, weight in enumerate(weights) if weight > 0]
-    held = dict.fromkeys(range(len(weights)), 0)
+    """Share the pool by largest remainder in corpus order, giving each drawn corpus a worker when
+    possible. Capacity is the number of whole shards a reader can deal; a capped corpus's excess goes
+    to the heaviest members with room. A member with no worker reads in the parent."""
+    drawn = [i for i, weight in enumerate(weights) if weight > 0]
+    held = [0] * len(weights)
     if count < len(drawn):
-        for at in sorted(drawn, key=lambda at: (-weights[at], at))[:count]:
-            held[at] = 1
+        for i in sorted(drawn, key=weights.__getitem__, reverse=True)[:count]:
+            held[i] = 1
     else:
-        # Each weight a share of the largest first, so no product or sum of weights a mix may state
-        # overflows (Grain's mix scales them down by its least).
-        largest = max(weights[at] for at in drawn)
-        scaled = {at: weights[at] / largest for at in drawn}
-        total = sum(scaled.values())
-        exact = {at: count * scaled[at] / total for at in drawn}
-        held.update({at: math.floor(share) for at, share in exact.items()})
-        for at in sorted(drawn, key=lambda at: (held[at] - exact[at], at))[:count - sum(held.values())]:
-            held[at] += 1
-        for at in (at for at in drawn if not held[at]):
-            held[max(drawn, key=lambda most: (held[most], -most))] -= 1
-            held[at] = 1
-    limits = dict(enumerate(capacities))
+        largest = max(weights)
+        scaled = [weight / largest for weight in weights]
+        total = sum(scaled)
+        shares = [count * value / total for value in scaled]
+        held = [math.floor(value) for value in shares]
+        for i in sorted(drawn, key=lambda i: held[i] - shares[i])[:count - sum(held)]:
+            held[i] += 1
+        for i in drawn:
+            if not held[i]:
+                held[max(drawn, key=held.__getitem__)] -= 1
+                held[i] = 1
     spare = 0
-    for at in drawn:
-        if (limit := limits.get(at)) is not None and held[at] > limit:
-            spare, held[at] = spare + held[at] - limit, limit
-    for at in sorted(drawn, key=lambda at: (-weights[at], at)):
-        limit = limits.get(at)
-        room = spare if limit is None else min(spare, limit - held[at])
-        held[at], spare = held[at] + room, spare - room
-    return tuple(held[at] for at in range(len(weights)))
+    for i, cap in zip(range(len(held)), capacities, strict=False):
+        if cap is not None and held[i] > cap:
+            spare += held[i] - cap
+            held[i] = cap
+    if spare:
+        for i in sorted(drawn, key=weights.__getitem__, reverse=True):
+            limit = capacities[i] if i < len(capacities) else None
+            room = spare if limit is None else min(spare, limit - held[i])
+            held[i] += room
+            spare -= room
+            if not spare:
+                break
+    return tuple(held)
 
 
 @dataclasses.dataclass(frozen=True)

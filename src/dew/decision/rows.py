@@ -426,6 +426,17 @@ def _declined(rows: Iterable[FittedRow]) -> dict[str, int]:
     return dict(collections.Counter(row.declined for row in rows if row.declined is not None))
 
 
+def _row_facts(rows: Sequence[FittedRow]) -> Batch:
+    return {"_dew_truncated": any(row.truncated for row in rows), "_dew_cut": _cuts(rows),
+            "_dew_declined": _declined(rows)}
+
+
+def _single(row: FittedRow) -> Batch:
+    options = max(len(row.example.questions[name].options) for name in row.names)
+    return {"decision": row, "_dew_length": row.length, **_row_facts((row,)),
+            "_dew_bounds": {"slots": {"questions": len(row.names), "options": options}}}
+
+
 @dataclass(frozen=True)
 class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
     layout: Layout
@@ -495,25 +506,7 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
         fitted = self._rows(example, asked)
         if isinstance(fitted, Rejected):
             return fitted
-        return (
-            {
-                "decision": fitted[0],
-                "_dew_length": fitted[0].length,
-                "_dew_truncated": fitted[0].truncated,
-                "_dew_cut": _cuts(fitted),
-                "_dew_declined": _declined(fitted),
-                "_dew_bounds": {
-                    "slots": {
-                        "questions": len(asked),
-                        "options": max(len(question.options) for question in asked.values()),
-                    }
-                },
-            }
-            if self.layout.joint
-            # The example is truncated where any of its rows is: the counts go by source examples.
-            else {"decision_rows": fitted, "_dew_truncated": any(row.truncated for row in fitted),
-                  "_dew_cut": _cuts(fitted), "_dew_declined": _declined(fitted)}
-        )
+        return _single(fitted[0]) if self.layout.joint else {"decision_rows": fitted, **_row_facts(fitted)}
 
     def _rows(self, example: Example, asked: Mapping[str, Question]) -> tuple[FittedRow, ...] | Rejected:
         """`example`'s rows of the questions `asked`, as the layout lays them out, or why none fit."""
@@ -533,8 +526,7 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
             # Its context as its encoding lays it out, a context cut to its room counted with its cuts.
             laid = with_context(laid, self.context_reader, example.context, self.context_length)
         contexts = [len(row.context or ()) for row in laid]
-        _, whole = context_tokens(self.context_reader, example.context)
-        lost = 0 if self.context_length is not None else whole
+        lost = context_tokens(self.context_reader, example.context)[1] if self.context_length is None else 0
         if lost:
             # A backbone that reads no context leaves the example's unread, counted as a cut of it.
             unread["context"] = lost
@@ -596,8 +588,7 @@ class Fit(pygrain.MapTransform, ReadsEarlierLayouts):
                 continue
             rows.extend(dataclasses.replace(row, ordinal=ordinal) for row in fitted)
         if rows:
-            return {"decision_rows": tuple(rows), "_dew_truncated": any(row.truncated for row in rows),
-                    "_dew_cut": _cuts(rows), "_dew_declined": _declined(rows), "_dew_rejected": dict(reasons),
+            return {"decision_rows": tuple(rows), **_row_facts(rows), "_dew_rejected": dict(reasons),
                     "_dew_left_out_cut": dict(removed)}
         return Rejected(next((reason for reason in ("unfit", "options_alike") if reason in reasons),
                              "unlabelled"), cut=removed)
@@ -702,14 +693,10 @@ def _unit_row(encoded: Sequence[Batch]) -> Batch:
     (`PackedRows`)."""
     joined = {name: np.concatenate([np.asarray(row[name]) for row in encoded])
               for name in encoded[0] if name not in ("row", "question_row", "unit_rows", "context_row")}
-    joined["row"] = np.concatenate([np.full(len(row["tokens"]), index, np.int32)
-                                    for index, row in enumerate(encoded)])
-    if "context" in encoded[0]:
-        # Each row's context laid end to end as its tokens are, each token's row beside it.
-        joined["context_row"] = np.concatenate([np.full(len(row["context"]), index, np.int32)
-                                                for index, row in enumerate(encoded)])
-    joined["question_row"] = np.concatenate([np.full(len(row["kinds"]), index, np.int32)
-                                             for index, row in enumerate(encoded)])
+    ids = np.arange(len(encoded), dtype=np.int32)
+    for axis, member in (("tokens", "row"), ("kinds", "question_row"), ("context", "context_row")):
+        if axis in encoded[0]:
+            joined[member] = np.repeat(ids, [len(row[axis]) for row in encoded])
     joined["unit_rows"] = np.zeros(len(encoded), np.int32)
     return joined
 
@@ -728,19 +715,7 @@ class QuestionRows:
         if "decision_rows" not in element:
             # A joint layout's row, or a unit of rows the packer places whole.
             return (element,)
-        return tuple(
-            {"decision": row, "_dew_length": row.length, "_dew_truncated": row.truncated,
-             "_dew_cut": _cuts((row,)), "_dew_declined": _declined((row,))}
-            | {
-                "_dew_bounds": {
-                    "slots": {
-                        "questions": len(row.names),
-                        "options": max(len(row.example.questions[name].options) for name in row.names),
-                    }
-                }
-            }
-            for row in element["decision_rows"]
-        )
+        return tuple(_single(row) for row in element["decision_rows"])
 
 
 def _fitted(element: Batch) -> FittedRow:
@@ -755,11 +730,7 @@ class LayoutRows(pygrain.RandomMapTransform, ReadsEarlierLayouts):
     encoding: Encoding
 
     def random_map(self, element: Batch, rng: np.random.Generator) -> Batch:
-        if "decision_unit" in element:
-            return _identified(element, _encoded_unit(self.encoding, element["decision_unit"], rng))
-        fitted = _fitted(element)
-        return _identified(element, self.encoding(fitted.example, fitted.names, rng, fitted.tokens,
-                                                  admitted=fitted.cuts))
+        return _encoded(self.encoding, element, rng)
 
     def shortest(self, record: Batch, field: str) -> int:
         """The fewest `field` tokens any draw of this read lays `record` out to (`dew.data.pipeline.
@@ -777,15 +748,17 @@ class EvaluateRows(pygrain.MapTransform, ReadsEarlierLayouts):
     encoding: Encoding
 
     def map(self, element: Batch) -> Batch:
-        if "decision_unit" in element:
-            return _identified(element, _encoded_unit(self.encoding, element["decision_unit"], None))
-        fitted = _fitted(element)
-        return _identified(element, self.encoding(fitted.example, fitted.names, None, fitted.tokens))
+        return _encoded(self.encoding, element, None)
 
 
-def _identified(fitted: Batch, laid: Batch) -> Batch:
-    """`laid`, the layout `fitted` drew, with the id `fitted` was stamped with (`DecisionIds`), if any."""
-    return laid if DOCUMENT_ID not in fitted else {**laid, DOCUMENT_ID: fitted[DOCUMENT_ID]}
+def _encoded(encoding: Encoding, element: Batch, rng: np.random.Generator | None) -> Batch:
+    if "decision_unit" in element:
+        laid = _encoded_unit(encoding, element["decision_unit"], rng)
+    else:
+        row = _fitted(element)
+        laid = encoding(row.example, row.names, rng, row.tokens,
+                        admitted=row.cuts if rng is not None else None)
+    return laid if DOCUMENT_ID not in element else {**laid, DOCUMENT_ID: element[DOCUMENT_ID]}
 
 
 @dataclass(frozen=True)

@@ -29,7 +29,6 @@ from .common import (
     _apart,
     _check_endpoint_domain,
     _check_gaps,
-    _column,
     _half_log_snr,
     _history_gaps,
     _moved,
@@ -106,8 +105,8 @@ def _multistep_terms(x, denoised, eps, output: str, outputs: jax.Array, noise, r
     first = _apart(outputs[-1], outputs[-2]) if outputs.shape[0] > 1 else zero
     second = _apart(outputs[-2], outputs[-3]) if outputs.shape[0] > 2 else zero
     drawn = zero if noise is None else noise
-    moved = _moved(x, denoised if output == "denoised" else eps, row, _column(_MULTISTEP, "shift"),
-                   _column(_MULTISTEP, output), _column(_MULTISTEP, "kept"))
+    moved = _moved(x, denoised if output == "denoised" else eps, row, _MULTISTEP.index("shift"),
+                   _MULTISTEP.index(output), _MULTISTEP.index("kept"))
     terms: list[Term] = [moved, denoised, eps, first, second, drawn]
     # The draw less the noise read, which the non-++ SDE's terminal limit alone weighs.
     return [*terms, _apart(drawn, eps)] if fresh else terms
@@ -401,8 +400,8 @@ class DPMSolverSinglestep:
 
         base, row = output(0), history.row()
         noise = _unit_noise(key, x) if self.algorithm.startswith("sde") else jnp.zeros_like(x)
-        moved = _moved(anchor, base, row, _column(_SINGLESTEP, "shift"), _column(_SINGLESTEP, "base"),
-                       _column(_SINGLESTEP, "kept"))
+        moved = _moved(anchor, base, row, _SINGLESTEP.index("shift"), _SINGLESTEP.index("base"),
+                       _SINGLESTEP.index("kept"))
         terms = [moved, denoised, base, _apart(output(1), base), _apart(output(2), base), noise]
         stepped = _weighted(row, terms, _timed_weights(history, self._row, self.order, alpha_t, sigma_t))
         return stepped.astype(x.dtype), Singlestep(history.advance(), anchor)
