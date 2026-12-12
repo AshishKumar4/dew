@@ -980,9 +980,8 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
     """`nvfp4_quantize.launch` in the accurate forms against `NvFp4Block.quantized`'s XLA bytes, in both
     orientations, at a supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and
     its neighbours, both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in
-    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' launch is its division by `/`, which
-    moves some code of the midpoint rows (`div.rn.f32`'s rounding is what holds them) and no byte beyond a
-    fast division's error of a boundary."""
+    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' launch is its division by `/`, and
+    no byte moves beyond a fast division's error of a boundary."""
     from dew.nn.kernels import nvfp4_quantize
     from dew.nn.numerics import ACCURATE
 
