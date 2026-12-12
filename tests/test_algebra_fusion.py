@@ -290,8 +290,9 @@ def test_a_product_no_region_holds_stays_as_written(kept):
         def product(x, w):
             return jax.lax.dot_general(x, w, (((2,), (0,)), ((), ())), out_sharding=placed)
 
+        whole = NamedSharding(mesh, PartitionSpec())
         typed = [jax.ShapeDtypeStruct((4, 32, 256), jnp.bfloat16, sharding=NamedSharding(mesh, rows)),
-                 jax.ShapeDtypeStruct((256, 512), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))]
+                 jax.ShapeDtypeStruct((256, 512), jnp.bfloat16, sharding=whole)]
         with jax.sharding.use_abstract_mesh(mesh):
             assert (jax.eval_shape(algebra.rewritten(product, kernels=True), *typed)
                     == jax.eval_shape(product, *typed))
