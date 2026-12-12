@@ -184,7 +184,8 @@ def test_epilogue_caching_and_sharded_xla_hook():
 
     @jax.jit
     def traced(bias):
-        for gate in (lambda out, *, b=bias: out + b, lambda out, *, s=_Box(bias): out + s.bias):
+        holder = _Box(bias)
+        for gate in (lambda out, *, b=bias: out + b, lambda out, *, box=holder: out + box.bias):
             attention_mosaic_program.entrywise_hook(gate, (), (), tile)
         return bias
 

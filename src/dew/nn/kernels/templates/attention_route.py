@@ -516,6 +516,7 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     return found
 
 
+@tuning.one_call
 def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
               interpret, query_only, offset=None):
     walked_initial(hooks.initial)

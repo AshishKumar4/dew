@@ -1087,7 +1087,7 @@ def test_derivation_invariants_and_step_live_tiles():
     def live(**options):
         return len(attention_mosaic_scores.step_live_tiles(64, 64, spec=spec, **options))
 
-    hook = dict(score_mod=nested, score_types=((template.Kind.TILE, "float32"),))
+    hook = {"score_mod": nested, "score_types": ((template.Kind.TILE, "float32"),)}
     forward, backward = live(), live(backward=True)
     assert live(**hook) > forward and live(dropped=True) >= forward
     assert live(backward=True, **hook) > backward

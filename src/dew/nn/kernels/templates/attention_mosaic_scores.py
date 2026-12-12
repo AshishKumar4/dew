@@ -578,11 +578,12 @@ def step_live_tiles(block_q: int, block_k: int, *, spec: algebra.Forward, backwa
     ragged_k = spec.form != "spans" and (spec.keys % block_k != 0 or spec.walked_keys is not None)
     span_runs = max(1, runs) if spec.form == "spans" else 0
     trace_q, trace_k = (_TRACE_Q, _TRACE_K) if score_mod is None else (block_q, block_k)
-    facts: dict = dict(
-        block_q=trace_q, block_k=trace_k, backward=backward, natural_form=natural_form, scaled=scaled,
-        accurate=accurate, dropped=dropped, dtype=dtype_name, score_types=typed_scores, form=spec.form,
-        ids=spec.ids, ragged_q=ragged_q, ragged_k=ragged_k, span_runs=span_runs, raw=spec.raw,
-        natural=spec.natural, subtracted=spec.subtracted, keys_first=keys_first, fused=fused)
+    facts: dict = {
+        "block_q": trace_q, "block_k": trace_k, "backward": backward, "natural_form": natural_form,
+        "scaled": scaled, "accurate": accurate, "dropped": dropped, "dtype": dtype_name,
+        "score_types": typed_scores, "form": spec.form, "ids": spec.ids, "ragged_q": ragged_q,
+        "ragged_k": ragged_k, "span_runs": span_runs, "raw": spec.raw, "natural": spec.natural,
+        "subtracted": spec.subtracted, "keys_first": keys_first, "fused": fused}
     count = held_hook(score_mod, (step_live_tiles, *facts.items()),
                       lambda: _trace_step_tile_count(score_mod=score_mod, **facts), store=_STEP_TILE_CACHE)
     tile = (block_k, block_q) if keys_first else (block_q, block_k)
