@@ -38,6 +38,7 @@ from dew.data.pipeline import (
     members_of,
 )
 from dew.data.shared import SharedMapping
+from dew.data.sources.base import asked
 from dew.data.storage import without_mirrors
 
 _log = logging.getLogger(__name__)
@@ -839,9 +840,11 @@ class TokenDeficit(_MemberMix):
 
     def __init__(self, parents: Sequence[pygrain.IterDataset[Batch]], weights: Sequence[float],
                  keys: Sequence[str], *, tokens: Callable[[Batch], int], names: Sequence[str],
-                 labels: Sequence[str], stamped: frozenset[str] = frozenset()):
-        super().__init__([Accepted(parent, name, label, tokens=tokens)
-                          for parent, name, label in zip(parents, names, labels, strict=True)], keys, stamped)
+                 labels: Sequence[str], streaks: Sequence[Streak | None],
+                 stamped: frozenset[str] = frozenset()):
+        inputs = zip(parents, names, labels, streaks, strict=True)
+        super().__init__([Accepted(parent, name, label, tokens=tokens, streak=streak)
+                          for parent, name, label, streak in inputs], keys, stamped)
         ratios = tuple(Fraction(weight) for weight in weights)
         scale = math.lcm(*(ratio.denominator for ratio in ratios))
         self._weights = tuple(ratio.numerator * (scale // ratio.denominator) for ratio in ratios)
@@ -1469,7 +1472,8 @@ def target_draws(mixture: Mixture, *, accepted: bool = False, training: bool = T
     does not say, charge delivered targets instead. An empty validation member ends the mix unpriced."""
     from dew.data.analysis import _name
 
-    facts = [child.source.metadata() for child in mixture.pipelines if not isinstance(child.source, Combined)]
+    keys = ("rows", "valid_targets", "zero_target_windows")
+    facts = [asked(child.source, keys) for child in mixture.pipelines if not isinstance(child.source, Combined)]
     rows = [integer(fact["rows"], "rows") for fact in facts]
     targets = [integer(fact["valid_targets"], "valid_targets") for fact in facts]
     if not training and (0, 0) in zip(rows, targets, strict=True):

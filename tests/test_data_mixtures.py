@@ -2086,6 +2086,10 @@ def test_a_streamed_token_mix_of_stated_counts_draws_as_its_indexed_read(tmp_pat
     with contextlib.closing(make(DataPartition())) as resumed:
         resumed.set_state(state)
         assert taken(resumed, 9) == rest
+        old_order = json.loads(state)
+        old_order[_position.PLAN]["order"]["shares"] = STATED_SHARES
+        with pytest.raises(_position.PlanChanged):
+            resumed.set_state(json.dumps(old_order).encode())
     # On rank 0 the first member contains only singleton rows; on rank 1 it contributes targets.
     from test_data_elastic import starved
 

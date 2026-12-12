@@ -1110,12 +1110,13 @@ def _barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: 
     if passes is None:
         return None
     at, rows = passes
-    before = all(isinstance(stage, _UNCHANGING_BEFORE) for stage in stages[:at])
+    prefix = stages[:max(at, 0)]  # at = -1 for an indexed source repeated at its root.
+    before = all(isinstance(stage, _UNCHANGING_BEFORE) for stage in prefix)
     after = all(isinstance(stage, _UNCHANGING_AFTER) and not _volatile(stage)
                 for stage in stages[at + 1 : ran])
     if not (before and after and rows):
         return None
-    varying = () if _same_each_pass(stages[:at], shares) else _varying(stages[:at])
+    varying = () if _same_each_pass(prefix, shares) else _varying(prefix)
     return Streak(rows, varying)
 
 
@@ -1458,19 +1459,20 @@ class _Build:
         key = (self.seed, *self.corpus, drawn, *share)
         return int(np.random.SeedSequence(key).generate_state(1, np.uint32)[0])
 
-    def members(self, pipeline: Pipeline, partition: DataPartition, positioned: bool
-                ) -> tuple[list[_Build], list[Rows]]:
+    def members(self, pipeline: Pipeline, partition: DataPartition, positioned: bool, *,
+                token_bounds: bool = False) -> Iterator[tuple[_Build, Rows, Streak | None]]:
         """The build and the rows of each chain `pipeline` mixes or joins, each by its own analysis
         (`child`). They share its read budget, each reading with its share of the threads and the
         read-ahead: a mix of hundreds of corpora holds what a read of one does, and a corpus whose share
         is no thread reads on the thread that draws from it."""
         nested = children(pipeline)
         builds = self.member_builds(_capacities(self.whole_files(pipeline), partition))
-        builds = [dataclasses.replace(build, loading=dataclasses.replace(
-            build.loading, threads=build.loading.threads // len(nested),
-            read_buffer=build.loading.read_buffer // len(nested))) for build in builds]
-        return builds, [namespaced(build.records(child, partition, carry=positioned), build.corpus)
-                        for build, child in zip(builds, nested, strict=True)]
+        for build, child in zip(builds, nested, strict=True):
+            loading = dataclasses.replace(build.loading, threads=build.loading.threads // len(nested),
+                                          read_buffer=build.loading.read_buffer // len(nested))
+            build = dataclasses.replace(build, loading=loading)
+            rows, streak = build._records(child, partition, carry=positioned, token_bound=token_bounds)
+            yield build, namespaced(rows, build.corpus), streak
 
     def concatenated(self, pipeline: Pipeline, partition: DataPartition, positioned: bool) -> Rows:
         """The rows of the chains `pipeline` joins (`Concatenated`), one member after another: each as its
@@ -1479,12 +1481,12 @@ class _Build:
         stream (`dew.data.shards._Sequential`, whose position is the member it reads and that member's).
         The join is the read's root: a training read cut per share repeats it unless the pipeline does,
         as it repeats a store's share (`shared`)."""
-        builds, parents = self.members(pipeline, partition, positioned)
-        indexed = [parent for parent in parents if isinstance(parent, pygrain.MapDataset)]
-        if len(indexed) == len(parents):
+        members = list(self.members(pipeline, partition, positioned))
+        indexed = [parent for _, parent, _ in members if isinstance(parent, pygrain.MapDataset)]
+        if len(indexed) == len(members):
             rows: Rows = pygrain.MapDataset.concatenate(indexed)
         else:
-            streams = [_as_iter(parent, build.loading) for parent, build in zip(parents, builds, strict=True)]
+            streams = [_as_iter(parent, build.loading) for build, parent, _ in members]
             rows = _Sequential(pygrain.MapDataset.range(len(streams)), streams.__getitem__, self.loading)
         if self.training and not self.global_order and not self.lowering.repeated:
             rows = _repeated(rows, None, _name(pipeline), self.loading)
@@ -1496,24 +1498,28 @@ class _Build:
             return self.concatenated(pipeline, partition, positioned)
         if not isinstance(source, Mixture):
             raise ValueError("phases need the global phased lowering")
-        builds, parents = self.members(pipeline, partition, positioned)
+        stated = self.lowering.order.get("shares") == STATED_SHARES
+        deficit = source.tokens is not None and not stated
+        members = list(self.members(pipeline, partition, positioned, token_bounds=deficit))
         # A run bounded in examples counts each member's where its rows are delivered: each row says the
         # member it was drawn from (`MEMBER`, `counted_members`).
         keys = self.keys
         tagged = bool(self.counted_members(pipeline))
         # A mix whose members later phases read on draws each by its own read, whose positions it saves by
         # key and whose draws it stamps (`Stamping`).
-        stated = self.lowering.order.get("shares") == STATED_SHARES
-        if (not self.stamped and (source.tokens is None or stated)
-                and all(isinstance(parent, pygrain.MapDataset) for parent in parents)):
-            mapped = [parent.map(functools.partial(member_record, member=key)) if tagged else parent
-                      for key, parent in zip(keys, parents, strict=True)
-                      if isinstance(parent, pygrain.MapDataset)]
-            return mixed_indexed(mapped, self.lowering.draws, source.seed)
+        if not self.stamped and not deficit:
+            indexed = [parent for _, parent, _ in members if isinstance(parent, pygrain.MapDataset)]
+            if len(indexed) == len(members):
+                if not self.training and any(not len(parent) for parent in indexed):
+                    return pygrain.MapDataset.source(())
+                if tagged:
+                    indexed = [parent.map(functools.partial(member_record, member=key))
+                               for key, parent in zip(keys, indexed, strict=True)]
+                return mixed_indexed(indexed, self.lowering.draws, source.seed)
         # Each member's position under its key; its targets weighed as accepted.
         weighed: _Counter = {"tokens": source.tokens} if source.tokens is not None and stated else {}
         streams = [build.accepted(_as_iter(parent, build.loading), _name(child), _label(child), **weighed)
-                   for parent, build, child in zip(parents, builds, source.pipelines, strict=True)]
+                   for (build, parent, _), child in zip(members, source.pipelines, strict=True)]
         if tagged:
             streams = [stream.map(functools.partial(member_record, member=key))
                        for key, stream in zip(keys, streams, strict=True)]
@@ -1525,6 +1531,7 @@ class _Build:
                 tokens=source.tokens,
                 names=[_name(child) for child in source.pipelines],
                 labels=[_label(child) for child in source.pipelines],
+                streaks=[streak for _, _, streak in members],
                 stamped=self.stamped,
             )
         # An unseeded mix's end is its members' share-spans, which its indexed read ends at:
@@ -1534,6 +1541,8 @@ class _Build:
                    if source.seed is None and partition.count == 1 else [None])
         known = [length for length in lengths if length is not None]
         weights = self.lowering.draws
+        if not self.training and 0 in known:
+            return pygrain.MapDataset.source(())
         end = len(ProportionalSelection(known, weights)) if len(known) == len(lengths) else None
         # A token mix whose members state their counts weighs each by them (`STATED_SHARES`), as its indexed
         # read does (`mixed_indexed`); a record mix by its weights: the draws its workers are shared by
@@ -1778,6 +1787,10 @@ class _Build:
         """The rows before the batch. A global order comes back indexed,
         whole, for `batches` to cut into shares; a per-share order comes back
         as this share's stream of accepted rows."""
+        return self._records(pipeline, partition, carry=carry, token_bound=False)[0]
+
+    def _records(self, pipeline: Pipeline, partition: DataPartition, *, carry: bool, token_bound: bool
+                 ) -> tuple[Rows, Streak | None]:
         pipeline = _for_read(pipeline, self.read)
         source = pipeline.source
         last, layout, root_last = position_span(pipeline.stages, carry,
@@ -1800,7 +1813,7 @@ class _Build:
             if not quota:
                 # Nothing to read, counted as the share's rows are, so every share's position is alike.
                 empty = pygrain.MapDataset.source(()).to_iter_dataset()
-                return self.delivered(empty, pipeline, counting=False, examples=False)
+                return self.delivered(empty, pipeline, counting=False, examples=False), None
         # A cache read as a stream of each input's outputs marks what it drops from the start, as do
         # the steps a streamed read runs inside each shard.
         marked = self.lowering.cache is not None and (self.read == "streamed" or not self.lowering.one_to_one)
@@ -1886,7 +1899,8 @@ class _Build:
         if carried == len(pipeline.stages) and pool is not None:
             rows = self.handed_on(rows, pipeline, partition, pool, carried, spread,
                                   streak=self.barren_bound(pipeline, passes, carried, partition))
-        return self.delivered(rows, pipeline, counting=counting, examples=examples)
+        streak = self.token_streak(pipeline, partition, passes) if token_bound else None
+        return self.delivered(rows, pipeline, counting=counting, examples=examples), streak
 
     def skipping(self, rows: pygrain.MapDataset, pipeline: Pipeline, at: int) -> pygrain.MapDataset:
         """`rows` at `pipeline`'s stage `at`, past the places of its corpus the run trained already where the
@@ -1986,6 +2000,21 @@ class _Build:
         where the read cuts one global order after them, 1 where it reads per share, cutting its inputs
         before any stage, so its passes hold its own records whatever a shuffle draws."""
         return partition.count if self.global_order else 1
+
+    def token_streak(self, pipeline: Pipeline, partition: DataPartition, passes: tuple[int, int] | None
+                     ) -> Streak | None:
+        """An endless member's complete local pass, as seen by the token filter after its last stage."""
+        if (passes is None and self.training and self.read != "streamed" and not self.global_order
+                and not self.lowering.repeated and not isinstance(pipeline.source, Combined)):
+            raw = base.asked(pipeline.source, ("rows",)).get("rows")
+            if isinstance(raw, int):
+                passes = -1, len(range(raw)[partition.cut()])
+        streak = self.barren_bound(pipeline, passes, len(pipeline.stages), partition)
+        pool = self.owning(pipeline).pool
+        if streak is not None and pool is not None and not self.in_order:
+            size = partition.rows(self.grouped or self.batch)
+            streak = dataclasses.replace(streak, slack=streak.slack + 2 * pool.count * size)
+        return streak
 
     def barren_bound(self, pipeline: Pipeline, passes: tuple[int, int] | None, ran: int,
                      partition: DataPartition) -> Streak | None:

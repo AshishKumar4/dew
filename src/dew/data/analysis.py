@@ -90,6 +90,7 @@ from dew.data.sources.base import (
     Source,
     View,
     _consumed,
+    asked,
     beneath,
     materialized,
 )
@@ -965,7 +966,7 @@ class _Lowering:
     read reads it by index, in the order the uncached stages would make (`dew.data.lowering._Inputs`)."""
     stages: tuple[Stage, ...]
     draws: tuple[float, ...] = ()
-    """A mixture's draw weights as its read draws its members (`_draws`): its weights, or by tokens of
+    """A mixture's draw weights as its read draws its members (`priced`): its weights, or by tokens of
     stated counts, the shares those counts make; empty for any other source. Recorded nowhere: what a
     mixture's members share its loading workers by (`dew.data.lowering._Build.child`)."""
 
@@ -1193,7 +1194,7 @@ def _states_its_targets(pipeline: Pipeline) -> bool:
     it, or a slice, limit or token split that takes a part of one epoch, delivers other rows than
     the stated ones, so that corpus's targets are counted as its rows arrive (`TokenDeficit`)."""
     source, at = pipeline.source, _until(pipeline.stages, (Repeat,))
-    return (not isinstance(source, Combined) and "valid_targets" in source.metadata()
+    return (not isinstance(source, Combined) and "valid_targets" in asked(source, ("valid_targets",))
             and all(isinstance(stage, _KEEPS_TARGETS) for stage in pipeline.stages[:at])
             and all(isinstance(stage, (*_KEEPS_TARGETS, Slice, Limit)) for stage in pipeline.stages[at:]))
 
