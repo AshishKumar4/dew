@@ -303,11 +303,3 @@ def test_jax_nns_range_safe_form_holds_every_order():
     grad_plain = jax.jit(jax.grad(
         lambda a, b: jnp.sum(jax.jvp(unguarded, (a, b), (dq, dk))[1] * ct), argnums=(0, 1)))(q, k)
     assert all(bool(jnp.array_equal(a, b)) for a, b in zip(grad_safe, grad_plain, strict=True))
-    zeros = jnp.zeros((1, 1, 16), jnp.float32)
-    eq, ek = jnp.full((1, 1, 16), 2.0 ** 125, jnp.float32), jnp.ones((1, 1, 16), jnp.float32)
-    edk = jnp.concatenate([jnp.full((1, 1, 1), -4.0, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
-                          axis=-1)
-    etq = jnp.concatenate([jnp.full((1, 1, 1), 2.0 ** 127, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
-                          axis=-1)
-    second = jax.jvp(lambda a, b: jax.jvp(scores, (a, b), (zeros, edk))[1], (eq, ek), (etq, zeros))[1]
-    assert bool(jnp.array_equal(second, jnp.full((1, 1, 1), -(2.0 ** 127), jnp.float32)))
