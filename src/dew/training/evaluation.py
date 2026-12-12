@@ -539,6 +539,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     tokens: list[int] | None = [0, 0] if objective.counts_tokens and loss else None
     seen: set = set()
     compiled: set = set()
+    first = None
     try:
         def open_source() -> None:
             # Each name is bound as it is built, so a failure part way
@@ -569,10 +570,14 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             records += int(np.sum(held[VALID_ROWS]))
             tokens = _counted_tokens(objective, held, tokens)
             produced = None
-            if alike and (signature := batch_signature(split_fields(batch)[0])) not in compiled:
-                compiled.add(signature)
-                _compiled_alike(objective, variables, batch, context, scored, mesh, split=split, loss=loss,
-                                evaluate=evaluating, score_key=score_key, reduced=len(compiled) == 1)
+            if alike:
+                device, _ = split_fields(batch)
+                signature = batch_signature(device)
+                if scored == 1 or signature not in compiled:
+                    compiled.add(signature)
+                    _compiled_alike(objective, variables, device, context, scored, mesh, split=split,
+                                    loss=loss, evaluate=evaluating, score_key=score_key, first=first)
+                    first = shapes_of(device) if not scored else None
             if evaluating or loss:
                 # The objective scores under the mesh, as the step trains
                 # under it: the model's placements and its sequence and stage
@@ -685,10 +690,15 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
     shapes = []
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
         return shapes
-    source = agreed(f"{split} iterator construction", lambda: batches(DataPartition.of(mesh)))
-    iterator = None
+    source = iterator = None
     try:
-        iterator = agreed(f"{split} iterator", lambda: iter(source))
+        def opened() -> None:
+            nonlocal source, iterator
+            source = batches(DataPartition.of(mesh))
+            iterator = iter(source)
+
+        agreed(f"{split} iterator construction", opened)
+        assert iterator is not None
         last, seen = None, set()
         for index in range(WARM_BATCHES if warming else 1):
             held, available = _next_batch(iterator, index)
@@ -733,7 +743,8 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         return
     iterator = iter(batches(DataPartition.of(mesh)))
     try:
-        prepare(placed_abstract(mesh, _validated(batch)) for batch in itertools.islice(iterator, WARM_BATCHES))
+        prefix = itertools.islice(iterator, WARM_BATCHES)
+        prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
     finally:
         _close_source(iterator)
 
@@ -766,11 +777,12 @@ def _admitting(mesh: Mesh, phase: str, prepare: Callable[[], None]) -> None:
 
 def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
                     index: int, mesh: Mesh, *, split: str, loss: bool, evaluate: bool, score_key: jax.Array,
-                    reduced: bool) -> None:
-    """At the first batch, repeat the signature to compile both branches of accumulation."""
+                    first: Batch | None) -> None:
+    """Compile a sum only when the second batch exists, even when its signature repeats."""
     def prepare():
-        _compile_scores(objective, variables, [batch] * (2 if reduced else 1), context, mesh,
-                        loss, evaluate, score_key, reduce=reduced)
+        prefix = [batch] if first is None else [first, batch]
+        _compile_scores(objective, variables, prefix, context, mesh, loss, evaluate, score_key,
+                        reduce=index < WARM_BATCHES)
     _admitting(mesh, f"{split} evaluation's programs compiled at batch {index}", prepare)
 
 

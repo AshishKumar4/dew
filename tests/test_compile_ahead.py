@@ -38,25 +38,13 @@ from dew.training.targets import AheadTarget
 VOCAB, SEQ_LEN, BATCH = 96, 16, 8
 TINY_SHARD = 256
 LADDER_VOCAB = 16384
-"""The vocabulary of `fine_tune`'s step whose need at one microbatch on its own rung exceeds both its need
-at two and the rung above's at one: its head's logits, which a second microbatch
-halves and the head's tile cuts, outweigh the 32 MiB workspace cuBLASLt takes for a scanned stack's sliced
-layer GEMMs on an H100, which neither lowers (at `VOCAB`, measured on sm90: 34,286,874 B whole and with
-its head tiled alike). At 65,536 the fused tiled head, which holds every column of its 128 tokens, needs
-more than the step whole."""
+"""Choose logits large enough to distinguish tiled heads from split batches."""
 TILED_VOCAB, TILED_BATCH = 512, 4096
-"""The vocabulary and rows of `fine_tune`'s step whose head the fit ladder's tile bounds (`need_ahead`):
-its 65,536 tokens sixteen of the tile's 4096 (`chunked.chunked_tile`), so at 'full' the step whole needs
-more untiled than tiled and either more than the tiled step and its offloaded sibling at two microbatches,
-which need more untiled too (measured on sm90: untiled 305,891,178 B whole and 153,862,554 B at two;
-tiled 199,575,914 B whole, 100,893,594 B at two, the sibling 94,819,226 B). At `BATCH`'s 128 tokens the
-fused tiled head holds every column of a tile of all of them, so tiling bounds nothing and needs more."""
+"""Sixteen tiles of tokens separate the full, tiled and offloaded head memory limits."""
 
 
 def this_gpu() -> tuple[str, int | None, int]:
-    """This GPU's own target, whose programs its loader takes (`BuildTarget.held`): its generation, its
-    multiprocessors (an H100 PCIe's 114, not the canonical H100's 132) and the memory whose allocator's
-    limit is its own (`memory_limited_to`)."""
+    """Target the host GPU, including its multiprocessor count and memory limit."""
     from dew.training.ahead import BuildTarget
 
     own = BuildTarget.of(jax.devices()[:1])
@@ -73,19 +61,13 @@ def this_gpus(count: int = 1) -> tuple:
 
 
 def this_gpus_ahead(path):
-    """The target compiling a run's step ahead into `path` for one GPU of this GPU's own target
-    (`this_gpu`), with no topology."""
-    from dew.training.targets import AheadTarget
-
     generation, multiprocessors, memory = this_gpu()
     return AheadTarget(generation=generation, devices=1, path=str(path), capacity_gib=memory / 2**30,
                        multiprocessors=multiprocessors)
 
 
 def gpus(generation: str, count: int = 1, limit: int = 2**36) -> tuple:
-    """`count` compile-only GPUs of `generation` whose stated memory gives their allocator `limit` bytes
-    (`memory_limited_to`), 64 GiB unless a test asks less: XLA's own scheduling reads the memory a target
-    states, which a GPU's of that size leaves to the step's own needs."""
+    """A compile-only mesh whose allocator limit is the requested byte count."""
     from dew.nn.kernels.generation import compile_only_gpus
 
     return compile_only_gpus(generation, count, memory_limited_to(limit))
@@ -104,13 +86,8 @@ def fine_tune(mesh, *, ahead=None, width: int | None = None, split=1, remat=None
 
 @functools.cache
 def need_ahead(generation: str, *, split: int, remat: str | None, tiled: bool = False) -> int:
-    """The bytes the fine-tuned step (`fine_tune`) compiled ahead for a compile-only GPU of `generation`
-    needs at `split` microbatches and `remat`, its head tiled where asked: the headroom its compile left of
-    a room past all (`gpus`' 64 GiB, which states exactly that allocator limit, `memory_limited_to`), taken
-    from that room. A cell states its room from such needs, so the plan it claims of a room holds whatever
-    the step's GEMM route or workspace makes them; XLA schedules a tighter room's compile for less, so a cell
-    states the least room its claim allows and reads its premise from the build's own probes too. Measured
-    once a process: the cells that read one need share it (`shared_setup("sm90_full_tiled_needs")`)."""
+    """Measure on the actual backend once per process. Use the measured headroom to construct
+    the tight allocation in each frontier case."""
     from dew.training.ahead import compile_ahead
 
     room = 2**36
@@ -123,10 +100,7 @@ def need_ahead(generation: str, *, split: int, remat: str | None, tiled: bool = 
 
 
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
-    """A bfloat16 decoder's training step compiles ahead for an A100 (`compile_only_gpus("sm80")`): its
-    compile point keys each body's recognition by its equations' parameters, the custom VJP's rules its
-    recognized bodies hold among them, which JAX holds unhashable (row 4783's head: "unhashable type:
-    'Unhashable'")."""
+    """A custom VJP in the bf16 decoder must not prevent recognition during lowering."""
     from dew.training.ahead import compile_ahead
 
     trainer = fine_tune(MeshSpec().build(gpus("sm80")), dtype="bfloat16")
@@ -421,73 +395,56 @@ CLOCKED = ["--trainer.examples", "48", "--trainer.eval-every", "3", "--trainer.c
            "--trainer.multi-host", "False", "--trainer.compilation-cache-dir", "None",
            "--trainer.cooldowns.at", "50%", "--trainer.cooldowns.length", "25%",
            "--optim.lr", "0.001", "optim.schedule:linear"]
-"""The clocked decision run's flags (the clocked GPU cell's): its tickets stream, of no record count, so its
-evaluations and checkpoints are counted in steps (ledger 3153)."""
 
 
-def a_clocked_run_with_a_cooldown_trains_from_its_step_compiled_ahead_compiling_no_other(tmp_path):
-    """A GPU flow's cell (tests/test_gpu_training.py; it trains from a step compiled ahead on this host's own
-    GPU): a decision run on the examples clock under a schedule over the run, with a cooldown, compiled
-    ahead for this GPU's generation (`RunConfig.lower`) and then handed
-    the step it saved (`--trainer.ahead`), trains from that step through its cooldown's branch, its last
-    window's too, and compiles no step program of its own: each batch it steps closes its window as the
-    one it compiled ahead over did (ledgers 2434, 2527)."""
+
+def _clocked(tmp_path):
     from run_kinds import decision
 
     from dew.decision.config import DecisionRunConfig
     from dew.training.ahead import CompiledAhead
 
-    runs, path = tmp_path / "runs", tmp_path / "step.dew-aot"
+    path = tmp_path / "step.dew-aot"
     default = decision(tmp_path, drawn=False)
-    stated = ["--trainer.checkpoint-dir", str(runs), *CLOCKED]
-    # This GPU's own target, its multiprocessors as it counts them (an H100 PCIe's 114).
-    compiling = DecisionRunConfig.cli(["--trainer.name", "ahead", *stated], default=default)
-    with pytest.raises(CompiledAhead):
-        compiling.lower(this_gpus_ahead(path))
-    handed = DecisionRunConfig.cli(["--trainer.name", "handed", *stated, "--trainer.ahead", str(path)],
+    args = ["--trainer.checkpoint-dir", str(tmp_path / "runs"), *CLOCKED]
+    with pytest.raises(CompiledAhead) as compiled:
+        run = DecisionRunConfig.cli(["--trainer.name", "ahead", *args], default=default)
+        run.lower(this_gpus_ahead(path))
+    handed = DecisionRunConfig.cli(["--trainer.name", "handed", *args, "--trainer.ahead", str(path)],
                                    default=default)
+    return compiled.value.ahead, handed
+
+
+def a_clocked_run_with_a_cooldown_trains_from_its_step_compiled_ahead_compiling_no_other(tmp_path):
+    """Train through a cooldown branch and a final partial window from the same compiled step."""
+    _, handed = _clocked(tmp_path)
     with Compiles("step") as compiles:
         state = handed.run()
     assert compiles.count == 0 and int(state.updates) > 0
 
 
 def a_run_handed_an_untuned_file_by_its_command_compiles_its_own(tmp_path, monkeypatch):
-    """A GPU flow's cell (tests/test_gpu_training.py): a decision run compiled ahead through its command line
-    for this GPU's own target (its generation, multiprocessors and memory; no topology: XLA's untuned
-    program) and then handed the file (`--trainer.ahead`), its XLA_FLAGS leaving the autotuner on as a user's
-    do, does not run the file's programs: it compiles its own step on the GPU and trains, said once as an
-    untuned file (`AheadOfTime.runnable`, `UNTUNED`, UB-4792-AHEAD-TIME)."""
+    """A GPU with tuning enabled must reject an offline step built without tuning."""
     from lane_environment import without_flags
-    from run_kinds import decision
 
     from dew._devices import xla_flag
-    from dew.decision.config import DecisionRunConfig
-    from dew.training.ahead import UNTUNED, CompiledAhead
+    from dew.training.ahead import UNTUNED
 
-    runs, path = tmp_path / "runs", tmp_path / "step.dew-aot"
-    default = decision(tmp_path, drawn=False)
-    stated = ["--trainer.checkpoint-dir", str(runs), *CLOCKED]
-    # The autotuner left on from the compile ahead on, as a user's flags leave it: XLA's flags are part of a
-    # step's target (`BuildTarget.flags`), which the run handed it holds to its own.
     flags = without_flags(os.environ.get("XLA_FLAGS", ""), "--xla_gpu_autotune_level")
     monkeypatch.setenv("XLA_FLAGS", flags)
     assert xla_flag("xla_gpu_autotune_level") is None
-    # This GPU's own target, so the file differs from what the run compiles by its tuning alone.
-    with pytest.raises(CompiledAhead) as compiled:
-        DecisionRunConfig.cli(["--trainer.name", "ahead", *stated],
-                              default=default).lower(this_gpus_ahead(path))
-    assert not compiled.value.ahead.tuned
-    handed = DecisionRunConfig.cli(["--trainer.name", "handed", *stated, "--trainer.ahead", str(path)],
-                                   default=default)
+    built, handed = _clocked(tmp_path)
+    assert not built.tuned
     said: list[logging.LogRecord] = []
     heard = logging.Handler(logging.WARNING)
     heard.emit = said.append
-    logging.getLogger("dew.training.ahead").addHandler(heard)
+    log = logging.getLogger("dew.training.ahead")
+    log.addHandler(heard)
     try:
         with Compiles("step") as compiles:
             state = handed.run()
     finally:
-        logging.getLogger("dew.training.ahead").removeHandler(heard)
+        log.removeHandler(heard)
     assert compiles.count >= 1 and int(state.updates) > 0
     assert [record.msg for record in said] == [UNTUNED]
 
@@ -759,6 +716,7 @@ def _cpu_fit(path, count, *, build):
     from dew.training.distributed import under_numerics
 
     fit = dict(steps=3, eval_every=2, log_every=1)
+
     def validation():
         # A one-shot generator per pass. The second, smaller batch needs its own program.
         yield next(Counting())
@@ -818,14 +776,15 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
     assert ran.devices() == {host[0]} and np.asarray(ran).tolist() == [0.0, 2.0, 4.0, 6.0]
     monkeypatch.undo()
     for count in (1, 2):
-        path = tmp_path / f"step-{count}"
-        with uncached():
-            _cpu_fit(path, count, build=True)
-        updates, loaded, compiled = process_support.fresh(
-            "import json, sys; from test_compile_ahead import _cpu_fit; "
-            "print(json.dumps(_cpu_fit(sys.argv[1], int(sys.argv[2]), build=False)))",
-            str(path), str(count), platforms="cpu", flags=process_support.device_flags(1),
-            variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
+        def run(mode):
+            return process_support.fresh(
+                "import json, sys; from test_compile_ahead import _cpu_fit; "
+                "print(json.dumps(_cpu_fit(sys.argv[1], int(sys.argv[2]), build=sys.argv[3]=='build')))",
+                str(tmp_path / f"step-{count}"), str(count), mode, platforms="cpu",
+                flags=process_support.device_flags(1), variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
+
+        run("build")
+        updates, loaded, compiled = run("consume")
         assert updates == 3 and loaded
         assert not compiled, compiled
 
