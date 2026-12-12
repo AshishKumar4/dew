@@ -1243,57 +1243,53 @@ def _kept_sums(x, w, *, interpret):
                          interpret=interpret, name="chunks_kept")(x, w)
 
 
-def _stepped_once(family, rings, step, outs, shape, interpret):
-    """A consumer's walk of `rings` for one `step` from a fresh accumulator of `shape` an output of `outs`,
-    each sum stored into its output."""
-    def walked(wg):
-        del wg
-        found, _ = family.walk(rings, ((step, 0, 1),), (family.zeros(shape),) * len(outs), (), interpret)
-        for out_gmem, value in zip(outs, found, strict=True):
-            out_gmem[...] = value
+def _together(x, w, *, interpret, parts, groups, issue, scratch=()):
+    """One step on tcgen05. Each group owns a sum, all groups share the commit and wait."""
+    from dew.nn.kernels.templates import mosaic_sm100
 
-    return walked
+    family = mosaic_sm100.CHUNKS
+    shape = family.rows, w.shape[1]
+    blocks = {f"x{i}": ((shape[0], CHUNK_DEPTH), jnp.bfloat16) for i in range(parts)}
+    blocks.update({f"w{i}": ((CHUNK_DEPTH, shape[1]), jnp.bfloat16) for i in range(parts)})
+
+    def body(x_gmem, w_gmem, *outs):
+        views = {f"x{i}": (x_gmem, lambda j, i=i: (0, i)) for i in range(parts)}
+        views.update({f"w{i}": (w_gmem, lambda j, i=i: (i, 0)) for i in range(parts)})
+
+        def scope(*tiles, streams):
+            opened = family.opened(streams)
+
+            def step(index, slots, carry, accumulators):
+                slots.acquire_all()
+                readers = issue(family, shape, slots, *tiles)
+                return tuple(read() for read in readers), accumulators
+
+            def walked(wg):
+                sums = (family.zeros(shape),) * groups
+                found, _ = family.walk(opened, ((step, 0, 1),), sums, (), interpret)
+                for out, value in zip(outs, found, strict=True):
+                    out[...] = value
+
+            family.scheduled(1, walked, lambda: family.stream(opened, views, 0, 1))
+
+        family.scoped(scope, *scratch, streams=family.streams(blocks, 2, 1),
+                      products=(1, (), (), (), (), (shape[1],) * groups))
+
+    out = jax.ShapeDtypeStruct(shape, jnp.float32)
+    return family.kernel(body, out_type=(out,) * groups, grid=(1,), grid_names=("programs",), consumers=1,
+                         interpret=interpret, name=issue.__name__)(x, w)
 
 
 def _summed_together(x, w, *, interpret, awaiting: bool = False):
-    """`x_0 @ w_0`, `x_1 @ w_1` and `x_0 @ w_1` on tcgen05's chunks summed together in one step
-    (`summed_together`): each into its own accumulator, one commit and one wait for all. `awaiting`, the
-    last group adds a value into its accumulator, awaiting its own products (`added_into`)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    family = mosaic_sm100.CHUNKS
-    rows, columns = family.rows, w.shape[1]
+    def chunks_together(family, shape, slots):
+        pairs = (("x0", "w0"), ("x1", "w1"), ("x0", "w1"))
+        issues = [lambda acc, a=a, b=b: family.products(acc, slots[a], slots[b]) for a, b in pairs]
+        if awaiting:
+            issues[-1] = lambda acc: family.added_into(family.products(acc, slots["x0"], slots["w1"]),
+                                                       jnp.zeros(shape, jnp.float32), interpret=False)
+        return family.summed_together((shape,) * len(issues), tuple(issues))
 
-    def body(x_gmem, w_gmem, *outs):
-        blocks = dict.fromkeys(('x0', 'x1'), ((rows, CHUNK_DEPTH), jnp.bfloat16))
-        blocks |= dict.fromkeys(('w0', 'w1'), ((CHUNK_DEPTH, columns), jnp.bfloat16))
-
-        def scope(*, streams):
-            rings = family.opened(streams)
-            views = {f'x{k}': (x_gmem, lambda j, k=k: (0, k)) for k in range(2)}
-            views |= {f'w{k}': (w_gmem, lambda j, k=k: (k, 0)) for k in range(2)}
-
-            def step(index, slots, carry, accumulators):
-                del index, carry
-                # Every slot awaited first, so the step's only waits after its first product are the groups'.
-                slots.acquire_all()
-                pairs = (('x0', 'w0'), ('x1', 'w1'), ('x0', 'w1'))
-                issues = [lambda acc, x=x, w=w: family.products(acc, slots[x], slots[w]) for x, w in pairs]
-                if awaiting:
-                    issues[-1] = lambda acc: family.added_into(family.products(acc, slots['x0'], slots['w1']),
-                                                               jnp.zeros((rows, columns), jnp.float32),
-                                                               interpret=False)
-                readers = family.summed_together(((rows, columns),) * 3, tuple(issues))
-                return tuple(read() for read in readers), accumulators
-
-            family.scheduled(1, _stepped_once(family, rings, step, outs, (rows, columns), interpret),
-                             lambda: family.stream(rings, views, 0, 1))
-
-        family.scoped(scope, streams=family.streams(blocks, 2, 1),
-                      products=(1, (), (), (), (), (columns,) * 3))
-
-    out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return family.kernel(body, out_type=(out, out, out), grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="chunks_together")(x, w)
+    return _together(x, w, interpret=interpret, parts=2, groups=3, issue=chunks_together)
 
 
 @INTERPRETS
@@ -1326,39 +1322,18 @@ def test_groups_summed_together_on_tcgen05_issue_every_product_before_one_commit
 
 
 def _staged_together(x, w, *, interpret, shared: bool):
-    """`x_0 @ w_0` and `2 x_0 @ w_0` on tcgen05 summed together by one issuer
-    (`operands.Issuer.summed_together`), each register left operand staged into a shared tile, one for
-    both where `shared`, in the program's together scratch alone."""
-    from dew.nn.kernels.templates import mosaic_sm100, operands
-    family = mosaic_sm100.CHUNKS
-    rows, columns = family.rows, w.shape[1]
-    call = _Call(family, interpret)
+    """Stage the two register left operands in one tile or separate tiles (row 6527)."""
+    from dew.nn.kernels.templates import operands
 
-    def body(x_gmem, w_gmem, *outs):
-        blocks = {'x': ((rows, CHUNK_DEPTH), jnp.bfloat16), 'w': ((CHUNK_DEPTH, columns), jnp.bfloat16)}
+    def staged_together(family, shape, slots, staging, other):
+        held = family.tile_of(slots["x0"])
+        right = operands.Parts((slots["w0"],), jnp.bfloat16)
+        issuer = operands.Issuer(_Call(family, interpret),
+                                 {"left": (staging,), "twice": (staging if shared else other,)})
+        return issuer.summed_together([[("left", held, right)], [("twice", held * 2, right)]])
 
-        def scope(staging, other, *, streams):
-            rings = family.opened(streams)
-            views = {'x': (x_gmem, lambda j: (0, 0)), 'w': (w_gmem, lambda j: (0, 0))}
-
-            def step(index, slots, carry, accumulators):
-                del index, carry
-                slots.acquire_all()
-                held, right = family.tile_of(slots['x']), operands.Parts((slots['w'],), jnp.bfloat16)
-                issuer = operands.Issuer(call, {"left": (staging,), "twice": (staging if shared else other,)})
-                readers = issuer.summed_together([[("left", held, right)], [("twice", held * 2, right)]])
-                return tuple(read() for read in readers), accumulators
-
-            family.scheduled(1, _stepped_once(family, rings, step, outs, (rows, columns), interpret),
-                             lambda: family.stream(rings, views, 0, 1))
-
-        tile = plgpu.SMEM((rows, CHUNK_DEPTH), jnp.bfloat16)
-        family.scoped(scope, tile, tile, streams=family.streams(blocks, 2, 1),
-                      products=(1, (), (), (), (), (columns,) * 2))
-
-    out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return family.kernel(body, out_type=(out, out), grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="staged_together")(x, w)
+    tile = plgpu.SMEM((x.shape[0], CHUNK_DEPTH), jnp.bfloat16)
+    return _together(x, w, interpret=interpret, parts=1, groups=2, issue=staged_together, scratch=(tile, tile))
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["one tile", "a tile each"])

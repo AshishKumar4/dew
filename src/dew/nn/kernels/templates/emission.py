@@ -35,6 +35,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew import _records
 from dew.nn import derivative_kinds, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, launches, multiprocessor, targets
@@ -2077,11 +2078,10 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
         found = counting.result()
         return _launched(kernel, stated, forms, buffers) if found is None else found
     settled: Launched | None = None
-    token = _COUNTING_HERE.set(True)
     try:
-        return (settled := _kept(kernel, stated, key, forms, buffers))
+        with _records.scoped(_COUNTING_HERE, True):
+            return (settled := _kept(kernel, stated, key, forms, buffers))
     finally:
-        _COUNTING_HERE.reset(token)
         with _COUNTING:
             del _IN_FLIGHT[key]
             if settled is not None:
@@ -2367,11 +2367,8 @@ def live_points(kernel) -> tuple[tuple[liveness.Point, ...], ...]:
     at no steps with them asked for (`_Counting.rose`); a body run more than once (a loop's counted trips,
     each warp of a warp-specialized body, each arm of a branch) its points each time. A role's most words
     of any point are its `Launched.live`."""
-    token = _LIVE_POINTS.set(True)
-    try:
+    with _records.scoped(_LIVE_POINTS, True):
         return tuple(role.points for role in emitted_of(kernel, Stated(steps=0)).roles)
-    finally:
-        _LIVE_POINTS.reset(token)
 
 
 def launched_of(kernel) -> Launched:

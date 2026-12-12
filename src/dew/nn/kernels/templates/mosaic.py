@@ -34,7 +34,7 @@ from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew import _cache
+from dew import _cache, _records
 from dew.algebra import bits
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import generation, launches
@@ -199,11 +199,8 @@ def per_role(index: int | jax.Array, roles: int, run: Callable[[int, int | jax.A
     """`run(role, index)` for the role `index` names among `roles` (a static one alone), each built at its
     static index (`ROLE`): Mosaic GPU slices swizzled tiles at static columns (a traced one spilled)."""
     def built(role):
-        token = ROLE.set(role)
-        try:
+        with _records.scoped(ROLE, role):
             run(role, index)
-        finally:
-            ROLE.reset(token)
 
     if isinstance(index, int):
         built(index)
@@ -303,21 +300,15 @@ def committed_here() -> Iterator[Callable[[], int]]:
     groups in flight waits on the product's own (`Issuer.product_with`), where a declared count a branch
     committed fewer than read the product unfinished (row 10851)."""
     block = [jax_core.find_top_trace(()), 0]
-    token = _HERE.set((*_HERE.get(), block))
-    try:
+    with _records.scoped(_HERE, (*_HERE.get(), block)):
         yield lambda: block[1]
-    finally:
-        _HERE.reset(token)
 
 
 def predicated(issue: Callable):
     """`issue()`, its groups committed under a predicate a run decides, within any it is issued under
     (`sure_commits`)."""
-    token = _PREDICATED.set(_PREDICATED.get() + 1)
-    try:
+    with _records.scoped(_PREDICATED, _PREDICATED.get() + 1):
         return issue()
-    finally:
-        _PREDICATED.reset(token)
 
 
 def laid(condition, like: jax.Array) -> jax.Array:
@@ -2304,11 +2295,8 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         Kimi Linear intra walk staged 18 a step, their fences 5.7k of a warp's 85.1k cycles). No product
         issues within it (`issuing`). Each store keeps its own barriers, the fork dropping one that repeats
         the one before it (`core._drop_repeated_barriers`): stores in a row meet once between each two."""
-        token = _STAGING.set(True)
-        try:
+        with _records.scoped(_STAGING, True):
             yield
-        finally:
-            _STAGING.reset(token)
         self.published()
 
     def converted(self, codes, into, interpret: bool, *, row_scale: jax.Array | None = None) -> Ref:

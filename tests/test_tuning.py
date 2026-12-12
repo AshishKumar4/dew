@@ -453,14 +453,16 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     def compiled(config):
         return threading.get_ident(), generation.assumption(), jax.sharding.get_abstract_mesh()
 
-    futures = tuning._candidate_compiles(call.op, call.keyed, [call], compiled)
-    ran = [future.result() for future in futures.values()]
+    accepted = tuning._candidate_compiles(call.op, call.keyed, [call], compiled)
+    ran = accepted.values()
     assert ran and set(_Facted.asked) == {76}
     assert all(thread != threading.get_ident() for thread, _, _ in ran)
     assert all((assumed, mesh) == (own.assumption, own.abstract) for _, assumed, mesh in ran)
-    assert {_Facted.REFUSED, _Facted.UNSPACED}.isdisjoint(futures)
+    assert {_Facted.REFUSED, _Facted.UNSPACED}.isdisjoint(accepted)
     [plain] = _facted_calls(catalog)
-    assert {_Facted.REFUSED, _Facted.UNSPACED} <= set(tuning._measurable(plain.op, plain.keyed, [plain]))
+    allowed = tuning._candidate_compiles(plain.op, plain.keyed, [plain], compiled)
+    assert {_Facted.REFUSED, _Facted.UNSPACED} <= set(allowed)
+    assert all(place[1:] == (catalog.assumption, catalog.abstract) for place in allowed.values())
 
 
 @pytest.mark.parametrize("viewed", [False, True], ids=["list", "read-only view of a dict"])

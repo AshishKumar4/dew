@@ -15,7 +15,6 @@ import contextlib
 import copy
 import dataclasses
 import functools
-import hashlib
 import importlib.util
 import json
 import os
@@ -47,7 +46,7 @@ from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, tuning
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
-from dew.nn.kernels.lowered import kernel_calls, triton_kernels, unsynced_commits
+from dew.nn.kernels.lowered import kernel_callers, kernel_calls, triton_kernels, unsynced_commits
 from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
 
@@ -353,8 +352,7 @@ def compile_kernels(cases, generation: str) -> list[dict]:
         if compiled is None:
             continue
         launched, calls = compiled
-        record.update(triton_evidence(calls, launched),
-                      launches=Counter(UNIQUIFIED.sub("", name) for name, _ in launched))
+        record.update(triton_evidence(calls, launched))
     return found
 
 
@@ -370,12 +368,14 @@ def triton_evidence(calls: dict[str, int], launched: list[tuple[str, int]]) -> d
     launches: dict[str, list[int]] = {}
     for name, shared in launched:
         launches.setdefault(UNIQUIFIED.sub("", name), []).append(shared)
+    counts = {name: len(sizes) for name, sizes in launches.items()}
     if not calls:
-        return {"error": "XLA's program calls no Triton kernel"}
-    unlaunched = sorted(name for name, count in calls.items() if len(launches.get(name, ())) < count)
-    if unlaunched:
-        return {"error": f"no launch of its own states the shared bytes of {', '.join(unlaunched)}"}
-    return {"shared": max(size for name in calls for size in launches[name])}
+        return {"launches": counts, "error": "XLA's program calls no Triton kernel"}
+    missing = sorted(name for name, count in calls.items() if counts.get(name, 0) < count)
+    if missing:
+        return {"launches": counts,
+                "error": f"no launch of its own states the shared bytes of {', '.join(missing)}"}
+    return {"launches": counts, "shared": max(size for name in calls for size in launches[name])}
 
 
 def _uncertified_since(uncertified: dict) -> list[str]:
@@ -390,15 +390,6 @@ def _certifications_read(certifications) -> list[dict]:
              "kernels": {name: [binary.registers, binary.spills, binary.refused]
                          for name, (_, binary) in found.kernels.items()}}
             for found in certifications]
-
-
-def _callers(calls) -> dict[str, list[str]]:
-    """Each caller of each Mosaic body in program order. A shared body can have several models."""
-    owners: dict[str, dict[str, None]] = {}
-    for call in calls:
-        if call.caller is not None:
-            owners.setdefault(assembled.launch_name(call.name, call.launch), {})[call.caller] = None
-    return {name: list(digests) for name, digests in owners.items()}
 
 
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
@@ -440,27 +431,17 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         record["certifications"] = _certifications_read(held[certifying:])
     if evidence is not None and kept is not None:
         record["trace_evidence"] = evidence(kept[0])
-    record["lowered"] = hashlib.sha256(lowered.as_text().encode()).hexdigest()
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
     if unsynced := [found for call in calls for found in unsynced_commits(call.ir)]:
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
     modules = record["modules"] = report.kernel_modules(calls)
-    record["callers"] = _callers(calls)
+    record["callers"] = {name: list(owners) for name, owners in kernel_callers(calls).items()}
     # Certification may already have run in an earlier case. Keep only the modules under test.
     record["certified"] = {name: module for found in held for name, (module, _) in found.kernels.items()
                            if modules.get(name) == module}
     if directory is not None:
         record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
-    if (same := (earlier or {}).get(record["lowered"])) is not None:
-        # Another build's run selected this program: its compile's evidence is this run's, judged as this
-        # run's build assembles it (`_run`).
-        record.update({field: same[field] for field in ("binaries", "route", "thunks") if field in same},
-                      same=same["name"])
-        return None
-    # A process whose persistent compilation cache is on keeps it on here (JAX settles that once a
-    # process): a compile-only device's entry reads back as unloadable, with a warning, and compiles. Its
-    # record kept by what decides it (`compile_records`), so an unchanged program compiles once a toolchain.
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
     mesh = _device(generation, expected.axes) if expected is not None else None
 
@@ -468,17 +449,20 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         executable = lowered.compile()
         if compiling is not None:
             _held_printed(compiling, modules)
-        # Its compiled module, the facts its route is read from by each run's readers (`_route`).
-        (module,) = executable.runtime_executable().hlo_modules()
-        serialized = None if mesh is None else module.as_serialized_hlo_module_proto()
-        return {"thunks": [[name, base64.b64encode(proto).decode()]
-                           for name, proto in assembled.executable_thunks(executable)],
-                "module": None if serialized is None else base64.b64encode(serialized).decode(),
-                "program": True}
+        evidence = {"thunks": compile_records.encoded(assembled.executable_thunks(executable)), "program": True}
+        if mesh is not None:
+            (module,) = executable.runtime_executable().hlo_modules()
+            evidence["module"] = base64.b64encode(module.as_serialized_hlo_module_proto()).decode()
+        return evidence
 
     try:
         with printing:
-            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled, printing=True)
+            key = record["lowered"] = _record_key(lowered, generation, mesh)
+            if (same := (earlier or {}).get(key)) is not None:
+                record.update({k: same[k] for k in ("binaries", "route", "thunks") if k in same},
+                              same=same["name"])
+                return None
+            made = compile_records.kept(key, compiled, printing=True)
     except jax.errors.JaxRuntimeError as error:
         asked = report.shared_asked(error)
         if asked is None:
@@ -489,7 +473,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     finally:
         if compiling is not None:
             _read_printed(compiling.glob("*.ptx"), modules)
-    thunks = [(name, base64.b64decode(proto)) for name, proto in made["thunks"]]
+    thunks = compile_records.thunks_of(made)
     if directory is not None:
         record["binaries"] = _executable_binaries(thunks, modules, judge, decoded=decoded)
     if expected is not None and mesh is not None:
@@ -507,7 +491,8 @@ def _native_ptxas(generation: str) -> Path | None:
     return ptxas_of(native[0]) if native else None
 
 
-def _record_key(lowered, generation: str, mesh: Mesh | None, options: object = None) -> str:
+def _record_key(lowered, generation: str, mesh: Mesh | None,
+                options: jax.stages.CompilerOptions | None = None) -> str:
     """`compile_records.key` of `lowered`'s compile under `options` for the compile-only devices it targets
     (their kinds) and, for a route, the mesh it is read over, its kernels assembled for `generation` by the
     ptxas this process's Mosaic GPU compiles with (`_native_ptxas`)."""
@@ -526,11 +511,10 @@ def _certifications_kept(generation: str) -> Iterator[None]:
 
     def compiled_alone(lowered, compiled: Callable) -> list[tuple[str, bytes]]:
         def made() -> dict:
-            return {"thunks": [[name, base64.b64encode(proto).decode()] for name, proto in compiled(lowered)]}
+            return {"thunks": compile_records.encoded(compiled(lowered))}
 
         stated = _record_key(lowered, generation, None, compiling.targeted(lowered, None))
-        kept = compile_records.kept(stated, made, printing=True)
-        return [(name, base64.b64decode(proto)) for name, proto in kept["thunks"]]
+        return compile_records.thunks_of(compile_records.kept(stated, made, printing=True))
 
     with report.compiling_alone(compiled_alone):
         yield
@@ -559,9 +543,8 @@ def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, 
                         if module is not None and (binary := binaries[module].binary) is not None]
             if len(supplied) == len(entries):
                 return [dataclasses.asdict(item) for item in supplied]
-    if not decoded:
-        return [dataclasses.asdict(item) for item, _ in entries]
-    return [dataclasses.asdict(assembled.decoded_entry(item, elf)) for item, elf in entries]
+    return [dataclasses.asdict(item) for item in assembled.decoded_entries(entries, decoded=decoded)]
+
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
     """Each Mosaic GPU call's resource estimate by its kernel's name and launch (`assembled.launch_name`),

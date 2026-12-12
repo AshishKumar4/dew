@@ -23,6 +23,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.typing import DTypeLike
 
+from dew import _records
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels.templates import axes, swizzling
 
@@ -49,11 +50,8 @@ def unread() -> Iterator[None]:
     reads no slot, and whose first fills follow its scope's entry, which every warpgroup meets (a collective
     `run_scoped`). A loading consumer's first fills keep it (`fed.Feed.primed`): its rings' scope may reuse
     memory its own threads were reading."""
-    token = _UNREAD.set(True)
-    try:
+    with _records.scoped(_UNREAD, True):
         yield
-    finally:
-        _UNREAD.reset(token)
 
 
 def produced(body: Callable[[], None]) -> Callable[[], None]:

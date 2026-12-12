@@ -39,7 +39,7 @@ import compile_evidence
 import jax
 import jaxlib
 
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import assembled, compiling
 
 SCHEMA = 3
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""
@@ -79,16 +79,25 @@ def settings() -> str:
     return json.dumps([os.environ.get("XLA_FLAGS", ""), mosaic])
 
 
-def key(lowered: jax.stages.Lowered, options: object, devices: object, ptxas: Path | None,
-        arch: str) -> str:
+def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, devices: object,
+        ptxas: Path | None, arch: str) -> str:
     """The test cache's key of the record of `lowered`'s compile under `options` for `devices` (their kinds),
     its kernels assembled by `ptxas` for `arch`: the digest of the schema, the builds (`builds`), the
     process's compile settings (`settings`), ptxas's version, the target, the options, whether its reader
     prints Mosaic GPU's PTX (`DUMPS`: a record whose compile printed it holds it, `printed_for`) and the
     program's text (the module's docstring)."""
-    stated = json.dumps([SCHEMA, builds(), settings(), compile_evidence.version(ptxas), arch, repr(options),
+    settings_key = compiling.option_key(lowered, options) or repr(None)
+    stated = json.dumps([SCHEMA, builds(), settings(), compile_evidence.version(ptxas), arch, settings_key,
                          repr(devices), DUMPS in os.environ])
     return PREFIX + hashlib.sha256(stated.encode() + b"\0" + lowered.as_text().encode()).hexdigest()
+
+
+def encoded(thunks: list[tuple[str, bytes]]) -> list[list[str]]:
+    return [[name, base64.b64encode(proto).decode()] for name, proto in thunks]
+
+
+def thunks_of(body: dict) -> list[tuple[str, bytes]]:
+    return [(name, base64.b64decode(proto)) for name, proto in body["thunks"]]
 
 
 def printed(directory: str | None) -> dict[str, tuple[int, int]]:
@@ -135,9 +144,10 @@ def printed_for(body: dict, directory: str | None) -> bool:
     later reader no PTX to judge (the kernels audit of 2026-12-05, row 15492)."""
     if directory is None:
         return True
-    thunks = [(name, base64.b64decode(proto)) for name, proto in body.get("thunks", ())]
+    if "thunks" not in body:
+        return False
     wanted = {assembled.launch_name(binary.kernel, binary.launch)
-              for binary, _ in assembled.carried_entries(thunks) if binary.kind == "mosaic_gpu"}
+              for binary, _ in assembled.carried_entries(thunks_of(body)) if binary.kind == "mosaic_gpu"}
     return wanted <= usable_dumps(body["dumps"]).keys()
 
 

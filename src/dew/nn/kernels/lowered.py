@@ -828,6 +828,17 @@ def kernel_bodies(calls: Iterable[KernelCall]) -> dict[str, KernelCall]:
     return found
 
 
+def kernel_callers(calls: Iterable[KernelCall]) -> dict[str, dict[str, str]]:
+    """Each Mosaic body's calling launches and their module hashes, in program order.
+    A binary shared by several callers must be checked against every caller's model."""
+    owners: dict[str, dict[str, str]] = {}
+    for call in calls:
+        if call.kind == "mosaic_gpu" and call.caller is not None:
+            name = assembled.launch_name(call.name, call.launch)
+            owners.setdefault(name, {})[call.caller] = call.config
+    return owners
+
+
 def _kernel(call: KernelCall) -> Hashable:
     """A call's kernel as its compiler tells kernels apart: a Mosaic GPU kernel's hash (`KernelCall.config`,
     which Mosaic takes of its module without debug information), any other's IR and config."""

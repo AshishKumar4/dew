@@ -314,44 +314,9 @@ CROSSING_SHAPE = "llama up"
 its plain form's crossed with them (`CROSSED_FORMS`' rule), its boundaries the plain form's."""
 
 
-PLAIN_FORMS = ("forward", "forward bf16", "forward fp16", "input gradient", "input gradient fp16",
-               "kernel gradient", "kernel gradient fp32", "kernel gradient fp16", "dense kernel gradient")
-"""The forms every family's GEMM launches emit: each product and output dtype they take, and a dense kernel
-gradient, its stages read as loaded (`mosaic_tgmm.rows_unstaged`)."""
-
-FP8_FORMS = ("forward fp8",)
-"""The FP8 forms a family whose products take FP8 operands emits (`Family.fp8_formats`)."""
-
-EXACT_FORMS = ("kernel gradient exact fp32", "forward exact fp32", "input gradient exact fp32",
-               "dense kernel gradient exact fp32")
-"""The exactly summed forms every family emits: an fp32 output of 16-bit products
-(`templates.product.promoted`)."""
-
-HOOKED_FORMS = ("normed biased forward", "normed biased input gradient",
-                "normed kernel gradient", "exact normed kernel gradient", "fp16 normed biased forward",
-                "cast forward", "gated forward", "gated kernel gradient", "residual forward",
-                "two bf16 outputs forward", "scaled forward", "row scaled forward")
-"""The hooked and exactly summed forms a family whose model counts what they hold emits
-(every family's model counts them): prologues (a norm, a cast, SwiGLU's gate tile, where its kernels lower a
-prologue over a side tile, `Family.takes_prologue_tiles`), epilogues over side vectors and a
-side tile, a second output, and the running sum, each priced by what it materializes
-(`grouped_matmul._Mosaic.registers`)."""
-
-PROLOGUE_FORMS = ("normed biased forward", "normed biased input gradient", "normed kernel gradient",
-                  "exact normed kernel gradient", "fp16 normed biased forward", "cast forward",
-                  "gated forward", "gated kernel gradient")
-"""The hooked forms with a prologue, which prepares a consumer's step (`Family.issues_in_consumers`)."""
-
-PROLOGUE_TILED_FORMS = ("gated forward", "gated kernel gradient")
-"""The hooked forms whose prologue reads a side operand's tile (SwiGLU's gate)."""
-
-PAIRED_FORMS = ("paired swiglu forward", "paired forward", "paired forward exact fp32")
-"""The paired products a family whose launches take a pair whole emits (`Family.takes_pairs`, row 2100)."""
-
-
+@functools.cache
 def _gemm_forms(rows: int, depth: int, width: int, groups: int) -> list:
-    """Each GEMM Mosaic launch form (`PLAIN_FORMS`, `PAIRED_FORMS`, `HOOKED_FORMS`) at a projection's
-    extents: its name, launch, abstract operands and options."""
+    """Abstract fixture for each GEMM form, shared by the capability matrix and the compile gate."""
     from test_gemm_paired import swiglu
     from test_gemm_template import biased, casted, doubled, gated, normed, scaled, scaled_rows, silu_residual
 
@@ -418,15 +383,15 @@ def _gemm_forms(rows: int, depth: int, width: int, groups: int) -> list:
           "hooks": hooks(epilogue=scaled, epilogue_axes=(("columns",),), out_dtypes=("float32",))}),
         ("row scaled forward", gmm, (x, w, sizes, (), (vector((rows,)),)),
          {**forward, "hooks": hooks(epilogue=scaled_rows, epilogue_axes=(("rows",),))}),
-        ("paired swiglu forward", gmm, (x, w, sizes, (), (), w),
-         {**forward, "hooks": hooks(epilogue=swiglu)}),
-        ("paired forward", gmm, (x, w, sizes, (), (), w),
-         {**forward, "hooks": hooks(out_dtypes=("bfloat16", "bfloat16"))}),
+        ("paired swiglu forward", gmm, (x, w, sizes),
+         {**forward, "paired": w, "hooks": hooks(epilogue=swiglu)}),
+        ("paired forward", gmm, (x, w, sizes),
+         {**forward, "paired": w, "hooks": hooks(out_dtypes=("bfloat16", "bfloat16"))}),
         # Each product summed apart, two running sums beside two steps' products (a paired product into fp32
         # at a precision above the default: the gathered cells' paired product spilled on a GH200 where the
         # model counted one product's pair).
-        ("paired forward exact fp32", gmm, (x, w, sizes, (), (), w),
-         {**forward, "out_dtype": "float32", "exact_sums": True,
+        ("paired forward exact fp32", gmm, (x, w, sizes),
+         {**forward, "paired": w, "out_dtype": "float32", "exact_sums": True,
           "hooks": hooks(out_dtypes=("float32", "float32"))}),
     ]
 
@@ -489,9 +454,8 @@ def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_cou
         target = generation.gpu_target()
         for name, launch, args, options in calls:
             ba = launch.bind(*args, **options)
-            if not launch.eligible(ba, target):
+            if (config := launch.eligible_tile(ba, target)) is None:
                 continue
-            config = launch.derived(ba, target)
             configs = {(f"{name} {config}", None): config}
             if every_consumer_count:
                 family = pricing.family_of(config, jnp.bfloat16)
@@ -571,21 +535,27 @@ def _model(launch, ba, config) -> resources.RegisterModel:
 
 
 def _emitted_forms(family) -> set[str]:
-    """The forms a family's GEMM launches emit: plain, exactly summed, hooked where its kernels lower prologue
-    tiles, paired where they take a pair, FP8 where its products take FP8, none whose step prepares them where
-    its consumers do not issue their products; at every projection, its widths padded to whole tiles."""
+    """Derive the expected cases from the fixtures' operands and the family contract alone.
+    The implementation's own eligibility check must never decide what coverage it owes."""
     if family is None:
         return set()
-    tiled = () if family.takes_prologue_tiles else PROLOGUE_TILED_FORMS
-    forms = {*PLAIN_FORMS, *(PAIRED_FORMS if family.takes_pairs else ()), *EXACT_FORMS,
-             *(set(HOOKED_FORMS) - set(tiled)),
-             *(FP8_FORMS if family.fp8_formats else ())}
-    if not family.issues_in_consumers:
-        # A dense kernel gradient's step prepares nothing (`mosaic_tgmm.rows_unstaged`); a prologue's does.
-        rewritten = mosaic_gpu.prologue_rewritten(family, lambda rows: rows)
-        forms = {form for form in forms
-                 if (form.startswith("dense") or ("kernel gradient" not in form and form not in EXACT_FORMS))
-                 and (form not in PROLOGUE_FORMS or (rewritten and "kernel gradient" not in form))}
+    forms = set()
+    for name, launch, operands, options in _gemm_forms(*GEMM_SHAPES[CROSSING_SHAPE]):
+        hooks = options.get("hooks", Hooks())
+        paired = "paired" in options
+        fp8 = operands[0].dtype == jnp.float8_e4m3fn
+        if (paired and not family.takes_pairs) or (fp8 and not family.fp8_formats):
+            continue
+        if not family.takes_prologue_tiles and any(len(axes) > 1 for axes in hooks.prologue_axes):
+            continue
+        if not family.issues_in_consumers and not options.get("dense"):
+            if isinstance(launch, grouped_matmul.MosaicTgmm):
+                continue
+            if hooks.prologue is not None and not mosaic_gpu.prologue_rewritten(family, hooks.prologue):
+                continue
+            if options.get("exact_sums") and not (fp8 or paired):
+                continue
+        forms.add(name)
     return forms
 
 
@@ -628,6 +598,7 @@ def _grouped_unaligned(generation_name: str, shape: str, missing: set[str]) -> s
     return found
 
 
+@functools.cache
 def _family_first(generation_name: str) -> bool:
     """Whether `generation_name` is the first of the gate's generations (`gate_generations`, by capability)
     whose most capable bundle is its family's (`bundles.of`'s name): the one that compiles the family's
@@ -640,6 +611,7 @@ def _family_first(generation_name: str) -> bool:
     return False
 
 
+@functools.cache
 def _generation_forms(generation_name: str) -> set[str]:
     """The forms a generation's GEMM launches emit (`_emitted_forms`), each on the most capable issuer
     whose bundle takes it (`bundles.groups`)."""
@@ -790,11 +762,9 @@ def resources(run):
 
 BUILD_VERDICTS = GATE_CASE + """
 mode, calls, refused = sys.argv[1], [], set()
-lowered_for, remade, read_kernels = kc.lowered_for, kc._Rebuilt.__call__, kc._read_kernels
-
-def counting(*args, **kwargs):
-    calls.append(True)
-    return lowered_for(*args, **kwargs)
+remade, read_kernels = kc._Rebuilt.__call__, kc._read_kernels
+def observed():
+    return forward()._replace(trace_evidence=lambda trace: calls.append(trace.out_info))
 
 def judging(self, kernels):
     found = remade(self, kernels)
@@ -814,11 +784,11 @@ def verdict(build, run):
     return {"build": build, "lowered": run["lowered"], "same": "same" in run, "traced": len(calls),
             "certifications": run["certifications"], "kernels": resources(run)}
 
-kc.lowered_for, kc._Rebuilt.__call__, kc._read_kernels = counting, judging, reading
+kc._Rebuilt.__call__, kc._read_kernels = judging, reading
 records = []
 if mode == "together":
     with report.refusals():
-        case, alike = forward(), kc._judged_alike
+        case, alike = observed(), kc._judged_alike
         for arm in ("traced", "alike", "planted"):
             calls.clear()
             plant = arm == "planted"
@@ -827,7 +797,7 @@ if mode == "together":
             [(build, run)] = first["builds"].items()
             records.append(dict(verdict(build, run), first=first["lowered"], models=run["stated_models"]))
 else:
-    case = forward()
+    case = observed()
     for build in kc.each_build("sm90"):
         for _ in range(2):
             calls.clear()
@@ -916,20 +886,17 @@ def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_p
 
 STORED_COMPILE = GATE_CASE + """
 import compile_evidence, compile_records, functools, hashlib, os
+from dew.telemetry.compiles import Compiles
 
 mode, path = sys.argv[1:]
 store = json.load(open(path)) if os.path.exists(path) else {}
-compile_records.STORE[:] = [store.get, store.__setitem__]
-made, kept = {"launches": 0, "programs": 0}, compile_records.kept
+made = {"launches": 0, "programs": 0}
 
-def counted(stated_key, compile, **printing):
-    def compiled():
-        result = compile()
-        made["programs" if result.get("program") else "launches"] += 1
-        return result
-    return kept(stated_key, compiled, **printing)
+def write(key, evidence):
+    made["programs" if evidence.get("program") else "launches"] += 1
+    store[key] = evidence
 
-compile_records.kept = counted
+compile_records.STORE[:] = [store.get, write]
 """
 
 KEPT_COMPILES = STORED_COMPILE + """
@@ -937,9 +904,11 @@ if mode == "ptxas":
     stated = compile_evidence.version
     compile_evidence.version = lambda tool: stated(tool) + " (another build)"
 with report.refusals():
-    [found] = kc._compiled_here([forward()], "sm90")
+    case = forward()
+    with Compiles(None) as compiled:
+        [found] = kc._compiled_here([case], "sm90")
 json.dump(store, open(path, "w"))
-print(json.dumps({"made": made, "kernels": resources(found),
+print(json.dumps({"made": made, "compiles": compiled.count, "kernels": resources(found),
                   **{key: found[key] for key in ("lowered", "binaries", "thunks", "certifications")}}))
 """
 
@@ -962,6 +931,7 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     fill, hit = ran("fill"), ran("hit")
     assert fill["made"]["launches"] and fill["made"]["programs"], fill["made"]
     assert hit["made"] == {"launches": 0, "programs": 0}, hit["made"]
+    assert fill.pop("compiles") > hit.pop("compiles") == 0
     assert {key: value for key, value in hit.items() if key != "made"} == {
         key: value for key, value in fill.items() if key != "made"}
     for other in (ran("ptxas"), ran("flag", "--xla_gpu_enable_command_buffer=")):
@@ -1020,9 +990,11 @@ kc.collective_axes = collectives
 expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
 case = configs.support.KernelCase("nvfp4 16 rows", functools.partial(configs._nvfp4_projected, 16, None),
                                   expected=expected)
-[found] = kc.compile_mosaic_kernels([case], "sm80")
+with Compiles(None) as compiled:
+    [found] = kc.compile_mosaic_kernels([case], "sm80")
 json.dump(store, open(path, "w"))
-print(json.dumps({"route": found["route"], "made": sum(made.values()), "read": read}))
+print(json.dumps({"route": found["route"], "made": sum(made.values()), "read": read,
+                  "compiles": compiled.count}))
 """
 
 
@@ -1039,7 +1011,8 @@ def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
     filled, reread = (_gate_run(ROUTED_KEPT, mode, str(store)) for mode in ("fill", "reread"))
     assert filled["made"] and filled["read"], filled
     assert filled["route"]["collectives"] == [] and filled["route"]["launches"] == ["dew_gmm"], filled
-    assert reread["made"] == 0 and reread["read"] == filled["read"], reread
+    assert filled["compiles"] > reread["compiles"] == reread["made"] == 0
+    assert reread["read"] == filled["read"], reread
     assert reread["route"]["collectives"] == [["all-reduce", ["data"]]], reread
 
 
@@ -1193,6 +1166,7 @@ def _contract_cases(generation_name: str, form: str | None = None) -> list:
     return list(found.values())
 
 
+@functools.cache
 def _family_forms(generation_name: str) -> set[str]:
     """The forms a generation's most capable bundle emits (`_emitted_forms`): its family contract's."""
     return _emitted_forms(bundles.of(generation_name, jnp.bfloat16))
@@ -1365,9 +1339,8 @@ def test_each_gemm_tpu_mainloop_compiles_at_its_picks_with_libtpu(tpu):
         target = generation.gpu_target()
         for name, launch, args, options in calls:
             ba = launch.bind(*args, interpret=False, **options)
-            if not launch.eligible(ba, target):
+            if (config := launch.eligible_tile(ba, target)) is None:
                 continue
-            config = launch.derived(ba, target)
             configured = functools.partial(launch.replace(config=config), interpret=False, **options)
             taken.add(name)
             cases.append(support.KernelCase(f"{name} {config}",

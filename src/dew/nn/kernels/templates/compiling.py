@@ -20,9 +20,11 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
+from dew import _records
 from dew._devices import backend_option, deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
@@ -121,7 +123,7 @@ class InFlight:
                     running, seen = number in self.running, time.monotonic()
                 if running:
                     _log.warning("XLA was still compiling %s %.0f s in, its options %s", held.named,
-                                 seen - held.began, Said(held.options))
+                                 seen - held.began, Said(held.lowered, held.options))
 
 
 _IN_FLIGHT = InFlight()
@@ -221,22 +223,7 @@ def at_run_time(lowered: jax.stages.Lowered) -> bool:
     devices = target_devices(lowered)
     if DEVICELESS_CONVOLUTION_PICKS or not devices or not deviceless(next(iter(devices))):
         return False
-    return any_op(lowered, lambda op: op.name == "stablehlo.convolution")
-
-
-def any_op(lowered: jax.stages.Lowered, holds: Callable[[ir.Operation], bool]) -> bool:
-    """Whether an operation of `lowered`'s StableHLO `holds`, its walk stopped at the first."""
-    found = False
-
-    def visit(op: ir.Operation) -> ir.WalkResult:
-        nonlocal found
-        found = holds(op)
-        return ir.WalkResult.INTERRUPT if found else ir.WalkResult.ADVANCE
-
-    module = lowered.compiler_ir("stablehlo")
-    assert module is not None, "a lowered program states its StableHLO module"
-    module.operation.walk(visit)
-    return found
+    return _requirements(lowered).convolution
 
 
 def left_at_run(compiled: jax.stages.Compiled) -> bool:
@@ -346,7 +333,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     compiled_with = targeted(lowered, options)
     # Its options as JAX's persistent cache keys its compile by them (tests/cache_keys.py reads them),
     # written only where the log is read.
-    _log.debug("a compile's options: %s", Said(compiled_with))
+    _log.debug("a compile's options: %s", Said(lowered, compiled_with))
 
     def compile() -> jax.stages.Compiled:
         try:
@@ -396,7 +383,8 @@ class CompiledOnce:
             compiled = compile()
         except BaseException as refused:
             with self.lock:
-                self.held.pop(key, None)
+                if self.held.get(key) is pending:
+                    del self.held[key]
             pending.set_exception(refused)
             raise
         pending.set_result(compiled)
@@ -434,14 +422,15 @@ def compiled_once() -> Iterator[None]:
         held.released()
 
 
+@dataclasses.dataclass(frozen=True)
 class Said:
-    """A compile's options as a log line writes them, made only where the line is written (`str`)."""
+    """Render the effective options only when the log line is written."""
 
-    def __init__(self, options: jax.stages.CompilerOptions | None):
-        self.options = options
+    lowered: jax.stages.Lowered
+    options: jax.stages.CompilerOptions | None
 
     def __str__(self) -> str:
-        return json.dumps(sorted((self.options or {}).items()), default=str)
+        return json.dumps(sorted(overrides(self.lowered, self.options).items()), default=str)
 
 
 AUTOTUNE_CACHE_READ = 2
@@ -458,11 +447,8 @@ def for_devices() -> Iterator[None]:
     ahead, into a file or the persistent cache a run reads, `dew.training.ahead`): it takes every tuned
     choice from the autotune cache a device run wrote and fails where one is missing (`targeted`), so no
     untuned program reaches a device under a tuned key (row 6046)."""
-    held = _FOR_DEVICES.set(True)
-    try:
+    with _records.scoped(_FOR_DEVICES, True):
         yield
-    finally:
-        _FOR_DEVICES.reset(held)
 
 
 @contextlib.contextmanager
@@ -471,11 +457,8 @@ def read_offline() -> Iterator[None]:
     `for_devices` holds around it (a call's plan judging a program no device runs, inside a prepare that
     compiles a step ahead): it skips the autotuner and keeps XLA's sorts as they fall back (`offline`,
     `targeted`'s offline compile), so it needs no device run's tuning."""
-    held = _FOR_DEVICES.set(False)
-    try:
+    with _records.scoped(_FOR_DEVICES, False):
         yield
-    finally:
-        _FOR_DEVICES.reset(held)
 
 
 _KERNELS_READ: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_kernels_read", default=False)
@@ -486,11 +469,8 @@ def kernels_read() -> Iterator[None]:
     """Within the block, a GPU compile is one read for its kernels' binaries alone and run nowhere (a
     certification's, `_launch_binaries`): read offline on an attached GPU as on a compile-only one
     (`offline`), so a run's certifications and a deviceless build's are one compile under one key."""
-    held = _KERNELS_READ.set(True)
-    try:
+    with _records.scoped(_KERNELS_READ, True):
         yield
-    finally:
-        _KERNELS_READ.reset(held)
 
 
 def offline(devices: Sequence) -> bool:
@@ -558,56 +538,75 @@ EXACT_DIVISION = ("-nvptx-prec-divf32", "2")
 xla/service/gpu/llvm_gpu_backend/nvptx_backend.cc), where its own is `div.full`, up to 2 ulps off."""
 
 
-def exactly_divided(lowered: jax.stages.Lowered) -> bool:
-    """Whether `lowered` holds a division it asks a GPU to round to nearest
-    (`dew.nn.division.divided_exactly`: its StableHLO division marked `EXACTLY_DIVIDED`), at any depth."""
+@dataclasses.dataclass
+class _Requirements:
+    """Properties of the module, independent of the device and the options in the current scope."""
+
+    convolution: bool = False
+    exact_division: bool = False
+    int8: bool = False
+    ieee: bool = False
+
+
+@jax_util.weakref_lru_cache(trace_context_in_key=False)
+def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
+    """Read all regions once. Retain only decisions, never the module or its compiler context."""
     from dew.nn.division_primitive import EXACTLY_DIVIDED
     from dew.nn.kernels.lowered import frontend_attributes
 
-    return any_op(lowered, lambda op: op.name == "stablehlo.divide"
-                  and EXACTLY_DIVIDED in frontend_attributes(op))
+    needs = _Requirements()
+
+    def visit(op: ir.Operation) -> ir.WalkResult:
+        match op.name:
+            case "stablehlo.convolution":
+                needs.convolution = True
+            case "stablehlo.divide":
+                needs.exact_division |= EXACTLY_DIVIDED in frontend_attributes(op)
+            case "stablehlo.dot_general" if not needs.ieee:
+                types = [ir.RankedTensorType(arg.type).element_type for arg in list(op.operands)[:2]]
+                needs.int8 |= any(isinstance(t, ir.IntegerType) and ir.IntegerType(t).width == 8
+                                  for t in types)
+                if all(isinstance(t, ir.F32Type) for t in types):
+                    needs.ieee = _ieee(op)
+        return ir.WalkResult.ADVANCE
+
+    module = lowered.compiler_ir("stablehlo")
+    assert module is not None, "a lowered program states its StableHLO module"
+    module.operation.walk(visit)
+    return needs
+
+
+def exactly_divided(lowered: jax.stages.Lowered) -> bool:
+    """Whether the GPU must round a marked division to nearest, including in nested functions."""
+    return _requirements(lowered).exact_division
 
 
 def triton_wrong(lowered: jax.stages.Lowered, target: targets.GpuTarget) -> bool:
-    """Whether XLA's Triton GEMM computes one of `lowered`'s own dots (a kernel's products are its custom
-    call's) wrong on `target`, as the program states each dot, whatever stated it:
-    a product of an int8 operand, which it computes as two or four times the product (openxla/xla#51016)
-    on every GPU measured (`GpuTarget.int8_triton_gemm`); with CUDA 13 cuBLAS refuses some int8 shapes
-    (on an A100 a contraction of 16 or 48), and then the program does not compile rather than compute
-    wrong;
-    or fp32 operands at IEEE fp32 products (a precision of `HIGHEST` on either operand, XLA's GPU taking the
-    higher of a pair, or an algorithm of fp32 operands one product a term, the F32_F32_F32 preset), which it
-    sums farther from float64 than cuBLAS, whose sum a float32 reference is
-    (`dew.nn.precision.FP32_PRODUCTS`), as JAX lowers each dot at the precision it resolved: the run's
-    default, a model's, an operation's own."""
+    """Use cuBLAS for IEEE fp32 products and on targets where Triton miscomputes int8 (openxla/xla#51016)."""
+    needs = _requirements(lowered)
+    return needs.ieee or (needs.int8 and not target.int8_triton_gemm)
+
+
+def _ieee(op: ir.Operation) -> bool:
+    """An fp32 dot asks for IEEE products through either a precision pair or a dot algorithm."""
     from dew.nn.precision import FP32_PRODUCTS, declares_fp32_products
     from dew.nn.programs import algorithm_arithmetic, dot_arithmetic
 
-    def wrong(op: ir.Operation) -> bool:
-        if op.name != "stablehlo.dot_general":
-            return False
-        types = [ir.RankedTensorType(operand.type).element_type for operand in list(op.operands)[:2]]
-        if any(isinstance(each, ir.IntegerType) and ir.IntegerType(each).width == 8 for each in types):
-            return not target.int8_triton_gemm
-        if not all(isinstance(each, ir.F32Type) for each in types):
-            return False
-        attributes = op.attributes
-        if "precision_config" in attributes:
-            # Each operand's precision as JAX's enum names it, the pair read as a run's precision is.
-            lhs, rhs = (jax.lax.Precision[stablehlo.PrecisionAttr(each).value]
-                        for each in ir.ArrayAttr(attributes["precision_config"]))
-            if declares_fp32_products((lhs, rhs)):
-                return True
-        if "algorithm" in attributes:
-            # The names that are a preset's, the ones stating an algorithm to compare ('HIGHEST' names a
-            # `Precision`, which JAX's conversion reads by no such name).
-            stated = algorithm_arithmetic(stablehlo.DotAlgorithm(attributes["algorithm"]))
-            presets = jax.lax.DotAlgorithmPreset.__members__
-            return any(stated == dot_arithmetic(presets[name], jnp.float32, jnp.float32)
-                       for name in FP32_PRODUCTS if name in presets)
-        return False
-
-    return any_op(lowered, wrong)
+    attributes = op.attributes
+    if "precision_config" in attributes:
+        # Each operand's precision as JAX's enum names it, the pair read as a run's precision is.
+        lhs, rhs = (jax.lax.Precision[stablehlo.PrecisionAttr(each).value]
+                    for each in ir.ArrayAttr(attributes["precision_config"]))
+        if declares_fp32_products((lhs, rhs)):
+            return True
+    if "algorithm" in attributes:
+        # The names that are a preset's, the ones stating an algorithm to compare ('HIGHEST' names a
+        # `Precision`, which JAX's conversion reads by no such name).
+        stated = algorithm_arithmetic(stablehlo.DotAlgorithm(attributes["algorithm"]))
+        presets = jax.lax.DotAlgorithmPreset.__members__
+        return any(stated == dot_arithmetic(presets[name], jnp.float32, jnp.float32)
+                   for name in FP32_PRODUCTS if name in presets)
+    return False
 
 
 def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
@@ -624,12 +623,18 @@ def independent[Source, Result](sources: Sequence[Source], compile_one: Callable
     needs no pool. Finish every worker before leaving the caller's scope, including on failure."""
     if len(sources) < 2:
         return [compile_one(source) for source in sources]
+    return [each.result() for each in submitted(sources, compile_one)]
+
+
+def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R]) -> list[Future[R]]:
+    """Finish every worker before returning its future. The tuner reads failures per candidate."""
     from dew.nn.kernels.options import pallas_backends_imported
 
+    if not sources:
+        return []
     pallas_backends_imported()
     with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        pending = [pool.submit(contextvars.copy_context().run, compile_one, source) for source in sources]
-        return [each.result() for each in pending]
+        return [pool.submit(contextvars.copy_context().run, compile_one, source) for source in sources]
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:

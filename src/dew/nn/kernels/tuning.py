@@ -26,7 +26,6 @@ Pallas lowers in jax, which a release moves without jaxlib), in Dew's own JSON (
 from __future__ import annotations
 
 import collections
-import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -555,11 +554,8 @@ def reads_picks() -> bool:
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
     `settled`); outside, the tuner is off and each takes its derived config (kernel-templates.md §7)."""
-    token = _READING.set(True)
-    try:
+    with _records.scoped(_READING, True):
         yield
-    finally:
-        _READING.reset(token)
 
 
 _TRACED: dict[Hashable, tuple[tuple[weakref.ref, ...], str | None]] = {}
@@ -1400,7 +1396,7 @@ def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
     space the call takes (`KernelOp.pinnable`: one it refuses, measured, raises `Unpinnable`) and the GPU's
     assembler does not refuse alone, as a derivation certifies a config (`report.certified`: it spills, or
     serializes its warpgroup MMAs). A config certification cannot compile alone stays for its own compile."""
-    return _measurable(op, ba, ())
+    return list(_candidate_compiles(op, ba, (), lambda _: True))
 
 
 def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> bool:
@@ -1412,42 +1408,25 @@ def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> boo
 
 def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
                                   compiled: Callable[[Hashable], Compiled]
-                                  ) -> dict[Hashable, concurrent.futures.Future[Compiled]]:
-    """`compiled` of each config of `ba`'s launch (`_measurable`), each on a thread of the process's compile
-    slots (`compiling.compile_threads`) at the first call's placement (the context's where none), the caller's
-    trace context carried in (`_cache.carried`: a pool's thread starts with none), every compile done as
-    this returns."""
-    configs = _measurable(op, ba, calls)
-    placed = calls[0].placed if calls else Placement.current()
-    with _placed_in(placed):
-        entered = _cache.carried()
-
-    def at(config):
-        with entered(), _placed_in(placed):
-            return compiled(config)
-
-    with concurrent.futures.ThreadPoolExecutor(compiling.compile_threads()) as pool:
-        return {config: pool.submit(at, config) for config in configs}
-
-
-def _measurable(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
-    """The configs of `ba`'s launch the tuner times: of its space each of `calls` reads at its own placement
-    (`autotuning_configs`, its derivation and variants its GPU's), in the first's order, those every call
-    takes as its pick (`_takes`) and may time (`_timeable`, a certification that may compile, asked of the
-    configs the spaces and legality leave alone); of its space in the context where no call is given."""
+                                  ) -> dict[Hashable, Compiled]:
+    """As soon as a config passes certification at each placement, compile it at the first.
+    The tuner takes the results in proposal order after all compiles finish."""
     bucket = _live_bucket(op, ba)
     configs = _takes(calls) if calls else list(bucket.autotuning_configs)
+    placed = calls[0].placed if calls else Placement.current()
     entered = _cache.carried()
 
-    def admissible(config):
-        # Each candidate needs its own verdict before it can be timed, independent of the others.
-        # It must never claim a pending slot in the caller's program trace.
+    def candidate(config):
+        # A candidate cannot claim a pending slot in the enclosing trace.
         with entered(), report.unblocked():
-            return (all(_timeable_at(call, config) for call in calls) if calls
-                    else _timeable(op, bucket, config))
+            if not (all(_timeable_at(call, config) for call in calls) if calls
+                    else _timeable(op, bucket, config)):
+                return None
+            with _placed_in(placed):
+                return config, compiled(config)
 
-    allowed = compiling.independent(configs, admissible)
-    return [config for config, ok in zip(configs, allowed, strict=True) if ok]
+    return dict(result for future in compiling.submitted(configs, candidate)
+                if (result := future.result()) is not None)
 
 
 def _timeable_at(call: Observed, config: Hashable) -> bool:
@@ -1459,12 +1438,8 @@ def _timeable_at(call: Observed, config: Hashable) -> bool:
 
 
 def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
-    """Every candidate config of `ba`'s launch its `calls` may time and take (`_measurable`, each read at its
-    call's placement, its GPU's facts its own), each compiled on a thread at the first call's placement (its
-    context carried in, `_cache.carried`: a pool's worker starts with none) and timed alone on the device
-    attached: the device time of the launch's own kernels (`dew.telemetry.benchmark.device_time`), each run
-    behind an eviction so every config starts with its operands out of a GPU's cache (`benchmark.eviction`).
-    No `calls`: the context's own placement and space."""
+    """Time admitted candidates individually on the device, with an eviction before each run.
+    Each configuration pays for its own kernels (`dew.telemetry.benchmark.device_time`)."""
     from dew.telemetry.benchmark import CuptiHeld, NoKernels, behind, device_time, eviction
 
     arrays, fill = materialized(op, ba)
@@ -1501,17 +1476,24 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         executable = compiling.xla_compiled(lowered, None)
         return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3
 
+    def attempted(config):
+        try:
+            return compiled(config)
+        except jax.errors.JaxRuntimeError as error:
+            return error
+
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
     read = {}
-    futures = _candidate_compiles(op, ba, calls, compiled)
-    configs = list(futures)
+    candidates = _candidate_compiles(op, ba, calls, attempted)
     # The device reads every run, the flush's own first. CUPTI takes one subscriber, a TPU one capture, so
     # where a profile capture holds it on any run, the launch keeps its heuristic until a later compile.
     try:
         with device_time() as device:
-            for config, future in futures.items():
+            for config, result in candidates.items():
                 try:
-                    executable, lowering, compiled_ms = future.result()
+                    if isinstance(result, jax.errors.JaxRuntimeError):
+                        raise result
+                    executable, lowering, compiled_ms = result
                     # Judge the actual replay executable, not a certification at a different shape or
                     # a queued verdict from the enclosing capture. Never time a spilling candidate.
                     if admission is not None and jax.default_backend() == "gpu":
@@ -1532,7 +1514,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                     continue
                 read[config] = runs, lowering, compiled_ms
     except CuptiHeld as error:
-        return Timings(dict.fromkeys(configs, error))
+        return Timings(dict.fromkeys(candidates, error))
     evidence = {} if admission is None else admission.programs
     return Timings({**timings, **_benchmarks(read, evidence)})
 
@@ -1755,11 +1737,8 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
     """Certification's verdicts and the derived choices kept in `directory` for the block instead of beside
     the compilation cache (`_records_dir`): a store of their own, the compilation cache itself untouched;
     the block's context's alone (its replays' workers copy it, `report.capture`)."""
-    token = _KEPT_IN.set(directory)
-    try:
+    with _records.scoped(_KEPT_IN, directory):
         yield
-    finally:
-        _KEPT_IN.reset(token)
 
 
 def _records_dir(target: str) -> str:
@@ -1840,7 +1819,7 @@ def stored_verdict(target: str, key: str) -> Rebuilt | None:
     """Certification's verdict of the launch `key` names, its kernels assembled for `target`
     (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`); none where none
     is stored, or this checkout cannot rebuild it."""
-    return _rebuilt(functools.partial(_verdict, _records_dir(target), key), "certification verdict", target)
+    return _rebuilt(lambda: _verdict(_records_dir(target), key), "certification verdict", target)
 
 
 def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> dict:
@@ -1878,11 +1857,8 @@ def storing_choices() -> Iterator[None]:
         yield
         return
     pending: _ChoiceBatch = {}
-    token = _CHOICE_BATCH.set(pending)
-    try:
+    with _records.scoped(_CHOICE_BATCH, pending):
         yield
-    finally:
-        _CHOICE_BATCH.reset(token)
     for (target, directory), written in pending.items():
         _store_choices(target, directory, written)
 
@@ -1908,11 +1884,10 @@ def _store_choices(target: str, directory: str, written: dict[str, _records.JSON
 def stored_choice(target: str, key: str) -> Rebuilt | None:
     """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
     (`_records_dir`), read once a process; none where none is stored or this checkout cannot rebuild it."""
-    directory = _records_dir(target)
-    batch = _CHOICE_BATCH.get()
-    queued = None if batch is None else batch.get((target, directory))
-
     def unsealed() -> _records.JSON:
+        directory = _records_dir(target)
+        batch = _CHOICE_BATCH.get()
+        queued = None if batch is None else batch.get((target, directory))
         found = None if queued is None else queued.get(key)
         if found is None and (found := _stored_record(directory, PRICED, key)) is None:
             return None
@@ -1976,11 +1951,8 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     @functools.wraps(function)
     def within(*args: P.args, **kwargs: P.kwargs) -> R:
         outer = _CALL_SCOPED.get()
-        token = _CALL_SCOPED.set({} if outer is None else outer)
-        try:
+        with _records.scoped(_CALL_SCOPED, {} if outer is None else outer):
             return function(*args, **kwargs)
-        finally:
-            _CALL_SCOPED.reset(token)
 
     return within
 
@@ -2360,7 +2332,7 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
             group = calls[_distinct_key(observed)]
             fastest = None if (held := _timings_of(observed)) is None else _usable(held, group)
             # Timed only at the placement of the first-traced call choosing it for the attached GPU, where its
-            # candidates compile (`_candidate_compiles`); every call's legality still read (`_measurable`).
+            # candidates compile (`_candidate_compiles`), with each call's legality checked there.
             timing = None if fastest is not None or measuring is None else next(
                 (call for call in group if _chosen_for(call.placed, measuring.target)), None)
             if timing is not None and measuring is not None:

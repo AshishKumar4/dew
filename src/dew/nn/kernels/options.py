@@ -33,7 +33,7 @@ from jax._src.interpreters import pxla
 from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
-from dew import _cache, _environment, _facts, _stated, algebra, communicators
+from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
 from dew._devices import deviceless, run_flag
 from dew._facts import Facts, stated
 from dew._stated import Unestablished
@@ -64,11 +64,8 @@ def compiled_with(options: Mapping[str, Option]) -> Iterator[None]:
     compiles a Dew arm it compiles itself. A program compiled before it opened keeps its own options.
     The options are the context's (a `ContextVar`): another thread, or a worker not handed this
     context, compiles without them."""
-    token = _COMPILED_WITH.set((*_COMPILED_WITH.get(), dict(options)))
-    try:
+    with _records.scoped(_COMPILED_WITH, (*_COMPILED_WITH.get(), dict(options))):
         yield
-    finally:
-        _COMPILED_WITH.reset(token)
 
 
 def compiler_options() -> dict[str, Option]:
@@ -230,6 +227,8 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     do not. Refused (`dew._stated.Unestablished`) where a tree holds a node no process names or the program
     calls a host callback (`host_callbacks`), which its text names by place alone: no file holds it, and each
     reader takes it as absent (`taken`) or, where it must keep it, refuses it naming why."""
+    from dew.nn.kernels.templates import compiling
+
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
@@ -241,8 +240,6 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     types = jax.tree.map(lambda aval: (aval.shape, str(aval.dtype), aval.weak_type), lowered.in_avals)
     trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
                         _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
-    from dew.nn.kernels.templates import compiling
-
     stated = compiling.option_key(lowered, options)
     held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
     return hashlib.sha256(f"{text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
@@ -325,11 +322,8 @@ def taking(programs: Taken) -> Iterator[None]:
     its own trace and lowering what proves it the same program: a run handed its start's programs
     (`dew.training.ahead.AheadOfTime.starts`) or another's kept ones (`dew.training.ahead.kept`) compiles
     none of them on its devices; one the block holds none of compiles as without it."""
-    token = _TAKEN.set({**(_TAKEN.get() or {}), **programs})
-    try:
+    with _records.scoped(_TAKEN, {**(_TAKEN.get() or {}), **programs}):
         yield
-    finally:
-        _TAKEN.reset(token)
 
 
 type Kept = Callable[["OuterProgram", jax.stages.Lowered, jax.stages.Compiled], None]
@@ -343,11 +337,8 @@ _KEEPING: contextvars.ContextVar[tuple[Kept, ...]] = _cache.untraced(
 @contextlib.contextmanager
 def keeping(kept: Kept) -> Iterator[None]:
     """Notify listeners after a program compiles or relowers. Cached calls do not notify."""
-    token = _KEEPING.set((*_KEEPING.get(), kept))
-    try:
+    with _records.scoped(_KEEPING, (*_KEEPING.get(), kept)):
         yield
-    finally:
-        _KEEPING.reset(token)
 
 
 def _heard(program: OuterProgram, lowered: jax.stages.Lowered, executable: jax.stages.Compiled) -> None:
@@ -447,11 +438,8 @@ def attempting(begun: Compiling | None) -> Iterator[None]:
     its first compile from that thread (`compiling`), waiting for it there, and keeps it as one it compiled
     itself (`report.compiled`'s `first`): the same program over the same abstract inputs takes the begun
     lowering too, tracing nothing again; any other compiles as it would. None begins nothing."""
-    token = _ATTEMPTING.set(begun)
-    try:
+    with _records.scoped(_ATTEMPTING, begun):
         yield
-    finally:
-        _ATTEMPTING.reset(token)
 
 
 class _Collection(dict[str, jax.stages.Compiled]):
@@ -530,11 +518,8 @@ def collecting() -> Iterator[_Collection]:
     (`program_digest`). A run compiled ahead compiles the programs it runs on its step's results by calling
     the code that runs them as the run calls it (`dew.training.ahead.started`)."""
     collected = _Collection()
-    token = _COLLECTED.set(collected)
-    try:
+    with _records.scoped(_COLLECTED, collected):
         yield collected
-    finally:
-        _COLLECTED.reset(token)
 
 
 _LOWERING: contextvars.ContextVar[tuple[tuple[str, ...], list[tuple[str, jax.stages.Lowered]]] | None] = (
@@ -549,11 +534,8 @@ def lowering(platforms: tuple[str, ...]) -> Iterator[list[tuple[str, jax.stages.
     host is not) lowers for `platforms`, any other for its own devices' backend. The list it yields holds
     each lowering, in the order of the calls, with its program's name (`OuterProgram.called`)."""
     lowered: list[tuple[str, jax.stages.Lowered]] = []
-    token = _LOWERING.set((platforms, lowered))
-    try:
+    with _records.scoped(_LOWERING, (platforms, lowered)):
         yield lowered
-    finally:
-        _LOWERING.reset(token)
 
 
 type Around = Callable[["OuterProgram", jax.stages.Compiled, tuple, dict], contextlib.AbstractContextManager]
@@ -584,11 +566,8 @@ def running(around: Around) -> Iterator[None]:
     admission refuses it by raising as it enters, and an executable fetched to be called later
     (`OuterProgram.executable`) enters as it is handed over. Nothing else of the call changes, and a call
     within `lowering`, which runs nothing, enters none."""
-    token = _RUNNING.set((*_RUNNING.get(), around))
-    try:
+    with _records.scoped(_RUNNING, (*_RUNNING.get(), around)):
         yield
-    finally:
-        _RUNNING.reset(token)
 
 
 type Relowered = list[tuple[jax.stages.Wrapped, jax.stages.Lowered, tuple, Facts]]
@@ -648,11 +627,8 @@ def compiled_passes[Output](passes: Sequence[Callable[[], Output]], *,
     with _batched(publishing):
         for warm in passes:
             pending.append([])
-            token = _REQUESTED.set(pending[-1])
-            try:
+            with _records.scoped(_REQUESTED, pending[-1]):
                 warm()
-            finally:
-                _REQUESTED.reset(token)
     return [[resolve() for resolve in calls] for calls in pending]
 
 
@@ -675,13 +651,9 @@ def _batched(publishing: Callable) -> Iterator[None]:
     from dew.nn.kernels.templates import report
 
     lowerings: dict[tuple[int, Hashable], _Lowering] = {}
-    token = _TOGETHER.set(lowerings)
     try:
-        try:
-            with publishing():
-                yield
-        finally:
-            _TOGETHER.reset(token)
+        with _records.scoped(_TOGETHER, lowerings), publishing():
+            yield
         with publishing():
             held = [call for call in lowerings.values() if call.ahead is None]
             executables = report.compiled_at_once([
@@ -1345,19 +1317,20 @@ class OuterProgram:
         key = reserved[0]
         accepted = (key, refused)
         kept = _Kept(executable, reads, refused, accepted, outputs, weak_types=weak_types)
-        answered: Future[_Kept] = Future()
-        answered.set_result(kept)
         with self._compiling:
-            if accepted == reserved:
-                if reserved in self._compiles:
-                    self._kept_under(key, kept)
-            else:
-                if self._compiles.get(reserved) is pending:
-                    self._compiles.pop(reserved)
-                if accepted not in self._compiles:
+            # Release can retire this reservation while XLA is running. Finish for its waiters
+            # without publishing over a subsequent compile of the same signature.
+            owns = self._compiles.get(reserved) is pending
+            if owns and accepted != reserved:
+                del self._compiles[reserved]
+                owns = accepted not in self._compiles
+                if owns:
+                    answered: Future[_Kept] = Future()
+                    answered.set_result(kept)
                     self._compiles[accepted] = answered
-                    self._kept_under(key, kept)
-            self._bounded()
+            if owns:
+                self._kept_under(key, kept)
+                self._bounded()
         # Its waiters, joined on its reservation, once it is kept where it is: given it where it is kept
         # under its refusals, else sent to look up or compile under their own (`_Resettled`), so none is
         # given a program traced past refusals its scope holds none of.
@@ -1404,7 +1377,8 @@ class OuterProgram:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none."""
         with self._compiling:
-            self._compiles.pop(key, None)
+            if self._compiles.get(key) is pending:
+                del self._compiles[key]
         if not pending.done():
             pending.set_exception(failure)
 
@@ -1845,12 +1819,8 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
     open recording records them; None where JAX's trace cache answered it (its function not run), whose
     caller replays those its cached trace read (`_facts.replay`)."""
     ran: list[bool] = []
-    token = _RAN.set(ran)
-    try:
-        with _facts.recording() as reads:
-            returned = call()
-    finally:
-        _RAN.reset(token)
+    with _records.scoped(_RAN, ran), _facts.recording() as reads:
+        returned = call()
     return returned, reads if ran else None
 
 
