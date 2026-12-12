@@ -935,12 +935,14 @@ class _Counting:
         live = collections.Counter(atom for atoms in (*(equation.invars for equation in equations),
                                                       returned)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
-        own = set(jaxpr.invars[-allocated:]) if allocated else set()
+        # Preserve the input order when forming the live set. An extra set conversion can
+        # reorder equal-width entries in a diagnostic when their variable hashes collide.
+        own = list(jaxpr.invars[-allocated:]) if allocated else []
         root = {}
         for inputs, groups in ((jaxpr.invars, handed), (jaxpr.constvars, constants)):
             for group in groups:
                 first = inputs[group[0]]
-                own.add(first)
+                own.append(first)
                 root.update((inputs[index], first) for index in group[1:])
         merged = _rooted(equations, root)
 
@@ -954,7 +956,7 @@ class _Counting:
                                                   indexed=self.shared.indexed))
         describe = (liveness.descriptions(equations, self.scope, self.threads, self.shared.indexed, words)
                     if _LIVE_POINTS.get() else None)
-        stored = liveness.first_stored(equations, own)
+        stored = liveness.first_stored(equations, set(own))
         unwritten = {ref for refs in stored.values() for ref in refs}
         kept = {variable for variable in own if variable in last and variable not in unwritten}
         holding = sum(map(words, kept))

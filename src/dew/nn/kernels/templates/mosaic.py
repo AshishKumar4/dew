@@ -11,7 +11,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, NamedTuple, Self
+from typing import Any, NamedTuple, Self, cast
 
 import jax
 from jax import lax, numpy as jnp
@@ -1681,21 +1681,6 @@ class Transport[Allocated, Opened](abc.ABC):
         the walk to its rows' stores and spilled it across its producer's register drop (row 5466)."""
         return block_reads.fresh_index(name, *launches.grid()) if fresh else lax.axis_index(name)
 
-    @abc.abstractmethod
-    def kernel(self, entry, *, out_type, grid: tuple, grid_names: tuple, consumers: int,
-               interpret: bool, approx_math: bool = True, name: str | None = None,
-               cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
-               model_flops: int | None = None,
-               reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
-               prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
-               reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
-               moves: bool | None = None, joined: handoffs.Joined = ()) -> Callable:
-        """Launch a program over `grid` with the family's roles and any joined roles.
-        Resident programs share the register file, scratch and accumulator storage. The
-        entry issues prefetched views before its launch wait. The first `scalars` inputs
-        are tables, staged in scalar memory on TPU. Report emitted work separately from
-        `model_flops`, the work attributable to the model."""
-
     def compiled_with(self, *, approx_math: bool) -> pl.CompilerParams:
         """The compiler parameters its kernels compile with at `approx_math` (`kernel`'s: Mosaic GPU's
         warpgroup lowering, `compiler_params`), whose special functions' forms a launch's price reads
@@ -2173,6 +2158,40 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     place (`Accumulator`: a warpgroup accumulator ref, or a register array)."""
 
     name: str
+
+    def kernel(self, entry, *, out_type, grid: tuple, grid_names: tuple, consumers: int,
+               interpret: bool, approx_math: bool = True, name: str | None = None,
+               cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
+               model_flops: int | None = None,
+               reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
+               prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
+               reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
+               moves: bool | None = None, joined: handoffs.Joined = (), roles: bool = False) -> Callable:
+        """Launch a program over `grid` with the family's roles and any joined roles.
+        Resident programs share the register file, scratch and accumulator storage. The
+        entry issues prefetched views before its launch wait. The first `scalars` inputs
+        are tables, staged in scalar memory on TPU. Report emitted work separately from
+        `model_flops`, the work attributable to the model."""
+        del scalars  # GPU programs read tables directly from global memory.
+        groups, budget = self._launch_roles(consumers, cluster, joined, producer=producer, moves=moves,
+                                            programs=resident, tmem=tmem)
+        model = None if registers is None else resources.register_model(
+            self, consumers, registers, shared=shared, joined=joined, **budget,
+            target=generation.gpu_target())
+        compiled = cast(plgpu.CompilerParams, self.compiled_with(approx_math=approx_math))
+        scratch = ((self.reduction_scratch if reduces else 0)
+                   + self.warpgroup_reduction_scratch * reducing_warpgroups)
+        compiled = dataclasses.replace(compiled, min_blocks_per_sm=resident, reduction_scratch_bytes=scratch)
+        return kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, family=self.name,
+                      warpgroups=groups, interpret=interpret, compiled=compiled, name=name, cluster=cluster,
+                      cost=cost, model_flops=model_flops, prefetched=prefetched, model=model, roles=roles)
+
+    def _launch_roles(self, consumers: int, cluster: int, joined: handoffs.Joined, **budget
+                      ) -> tuple[int | None, dict]:
+        """The launch's warpgroup axis and the budget its transport supports."""
+        if cluster > self.cluster:
+            raise ValueError(f"{self.name} launches a cluster of at most {self.cluster}, not {cluster}")
+        return self.warpgroups(consumers, joined), budget
 
     def vector_unit(self, dtype) -> int:
         """The elements a side vector's block along its axis is whole numbers of: any its transport copies

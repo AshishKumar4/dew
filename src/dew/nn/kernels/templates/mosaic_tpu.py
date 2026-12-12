@@ -327,15 +327,15 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
-               moves: bool | None = None, joined: tuple = ()) -> Callable:
+               moves: bool | None = None, joined: tuple = (), roles: bool = False) -> Callable:
         handoffs.runs_alone(self.name, joined)
         # A program a core, its operands and outputs left in HBM for its walks' copies; no cluster, and no
         # view prefetched ahead of a wait (a GPU's dependent launch); its compiler holds its values, no
         # register budget (`budgets_registers`).
         del reducing_warpgroups, resident, registers, producer, shared, tmem, moves
         del reduces
-        if prefetched is not None:
-            raise NotImplementedError("a TPU program is launched after the last; nothing is prefetched ahead")
+        if prefetched is not None or roles:
+            raise NotImplementedError("a TPU program has no dependent launch or role waits")
         _one(consumers, clustered=cluster > 1)
 
         def named(*refs):
