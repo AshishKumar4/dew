@@ -1319,18 +1319,6 @@ LONG = 64
 LONG_BATCH = {"text": jnp.asarray((np.arange(ROWS * (LONG + 1)).reshape(ROWS, LONG + 1) * 7) % 64, jnp.int32)}
 
 
-KEY = """
-import json, sys
-sys.path.insert(0, "tests")
-from test_plan import BATCH, lm
-from dew.training.rungs import rung_key
-trainer = lm()
-state, _, _ = trainer.place()
-print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                          settings=trainer._settings())))
-"""
-
-
 @dataclasses.dataclass(frozen=True)
 class Displayed:
     """A module configuration whose display is its instance's own, as a custom repr may make it."""
@@ -1364,6 +1352,8 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     assert len({entry["program"] for entry in programs if entry is not None}) == len(programs)
     with jax.default_matmul_precision("highest"):
         higher = key(Displayed(4))
+    with run_precision(Numerics(matmul="float32")):
+        assert higher is not None and key(Displayed(4)) == higher
     with jax.default_matmul_precision("default"):
         assert key(Displayed(4)) != higher
     zeros, ones = (key(Displayed(4, held=values)) for values in (jnp.zeros(2), jnp.ones(2)))
@@ -1375,6 +1365,7 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
 HELD_KEY = """
 import json
 from test_plan import BATCH, lm
+from dew.algebra.program import nameable, passes
 from dew.data.text import ByteTokenizer
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.objective import Samples
@@ -1382,8 +1373,9 @@ from dew.training.rungs import rung_key
 samples = Samples(prompt=[1, 2], max_new_tokens=2, decode=ByteTokenizer().decode)
 trainer = lm(objective=lambda model, seq_len: LMObjective(model, seq_len=seq_len, samples=samples))
 state, _, _ = trainer.place()
-print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                          settings=trainer._settings())))
+with passes(without=nameable()):
+    print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
+                              settings=trainer._settings())))
 """
 
 
@@ -1404,7 +1396,7 @@ def test_a_rung_key_reads_the_code_its_steps_callables_run_not_every_file(tmp_pa
         if edited is not None:
             edited.write_text(edited.read_text() + "\n# edited\n")
         return fresh(HELD_KEY, source=tree, platforms="cpu", cache_dir=tmp_path / "xla",
-                     variables={"XDG_CACHE_HOME": str(tmp_path)})
+                     variables={"XDG_CACHE_HOME": str(tmp_path), "PYTHONHASHSEED": "17" if edited else "31"})
 
     before = keyed()
     assert before is not None
@@ -1477,13 +1469,9 @@ def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_
 ])
 def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_once_warm(monkeypatch, tmp_path,
                                                                                         width, between):
-    """What a run pays at its start where its batch does not fit whole (the contract: a single
-    trace and compile most often): cold, the plan is the split seen to fit beside the next coarser seen
-    to miss, those `between`, each split compiled once at most, no more than the splits there are; warm,
-    the plan its cold start recorded (`keep_rung`, beside the compilation cache) is the first candidate,
-    one compile, its step the one it runs. The devices' memory lies between the fewest's need and the least
-    of the whole batch's and the first's, so both miss: the whole batch's need, its accumulator absent, is
-    not the most of every split's."""
+    """Warm starts compile the recorded split once. Reuse it only under the policy that measured it."""
+    from dew.nn.kernels.generation import chosen
+
     measured = {split: needs(monkeypatch, lm(split=split, width=width)) for split in {1, *between}}
     missing, fewest = min(measured[1], measured[between[0]]), measured[between[1]]
     assert fewest < missing, measured
@@ -1501,6 +1489,11 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     with Compiles("step") as compiles:
         trained(warm, steps=0)
     assert compiles.count == 1 and warm.plan["split"] == between[1]
+    if between == (1, 2):
+        free(monkeypatch, LIMIT)
+        with chosen(narrow_copies="off"):
+            cold_run.fit(Pipeline(Memory({"text": np.asarray(BATCH["text"])})).repeat().batch(ROWS), steps=1)
+        assert cold_run.plan["probes"][0]["split"] == 1
 
 
 def lowered_and_compiled(run: Callable[[], object]) -> tuple[int, int]:
