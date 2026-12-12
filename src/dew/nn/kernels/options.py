@@ -970,7 +970,7 @@ class OuterProgram:
         def traced_by(*, fresh: bool = False):
             nonlocal made
             if fresh:
-                made = self._jitted(), report.refusal_snapshot()
+                made = self._jitted(), report._snapshot()
             with report.reading(made[1], frozen=frozen and not fresh) as read:
                 reads.append(read)
                 return made[0].trace(*args, **kwargs)
@@ -1072,7 +1072,7 @@ class OuterProgram:
             lowerings.append((self.called, lowered))
             return shapes_of(_visible_outputs(lowered))
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
-        refusals = report.refusal_snapshot()
+        refusals = report._snapshot()
         if (collected := _COLLECTED.get()) is not None:
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
@@ -1118,7 +1118,7 @@ class OuterProgram:
         from dew.nn.kernels.templates import report
 
         _, refused, reads = joined
-        if refused != report.refusal_snapshot() and not _facts.still(_apart(reads)[0]):
+        if refused != report._snapshot() and not _facts.still(_apart(reads)[0]):
             return self.resolved(*args, **kwargs)[0]
         for kept in (answer, *self._kept.get(shapes, ())):
             if kept is None or kept.reads.keys() != reads.keys():
@@ -1134,7 +1134,7 @@ class OuterProgram:
         `collecting` kept (row 14273: fetched by its key alone, it compiles again)."""
         from dew.nn.kernels.templates import report
 
-        refusals = report.refusal_snapshot()
+        refusals = report._snapshot()
         key, dynamic, named = self.key_of(args, kwargs)
         return self._resolved(key, args, kwargs, refusals), dynamic, named
 
@@ -1247,7 +1247,7 @@ class OuterProgram:
                     raise
                 return self._settle(reserved, pending, executable, settled, args, kwargs, digest)
             if (kept := pending.result()) is None:
-                refusals = report.refusal_snapshot()
+                refusals = report._snapshot()
             elif _current(kept.checked, refusals):
                 return kept
 
@@ -1431,9 +1431,9 @@ class OuterProgram:
             traced, refused, reads = joined
             lowered = traced.lower()
         elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
-              and _holds(begun.reads, report.refusal_snapshot())):
+              and _holds(begun.reads, report._snapshot())):
             lowered = begun.lowered
-            refused = report.refusal_snapshot() if begun.refused is None else begun.refused
+            refused = report._snapshot() if begun.refused is None else begun.refused
             reads = begun.reads
             begun.taken.set()
         else:
@@ -1504,7 +1504,7 @@ class OuterProgram:
         # Past a held jit's trace that refused, a jit of its own each time, so its retrying ends.
         unheld = fresh
         while True:
-            refusals = report.refusal_snapshot()
+            refusals = report._snapshot()
             key = None if unheld else self._held_key(args, kwargs)
             held = None if key is None else self._held_jit(key)
             marks = route_marks()
@@ -1525,7 +1525,7 @@ class OuterProgram:
                 withdrawn(marks)
                 unheld = True
                 continue
-            raced = report.refusal_snapshot() != under
+            raced = report._snapshot() != under
             if held is not None and (raced or under != refusals):
                 self._invalidated(key, held)
             if not raced:
@@ -1737,7 +1737,7 @@ def _price_device(device) -> tuple:
 
 
 def held_context() -> Hashable:
-    """A whole program’s state, including its refusal snapshot. A span held with
+    """A whole program's state, including its refusal snapshot. A span held with
     recorded facts can instead check just the launch identities it queried."""
     from dew.nn.kernels.templates import report
 

@@ -1860,6 +1860,12 @@ def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
     that asks for the whole registry depends on all of it. Ordinary launches ask only for their
     own entries (`refusals_of`). A validated plan hands these on explicitly (`refuse` within
     `refusals`). A shared compilation cache alone must never transfer them between programs."""
+    return _snapshot()
+
+
+def _snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
+    """Bookkeeping for dispatch and settlement. Taking a snapshot to check recorded
+    facts must not record a dependency on every other launch in the process."""
     with _GUARD:
         return _ordered((_READING.get() or _registry()).refused)
 
@@ -1874,7 +1880,7 @@ def refusals_held(begun: tuple, read: Reading, program: "jax_core.Jaxpr"
     (`options.OuterProgram._traced`). None where none was added, one of `begun` is gone, or one is another
     thread's not kept: a refusal a trace read may choose its path without the program launching its config
     (a fusion read off a plain launch's legality), so only a fresh trace answers it."""
-    now, kept = refusal_snapshot(), _kept()
+    now, kept = _snapshot(), _kept()
     added = set(now) - set(begun)
     if not added or not set(begun) <= set(now):
         return None
@@ -2079,14 +2085,14 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
         contexts = (_cache.carried(),) * len(inputs)
     order = _pool_order(inputs, contexts)
     firsts = compiling.attempts([inputs[index] for index in order], contexts=[contexts[i] for i in order])
-    held = refusal_snapshot()
+    held = _snapshot()
     kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
     for index, first in zip(order, firsts, strict=True):
         lowered, options, relower = programs[index]
         # A program launching a config an earlier one's compile refused after its trace took it, each program
         # by what it launches (row 8603); refusals held before every trace, its derivations read.
         with contexts[index]():
-            if refusal_snapshot() != held and refused_in(lowered):
+            if _snapshot() != held and refused_in(lowered):
                 lowered, first = relower(), None
             kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
                                             kept_from=None if kept_from is None else kept_from[index])
@@ -2281,7 +2287,7 @@ def refused_in(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
     """The launches `program` makes at a config refused in this context (`refusal_snapshot`): a refusal
     committed after its trace took the config, past which it is lowered afresh before it compiles (row 8603);
     none its derivation offers again (`keep_refusal`), which a lowering afresh launches again."""
-    refused = {(identity, config) for identity, config, _ in refusal_snapshot()} - _kept()
+    refused = {(identity, config) for identity, config, _ in _snapshot()} - _kept()
     return _launches(program) & refused if refused else set()
 
 
