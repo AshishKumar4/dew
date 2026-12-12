@@ -2166,18 +2166,21 @@ def walk_held[C](family: mosaic.Family, streams, segments, start: C, shapes: tup
                  deferred: Sequence[str] = (), drain: Callable | None = None,
                  held: tuple | None = None) -> tuple[C, tuple[jax.Array, ...]]:
     """Run `family.walk`, scoping fp32 accumulators in VMEM on `mosaic_tpu.VmemRings` when unprovided."""
-    def _walk(at_held: tuple | None) -> tuple[C, tuple[jax.Array, ...]]:
-        return family.walk(streams, segments, start, shapes, interpret, first=first, in_flight=in_flight,
-                           initial=initial, unrolled=unrolled, products=products, deferred=deferred,
-                           drain=drain, held=at_held)
-
     if not family.budgets_registers and shapes:
         from dew.nn.kernels.templates import mosaic_tpu
 
         if isinstance(family, mosaic_tpu.VmemRings):
+            vmem = family
+
+            def _vmem_walk(at_held: tuple) -> tuple[C, tuple[jax.Array, ...]]:
+                return vmem.walk(streams, segments, start, shapes, interpret, first=first,
+                                 in_flight=in_flight, initial=initial, unrolled=unrolled, products=products,
+                                 deferred=deferred, drain=drain, held=at_held)
+
             if held is not None:
-                return _walk(held)
+                return _vmem_walk(held)
             return swizzling.run_scoped(
-                lambda *homes: _walk(homes),
-                *(family.staged_memory(shape, jnp.float32) for shape in shapes))
-    return _walk(None)
+                lambda *homes: _vmem_walk(homes),
+                *(vmem.staged_memory(shape, jnp.float32) for shape in shapes))
+    return family.walk(streams, segments, start, shapes, interpret, first=first, in_flight=in_flight,
+                       initial=initial, unrolled=unrolled, products=products, deferred=deferred, drain=drain)

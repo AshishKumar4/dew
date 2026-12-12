@@ -377,14 +377,16 @@ def _decode_rows() -> list[Row]:
 
         found.append(Row(gen, f"decode-{width}-{stored}-{call}", build))
 
+    def _paged_fn(spans, ops):
+        return lambda: (lambda q_, k_, v_, t_: attention_decode.attend(q_, k_, v_, spans, table=t_), ops)
+
     for gen in FAMILY_GPUS:
         for page in (16, 1) if gen == "sm90" else (16,):
             rows, keys = (16, 4096) if page == 16 else (32, 512)
             q, pool = _sd(rows, 1, 32, 64), _sd(8, rows * keys // page, page, 64)
             tbl = _sd(rows, keys // page, dtype=jnp.int32)
             spans = template.spans(1, keys, rows, lengths=jnp.full((rows,), keys - 77, jnp.int32))
-            found.append(_row(gen, f"paged-decode-p{page}", lambda spans=spans, ops=(q, pool, pool, tbl): (
-                lambda q, k, v, t: attention_decode.attend(q, k, v, spans, table=t), ops)))
+            found.append(_row(gen, f"paged-decode-p{page}", _paged_fn(spans, (q, pool, pool, tbl))))
 
     def reports_every_triton(record: dict) -> None:
         _spill_free(record)
@@ -396,12 +398,13 @@ def _decode_rows() -> list[Row]:
                 assert {assembled.launch_name(k["kernel"], k["launch"]) for k in ks} <= set(
                     run["unqualified"])
 
+    def _fp32_fn(sp, ops):
+        return lambda: (lambda q_, k_, v_: attention_route.attend(q_, k_, v_, sp, natural=False), ops)
+
     for gen, width in (("sm80", 64), ("sm100", 256)):
         q, k = _sd(2, 1, 32, width, dtype=jnp.float32), _sd(2, 4096, 8, width, dtype=jnp.float32)
         sp = template.spans(1, 4096, 2, causal=False)
-        found.append(_row(gen, f"fp32-decode-fallback-{width}",
-                          lambda sp=sp, ops=(q, k, k): (
-                              lambda q, k, v: attention_route.attend(q, k, v, sp, natural=False), ops),
+        found.append(_row(gen, f"fp32-decode-fallback-{width}", _fp32_fn(sp, (q, k, k)),
                           reports_every_triton))
 
     rot_q, rot_k, ang = _sd(1, 1, 4, 32), _sd(1, 64, 2, 32), _sd(1, 16, dtype=jnp.float32)

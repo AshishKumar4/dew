@@ -553,7 +553,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     anchored = uses_anchor_key(family, walk.dropped)
-    grouped, group = heads != kv_heads, heads // kv_heads
+    grouped = heads != kv_heads
     plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
                          grouped=grouped, rounded=walk.rounded, anchored=anchored,
                          head=None if walk.registered is None else walk.registered.width,

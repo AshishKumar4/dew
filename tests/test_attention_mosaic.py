@@ -253,7 +253,11 @@ def _check_spans_each(label: str, spans: template.KeySpans | Callable[[], templa
                       precision: str | None = None):
     rows, queries, heads, _ = shape
     make_spans = spans if callable(spans) else (lambda: spans)
-    keys_count = keys if keys is not None else spans.keys  # type: ignore[union-attr]
+    if keys is not None:
+        keys_count = keys
+    else:
+        assert isinstance(spans, template.KeySpans)
+        keys_count = spans.keys
     score_mod, kinds, draw_hooks = score_hooks(
         score, queries, keys_count, width, rows=rows if param_rows is None else param_rows, heads=heads)
     draw_operands = _drawn(shape, dtype, width=width, keys=keys_count)

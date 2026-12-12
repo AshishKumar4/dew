@@ -25,12 +25,7 @@ from dew._facts import Held
 from dew.nn.kernels import options, targets, tuning
 from dew.nn.kernels.templates import attention_algebra as algebra, report
 from dew.nn.kernels.templates.attention import Kept, Kind, Side
-from dew.nn.kernels.templates.attention_mosaic_program import (
-    Tiles,
-    _Identity,
-    _width,
-    bundle_of,
-)
+from dew.nn.kernels.templates.attention_mosaic_program import Tiles, _Identity, _width, bundle_of
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, derivation_contexts
 from dew.nn.programs import bodies, equations, with_bodies
 from dew.nn.widening import LAYOUT

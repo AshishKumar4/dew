@@ -107,12 +107,6 @@ _META_Q = 48
 _CAUSAL_SPANS = template.spans(_META_Q, _META_Q, ROWS, causal=True)
 
 
-def _dense_draw(seed: int):
-    streams = jax.random.split(jax.random.key(seed), 3)
-    return (jax.random.normal(streams[0], (ROWS, _META_Q, HEADS, WIDTH), jnp.bfloat16),
-            *(jax.random.normal(s, (ROWS, _META_Q, KV_HEADS, WIDTH), jnp.bfloat16) for s in streams[1:]))
-
-
 @jax.jit
 def _causal_whole_masked(query, key, value, prefix):
     mask = (jnp.arange(_META_Q) < prefix)[None, :, None, None]
@@ -133,7 +127,9 @@ def _causal_cut_masked(query, key, value, prefix):
 def test_a_causal_calls_first_queries_are_the_call_cut_to_them(prefix):
     """Causal prefix invariance: first `prefix` queries of a whole causal call match the cut call."""
     limit = jnp.asarray(prefix, jnp.int32)
-    assert_as_exact(_causal_whole_masked, _causal_cut_masked, lambda seed: (*_dense_draw(seed), limit),
+    q_shape, kv_shape = (ROWS, _META_Q, HEADS, WIDTH), (ROWS, _META_Q, KV_HEADS, WIDTH)
+    assert_as_exact(_causal_whole_masked, _causal_cut_masked,
+                    lambda seed: (*qkv(q_shape, jnp.bfloat16, seed=seed, kv_shape=kv_shape), limit),
                     "causal call's first queries", seeds=SEEDS)
 
 

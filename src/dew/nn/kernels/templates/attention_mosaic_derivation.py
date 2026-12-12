@@ -328,13 +328,18 @@ def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, targe
         return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
 
 
-def _priced_metrics(found, target: targets.GpuTarget, *, dq_prefix: str | None = None):
-    """Project traced `(kernel, launched)` pairs to pricing tuples (optional `is_dq` prefix)."""
-    if dq_prefix is None:
-        return tuple(
-            (launched.work, emission.launch_programs(kernel),
-             emission.held_of(kernel, target), launched.warps)
-            for kernel, launched in found)
+def _forward_metrics(found, target: targets.GpuTarget
+                     ) -> tuple[tuple[emission.Work, int, int | None, float], ...]:
+    """Project traced forward `(kernel, launched)` pairs to `(work, programs, held, warps)`."""
+    return tuple(
+        (launched.work, emission.launch_programs(kernel),
+         emission.held_of(kernel, target), launched.warps)
+        for kernel, launched in found)
+
+
+def _backward_metrics(found, target: targets.GpuTarget, dq_prefix: str
+                      ) -> tuple[tuple[bool, emission.Work, int, int | None, float], ...]:
+    """Project traced backward `(kernel, launched)` pairs to `(is_dq, work, programs, held, warps)`."""
     return tuple(
         (assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
          launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target), launched.warps)
@@ -349,7 +354,7 @@ def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple,
             lambda *args: hookless._main_launch(*args, residuals=residuals, interpret=False, config=config,
                                                 pricing=True))):
         return None
-    return _priced_metrics(found, target)
+    return _forward_metrics(found, target)
 
 
 def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
@@ -487,7 +492,7 @@ def backward_price_work(
                 hookless, ba, operands, config, target,
                 lambda *args: hookless._fwd(*args, interpret=False, config=config)[0], assume=False)):
             return None
-        return _priced_metrics(found, target, dq_prefix=dq_prefix)
+        return _backward_metrics(found, target, dq_prefix)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)
 

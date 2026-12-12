@@ -2,10 +2,10 @@
 `attention_gradient` for backend schedules (`attention_triton`, `attention_portable`, `attention_mosaic`,
 `decode_launch`)."""
 
+import functools
 from collections.abc import Callable
 from typing import NamedTuple
 
-import functools
 import jax
 import jax.numpy as jnp
 
@@ -16,8 +16,8 @@ from dew.nn.kernels.templates.attention import (
     Gradients,
     Hooks,
     Kept,
-    Kind,
     KeySpans,
+    Kind,
     PaddedCall,
     Split,
     by_power,

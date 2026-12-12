@@ -51,8 +51,8 @@ KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
 PART = 16
 
 
-def column_launches(columns: int, widths: tuple[int, ...], name: str,
-                    run: Callable[[tuple[tuple[int, int], ...], str], tuple]) -> list[tuple]:
+def column_launches[T](columns: int, widths: tuple[int, ...], name: str,
+                       run: Callable[[tuple[tuple[int, int], ...], str], T]) -> list[T]:
     """Launch `columns` column-sliced backward kernels and return their raw output tuples."""
     parts = tuple(w // columns for w in widths)
     return [run(tuple((c * p, p) for p in parts), name if columns == 1 else f"{name}_columns{c}")
