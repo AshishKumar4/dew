@@ -444,21 +444,28 @@ def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it
 
 def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short(monkeypatch):
     """A predicted miss gets a back-check. An allocator unable even to hold the prefetch does not."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.distributed.batches import batch_shardings
+    from dew.training._candidates import candidate_for
     from dew.training.planning import FitSearch, walked
 
     assert walked((1, 2, 4, 8), 0, lambda split: split >= 2, lambda index: 2) == 2
     free(monkeypatch, LIMIT)
-    trainers = {split: lm(split=split) for split in (1, 2)}
-    plans = {split: run._compiled_plan(run.place()[0], BATCH, None) for split, run in trainers.items()}
-    run = trainers[1]
-    search = FitSearch(lambda split, *_: plans[split].candidate, lambda _: None, run.objective,
-                       run.device_mesh, xla_defaults=False, narrow=True, ns_group=None, base=None,
-                       resumed=None)
-    assert search.fits_here(2)
-    free(monkeypatch, 1)
-    with Compiles("step") as compiles:
-        assert not search.fits_here(1)
-    assert compiles.count == 0 and len(search.probes) == 1
+    run = lm()
+    state, mesh = run.place()[0], run.device_mesh
+    with run._traced_on(mesh) as schedule:
+        def lower(split, narrow, *_):
+            return candidate_for(run._stepping(), state, BATCH, schedule, batch_shardings(mesh, BATCH),
+                                 NamedSharding(mesh, PartitionSpec()), split, narrow)
+
+        search = FitSearch(lower, lambda _: None, run.objective, mesh,
+                           xla_defaults=False, narrow=True, ns_group=None, base=None, resumed=None)
+        assert search.fits_here(2)
+        free(monkeypatch, 1)
+        with Compiles("step") as compiles:
+            assert not search.fits_here(1)
+        assert compiles.count == 0 and len(search.probes) == 1
 
 
 def rows_of(x):
