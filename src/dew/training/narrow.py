@@ -129,8 +129,9 @@ def _cast_once(var, jaxpr, weights: frozenset, indexed) -> jnp.dtype | None:
             if bound in indexed(branch.jaxpr):
                 found.add(_cast_once(bound, branch.jaxpr, frozenset(), indexed))
         return found.pop() if len(found) == 1 and None not in found else None
-    if eqn.primitive is jax.lax.optimization_barrier_p or own_derivative(eqn.primitive):
-        position = index if eqn.primitive is jax.lax.optimization_barrier_p else formed_outputs(eqn).get(index)
+    barrier = eqn.primitive is jax.lax.optimization_barrier_p
+    if barrier or own_derivative(eqn.primitive):
+        position = index if barrier else formed_outputs(eqn).get(index)
         if position is None:
             return None
         returned = eqn.outvars[position]
