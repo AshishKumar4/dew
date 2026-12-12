@@ -1979,24 +1979,21 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
     and an evaluation's take the weights the run holds beside their batches (`_weights_among`)."""
     from dew.distributed.placement import allocated_bytes, placed_shapes
     from dew.state import apart, taken, together
+    from dew.training._windows import allocated_window
     from dew.training.interval import added_tokens, book_shapes, booked, bookkeep, copied, latest, streak_of
 
     candidate, split = planned.candidate, planned.split
     placed = placed_shapes(start.abstract, start.shardings)
-    window = split * trainer.accumulation
     frozen = apart(placed)[1]
     # A sampled step's results hold its summaries (`Committed.inspected`), which its programs read too.
     steps = [planned.executable] + ([] if planned.sampled is None else [planned.sampled.executable])
-    if trainer._builds_window(placed, candidate, window):
+    if (pending := candidate.new_window(placed)) is not None:
         # Built before the window it builds is: beside the run's state less the window's fresh leaves, which
         # the steady state the need holds keeps (`Candidate.held`) and the builder's own outputs are here,
         # those it takes over from a donor aliasing its buffers (row 8710's review: charged twice).
-        fresh = allocated_bytes(taken(placed.window, candidate.prepared.window)[0])
+        fresh = allocated_bytes(taken(placed.window, pending)[0])
         with _collected(programs, lambda executable: _arguments(executable) + fresh):
-            # Its copies' shapes alone, as the run's first step holds them: a window pools a handed copy's
-            # stacked partial sum (`_windows.empty_window`).
-            trainer._window_of(dataclasses.replace(placed, compute=candidate.prepared.compute), candidate,
-                               window)
+            allocated_window(pending, candidate.shardings.window, placed.window)
     with _collected(programs, lambda executable: 0):
         for step in steps:
             moving, loss, aux, finite, accepted, committed = compiled_output_shapes(step)

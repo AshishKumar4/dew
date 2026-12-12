@@ -329,10 +329,8 @@ def free_until_placed(monkeypatch, room, limit=LIMIT):
 
 
 def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(monkeypatch):
-    """A search made off the loop for the step a compile plans next (a later phase's,
-    `dew.training.ahead.LaterPlans`) is handed to the compile (`StepCompiler.settle_with`): a compile whose
-    plan is refused releases it with no winner (its every program dropped), never leaving it held with the
-    run's executables and their admission (review of row 12131's P0: a boundary's refusal leaked it)."""
+    """A failed handoff releases its search, including a sampled program whose earlier fit no longer holds."""
+    from dew.training import Inspection
 
     trainer = lm()
     state, _, _ = trainer.place()
@@ -342,6 +340,30 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
     with pytest.raises(PlanRefused):
         trainer.compile(state, BATCH)
     assert released == [None], released
+
+    free(monkeypatch, LIMIT)
+    observed = TrainerAdvanced(inspection=Inspection(paths=("*",), histogram=True))
+    trainer = one_device(Trainer(lm().objective, optax.sgd(.01), key=0, remat="none", split=1,
+                                 advanced=observed))
+    state = trainer.place()[0]
+    trainer.compile(state, BATCH)
+    plan = trainer._compiled.planned
+    sampled = plan.sampled.executable
+    table = trainer._compiler._executables
+    sample_key = next(key for key in table if table[key] is sampled)
+    # The ordinary program can age out before the later inspection program.
+    table.pop(next(key for key in table if table[key] is plan.executable), None)
+    step, watched = (step_fits(program, trainer.device_mesh, plan.candidate.held)[1]
+                     for program in (plan.executable, sampled))
+    assert watched < step
+    free(monkeypatch, LIMIT - watched - 1)
+    try:
+        trainer.compile(state, BATCH)
+    except PlanRefused as refused:
+        assert not refused.probes[0].fits
+    else:
+        assert not trainer.plan["probes"][0]["fits"]
+    assert sample_key not in table
 
 
 def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplaced_search_refused(monkeypatch,
@@ -1490,12 +1512,17 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
         trained(warm, steps=0)
     assert compiles.count == 1 and warm.plan["split"] == between[1]
     if between == (1, 2):
+        from dew.telemetry.compiles import Costs
+
         free(monkeypatch, LIMIT)
         # Replan on the same placed batch without the disk record. Only this trainer knows the split.
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "empty"))
         cold_run._planned_afresh()
-        trained(cold_run, steps=0)
+        state = cold_run.place()[0]
+        with Costs() as reuse:
+            cold_run.compile(state, BATCH)
         assert cold_run.plan["probes"][0]["split"] == between[1]
+        assert not reuse.built and not reuse.hits, reuse.totals
         with chosen(narrow_copies="off"):
             cold_run._planned_afresh()
             trained(cold_run, steps=1)

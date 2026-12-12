@@ -98,14 +98,14 @@ def paired(donor: Accumulation | None, window) -> dict[int, int]:
     """Each leaf of `window` (arrays or shapes, by its place among its leaves) a leaf of `donor`, the empty
     window it replaces, of its shape and dtype takes the place of: that leaf's place among `donor`'s, each
     of `donor`'s taken once, in order. None where there is no `donor`."""
-    free: dict[tuple, list[int]] = collections.defaultdict(list)
+    free: dict[tuple, collections.deque[int]] = collections.defaultdict(collections.deque)
     for index, leaf in enumerate(jax.tree.leaves(donor)):
         free[(tuple(leaf.shape), jnp.dtype(leaf.dtype))].append(index)
     pairs = {}
     for index, leaf in enumerate(jax.tree.leaves(window)):
         held = free.get((tuple(leaf.shape), jnp.dtype(leaf.dtype)))
         if held:
-            pairs[index] = held.pop(0)
+            pairs[index] = held.popleft()
     return pairs
 
 
@@ -181,9 +181,10 @@ class WindowCount:
 
 def _laid_alike(held, compiled) -> bool:
     """Whether two trees hold leaves of the same shapes and dtypes, compared leaf by leaf."""
-    return jax.tree.structure(held) == jax.tree.structure(compiled) and all(
-        (mine.shape, mine.dtype) == (theirs.shape, theirs.dtype)
-        for mine, theirs in zip(jax.tree.leaves(held), jax.tree.leaves(compiled), strict=True))
+    left, layout = jax.tree.flatten(held)
+    right, other = jax.tree.flatten(compiled)
+    return layout == other and all((a.shape, a.dtype) == (b.shape, b.dtype)
+                                   for a, b in zip(left, right, strict=True))
 
 
 def kept_window(held: Accumulation | None, pending: Accumulation, read: bool) -> bool:

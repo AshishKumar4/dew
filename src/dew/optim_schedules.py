@@ -1,6 +1,6 @@
 """A solver's learning rate held as operands of its state: what a schedule is (`ScheduleBase`, whose kinds
 `dew.optim` states), the stateful hyperparameter that holds a schedule's rate-valued fields and step horizons
-(`scheduled_solver`), and what reads or sets them on an optimizer's state (`with_rates`, `with_horizons`,
+(`scheduled_solver`), and what reads or sets them on an optimizer's state (`with_rates`,
 `learning_rate`, `scaled_rates`): one program at any rate and length of run.
 """
 
@@ -252,7 +252,7 @@ class _Rate(optax.schedules.StatefulSchedule):
         updates = jnp.zeros([], jnp.int32)
         rates = {path: jnp.asarray(value, self.dtype) for path, value in self.rates.items()}
         if not self.progressed:
-            # Where the run states them on each state it steps (`stated`, `with_horizons`), a fresh state
+            # Where the run states them on each state it steps (`stated`, `with_rates`), a fresh state
             # holds none of them: its start is one program at any length too.
             return RateState(updates, rates, {name: jnp.asarray(0 if self.stated else value, type(value))
                                               for name, value in self.horizons.items()})
@@ -319,7 +319,7 @@ def scheduled_solver(make: Callable[..., optax.GradientTransformation], rate: fl
     bad option raises now rather than at the state's init. A `clocked` run counts no updates ahead (it
     is bounded in examples), so a schedule whose horizon is the run's reads the run's progress, which
     each update is handed (`_Rate`). Its step horizons are operands too (`RateState.horizons`), none in a
-    fresh state where the run that steps it is `stated` and sets them (`with_horizons`).
+    fresh state where the run that steps it is `stated` and sets them (`with_rates`).
     """
     make(1.0 if isinstance(rate, ScheduleBase) else rate, **opts)
 
@@ -399,6 +399,8 @@ def schedule_states(optimizer: optax.GradientTransformation, params) -> optax.Op
         return [node for node in made if scheduled(node)]
 
     shapes = jax.eval_shape(optimizer.init, params)
+    if not any(scheduled(node) for node in jax.tree.leaves(shapes, is_leaf=scheduled)):
+        return shapes
     held = iter(owned_program(states)(params))
     return jax.tree.map(lambda node: next(held) if scheduled(node) else node, shapes, is_leaf=scheduled)
 
@@ -413,7 +415,7 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
         if not isinstance(own, (RateState, ProgressState)) or type(own) is type(held):
             return held
         if isinstance(own, RateState):
-            # Its step horizons the destination's own: a stated run's none, which it states (`with_horizons`).
+            # Its step horizons the destination's own: a stated run's none, which it states (`with_rates`).
             return RateState(held.updates, held.rates, own.horizons)
         marks = {name: jnp.zeros([], jnp.float32) for name in own.marks}
         return ProgressState(held.updates, held.rates, marks, jnp.zeros([], jnp.float32))
@@ -424,35 +426,15 @@ def reclocked(opt_state: optax.OptState, made: optax.OptState) -> optax.OptState
     return jax.tree.map(converted, made, opt_state, is_leaf=scheduled)
 
 
-def with_rates(opt_state: optax.OptState, rates: Mapping[str | None, Mapping[str, float]]) -> optax.OptState:
-    """`opt_state` with each `scheduled_solver`'s rate set to `rates`' for its param group, by name, or
-    under None for a solver of no group (`rates_of`): a schedule's rate-valued fields in its
-    `RateState`, or a constant in Optax's `learning_rate` hyperparameter. A solver an injected wrapper
-    of the run's own holds is reached through the wrapper's inner state (`_rated`). Each keeps the old
-    value's dtype and placement."""
-    def wanted(path: jax.tree_util.KeyPath, held: Mapping[str, jax.typing.ArrayLike],
-               kind: str) -> Mapping[str, float]:
+def with_rates(opt_state: optax.OptState, rates: Mapping[str | None, Mapping[str, float]],
+               horizons: Mapping[str | None, Mapping[str, int | float]],
+               schedules: Mapping[str | None, ScheduleBase], steps: int | None) -> optax.OptState:
+    """Set the run's rates, then report each scheduled rate under its new horizon in the same walk."""
+    def wanted(path, held, kind):
         return rates[group_named(path, rates)]
 
-    return _rated(opt_state, wanted)
-
-
-def with_horizons(opt_state: optax.OptState, horizons: Mapping[str | None, Mapping[str, int | float]],
-                  schedules: Mapping[str | None, ScheduleBase], steps: int | None) -> optax.OptState:
-    """`opt_state` with each scheduled solver's step horizons (`RateState.horizons`) set to `horizons`' for
-    its param group, by name, or under None for a solver of no group (`OptimConfig.horizons`), each in its
-    old value's dtype, placed as the state's update count is, which it is read beside, its shapes' leaves
-    made where it holds shapes alone (a restore's template); and the rate the solver reports until its next
-    update takes it (Optax's injected `learning_rate`) its schedule's at its update under them
-    (`stepped_rate`, `schedules`' for its group, over `steps` updates): a fresh state, built with none,
-    reported the schedule as if it ended at once. Solvers are reached as `_rated` reaches them
-    (`injected_edited`)."""
     def stated(path: jax.tree_util.KeyPath, node):
-        if not _rate_solver(node):
-            return node
-        held = node.hyperparams_states.get("learning_rate")
-        if not isinstance(held, RateState):
-            return node
+        held = node.hyperparams_states["learning_rate"]
         group = group_named(path, horizons)
         # A horizon of a reclocked state comes from a program of the optimizer's alone (`schedule_states`),
         # on one device: it is placed beside the update count instead.
@@ -469,7 +451,7 @@ def with_horizons(opt_state: optax.OptState, horizons: Mapping[str | None, Mappi
         return node._replace(hyperparams_states=states,
                              hyperparams={**node.hyperparams, "learning_rate": placed_like(rate, reported)})
 
-    return injected_edited(opt_state, stated)
+    return _rated(opt_state, wanted, stated)
 
 
 def held_rates(opt_state: optax.OptState) -> dict[jax.tree_util.KeyPath, dict[str, float]]:
@@ -557,7 +539,8 @@ def group_named(path: jax.tree_util.KeyPath, named: Mapping) -> str | None:
                  if isinstance(entry, jax.tree_util.DictKey) and entry.key in named), None)
 
 
-def _rated(opt_state: optax.OptState, wanted: Wanted) -> optax.OptState:
+def _rated(opt_state: optax.OptState, wanted: Wanted,
+           scheduled_rate: Callable | None = None) -> optax.OptState:
     """`opt_state` with each injected solver's learning rate set to what `wanted` gives for the solver's
     path, the rate it holds and its kind: `scheduled`, a schedule's rate-valued fields in its
     `RateState` or `ProgressState`; `constant`, a constant's own value under `CONSTANT`; or `computed`,
@@ -576,7 +559,10 @@ def _rated(opt_state: optax.OptState, wanted: Wanted) -> optax.OptState:
         if scheduled:
             fields = {name: placed_like(given[name], held) for name, held in schedule.rates.items()}
             states = {**node.hyperparams_states, 'learning_rate': schedule._replace(rates=fields)}
-            return node._replace(hyperparams_states=states)
+            changed = node._replace(hyperparams_states=states)
+            if scheduled_rate is not None and isinstance(schedule, RateState):
+                return scheduled_rate(path, changed)
+            return changed
         rate = placed_like(given[CONSTANT], node.hyperparams['learning_rate'])
         return node._replace(hyperparams={**node.hyperparams, 'learning_rate': rate})
 

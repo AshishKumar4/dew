@@ -147,6 +147,7 @@ from dew.checkpoints._step_records import (
     counted_processes,
     gather_positions,
     read_position,
+    step_header,
     step_record,
 )
 from dew.checkpoints.averaging import (
@@ -375,15 +376,8 @@ def _kept(step: int, metrics: Mapping[str, float], custom: Mapping, payloads: Se
 
 
 def _step_custom(step_directory: str) -> Mapping[str, object] | None:
-    """The custom metadata the step at `step_directory` records, Orbax reading the step's metadata alone,
-    opening no manager; None for a directory that is no Orbax step. One whose metadata does not read
-    raises, naming it."""
-    if not (epath.Path(step_directory) / "_CHECKPOINT_METADATA").exists():
-        return None
-    try:
-        return ocp.metadata.get_step_metadata(step_directory).custom_metadata or {}
-    except ValueError as error:
-        raise ValueError(f"{step_directory}'s step metadata does not read") from error
+    header = step_header(epath.Path(step_directory))
+    return None if header is None else header.custom_metadata or {}
 
 
 def step_artifact(step_directory: str) -> JSON:
@@ -1153,9 +1147,11 @@ class Checkpoints:
         holds it, a committed one's from the persistent directory."""
         if self._reading_resume is not None and step == self._reading_resume[0].step:
             return self._reading_resume[0].custom
-        if step == self._local_latest():
+        if step != self._local_latest():
+            return self._custom(step)
+        if self._recovery is not None:
             return self._step_metadata(step, local=True).custom_metadata or {}
-        return self._custom(step)
+        return ocp.metadata.get_step_metadata(epath.Path(self.local_path) / str(step)).custom_metadata or {}
 
     def _best_step(self, name: str | None) -> int | None:
         retained = self.kept()

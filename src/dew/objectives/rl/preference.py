@@ -168,16 +168,9 @@ class DPOObjective(TokenScorer):
         self.ema = EMASpec.constant(1.0)
         self.beta = beta
         self.pairs = pairs
-        # Batches laid out with `segments` (`segments=1` a pair a row, else windows of packed pairs): the
-        # window's inputs (`context`) and finals, and the batch it takes.
-        inputs, self.finals = window_shape(self.seq_len + 1, pairs=self.pairs, segments=segments)
-        # A window reads its inputs, its finals a tail of targets no input reads (`Coordinates.finals`).
-        self.context = inputs
-        width = inputs + self.finals
-        # The batch is windows of packed pairs, two halves' tokens a window, or a pair a row, its halves
-        # a window each (`segments=1`); windows of pairs a caller holds are as wide as their pairs read
-        # (`preferences.windows`), at most this. Its ids index the model's embedding table, so a batch's id
-        # outside it is refused before scoring, as an LM run's is (`Field.indexing`, row 9018).
+        # Packed windows may be shorter. Each half has a target-only final.
+        self.context, self.finals = window_shape(self.seq_len + 1, pairs=self.pairs, segments=segments)
+        width = self.context + self.finals
         self.inputs = InputSpec(sample=Field.indexing(IDS_KEY, (2, width), self.model) if segments == 1
                                 else Field.indexing(IDS_KEY, (width,), self.model, variable_axes=(0,)))
         self.segments = segments
@@ -187,16 +180,24 @@ class DPOObjective(TokenScorer):
         """Whether a batch holds a pair a row, its halves a window each (`segments=1`)."""
         return self.segments == 1
 
+    def _window_shape(self, batch) -> tuple[int, int]:
+        shape = jnp.shape(batch[IDS_KEY])
+        if len(shape) != (3 if self.halved else 2) or (self.halved and shape[1] != 2) or (
+                shape[-1] <= self.finals):
+            layout = "batch, 2, W" if self.halved else "batch, W"
+            raise ValueError(f"a DPO batch holds windows of packed pairs [{IDS_KEY} shape ({layout}), W past "
+                             f"its {self.finals} finals] (dew.data.preferences), got {shape}")
+        return shape[0] * (2 if self.halved else 1), shape[-1]
+
+    def loop_input_shape(self, batch) -> tuple[int, int] | None:
+        if self.adaptation is not None:
+            return None
+        return self._input_shape(self._window_shape(batch), self.finals if DOCUMENTS_KEY in batch else 1)
+
     def windows(self, batch):
-        """The batch as the windows `[R, W]` the loss reads, each its inputs, at most the objective's
-        (`context`), and its finals' tail: a pair a row (`halved`) as its two windows in turn, each row's
-        weight its windows' (`VALID_ROWS`)."""
+        """Pack two halves as consecutive rows and give both their pair's weight."""
+        shape = self._window_shape(batch)
         ids = jnp.asarray(batch[IDS_KEY])
-        if ids.ndim != (3 if self.halved else 2) or (self.halved and ids.shape[1] != 2) or (
-                ids.shape[-1] <= self.finals):
-            shape = "batch, 2, W" if self.halved else "batch, W"
-            raise ValueError(f"a DPO batch holds windows of packed pairs [{IDS_KEY} shape ({shape}), W past "
-                             f"its {self.finals} finals] (dew.data.preferences), got {tuple(ids.shape)}")
         # A pair a row holds its halves' ids and marks alone (`PreferencePair`); its pair, halves and places
         # are its axes'.
         held = ((IDS_KEY, MASK_KEY, REAL_KEY) if self.halved else
@@ -213,7 +214,7 @@ class DPOObjective(TokenScorer):
         axes = {PAIRS_KEY: real.astype(jnp.int32),
                 HALVES_KEY: jnp.where(real, jnp.arange(1, 3, dtype=jnp.int32)[None, :, None], 0),
                 POSITIONS_KEY: jnp.where(real, jnp.arange(ids.shape[-1], dtype=jnp.int32), 0)}
-        laid = {key: jnp.reshape(value, (2 * rows, -1))
+        laid = {key: jnp.reshape(value, shape)
                 for key, value in {**{key: jnp.asarray(batch[key]) for key in held}, **axes}.items()}
         if VALID_ROWS in batch:
             laid[VALID_ROWS] = jnp.repeat(jnp.asarray(batch[VALID_ROWS]).reshape(rows), 2)

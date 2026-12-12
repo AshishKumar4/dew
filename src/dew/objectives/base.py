@@ -2108,6 +2108,10 @@ class Objective(ABC, Generic[Loss, Effects]):
         """The model a saved step's record names (`inference_record`): the objective's own."""
         return self.model
 
+    def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
+        """The decoder's [rows, tokens] per microbatch, or None without a common layout."""
+        return None
+
     def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
         """The decoder whose one-block loop this objective's step runs, as the step runs it (every pass
         leaving through the coda where the loss scores each pass's exit, `dew.objectives.passes.exiting`),
