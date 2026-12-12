@@ -37,7 +37,9 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
                 x, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=x.dtype, gate=gate),
                 *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
-        assert ("mx_quantize", "pallas") in {(r.choice, r.kernel) for r in routes}, routes
+        # Each of its five quantizations (the rows, three matrices and the hidden activation) the launch's.
+        quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
+        assert len(quantized) >= 5 and set(quantized) == {"pallas"}, routes
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
