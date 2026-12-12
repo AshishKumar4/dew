@@ -81,6 +81,17 @@ def _rewritten_stage(family: mosaic.Family, starts_gmem, ends_gmem, block_k: int
                        steps, block_k, aligned_skip=True)
 
 
+def written_back(family: mosaic.Issuer, ref, value: jax.Array) -> None:
+    """A stage's tile read in its family's accumulator layout (`Issuer.tile_of`) written back in place, as
+    the family writes a tile of that layout (`Issuer.written`): mma.sync's at one row warp takes no
+    optimized transfer into a 128-byte swizzled fp32 stage (an A100's TF32 kernel gradient at a 16-row step
+    found no layout), so its writes are unoptimized; interpreted, the ref's own assignment."""
+    if launches.interpreting():
+        ref[...] = value.astype(ref.dtype)
+        return
+    family.written(ref, value)
+
+
 def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, steps, block_k: int, *,
                        aligned_skip: bool = False, slab: Callable | None = None):
     """In a group's first and last steps, zero each of `refs` (`[block_k, columns]` stages, each one swizzled
@@ -109,14 +120,7 @@ def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, s
     def selected(ref, kept, at: jax.Array | int = 0) -> None:
         values = family.tile_of(ref)
         rows = family.iota((values.shape[0], values.shape[1]), 0) + at
-        kept_values = jnp.where(kept(rows), values, jnp.zeros_like(values))
-        if launches.interpreting():
-            ref[...] = kept_values
-            return
-        # Written back as its family writes a tile of its layout (`Issuer.written`): mma.sync's accumulator
-        # layout at one row warp takes no optimized transfer into a 128-byte swizzled fp32 stage (an
-        # A100's TF32 kernel gradient at a 16-row step found no layout), so its writes are unoptimized.
-        family.written(ref, kept_values)
+        written_back(family, ref, jnp.where(kept(rows), values, jnp.zeros_like(values)))
 
     def zero(kept, reached: tuple):
         # `reached`: the first and past-last rows the neighbour holds, which a slab's walk covers.

@@ -97,6 +97,7 @@ from dew.nn.kernels.templates.gemm.beside import (
     rhs_index,
     stored as stored_beside,
 )
+from dew.nn.kernels.templates.gemm.boundaries import written_back
 from dew.nn.kernels.templates.gemm.chained import (
     Chained,
     flag_row,
@@ -1767,7 +1768,7 @@ def _rewritten(family: mosaic.Issuer, prologue, axes_of: tuple, mine, tiles_of: 
     unannotated, Mosaic's layout inference seeds a shared-memory load from the warpgroup MMAs' 64- and
     128-row layouts, none of which tiles a 32-row step of `tgmm`'s transposed stage on mma.sync, and
     exhausts its search (a normed kernel gradient's 64 x 128 x 32 tile on sm120 and sm100)."""
-    mine[...] = _transformed(prologue, axes_of, family.tile_of(mine), tiles_of, halved, half)
+    written_back(family, mine, _transformed(prologue, axes_of, family.tile_of(mine), tiles_of, halved, half))
 
 
 def _split(refs: tuple, prologue: int, epilogue: int) -> tuple:
