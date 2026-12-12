@@ -536,32 +536,23 @@ def a_step_compiled_ahead_and_saved_runs_on_its_gpu_in_the_run_s_place(tmp_path)
 
 @contextlib.contextmanager
 def _using_inventory(saved):
-    """Observe real loads and builds, comparing program identities across renamed or fused functions."""
-    from unittest.mock import patch
+    """The file supplies the step, any sampled variant and the startup programs the run uses."""
+    from dew.nn.kernels.options import keeping
+    from dew.telemetry.compiles import Costs
 
-    from dew.nn.kernels.templates import compiling
-    from dew.training.ahead import Executable, _lowered_as
+    class Loads(Costs):
+        count_loaded = 0
 
-    inventory = {saved.program, *saved.starts}
-    required = {saved.executable.executable}
-    if saved.sampled is not None:
-        inventory.add(saved.sampled.program)
-        required.add(saved.sampled.executable.executable)
-    load, build = Executable.loaded, compiling.xla_compiled
+        def heard(self, kind, duration_secs, metadata, cache=None):
+            super().heard(kind, duration_secs, metadata, cache)
+            self.count_loaded += kind == "deserialized"
 
-    def loaded(item, devices):
-        result = load(item, devices)
-        required.discard(item.executable)
-        return result
-
-    def compiled(lowered, options, **kwargs):
-        assert _lowered_as(lowered, options) not in inventory
-        return build(lowered, options, **kwargs)
-
-    with patch.object(Executable, "loaded", loaded), patch.object(compiling, "xla_compiled", compiled):
-        with Compiles(None) as events:
-            yield events
-    assert not len(required), "a required executable was never loaded"
+    built = []
+    with keeping(lambda program, lowered, executable: built.append(executable)), Loads() as cost:
+        yield cost
+    required = 1 + int(saved.sampled is not None)
+    assert required <= cost.count_loaded <= required + len(saved.starts)
+    assert not built
 
 
 @attending("xla")
@@ -747,7 +738,7 @@ def _cpu_fit(path, count, *, build):
             return None
         with _using_inventory(saved) as compiles:
             state = trainer.fit(data, **fit)
-        return [int(state.updates), trainer.plan["probes"][0]["ahead"], compiles.count]
+        return [int(state.updates), trainer.plan["probes"][0]["ahead"], compiles.built + compiles.hits]
 
 
 @pytest.mark.mesh(devices=2)

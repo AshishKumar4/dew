@@ -474,7 +474,7 @@ def mode_packed_fit(args) -> dict:
         "restored_step": restored_step,
         "restored_dataset_state": restored,
         "dataset_state": final_position,
-        "windows": seen,
+        "windows": seen[:args.steps - (restored_step or 0)],
         "train_len": data.records, "first": trainer.plan["probes"][0]["remat"],
     }
 

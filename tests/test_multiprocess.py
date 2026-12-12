@@ -1195,7 +1195,8 @@ def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, packed_chec
     warm = run_pool("packed_fit", tmp_path / "again", 2, run_dir=tmp_path / "fresh-run",
                     environment={"DEW_RUNG_RECORDS": str(tmp_path)}, **flags)
     for before, after in zip(pool, warm, strict=True):
-        assert after["first"] == "minimal" and before["windows"] == after["windows"]
+        assert after["first"] == "minimal" and before["dataset_state"] == after["dataset_state"]
+        assert before["windows"] == after["windows"]
 
     for step in range(POOL_STEPS):
         rows = [row for held in zip(*(report["windows"][step] for report in pool), strict=True)
