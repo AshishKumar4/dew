@@ -1385,17 +1385,15 @@ def _abstract(*arrays) -> tuple:
 def _scaled_case(launch, product, binding, *, forward: bool = False) -> ScaledCase:
     """`launch`'s scaled call as its selector reads it (`ScaledCase`), bound by `binding` (None where no
     launch takes it) and its tile planned only where the selector weighs the template."""
-    bound = functools.cache(binding)
-
     def handed(tile) -> bool:
         # A scaled launch hands no epilogue off (`HANDED_EPILOGUE`): one no fragment computes runs on XLA's
         # sums (row 15323), as one the launch's fragment cannot span does (row 15063).
-        call = bound()
+        call = binding()
         return call is not None and (call.arguments['hooks'].handed is not None or (
             tile is None and launch.lacks_hook_span(call, generation.gpu_target())))
 
-    return ScaledCase(lambda: None if (call := bound()) is None else _planned(launch, call), product, handed,
-                      forward)
+    return ScaledCase(lambda: None if (call := binding()) is None else _planned(launch, call), product,
+                      handed, forward)
 
 
 def _planned(launch, bound) -> tiling.Tiles | None:
@@ -1504,11 +1502,14 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
 
     scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
 
+    codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
+    tables_spec = _abstract(*tables)
+
     def bound():
+        # The launch bound to the call's specs alone, where the selector weighs the template.
         return None if scales_spec is None else launch.bind(
-            *_abstract(lhs.codes, matrices.codes), sizes_spec, (), _abstract(*sides), None, None,
-            *_abstract(*tables), out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
-            hooks=hooks, dense=dense)
+            *codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec, out_dtype=stored,
+            trans_rhs=True, interpret=interpret, scales=scales_spec, hooks=hooks, dense=dense)
 
     def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
@@ -1531,14 +1532,15 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         return (out,) if epilogue is None else tuple(out)
 
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    # Its cell read only where no choice names the kernel and this generation declares a cell of the call's
-    # extents, walk and epilogue presence (`selection.Op`): no other call traces its epilogue's program.
-    shape, scope = _block_shape(lhs, matrices, gather, dense), generation.device_generation()
-    declared = selection.forced(op.choice) is None and any(
-        where == scope and kind._replace(epilogue=None) == shape
-        and (kind.epilogue is None) == (epilogue is None) for where, kind in op.declared)
-    cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
-                              dtypes=dtypes, out_forms=out_forms) if declared else None)
+    # Its cell its extents and walk (`selection.Op`'s lookup); with an epilogue, its program's digest too,
+    # read only where its generation declares an epilogue's cell of those extents: no other call traces it.
+    cell = _block_shape(lhs, matrices, gather, dense)
+    if epilogue is not None:
+        scope = generation.device_generation()
+        cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                                  dtypes=dtypes, out_forms=out_forms)
+                if any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == cell
+                       for where, kind in op.declared) else None)
     case = _scaled_case(launch, cell, bound)
     if selection.select(op, case).kernel != 'mosaic':
         return portable(*operands)
