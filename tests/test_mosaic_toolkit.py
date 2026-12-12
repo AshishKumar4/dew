@@ -616,7 +616,7 @@ def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
             over = target.multiprocessor.resident_blocks + 1
             assert resources.plan([launch], family, target, programs=over) is None
         with generation.assumed(ambient):
-            assert resources.placed(lambda _: (launch,), (family,), target) == (family, expected)
+            assert resources.placed(lambda _, item=launch: (item,), (family,), target) == (family, expected)
             assert resources.plan([launch], family, target) == expected
             assert generation.device_generation() == ambient
 

@@ -547,10 +547,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             if drain is not None and at == len(segments) - 1:
                 last = last._replace(finish=drained_deferred(hi, drain))
             loops += [*run[:-1], last]
-        result = self.accumulated(tuple(loops), start, shapes, interpret, initial)
+        sums = self.accumulated(tuple(loops), start, shapes, interpret, initial)
         if feed is not None and feed.drains:
             feed.drained()
-        return result
+        return sums
 
     def passed(self, streams, lo, hi, *, first: jax.Array | int = 0, between=None) -> None:
         passed(tuple(streams.values()), lo, hi, first=first, between=between)

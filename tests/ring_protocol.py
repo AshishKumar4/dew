@@ -1593,19 +1593,20 @@ class _Order:
         elif kind == "store_group":
             self.groups[thread] += commits_group(event)
         elif kind in ("tmem_load_wait", "product_wait", "store_wait"):
-            operation = kind.removesuffix("_wait")
-            outstanding = self.pending[thread]
-            issued = [i for i, issue in outstanding.items() if issue.event.kind == operation]
-            kept = int(event.argument or 0)
-            if operation == "store":
-                # An open group stays in flight until committed and then waited for.
-                limit = self.groups[thread] - kept
-                retired = [i for i in issued if outstanding[i].group < limit]
-            else:
-                retired = issued[:max(len(issued) - kept, 0)]
-            for index in retired:
-                issue = outstanding.pop(index)
-                self.reads.extend((src, dict(clock), issue.event) for src in issue.sources)
+            self.retire(thread, kind.removesuffix("_wait"), int(event.argument or 0), clock)
+
+    def retire(self, thread: int, operation: str, kept: int, clock: dict) -> None:
+        """Wait for earlier groups of the stated operation. An open store group is not yet eligible."""
+        outstanding = self.pending[thread]
+        issued = [i for i, issue in outstanding.items() if issue.event.kind == operation]
+        if operation == "store":
+            limit = self.groups[thread] - kept
+            retired = [i for i in issued if outstanding[i].group < limit]
+        else:
+            retired = issued[:max(len(issued) - kept, 0)]
+        for index in retired:
+            issue = outstanding.pop(index)
+            self.reads.extend((src, dict(clock), issue.event) for src in issue.sources)
 
 
 def commits_group(event: Event) -> bool:
