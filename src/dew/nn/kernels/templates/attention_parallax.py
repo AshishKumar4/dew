@@ -2,7 +2,7 @@
 `p (1 + c - t)` (`t = r k2ᵀ`, `c = Σ p t`, `p` the softmax), giving `out = Σ p (1 + c - t) v`. Walked over key
 tiles as one softmax state and two accumulators, `O1 = Σ w v` and `O2 = Σ w t v` beside `d1 = Σ w` and
 `d2 = Σ w t`, and finished as `(O1 (1 + d2 / d1) - O2) / d1` (kernel-templates.md's row 54); its first-order
-reverse the walk's own pullback, every order past it its dense meaning's."""
+reverse walked a key tile at a time from each row's statistics, every order past it its dense meaning's."""
 
 import jax
 import jax.numpy as jnp
@@ -40,33 +40,43 @@ def _finished(o1: jax.Array, o2: jax.Array, d1: jax.Array, d2: jax.Array) -> jax
     return jnp.where((d1 > 0)[..., None], out, 0.0)
 
 
-def walk(query, second, key, second_key, value, spans: KeySpans, *, scale: float,
-         tile: int = KEY_TILE) -> jax.Array:
-    """The tiled forward: a running maximum, the two denominators and the two accumulators a key tile at
-    a time, each rescaled by its tile's change of maximum."""
+def _operands(query, second, key, second_key, value, tile: int):
+    """The walk's operands in its layout: the queries grouped by key head, the keys and values padded to whole
+    tiles, each in the widest of their dtypes and fp32."""
     wide = _wide(query, second, key, second_key, value)
     kv_heads, keys = key.shape[2], key.shape[1]
     q, r = (_grouped(x.astype(wide), kv_heads) for x in (query, second))
     pad = -keys % tile if keys else tile
     k, k2, v = (jnp.pad(x.astype(wide), ((0, 0), (0, pad), (0, 0), (0, 0))) for x in (key, second_key, value))
-    rows = q.shape[:-1]
+    return q, r, k, k2, v
+
+
+def _tile(q, r, k, k2, spans: KeySpans, index, tile: int, scale: float):
+    """Key tile `index`'s logits and second products, an unseen key's `-inf` and 0, and its slicer."""
+    first = index * tile
+
+    def at(x):
+        return jax.lax.dynamic_slice_in_dim(x, first, tile, axis=1)
+
+    seen = dense(spans, first + jnp.arange(tile))[:, None, None]
+    logits = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", q, at(k)) * scale, -jnp.inf)
+    seconds = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", r, at(k2)), 0.0)
+    return logits, seconds, at
+
+
+def _state(q, r, k, k2, v, spans: KeySpans, *, scale: float, tile: int):
+    """The walk's final state `(peak, d1, d2, O1, O2)`: a running maximum, the two denominators and the two
+    accumulators a key tile at a time, each rescaled by its tile's change of maximum."""
+    rows, wide = q.shape[:-1], q.dtype
     start = (jnp.full(rows, -jnp.inf, wide), jnp.zeros(rows, wide), jnp.zeros(rows, wide),
              jnp.zeros((*rows, v.shape[-1]), wide), jnp.zeros((*rows, v.shape[-1]), wide))
 
     def step(state, index):
         m, d1, d2, o1, o2 = state
-        first = index * tile
-
-        def at(x):
-            return jax.lax.dynamic_slice_in_dim(x, first, tile, axis=1)
-
-        seen = dense(spans, first + jnp.arange(tile))[:, None, None]
-        logits = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", q, at(k)) * scale, -jnp.inf)
-        seconds = jnp.where(seen, _products("bhgqd,bkhd->bhgqk", r, at(k2)), 0.0)
-        # The output is the same at any level, so every level the walk carries is held: a factor's derivative
-        # through one tile's maximum would be the one an earlier tile's held normalization never took.
+        logits, seconds, at = _tile(q, r, k, k2, spans, index, tile, scale)
+        # The output is the same at any level, so no level the walk carries takes a derivative.
         peak = jax.lax.stop_gradient(jnp.maximum(m, jnp.max(logits, axis=-1)))
-        level = jnp.where(jnp.isfinite(peak), peak, 0.0)
+        level = _level(peak)
         factor = jnp.exp(m - level)
         weights = jnp.exp(logits - level[..., None])
         scaled = weights * seconds
@@ -75,8 +85,58 @@ def walk(query, second, key, second_key, value, spans: KeySpans, *, scale: float
                 factor[..., None] * o1 + _products("bhgqk,bkhd->bhgqd", weights, values),
                 factor[..., None] * o2 + _products("bhgqk,bkhd->bhgqd", scaled, values)), None
 
-    (_, d1, d2, o1, o2), _ = jax.lax.scan(step, start, jnp.arange(k.shape[1] // tile))
+    state, _ = jax.lax.scan(step, start, jnp.arange(k.shape[1] // tile))
+    return state
+
+
+def _level(peak: jax.Array) -> jax.Array:
+    """The level a row's weights are taken at: its maximum, 0 for a row seeing no key."""
+    return jnp.where(jnp.isfinite(peak), peak, 0.0)
+
+
+def walk(query, second, key, second_key, value, spans: KeySpans, *, scale: float,
+         tile: int = KEY_TILE) -> jax.Array:
+    """The tiled forward (`_state`), finished."""
+    q, r, k, k2, v = _operands(query, second, key, second_key, value, tile)
+    _, d1, d2, o1, o2 = _state(q, r, k, k2, v, spans, scale=scale, tile=tile)
     return _ungrouped(_finished(o1, o2, d1, d2)).astype(query.dtype)
+
+
+def _statistics(state) -> tuple[jax.Array, ...]:
+    """What the pullback reads of a row from the walk's final state: its level, its denominator's inverse
+    (0 seeing no key), `c = d2 / d1`, and the two means `A = O1 / d1` and `B = O2 / d1`, each a row's
+    alone."""
+    peak, d1, d2, o1, o2 = state
+    held = d1 > 0
+    inverse = jnp.where(held, 1.0 / jnp.where(held, d1, 1.0), 0.0)
+    return _level(peak), inverse, d2 * inverse, o1 * inverse[..., None], o2 * inverse[..., None]
+
+
+def _pullback(q, r, k, k2, v, spans: KeySpans, statistics, cotangent, *, scale: float, tile: int):
+    """The first-order reverse a key tile at a time, the forward's tiles recomputed from the operands and the
+    rows' `statistics`, so it holds one tile's weights at a time. With `p` the softmax, `t` the second
+    products and `g` the output's cotangent, `out = A (1 + c) - B` gives `dv = p (1 + c - t) g`,
+    `dt = p (g·A - g·v)` and `dp = t g·A + (1 + c - t) g·v`, whose softmax pullback is `p (dp - Σ p dp)` with
+    `Σ p dp = (1 + 2c) g·A - g·B`; `(dq, dr, dk, dk2, dv)` in the walk's layout, over its padded keys."""
+    level, inverse, mean, along, beside = statistics
+    taken = jnp.sum(cotangent * along, axis=-1)
+    centre = (1.0 + 2.0 * mean) * taken - jnp.sum(cotangent * beside, axis=-1)
+
+    def step(carry, index):
+        dq, dr = carry
+        logits, seconds, at = _tile(q, r, k, k2, spans, index, tile, scale)
+        p = jnp.exp(logits - level[..., None]) * inverse[..., None]
+        read = _products("bhgqd,bkhd->bhgqk", cotangent, at(v))
+        dt = p * (taken[..., None] - read)
+        dl = seconds * dt + p * ((1.0 + mean)[..., None] * read - centre[..., None])
+        tiles = (_products("bhgqk,bhgqd->bkhd", dl, q) * scale, _products("bhgqk,bhgqd->bkhd", dt, r),
+                 _products("bhgqk,bhgqd->bkhd", p * ((1.0 + mean)[..., None] - seconds), cotangent))
+        return (dq + _products("bhgqk,bkhd->bhgqd", dl, at(k)) * scale,
+                dr + _products("bhgqk,bkhd->bhgqd", dt, at(k2))), tiles
+
+    zeros = (jnp.zeros_like(q), jnp.zeros_like(r))
+    (dq, dr), tiles = jax.lax.scan(step, zeros, jnp.arange(k.shape[1] // tile))
+    return dq, dr, *(jnp.moveaxis(x, 0, 1).reshape(x.shape[1], -1, *x.shape[3:]) for x in tiles)
 
 
 def reference(query, second, key, second_key, value, spans: KeySpans, *, scale: float | None = None
@@ -100,21 +160,26 @@ def reference(query, second, key, second_key, value, spans: KeySpans, *, scale: 
 
 def attend(query: jax.Array, second: jax.Array, key: jax.Array, second_key: jax.Array, value: jax.Array,
            spans: KeySpans, *, scale: float | None = None) -> jax.Array:
-    """Parallax attention: the tiled walk's value, its first-order reverse the walk's own pullback
-    recomputed from the operands, every other order the dense reference's."""
+    """Parallax attention: the tiled walk's value, its first-order reverse a tiled pullback from the walk's
+    row statistics (`_pullback`), every other order the dense reference's."""
     scale = logit_scale(query.shape[-1], scale)
 
     def primal(query, second, key, second_key, value, spans):
         return walk(query, second, key, second_key, value, spans, scale=scale)
 
     def forward(query, second, key, second_key, value, spans):
-        return primal(query, second, key, second_key, value, spans), ()
+        q, r, k, k2, v = _operands(query, second, key, second_key, value, KEY_TILE)
+        state = _state(q, r, k, k2, v, spans, scale=scale, tile=KEY_TILE)
+        _, d1, d2, o1, o2 = state
+        return _ungrouped(_finished(o1, o2, d1, d2)).astype(query.dtype), _statistics(state)
 
     def backward(saved, operands, dout, live):
-        del saved
         *primals, spans = operands
-        _, pull = jax.vjp(lambda q, r, k, k2, v: primal(q, r, k, k2, v, spans), *primals)
-        grads = pull(dout.astype(primals[0].dtype))
+        q, r, k, k2, v = _operands(*primals, KEY_TILE)
+        cotangent = _grouped(dout.astype(q.dtype), primals[2].shape[2])
+        dq, dr, dk, dk2, dv = _pullback(q, r, k, k2, v, spans, saved, cotangent, scale=scale, tile=KEY_TILE)
+        keys = primals[2].shape[1]
+        grads = (_ungrouped(dq), _ungrouped(dr), dk[:, :keys], dk2[:, :keys], dv[:, :keys])
         leaves = jax.tree.leaves((*(grad.astype(x.dtype) for grad, x in zip(grads, primals, strict=True)),
                                   zero_from_primal(spans)))
         return tuple(leaves[index] for index in live)

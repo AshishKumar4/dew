@@ -122,6 +122,30 @@ def test_parallax_walked_over_two_key_tiles_holds_check_1_against_its_softmax_wr
                     "parallax over two key tiles", seeds=SEEDS)
 
 
+def test_parallaxs_reverse_holds_one_key_tile_at_a_time():
+    """Parallax's first-order reverse holds a key tile's weights at a time, never every tile's: doubling its
+    keys from 16 tiles to 32 grows its compiled temporaries by less than an eighth of the added keys' weights
+    (`[B, H, Q, K]` in fp32), all of which a reverse keeping each tile's would hold."""
+    queries, tile = 4096, attention_parallax.KEY_TILE
+
+    def temporaries(tiles: int) -> int:
+        keys = tiles * tile
+        spans = template.spans(queries, keys, 1)
+        shape, kv_shape = (1, queries, HEADS, WIDTH), (1, keys, KV_HEADS, WIDTH)
+
+        def loss(*operands):
+            return jnp.sum(attention_parallax.attend(*operands, spans))
+
+        operands = [jax.ShapeDtypeStruct(s, jnp.float32)
+                    for s in (shape, shape, kv_shape, kv_shape, kv_shape)]
+        compiled = jax.jit(jax.grad(loss, argnums=tuple(range(5)))).lower(*operands).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    added = 16 * tile * queries * HEADS * 4
+    grown = temporaries(32) - temporaries(16)
+    assert grown < added / 8, (grown, added)
+
+
 _META_Q = 48
 _CAUSAL_SPANS = template.spans(_META_Q, _META_Q, ROWS, causal=True)
 
