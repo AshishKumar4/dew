@@ -118,10 +118,13 @@ def gated(attention: jax.Array, gate: jax.Array, activation: str) -> jax.Array:
 
 @functools.cache
 def _gate_of(activation: str) -> Callable:
-    """Cached output-hook callable for `gated(..., activation)`."""
+    """Cached output-hook callable for `gated(..., activation)`, entrywise at every extent, so a fast form's
+    epilogue may apply it (`attention_route.epilogue_hook`)."""
+    from dew.nn.kernels.templates.attention_route import epilogue_hook
+
     def gate_hooked(output, gate):
         return gated(output, gate, activation)
-    return gate_hooked
+    return epilogue_hook(gate_hooked)
 
 
 def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Array:
