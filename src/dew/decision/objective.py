@@ -264,6 +264,13 @@ class DecisionObjective(Objective[Ratio | Weighted]):
             return model
         return replace(model, backbone=exiting(model.backbone))
 
+    def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
+        # The input loss shifts tokens and a context pass reads a different sequence.
+        if self.input_lm or ("context_lengths" in batch and self.model.own_pass(self.spans_in_context)):
+            return None
+        rows, tokens = np.shape(batch["segments"])
+        return rows, tokens
+
     def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
         """`Objective.looped`: its backbone as the loss runs it (`_exits`), over the backbone's part of the
         objective's tree (`part`), its frozen base's with its trained parameters'."""
