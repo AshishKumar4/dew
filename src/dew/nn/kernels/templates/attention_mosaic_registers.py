@@ -230,7 +230,9 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
 def _natural_tiles(rows: int, columns: int) -> tuple:
     tile = (rows, columns)
     program = jax.make_jaxpr(attention_algebra.natural_exp)(jax.ShapeDtypeStruct(tile, jnp.float32))
-    return peak_hook_tiles(program.jaxpr, tile)
+    # A pointwise instruction can overwrite a dying input. Count the live tiles at
+    # instruction boundaries, without charging that register again for its result.
+    return peak_hook_tiles(program.jaxpr, tile, in_place=True)
 
 
 def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sums: tuple, *, kept: bool,
@@ -347,7 +349,7 @@ class ForwardRegisters:
 
 
 def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None,
-                    late: tuple[int, ...] = ()):
+                    late: tuple[int, ...] = (), in_place: bool = False):
     """The heaviest simultaneous two-dimensional values: output-hook tiles at their replayed chunk
     width, or query prologue tiles of the candidate's rows and each value's own width; the inputs at the
     positions `late` held from where the program first reads them (`tile_lifetimes`)."""
@@ -385,7 +387,7 @@ def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chun
                               for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
                     visit(branch, together(across), mapped)
             else:
-                take(together(during))
+                take(together(before if in_place else during))
 
     visit(jaxpr, set(), {}, late)
     return best
