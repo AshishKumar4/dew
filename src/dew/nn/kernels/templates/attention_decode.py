@@ -10,7 +10,6 @@ from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
-from jax.core import ShapedArray
 
 from dew.algebra import means
 from dew.nn import programs
@@ -375,7 +374,7 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
             whole.score, fn=functools.partial(unpacked_places, hooks.score.fn, group)))
     target = generation.gpu_target()
     # Its merge priced as the step's launch merges: a finished step's under the call's own output hook over
-    # its heads (`merged_finished`), an unfinished one's to its state (`merged_split`).
+    # its heads (`merged_finished`), an unfinished one's to its state (`merged_padded`).
     planned_walk = functools.partial(plan, rows, key, value, row_spans, whole, scale=scale, target=target,
                                      table=table, sources=sources, scales=scales, in_key=in_key,
                                      defer_output=defer_merge or not finished,
@@ -450,7 +449,8 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         if at.slices == 1:
             state = algebra.merged_state(spec, padded, stacked[:, 0], stacked[:, 1], initial)
         else:
-            state = merged.merged_split(spec, padded, stacked, queries=queries, width=width, initial=initial)
+            state = merged.merged_padded(spec, padded, stacked, queries=queries, width=width,
+                                         initial=initial)
         # An unfinished step's state unpacked from `[B, T·G, KV]` to `[B, H, T]` / `[B, H, T, Dv]`.
         resumed = resumable(spec, state)
         acc = jnp.swapaxes(ungrouped_rows(resumed.acc, heads), 1, 2)
@@ -503,13 +503,9 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
                 return None
             walks.append(launch)
         elif equation.primitive is merged.merged_padded_p:
-            padded, stacked = (var.aval for var in equation.invars[:2])
-            if (isinstance(padded, ShapedArray) and isinstance(stacked, ShapedArray)
-                    and stacked.dtype == jnp.float32):
-                merges.append(merged.launch_work(
-                    padded=jax.ShapeDtypeStruct(padded.shape, padded.dtype),
-                    stacked=jax.ShapeDtypeStruct(stacked.shape, stacked.dtype),
-                    target=target, traced=True, **equation.params))
+            if (work := merged.launch_work(equation, target)) is None:
+                return None
+            merges.append(work)
     if not walks:
         return None
     all_launches = walks + merges
