@@ -6,7 +6,6 @@ import functools
 import hypothesis
 import jax
 import jax.numpy as jnp
-import numpy as np
 from attention_oracle import qkv
 from generation_support import INTERPRETS
 from hypothesis import strategies as st
@@ -22,7 +21,6 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_decode,
     attention_mosaic,
-    attention_parallax,
     attention_portable,
     attention_triton,
     merged,
@@ -91,16 +89,6 @@ def test_differential_attention_holds_check_1_against_its_two_softmaxes_written_
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(reference)), draw,
                     "differential attention", seeds=DIFFERENTIAL_SEEDS)
-
-
-def test_a_subnormal_term_decays_and_raises_before_it_rounds():
-    """`attention_parallax.exp_scaled` preserves fp32 subnormal bits and saturates overflow cleanly to inf."""
-    assert float(attention_parallax.exp_scaled(jnp.float32(2.0 ** -149), jnp.float32(0.0), 149)) == 1.0
-    assert float(attention_parallax.exp_scaled(jnp.float32(3 * 2.0 ** -149), jnp.float32(0.0), 148)) == 1.5
-    below = jax.lax.bitcast_convert_type(jnp.uint32(0x00FFFFFF), jnp.float32)
-    assert float(attention_parallax.exp_scaled(below, jnp.float32(0.0), 253)) == float(
-        np.finfo(np.float32).max)
-    assert float(attention_parallax.exp_scaled(jnp.float32(1.0), jnp.float32(0.0), 128)) == float("inf")
 
 
 _META_Q = 48

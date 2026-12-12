@@ -446,8 +446,7 @@ def ln2_remainder(x: jax.Array, n: jax.Array) -> jax.Array:
     """`x - n ln 2` for an integral `n` within `2^16` (Cody-Waite, `_LN2_HI` and `_LN2_LO`): `n` split as
     `256 a + b` toward zero, so each product with the high part is exact (`256 _LN2_HI` a power of two's
     multiple, `a` and `b` of at most 8 bits), the low part's product rounding once; for `|n| < 256` the
-    two-part reduction itself. The one owner of reducing by ln 2 (`_exp_value`'s, a decay's split into
-    its powers of two, `attention_parallax.exp_scaled`'s)."""
+    two-part reduction itself. The one owner of reducing by ln 2 (`_exp_value`'s)."""
     high = jnp.trunc(n * (1.0 / 256.0))
     low = n - high * 256.0
     return ((x - high * (256.0 * _LN2_HI)) - low * _LN2_HI) - n * _LN2_LO
