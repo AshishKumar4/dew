@@ -1461,7 +1461,7 @@ MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product", MX_CELLS)
 
 def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_dtype,
                   interpret_on_cpu: bool = False, gather: jax.Array | None = None,
-                  decoded=jnp.float32) -> jax.Array:
+                  decoded=jnp.float32, apart: Callable[[], jax.Array] | None = None) -> jax.Array:
     """Each group's rows of `lhs` (`[rows, depth]`) times its matrix of `matrices` (`[groups, width, depth]`,
     K-major), both MXFP8 (`MxFp8`): each value its code times its 32 depths' scale, every product exact in
     fp32, summed in fp32 and rounded once to `out_dtype` (row 4519). Group `g` holds `group_blocks[g]` whole
@@ -1471,10 +1471,13 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     (`gemm`'s `gather`, a mixture of experts' tokens): their codes read where they lie, their scales by the
     same table (`_block_scaled`). `decoded`, the dtype XLA's arm decodes the values in: bfloat16 where the
     codes were quantized from 16-bit values, each exact in it (`projections.mxfp8_projection`'s), float32
-    for any other operand (a least scale's subnormal codes lie below bfloat16's least subnormal)."""
+    for any other operand (a least scale's subnormal codes lie below bfloat16's least subnormal). `apart`,
+    where given, the caller's same product off the template (`_block_scaled`'s): its operands' values
+    formed from their sources, never their codes decoded."""
     # Rounded where the sums are: the launch stores `out_dtype`, no fp32 product written and read again.
     (out,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather,
-                           dtypes=(jnp.dtype(out_dtype),), decoded=decoded)
+                           dtypes=(jnp.dtype(out_dtype),), decoded=decoded,
+                           apart=None if apart is None else lambda: (apart(),))
     return out
 
 

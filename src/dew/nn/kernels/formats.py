@@ -372,17 +372,20 @@ class MxFp8:
     scales: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array, *, transpose: bool = False) -> "MxFp8":
+    def quantized(cls, x: jax.Array, *, transpose: bool = False, live: jax.Array | None = None) -> "MxFp8":
         """OCP MX: scale each 32 values by their largest binary exponent less eight,
         then round and saturate to E4M3. Reduce in source layout, even when the product
-        needs its last two axes transposed, and write the codes in contraction order."""
+        needs its last two axes transposed, and write the codes in contraction order.
+        `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros."""
         from dew.nn import fake_quant
         from dew.nn.kernels import mx_quantize
 
         x = jnp.asarray(x)
         # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
-        if (launched := mx_quantize.quantized(x, transpose=transpose)) is not None:
+        if (launched := mx_quantize.quantized(x, transpose=transpose, live=live)) is not None:
             return cls(*launched)
+        if live is not None:
+            x = jnp.where((jnp.arange(x.shape[-2]) < live)[:, None], x, 0)
         wide = at_least_fp32(x.dtype)
         if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
             x = x.astype(wide)
@@ -397,6 +400,19 @@ class MxFp8:
         if transpose:
             scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)
         return cls(fake_quant.fp8_codes(scaled, stored=True), scales)
+
+    @classmethod
+    def dequantized(cls, x: jax.Array, *, transpose: bool = False, dtype=jnp.float32) -> jax.Array:
+        """`x`'s values quantized (`quantized`'s, along its rows with `transpose`) and decoded (`decoded`'s in
+        `dtype`), in `x`'s own layout: one launch where its selector takes the call, the codes never stored
+        (`mx_quantize.dequantized`), else the two in XLA."""
+        from dew.nn.kernels import mx_quantize
+
+        x = jnp.asarray(x)
+        if (values := mx_quantize.dequantized(x, transpose=transpose, dtype=dtype)) is not None:
+            return values
+        values = cls.quantized(x, transpose=transpose).decoded(dtype)
+        return values.swapaxes(-1, -2) if transpose else values
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. A NaN code keeps
