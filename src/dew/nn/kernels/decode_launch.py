@@ -14,7 +14,7 @@ from dew.nn.kernels import launches
 from . import tuning
 from .decode_attention import MAX_SPLITS, QUERIES, WARPS, Split, _spans, step_pages
 from .generation import gpu_target
-from .templates.attention import Capped, kernel_dot, kernel_product, prescaled
+from .templates.attention import Capped, kernel_dot, prescaled
 
 if TYPE_CHECKING:
     # Named in quotes: tokamax reads its ops' `_fwd` annotations as types, which postponed ones are not.
@@ -57,7 +57,7 @@ def _run_slice(spans_ref, query_ref, read, block: int, refs, *, spec: "algebra.F
         coords = algebra.Coords(rows[:, None], step * block + jnp.arange(block)[None, :], spans)
         logits = algebra.modify(spec, kernel_dot(query, key.T, interpret), coords)
         return algebra.Keys(coords, logits, algebra.Operand(value.shape, value.dtype, lambda: value),
-                            functools.partial(kernel_product, interpret=interpret))
+                            functools.partial(kernel_dot, interpret=interpret))
 
     start = algebra.empty(QUERIES, query.shape[-1], scaled=spec.headroom)
     if sink is not None:
