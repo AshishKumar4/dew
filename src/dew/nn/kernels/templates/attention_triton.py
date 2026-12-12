@@ -43,6 +43,7 @@ from dew.nn.kernels.templates.attention import (
     by_power,
     interpreted_dot,
     kernel_dot,
+    kernel_product,
     kernel_rows,
     key_tiles,
     padded_call,
@@ -220,7 +221,7 @@ def _forward_kernel(*refs, spec: algebra.Forward, score_kinds: tuple[Kind, ...],
         params = tuple(_tile_params(score_refs, score_kinds, head, tile))
         logits = algebra.modify(form, kernel_dot(query, key_ref[tile, :].T, interpret), coords, params)
         values = algebra.Operand((block_k, value_ref.shape[-1]), value_ref.dtype, lambda: value_ref[tile, :])
-        return algebra.Keys(coords, logits, values, functools.partial(kernel_dot, interpret=interpret))
+        return algebra.Keys(coords, logits, values, functools.partial(kernel_product, interpret=interpret))
 
     def rows(keys):
         # Each row's value row at its key (the anchor's).
@@ -448,16 +449,15 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
 
     def registers(self, ba: tokamax.BoundArguments, config: Tiles) -> int:
         """Live fp32 words a thread holds across the walk: weighted values `[block_q, Dv]`, materialized
-        `weights @ V` product (tripled when fp32 `blocked(block_k)` runs
-        `_compensated_blocks`), logits and weights `[block_q, block_k]`, resident query `[block_q, D]`,
-        streamed fp32 key/value tiles, plus split-sum and scaled-walk live tiles."""
+        `weights @ V` product (one dot over the tile's keys, `kernel_product`), logits and weights
+        `[block_q, block_k]`, resident query `[block_q, D]`, streamed fp32 key/value tiles, plus split-sum and
+        scaled-walk live tiles."""
         rows, keys = config.block_q, config.block_k
         query, value = ba.arguments["query"], ba.arguments["value"]
         width, value_width = query.shape[-1], value.shape[-1]
         size = jnp.dtype(query.dtype).itemsize
         fp32 = size == 4
-        product = 3 if fp32 and blocked(keys) else 1
-        words = (1 + product) * rows * value_width + 2 * rows * keys + (rows * width * size) // 4
+        words = 2 * rows * value_width + 2 * rows * keys + (rows * width * size) // 4
         if fp32:
             words += keys * (width + value_width)
         if _kept(ba.arguments.get("residuals")) is Kept.SPLIT:

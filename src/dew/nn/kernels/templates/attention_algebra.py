@@ -668,19 +668,13 @@ def denominator_after(total: jax.Array, factor: jax.Array, weighed: jax.Array, h
     return carry_factor(total, factor, held.drop) + power2(weighed, -held.exponent, reach=TWO_FACTOR_REACH)
 
 
-def stepped(state: Partial, m: jax.Array, factor: jax.Array, weighed: jax.Array,
-            products: tuple[jax.Array, ...], scale: Scale | None = None, held: "Scaled | None" = None
-            ) -> Partial:
+def stepped(state: Partial, m: jax.Array, factor: jax.Array, weighed: jax.Array, product: jax.Array,
+            scale: Scale | None = None, held: "Scaled | None" = None) -> Partial:
+    """The state after a tile: its sums and denominator taken by the tile's `factor` (and a scaled tile's
+    change of scale, `held`), the tile's weighted values' `product` and weights' sum `weighed` added."""
     drop = None if held is None else held.drop
-    total, acc = carry_factor(state.total, factor, drop), carry_factor(state.acc, factor, drop)
-    weights = (weighed if held is None else power2(weighed, -held.exponent, reach=TWO_FACTOR_REACH),)
-    return Partial(in_turn(acc, products), m, in_turn(total, weights), scale)
-
-
-def in_turn(total: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    for term in terms:
-        total = total + term
-    return total
+    return Partial(carry_factor(state.acc, factor, drop) + product, m,
+                   denominator_after(state.total, factor, weighed, held), scale)
 
 
 def base2_maximum(m: jax.Array) -> jax.Array:
@@ -927,12 +921,12 @@ def drawn(coords: Coords, queries: jax.Array, keys: jax.Array) -> jax.Array | No
 
 def _times(dot: Callable[[jax.Array, jax.Array], jax.Array], value: jax.Array, p: jax.Array, *,
            multiplier: jax.Array | None, held: "Scaled | None" = None, spec: "Forward | None" = None
-           ) -> tuple[jax.Array, ...]:
+           ) -> jax.Array:
     """Weights `p` times the tile's `value`s as the mainloop's `dot` (`summed_products`), as `tile_parts`
     gives them, in the sums' units (`in_units`)."""
     reach = 1.0 if spec is None else spec.reach
     found = summed_products(tile_parts(p, held, value.dtype, multiplier, reach=reach), value, dot)
-    return (found if spec is None else in_units(spec, found),)
+    return found if spec is None else in_units(spec, found)
 
 
 def tile_parts(p: jax.Array, held: "Scaled | None", dtype, multiplier: jax.Array | None = None, *,
@@ -1264,9 +1258,9 @@ def training_step(spec: Forward, carry: Carry, keys: Keys, rows: Gathered) -> tu
         if accumulate is None:
             # `B` takes the old anchor's term before the factor (`split_term`), then the tile's other keys'
             # products as a step takes them.
-            joined = state._replace(acc=in_turn(state.acc, (term,)))
-            products = (in_units(spec, summed_products(parts, value, keys.dot)),)
-            after = stepped(joined, m, factor, weighed, products, scale, held)
+            joined = state._replace(acc=state.acc + term)
+            product = in_units(spec, summed_products(parts, value, keys.dot))
+            after = stepped(joined, m, factor, weighed, product, scale, held)
         else:
             # The tile's fp32 weights done with before its products, so they hold no registers through them.
             total = denominator_after(state.total, factor, weighed, held)
@@ -1936,8 +1930,8 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
                 return Partial(acc, state.m, total, scale)
             # The template's step over the forms' weights (the denominator's terms, before their narrowing
             # for the product) and rescale.
-            products = _times(keys.dot, value, added.terms, multiplier=multiplier, held=held, spec=spec)
-            return stepped(state, state.m, added.factor, added.terms.sum(axis=axis), products, scale, held)
+            product = _times(keys.dot, value, added.terms, multiplier=multiplier, held=held, spec=spec)
+            return stepped(state, state.m, added.factor, added.terms.sum(axis=axis), product, scale, held)
 
         # Use the same already-advanced anchor as the ordinary weights, including rounded ties.
         maximum = advanced[fields.index("m")]

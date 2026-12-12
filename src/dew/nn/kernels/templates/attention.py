@@ -1424,8 +1424,9 @@ def blocked(depth: int) -> bool:
     return depth % FP32_BLOCK == 0 and blocks >= 2 and not blocks & (blocks - 1)
 
 
-def _product(a, b, *, interpret: bool, rows: bool):
-    """The dot and its paired row reduction share the declared precision and the depth split."""
+def _product(a, b, *, interpret: bool, rows: bool, whole: bool = False):
+    """The dot and its paired row reduction share the declared precision and the depth split; `whole`, an
+    fp32 product over its depth in one dot, its terms summed plainly."""
     rhs = b.ndim - 1 if rows else 0
     if interpret:
         from dew.nn.kernels.templates import product
@@ -1440,7 +1441,7 @@ def _product(a, b, *, interpret: bool, rows: bool):
     def dot(x, y):
         return jnp.sum(x * y, axis=-1) if rows else triton_dot(x, y, ieee=True)
 
-    if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
+    if whole or a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
         return dot(a, b)
     blocks = a.shape[-1] // FP32_BLOCK
     return issued_total(dot(x, y) for x, y in zip(jnp.split(a, blocks, axis=-1),
@@ -1449,6 +1450,12 @@ def _product(a, b, *, interpret: bool, rows: bool):
 
 def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
     return _product(a, b, interpret=interpret, rows=False)
+
+
+def kernel_product(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
+    """A walk's weights times a tile's values (`algebra.Keys.dot`): `kernel_dot` over its keys in one product,
+    the walk's sums plain."""
+    return _product(a, b, interpret=interpret, rows=False, whole=True)
 
 
 def kernel_rows(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
