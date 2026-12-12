@@ -209,16 +209,36 @@ def _reciprocal(scale: jax.Array) -> jax.Array:
 
 @dataclasses.dataclass(frozen=True)
 class QuantizedRows:
-    """The recipe-owned block reader and its caller-owned activation are separate. Only the latter
-    needs to be restricted from the whole product; a codec reads one complete physical format block."""
+    """A GEMM epilogue returning its product rounded to `out_dtype` beside its next product's rows quantized
+    as `recipe` quantizes them (`_ROWS_CODECS`): `activation` of its side tiles and the rounded product
+    (`activation(*sides, product)`: a gated MLP's rounded gate product its side, row 12689; the product
+    itself where none), rounded to `out_dtype`, as the recipe's codes and block scales, bitwise the recipe's
+    quantization of that activation, which a separate pass formed from the stored products (row 8547).
+    NVFP4's at a given tensor scale, its last side (a delayed-scaling recipe's, each row's the one scale; row
+    12721). The recipe-owned block reader and its caller-owned activation are separate: only the latter
+    needs restricting from the whole product, a codec reading its format's blocks whole. Column-local
+    (`hooks.column_local`) where `activation` is none or declared so: its blocks whole at every read-out a
+    launch takes (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or
+    64). `scale_vectors_after`: the sides from which on two fp32 row vectors scale the sums first
+    (`gemm.nvfp4_block_finished`'s tensor scales)."""
+
     activation: Callable | None
     out_dtype: Any
-    nvfp4: bool = False
+    recipe: str = "blockwise_fp8"
     scale_vectors_after: int | None = None
 
+    def __post_init__(self):
+        if jnp.dtype(self.out_dtype).itemsize > 4:
+            raise ValueError(f"a quantizing epilogue reads fp32 at most, not {jnp.dtype(self.out_dtype)}")
+
     @property
-    def unit(self):
-        return product_formats.NVFP4.depth if self.nvfp4 else product_formats.SCALE_DEPTH
+    def unit(self) -> int:
+        return _ROWS_CODECS[self.recipe][1]
+
+    @property
+    def tensor_scaled(self) -> bool:
+        """Whether its last side is the next rows' tensor scale (NVFP4's)."""
+        return self.recipe == "nvfp4"
 
     def __call__(self, acc, *sides):
         if self.scale_vectors_after is not None:
@@ -226,12 +246,9 @@ class QuantizedRows:
             n = self.scale_vectors_after
             first, second, *rest = [jax.lax.broadcast_in_dim(s, acc.shape, (0,)) for s in sides[n:]]
             acc, sides = twice_scaled(acc, first, second), (*sides[:n], *rest)
-        if self.nvfp4:
-            tensor_scale = sides[-1]
-            rounded, next_rows = _activated(acc, sides[:-1], self.activation, self.out_dtype)
-            return rounded, *_nvfp4_quantize_epilogue(next_rows, tensor_scale)
-        rounded, next_rows = _activated(acc, sides, self.activation, self.out_dtype)
-        return rounded, *_blockwise_fp8_quantized(next_rows)
+        held, scale = (sides[:-1], sides[-1:]) if self.tensor_scaled else (sides, ())
+        rounded, next_rows = _activated(acc, held, self.activation, self.out_dtype)
+        return rounded, *_ROWS_CODECS[self.recipe][0](next_rows, *scale)
 
     def fragment(self, rows, columns, inputs):
         """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""
@@ -244,7 +261,7 @@ class QuantizedRows:
             return self
         n = len(inputs)-1 if self.scale_vectors_after is None else self.scale_vectors_after
         sides = inputs[1:1+n]
-        if self.scale_vectors_after is None and self.nvfp4:
+        if self.scale_vectors_after is None and self.tensor_scaled:
             sides = sides[:-1]
         value = jax.ShapeDtypeStruct((rows, columns), self.out_dtype)
         args = (*sides, value)
@@ -259,37 +276,30 @@ class QuantizedRows:
                                              or self.activation.fits(shape))
 
 
-def blockwise_fp8_epilogue(activation=None, out_dtype=jnp.bfloat16):
-    """A GEMM epilogue returning its product rounded to `out_dtype` beside its next product's rows quantized
-    as DeepSeek-V3's blockwise FP8 recipe quantizes them: `activation` of its side tiles and the rounded
-    product (`activation(*sides, product)`: a gated MLP's rounded gate product its side, row 12689; the
-    product itself where none), rounded to `out_dtype`, as E4M3 codes and 1 x 128 power-of-two scales
-    (`_blockwise_fp8_quantized`), bitwise the recipe's `projections.rows_quantized` of that activation, which
-    a separate pass formed from the stored products (row 8547)."""
-    _read_in_fp32(out_dtype)
+_ROWS_CODECS: dict[str, tuple[Callable, int]] = {
+    "blockwise_fp8": (_blockwise_fp8_quantized, product_formats.SCALE_DEPTH),
+    "mxfp8": (_mxfp8_quantize_epilogue, product_formats.MXFP8.depth),
+    "nvfp4": (_nvfp4_quantize_epilogue, product_formats.NVFP4.depth)}
+"""Each recipe's rows codec (`QuantizedRows`) and the columns its blocks span: DeepSeek-V3's blockwise FP8
+(E4M3 codes, fp32 power-of-two scales a 1 x 128 tile, `projections.rows_quantized`'s), MXFP8 (E4M3 codes,
+E8M0 scale bytes every 32, `formats.MxFp8.quantized`'s) and NVFP4 (E2M1 codes, E4M3 scale bytes every 16
+at a tensor scale, `formats.NvFp4Block.quantized`'s)."""
 
+
+def blockwise_fp8_epilogue(activation=None, out_dtype=jnp.bfloat16) -> QuantizedRows:
+    """`QuantizedRows` of DeepSeek-V3's blockwise FP8 recipe: scales `[rows, columns]` fp32."""
     return QuantizedRows(activation, out_dtype)
 
 
-def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16):
-    """A GEMM epilogue returning its product rounded to `out_dtype` beside its next product's rows quantized
-    as NVFP4 at a given tensor scale, its last side (a delayed-scaling recipe's, each row's the one scale;
-    row 12721): `activation` of its other side tiles and the rounded product, rounded to `out_dtype`, as
-    E2M1 codes one a byte (uint8) and E4M3 block scales broadcast over each block's 16 columns
-    (`_nvfp4_quantize_epilogue`), bitwise `formats.NvFp4Block.quantized` of that activation at the scale,
-    which a separate pass formed from the stored products. Its product the fp32 sums a caller has scaled
-    (`gemm.nvfp4_block_finished`: its operands' two tensor scales). Column-local (`hooks.column_local`)
-    where `activation` is none or declared so: its 16-column blocks whole at every read-out a launch takes
-    (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or 64)."""
-    _read_in_fp32(out_dtype)
-
-    return QuantizedRows(activation, out_dtype, nvfp4=True)
+def mxfp8_epilogue(activation=None, out_dtype=jnp.bfloat16) -> QuantizedRows:
+    """`QuantizedRows` of the MXFP8 recipe: E4M3 codes and E8M0 scale bytes (uint8 each)."""
+    return QuantizedRows(activation, out_dtype, "mxfp8")
 
 
-def _read_in_fp32(out_dtype) -> None:
-    """Refuse a quantizing epilogue's `out_dtype` wider than fp32, which its quantizer reads values in."""
-    if jnp.dtype(out_dtype).itemsize > 4:
-        raise ValueError(f"a quantizing epilogue reads fp32 at most, not {jnp.dtype(out_dtype)}")
+def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16) -> QuantizedRows:
+    """`QuantizedRows` of the NVFP4 recipe at a tensor scale, its last side: E2M1 codes one a byte and E4M3
+    scale bytes (uint8 each), its product the fp32 sums a caller has scaled (`gemm.nvfp4_block_finished`)."""
+    return QuantizedRows(activation, out_dtype, "nvfp4")
 
 
 def _activated(acc: jax.Array, sides: tuple, activation, out_dtype) -> tuple[jax.Array, jax.Array]:

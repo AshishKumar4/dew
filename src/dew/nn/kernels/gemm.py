@@ -1266,7 +1266,7 @@ def blockwise_fp8_finished(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.A
     `quantized.blockwise_fp8_epilogue`, row 8547), each stored as `out_forms` states (`Hooks.out_forms`: an
     output broadcast across each block's columns stored one value a row a block, transposed, as a next
     blockwise product reads its rows' scales). `dense`: its one group covers every row (a padded chain's,
-    `projections.blockwise_chain`), which a transposed form's stores need (`quantized.forms_refusal`).
+    `projections.chain`), which a transposed form's stores need (`quantized.forms_refusal`).
     The epilogue's side operands (`hooks.Side`s on the output's `('rows', 'columns')`, `sides.finished`), its
     side tiles, which it takes after the sum (a gated MLP's rounded gate product, its up product's SwiGLU
     taken here, row 12689)."""
@@ -1474,6 +1474,21 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     for any other operand (a least scale's subnormal codes lie below bfloat16's least subnormal)."""
     (summed,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather, decoded=decoded)
     return summed.astype(out_dtype)
+
+
+def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
+                   out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
+                   decoded=jnp.float32) -> tuple[jax.Array, ...]:
+    """`mxfp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` stored as
+    `out_forms` states, as `blockwise_fp8_finished`'s: the template's epilogue on Blackwell's block-scaled
+    tensor cores, XLA's the same function of its sums (a next product's rows quantized from them,
+    `quantized.mxfp8_epilogue`), its side tiles (`sides.finished`) taken after the sums. `dense` and
+    `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s."""
+    finish, tiles = hook_sides.finished(epilogue)
+    return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finish, sides=tiles,
+                         side_axes=(hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles),
+                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
+                         dense=dense, decoded=decoded)
 
 
 def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, interpret: bool,

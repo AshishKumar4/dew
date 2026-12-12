@@ -233,7 +233,7 @@ def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
 
 
 def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool) -> None:
-    """`projections.blockwise_chain`: on Hopper the value only holds Check 1, as Mosaic and XLA can
+    """`projections.chain`'s blockwise FP8: on Hopper the value only holds Check 1, as Mosaic and XLA can
     evaluate tanh differently. 384 rows exercise a partial final share of the transposed scale output."""
     group_blocks = (rows // 128,)
     sizes = np.asarray(group_blocks, np.int32)
@@ -244,8 +244,8 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
                      (((rows, 256), 1), ((1, 256, 384), 1 / 16), ((1, 384, 256), 1 / 16)))
 
     def chained(x, up, down):
-        return projections.blockwise_chain(x, up, down, jax.nn.gelu, out_dtype=jnp.bfloat16,
-                                           interpret_on_cpu=interpret)
+        return projections.chain("blockwise_fp8", x, up, down, jax.nn.gelu, out_dtype=jnp.bfloat16,
+                                 interpret_on_cpu=interpret)
 
     def apart(x, up, down):
         hidden = projections.blockwise_fp8_projection(x, up, sizes, out_dtype=jnp.bfloat16,
