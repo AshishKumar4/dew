@@ -253,19 +253,9 @@ def test_a_published_ranking_keeps_its_step_past_the_latest(tmp_path):
 
 
 def test_a_stream_ending_past_a_recovery_save_ranks_it_by_every_suites_published_scores(tmp_path):
-    """A run with no evaluation cadence of its own and `restore_best` whose stream runs out just past a step
-    its checkpoint cadence saves (rows 15980, 15994):
-    - writes that recovery save before it reads its next batch, where a read ahead of the save (for the
-      stream's end) held the save behind a read that may never return;
-    - publishes on it the scores of every suite its last step scored, ranks it by its first suite's loss and
-      restores it;
-    - a reader that read the step before the scores were published reads them once they are, the step its
-      best, as for a reader opened after;
-    - a save of the step again, which Orbax refuses, leaves its published scores as they were: reopened, the
-      run's checkpoints rank the step by them and restore it as their best;
-    - a reader neither applies nor removes scores published for another save of the step than its committed
-      one: only the process writing the run's checkpoints drops them, so no reader removes what a newer
-      save's publication wrote."""
+    """A recovery save must land before a blocking read. When the stream ends, all suites score
+    that save. Open and reopened readers agree on its ranking even after a refused overwrite,
+    and a reader never applies or deletes scores for another generation."""
     import json
     import threading
 

@@ -456,16 +456,7 @@ def mode_reads(args) -> dict:
 
 
 def mode_packed_fit(args) -> dict:
-    """`--steps` steps of a real fit over the packed training stream, with
-    the windows this process read.
-
-    The packing is planned over the whole corpus ahead of the shard, so the
-    windows a step holds are the same windows at any process count and the
-    saved position is one global window count. What the test reads back is
-    the windows themselves, per step, and the parameters they trained.
-    """
-    import dataclasses
-
+    """Record packed windows beside the weights they trained. Their cursor is a global count."""
     import jax
 
     searched = Heard("the step's search starts", "the step keeps no rung record")  # (`searched_from`)
