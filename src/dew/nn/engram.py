@@ -141,7 +141,7 @@ class Engram:
                              "equal shards")
 
     def layer(self, index: int, **options):
-        table = dict(rows=self.num_embeddings[index], head_dim=self.head_dim)
+        table = {"rows": self.num_embeddings[index], "head_dim": self.head_dim}
         if self.ple_conv_kernel_size is None:
             return EngramLayer(**table, **options)
         return PLELayer(**table, **options, kernel_size=self.ple_conv_kernel_size,
