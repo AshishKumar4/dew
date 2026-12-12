@@ -44,7 +44,7 @@ def test_an_mxfp8_projections_training_step_is_on_par():
 def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
     """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s cells (`grouped_cells`): a measured projection's two orientations
     the template's; other rows, groups or width, a gather, a dense walk or a finishing epilogue XLA's, which
-    `dew.jit`'s algebra pass, rewriting a recipe's body, keeps XLA's (no grouped launch beyond dW's)."""
+    `dew.jit`'s algebra pass, rewriting a recipe's body, keeps XLA's (no grouped launch of its product)."""
     from dew.nn.kernels.grouped_cells import BlockScaled
     from dew.nn.kernels.templates.gemm import tiling
     timed, tile = BlockScaled(8192, 2560, 9216, 1), tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
@@ -60,17 +60,11 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
         assert {kernel(op, "sm100", timed), kernel(op, "sm103", timed, None),
                 *(kernel(op, "sm103", cell) for cell in others)} == {"xla"}, op
     blocks, shapes = jnp.asarray([96], jnp.int32), ((12288, 2560), (2560, 1024))
-
-    def trained(x, w):
-        y, pull = jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)
-        return pull(y)
-
-    def grouped(jit):
-        with generation.assumed("sm103"), generation.routes() as routes:
-            jit(trained).trace(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
-        return [route.kernel for route in routes if route.choice == "grouped_matmul"]
-
-    assert grouped(jax.jit) == grouped(dew.jit), "the XLA arm's product taken by the algebra pass"
+    with generation.assumed("sm103"), generation.routes() as routes:
+        dew.jit(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype)).trace(
+            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+    assert {(route.choice, route.kernel) for route in routes if route.choice in (
+        gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL)} == {(gemm.MXFP8.choice, "xla")}, routes
 
 
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
