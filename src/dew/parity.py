@@ -276,25 +276,43 @@ def _look_intervals(draws: "_Draws", tails: tuple[float, float]) -> list[tuple[f
     resampled sum of squared errors is the counts' product with its errors, each leaf's scaled by its largest
     so float64 holds the sum (`_Resampled`), at a look's cost of one product for every leaf. A leaf with
     a value not finite has none (NaN), which its rule fails without a ratio (`_judgement`)."""
-    mine, theirs = np.asarray(draws.mine, np.float64), np.asarray(draws.theirs, np.float64)
-    # An error past float64 (+inf, a value not finite's) or none (NaN) resampled as an exact one, its leaf's
-    # interval NaN: summed, its infinity less the largest would be NaN, which NumPy warns of.
-    unread = np.any(np.isnan(mine) | (mine == np.inf) | np.isnan(theirs) | (theirs == np.inf), axis=0)
-    mine, theirs = np.where(unread, -np.inf, mine), np.where(unread, -np.inf, theirs)
-    count, rng, ratios = len(mine), np.random.default_rng(0), []
-    # Each arm's errors scaled once for the look, every chunk's product taking them as they are.
-    arms = _Resampled(mine), _Resampled(theirs)
-    for start in range(0, LOOK_RESAMPLES, LOOK_CHUNK):
-        rows = min(LOOK_CHUNK, LOOK_RESAMPLES - start)
-        picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
-        counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count).astype(np.float64)
-        logged = functools.cache(lambda counts=counts: _logs_of(counts))
-        ratios.append(_ratio_of_logs(*(arm.summed(counts, logged) for arm in arms)))
-    held = np.concatenate(ratios)
+    return _shared_intervals([draws], tails)[0]
+
+
+def _shared_intervals(parts: Sequence["_Draws"], tails: tuple[float, float]
+                      ) -> list[list[tuple[float, float, float]]]:
+    """`_look_intervals` of each of `parts` (a look's references, `staged_site`), its resamples the ones it
+    would draw alone: every part of a seed count resampled by that count's one stream (LOOK_RESAMPLES of
+    them from the fixed key), each chunk of it drawn once for every part that reads it."""
     nothing = (float("nan"), float("nan"), float("nan"))
-    return [nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
-                                          *_quantiles(held[:, leaf], tails))
-            for leaf in range(mine.shape[1])]
+    prepared, ratios, groups = [], [[] for _ in parts], {}
+    for index, draws in enumerate(parts):
+        mine, theirs = np.asarray(draws.mine, np.float64), np.asarray(draws.theirs, np.float64)
+        # An error past float64 (+inf, a value not finite's) or none (NaN) resampled as an exact one, its
+        # leaf's interval NaN: summed, its infinity less the largest would be NaN, which NumPy warns of.
+        unread = np.any(np.isnan(mine) | (mine == np.inf) | np.isnan(theirs) | (theirs == np.inf), axis=0)
+        mine, theirs = np.where(unread, -np.inf, mine), np.where(unread, -np.inf, theirs)
+        # Each arm's errors scaled once for the look, every chunk's product taking them as they are.
+        prepared.append((mine, theirs, unread, (_Resampled(mine), _Resampled(theirs))))
+        groups.setdefault(len(mine), []).append(index)
+    for count, members in groups.items():
+        rng = np.random.default_rng(0)
+        for start in range(0, LOOK_RESAMPLES, LOOK_CHUNK):
+            rows = min(LOOK_CHUNK, LOOK_RESAMPLES - start)
+            picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
+            counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count)
+            counts = counts.astype(np.float64)
+            logged = functools.cache(lambda counts=counts: _logs_of(counts))
+            for index in members:
+                arms = prepared[index][3]
+                ratios[index].append(_ratio_of_logs(*(arm.summed(counts, logged) for arm in arms)))
+    found = []
+    for (mine, theirs, unread, _), resampled in zip(prepared, ratios, strict=True):
+        held = np.concatenate(resampled)
+        found.append([nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
+                                                    *_quantiles(held[:, leaf], tails))
+                      for leaf in range(mine.shape[1])])
+    return found
 
 
 def _logs_of(counts: np.ndarray) -> np.ndarray:
@@ -1666,7 +1684,9 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                contained: bool = True, typical: bool = False, ratio_rule=None,
                power: int = 1, deferring: bool = False, rated: int | None = None,
                looked: bool = False, settled: bool = True,
-               ratios: dict[int, Finding | None] | None = None) -> tuple[list[Finding], list[Finding]]:
+               ratios: dict[int, Finding | None] | None = None,
+               bounds: list[tuple[float, float, float]] | None = None
+               ) -> tuple[list[Finding], list[Finding]]:
     """Check 1's findings over `draws` (`assert_as_exact`): each leaf its pooled ratio fails (`ratio_rule`:
     by default over PARITY, `_at_parity`; under the FP8 products' contract not below a named arm,
     `_below_one`), a row or a value it fails, and each leaf its draws leave inconclusive; with `typical` (a
@@ -1684,11 +1704,14 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     (`_look_intervals`); `settled`, the site's last look, where a resolved interval decides an over
     (`_status`). `ratios`, each leaf's ratio finding by its index where another judgement of the same
     look's seeds found it already, those this one finds kept there: a look over a judge's pool and over its
-    own seeds rates the one prefix, bootstrapped once (`staged_site`)."""
+    own seeds rates the one prefix, bootstrapped once (`staged_site`). `bounds`, the intervals `looked` reads
+    where the caller found them already, with its other references' (`_shared_intervals`).
+    """
     rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power, settled=settled)
     ratioed = draws if rated is None or rated >= len(draws.mine) else draws.between(0, rated)
     ratios = {} if ratios is None else ratios
-    bounds = _look_intervals(ratioed, tails) if looked and len(ratios) < len(draws.names) else None
+    if bounds is None and looked and len(ratios) < len(draws.names):
+        bounds = _look_intervals(ratioed, tails)
     over, unresolved = [], []
     for index, name in enumerate(draws.names):
         leaf, count = label + name, len(draws.mine)
@@ -1834,10 +1857,18 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
 
         def judged(parts: list[_Draws], last: bool = last, look: int = look,
                    rated: list[dict[int, Finding | None]] = rated) -> list:
+            # The look's intervals of every reference still to rate, found together: each reference's
+            # resamples its own, the look's one stream drawn once for all of them (`_shared_intervals`).
+            asked = [index for index, (part, ratios) in enumerate(zip(parts, rated, strict=True))
+                     if not two_stages and len(ratios) < len(part.names)]
+            shared = dict(zip(asked, _shared_intervals(
+                [parts[index] if look >= len(parts[index].mine) else parts[index].between(0, look)
+                 for index in asked], tails), strict=True))
             return [_judgement(part, label, tails, typical=last and at is None, ratio_rule=ratio_rule,
                                power=power, deferring=deferring, rated=look, looked=not two_stages,
-                               settled=last or two_stages, ratios=ratios)
-                    for part, label, power, ratios in zip(parts, labels, powers, rated, strict=True)]
+                               settled=last or two_stages, ratios=ratios, bounds=shared.get(index))
+                    for index, (part, label, power, ratios)
+                    in enumerate(zip(parts, labels, powers, rated, strict=True))]
 
         # The look's own seeds, and every seed evaluated where the site holds more (a judge's pool): it passes
         # where both pass, and fails where either decides.
