@@ -1666,6 +1666,7 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
     from kernel_compile import _device, compiling_for
     from reference_error import assert_within_roundings
 
+    from dew.nn import programs
     from dew.nn.kernels.templates import cost, emission
 
     with compiling_for(platform, _device(platform)):
@@ -1673,20 +1674,22 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
         assert rates.tensor is not None
         for choice in ("nvfp4", "mxfp8"):
             run, args = _block_scaled(choice, (2,))
-            launches = emission.launched_kernels(jax.make_jaxpr(run)(*args).jaxpr)
-            assert launches
-            [(eqn, launch)] = launches
+            body = jax.make_jaxpr(run)(*args).jaxpr
+            [kernel] = [eqn for eqn in programs.equations(body)
+                        if eqn.primitive in programs.NATIVE_KERNELS and eqn.params.get("cost_estimate")]
             flops = 2 * 256 * 2048 * 768
-            assert eqn.params["cost_estimate"].flops == flops
+            assert kernel.params["cost_estimate"].flops == flops
+            work = emission.work_of(kernel)
+            assert work is not None
             if choice == "mxfp8":
-                assert launch.work.fp8_flops == flops
+                assert work.fp8_flops == flops
             else:
                 wide = 3 * flops / 4 if platform == "sm103" else 0
-                assert launch.work.nvfp4_flops == flops - wide
-                assert launch.work.nvfp4_k96_flops == wide
+                assert work.nvfp4_flops == flops - wide
+                assert work.nvfp4_k96_flops == wide
                 # The clock cap, two mode rates, division by each, their sum and the reciprocal.
                 expected = rates.tensor * (16 / 3 if wide else 4)
-                measured = [cost.units(launch.work, rates)[0].tensor,
+                measured = [cost.units(work, rates)[0].tensor,
                             *(pricing._tensor_rate(rates, jnp.float4_e2m1fn, k) for k in (256, 128))]
                 assert_within_roundings(measured, [flops / expected, expected, rates.tensor * 4],
                                         roundings=7, dtype=np.float64)
