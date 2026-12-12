@@ -199,16 +199,12 @@ def _together(inputs: tuple, formed: tuple, parameters: Collection[int]) -> tupl
 
 def _leaves(tree) -> list:
     """`tree`'s leaves, a symbolic zero one of them."""
-    from jax.custom_derivatives import SymbolicZero
-
     return jax.tree.leaves(tree, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
 
 
 def _floating(leaf) -> bool:
     """Whether `leaf` is an array of a floating dtype, which the rule's barrier holds: no symbolic zero (a
     tangent no derivative moves, `jax.custom_jvp`'s `SymbolicZero`), which carries no value to hold."""
-    from jax.custom_derivatives import SymbolicZero
-
     dtype = getattr(leaf, "dtype", None)
     return not isinstance(leaf, SymbolicZero) and dtype is not None and jnp.issubdtype(dtype, jnp.inexact)
 
@@ -219,10 +215,14 @@ def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = ja
     `SymbolicZero` leaves hold their operands still (`held_tangent`); with none moving, `output`'s symbolic
     zeros. A bound meaning's tangent (`bind`'s) and a kernel's portable one
     (`symbolic_tangent`) alike (row 15819); `kept` as `held_tangent` takes it."""
+    live, moving = _directions(tangents)
+    return held_tangent(fn, operands, live, moving, output, jvp=jvp, kept=kept)
+
+
+def _directions(tangents):
     directions = _leaves(tangents)
     live = [not isinstance(direction, SymbolicZero) for direction in directions]
-    moving = [direction for direction, moves in zip(directions, live, strict=True) if moves]
-    return held_tangent(fn, operands, live, moving, output, jvp=jvp, kept=kept)
+    return live, [direction for direction, moves in zip(directions, live, strict=True) if moves]
 
 
 def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *, jvp: Callable = jax.jvp,
@@ -239,8 +239,6 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
     `stop_gradient`'s, an instantiated zero) a symbolic zero, a single output's too where `kept`
     (`Statement.kept_zeros`). `jvp` is the derivative it takes (an unintercepted one,
     `_cache.unintercepted`, where its caller's interceptions must not reach the meaning)."""
-    from jax.custom_derivatives import zero_from_primal
-
     zeros = zero_from_primal(output, symbolic_zeros=True)
     if not any(live):
         return zeros
@@ -261,28 +259,12 @@ def held_jvp(fn: Callable, operands, live: Sequence[bool], moving, *, jvp: Calla
     and its derivative both read (`Realization.differentiated_meaning`). Some leaf is live. Its own trace,
     not `programs.reached_tangent`'s, which would set the value's outputs, which no direction reaches, to
     zeros."""
-    from jax.custom_derivatives import zero_from_primal
-
     perturbed, fill = programs.holes(operands, live)
-    given = (tuple(perturbed), tuple(moving))
-    closed, (value_shape, tangent_shape) = jax.make_jaxpr(
+    (value, tangent), (_, reached) = programs.reached_outputs(
         lambda primals, directions: jvp(lambda *values: fn(*fill(values)), primals, directions),
-        return_shape=True)(*given)
-    flat = jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves(given))
-    count, structure = len(jax.tree.leaves(value_shape)), jax.tree.structure(tangent_shape)
-    value = jax.tree.structure(value_shape).unflatten(flat[:count])
-    zeros = structure.flatten_up_to(zero_from_primal(value, symbolic_zeros=True))
-    reached = programs.reached(closed.jaxpr, len(jax.tree.leaves(moving)))[count:]
-    return value, structure.unflatten(
-        [each if reaches else zero for each, reaches, zero in zip(flat[count:], reached, zeros, strict=True)])
-
-
-def _moves(direction) -> bool:
-    """Whether a tangent rule's `direction` moves its operand: no symbolic zero (`jax.custom_jvp`'s
-    `SymbolicZero`, a frozen leaf's)."""
-    from jax.custom_derivatives import SymbolicZero
-
-    return not isinstance(direction, SymbolicZero)
+        perturbed, moving)
+    zeros = zero_from_primal(value, symbolic_zeros=True)
+    return value, jax.tree.map(lambda live, each, zero: each if live else zero, reached, tangent, zeros)
 
 
 def _launched[Value](meaning: Callable[..., Value], realization: Realization, kind: KernelGlue
@@ -402,26 +384,18 @@ class Reverse:
 
 @dataclasses.dataclass(frozen=True)
 class Multilinear:
-    """A law of a value multilinear in its operands, each term's factors read at its places: its tangent along
-    the live operands `expanded(*static, operands, directions, live, value)` (every term with one live
-    factor replaced by its direction, all formed in one evaluation: an exact sum's one rounding, the value's
-    type `value`), linear in the directions, whose transpose is `pulled(*static, operands, cotangent, live)`
-    (each live operand's cotangent); every order above the first the law's again, the expanded terms
-    differentiated in the operands they read through the bound value. `held(*static)` names the operands no
-    tangent reaches (a term's integer power)."""
+    """A sum of products. Each term names its factors by index, its reduction and layout, and an
+    optional integer power. The binder expands the same product rule in both directions. The evaluator
+    sums each result in one rounding, including all occurrences of a shared factor."""
 
-    expanded: Callable
-    pulled: Callable
-    held: Callable[..., tuple[int, ...]] = lambda *_: ()
+    evaluate: Callable
 
 
 @dataclasses.dataclass(frozen=True)
 class Staged:
-    """A law of a value `outer(inner(*operands))` whose middle value a kernel forms beside it (`kept(*static,
-    *operands)` the value and that middle one): its tangent JAX's of `outer` at the kept middle value along
-    JAX's of `inner` (`symbolic_tangent` of each), the middle value never formed again for it (a wide
-    producer's rounded product, its activation's packed layout read as the kernel wrote it); every order
-    above the first the law's again, through `kept`."""
+    """A composition whose fused kernel returns both stages in order. JAX differentiates the inner
+    stage along the operands' directions and the outer stage at the saved intermediate, so the latter
+    keeps the kernel's rounding and packed layout. Higher orders differentiate through both stages."""
 
     kept: Callable
     inner: Callable
@@ -461,6 +435,21 @@ class Statement:
                              "tangent or a law")
         if (self.reads_value or self.kept_zeros) and self.meaning is None:
             raise ValueError(f"{self.contract}: a value is read, and a zero kept, by a meaning alone")
+
+    def key(self) -> Hashable:
+        """A protected span compares hashable statements directly. For an unhashable callable use
+        its captured values, or a fresh identity where no statement describes them."""
+        try:
+            hash(self)
+        except TypeError:
+            from dew._stated import Unestablished, stated
+
+            try:
+                return json.dumps(stated(self, "a protected span's declaration"), sort_keys=True)
+            except Unestablished as unstated:
+                _log.debug("a protected span keys by its identity alone: %s", unstated)
+                return object()
+        return self
 
 
 @dataclasses.dataclass(frozen=True)
@@ -646,10 +635,11 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
             symbolic_zeros=law.symbolic_zeros))
-    if isinstance(law, Multilinear):
-        return _multilinear(law, realization, fixed, undeclared(_tangent_kind(statement, realization)))
-    if isinstance(law, Staged):
-        return _staged(law, realization, fixed, undeclared(_tangent_kind(statement, realization)))
+    if isinstance(law, (Multilinear, Staged)):
+        span = undeclared(_tangent_kind(statement, realization))
+        if isinstance(law, Multilinear):
+            return _multilinear(law, realization, fixed, span)
+        return _staged(law, realization, fixed, span)
     if realization.launch:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a launch binds a meaning of its operands alone")
@@ -708,10 +698,8 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
         directions = scheduled(*tangents)
         if realization.differentiated_meaning:
-            flat = _leaves(directions)
-            live = [_moves(each) for each in flat]
-            if any(live):
-                moving = [each for each, moves in zip(flat, live, strict=True) if moves]
+            live, moving = _directions(directions)
+            if moving:
                 return held_jvp(lambda *leaves: meaning(*_placed(static, leaves, fixed)), tuple(primals),
                                 live, moving, jvp=jvp)
         value = bound(*_placed(static, primals, fixed))
@@ -727,35 +715,86 @@ def bind(statement: Statement, realization: Realization) -> Callable:
 
 def _multilinear(law: Multilinear, realization: Realization, fixed: tuple[int, ...],
                  kind: TangentKind) -> Callable:
-    """`realization`'s value bound under a multilinear `law`: its tangent the law's expanded terms along the
-    live operands, one linear map whose transpose is the law's pullback (`generation.linear_map`), with no
-    live operand its symbolic zero."""
+    """Differentiate each product once per moving factor. Forward mode inserts its direction.
+    Transposition groups those same terms by factor and sums over the axes it broadcast along."""
     from dew.nn.kernels import generation
 
     def tangent(*arguments):
+        from dew.nn.sharding import placed_like, varying
+
         *static, primals, tangents = arguments
+        shape, spec, pooled, varies, compensated, exponents = static
         value = bound(*_placed(static, primals, fixed))
-        held = set(law.held(*static))
-        live = tuple(index for index, direction in enumerate(tangents)
-                     if index not in held and not isinstance(direction, SymbolicZero))
+        live = [i for i, t in enumerate(tangents) if i not in exponents and not isinstance(t, SymbolicZero)]
         if not live:
             return value, zero_from_primal(value, symbolic_zeros=True)
         typed = jax.typeof(value)
+        # The compensated sum carries roundoff in order. Each factor's transpose keeps the primal
+        # term order. Forward mode groups the terms by the position of the moving factor.
+        places = [(spot, i, at) for i, term in enumerate(shape) for spot, at in enumerate(term) if at in live]
+
+        def products(operands, positions):
+            for spot, i, at in positions:
+                power = None if exponents[i] is None else operands[exponents[i]]
+                yield at, spot, [operands[j] for j in shape[i]], spec[i], power
 
         def applied(operands, directions):
-            return law.expanded(*static, operands, directions, live, typed)
+            moving = dict(zip(live, directions, strict=True))
+            terms, laid, powers = [], [], []
+            for at, spot, term, (axis, layout), power in products(operands, sorted(places)):
+                term[spot] = moving[at]
+                terms.append(term)
+                laid.append((axis, layout or (typed.shape, typed.shape)))
+                powers.append(power)
+            return placed_like(law.evaluate(terms, tuple(laid), pooled, varies, powers=powers,
+                                            compensated=compensated), typed)
 
         def pulled(operands, cotangent):
-            return law.pulled(*static, operands, cotangent, live)
+            grouped = {place: [] for place in live}
+            for at, spot, term, (axis, layout), power in products(operands, places):
+                given = cotangent if layout is None else cotangent.reshape(layout[0])
+                grouped[at].append(_transposed_product(term, spot, axis, given, power))
+            gradients = []
+            for place, parts in grouped.items():
+                factor = jax.typeof(operands[place])
+                terms, laid, powers = zip(*parts, strict=True)
+                # Pool the digits before rounding where a replicated factor met split operands.
+                axes = varying(terms, [p for p in powers if p is not None])
+                wanted = factor.mat.varying
+                summed = law.evaluate(terms, laid, tuple(sorted(axes - wanted)), tuple(sorted(wanted - axes)),
+                                      powers=powers, compensated=compensated)
+                gradients.append(placed_like(summed.astype(factor.dtype), factor))
+            return gradients
 
-        moving = [tangents[index] for index in live]
-        return value, generation.linear_map(applied, pulled, list(primals), moving,
+        return value, generation.linear_map(applied, pulled, list(primals), [tangents[i] for i in live],
                                             out_aval=typed.to_tangent_aval(), traced_tangent=True)
 
-    # The law's one site witnesses its arm (the aligned sum's contract), its value read again by every order.
     bound = contracted("test_an_aligned_sum_holds_every_order")(
         declared_tangent(kind, realization.value, tangent, nondiff_argnums=fixed, symbolic_zeros=True))
     return bound
+
+
+def _transposed_product(term: Sequence[jax.Array], spot: int, axis, cotangent: jax.Array,
+                        power: jax.Array | None) -> tuple:
+    """Give each reduced axis its own place beside the value's axis. This keeps a broadcast of the output
+    distinct from a broadcast of an operand even for products of different ranks. The sum reduces all
+    singleton axes of the factor."""
+    rank = max(*(np.ndim(factor) for factor in term), 0 if power is None else np.ndim(power))
+    reduced = set(axis or ())
+    lead = cotangent.ndim - rank
+
+    def laid(x):
+        # A factor in the space: its reduced axes beside the value's, which it is broadcast along.
+        x = jnp.reshape(x, (1,) * (rank - np.ndim(x)) + np.shape(x))
+        return x.reshape((1,) * lead + tuple(d for k, size in enumerate(x.shape)
+                                             for d in ((1, size) if k in reduced else (size,))))
+
+    spread = cotangent.reshape(cotangent.shape[:lead] + tuple(
+        d for k, size in enumerate(cotangent.shape[lead:]) for d in ((size, 1) if k in reduced else (size,))))
+    products = (spread, *(laid(factor) for other, factor in enumerate(term) if other != spot))
+    held = laid(term[spot]).shape
+    along = tuple(d for d, size in enumerate(held) if size == 1)
+    return products, (along or None, (held, term[spot].shape)), None if power is None else laid(power)
 
 
 def _staged(law: Staged, realization: Realization, fixed: tuple[int, ...], kind: TangentKind) -> Callable:
@@ -763,10 +802,9 @@ def _staged(law: Staged, realization: Realization, fixed: tuple[int, ...], kind:
     middle value its `kept` forms, along JAX's of its inner stage."""
     def tangent(*arguments):
         *static, primals, tangents = arguments
-        value, middle = law.kept(*_placed(static, primals, fixed))
-        direction = symbolic_tangent(lambda *operands: law.inner(*static, *operands), primals, tangents,
-                                     middle)
-        return value, symbolic_tangent(lambda kept: law.outer(*static, kept), (middle,), (direction,), value)
+        middle, value = law.kept(*_placed(static, primals, fixed))
+        direction = live_tangent(functools.partial(law.inner, *static), primals, tangents, middle)
+        return value, live_tangent(functools.partial(law.outer, *static), (middle,), (direction,), value)
 
     # The law's one site witnesses its arm (the wide MLP's contract).
     return contracted("test_a_wide_mlp_holds_every_order")(
@@ -910,36 +948,30 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     @functools.wraps(function)
     def call(*args, **kwargs):
         bound = signature.bind(*args, **kwargs)
-        operands = [arg for position, arg in enumerate(bound.args) if position not in fixed]
-        # A forward's primal under `symbolic_zeros` (`CustomVJPPrimal`) is its array, its flag bound in.
-        leaves, structure = jax.tree.flatten((operands, bound.kwargs),
+        values, named = bound.args, bound.kwargs
+        operands = [arg for position, arg in enumerate(values) if position not in fixed]
+        leaves, structure = jax.tree.flatten((operands, named),
                                              is_leaf=lambda leaf: isinstance(leaf, CustomVJPPrimal))
         places = tuple(index for index, leaf in enumerate(leaves) if isinstance(_array(leaf), jax.Array))
         if not places:
             return function(*args, **kwargs)
         held = [leaves[index] for index in places]
-        statics = tuple((position, arg) for position, arg in enumerate(bound.args) if position in fixed)
-        # The span closes over its constants and their places alone, each a value an identity states
-        # (`_span_key`), never the call's arrays (row 11003: a closure over the bound arguments, no
-        # statement holding it, traced every error-free transform afresh): its layout, of any function.
+        statics = tuple((position, arg) for position, arg in enumerate(values) if position in fixed)
+        # Only constants and their positions belong in the closure. Capturing a caller's arrays
+        # prevents the span from being reused across layers.
         layout = functools.partial(
             _bound_span, structure, places,
             tuple(None if index in places else leaf for index, leaf in enumerate(leaves)),
             tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held),
-            statics, len(bound.args))
-        span = functools.partial(layout, function)
+            statics, len(values))
+        declared = kind
         if isinstance(kind, KernelGlue) and kind.declared is not None:
-            # A launch's span states its call's layout beside its statement, so a reader calls the meaning
-            # as the span calls its own, a call of tuples and keywords too (`KernelGlue.layout`).
             declared = dataclasses.replace(kind, statics=statics, layout=layout)
-            return marked(declared, span, saving=saving)(*map(_array, held))
-        # A protected span states its call's statics beside its statement, so a reader tracing the
-        # statement's meaning places them as the binder does (`Protected.statics`).
-        if isinstance(kind, Protected) and kind.declared is not None:
-            plain = not bound.kwargs and len(leaves) == len(places) == len(operands) and all(
+        elif isinstance(kind, Protected) and kind.declared is not None:
+            plain = not named and len(leaves) == len(places) == len(operands) and all(
                 leaf is operand for leaf, operand in zip(leaves, operands, strict=True))
-            return marked(_called(kind, statics, plain), span, saving=saving)(*map(_array, held))
-        return marked(kind, span, saving=saving)(*map(_array, held))
+            declared = _called(kind, statics, plain)
+        return marked(declared, functools.partial(layout, function), saving=saving)(*map(_array, held))
     return call
 
 
@@ -1287,10 +1319,7 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
 
 
 def symbolic_tangent(portable: Callable, operands, tangents, output):
-    """`portable(*operands)`'s tangent along `tangents`, for a custom JVP rule declared with symbolic zeros
-    (`live_tangent`: `operands` a tree, None leaves dropped as JAX flattens them, the
-    moving leaves alone perturbed, none moving `output`'s symbolic zeros). A kernel's portable tangent
-    (`linear_tangent`) and a group's exact sum's (`dew.algebra.scan._portable_pair_jvp`) alike."""
+    """Differentiate a launch's portable implementation along its live directions."""
     return live_tangent(portable, operands, tangents, output)
 
 
@@ -1334,8 +1363,6 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
     a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
     elsewhere (`widening.wide_pullback`, row 13588)."""
-    from jax.custom_derivatives import zero_from_primal
-
     from dew.nn.kernels.generation import linear_map
 
     def produced_jvp(primals, tangents):
@@ -1368,25 +1395,22 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
 
     def bounded_jvp(primals, tangents):
         # Only the perturbed operands are the linear map's: its transpose takes no known zero.
-        directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
-        live = [index for index, direction in enumerate(directions)
-                if not isinstance(direction, SymbolicZero)]
-        output, saved = (functools.partial(level, live=tuple(live)) if live_forward else level)(*primals)
+        mask, moving = _directions(tangents)
+        live = tuple(i for i, moves in enumerate(mask) if moves)
+        output, saved = level(*primals, live=live) if live_forward else level(*primals)
         if not live:
             return output, zero_from_primal(output)
 
         def tangent(residuals, moving):
-            return held_tangent(portable, residuals[0], [index in live for index in range(len(directions))],
-                                moving, None)
+            return held_tangent(portable, residuals[0], mask, moving, None)
 
         def transposed(residuals, cotangent):
             operands, saved = residuals
-            pulled_back = jax.tree.leaves(pulled(saved, operands, cotangent, tuple(live) if live_cotangents
-                                                 else None))
+            pulled_back = jax.tree.leaves(
+                pulled(saved, operands, cotangent, live if live_cotangents else None))
             # Each typed as its operand varies at the map's boundary (`linear_map`'s transpose).
             return pulled_back if live_cotangents else [pulled_back[index] for index in live]
 
-        moving = [directions[index] for index in live]
         # The tangent typed as the output it perturbs, its sharding included: traced from `portable`'s
         # tangent, every reverse pass traced the portable math's forward mode for its type alone (a gated
         # delta net layer's training step's trace on an H100's lowering, row 3142).

@@ -722,16 +722,30 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
             and all(_follows(shape_of(var), shape) for var in equation.invars))
 
 
+def dews_logistic(equation: jcore.JaxprEqn) -> jcore.JaxprEqn | None:
+    """Open only the logistic with Dew's own derivative, either its span or its single-span primal."""
+    if equation.primitive is jcore.primitives.custom_jvp_call_p:
+        primal = equation.params["call_jaxpr"].jaxpr
+        if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
+            return None
+        (equation,) = primal.eqns
+    if equation.primitive is not derivative_kinds.marked_call_p:
+        return None
+    from dew.nn.activations import LOGISTIC_KIND
+
+    return equation if equation.params["kind"] == LOGISTIC_KIND else None
+
+
 def _called_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     """The body of a call an epilogue may open, None for any other equation: a `jit` as JAX jits a function
     it defines (`jax.nn.silu`), of its default inlining (`Inline.AUTO`, which XLA inlines where it lowers)
     and no constant, sharding, layout, donation or compiler option of its own; or Dew's one logistic
-    (`forms.dews_logistic`: `activations.logistic`, its span or its declaration), whose declared derivative
+    (`dews_logistic`: `activations.logistic`, its span or its declaration), whose declared derivative
     the launch's consumer keeps as the epilogue's (`fused_gemm._declared`) while its tiles compute the
     span's body (row 15741: Dew's sigmoid gates' logistic ended its product's region). A span of any other
     kind is its own boundary: protection is the marker's, never its body's (docs/design/algebra.md)."""
     params = equation.params
-    if (span := forms.dews_logistic(equation)) is not None:
+    if (span := dews_logistic(equation)) is not None:
         body = span.params["call_jaxpr"]
         return None if body.constvars else body
     if equation.primitive is not jcore.primitives.jit_p:

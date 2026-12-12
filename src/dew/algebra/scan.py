@@ -149,20 +149,31 @@ class Scan:
     readout_stride: int = 1
 
 
-def _traces(declaration: Scan, names: tuple[str, ...], tokens: tuple[jax.ShapeDtypeStruct, ...]):
-    """Trace the update and readout over the same token types used to key their affine parts."""
+def _decomposed(declaration: Scan, names: tuple[str, ...], saturation: engine.Saturation,
+                extract: Callable) -> Callable:
+    """Trace update and readout together once for each token type and derivation context."""
+    decomposed: collections.OrderedDict = collections.OrderedDict()
     states = declaration.state
     typed = (tuple(jax.ShapeDtypeStruct(*state) for state in states) if paired(states)
              else jax.ShapeDtypeStruct(*states))
 
-    def trace(function):
-        def named(h, *xs):
-            return function(h, **dict(zip(names, xs, strict=True)))
+    def parts(chunk):
+        tokens = _token_types(declaration, names, chunk)
 
-        return jax.make_jaxpr(named)(typed, *tokens)
+        def trace(function):
+            def named(h, *xs):
+                return function(h, **dict(zip(names, xs, strict=True)))
 
-    with jax.disable_jit():
-        return trace(declaration.update), trace(declaration.readout)
+            return jax.make_jaxpr(named)(typed, *tokens)
+
+        def made():
+            with jax.disable_jit():
+                update, readout = trace(declaration.update), trace(declaration.readout)
+            return extract(update, readout, saturation, tokens)
+
+        return _cache.holding(decomposed, (tokens, setting.context()), made, derive.FORMS_HELD)
+
+    return parts
 
 
 def paired(states) -> bool:
@@ -224,15 +235,8 @@ def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
     names = tuple(name for name in declaration.operands if name != declaration.reset)
     shape, dtype = _keyed_state(declaration)
 
-    # The token's affine map by its operands' types and what its derivation reads where it runs
-    # (`setting.context`: the mesh, the target, the numerics, the matmul precision its products' parameters
-    # hold), its e-graph saturated once for each, the latest `derive.FORMS_HELD` kept.
-    decomposed: collections.OrderedDict = collections.OrderedDict()
-
-    def affine_of(chunk: Mapping):
-        tokens = _token_types(declaration, names, chunk)
-        return _cache.holding(decomposed, (tokens, setting.context()), lambda: linear_scan.parts(
-            *_traces(declaration, names, tokens), saturation), derive.FORMS_HELD)
+    affine_of = _decomposed(declaration, names, saturation,
+                            lambda update, readout, limits, _: linear_scan.parts(update, readout, limits))
 
     # A walk's decay and state carried in its chunks' accumulation (`parts`' float32 at least; a float64
     # state's, float64), the state rounded to its declared dtype once, at the finish: a 16-bit state carried
@@ -264,17 +268,21 @@ def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
         del operands
         return _merged(a, b, None if issue else carried, issue or _issued)
 
-    def finish(state, operands):
-        del operands
-        return state[1].astype(dtype)
-
     def replay(chunk, h, walked=None):
         # Hooks load the document's own memory where a reset would have zeroed it.
         read = declaration if walked is None else _unreset(declaration)
         return _replayed(read, names, affine_of(chunk), chunk, h, walked)
 
-    return Derived(init, _stepped, merge, finish, mapped,
-                   {"rounding": "compensated prefix", "walked": declaration.walked},
+    return _scan_forms(declaration, names, dtype, "compensated prefix", init, _stepped, merge, mapped,
+                       prepare, replay)
+
+
+def _scan_forms(declaration: Scan, names, dtype, rounding, init, step, merge, mapped, prepare, replay):
+    def finish(state, operands):
+        del operands
+        return state[1].astype(dtype)
+
+    return Derived(init, step, merge, finish, mapped, {"rounding": rounding, "walked": declaration.walked},
                    functools.partial(_replay_backward, replay, names), prepare, replay=replay)
 
 
@@ -443,6 +451,18 @@ def _walked_tokens(declaration: Scan, chunk: Mapping) -> tuple[dict, dict]:
     return along, {name: chunk[name] for name in declaration.operands if name not in along}
 
 
+def _replay_tokens(along: dict, every: dict) -> tuple[dict, int]:
+    """Broadcast shared operands before the scan so their adjoints sum outside the carry."""
+    count = next(iter(along.values())).shape[0]
+    return along | {name: jnp.broadcast_to(x, (count, *x.shape)) for name, x in every.items()}, count
+
+
+def _one_token(along: Mapping) -> dict:
+    """The type of one step, even if there are no tokens to index."""
+    return {name: jax.ShapeDtypeStruct(x.shape[1:], x.dtype, weak_type=jax.typeof(x).weak_type)
+            for name, x in along.items()}
+
+
 def _split_walked(declaration: Scan, names: Sequence[str], affine, chunk: Mapping) -> tuple:
     """Partition walked operands into update-rate (`T`), readout-only (`T // stride`), and unused sets."""
     along, every = _walked_tokens(declaration, chunk)
@@ -545,9 +565,7 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
     document's memory). The result is `(outputs, h, carried)`."""
     if declaration.readout_stride > 1:
         return _replayed_strided(declaration, names, affine, chunk, h, walked)
-    along, every = _walked_tokens(declaration, chunk)
-    count = next(iter(along.values())).shape[0]
-    along.update({name: jnp.broadcast_to(value, (count, *value.shape)) for name, value in every.items()})
+    along, count = _replay_tokens(*_walked_tokens(declaration, chunk))
 
     group = _apart(declaration, affine, count)
 
@@ -582,9 +600,7 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
         z, b, u, strength, c, _, _, across, erase = _at_token(declaration, names, affine, step)
         return jnp.zeros((), _carry_type(h, z, b, u, strength, c, across, erase))
 
-    one = {name: jax.ShapeDtypeStruct(x.shape[1:], x.dtype, weak_type=jax.typeof(x).weak_type)
-           for name, x in along.items()}
-    carried = jax.eval_shape(carry_typed, one).dtype
+    carried = jax.eval_shape(carry_typed, _one_token(along)).dtype
     h = h.astype(carried)
     if walked is None:
         (h, _, _), outputs = lax.scan(token, (h, h, 0), along)
@@ -682,11 +698,9 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
     stride = declaration.readout_stride  # `_split_walked` refuses one its chunk cannot take
     _apart(declaration, affine, count)
     readouts = count // stride
-    update_along = {**update_along,
-                    **{name: jnp.broadcast_to(val, (count, *val.shape)) for name, val in every.items()}}
+    update_along, _ = _replay_tokens(update_along, every)
     grouped = {n: v.reshape(readouts, stride, *v.shape[1:]) for n, v in update_along.items()}
-    one = {n: jax.ShapeDtypeStruct(x.shape[1:], x.dtype, weak_type=jax.typeof(x).weak_type)
-           for n, x in (*update_along.items(), *readout_only.items(), *dead_along.items())}
+    one = _one_token(update_along | readout_only | dead_along)
     scale = affine.reader_scale
     reader_dtype = jax.eval_shape(lambda step: _readout_at_token(names, affine, step)[0], one).dtype
     split_read = contraction.subnormal_reader_scale(scale, jnp.result_type(scale, reader_dtype)) is not None
@@ -704,42 +718,27 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
         readout = _readout_at_token(names, affine, given) if emits else None
         return _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read, readout)
 
-    def emitting(substeps, readout_step):
-        # A group's last substep's operands, its readout's beside its update's.
-        return {**jax.tree.map(lambda x: x[-1], substeps), **readout_step}
-
-    if walked is None:
-        def plain_group(h, inputs):
-            substeps, readout_step = inputs
-            for place in range(stride - 1):
-                h, _ = advance(h, jax.tree.map(lambda x, place=place: x[place], substeps))
-            return advance(h, emitting(substeps, readout_step), emits=True)
-
-        h, outputs = lax.scan(plain_group, h, (grouped, readout_only))
-        return outputs, h
-
-    before, after, own = walked
-
-    def hooked_group(state, inputs):
+    def group(state, inputs):
         h, own = state
-        row, substeps, readout_step = inputs
-        base = row * stride
-
-        for place in range(stride - 1):
-            sub = jax.tree.map(lambda x, place=place: x[place], substeps)
-            h, sub, own = before(base + place, h, sub, own)
-            h, _ = advance(h.astype(carried), sub)
-            _, own = after(base + place, h, None, own)
-        last = base + stride - 1
-        # The emitting row's update and readout operands together, as the unstrided replay's hook takes each
-        # token's: what the hook returns is the row's operands, its update's and its readout's both.
-        h, step, own = before(last, h, emitting(substeps, readout_step), own)
-        h, output = advance(h.astype(carried), step, emits=True)
-        output, own = after(last, h, output, own)
+        row, substeps, readout = inputs
+        output = None
+        for place in range(stride):
+            emits = place == stride - 1
+            step = jax.tree.map(lambda x, place=place: x[place], substeps)
+            if emits:
+                step.update(readout)
+            if walked is not None:
+                h, step, own = walked[0](row * stride + place, h, step, own)
+                h = h.astype(carried)
+            h, output = advance(h, step, emits=emits)
+            if walked is not None:
+                output, own = walked[1](row * stride + place, h, output, own)
         return (h, own), output
 
-    (h, own), outputs = lax.scan(hooked_group, (h, own), (jnp.arange(readouts), grouped, readout_only))
-    return outputs, h, own
+    indices = None if walked is None else jnp.arange(readouts)
+    start = (h, None if walked is None else walked[2])
+    (h, own), outputs = lax.scan(group, start, (indices, grouped, readout_only))
+    return (outputs, h) if walked is None else (outputs, h, own)
 
 
 @functools.partial(jax.tree_util.register_dataclass,
@@ -1710,11 +1709,11 @@ def _portable(left, right):
     return recurrence_algebra.portable("product", left, right)
 
 
-def _inverse_cotangent(lower, d_lower):
-    """The overlaps' cotangent of `(I + overlaps)^-1 - I` (`lower`) from its own: with `X = I + lower`,
-    `-X^T d_lower X^T` below the diagonal."""
-    back = _applied(lower.T, d_lower)
-    return _below(-_applied(lower, back.T).T)
+def _inverse_tangent(lower, d_overlaps):
+    """The tangent of `(I + overlaps)^-1 - I` (`lower`) along `d_overlaps`, the inverse's law: with
+    `X^-1 = I + lower`, `d(X^-1) = -X^-1 d_overlaps X^-1`, strictly lower as both are. Linear in its
+    direction, so its reverse is its transpose (`_lowered_rule`), derived, never stated beside it."""
+    return _below(-_applied(lower, _applied(lower.T, _below(d_overlaps).T).T))
 
 
 def _applied(lower, given):
@@ -1729,16 +1728,19 @@ def _below(square):
 
 @functools.cache
 def _lowered_rule() -> Callable:
-    """`_doubled` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by its
-    inverse's own transpose (`_lowered`'s), forward mode and every order above it by the doubling's tangent,
+    """`_doubled` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by the
+    transpose of the inverse's law (`_inverse_tangent`), forward mode and every order above it by the
+    doubling's tangent,
     so a `jax.jvp` of the derived forms runs where a custom VJP alone refused it."""
     def forward(overlaps):
         lower = _doubled(overlaps)
         return lower, lower
 
     def pulled(lower, operands, d_lower, live):
-        del operands
-        return (_inverse_cotangent(lower, d_lower),) if live else ()
+        # The law's transpose (`jax.linear_transpose`): the overlaps' cotangent derived from the tangent.
+        if not live:
+            return ()
+        return jax.linear_transpose(functools.partial(_inverse_tangent, lower), operands[0])(d_lower)
 
     return bind(Statement("test_the_derived_delta_rule_chunks_hold_their_orders", meaning=_doubled),
                 Realization(_doubled, pulled=pulled, forward=forward))

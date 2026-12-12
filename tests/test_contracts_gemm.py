@@ -16,6 +16,7 @@ from contract_support import (
     ORDER_SETS,
     assert_contract,
     assert_drawn_contract,
+    bound_launch,
     contract_draw,
     normal_draw,
 )
@@ -1152,15 +1153,6 @@ def test_a_frozen_fp8_product_holds_every_order():
                     plain_fn=plain)
 
 
-def _launch(meaning):
-    """`meaning` bound as a launch of itself (`derivatives.bind`'s launch arm): its value and every
-    derivative XLA's of it, through the launch's rule."""
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
-                Realization(meaning, launch=True))
-
-
 def test_a_bound_launch_holds_every_order():
     """`derivatives.bind`'s launch arm (the last operand a parameter bound as a launch of itself):
     its value and every derivative XLA's of it, its reverse mode's cotangents leaving together."""
@@ -1171,7 +1163,7 @@ def test_a_bound_launch_holds_every_order():
     def plain(rows, weight):
         return jnp.tanh(rows) * weight + rows * rows
 
-    assert_contract(_launch(plain), primals, direction, cotangent, "a bound launch", plain_fn=plain,
+    assert_contract(bound_launch(plain), primals, direction, cotangent, "a bound launch", plain_fn=plain,
                     taking=BOUND_ORDERS)
 
 

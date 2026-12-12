@@ -38,7 +38,7 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache, parity
-from dew.algebra import _component_sharing, _generated, error, forms, printed, rules, unit_norm
+from dew.algebra import _component_sharing, _generated, error, printed, rules, unit_norm
 from dew.algebra._generated import case_of
 from dew.nn import programs
 from dew.nn.kernels import generation
@@ -575,8 +575,9 @@ def _by_equation(function: Callable, entered: Callable, made: Callable[[tuple], 
         flat, tree = jax.tree.flatten(values)
         closed, shape = jax.make_jaxpr(lambda *leaves: function(*jax.tree.unflatten(tree, leaves)),
                                        return_shape=True)(*flat)
-        outs = forms.interpreted(programs.flattened(closed.jaxpr)[0], closed.consts, list(map(entered, flat)),
-                                 lambda equation, operands: made(tuple(programs.bound(equation, operands))))
+        outs = programs.interpreted(
+            programs.flattened(closed.jaxpr)[0], closed.consts, list(map(entered, flat)),
+            lambda equation, operands: made(tuple(programs.bound(equation, operands))))
         return jax.tree.unflatten(jax.tree.structure(shape), outs)
 
     return run

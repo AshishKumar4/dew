@@ -22,7 +22,7 @@ import sympy
 from egglog import declarations as decl
 from sympy.matrices.expressions import MatrixSymbol
 
-from dew.algebra import linear_scan
+from dew.algebra import linear_scan, scan
 
 KEYS, VALUES, TOKENS = 2, 3, 3
 SHAPES = ((), (KEYS,), (VALUES,), (KEYS, 1), (1, VALUES), (KEYS, VALUES))
@@ -357,6 +357,12 @@ def test_the_templates_doubling_is_the_systems_inverse(size):
     a = np.tril(_symbols("a", (size, size)), -1)
     inverse, = evaluate(closed.jaxpr, closed.consts, [a])
     assert _equal(inverse, _solved(-a, np.eye(size, dtype=int).astype(object)))
+    # Only the strict lower triangle participates, including in the transpose.
+    overlaps = jnp.tril(jnp.full((size, size), 0.5), -1)
+    seed = jnp.tril(jnp.ones_like(overlaps), -1)
+    expected, = jax.vjp(scan._doubled, overlaps)[1](seed)
+    actual, = jax.vjp(scan._lowered, overlaps)[1](seed)
+    np.testing.assert_array_equal(actual, expected)
 
 
 class _Rows(list):

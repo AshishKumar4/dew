@@ -10,7 +10,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import BOUND_ORDERS, EDGES, ORDER_SETS, SCALES, assert_contract, normal_draw
+from contract_support import (
+    BOUND_ORDERS,
+    EDGES,
+    ORDER_SETS,
+    SCALES,
+    assert_contract,
+    bound_launch,
+    normal_draw,
+)
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
@@ -492,15 +500,6 @@ def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
             format_cases.ROUNDED.assembled(types.SimpleNamespace(**tables))
 
 
-def _launch_of(meaning):
-    """`meaning` bound as a launch of itself (`derivatives.bind`'s launch arm): its value and every
-    derivative XLA's of it, through the launch's rule."""
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
-                Realization(meaning, launch=True))
-
-
 def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
     """A launch called with a tuple of sides beside its parameter (gemm's prologue and epilogue sides, its
     tables), differentiated: every span declared with its statement (`KernelGlue.layout`) is one a reader
@@ -657,7 +656,7 @@ def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
 
     matrix = jnp.eye(4, dtype=jnp.bfloat16)
     staged = jax.jit if jitted else (lambda function: function)
-    pulled = staged(lambda tokens: _tokens_cotangent(_launch_of(_gathered_twice), tokens, matrix))(
+    pulled = staged(lambda tokens: _tokens_cotangent(bound_launch(_gathered_twice), tokens, matrix))(
         jnp.ones((1, 4), jnp.bfloat16))
     assert pulled.dtype == jnp.bfloat16
     assert float(pulled[0, 0]) == 0.5
@@ -675,11 +674,11 @@ def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_res
         return jnp.dot(tokens.astype(jnp.float32), matrix.astype(jnp.float32))
 
     matrix = jnp.eye(4, dtype=jnp.bfloat16)
-    found = _second_order(_launch_of(_gathered_twice), jnp.ones((1, 4), jnp.bfloat16), matrix)
+    found = _second_order(bound_launch(_gathered_twice), jnp.ones((1, 4), jnp.bfloat16), matrix)
     assert found.dtype == jnp.bfloat16
     assert float(found[0, 0]) == 0.5, found
     rows = jnp.asarray([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(_second_order(_launch_of(apart), rows, matrix)),
+    np.testing.assert_array_equal(np.asarray(_second_order(bound_launch(apart), rows, matrix)),
                                   np.asarray(_second_order(apart, rows, matrix)))
 
 
@@ -688,7 +687,7 @@ def _unread_outputs_launch(case: str):
     from dew.nn.derivative_kinds import KernelGlue
 
     if case in ("a structural None", "a second output"):
-        return _launch_of({"a structural None": lambda x: (x * x, None),
+        return bound_launch({"a structural None": lambda x: (x * x, None),
                            "a second output": lambda x: (x * x, x + 1.0)}[case])
 
     def portable(x):
@@ -709,7 +708,7 @@ def _unread_outputs_launch(case: str):
 
 UNREAD_OUTPUTS = ("a structural None", "a second output", "an unreached output, wide",
                   "an unreached output, typed")
-"""Launches whose loss reads one output: bound by their meaning (`_launch_of`), a structural None or a second
+"""Launches whose loss reads one output, with a structural None or a second
 output beside the value, its pullback reading one cotangent an array output (`widening.wide_pullback`, row
 15871: a structural None read as a leaf gave one output two); and one whose own pullback takes an output
 no reverse pass reached as None (`zero_cotangents`), a structural None beside two outputs, its higher
@@ -742,7 +741,7 @@ def test_a_launchs_routes_sum_wide_through_a_declared_tangents_rule():
                                                 None, jnp.float32)
 
     tokens, matrix = jnp.ones((1, 4), jnp.bfloat16), jnp.eye(4, dtype=jnp.bfloat16)[None]
-    launched = _launch_of(projected)
+    launched = bound_launch(projected)
     first = jax.jit(functools.partial(_tokens_cotangent, launched))(tokens, matrix)
     second = _second_order(launched, tokens, matrix)
     assert (first.dtype, second.dtype) == (jnp.bfloat16, jnp.bfloat16)
@@ -760,7 +759,7 @@ def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():
         return jax.lax.reduce_window(x, -jnp.inf, jax.lax.max, (2,), (1,), "VALID").astype(jnp.float32)
 
     x = jnp.asarray([1.0, 2.0, 1.0], jnp.bfloat16)
-    pulled = jax.jit(lambda x: jax.vjp(_launch_of(windows), x)[1](jnp.asarray([256.0, -255.5]))[0])(x)
+    pulled = jax.jit(lambda x: jax.vjp(bound_launch(windows), x)[1](jnp.asarray([256.0, -255.5]))[0])(x)
     assert pulled.dtype == jnp.bfloat16
     assert [float(value) for value in pulled] == [0.0, 0.5, 0.0], pulled
 
@@ -779,7 +778,7 @@ def test_a_launchs_widened_checkpoint_replays_the_custom_derivative_its_recomput
         return jax.jit(jax.grad(lambda x, w: function(x, w).sum(), argnums=(0, 1)))
 
     x, w = normal_drawn(15786, (8,), (8,))(0)
-    found, expected = summed(_launch_of(meaning))(x, w), summed(meaning)(x, w)
+    found, expected = summed(bound_launch(meaning))(x, w), summed(meaning)(x, w)
     # Float32 throughout: nothing to widen, so the gradient is JAX's to the bit.
     for mine, theirs in zip(found, expected, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
@@ -803,7 +802,7 @@ def test_a_launchs_widened_branch_keeps_its_platforms_arms_unlowered():
         return chosen * w
 
     x, w = jnp.arange(1.0, 5.0), jnp.full((4,), 3.0)
-    found = jax.jit(jax.grad(lambda x, w: _launch_of(meaning)(x, w).sum()))(x, w)
+    found = jax.jit(jax.grad(lambda x, w: bound_launch(meaning)(x, w).sum()))(x, w)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(2.0 * x * w))
 
 
@@ -826,7 +825,7 @@ def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
         return x * w, w * 2
 
     def local(x, w):
-        made, kept = _launch_of(meaning)(x, w)
+        made, kept = bound_launch(meaning)(x, w)
         return jax.lax.psum(made.sum(), "data") + kept.sum()
 
     split = jax.shard_map(local, mesh=mesh, in_specs=(PartitionSpec("data"), PartitionSpec()),
@@ -907,7 +906,7 @@ def test_a_launchs_widened_jit_keeps_its_shardings():
     with jax.set_mesh(mesh):
         x = jax.device_put(jnp.arange(1.0, 9.0), NamedSharding(mesh, PartitionSpec("rows")))
         w = jax.device_put(jnp.full((8,), 3.0), whole)
-        found, expected = summed(_launch_of(meaning))(x, w), summed(meaning)(x, w)
+        found, expected = summed(bound_launch(meaning))(x, w), summed(meaning)(x, w)
     assert found.sharding.spec == expected.sharding.spec, (found.sharding, expected.sharding)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
@@ -942,7 +941,7 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
         return product(hidden, down).astype(jnp.bfloat16)
 
     def launched(x, gate, up, down):
-        return _launch_of(mlp)(x, (gate, up, down))
+        return bound_launch(mlp)(x, (gate, up, down))
 
     def plain(x, gate, up, down):
         return mlp(x, (gate, up, down))
@@ -1139,7 +1138,7 @@ def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
     cotangent = jnp.zeros((2, 3), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
 
     def pulled(tokens):
-        return jax.vjp(lambda tokens: _launch_of(meaning)(tokens, matrix), tokens)[1](cotangent)[0]
+        return jax.vjp(lambda tokens: bound_launch(meaning)(tokens, matrix), tokens)[1](cotangent)[0]
 
     assert float(jax.jit(pulled)(tokens)[0, 0]) == 0.5
     spans = set()

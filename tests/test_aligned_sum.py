@@ -691,13 +691,17 @@ def test_an_aligned_segment_sum_sums_each_segments_rows_exactly():
     assert [np.copysign(1.0, value) for value in np.asarray(negative)[:, 0]] == [-1.0, 1.0]
 
 
+def _checked_map(local, inputs, outputs, *, axis="data"):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), (axis,))
+    return jax.shard_map(local, mesh=mesh, in_specs=inputs, out_specs=outputs, check_vma=True)
+
+
+SPLIT, WHOLE = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
+
+
 @pytest.mark.mesh(devices=2)
 def test_an_aligned_segment_sum_sums_its_segments_over_a_checked_maps_devices():
-    """`aligned_segment_sum` in a `shard_map` over two CPU devices that checks the axes its values vary
-    over, each device its own rows and table: a segment's +2**140 on one device and -2**140 on the other sum
-    to 0 beside the first device's 2**-38, every device walking the same digits (row 1464)."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    data, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
+    """Opposite segments of magnitude 2**140 across shards cancel and leave the small term."""
     values = jnp.asarray([[2.0 ** 70], [2.0 ** -38], [-(2.0 ** 70)], [0.0]], jnp.float32)
     scales = jnp.asarray([[2.0 ** 70], [1.0], [2.0 ** 70], [1.0]], jnp.float32)
     tables = jnp.zeros((4,), jnp.int32)
@@ -705,22 +709,15 @@ def test_an_aligned_segment_sum_sums_its_segments_over_a_checked_maps_devices():
     def each_device(v, s, t):
         return aligned_segment_sum([(v, s)], t, 1, ("data",))
 
-    got = jax.jit(jax.shard_map(each_device, mesh=mesh, in_specs=(data, data, data), out_specs=whole,
-                                check_vma=True))(values, scales, tables)
+    got = jax.jit(_checked_map(each_device, (SPLIT,) * 3, WHOLE))(values, scales, tables)
     np.testing.assert_array_equal(np.asarray(got), np.asarray([[2.0 ** -38]], np.float32))
 
 
 def checked_total(a, b, w):
-    """A checked `shard_map`'s summed `aligned_sum([(a, b)])` times `w` over two devices, `a` held whole
-    beside `b` and `w` split between them."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    split, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
     def local(a, b, w):
         return jax.lax.psum(jnp.sum(aligned_sum([(a, b)]) * w), "data")
 
-    return jax.shard_map(local, mesh=mesh, in_specs=(whole, split, split), out_specs=whole,
-                         check_vma=True)(a, b, w)
+    return _checked_map(local, (WHOLE, SPLIT, SPLIT), WHOLE)(a, b, w)
 
 
 @pytest.mark.mesh(devices=2)
@@ -742,14 +739,11 @@ def test_a_replicated_factors_pooled_cotangent_is_differentiated_as_it_is_pooled
     two devices in a checked `shard_map`, pooled over the axis (train 1461's review), and its tangent along
     `b`: `[1]` beside `b = w = [1, 1]` gives `[2]`, and along `[1, 1]` `[2]`, its pooled sum differentiated
     by its declared rule (train 1470's review: the pooled sum taken bare had no tangent, 0)."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    split, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
 
     def local(a, b, w, along):
         return jax.jvp(lambda b: jax.vjp(lambda a: aligned_sum([(a, b)]), a)[1](w)[0], (b,), (along,))
 
-    run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split, split, split), out_specs=(whole, whole),
-                        check_vma=True)
+    run = _checked_map(local, (WHOLE, SPLIT, SPLIT, SPLIT), (WHOLE, WHOLE))
     ones = jnp.ones((2,), jnp.float32)
     value, tangent = jax.jit(run)(jnp.ones((1,), jnp.float32), ones, ones, ones)
     np.testing.assert_array_equal(np.asarray(value), np.asarray([2.0], np.float32))
@@ -763,8 +757,6 @@ def test_a_pooled_cotangents_pullback_to_a_split_factor_beside_a_replicated_weig
     `[2]`, and `b`'s cotangent of `[1]` each shard's own, `[1, 1]` split, as the pooled sum's transpose
     gives a factor varying where its terms do not (train 1470's review: an invariant cotangent handed to a
     varying accumulator was refused)."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    split, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
 
     def local(a, b, w):
         def cotangent_of_a(b):
@@ -773,8 +765,7 @@ def test_a_pooled_cotangents_pullback_to_a_split_factor_beside_a_replicated_weig
         value, pullback = jax.vjp(cotangent_of_a, b)
         return value, pullback(jnp.ones_like(value))[0]
 
-    run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split, whole), out_specs=(whole, split),
-                        check_vma=True)
+    run = _checked_map(local, (WHOLE, SPLIT, WHOLE), (WHOLE, SPLIT))
     one = jnp.ones((1,), jnp.float32)
     value, pulled = jax.jit(run)(one, jnp.ones((2,), jnp.float32), one)
     np.testing.assert_array_equal(np.asarray(value), np.asarray([2.0], np.float32))
@@ -788,8 +779,6 @@ def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exac
     `b`'s placement: pulled back to `w` along `[2^127, -2^127]` on each device, exactly 0, its transpose
     pooling the products' digits over the axis before its one rounding (train 1473's review: a cast to vary
     outside the declared rule transposed to an elementwise float sum over the devices, `[inf, -inf]`)."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    split, whole = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
 
     def local(a, b, w, along):
         def cotangent_of_b(w):
@@ -798,8 +787,7 @@ def test_a_split_factors_varied_cotangent_pulls_back_to_a_replicated_weight_exac
         _, pullback = jax.vjp(cotangent_of_b, w)
         return pullback(along)[0]
 
-    run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split, whole, split), out_specs=whole,
-                        check_vma=True)
+    run = _checked_map(local, (WHOLE, SPLIT, WHOLE, SPLIT), WHOLE)
     along = jnp.asarray([2.0**127, -(2.0**127), 2.0**127, -(2.0**127)], jnp.float32)
     found = jax.jit(run)(jnp.ones((2,), jnp.float32), jnp.ones((4,), jnp.float32), jnp.ones((), jnp.float32),
                          along)
@@ -812,13 +800,11 @@ def test_a_compensated_aligned_sum_pools_its_devices_partials_in_range():
     products of a replicated weight of 2 over its rows, `[2^127, 0]` and `[-2^127, 2^-126]`: `2^-125` on
     every device, each device's partial aligned under the devices' largest binade before it is pooled, so
     none overflows and the least normal is kept (train 1536's F2: weighed first, `inf - inf`)."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("rows",))
-    split, whole = jax.sharding.PartitionSpec("rows"), jax.sharding.PartitionSpec()
 
     def local(weight, rows):
         return aligned_sum([(weight, rows)], axis=0, pooled=("rows",), compensated=True)
 
-    run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split), out_specs=whole, check_vma=True)
+    run = _checked_map(local, (WHOLE, jax.sharding.PartitionSpec("rows")), WHOLE, axis="rows")
     rows = jnp.asarray([2.0 ** 127, 0.0, -(2.0 ** 127), 2.0 ** -126], jnp.float32)
     found = jax.jit(run)(jnp.float32(2.0), rows)
     np.testing.assert_array_equal(np.asarray(found), np.asarray([2.0 ** -125], np.float32))
@@ -843,8 +829,6 @@ def test_a_compensated_sum_pools_a_replicated_value_under_a_power_each_device_st
     which varies by its power, pooled over the devices, `x + 2 x`, and the replicated one once, `4 x`, 6, on
     both, and its pullback in `x` 4, where the power's variation was not pooled and each device kept its own
     (row 14380's review: 2 and 3, summed by the transpose to 5)."""
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("rows",))
-    split, whole = jax.sharding.PartitionSpec("rows"), jax.sharding.PartitionSpec()
 
     def local(x, power):
         def summed(x):
@@ -852,8 +836,7 @@ def test_a_compensated_sum_pools_a_replicated_value_under_a_power_each_device_st
         value, pulled = jax.vjp(summed, x)
         return value, pulled(jnp.ones_like(value))[0]
 
-    run = jax.shard_map(local, mesh=mesh, in_specs=(whole, split), out_specs=(whole, whole),
-                        check_vma=True)
+    run = _checked_map(local, (WHOLE, jax.sharding.PartitionSpec("rows")), (WHOLE, WHOLE), axis="rows")
     value, gradient = jax.jit(run)(jnp.float32(1.5), jnp.asarray([0, 1], jnp.int32))
     np.testing.assert_array_equal(np.asarray(value), np.float32(6.0))
     np.testing.assert_array_equal(np.asarray(gradient), np.float32(4.0))

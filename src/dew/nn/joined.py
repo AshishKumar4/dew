@@ -234,12 +234,9 @@ def _stored_dtypes(projection: nn.Module) -> tuple:
 
 def _join(choice: Choice) -> Op[JoinCase]:
     """The join's selector for `choice` (`CHOICES`): the projections joined wherever the join's
-    requirements hold, else apart. Each join measured faster joined or on par on every generation timed,
-    so it is the default on any generation, one no receipt timed among them: the gate and up projections
-    of Qwen3.5-0.8B's packed step (24,576 tokens, one 1024 -> 7168 GEMM for two 1024 -> 3584 ones) 0.36 ms
-    a layer less on an A100 (forward 1.67 -> 1.54, input gradient 1.55 -> 1.49, weight gradient 1.70 ->
-    1.51 ms) and on par on an H100; a gated delta net's b and a over 24,576 tokens, forward and backward
-    5.44 -> 5.29 ms on an A100 and 2.006 -> 1.945 on an H100."""
+    requirements hold, else apart. Each join measured faster joined or on par on every generation timed
+    (a small model's gate and up projections and a gated delta net's b and a, over a packed step's tokens,
+    on an A100 and an H100), so it is the default on any generation, one no receipt timed among them."""
     return Op(choice, (Kernel[JoinCase]('joined', JOIN_SUPPORTS), Kernel('apart', (), generic=True)),
               lambda case: 'joined')
 

@@ -8,7 +8,6 @@ form that confuses two axes of one extent shows it in its values (the keys-first
 square tiles alone). The proofs are reduced-tile proofs, shared by the kernel tiles of their structure
 (`algebra_laws`)."""
 
-import collections
 import contextlib
 import dataclasses
 import functools
@@ -51,14 +50,19 @@ def test_every_mainloop_s_tiles_lie_in_the_kernel_extents():
         assert not outside, (jnp.dtype(dtype).name, outside)
 
 
-def _forward(base2: bool, keys_first: bool, dtype, factor: float | None = None):
-    declared = attention_algebra.declaration(base2=base2, keys_first=keys_first, factor=factor)
-
+def _tiles(declaration, dtype=jnp.float32):
     def shapes(rows, keys, width):
-        tile = (keys, rows) if keys_first else (rows, keys)
-        return {"logits": (tile, jnp.float32), "values": ((keys, width), dtype)}
+        sizes = {"rows": rows, "keys": keys, "columns": keys, "width": width, "values": width}
+        types = dict.fromkeys(("q", "k", "values", "dout"), dtype)
+        types["seen"] = jnp.bool_
+        return {name: (tuple(sizes[axis] for axis in axes), types.get(name, jnp.float32))
+                for name, axes in declaration.operands.items()}
 
-    return declared, shapes
+    return declaration, shapes
+
+
+def _forward(base2: bool, keys_first: bool, dtype, factor: float | None = None):
+    return _tiles(attention_algebra.declaration(base2=base2, keys_first=keys_first, factor=factor), dtype)
 
 
 FACTORS = (None, 1.0, 0.125, float(np.float32(128 ** -0.5 * np.log2(np.e))))
@@ -72,15 +76,7 @@ def _backward(walked: str, hooked: bool, dropped: bool, dtype, width: int):
     declared = attention_backward_algebra.backward_declaration(scale=width ** -0.5, walked=walked,
                                                                hooked=hooked, dropped=dropped)
 
-    def shapes(rows, keys, columns):
-        tile = ((rows, keys), jnp.float32)
-        given = {"logits": tile, "q": ((rows, columns), dtype), "k": ((keys, columns), dtype),
-                 "values": ((keys, columns), dtype), "dout": ((rows, columns), dtype), "seen": ((rows, keys),
-                                                                                            jnp.bool_)}
-        given |= dict.fromkeys(("peak", "total", "anchor", "delta"), ((rows,), jnp.float32))
-        return given | ({"slope": tile} if hooked else {}) | ({"keep": tile} if dropped else {})
-
-    return declared, shapes
+    return _tiles(declared, dtype)
 
 
 def _cotangents(keys_first: bool, dropped: bool, masked: bool):
@@ -88,28 +84,13 @@ def _cotangents(keys_first: bool, dropped: bool, masked: bool):
     axes = {"logits": tile, "products": tile, "peak": ("rows",), "total": ("rows",), "anchor": ("rows",),
             "delta": ("rows",), **({"keep": tile} if dropped else {}), **({"seen": tile} if masked else {})}
     declared = functools.partial(attention_backward_algebra.softmax_cotangents, keys_first=keys_first)
-    declaration = derive.Reduction(declared, axes, walked="keys", exponent="e")
-
-    def shapes(rows, keys, width):
-        del width
-        extents = {"rows": rows, "keys": keys}
-        return {name: (tuple(extents[axis] for axis in named), jnp.bool_ if name == "seen" else jnp.float32)
-                for name, named in axes.items()}
-
-    return declaration, shapes
+    return _tiles(derive.Reduction(declared, axes, walked="keys"))
 
 
 def _recurrence(name: str):
     axes = {"products": ("rows", "columns"), "decays": ("rows", "columns"),
             "scales": ("rows",) if name == "pairs" else ("columns",)}
-    declaration = derive.Reduction(recurrence_algebra.TILES[name], axes, walked="columns", exponent="e")
-
-    def shapes(rows, columns, width):
-        del width
-        extents = {"rows": rows, "columns": columns}
-        return {name: (tuple(extents[axis] for axis in named), jnp.float32) for name, named in axes.items()}
-
-    return declaration, shapes
+    return _tiles(derive.Reduction(recurrence_algebra.TILES[name], axes, walked="columns"))
 
 
 def _pattern(tile: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
@@ -130,15 +111,12 @@ def small(walked: int) -> tuple[tuple[int, int, int], ...]:
                         key=lambda tile: (sum(tile), tile)))
 
 
-def witness(declaration, shapes, kernel_tile: tuple[int, int, int], found: tuple, walked: int = 2,
-            classes: collections.OrderedDict | None = None) -> tuple[int, int, int]:
+def witness(skeleton, kernel_tile: tuple[int, int, int], found: tuple, walked: int) -> tuple[int, int, int]:
     """The smallest tile of `walked` keys whose extents are equal and unequal as the kernel tile's are (an
-    unused axis, 0, apart) and whose forms' structure is `found`, the kernel tile's (the declaration's size
-    classes held in `classes`, `laws.skeletons`)."""
+    unused axis, 0, apart) and whose forms' structure (`skeleton`, a tile's, each read once) is `found`."""
     for rows, keys, width in small(walked):
         tile = (rows, keys, width if kernel_tile[2] else 0)
-        if (_pattern(tile) == _pattern(kernel_tile)
-                and laws.skeletons(declaration, shapes(*tile), classes) == found):
+        if _pattern(tile) == _pattern(kernel_tile) and skeleton(tile) == found:
             return tile
     raise AssertionError(f"no small tile takes the structure and the equal extents of {kernel_tile}")
 
@@ -163,18 +141,18 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
     Each tile's forms are the ones `walks.derive` binds there, one derivation a size class of the
     declaration's (`laws.skeletons`)."""
     structures: dict = {}
-    classes: collections.OrderedDict = collections.OrderedDict()
+    made, at = walks._binding(declaration, accurate=False, saturation=SATURATION)
+    skeleton = functools.cache(lambda tile: laws.skeletons(declaration, shapes(*tile), at))
     with _greedy():
         for tile in tiles:
-            structure = laws.skeletons(declaration, shapes(*tile), classes)
-            structures.setdefault((structure, _pattern(tile)), tile)
-        witnesses = [witness(declaration, shapes, tile, found, keys, classes)
-                     for (found, _), tile in structures.items() for keys in walked]
+            structures.setdefault((skeleton(tile), _pattern(tile)), tile)
+        witnesses = [witness(skeleton, tile, found, keys) for (found, _), tile in structures.items()
+                     for keys in walked]
     for tile in structures.values():
-        laws.skeletons(declaration, shapes(*tile), classes)
+        at(shapes(*tile))
     with _greedy():
         for tile in witnesses:
-            laws.certified(declaration, shapes(*tile))
+            laws.certified(declaration, shapes(*tile), made)
 
 
 @functools.cache

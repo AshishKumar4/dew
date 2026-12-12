@@ -37,7 +37,6 @@ document's window or a walk's own hooks it takes none of."""
 
 from __future__ import annotations
 
-import collections
 import functools
 import math
 from collections.abc import Mapping, Sequence
@@ -49,17 +48,17 @@ import numpy as np
 from jax import lax
 from jax.custom_batching import custom_vmap
 
-from dew import _cache
-from dew.algebra import derive, engine, linear_scan, scaled, setting, terms
+from dew.algebra import engine, linear_scan, scaled, terms
 from dew.algebra.contraction import subnormal_reader_scale
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
     _carry_type,
+    _decomposed,
     _exp,
+    _one_token,
     _read as _read_token,
-    _replay_backward,
-    _token_types,
-    _traces,
+    _replay_tokens,
+    _scan_forms,
     _walked_tokens,
     token_terms,
 )
@@ -82,17 +81,14 @@ def derive_coupled(declaration, *, saturation: engine.Saturation) -> Derived:
     if declaration.reads != "after" or declaration.group != 1:
         raise Refused("a pair's readout reads the first state after its token's update alone")
     carried = at_least_fp32(jnp.dtype(dtype))
-    decomposed: collections.OrderedDict = collections.OrderedDict()
+    def extracted(update, readout, limits, tokens):
+        parts = linear_scan.coupled_parts(update, readout, limits)
+        return parts, _bounds(declaration, names, tokens, parts)
+
+    decomposed = _decomposed(declaration, names, saturation, extracted)
 
     def affine_of(chunk: Mapping) -> linear_scan.Coupled:
-        tokens = _token_types(declaration, names, chunk)
-
-        def made():
-            parts = linear_scan.coupled_parts(*_traces(declaration, names, tokens), saturation)
-            return parts, _bounds(declaration, names, tokens, parts)
-
-        parts, (decay, weight) = _cache.holding(
-            decomposed, (tokens, setting.context()), made, derive.FORMS_HELD)
+        parts, (decay, weight) = decomposed(chunk)
         length = next(chunk[name].shape[axes.index(declaration.walked)] for name, axes in
                       declaration.operands.items() if declaration.walked in axes)
         if math.log2(length) + weight + length * max(decay, 0) >= 127:
@@ -116,18 +112,13 @@ def derive_coupled(declaration, *, saturation: engine.Saturation) -> Derived:
         del a, b, operands, issue
         raise Refused("a pair's walks are not merged here")
 
-    def finish(state, operands):
-        del operands
-        return state[1].astype(dtype)
-
     def replay(chunk, h, walked=None):
         if walked is not None:
             raise Refused("a pair's walk takes no hooks of its own here (a forked call's documents)")
         return _replayed(declaration, names, affine_of(chunk), chunk, h)
 
-    return Derived(init, _stepped, merge, finish, _mapped,
-                   {"rounding": "running products", "walked": declaration.walked},
-                   functools.partial(_replay_backward, replay, names), prepare, replay=replay)
+    return _scan_forms(declaration, names, dtype, "running products", init, _stepped, merge, _mapped,
+                       prepare, replay)
 
 
 def _token(parts: linear_scan.Coupled, token: tuple) -> tuple:
@@ -625,9 +616,7 @@ def _replayed(declaration, names: Sequence[str], parts: linear_scan.Coupled, chu
     """`chunk` walked token by token from the pair entering it (`_chunk_parts`' parts, each decay applied
     unlanded, `_decayed`): `(outputs, pair)`, each token's output and the pair leaving the chunk, a reset
     token's entering pair selected to zero."""
-    along, every = _walked_tokens(declaration, chunk)
-    count = next(iter(along.values())).shape[0]
-    along.update({name: jnp.broadcast_to(value, (count, *value.shape)) for name, value in every.items()})
+    along, _ = _replay_tokens(*_walked_tokens(declaration, chunk))
 
     def token(carried, step):
         first_exponent, second_exponent, lam, b, u, c, q, r, cut = _chunk_parts(declaration, names, parts,
@@ -645,12 +634,10 @@ def _replayed(declaration, names: Sequence[str], parts: linear_scan.Coupled, chu
 
     # The pair carried in the type its update's parts widen it to (`scan._carry_type`, the single state's
     # walk's): a float32 pair over float64 tokens (x64's) widens once.
-    one = {name: jax.ShapeDtypeStruct(x.shape[1:], x.dtype, weak_type=jax.typeof(x).weak_type)
-           for name, x in along.items()}
     def carry_typed(step):
         # The update's parts (its readout's none): its decays, weight, input and correction.
         return jnp.zeros((), _carry_type(pair, *_at_token(declaration, names, parts, step)[:6]))
 
-    pair = pair.astype(jax.eval_shape(carry_typed, one).dtype)
+    pair = pair.astype(jax.eval_shape(carry_typed, _one_token(along)).dtype)
     (first, second), outputs = lax.scan(token, (pair[0], pair[1]), along)
     return outputs, jnp.stack([first, second])

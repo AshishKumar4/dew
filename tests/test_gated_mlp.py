@@ -39,10 +39,10 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     kernels (`gated_case`, `canonicalize_dtype`): fp32 for bf16 rows over fp32 kernels with no dtype set,
     bf16 where the layer states it. Its own pick is its price's (`gated_mlp.priced`): a 4B MLP over a
     microbatch of bf16 rows (`TOKENS`) on an H100 fused, its paired product's epilogue writing the gated
-    product where apart writes both projections and reads them back. And a `GatedMLP` run apart
-    (named so) asks no launch of its products fused: its routes are those of the same products apart
-    where nothing could fuse them (a scaled gate, which never asks the selector)."""
-    from dew.nn.gated_mlp import gated_case
+    product where apart writes both projections and reads them back, priced once for its layers alike, a
+    biased one apart unpriced. And a `GatedMLP` named apart asks no launch of its products fused: its routes
+    are those of the same products where nothing could fuse them (a scaled gate, never asking a selector)."""
+    from dew.nn.gated_mlp import _paired_cheaper, gated_case
     from dew.nn.mlp import GatedMLP
     from tools.timing_cases import DENSE, TOKENS
 
@@ -50,8 +50,7 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     for dtype, runs in ((None, jnp.float32), (jnp.bfloat16, jnp.bfloat16)):
         layer = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, dtype=dtype)
         bound = layer.bind(layer.init(jax.random.key(0), x.astype(jnp.float32)))
-        case = gated_case(x, (bound.gate_proj, bound.up_proj, bound.down_proj), "swiglu")
-        assert case.dtype == runs, dtype
+        assert gated_case(x, (bound.gate_proj, bound.up_proj, bound.down_proj), "swiglu").dtype == runs, dtype
 
     def routes_of(layer, rows=x, *, choice=None, **named):
         params = jax.eval_shape(layer.init, jax.random.key(0), rows)
@@ -65,7 +64,15 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     hidden, depth = DENSE["qwen3.5-4b down"]
     step = GatedMLP(hidden_features=hidden, out_features=depth, dtype=jnp.bfloat16)
     rows = jax.ShapeDtypeStruct((TOKENS, depth), jnp.bfloat16)
-    assert routes_of(step, rows, choice="gated_mlp") == [("gated_mlp", "fused")]
+    _paired_cheaper.cache_clear()
+    with jax.default_matmul_precision("default"):
+        routed = [routes_of(layer, rows, choice="gated_mlp")
+                  for layer in (step, step, step.clone(use_bias=True))]
+    assert routed == [[("gated_mlp", "fused")]] * 2 + [[("gated_mlp", "apart")]], routed
+    assert _paired_cheaper.cache_info().misses == 1
+    with jax.default_matmul_precision("highest"):
+        routes_of(step, rows, choice="gated_mlp")
+    assert _paired_cheaper.cache_info().misses == 2
 
 
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])
@@ -220,7 +227,7 @@ def test_a_wide_mlps_training_multiplies_its_16_bit_operands_in_16_bits():
     """Row 1958: the wide form's training step on an sm80 (its packed pull, `_wide_packed_rule`) multiplies
     no 16-bit operand in a wider dtype: every product of its reverse mode takes 16-bit operands, as a 16-bit
     layer's does (`dense._sixteen_bit_widened`), where its dense pull's fp32 sum transposed into fp32 GEMMs
-    behind upcasts (an A100's 1.579 training ratio)."""
+    behind upcasts."""
     from dew.nn.mlp import GatedMLP
     from dew.nn.programs import equations
     from dew.nn.residuals import recomputing

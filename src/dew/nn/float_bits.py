@@ -17,6 +17,7 @@ from jax.core import ShapedArray
 from jax.typing import DTypeLike
 
 from dew.nn.nested import nested
+from dew.nn.precision_values import dtype_lossless_in as dtype_lossless_in
 
 
 @functools.partial(nested, static_argnames=('dtype',))
@@ -73,24 +74,6 @@ def two_factor_reach(dtype: DTypeLike) -> int:
 
 TWO_FACTOR_REACH = two_factor_reach(jnp.float32)
 """`two_factor_reach` of float32, 252: a caller whose `k` stays within it states it for two factors."""
-
-
-def dtype_lossless_in(src_dtype: DTypeLike, dst_dtype: DTypeLike) -> bool:
-    """Whether every finite value (normal or subnormal) of `src_dtype` is exact in `dst_dtype`: the same
-    dtype, or two floating dtypes whose `dst_dtype` has as many significand bits, as wide a normal exponent
-    range, as small a least subnormal and finite extrema as wide. Never an integer's (int32 to float32 rounds
-    2**24 + 1), and no promotion is asked (a float8 against float32 has none)."""
-    src_dt, dst_dt = jnp.dtype(src_dtype), jnp.dtype(dst_dtype)
-    if src_dt == dst_dt:
-        return True
-    if not (jnp.issubdtype(src_dt, jnp.floating) and jnp.issubdtype(dst_dt, jnp.floating)):
-        return False
-    src, dst = jnp.finfo(src_dt), jnp.finfo(dst_dt)
-    return (int(src.nmant) <= int(dst.nmant)
-            and int(src.minexp) >= int(dst.minexp)
-            and int(src.minexp) - int(src.nmant) >= int(dst.minexp) - int(dst.nmant)
-            and int(src.maxexp) <= int(dst.maxexp)
-            and float(src.min) >= float(dst.min) and float(src.max) <= float(dst.max))
 
 
 def _raw_word(x: jax.Array) -> jax.Array:

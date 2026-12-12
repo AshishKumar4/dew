@@ -1,11 +1,4 @@
-"""Strided-readout chunk forms (`dew.algebra.scan.Scan.readout_stride > 1`, row 9715): DeltaProduct
-(`substeps > 1`, scalar and per-key decays) and untied-erase (`stride=2`) updates that step `stride` times per
-logical token while emitting `T // stride` outputs, consuming `T // stride` readout operands and cotangents,
-issuing rectangular `(T // stride, ...)` readout matmuls, preserving update-space `SUB` per-key factorization
-boundaries, handling declared resets and unused walked operands cleanly, and preserving update-space forked
-`window` / `walked` hook indices."""
-
-import dataclasses
+"""A strided readout emits one row per group while document hooks use update indices."""
 
 import jax
 import jax.numpy as jnp
@@ -17,6 +10,23 @@ from test_algebra_scan import GATED, KEY, VALUE, gated_delta, gated_draw, gated_
 from dew.algebra import SATURATION, scan
 
 
+def _forms(stride):
+    def at(interval):
+        declaration = scan.Scan(gated_delta, gated_readout, {**GATED, "first": ("time",)}, walked="time",
+                                state=((KEY, VALUE), jnp.float32), reset="first", readout_stride=interval)
+        return scan.derive_scan(declaration, saturation=SATURATION)
+
+    return at(1), at(stride)
+
+
+def _operands(parts, first, direction, stride, *, strided):
+    chunk = dict(zip(GATED, parts, strict=True), first=first)
+    emits = slice(stride - 1, None, stride)
+    if strided:
+        return {**chunk, "q": chunk["q"][emits]}, direction
+    return chunk, jnp.zeros((len(first), VALUE), direction.dtype).at[emits].set(direction)
+
+
 @pytest.mark.parametrize(("stride", "origin", "through"), [
     (2, 2, 21), (3, 3, 20), (3, 2, 21),
 ], ids=["s2-aligned", "s3-aligned", "s3-offstride"])
@@ -26,12 +36,7 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
     off-stride boundaries, keep update-space indices while emitting and differentiating `T // stride` rows."""
     chunk = 24
     readouts = chunk // stride
-    names = tuple(GATED)
-    ops_reset = {**GATED, "first": ("time",)}
-    declared = scan.Scan(gated_delta, gated_readout, ops_reset, walked="time",
-                         state=((KEY, VALUE), jnp.float32), reset="first", readout_stride=stride)
-    forms_full = scan.derive_scan(dataclasses.replace(declared, readout_stride=1), saturation=SATURATION)
-    forms_strided = scan.derive_scan(declared, saturation=SATURATION)
+    forms_full, forms_strided = _forms(stride)
     first_mask = jnp.zeros((chunk,), bool).at[origin].set(True)
 
     def window_draw(seed):
@@ -41,7 +46,7 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
 
     def strided_window(*xs):
         *parts, h0 = xs
-        chunk_map = {**dict(zip(names, parts, strict=True)), "first": first_mask}
+        chunk_map = dict(zip(GATED, parts, strict=True), first=first_mask)
         strided_map = {**chunk_map, "q": chunk_map["q"][stride - 1::stride]}
         st0 = (jnp.zeros((KEY,), h0.dtype), h0)
         prep = forms_strided.prepare(strided_map, window=(origin, through))
@@ -85,14 +90,8 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
 
     def run_forked(forms, xs, *, strided: bool):
         *parts, h0, slot, d_out_s, d_h, d_slot = xs
-        chunk_map = {**dict(zip(names, parts, strict=True)), "first": first_mask}
         carried0 = (slot, jnp.zeros_like(slot))
-        if strided:
-            fed = {**chunk_map, "q": chunk_map["q"][stride - 1::stride]}
-            d_out = d_out_s
-        else:
-            fed = chunk_map
-            d_out = jnp.zeros((chunk, VALUE), d_out_s.dtype).at[stride - 1::stride].set(d_out_s)
+        fed, d_out = _operands(parts, first_mask, d_out_s, stride, strided=strided)
         out, h, own = forms.replay(fed, h0, (before, after, carried0))
         dh, dops, down = forms.backward(
             fed, (None, h0), d_h, d_out, (before, after, carried0, (jnp.zeros_like(slot), d_slot)))
@@ -140,11 +139,7 @@ def test_a_strided_replays_hook_rescales_the_query_its_emitting_row_reads(stride
     returns the row's operands without it, at a substep and at an emitting row alike."""
     chunk = 12
     readouts = chunk // stride
-    names = tuple(GATED)
-    declared = scan.Scan(gated_delta, gated_readout, {**GATED, "first": ("time",)}, walked="time",
-                         state=((KEY, VALUE), jnp.float32), reset="first", readout_stride=stride)
-    forms_full = scan.derive_scan(dataclasses.replace(declared, readout_stride=1), saturation=SATURATION)
-    forms_strided = scan.derive_scan(declared, saturation=SATURATION)
+    forms_full, forms_strided = _forms(stride)
     # Documents starting at a substep and at an emitting row of either stride.
     first = jnp.zeros((chunk,), bool).at[jnp.asarray([4, 7, 8])].set(True)
 
@@ -168,12 +163,7 @@ def test_a_strided_replays_hook_rescales_the_query_its_emitting_row_reads(stride
 
     def run(forms, xs, *, strided: bool):
         *parts, h0, memory, d_out_s = xs
-        chunk_map = {**dict(zip(names, parts, strict=True)), "first": first}
-        if strided:
-            fed, d_out = {**chunk_map, "q": chunk_map["q"][stride - 1::stride]}, d_out_s
-        else:
-            fed = chunk_map
-            d_out = jnp.zeros((chunk, VALUE), d_out_s.dtype).at[stride - 1::stride].set(d_out_s)
+        fed, d_out = _operands(parts, first, d_out_s, stride, strided=strided)
         out, _, _ = forms.replay(fed, h0, (before, after, memory))
         _, dops, _ = forms.backward(fed, (None, h0), jnp.zeros_like(h0), d_out,
                                     (before, after, memory, jnp.zeros_like(memory)))

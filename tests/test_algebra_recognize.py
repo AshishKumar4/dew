@@ -33,39 +33,44 @@ def _routes(choice: str, trace) -> list[str]:
     return [route.kernel for route in found if route.choice == choice]
 
 
-@pytest.mark.parametrize("spelling", list(SPELLINGS))
-def test_a_plain_programs_attention_runs_dews_kernel_through_dew_jit(spelling):
-    """A plain JAX or Flax program's softmax attention (`dew.algebra.recognize`) compiled through
-    `dew.jit` on an H100 runs the kernels Dew's own attention call routes to (`scaled_dot_product_attention`,
-    or the template a call names), where the program as written runs XLA's; on this host, its output and
-    gradients under the template (its portable mainloop) on par with the program as written (check 1)."""
-    from attention_oracle import attention_on_par, kept
-    from contract_support import normal_drawn
+def _attention_on_par(name, attend, arguments, keepers, *, heads, draw, **oracle):
+    """Compare the compiled plain program to Dew's route, then check its outputs and gradients."""
+    from attention_oracle import attention_on_par
 
     import dew
     from dew.algebra.recognize import KEPT
     from dew.nn.attention import scaled_dot_product_attention
 
-    attend, key_heads, causal = SPELLINGS[spelling]
-    shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),
-              *(jax.ShapeDtypeStruct((2, 128, key_heads, 64), jnp.bfloat16),) * 2)
+    shapes = tuple(jax.ShapeDtypeStruct((2, 128, n, 64), jnp.bfloat16) for n in (4, heads, heads))
     recognized = dew.jit(attend)
 
     def own(q, k, v):
-        return scaled_dot_product_attention(q, k, v, scale_logits=True, causal=causal)
+        return scaled_dot_product_attention(q, k, v, scale_logits=True, **arguments(q, k, v))
 
     with generation.assumed("sm90"):
         assert not _routes("attention", lambda: jax.jit(attend).trace(*shapes))
-        expected = {kernel for kernel in _routes("attention", lambda: jax.jit(own).trace(*shapes))
-                    if kernel not in KEPT}
-        assert expected and set(_routes("attention", lambda: recognized.trace(*shapes))) == expected
-        with generation.chosen(attention="template"):
-            assert "template" in _routes("attention", lambda: recognized.trace(*shapes))
-    q = (1, 16, 4, 32)
-    kv = (1, 16, key_heads, 32)
-    draw = normal_drawn(37, q, kv, kv, q, dtype=jnp.bfloat16)
+        expected = set() if arguments is None else {
+            kernel for kernel in _routes("attention", lambda: jax.jit(own).trace(*shapes))
+            if kernel not in KEPT and (keepers is None or kernel in keepers)}
+        assert set(_routes("attention", lambda: recognized.trace(*shapes))) == expected
+        if heads != 4:
+            assert expected
+            with generation.chosen(attention="template"):
+                assert "template" in _routes("attention", lambda: recognized.trace(*shapes))
     with generation.chosen(attention="template"):
-        attention_on_par(recognized, attend, draw, f"dew.jit {spelling}", keep=kept(16, 16, causal=causal))
+        attention_on_par(recognized, attend, draw, f"dew.jit {name}", **oracle)
+
+
+@pytest.mark.parametrize("spelling", list(SPELLINGS))
+def test_a_plain_programs_attention_runs_dews_kernel_through_dew_jit(spelling):
+    from attention_oracle import kept
+    from contract_support import normal_drawn
+
+    attend, heads, causal = SPELLINGS[spelling]
+    q, kv = (1, 16, 4, 32), (1, 16, heads, 32)
+    _attention_on_par(spelling, attend, lambda *_: {"causal": causal}, None, heads=heads,
+                      draw=normal_drawn(37, q, kv, kv, q, dtype=jnp.bfloat16),
+                      keep=kept(16, 16, causal=causal))
 
 
 def input_mask(q, k):
@@ -188,48 +193,21 @@ logit."""
 
 @pytest.mark.parametrize("form", list(FORMS))
 def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_call_takes(form):
-    """A plain program's attention under a mask (filled as jax.nn fills it, or with -inf) or a bias it draws
-    from its inputs, a causal window or a softcap, compiled through `dew.jit` on an H100, runs the kernel
-    Dew's own attention call under those arguments routes to where that reads each row as the program does
-    (`FORMS`' keepers; none where it is XLA's or reads a row of no mass otherwise), and under a scale no
-    call of Dew's takes runs as written, XLA's; on this host, under the template, its output and gradients on
-    par with the program as written (check 1)."""
-    from attention_oracle import attention_on_par, kept
+    from attention_oracle import kept
     from contract_support import normal_drawn
 
-    import dew
-    from dew.algebra.recognize import KEPT
-    from dew.nn.attention import scaled_dot_product_attention
-
     attend, arguments, exact, keepers = FORMS[form]
-    shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),) * 3
-    recognized = dew.jit(attend)
-
-    def own(q, k, v):
-        return scaled_dot_product_attention(q, k, v, scale_logits=True, **arguments(q, k, v))
-
-    with generation.assumed("sm90"):
-        assert not _routes("attention", lambda: jax.jit(attend).trace(*shapes))
-        expected = [] if arguments is None else [kernel for kernel in _routes(
-            "attention", lambda: jax.jit(own).trace(*shapes))
-            if kernel not in KEPT and (keepers is None or kernel in keepers)]
-        assert set(_routes("attention", lambda: recognized.trace(*shapes))) == set(expected)
-    drawn = (1, 32 if form == "a causal window" else 16, 1, 32)
-    draw = normal_drawn(41, *(drawn,) * 4, dtype=jnp.bfloat16)
-    # The draw's rows by its declared shape, no draw computed: a GPU tier part's prepare computes nothing on
-    # its compile-only device (testing.md, GPU landing).
-    queries = keys = drawn[1]
-    # Size the structured masks' singleton rows by the terms the fast backward subtracts (dP and D),
-    # not by the written softmax's already-cancelled gradient. The causal window's finite fill contributes
-    # no weight on these draws.
+    length = 32 if form == "a causal window" else 16
+    draw = normal_drawn(41, *((1, length, 1, 32),) * 4, dtype=jnp.bfloat16)
+    # Size a singleton row by dP and D before cancellation in the reference's gradient.
     if form == "a softcap":
-        oracle = {"keep": kept(queries, keys, causal=True), "softcap": SOFTCAP}
+        oracle = {"keep": kept(length, length, causal=True), "softcap": SOFTCAP}
     elif form == "a causal window":
-        oracle = {"keep": kept(queries, keys, causal=True, sliding_window=WINDOW)}
+        oracle = {"keep": kept(length, length, causal=True, sliding_window=WINDOW)}
     else:
         oracle = {"truth": lambda *x: exact(*(a.astype(jnp.float64) for a in x))}
-    with generation.chosen(attention="template"):
-        attention_on_par(recognized, attend, draw, f"dew.jit {form}", **oracle)
+    _attention_on_par(form, attend, arguments, keepers, heads=4, draw=draw, **oracle)
+
 
 def massless_bias(q, k):
     """`input_bias` with its first query's row -inf at every key: an unmasked row of no mass."""

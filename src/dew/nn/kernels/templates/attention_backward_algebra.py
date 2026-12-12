@@ -8,7 +8,7 @@ import functools
 
 import jax.numpy as jnp
 
-from dew.algebra import SATURATION, derive, walks
+from dew.algebra import SATURATION, derive, softmax_law, walks
 from dew.algebra.forms import Derived
 from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient
 from dew.nn.kernels.templates.attention import REFERENCE_PRECISION
@@ -45,13 +45,19 @@ def softmax_weights(logits, peak, total, *, keys_first: bool = False,
 def softmax_from_weights(weights, products, anchor, delta, seen=None, at_anchor=None, *,
                          keys_first: bool = False):
     """Undropped fast-form score cotangents from normalized `weights` and `dP` (`products`)
-    (`softmax_cotangents`'s second half, runnable while `dV = Pᵀ dO` is in flight)."""
+    (`softmax_cotangents`'s second half, runnable while `dV = Pᵀ dO` is in flight): the softmax law's
+    cotangent (`softmax_law.cotangent`) of the weights' cotangent `dP` about the anchor `c`, its inner product
+    the residual rows' `D - c` (`delta`), the keys of a row never held together."""
+    score = _score(weights, products, anchor, delta, keys_first, at_anchor)
+    return gradient.where_seen(seen, score, 0.0)
+
+
+def _score(weights, products, anchor, delta, keys_first, at_anchor, over=None):
     centred = products - _per_query(anchor, keys_first)
     if at_anchor is not None:
         # Only dP_c - c is identically zero. Its score cotangent still includes -p_c * (D - c).
         centred = jnp.where(at_anchor, 0.0, centred)
-    cotangents = weights * (centred - _per_query(delta, keys_first))
-    return gradient.where_seen(seen, cotangents, 0.0)
+    return softmax_law.cotangent(weights, centred, inner=_per_query(delta, keys_first), over=over)
 
 
 def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, seen=None, at_anchor=None,
@@ -71,22 +77,14 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
     maximum taken as given and its anchor key's own `dP - c` exactly 0 where `at_anchor` marks it."""
     e, weights, over = _softmax_weights(logits, peak, total, keys_first=keys_first, how=how,
                                         accurate=accurate, inverted=inverted)
-    if not accurate and keep is None and at_anchor is None:
-        return e, weights, softmax_from_weights(weights, products, anchor, delta, seen, keys_first=keys_first)
-    # The dropped products rounded once before any centre reads them (`gradient.dropped_products`), as the
-    # mainloop's dropout centre takes them: where kept products agree its D is exactly their product.
     dropped = gradient.dropped_products(products, keep)
     scaled = accurate or at_anchor is not None
 
     def scored(factor: float | None = None):
-        left = dropped if factor is None else dropped * factor
-        centre = anchor if factor is None else anchor * factor
-        about = left - _per_query(centre, keys_first)
-        if at_anchor is not None:
-            about = jnp.where(at_anchor, 0.0, about)
-        shift = delta if factor is None else delta * factor
-        difference = about - _per_query(shift, keys_first)
-        return e * (difference * over) if scaled else weights * difference
+        left, centre, shift = (dropped, anchor, delta) if factor is None else (
+            dropped * factor, anchor * factor, delta * factor)
+        return _score(e if scaled else weights, left, centre, shift, keys_first, at_anchor,
+                      over if scaled else None)
 
     # Fast Mosaic reuses normalized `weights` (FlashAttention's order); anchored/accurate forms scale by
     # `over` after subtracting `delta` so subnormal weights `e / T` do not underflow non-zero cotangents.

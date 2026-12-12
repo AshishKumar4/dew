@@ -17,7 +17,7 @@ from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
 from dew.nn import programs
-from dew.nn.float_bits import dtype_lossless_in
+from dew.nn.precision_values import dtype_lossless_in
 
 type Magnitude = int
 """A power of two bounding a value's magnitude, `|x| <= 2**bound` (`NOTHING` for 0, an integer for every

@@ -54,7 +54,6 @@ from dew._builds import dew_cache_dir
 from dew._cache import keep, kept_beside, read_kept
 from dew._code import code_digest
 from dew._devices import (
-    RuntimeProbe,
     backend_open,
     cuda_driver_version,
     cuda_plugin,
@@ -65,12 +64,10 @@ from dew._devices import (
     gpu_place,
     nccl_version,
     pool_bound,
-    program_calls,
-    runtime_probe,
-    runtime_started,
     write_share,
 )
 from dew._isolated import Isolated, IsolatedFailure
+from dew.runtime_calls import RuntimeProbe, program_calls, runtime_probe, runtime_started
 from dew.telemetry.instrumentation import hlo_instructions
 from dew.telemetry.trace import collective
 
@@ -201,8 +198,8 @@ class Needs:
 
 class RuntimeUnmade(RuntimeError):
     """A program calling a library whose handle the runtime could not make ahead on its GPUs
-    (`dew._devices.runtime_started`: the probe for it lowered to another call): its first run would make it
-    outside XLA's pool past its admission (row 15870). `unmade`: each GPU's calls, by JAX id."""
+    (`dew.runtime_calls.runtime_started`: the probe for it lowered to another call): its first run would make
+    it outside XLA's pool past its admission (row 15870). `unmade`: each GPU's calls, by JAX id."""
 
     def __init__(self, unmade: Mapping[int, frozenset[str]]):
         self.unmade = dict(unmade)
@@ -707,8 +704,8 @@ def admit(executable: jax.stages.Compiled, free: Callable[[int], int | None] = g
     and every executable it loads compiled ahead (`dew.training.ahead`); each of a fingerprint is charged as
     not run until a call of it returns (`dispatched`) or it is released (`Resident.watch`), one of none by
     its communicators alone. On every host, a single GPU's included, the runtime's handles its library
-    calls take are made first (`dew._devices.runtime_started`, by `probe`, in the types its own calls read,
-    `program_calls`), so no first run makes them past this; where it holds a sizing, alone, a program
+    calls take are made first (`dew.runtime_calls.runtime_started`, by `probe`, in the types its own calls
+    read, `program_calls`), so no first run makes them past this; where it holds a sizing, alone, a program
     calling one the runtime could not make ahead is refused (`RuntimeUnmade`), as it is admitted on room it
     reads before them."""
     program = loaded_program(executable)
@@ -793,7 +790,7 @@ def called[T](executable: jax.stages.Compiled, call: Callable[[], T]) -> T:
 
 
 def probed(executable: jax.stages.Compiled) -> None:
-    """Settle `executable`, a probe of the runtime's handles (`dew._devices.runtime_started`), which runs
+    """Settle `executable`, a probe of the runtime's handles (`dew.runtime_calls.runtime_started`), which runs
     outside `called`: one that ran, seen to complete, or one never run, which loads nothing, is charged to
     no later admission (`Resident.ahead`). A run's load goes unmeasured (`Resident.dispatched`): what its
     GPU lost over it is mostly the handle and workspace it made, which free memory counts from then on, no
@@ -856,7 +853,7 @@ def measure(selected: str) -> dict:
     growth, as a collective's communicator is made over them (an all-gather's), as an all-to-all connects
     every peer beside it, each the most a member gave, and as a permute's communicator connects each
     directed pair of them in turn (`peer_costs`); and the rest, after the runtime's handles are made on each
-    GPU (`dew._devices.runtime_started`: cuBLAS's, cuBLASLt's and cuDNN's, with their workspaces), the
+    GPU (`dew.runtime_calls.runtime_started`: cuBLAS's, cuBLASLt's and cuDNN's, with their workspaces), the
     runtime's beside its pool."""
     import jax.numpy as jnp
     import numpy as np

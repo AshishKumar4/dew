@@ -506,11 +506,9 @@ walk their columns in steps."""
 
 RECEIVED = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 """The dtypes whose rows the fused norm and SiLU product measured faster than XLA's fusions of the same math,
-or on par, on every generation timed: Qwen3.5-0.8B's 4 x 3072 rows of 1024 in bf16 and in fp16 on an
-A100-SXM4-40GB and an H100 SXM (forward and reverse), and the 4B's one-row step's shapes in bf16 on a B200
-(SwiGLU over 12,288 x 9,216 and the gated norm over 12,288 x 32 heads of 128 faster, the seam over 12,288 x
-2,560 on par). A generation no receipt timed takes the same rule (a default route lands on the receipts held;
-only a speed claim waits on its own)."""
+or on par, on every generation timed (a small model's rows in bf16 and fp16 on an A100 and an H100, forward
+and reverse; a 4B step's in bf16 on a B200). A generation no receipt timed takes the same rule (a default
+route lands on the receipts held; only a speed claim waits on its own)."""
 
 FUSED_NORM = Kernel[NormCase]('pallas', NORM_SUPPORTS)
 """The fused norm's kernel."""

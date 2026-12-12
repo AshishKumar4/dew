@@ -23,9 +23,10 @@ from jax.extend import core as jcore
 from jax.extend.core import primitives
 
 from dew.algebra import terms
-from dew.algebra.forms import aval, interpreted, meshed, softmax_stopped, typed
+from dew.algebra.forms import aval, meshed, softmax_stopped, typed
+from dew.nn import programs
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
-from dew.nn.float_bits import dtype_lossless_in
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.programs import SCALAR_FOLDED, bound, called, entrywise, host_evaluated, live, on_host, own_preset
 
 
@@ -147,7 +148,7 @@ def _evaluated(jaxpr: jcore.Jaxpr, consts: Sequence, *values, forms: _Forms | No
                     or _erased(equation, operands, widened, laid, squeezed, entrywise_of)
                     or _normal(equation, operands, widened, laid, entrywise_of))
 
-    return interpreted(jaxpr, consts, values, normalized)
+    return programs.interpreted(jaxpr, consts, values, normalized)
 
 
 def stated_primitive(equation: jcore.JaxprEqn) -> jcore.Primitive | None:

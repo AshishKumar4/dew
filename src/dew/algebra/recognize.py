@@ -41,9 +41,9 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
 from dew.algebra.forms import aval, meshed, typed
-from dew.nn.float_bits import dtype_lossless_in
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.programs import (
     bodies,
     control_flow,
@@ -316,7 +316,7 @@ def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
     if (stated := normal_form.stated_primitive(equation)) is not None:
         return stated
-    span = forms.dews_logistic(equation)
+    span = fusion.dews_logistic(equation)
     return None if span is None else normal_form.stated_primitive(span)
 
 
