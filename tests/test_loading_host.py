@@ -174,15 +174,9 @@ def slowed(row):
 
 
 def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_timed_step():
-    """A read automatic loading sized for a step of no time, a worker for each of a host's four CPUs, each
-    batch of eight records 48 ms of Python and the step far less: a fit reads it in one worker, which its
-    steps wait on, until it has timed its step past its compiles, the waits on its batches apart from it and
-    every step's log interval begun afresh; then reopens it at its position in as many as keep up with that
-    step, ceil(P / step) + 1 of a batch's P seconds, at most the four, and reports so (`ReadTimed`): the
-    processes it reads in, one until then, are as many as it reports after, and its parameters are those of
-    the run read in the process, the reopen exact. The same records read relaxed from a Grain map that
-    states no content identity cannot reopen exactly, so that fit reads in the four workers automatic loading
-    sized from its first step, three more than the reopening read's one, and reports no reopen."""
+    """An automatic read that falls behind reopens at the consumed position. Only a full queue and
+    a step covering even the slowest sampled batch can spare the extra worker. A read with no content
+    identity cannot reopen exactly and starts all four workers immediately."""
     import math
 
     import grain.python as pygrain
@@ -197,6 +191,7 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     from dew.data.sources.grain import from_grain
     from dew.telemetry.records import ReadTimed
     from dew.training import Layout, Observe, Trainer, TrainerAdvanced
+    from dew.training.reading import TIMED_STEPS, _changes
 
     def chained(source):
         return Pipeline(source).shuffle(1).map(slowed).repeat(4).batch(8)
@@ -205,6 +200,13 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     host = Host(4, 8 * 2**30, worker_start=1e-6, worker_bytes=1)
     automatic = compile(chain, read="memory", loading=Loading(workers="auto", host=host), steps=20)
     assert automatic.reading is not None and automatic.reading.loading.worker_count == 4
+    sample = automatic.reading.loading.sized
+    assert sample is not None
+    assert not _changes(automatic, sample.slowest, TIMED_STEPS)
+    assert _changes(automatic, sample.slowest, TIMED_STEPS - 1) == [(2, sample.python)]
+    phased = dataclasses.replace(automatic, phases=(automatic, automatic))
+    assert _changes(phased, sample.slowest, TIMED_STEPS) == [(2, sample.python)] * 2
+    assert _changes(automatic, sample.python / 2, TIMED_STEPS) == [(3, sample.python)]
 
     def fitted(loader, tracker=None, observe=None):
         trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), tracker=tracker,
