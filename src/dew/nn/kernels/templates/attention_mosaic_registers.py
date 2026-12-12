@@ -135,10 +135,11 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     block_q, block_k = tiles.block_q, tiles.block_k
     logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
     bits = (block_q, block_k, jnp.int32)
-    # seen() adds the runs' predicates as int32 whenever it takes their union.
-    span_mask = [(block_q, block_k, jnp.int8)] if runs else []
+    # The unrolled union counts predicates. A streamed union carries just its boolean mask.
+    predicate = (block_q, block_k, jnp.int8)
+    span_mask = [predicate] if runs else []
     if runs > 1:
-        span_mask.append(bits)
+        span_mask.append(predicate if streamed_runs(family, runs) else bits)
     if family.places_on_role:
         ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
         read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))
