@@ -261,8 +261,13 @@ class TilesTemplate(base.Template[Tiles]):
         return resources.plan([launch], family, target, programs=config.programs) is not None
 
     def eligible(self, ba, target) -> bool:
-        if not self._supports_ba(ba):
-            return False
-        if not self.tpu_budgeted(target) or self.derived(ba, target) is None:
-            return False
-        return target != self.launch_target() or self.holds(ba)
+        return self.eligible_tile(ba, target) is not None
+
+    def eligible_tile(self, ba, target) -> Tiles | None:
+        """The tile the launch takes the call at on `target` (`derived`), None where it takes none or the call
+        is none it can run: what `eligible` asks, derived once for a caller that reads the tile too
+        (`gemm._planned`)."""
+        if not self._supports_ba(ba) or not self.tpu_budgeted(target):
+            return None
+        tile = self.derived(ba, target)
+        return tile if tile is not None and (target != self.launch_target() or self.holds(ba)) else None
