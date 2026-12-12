@@ -84,10 +84,10 @@ def _walked(case: ConvCase) -> bool:
 
     if not all(_fit(width, head) for width, head in case.parts):
         return True
-    family, interpreted = mainloop.issued(jnp.float32)
+    _, interpreted = mainloop.issued(jnp.float32)
     target = generation.interpreted_target() if interpreted else generation.gpu_target()
     normed = any(head is not None for _, head in case.parts)
-    return conv.backward_unrolled(conv.lanes(case.parts, case.dtype), case.taps, family,
+    return conv.backward_unrolled(conv.lanes(case.parts, case.dtype), case.taps,
                                   registers=target.multiprocessor.thread_registers, normed=normed) is not None
 
 
