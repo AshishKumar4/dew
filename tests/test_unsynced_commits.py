@@ -90,9 +90,17 @@ def test_the_compile_gate_fails_a_case_whose_commit_passes_a_wait():
     collector read it (row 12144: the SYRK gate's cases)."""
     from fla_gdn_support import KernelCase
 
-    case = KernelCase("unsynced", lambda: (_committed_after_its_wait("nothing"), (OPERAND,)))
-    failed = failures(compile_mosaic_kernels([case], "sm100"))
+    from kernel_compile import mosaic_failures
+
+    def case(between):
+        return KernelCase(between, lambda: (_committed_after_its_wait(between), (OPERAND,)))
+
+    unsafe, synced = compile_mosaic_kernels([case("nothing"), case("a warpgroup's sync")], "sm100")
+    failed = failures([unsafe])
     assert failed and all("its tensor-core commits pass another warp's wait" in failure for failure in failed)
+    assert not (errors := mosaic_failures([synced])), errors
+    [kernel] = synced["kernels"]
+    assert kernel["shared"] == 2 * mgpu_utils.MBARRIER_BYTES
 
 
 def _through_an_edge(module: bytes) -> bytes:
