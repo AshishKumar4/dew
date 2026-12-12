@@ -1019,8 +1019,7 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
 
 
 def query_weights(model, variables, token_shape, *, component: str | None = None):
-    """Share a gathered loop's matrices with later queries that need the task's scores.
-    A copy handed in by an accumulation window already serves all these reads."""
+    """Reuse the window's trainable copies and gather the remaining layers once per query batch."""
     if placed_layout() is None:
         return variables
     mesh = jax.sharding.get_abstract_mesh()
@@ -1037,15 +1036,14 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     # Choose the storage layout before merging frozen and trainable leaves.
     prefix = () if component is None else (component,)
     roots = [root for root in ("params", FROZEN) if root in source]
-    if GATHERED_COPY not in variables:
-        block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
-                      for root in roots}).get("params")
-        if not block:
-            return variables
-        variables = {**variables, GATHERED_COPY: block if component is None else {component: block}}
+    block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
+                  for root in roots if root == FROZEN or GATHERED_COPY not in source}).get("params")
     # Read tables stay replicated across the walk and its later queries.
-    tables = {(root, *prefix, name): constrained(unboxed(tree), jax.sharding.PartitionSpec())
-              for root in roots for name, tree in source[root].items() if _read_leaf(model.loop, name)}
+    tables: dict[tuple[str, ...], Any] = {
+        (root, *prefix, name): constrained(unboxed(tree), jax.sharding.PartitionSpec())
+        for root in roots for name, tree in source[root].items() if _read_leaf(model.loop, name)}
+    if block:
+        tables[GATHERED_COPY, *prefix] = block
     return merge(variables, unflatten_dict(tables))
 
 

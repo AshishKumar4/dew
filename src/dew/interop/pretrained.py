@@ -821,7 +821,10 @@ class Pretrained(decoders.ReleaseRecord):
         family = decoders.families().get(str(self.config.get("model_type")))
         if (reason := unwritten_extension(self.model, family)) is not None:
             raise ValueError(reason)
-        if (looped := unwritten_loop(self.model)) is not None:
+        # The source's inverse checks its published config against the model in unprepared_export.
+        # A layout inferred from the model alone cannot express that source's cross-pass messages.
+        inverse = family is not None and family.unprepare is not None and self.export_adapter is not None
+        if not inverse and (looped := unwritten_loop(self.model)) is not None:
             raise decoder_parts.ExportRefused(f"no layout Dew writes holds this loop: {looped.reason}")
         # A tree enters plain: a draw's boxes are its model's table, which no export reads. A stage-local
         # fit's store, and a banked one, is read by its layers' names (`stored_layers`), a bank's rows read

@@ -1127,10 +1127,12 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
 @lowers('sm90')
 def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
     """Nemotron-H 4B's SSD forward alone on an H100's template (8 groups of a state 128 wide, 96 heads of 80
-    values): its output launch walks value blocks narrower than its values, and each step streams its value
-    block's entered memory and values alone, the chunk's queries and keys loaded once a tile
-    (`output._output_once`), the keys at the swizzle the launch states for them (`output._output_swizzle`);
-    streamed, each step loaded them again, its launch bound by its L2 traffic."""
+    values), its output launch at the narrowest value block its bundle stages (`Family.narrowest_columns`),
+    narrower than its values: each step streams its value block's entered memory and values alone, the
+    chunk's queries and keys loaded once a tile (`output._output_once`), the keys at the swizzle the launch
+    states for them (`output._output_swizzle`); streamed, each step loaded them again, its launch bound by its
+    L2 traffic. The derivation's own output block is the widest whose launch hides its latency
+    (`template._output_hides`), at the chunk its launches price least the whole width, a step a program."""
     shape = jax.ShapeDtypeStruct
     groups, heads, state, width = 8, 96, 128, 80
     keyed = shape((1, 4096, groups, state), jnp.bfloat16)
@@ -1142,12 +1144,12 @@ def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
                                      skip=shape((heads,), jnp.float32), delta=False, rounded=True, wide=True,
                                      scale=1.0)
         derived = template.MOSAIC.derived(bound, target)
-        tiles = derived.forward or derived
+        block = template.bundle(target).narrowest_columns(jnp.bfloat16)
+        tiles = dataclasses.replace(derived.forward or derived, block_o=block)
         (output,) = [launch for launch in template.MOSAIC.launches(bound, tiles, target, backward=False,
                                                                     training_forward=False)
                      if launch.name.split("__")[0].endswith("output")]
-    block = tiles.output_block
-    assert block < width, tiles
+    assert width % block == 0 and block < width, tiles
     # A step's entered memory `[state, block]` and values `[chunk, block]`, bf16: no queries or keys.
     assert output.step_bytes == 2 * (state + tiles.chunk) * block, (output.step_bytes, tiles)
     # Loaded once, the keys staged at the launch's stated swizzle (their products' operand layout), the

@@ -14,7 +14,7 @@ from generation_support import INTERPRETS
 from reference_error import with_gradients
 
 from dew.algebra import bits
-from dew.nn.kernels import formats, gemm, generation, projections
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, projections, tuning
 from dew.nn.kernels.templates.gemm import quantized
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -74,11 +74,16 @@ def a_block_scaled_chain_is_its_projections_apart(recipe: str, gated: bool, *, i
 
     assumed = generation.assumed("sm100") if interpret else contextlib.nullcontext()
     with assumed, generation.chosen(**{choice: "mosaic"}), generation.routes() as routes:
-        fused = jax.jit(with_gradients(chained))(x, *matrices, down, cotangent)
+        with tuning.seen() as launched:
+            fused = jax.jit(with_gradients(chained))(x, *matrices, down, cotangent)
         separate = jax.jit(with_gradients(apart))(x, *matrices, down, cotangent)
     names = ("value", "d_x", *(f"d_{name}" for name in ("gate", "up")[2 - len(matrices):]), "d_down")
     assert_bitwise_leaves(names, fused, separate)
     assert {route.kernel for route in routes if route.choice == choice} == {"mosaic"}
+    # The chain's up projection one launch of its epilogue's three outputs: the product, codes and scales.
+    outputs = [len(each.arguments.arguments["hooks"].out_dtypes or ()) for each in launched
+               if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+    assert 3 in outputs, outputs
 
 
 @INTERPRETS

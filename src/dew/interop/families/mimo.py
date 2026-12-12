@@ -32,8 +32,17 @@ from types import MappingProxyType
 
 from dew import _records
 from dew.interop import release_pins
-from dew.interop.config_records import NativeFields, native_fields
-from dew.interop.decoder_config import DecoderSpelling, decoder_layout, integer, plain_rope_part
+from dew.interop.config_records import native_fields
+from dew.interop.decoder_config import (
+    DecoderSpelling,
+    decoder_layout,
+    integer,
+    mlp_layer_types,
+    moe_layer_freq,
+    plain_rope_part,
+    scheduled_experts,
+    sparse_layers,
+)
 from dew.interop.decoder_parts import (
     NO_AUDIO,
     PREDICTION_INPUTS,
@@ -74,7 +83,6 @@ from dew.interop.layouts import (
 from dew.interop.towers.mimo import translate_mimo_projector_config, translate_mimo_vision_config
 from dew.interop.towers.mimo_audio import AUDIO_TOKENIZER, translate_mimo_audio_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.mixers.mlp import MLPMixer
 
@@ -126,25 +134,11 @@ def _attention(*, scale: float | None) -> tuple[ConfigField[CausalTransformer], 
             ConfigField('attention_dropout', 'attention_dropout_rate', 0.0, parse=_records.number))
 
 
-def _experts(routed: Callable[[Mapping[str, object], set[str]], tuple[int, ...]],
-             schedule: Callable[[CausalTransformer], Mapping[str, object]]
-             ) -> ConfigLayout[CausalTransformer]:
-    """Both MiMo-V2 configs' routed experts, both ways: DeepSeek V3's (`deepseek_experts`: sigmoid scores, a
-    balancing bias, grouped choice and renormalized top-k weights) on the layers the config's schedule
-    routes (`routed`, written back by `schedule`). A config that states no experts, or experts no layer
-    routes to, builds dense layers alone, as the reference does. Their shared experts are none, which the
-    releases state null."""
-    def placed(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        layers = routed(hf_config, used)
-        if record.get('mixture') is not None:
-            record['mixture'] = NativeFields(Mixture, {**_records.record(record['mixture'], 'mixture'),
-                                                       'layers': layers})
-        return record
-
-    def present(hf_config: Mapping[str, object]) -> bool:
-        return hf_config.get('n_routed_experts') is not None and bool(routed(hf_config, set()))
-    return ConfigLayout(deepseek_experts(V3_ROUTER, present),
-                        ConfigPart(placed, lambda model: {**schedule(model), 'n_shared_experts': None}))
+def _experts(routed: Callable[[Mapping[str, object], set[str], DecoderFields], tuple[int, ...]],
+             schedule: Callable[[CausalTransformer], Mapping[str, object]]) -> ConfigPart[CausalTransformer]:
+    """MiMo uses DeepSeek's router without shared experts, on the layers its schedule enables."""
+    part = deepseek_experts(V3_ROUTER, lambda source: source.get('n_routed_experts') is not None)
+    return scheduled_experts(part, routed, lambda model: {**schedule(model), 'n_shared_experts': None})
 
 
 _MIMO_V2_FLASH_ROUTES = Table(
@@ -175,11 +169,11 @@ def _flash_matches(fields: CausalTransformer) -> bool:
                                and sliding.head_dim == fields.features_per_head)
 
 
-def _check_released(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
+def _flash_routed(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> tuple[int, ...]:
     """Accept the authors' own fields where they state what transformers
     computes from its defaults, and refuse any that state another model."""
     layers = _records.strings(record['layer_types'], 'layer_types')
-    sparse = _flash_sparse(hf_config, len(layers))
+    sparse = sparse_layers(hf_config, len(layers), dense=1)
     expected = {
         'hybrid_layer_pattern': [0 if kind == 'full_attention' else 1 for kind in layers],
         'moe_layer_freq': [int(index in sparse) for index in range(len(layers))],
@@ -195,8 +189,8 @@ def _check_released(hf_config: Mapping[str, object], used: set[str], record: Dec
             refuse(f'{key}={hf_config[key]!r}', f'transformers computes {value!r} from MiMoV2FlashConfig')
     # The released configs state the window again as a chunk the reference
     # never reads; attention stays sliding, not chunked.
-    used.update((*expected, 'attention_chunk_size', 'swa_rope_theta'))
-    return record
+    used.update((*expected, 'attention_chunk_size', 'swa_rope_theta', 'mlp_layer_types'))
+    return sparse
 
 
 def _kv_heads(record: DecoderFields) -> int:
@@ -213,15 +207,6 @@ def _flash_layers(hf_config: Mapping[str, object], used: set[str], record: Decod
         refuse(f'layer_types {list(layers)!r}', 'one full_attention or sliding_attention entry per layer')
     record['layer_types'] = layers
     return record
-
-
-def _flash_sparse(hf_config: Mapping[str, object], count: int) -> tuple[int, ...]:
-    """The layers that route: `mlp_layer_types`, else every layer but the first."""
-    schedule = (_records.strings(hf_config['mlp_layer_types'], 'mlp_layer_types')
-                if hf_config.get('mlp_layer_types') is not None else ('dense',) + ('sparse',) * (count - 1))
-    if set(schedule) - {'dense', 'sparse'} or len(schedule) != count:
-        refuse(f'mlp_layer_types {list(schedule)!r}', 'one dense or sparse entry per layer')
-    return tuple(index for index, kind in enumerate(schedule) if kind == 'sparse')
 
 
 def _flash_rope(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
@@ -260,25 +245,13 @@ def _flash_sinks(hf_config: Mapping[str, object], used: set[str], record: Decode
     return record
 
 
-def _flash_routed(hf_config: Mapping[str, object], used: set[str]) -> tuple[int, ...]:
-    used.add('mlp_layer_types')
-    return _flash_sparse(hf_config, _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers'))
-
-
-def _flash_schedule(model: CausalTransformer) -> Mapping[str, object]:
-    routed = set(model.sparse_layers) if model.mixture is not None else set()
-    return {'mlp_layer_types': ['sparse' if index in routed else 'dense'
-                                for index in range(model.num_layers)]}
-
-
 MIMO_V2_FLASH_CONFIG = ConfigLayout(
     ConfigPart(_flash_layers, lambda model: {'layer_types': list(model.per_layer_types)}),
     decoder_layout(DecoderSpelling(reads=frozenset({'sliding_window', 'attention_bias'})),
                    rope=ConfigPart(_flash_rope, _flash_rope_written)),
     integer('v_head_dim', 'value_head_dim', 128), *_attention(scale=0.707),
-    ConfigPart(_check_released, lambda model: {}),
     ConfigPart(_flash_sinks, lambda model: {}),
-    _experts(_flash_routed, _flash_schedule))
+    _experts(_flash_routed, mlp_layer_types))
 """MiMo-V2-Flash's config, both ways."""
 
 
@@ -308,36 +281,6 @@ _V2_UNREAD = ('attention_chunk_size', 'moe_router_dtype', 'audio_config', 'visio
 """Fields MiMoV2ForCausalLM's text decoder never reads: the chunk the window
 is restated as, the router dtype its fp32 gate ignores (modeling_mimo_v2.py:153),
 and the towers' sections, tokens and folder, whose tensors ride unread."""
-
-
-def _layer_flags(hf: Mapping[str, object], used: set[str],
-                 count: int) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
-    """Which layers slide and which route, as MiMoV2Config derives them
-    (configuration_mimo_v2.py:206-232): `hybrid_layer_pattern`, else one full
-    layer closing each `hybrid_block_size` block, else every layer full;
-    `moe_layer_freq` a flag a layer, or every `moe_layer_freq`-th from the
-    first, else none."""
-    used.update(('hybrid_layer_pattern', 'hybrid_block_size', 'moe_layer_freq'))
-    block = hf.get('hybrid_block_size')
-    pattern = hf.get('hybrid_layer_pattern')
-    if pattern is None:
-        size = None if block is None else _records.integer(block, 'hybrid_block_size')
-        sliding = tuple(bool(size and (index + 1) % size) for index in range(count))
-    else:
-        sliding = tuple(bool(slides) for slides in _records.integers(pattern, 'hybrid_layer_pattern'))
-    frequency = hf.get('moe_layer_freq')
-    if isinstance(frequency, int) and not isinstance(frequency, bool):
-        routed = tuple(frequency > 0 and index % frequency == 0 for index in range(count))
-    elif frequency is None:
-        routed = (False,) * count
-    elif isinstance(frequency, (list, tuple)) and all(routes in (0, 1) for routes in frequency):
-        # A saved MiMoV2Config writes the flags it derived as booleans, a release as 0 and 1.
-        routed = tuple(bool(routes) for routes in frequency)
-    else:
-        refuse(f'moe_layer_freq {frequency!r}', 'a period or one 0-or-1 flag a layer')
-    if len(sliding) != count or len(routed) != count:
-        refuse('hybrid_layer_pattern and moe_layer_freq', f'one entry a layer, {count} of them')
-    return sliding, routed
 
 
 def _layer_geometry(name: str, config: Mapping[str, object]) -> Mapping[str, object]:
@@ -450,16 +393,20 @@ def _mimo_v2_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrapper
 
 
 def _v2_layers(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    sliding, _ = _layer_flags(hf_config, used, _records.integer(hf_config['num_hidden_layers'],
-                                                                'num_hidden_layers'))
+    """One full layer closes each hybrid block unless the source spells out the pattern."""
+    used.update(('hybrid_layer_pattern', 'hybrid_block_size'))
+    count = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
+    pattern = hf_config.get('hybrid_layer_pattern')
+    if pattern is None:
+        block = hf_config.get('hybrid_block_size')
+        size = None if block is None else _records.integer(block, 'hybrid_block_size')
+        sliding = tuple(bool(size and (index + 1) % size) for index in range(count))
+    else:
+        sliding = _records.integers(pattern, 'hybrid_layer_pattern')
+        if len(sliding) != count:
+            refuse('hybrid_layer_pattern', f'one entry a layer, {count} of them')
     record['layer_types'] = tuple('sliding_attention' if slides else 'full_attention' for slides in sliding)
     return record
-
-
-def _v2_layers_written(model: CausalTransformer) -> Mapping[str, object]:
-    return {'hybrid_layer_pattern': [int(kind == 'sliding_attention') for kind in model.per_layer_types],
-            'moe_layer_freq': [int(model.mixture is not None and index in model.sparse_layers)
-                               for index in range(model.num_layers)]}
 
 
 def _v2_values(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
@@ -568,13 +515,24 @@ def _v2_kinds_written(model: CausalTransformer) -> Mapping[str, object]:
         'num_nextn_predict_layers': model.num_nextn_predict_layers}
 
 
-def _v2_routed(hf_config: Mapping[str, object], used: set[str]) -> tuple[int, ...]:
-    layers = _records.integer(hf_config['num_hidden_layers'], 'num_hidden_layers')
-    return tuple(index for index, routes in enumerate(_layer_flags(hf_config, used, layers)[1]) if routes)
+def _v2_routed(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> tuple[int, ...]:
+    """MiMo counts a period from layer zero. Saved configs also use explicit boolean flags."""
+    used.add('moe_layer_freq')
+    count = _records.integer(record['num_layers'], 'num_layers')
+    frequency = hf_config.get('moe_layer_freq')
+    if isinstance(frequency, int) and not isinstance(frequency, bool):
+        return tuple(range(0, count, frequency)) if frequency > 0 else ()
+    if frequency is None:
+        return ()
+    if (not isinstance(frequency, (list, tuple)) or len(frequency) != count
+            or any(active not in (0, 1) for active in frequency)):
+        refuse(f'moe_layer_freq {frequency!r}', 'a period or one 0-or-1 flag a layer')
+    return tuple(i for i, active in enumerate(frequency) if active)
 
 
 MIMO_V2_CONFIG = ConfigLayout(
-    ConfigPart(_v2_layers, _v2_layers_written),
+    ConfigPart(_v2_layers, lambda model: {'hybrid_layer_pattern': [
+        int(kind == 'sliding_attention') for kind in model.per_layer_types]}),
     # MiMoV2Config's geometry and its defaults (configuration_mimo_v2.py:156-197): the epsilon under its
     # own name, the window under either.
     decoder_layout(DecoderSpelling(reads=frozenset({'sliding_window', 'attention_bias'}),
@@ -584,8 +542,7 @@ MIMO_V2_CONFIG = ConfigLayout(
                    rope=plain_rope_part(default_factor=1.0, reference='MiMoV2RotaryEmbedding')),
     ConfigPart(_v2_values, lambda model: {'v_head_dim': model.value_head_dim}), *_attention(scale=None),
     ConfigPart(_v2_kinds, _v2_kinds_written),
-    # The routed layers' schedule is the layers' own (`_v2_layers_written`).
-    _experts(_v2_routed, lambda model: {}), unread(*_V2_UNREAD))
+    _experts(_v2_routed, moe_layer_freq), unread(*_V2_UNREAD))
 """MiMo-V2.6's config, the authors' own (MiMoV2Config, configuration_mimo_v2.py at 6a7f202), both ways."""
 
 

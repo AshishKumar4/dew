@@ -10,6 +10,7 @@ and writes checkpoints through that table: each imports only what precedes it.
 """
 
 import dataclasses
+import itertools
 import math
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -1969,12 +1970,8 @@ class Inverted:
 
 @dataclass(frozen=True)
 class Stacked:
-    """One stored tensor, `name`, holding `parts`, the tensors the path map reads: its `view` (each step
-    in order) holds them stacked on its leading axes, `grid` (one an entry of `parts` where None; none,
-    the view itself the one part, where empty), in row-major order, each of the `shape` the record states
-    where it states one (a part of another refused either way). A load splits the tensor into views of
-    its parts (`split`) and an export stacks them back through each step's inverse (`stacked`), so the one
-    declaration is both directions."""
+    """Load and export the parts on a tensor's leading grid through the same ordered view.
+    An empty grid denotes a single part. By default the leading axis enumerates all parts."""
 
     name: str
     parts: tuple[str, ...]
@@ -1982,70 +1979,58 @@ class Stacked:
     grid: tuple[int, ...] | None = None
     shape: tuple[int, ...] | None = None
 
-    def _shaped(self, shapes: Sequence[tuple[int, ...]]) -> None:
-        """Refuse a part of another shape than the record states."""
-        if self.shape is not None and (wrong := sorted({shape for shape in shapes if shape != self.shape})):
-            raise ValueError(f"{self.name} stacks parts of the shapes {wrong}, not the {self.shape} its "
-                             "record states")
-
     @property
     def _grid(self) -> tuple[int, ...]:
         return (len(self.parts),) if self.grid is None else self.grid
 
-    def split(self, tensor: Stored) -> dict[str, Stored]:
-        """The parts of the stored tensor, views of it where its steps keep one."""
+    def _check(self, shape: tuple[int, ...]) -> None:
+        if self.shape is not None and shape != self.shape:
+            raise ValueError(f"{self.name} stacks parts of shape {shape}, but its record states {self.shape}")
+
+    def _placed(self, tensor: Stored) -> Stored:
         for step in self.view:
             tensor = step.forward(tensor)
         grid = self._grid
         if tensor.shape[:len(grid)] != grid or math.prod(grid) != len(self.parts):
             raise ValueError(f"{self.name} stacks {tensor.shape[:len(grid)]} tensors where its record "
                              f"stacks {grid}, {list(self.parts)}")
-        parts = dict(zip(self.parts, (tensor[index] for index in np.ndindex(*grid)), strict=True))
-        self._shaped([part.shape for part in parts.values()])
-        return parts
+        self._check(tensor.shape[len(grid):])
+        return tensor
 
-    def stored(self, parts: Sequence[jax.ShapeDtypeStruct]) -> jax.ShapeDtypeStruct:
-        """The stored tensor's shape and dtype, of its parts', in their order, which hold one dtype."""
-        if len(dtypes := {part.dtype for part in parts}) > 1:
-            raise ValueError(f"{self.name} stacks {list(self.parts)} of the dtypes "
-                             f"{sorted(map(str, dtypes))}")
-        self._shaped([part.shape for part in parts])
-        tensor = np.stack([Unread(part.shape, part.dtype) for part in parts])
+    def _storage(self, tensor: Stored) -> Stored:
         tensor = tensor.reshape(*self._grid, *tensor.shape[1:])
         for step in reversed(self.view):
             tensor = step.inverse(tensor)
-        return jax.ShapeDtypeStruct(tensor.shape, parts[0].dtype)
+        return tensor
+
+    def split(self, tensor: Stored) -> dict[str, Stored]:
+        placed = self._placed(tensor)
+        return {name: placed[index] for name, index in zip(self.parts, np.ndindex(*self._grid), strict=True)}
+
+    def stored(self, parts: Sequence[jax.ShapeDtypeStruct]) -> jax.ShapeDtypeStruct:
+        """Infer storage without allocating one stand-in tensor per expert."""
+        if len({(part.shape, part.dtype) for part in parts}) != 1:
+            raise ValueError(f"{self.name} needs a common shape and dtype for {list(self.parts)}")
+        first = parts[0]
+        self._check(first.shape)
+        tensor = self._storage(Unread((len(parts), *first.shape), first.dtype))
+        return jax.ShapeDtypeStruct(tensor.shape, first.dtype)
 
     def stacked(self, read: Callable[[str], np.ndarray], stored: jax.ShapeDtypeStruct) -> Stored:
-        """The stored tensor (`stored`, its shape and dtype) of its parts, each read (`read`) as it is placed:
-        into its place in the one stored tensor where each step's forward views it (`Step.views`), so the
-        stored tensor and one part are held at a time, as an expert bank's are; else stacked, and taken
-        back through the steps' inverses (a join of two axes, which only a copy makes)."""
-        if all(step.views for step in self.view):
-            tensor = np.empty(stored.shape, stored.dtype)
-            placed = tensor
-            for step in self.view:
-                placed = step.forward(placed)
-            for index, part in zip(np.ndindex(*self._grid), self.parts, strict=True):
-                placed[index] = read(part)
-            return tensor
-        stacked = np.stack([read(part) for part in self.parts])
-        stacked = stacked.reshape(*self._grid, *stacked.shape[1:])
-        for step in reversed(self.view):
-            stacked = step.inverse(stacked)
-        return stacked
+        """Fill views in place so an expert bank needs only one extra part in memory."""
+        if not all(step.views for step in self.view):
+            return self._storage(np.stack([read(part) for part in self.parts]))
+        tensor = np.empty(stored.shape, stored.dtype)
+        placed = np.asarray(self._placed(tensor))
+        for index, part in zip(np.ndindex(*self._grid), self.parts, strict=True):
+            placed[index] = read(part)
+        return tensor
 
 
 @dataclass(frozen=True)
 class Restacked:
-    """A release's tensors that its path map reads otherwise than they are stored, declared once for both
-    directions by the decoder's record: `stacks` each such stored tensor as the `Stacked` view of the
-    tensors the map reads, and `unstored` the tensors the map reads that the release stores none of, each
-    with the one value it holds; `reserved` matches every name only a stack, its parts or an unstored
-    tensor takes, whatever the record. `prepare` splits each stack (one the release lacks refused) and adds
-    the unstored tensors; `unprepare`, its exact inverse (`DecoderFamily.unprepare`), stacks each back from
-    its parts (a part missing, or a reserved name the record stacks none of, refused) and drops the
-    unstored ones once they hold their value; every other tensor passes through both."""
+    """Restore logical tensors on load and rebuild their stored layout lazily on export.
+    Reserved names must belong to a stack or to a value the config supplies."""
 
     stacks: Callable[[Mapping[str, object]], Sequence[Stacked]]
     unstored: Callable[[Mapping[str, object]], Mapping[str, np.ndarray]]
@@ -2059,10 +2044,10 @@ class Restacked:
         stacks = {stack.name: stack for stack in self.stacks(config)}
         if missing := sorted(set(stacks) - set(tensors)):
             raise ValueError(f"the release holds none of {missing}, which its record stacks")
-        read = [(part, value) for name, tensor in tensors.items()
-                for part, value in (stacks[name].split(tensor) if name in stacks else {name: tensor}).items()]
+        read = (entry for name, tensor in tensors.items() for entry in (
+            stacks[name].split(tensor) if name in stacks else {name: tensor}).items())
         prepared: dict[str, Stored] = {}
-        for part, value in (*read, *self.unstored(config).items()):
+        for part, value in itertools.chain(read, self.unstored(config).items()):
             if part in prepared:
                 raise ValueError(f"two of the release's tensors are read as {part}")
             prepared[part] = value
@@ -2087,34 +2072,30 @@ class Restacked:
                 if part in owner:
                     raise ValueError(f"{owner[part].name} and {stack.name} both stack {part}")
                 owner[part] = stack
-        built: dict[str, tuple[jax.ShapeDtypeStruct, Callable[[], Stored]]] = {}
-
-        def take(name: str, spec: jax.ShapeDtypeStruct, build: Callable[[], Stored]) -> None:
-            # A name two of the tensors would be written back under, a stack's or one passed through, refused
-            # whichever comes first.
-            if name in built:
-                raise ValueError(f"two of the prepared tensors write back {name}")
-            built[name] = (spec, build)
-
-        # A tensor under a name only a stack or its part takes (`reserved`), which the record stacks none
-        # of, is no tensor of the release: refused, not written as it is.
         if stray := sorted(name for name in specs if name not in owner and name not in unstored
                            and self.reserved.fullmatch(name)):
-            raise ValueError(f"{stray} are named as the release's stacked tensors or their parts, but are "
-                             "none the record stacks back: no tensor `unprepare` writes")
-        stacked: set[str] = set()
+            raise ValueError(f"{stray} name stacked tensors or parts absent from the release's record")
+        stored: dict[str, jax.ShapeDtypeStruct] = {}
+        sources: dict[str, Stacked] = {}
         for name, spec in specs.items():
+            if name in unstored:
+                continue
             stack = owner.get(name)
-            if name in unstored or (stack is not None and stack.name in stacked):
-                continue
-            if stack is None:
-                take(name, spec, lambda name=name: tensors[name])
-                continue
-            stacked.add(stack.name)
-            stored = stack.stored([specs[part] for part in stack.parts])
-            take(stack.name, stored, lambda stack=stack, stored=stored: stack.stacked(
-                lambda held: np.asarray(tensors[held]), stored))
-        return LazyTensors({name: spec for name, (spec, _) in built.items()}, lambda name: built[name][1]())
+            target = name if stack is None else stack.name
+            if target in stored:
+                if stack is not None and sources.get(target) is stack:
+                    continue
+                raise ValueError(f"two of the prepared tensors write back {target}")
+            if stack is not None:
+                sources[target] = stack
+                spec = stack.stored([specs[part] for part in stack.parts])
+            stored[target] = spec
+
+        def read(name: str) -> Stored:
+            if name not in sources:
+                return tensors[name]
+            return sources[name].stacked(lambda part: np.asarray(tensors[part]), stored[name])
+        return LazyTensors(stored, read)
 
 
 class WeightPreparer(Protocol):
