@@ -713,7 +713,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                               **({"signal": -returncode} if red and not expired and returncode is not None
                                  and returncode < 0 else {}),
                               **ci.row_tests(name, own, done_before),
-                    # The tests that missed a shared store, a program or a derivation (`grading.compiled_cold`),
+                    # The tests that missed a shared store, a program or derivation (`grading.compiled_cold`),
                     # an earlier attempt's among them (`progress.resumed`): their seconds are a cold run's,
                               # which the durations record keeps apart (`folded_entries`).
                               **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)) | {
