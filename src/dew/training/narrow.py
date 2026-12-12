@@ -227,15 +227,15 @@ def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype
     `copies` plans (`narrowed`) and, where a window hands its looped block's matrices (`handed`), each one's
     stacked copy as the step reads it (its narrow copy where it holds one), `GATHERED_COPY`'s, at its path
     (`looping.handed_copy`)."""
-    from dew.nn.backbones.looping import handed_copy
+    from dew.nn.backbones.looping import handed_copies
 
     narrow = narrowed(variables, copies) if copies else {}
     if handed is None:
         return narrow
-    paths = frozenset(("params", *path) for path in handed.paths)
-    read = select(forward_variables(variables, narrow), lambda path: path in paths)
-    return {**narrow, GATHERED_COPY: jax.tree.map(lambda leaf: handed_copy(leaf, handed.axes, handed.mesh),
-                                                  unboxed(read["params"]))}
+    paths = frozenset(handed.paths)
+    params = forward_variables(variables, narrow)["params"]
+    block = handed_copies(params, handed.axes, handed.mesh, lambda path, _: path in paths)
+    return {**narrow, GATHERED_COPY: block}
 
 
 def forward_variables(variables: Variables, compute: Variables | None) -> Variables:

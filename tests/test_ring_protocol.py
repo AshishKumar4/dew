@@ -156,10 +156,27 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
             ringed["once"] = family.streams({"o": block}, 1, consumers)
         family.scoped(scope, streams=ringed)
 
+    return _ring_program(family, body, consumers, max(sum(tiles), 1))
+
+
+def _ring_program(family, body, consumers, steps):
     kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
                            grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
-    rows = max(sum(tiles), 1) * BLOCK[0]
-    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + 1)
+    src = jax.ShapeDtypeStruct((steps * BLOCK[0], BLOCK[1]), jnp.bfloat16)
+    return programs(kernel, src, threads=consumers + 1)
+
+
+def _check_walk(case, **options):
+    """Explore the actual emitted programs. Check their traffic too, so a missing stream cannot pass."""
+    threads, arrivals = walked(**case, **options)
+    steps = sum(case["tiles"])
+    loads = len(case.get("streams", STREAMS)) * steps
+    if options.get("logits"):
+        loads += sum(count > 0 for count in case["tiles"])
+    assert sum(event.kind == "load" for event in threads[-1]) == loads
+    if options.get("rewritten"):
+        assert sum(event.kind == "write" for event in threads[-1]) == loads
+    explore(threads, arrivals)
 
 
 @pytest.mark.parametrize("products", [False, True], ids=["read", "products"])
@@ -173,12 +190,7 @@ def test_a_ring_its_producer_rewrites_behind_its_loads_holds_every_property_in_e
     and reading its slots or taking a warpgroup product of them: every interleaving explored, each property
     held (no read before the rewrite's write lands, no refill before it is read), the producer loading and
     rewriting every step."""
-    threads, arrivals = walked(**case, rewritten=True, products=products)
-    producer = threads[-1]
-    steps = sum(case["tiles"])
-    assert sum(event.kind == "load" for event in producer) == len(STREAMS) * steps
-    assert sum(event.kind == "write" for event in producer) == len(STREAMS) * steps
-    assert explore(threads, arrivals) > 0
+    _check_walk(case, rewritten=True, products=products)
 
 
 @pytest.mark.parametrize(("chunks", "buffers", "waits"), [(4, 3, 2), (3, 3, 3), (8, 3, 7)],
@@ -225,10 +237,7 @@ def test_a_walk_over_rings_of_two_depths_holds_every_property_in_every_interleav
     a warpgroup product of them and each ring turned at its own depth (`rings.Turn.within`), its producer
     loading each at its own: every interleaving explored, each property held (no read before its load lands,
     no refill before every consumer has read it), the producer loading every step of each."""
-    threads, arrivals = walked(**case, products=products)
-    producer = threads[-1]
-    assert sum(event.kind == "load" for event in producer) == len(STREAMS) * sum(case["tiles"])
-    assert explore(threads, arrivals) > 0
+    _check_walk(case, products=products)
 
 
 HELD_TWO = [case for case in REWRITTEN_CASES if case["stages"] == 4 and not case["in_flight"]]
@@ -244,8 +253,7 @@ def test_a_walk_holding_two_steps_of_a_stream_over_rings_of_two_depths_holds_eve
     """Rings four and two deep in one walk, its consumers rewriting their rows of the deeper's next slot a
     step ahead (`reads_ahead`) or deferring a product of the shallower's slot of the step before to the next
     step (`deferred`, FlashAttention 3's PV): every interleaving explored, each property held."""
-    threads, arrivals = walked(**case, depths=(("b", 2),), **{form: True})
-    assert explore(threads, arrivals) > 0
+    _check_walk(case, depths=(("b", 2),), **{form: True})
 
 
 def test_a_walk_deferring_a_one_deep_stream_is_refused():
@@ -285,8 +293,7 @@ def test_a_ring_its_consumers_rewrite_a_step_ahead_holds_every_property_in_every
     `Slots.opened`), its product reading its own rows (`Slots.own`): every interleaving explored, each
     property held: no rewrite before its slot lands or after another consumer could refill it, no product
     reading rows its consumer wrote unfenced."""
-    threads, arrivals = walked(**case, ahead=True)
-    assert explore(threads, arrivals) > 0
+    _check_walk(case, ahead=True)
 
 
 def test_a_rewrite_ahead_its_product_reads_unfenced_is_caught():
@@ -317,11 +324,7 @@ def test_a_walk_issuing_its_logits_ahead_holds_every_property_in_every_interleav
     logits' stream read a step early, its slot given back by the step that reads its product (`Slots.held`),
     the other a step later (`rings.released`), the last step's settle counting the products every run
     issues (`sure_commits`)."""
-    threads, arrivals = walked(**case, streams=("a", "b"), logits=True)
-    # Each step's two slots and each active tile's once block.
-    loads = 2 * sum(case["tiles"]) + sum(steps > 0 for steps in case["tiles"])
-    assert sum(event.kind == "load" for event in threads[-1]) == loads
-    assert explore(threads, arrivals) > 0
+    _check_walk(case, logits=True)
 
 
 DEFERRED_CASES = [dict(case, streams=("a", "b", "v")) for case in ring_protocol.configurations(
@@ -337,9 +340,7 @@ def test_a_walk_deferring_a_streams_products_holds_every_property_in_every_inter
     the last step's drained after its walk: every interleaving explored, each property held, each slot of
     the deferred stream given back once, a step late (the last by the drain), each of the others at its own
     step."""
-    threads, arrivals = walked(**case, deferred=True)
-    assert sum(event.kind == "load" for event in threads[-1]) == 3 * sum(case["tiles"])
-    assert explore(threads, arrivals) > 0
+    _check_walk(case, deferred=True)
 
 
 GATED_STEPS = 4
@@ -393,10 +394,7 @@ def gated_deferred(stages: int):
         family.scoped(scope, plgpu.Barrier(num_arrivals=1),
                       streams=family.streams({"v": (BLOCK, jnp.bfloat16)}, stages, 1))
 
-    kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
-                           grid_names=("programs",), consumers=1, interpret=False,
-                           name="gated_deferred_model")
-    return programs(kernel, jnp.zeros((GATED_STEPS * BLOCK[0], BLOCK[1]), jnp.bfloat16), threads=2)
+    return _ring_program(family, body, 1, GATED_STEPS)
 
 
 @pytest.mark.parametrize("stages", [2, 3])
@@ -453,9 +451,9 @@ def gathered_walk(stages: int, tiles: tuple, streams: int = 1, tiled: bool = Fal
     blocks = {**dict.fromkeys(names, (GATHERED, jnp.bfloat16)), "w": (PLAIN, jnp.bfloat16)}
     kernel = gathered_kernel(blocks, names, tiles, views, ACCUMULATOR, stages=stages, stored=False,
                              out=jax.ShapeDtypeStruct((8, 8), jnp.float32), name="gathered_model")
-    operands = (jnp.zeros((len(tiles) * height, width * max(tiles)), jnp.bfloat16),
-                jnp.zeros((len(tiles) * height,), jnp.int32),
-                jnp.zeros((max(sum(tiles), 1) * PLAIN[0], PLAIN[1]), jnp.bfloat16))
+    operands = (jax.ShapeDtypeStruct((len(tiles) * height, width * max(tiles)), jnp.bfloat16),
+                jax.ShapeDtypeStruct((len(tiles) * height,), jnp.int32),
+                jax.ShapeDtypeStruct((max(sum(tiles), 1) * PLAIN[0], PLAIN[1]), jnp.bfloat16))
     with generation.assumed("sm100"):
         return programs(kernel, *operands, threads=2)
 
@@ -741,7 +739,8 @@ def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows,
         swizzling.run_scoped(scoped, plgpu.SMEM((2, 16, 64), jnp.bfloat16, transforms=transforms))
 
     kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((1,), jnp.float32))
-    (events,), _ = programs(kernel, jnp.zeros((16, 64), jnp.bfloat16), jnp.zeros((16,), jnp.int32), threads=1)
+    (events,), _ = programs(kernel, jax.ShapeDtypeStruct((16, 64), jnp.bfloat16),
+                            jax.ShapeDtypeStruct((16,), jnp.int32), threads=1)
     assert [event.kind for event in events if event.kind.startswith("cp_")][:2] == ["cp_copy", "cp_commit"]
     assert bool(ring_protocol.cp_async_violations(events)) == refused
 

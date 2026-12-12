@@ -48,7 +48,7 @@ SLOTS = 128
 
 @dataclasses.dataclass(frozen=True)
 class RouterCase:
-    """A router as the router selector reads it (`ROUTER`): whether no mesh axis splits its logits (`whole`),
+    """A router as the router selector reads it (`ROUTER`): whether each shard sees complete rows (`whole`),
     whether it chooses as a softmax's top-k over its own scores and weighs them as they are or renormalized
     over the chosen (`plain`), its `experts`, its `top_k` and its logits' `dtype`."""
 
@@ -71,7 +71,7 @@ SUPPORTS: tuple[Requirement[RouterCase], ...] = (
                 "no GPU a Mosaic GPU bundle claims (`mainloop.family_of`): off one the kernel interprets, as "
                 "the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
     Requirement('placement', lambda case: case.whole,
-                "a mesh axis splits the router's logits, and the kernel sees whole rows", row='ledger 1306'),
+                "the router needs a complete row of expert scores on each device", row='ledger 1306'),
     Requirement('routing', lambda case: case.plain,
                 "the router chooses or weighs otherwise than a softmax's top-k over its own scores (a "
                 "balancing bias, expert groups, a hash table, routing blocks, a weight floor, replayed "

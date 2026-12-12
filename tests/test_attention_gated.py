@@ -1,6 +1,9 @@
 """Output hooks fused into Mosaic forward's epilogue: chunked vs whole-width gates, nested epilogue register
 liveness, context-keyed caching without tracer leaks, single-trace sharing, and batch-sharded XLA hooks."""
 
+import gc
+import weakref
+
 import jax
 import jax.extend.core
 import jax.numpy as jnp
@@ -8,6 +11,7 @@ import pytest
 from generation_support import INTERPRETS
 from jax.core import Tracer
 from reference_error import assert_as_exact
+from test_attention_mosaic import SEEDS, _drawn
 
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
@@ -21,23 +25,11 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
 
-SEEDS = 8
 UNSPLIT = {"sm90": attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma")}
 
 
 def _gate(out, gate):
     return out * jax.nn.sigmoid(gate)
-
-
-def _wide(queries: int, width: int):
-    def draw(seed):
-        streams = jax.random.split(jax.random.key(seed), 4)
-        shapes = ((1, queries, 2, width), (1, queries, 1, width),
-                  (1, queries, 1, width), (1, queries, 2, width))
-        return tuple(jax.random.normal(stream, shape, jnp.float32).astype(jnp.bfloat16)
-                     for stream, shape in zip(streams, shapes, strict=True))
-
-    return draw
 
 
 @INTERPRETS
@@ -52,26 +44,20 @@ def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted():
     )
     arm_keys = tuple(f"{dev}-{hk}" for dev, hks in device_hooks for hk in hks)
 
-    def hooked(hook: str, gate):
-        if hook == "pointwise":
-            return template.Hooks(output=Hook(_gate, (Side(gate, template.Kind.OUTPUT),)))
-        if hook == "width-reading":
-            return template.Hooks(output=Hook(
-                lambda out, g: out * jax.nn.sigmoid(g) * (out.shape[-1] / width),
-                (Side(gate, template.Kind.OUTPUT),)))
-        if hook == "rows-reading":
-            return template.Hooks(output=Hook(
-                lambda out, g: out * jax.nn.sigmoid(g) * (
-                    out.shape[-1] / width if out.shape[0] >= 64 else 1.0),
-                (Side(gate, template.Kind.OUTPUT),)))
-        if hook == "entrywise-at-its-tile-alone":
-            def tiled(out, g):
-                gated = out * jax.nn.sigmoid(g)
-                return gated.T.reshape(gated.shape) if out.shape[0] == 8 else gated
+    def tiled(out, g):
+        gated = _gate(out, g)
+        return gated.T.reshape(gated.shape) if out.shape[0] == 8 else gated
 
-            return template.Hooks(output=Hook(tiled, (Side(gate, template.Kind.OUTPUT),)))
-        return template.Hooks(output=Hook(lambda out, g: out * jax.nn.sigmoid(g.reshape((-1, width))),
-                                          (Side(gate, template.Kind.OUTPUT),)))
+    hooks_by_name = {
+        "pointwise": _gate,
+        "width-reading": lambda out, g: _gate(out, g) * (out.shape[-1] / width),
+        "rows-reading": lambda o, g: _gate(o, g) * (o.shape[-1] / width if o.shape[0] >= 64 else 1.0),
+        "entrywise-at-its-tile-alone": tiled,
+        "whole-width": lambda out, g: _gate(out, g.reshape((-1, width))),
+    }
+
+    def hooked(hook, gate):
+        return template.Hooks(output=Hook(hooks_by_name[hook], (Side(gate, template.Kind.OUTPUT),)))
 
     def ours(query, key, value, gate):
         found = {}
@@ -85,10 +71,10 @@ def test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted():
         return found
 
     def reference(query, key, value, gate):
-        gated_ref = template.Hooks(output=Hook(_gate, (Side(gate, template.Kind.OUTPUT),)))
+        gated_ref = hooked("pointwise", gate)
         return dict.fromkeys(arm_keys, template.reference(query, key, value, spans, gated_ref))
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), _wide(queries, width),
+    assert_as_exact(jax.jit(ours), jax.jit(reference), _drawn((1, queries, 2, 1), jnp.bfloat16, width),
                     "mosaic forward bf16 gates 256 wide on sm90 and sm80", seeds=SEEDS)
 
 
@@ -105,9 +91,10 @@ def test_epilogue_register_liveness():
     rows, width = cfg.block_q, 256
     carried = [(rows, width, jnp.float32)]
 
-    def price(hook):
+    def price(hook, kinds=(), dtypes=()):
         plan = attention_mosaic_program.forward_block_plan(
-            width, None, jnp.bfloat16, has_output_mod=True, training=False, output=(hook, (), ()), rows=rows)
+            width, None, jnp.bfloat16, has_output_mod=True, training=False,
+            output=(hook, kinds, dtypes), rows=rows)
         return registers._epilogue_registers(family, carried, rows, width, jnp.bfloat16,
                                              residuals=False, plan=plan), plan
 
@@ -140,17 +127,47 @@ def test_epilogue_register_liveness():
         return jax.lax.cond(choose > 0, lambda y: (jnp.sin(y), branched(y)),
                             lambda y: (jnp.cos(y), y), x)[0]
 
-    plan_f = attention_mosaic_program.forward_block_plan(
-        width, None, jnp.bfloat16, has_output_mod=True, training=False,
-        output=(first_branch, (template.Kind.HEAD,), ("float32",)), rows=rows)
-    assert registers._epilogue_registers(family, carried, rows, width, jnp.bfloat16,
-                                         residuals=False, plan=plan_f) == serial
+    assert price(first_branch, (template.Kind.HEAD,), ("float32",))[0] == serial
 
     def prologue(q, positions):
         return siblings(q.astype(jnp.bfloat16)) + positions.astype(jnp.float32)
 
-    assert registers.prologue_registers(family, rows, width, jnp.float32, prologue, (), (), ()) == (
-        resources.live_registers(family, [], [(rows, width, jnp.bfloat16)] * 5 + [(rows, 1, jnp.float32)]))
+    expected = resources.live_registers(family, [], [(rows, width, jnp.bfloat16)] * 5
+                                        + [(rows, 1, jnp.float32)])
+    for hook in (prologue, jax.jit(prologue)):
+        assert registers.prologue_registers(family, rows, width, jnp.float32, hook, (), (), ()) == expected
+
+    traces = []
+
+    class Counted(template.Capped):
+        def __call__(self, *args):
+            traces.append(args[0].shape)
+            return super().__call__(*args)
+
+    for _ in range(2):
+        capped = tuning.prepared_as(Counted(4.0))
+        attention_mosaic_program.score_places(template.Hooks(score=Hook(capped)))
+    assert len(traces) == 1
+
+    @tuning.one_call
+    def captured():
+        bias = jnp.asarray(0.125, jnp.float32)
+        def score(s, q, k):
+            traces.append(s.shape)
+            return s + bias
+
+        hooks = template.Hooks(score=Hook(score))
+        for probe in (attention_mosaic_program.hook_reduces, attention_mosaic_program.varying_slopes,
+                      attention_mosaic_program.transposable, attention_mosaic_program.score_places):
+            probe(hooks)
+            count = len(traces)
+            probe(hooks)
+            assert len(traces) == count
+        return weakref.ref(bias)
+
+    ref = captured()
+    gc.collect()
+    assert ref() is None
 
 
 def test_epilogue_caching_and_sharded_xla_hook():
@@ -169,28 +186,26 @@ def test_epilogue_caching_and_sharded_xla_hook():
     def num_scaled(out):
         return out * (2.0 if generation.numerics().forms == "accurate" else 3.0)
 
+    def positioned(s, q, k):
+        return s + (q if generation.numerics().forms == "accurate" else k)
+
+    hooks = template.Hooks(score=Hook(positioned))
     default = attention_mosaic_program.entrywise_hook(num_scaled, (), (), tile)
+    assert attention_mosaic_program.score_places(hooks) == (False, True)
     with run_precision(ACCURATE):
         accurate = attention_mosaic_program.entrywise_hook(num_scaled, (), (), tile)
+        assert attention_mosaic_program.score_places(hooks) == (True, False)
     assert float(jax.extend.core.jaxpr_as_fun(default)(ones)[0][0, 0]) == 3.0
     assert float(jax.extend.core.jaxpr_as_fun(accurate)(ones)[0][0, 0]) == 2.0
 
-    for kind in ("default", "attr"):
-        @jax.jit
-        def traced(bias, kind=kind):
-            if kind == "default":
-                def gate(out, *, bias=bias):
-                    return out + bias
-            else:
-                holder = _Box(bias)
-
-                def gate(out, *, box=holder):
-                    return out + box.bias
-
+    @jax.jit
+    def traced(bias):
+        holder = _Box(bias)
+        for gate in (lambda out, *, b=bias: out + b, lambda out, *, box=holder: out + box.bias):
             attention_mosaic_program.entrywise_hook(gate, (), (), tile)
-            return bias
+        return bias
 
-        traced(jnp.float32(1.0))
+    traced(jnp.float32(1.0))
     for held in attention_mosaic_program._ENTRYWISE.values():
         prog = held[0]
         assert not any(isinstance(c, Tracer) for c in (() if prog is None else prog.consts))
@@ -200,20 +215,30 @@ def test_epilogue_caching_and_sharded_xla_hook():
         return lambda out, gate: _gate(out, gate) - jnp.mean(out, axis=axis, keepdims=True)
 
     spans_64 = template.spans(128, 128, 1, causal=True)
-    seen_tiles = []
+    seen_tiles, queries = [], []
+
+    @jax.jit
+    def independent(q, positions):
+        return -q, positions + 1
+
+    def query(q, positions):
+        queries.append(q.shape)
+        return independent(q, positions)[0]
 
     def counted(out, gate):
         seen_tiles.append(out.shape)
         return make_centred()(out, gate)
 
     def run_counted(q, k, v, g):
-        hooks = template.Hooks(output=Hook(counted, (Side(g, template.Kind.OUTPUT),)))
+        hooks = template.Hooks(query=Hook(query), output=Hook(counted, (Side(g, template.Kind.OUTPUT),)))
         with (generation.assumed("sm90", interpreted=True),
               tuning.pinned({attention_mosaic.MosaicForward: cfg})):
             return attention_mosaic.forward(q, k, v, spans_64, hooks, interpret=True)
 
-    jax.jit(run_counted).trace(*_wide(128, 64)(0))
-    assert seen_tiles.count((64, 64)) == 1, seen_tiles
+    jax.jit(run_counted).trace(*_drawn((1, 128, 2, 1), jnp.bfloat16, 64)(0))
+    assert seen_tiles.count((64, 64)) == queries.count((64, 64)) == 1, (seen_tiles, queries)
+    _, read = registers.staged_prologue_for(64, 64, jnp.bfloat16, query, (), (), ())
+    assert read == (True, False)
     hook = make_centred()
     apart = [attention_mosaic_program.output_program(hook, (template.Kind.OUTPUT,), ("bfloat16",), (64, 64))
              for _ in range(2)]
@@ -223,9 +248,7 @@ def test_epilogue_caching_and_sharded_xla_hook():
     def xla_gated(out, gate):
         return template.output_hooked_rows(out, _gate, (Side(gate, template.Kind.OUTPUT),))
 
-    def xla_step(out, gate):
-        return jax.grad(lambda o, g: xla_gated(o, g).sum(), argnums=(0, 1))(out, gate)
-
+    xla_step = jax.grad(lambda out, gate: xla_gated(out, gate).sum(), argnums=(0, 1))
     shape = (2, 64, 4, 32)
     mesh = _device("sm90", (("data", 2),))
     placed = [jax.ShapeDtypeStruct(

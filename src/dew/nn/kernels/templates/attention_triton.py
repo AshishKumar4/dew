@@ -133,22 +133,6 @@ def refused(spans: KeySpans, hooks: Hooks | None = None) -> Refusal | None:
     return None
 
 
-def unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-             *, scale: float | None = None, natural: bool = NATURAL, residuals: bool | Kept = False,
-             certified: bool = False, out_dtype=None) -> Refusal | None:
-    """Refusal reason if no forward config fits (and certifies when `certified=True`), else None."""
-    op, args, _ = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
-                                out_dtype=out_dtype)
-    # Certify the scaled op before the common op so tracing the common op never raises Exhausted first.
-    ops = sorted(op.launched_ops(value.dtype), key=lambda each: not each.scaled)
-    for each in ops if certified else (op,):
-        refused = _holding(each, each.bind(*args, residuals=_kept(residuals), interpret=False), "forward",
-                           certified=certified)
-        if refused is not None:
-            return refused
-    return None
-
-
 def _holding(op: Template, ba: tokamax.BoundArguments, launch: str, *, certified: bool) -> Refusal | None:
     """Check target eligibility, resource fit, and optional ptxas certification for `op`."""
     target = generation.gpu_target()
@@ -591,17 +575,37 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     """Run forward attention on the Pallas-Triton mainloop (`TritonForward`)."""
     if reason := refused(spans, hooks):
         raise NotImplementedError(reason)
+    _, run = bind_forward(query, key, value, spans, hooks, scale=scale, natural=natural,
+                          out_dtype=out_dtype, residuals=_kept(residuals), interpret=interpret)
+    return run()
+
+
+def bind_forward(query, key, value, spans, hooks, *, scale, natural, out_dtype, residuals: Kept,
+                 interpret: bool = False):
+    """Bind the ordinary walk once for both admission and execution."""
     query, key, hooks = prologues_taken(query, key, hooks)
     op, args, queries = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
-                                      out_dtype=out_dtype)
-    kept = _kept(residuals)
-    out = op(*args, residuals=kept, interpret=interpret)
-    return program.unpad_forward(out, kept, queries, value.shape[-1])
+                                     out_dtype=out_dtype)
+    bound = op.bind(*args, residuals=residuals, interpret=interpret)
+
+    def unfitted(*, certified: bool):
+        # A rare scaled walk must certify before tracing the common op.
+        if certified:
+            for rare in op.launched_ops(value.dtype)[1:]:
+                ba = rare.bind(*args, residuals=residuals, interpret=interpret)
+                if reason := _holding(rare, ba, "forward", certified=True):
+                    return reason
+        return _holding(op, bound, "forward", certified=certified)
+
+    def run():
+        return program.unpad_forward(op.run_bound(bound), residuals, queries, value.shape[-1])
+
+    return unfitted, run
 
 
 def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
                   *, scale: float | None, natural: bool, out_dtype=None) -> tuple[TritonForward, tuple, int]:
-    """Build `(TritonForward, padded_args, queries)` for `forward` and `unfitted`."""
+    """Build `(TritonForward, padded_args, queries)` for `bind_forward`."""
     hooks = Hooks() if hooks is None else hooks
     call = padded_call(query, key, value, spans, hooks, BLOCK)
     m0, total0, acc0 = program.padded_initial(call, hooks.initial) or (None, None, None)

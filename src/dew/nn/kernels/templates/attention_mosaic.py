@@ -1760,6 +1760,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return tuple(rung for rung in smaller
                      if self.takes(ba, rung, target) and regime_of(rung) == regime)
 
+    @tuning.one_call
     def _offered(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
         """The legal deepened backward schedules `derived` chooses among for `ba` on `target`, cached across
         `_has_config`, `derived_category`, and `derived`."""
@@ -2177,6 +2178,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=True, family=family)
 
 
+@tuning.one_call
 def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
              dout: jax.Array, *,
              residuals: tuple[jax.Array, jax.Array, jax.Array, Split] | OutputResiduals,

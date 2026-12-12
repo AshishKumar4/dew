@@ -81,11 +81,15 @@ def native_release_run(tmp_path_factory):
 
 @pytest.mark.shared_setup("native_release_run")
 def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_its_native_release(
-        native_release_run, monkeypatch):
+        native_release_run, monkeypatch, tmp_path):
     """Such a run exports as its native release, which a run naming it (`--pretrained <run>`) starts from
     as from the run's own task: its head and backbone the first run's final ones; loaded without its
     weights, it holds their shapes, its projections packed as its weights are (row 4776: the release's
     record states no dtypes a family's load reads, and the start raised KeyError)."""
+    import uuid
+
+    from dew._cli.main import main
+    from dew.data.storage import Store
     from dew.decision import Choice, Decide
     from dew.decision.formats import format_unstated
     from dew.inference.tasks import saved_model
@@ -110,6 +114,15 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
     answer = Decide.from_run(str(root / "runs" / "second"))("charged twice", {"team": team})["team"]
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
 
+    # A remote destination has no atomic publish. Refusal must leave both stores empty.
+    monkeypatch.chdir(tmp_path)
+    remote = f"memory://export-{uuid.uuid4().hex}"
+    with pytest.raises(ValueError):
+        main(["export", str(source), remote])
+    fs, path = Store(remote).resolve()
+    assert not fs.exists(path) and not list(tmp_path.iterdir())
+    assert main(["export", str(source), str(tmp_path / "local")]) == 0
+    assert (tmp_path / "local").is_dir()
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.shared_setup("saved_decision_run")
@@ -1108,47 +1121,15 @@ def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkey
         np.testing.assert_array_equal(np.asarray(params[path]), np.asarray(leaf), err_msg="/".join(path))
 
 
-@pytest.mark.shared_setup("native_release_run")
-def test_a_run_exported_to_a_store_is_refused_before_anything_is_written(native_release_run, tmp_path,
-                                                                        monkeypatch):
-    """`dew export <run> <store URI>` is refused before anything is written, the store and this host's disk
-    alike, as a store has no rename to publish a release whole; a local destination exports (row 14124:
-    `gs://bucket/x` taken as a path was written under `gs:/bucket/x` on the local disk, the export reported
-    as published in the store)."""
-    import uuid
-
-    from dew._cli.main import main
-    from dew.data.storage import Store
-
-    root, _, source, _ = native_release_run
-    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-    monkeypatch.chdir(tmp_path)
-    remote = f"memory://export-{uuid.uuid4().hex}"
-    with pytest.raises(ValueError):
-        main(["export", str(source), remote])
-    fs, path = Store(remote).resolve()
-    assert not fs.exists(path) and not list(tmp_path.iterdir())
-    assert main(["export", str(source), str(tmp_path / "local")]) == 0
-    assert (tmp_path / "local").is_dir()
-
-
-@pytest.mark.parametrize("record", [
-    {"run": "/runs/first", "step": "latest", "ema": None},
-    {"run": "/runs/first", "step": True, "ema": None},
-    {"run": "/runs/first", "step": 3, "ema": "false"},
-    {"run": "/runs/first", "step": 3},
-    {"run": "/runs/first", "step": None, "ema": None},
-    {"run": "/runs/first", "step": [3], "ema": None},
-    {"run": "/runs/first", "step": {"function": "dew.registry:to_record"}, "ema": None},
-])
-def test_a_release_record_of_another_shape_is_refused(record):
-    """A cache release's record of the saved run it holds (`Held`) is a run's directory, a step (never a
-    moving selection) and an EMA choice (a boolean or none): any other is refused, as a record its own
-    write never makes; one of its shape reads back as written."""
+def test_a_release_record_of_another_shape_is_refused():
     from dew.interop.saved_sources import Held
 
-    with pytest.raises(ValueError):
-        Held.read(record)
     held = Held("/runs/first", 3, None)
-    assert held.record() == {"run": "/runs/first", "step": 3, "ema": None}
-    assert Held.read(held.record()) == held
+    record = {"run": "/runs/first", "step": 3, "ema": None}
+    assert held.record() == record and Held.read(record) == held
+    for invalid in ("latest", True, None, [3], {"function": "dew.registry:to_record"}):
+        with pytest.raises(ValueError):
+            Held.read({**record, "step": invalid})
+    for invalid_record in ({**record, "ema": "false"}, {"run": "/runs/first", "step": 3}):
+        with pytest.raises(ValueError):
+            Held.read(invalid_record)

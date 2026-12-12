@@ -136,6 +136,14 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
     return columns(matrix), {"weight_scale": jax.lax.stop_gradient(bits.nvfp4_tensor_scale(largest))}
 
 
+def _recipe_axis(rows: jax.Array):
+    """A recipe follows its matrix's Explicit row partition or the automatic batch split."""
+    if (placed := explicit_spec(rows)) is not None:
+        return placed.spec[0]
+    split = rows_split(rows)
+    return None if split is None else split[0]
+
+
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
                       out_dtype, bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
                       weight_scale: jax.Array | None = None) -> jax.Array | None:
@@ -165,12 +173,7 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
                          "it does (`LowPrecision.tensor_scaling`)")
     taken = RECIPES[recipe.recipe]
     edge = SCALE_DEPTH
-    # Rows an Explicit axis splits, or the mesh's automatic axes alone (a data-parallel run's, row 6719):
-    # each device's rows its own projection; a launch reads its operands whole.
-    if (placed := explicit_spec(rows)) is not None and placed.spec[0] is not None:
-        along = placed.spec[0]
-    else:
-        along = None if (split := rows_split(rows)) is None else split[0]
+    along = _recipe_axis(rows)
     if weight_scale is not None and recipe.recipe != "nvfp4":
         raise ValueError("a weight tensor scale is NVFP4's, and only its recipe takes one (`kept_columns`)")
     if along is not None:
@@ -250,10 +253,7 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     chained = recipe.recipe
     if chained not in _CHAINS or (chained == "nvfp4" and tensor_scales is None):
         return None
-    if (placed := explicit_spec(rows)) is not None and placed.spec[0] is not None:
-        along = placed.spec[0]
-    else:
-        along = None if (split := rows_split(rows)) is None else split[0]
+    along = _recipe_axis(rows)
     if along is not None:
         def each(rows, up, down, gate, *scales):
             out = recipe_chain(rows, up, down, activation, out_dtype=out_dtype, gate=gate,
@@ -680,14 +680,25 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     d_x = nvfp4_block_product(pulled, NvFp4Block.quantized(as_groups(w), w_scale), group_blocks,
                               out_dtype=x.dtype, interpret_on_cpu=interpret)
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-    # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale,
-    # the tensor scales applied: a 128-row group's blocks hold whole 16s.
-    rows = NvFp4Block.quantized(x, x_scale, transpose=True)
-    cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
-    # An FP4 backward's exact fp32 products: the decoded codes times their scales, held whole.
-    d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
-                 (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes, out_dtype=w.dtype,
-                 precision=EXACT_FLOAT32, interpret_on_cpu=interpret)
+    # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale: a
+    # 128-row group's blocks hold whole 16s.
+    if group_blocks.shape == (1,) and x.shape[1] % SCALE_DEPTH == 0:
+        # One group: the recipe's own NVFP4 product over the tokens, its tensor scales applied once after
+        # the sums as the forward's and the input gradient's are; the cotangent's rows past the group zeroed
+        # (whole scale blocks under its given tensor scale), the group's codes and scales the grouped path's.
+        routed = jnp.arange(cotangent.shape[0], dtype=sizes.dtype) < sizes[0]
+        kept = jnp.where(routed[:, None], cotangent, 0)
+        tokens = NvFp4Block.quantized(kept[None], pulled.scale, transpose=True)
+        d_w = nvfp4_block_product(NvFp4Block.quantized(x, x_scale, transpose=True), tokens,
+                                  jnp.asarray([x.shape[1] // SCALE_DEPTH], jnp.int32), out_dtype=w.dtype,
+                                  interpret_on_cpu=interpret)[None]
+    else:
+        rows = NvFp4Block.quantized(x, x_scale, transpose=True)
+        cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
+        # Each group's exact fp32 products: the decoded codes times their tensor scales, held whole.
+        d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
+                     (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes,
+                     out_dtype=w.dtype, precision=EXACT_FLOAT32, interpret_on_cpu=interpret)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
@@ -959,22 +970,26 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
 
 
 def rows_split(lhs: jax.Array) -> jax.sharding.PartitionSpec | None:
-    """How the context's mesh splits a projection's rows (`lhs`'s every axis but its last, an activation's
-    batch and length, `RESIDUAL`), where its automatic axes (`automatic_axes`) split those rows alone, each
-    axis a row axis's, the contracted axis whole; None where no automatic axis splits the call or one
-    splits more than its rows (a tensor axis's split of the depth or the outputs, which the partitioner
-    owns), or where an Explicit axis splits any operand (its placement the operands' types carry, which the
-    product's own sharding rules read: no rule table infers one here)."""
+    """A projection or router can run locally when every active mesh axis splits complete rows.
+
+    Use the actual Explicit partitions for a gathered region. On Auto axes use the logical
+    batch and sequence layout. A split feature axis or a partial sum needs its own arithmetic.
+    """
     mesh = jax.sharding.get_abstract_mesh()
-    if any(mesh.shape[name] > 1 for name in mesh.explicit_axes):
+    active = set(automatic_axes())
+    if not active or lhs.ndim < 2:
         return None
-    automatic = set(automatic_axes())
-    if not automatic or lhs.ndim < 2:
-        return None
+    if active.intersection(mesh.explicit_axes):
+        placed = explicit_placement(jax.typeof(lhs))
+        if placed is None or active.intersection(mesh.auto_axes):
+            return None
+        spec = placed.spec
+        if spec.reduced or spec.unreduced or (len(spec) == lhs.ndim and spec[-1] is not None):
+            return None
+        return spec if active == set(stacked_axes(mesh, spec_axes(spec))) else None
     lead = min(lhs.ndim - 1, 2)
     rows = logical_spec(RESIDUAL[:lead], lhs.shape[:lead])
-    named = spec_axes(rows)
-    return jax.sharding.PartitionSpec(*rows) if named == automatic else None
+    return jax.sharding.PartitionSpec(*rows) if spec_axes(rows) == active else None
 
 
 def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple, out_dtype,
@@ -1030,19 +1045,10 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     matrix whole and reduced. Carry that type into the map so its transpose leaves
     the device's partial gradient unreduced until the loop's one reduce-scatter."""
     layout = placed_layout()
-    if layout is None:
+    if layout is None or (split := rows_split(lhs)) is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
-    if explicit := stacked_axes(mesh, mesh.explicit_axes):
-        axes = frozenset(explicit)
-        placed = explicit_placement(jax.typeof(lhs))
-        if placed is None or lhs.ndim < 2 or stacked_axes(mesh, mesh.auto_axes):
-            return None
-        split = placed.spec
-        partitions = split.partitions
-        if (split.reduced or split.unreduced or stacked_axes(mesh, spec_axes(split)) != explicit
-                or (len(partitions) == lhs.ndim and partitions[-1] is not None)):
-            return None
+    if axes := frozenset(stacked_axes(mesh, mesh.explicit_axes)):
         gathered = {}
         for index, matrix in enumerate(matrices, start=1):
             weight = explicit_placement(jax.typeof(matrix))
@@ -1051,9 +1057,6 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
                 return None
             gathered[index] = weight.spec
     else:
-        split = rows_split(lhs)
-        if split is None:
-            return None
         # Read the stored path, or a scanned layer can reshard its full bank every iteration.
         gathered = {index: layout.leaf_spec(mesh, stored_path(path), each)
                     for index, (path, each) in enumerate(zip(paths, matrices, strict=True), start=1)}

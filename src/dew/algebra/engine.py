@@ -59,7 +59,8 @@ class AlgebraReport:
     """What one region's rewrite did: the equations it read, the sets admitted and the matches each fired,
     its limits, its iterations and nodes, whether a limit stopped it, the region's price before and after in
     seconds (`cost.model`; None for a region no rule may fire in, `rules.reorderable`, whose terms are never
-    built and so never priced, and a scan's own derivations price no form before theirs, `reported`), the
+    built and so never priced; a derivation's before, a template's or a scan's, `reported`, whose forms no
+    comparison with the declaration chooses, so its price as declared is never extracted), the
     seconds this program's rewrite of it took, the roots whose cheaper form the program took (`spliced`,
     `program._splices`: a picked form that does not land, a value another window's form made or a form of
     another type, is none), and whether an earlier window of its structure derived its forms (`reused`,
@@ -424,10 +425,11 @@ def run_within(graph: EGraph, ruleset, limits: tuple[int, int], name: str) -> Sa
 
 def reported(graph: EGraph, sized: int, saturated: Saturated, began: float,
              after: float | None = None, *, nodes: int | None = None) -> AlgebraReport:
-    """A derivation's own saturation (`run_within`: a scan's token programs', its chunk's) as the report a
-    region's rewrite makes, recorded as one (`records.record_rewrite`): its size as
-    registered, its limits, its iterations and rows (`nodes`, where facts added after it are not its own;
-    `graph`'s now else), whether a limit stopped it, and its form's price."""
+    """A derivation's own saturation (a template's forms', `derive._derived_on`; `run_within`: a scan's token
+    programs', its chunk's) as the report a region's rewrite makes, recorded as one
+    (`records.record_rewrite`): its size as registered, its limits, its iterations and rows (`nodes`, where
+    facts added after it are not its own; `graph`'s now else), whether a limit stopped it, and its form's
+    price."""
     return AlgebraReport(sized, tuple(saturated.fired), saturated.fired, saturated.limits,
                          saturated.iterations, node_count(graph) if nodes is None else nodes,
                          saturated.limited, None, after, time.perf_counter() - began)

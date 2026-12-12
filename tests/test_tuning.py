@@ -53,11 +53,16 @@ def step():
     return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4)))
 
 
+def _shapes(rows: int, width: int = 64, hidden: int = 96):
+    return tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
+        (rows, width), (rows, width), (width,), (rows, hidden), (rows, hidden)))
+
+
 def operands(rows: int, width: int = 64, hidden: int = 96):
+    """The worker builds a closed program. Only it needs values for the operands."""
     keys = jax.random.split(jax.random.key(0), 5)
-    return (jax.random.normal(keys[0], (rows, width)), jax.random.normal(keys[1], (rows, width)),
-            jax.random.normal(keys[2], (width,)), jax.random.normal(keys[3], (rows, hidden)),
-            jax.random.normal(keys[4], (rows, hidden)))
+    return tuple(jax.random.normal(key, arg.shape) for key, arg in
+                 zip(keys, _shapes(rows, width, hidden), strict=True))
 
 
 def launches(function, *args) -> dict[str, tuple[tuple[int, ...], int]]:
@@ -109,15 +114,15 @@ def with_foreign(text: str) -> str:
 
 READ = """
 import json, sys
-from test_tuning import launches, operands, step, stored_here
+from test_tuning import launches, _shapes, step, stored_here
 from dew.nn.kernels import tuning
 # The picks argv[1] holds stored first, where given, and the path they are stored at.
 path = stored_here(sys.argv[1]) if len(sys.argv) > 1 else None
 with tuning.reading():
-    found = {rows: launches(step(), *operands(rows)) for rows in (13, 15, 40)}
+    found = {rows: launches(step(), *_shapes(rows)) for rows in (13, 15, 40)}
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
     with tuning.seen() as traced:
-        step().lower(*operands(15))
+        step().lower(*_shapes(15))
     settled = tuning._settle(traced, measurer=None) == 0
 print(json.dumps([found, settled, path]))
 """
@@ -130,7 +135,7 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     (`tuning.reading`) its device's stored picks for every token count in the bucket, a bucket nothing
     stores its heuristic, beside another checkout's kernel. Nothing measures on a CPU or beside other work;
     under deterministic ops a process reads none and launches its heuristics."""
-    found, thirteen = recorded(step(), *operands(15)), recorded(step(), *operands(13))
+    found, thirteen = recorded(step(), *_shapes(15)), recorded(step(), *_shapes(13))
     ops = {type(ba.op): ba for ba in found}
     assert set(ops) == {norm_swiglu.RmsForward, norm_swiglu.RmsBackward, norm_swiglu.SwigluForward,
                         norm_swiglu.SwigluBackward}
@@ -151,17 +156,17 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert keys[norm_swiglu.SwigluBackward]["gate"].shape == (16, 96)
     assert keys == {type(ba.op): dict(ba.autotuning_cache_key) for ba in thirteen}
 
-    usual = launches(step(), *operands(15))
+    usual = launches(step(), *_shapes(15))
     # A pinned config of the launch's type wins; one of another type raises.
     with tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 1),
                         norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, 256, 2),
                         norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)}):
-        pinned = launches(step(), *operands(15))
+        pinned = launches(step(), *_shapes(15))
     assert pinned["rms_norm_forward"] == ((15,), 1) and pinned["rms_norm_backward"] == ((15,), 2)
     assert pinned["swiglu_forward"] == ((1, 1), 8) and pinned["swiglu_backward"] == usual["swiglu_backward"]
     with (tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.BlockConfig(1024, 4)}),
           pytest.raises(tuning.Unpinnable) as refused):
-        launches(step(), *operands(15))
+        launches(step(), *_shapes(15))
     assert (refused.value.kernel, refused.value.config) == ("RmsForward", norm_swiglu.BlockConfig(1024, 4))
     # A launch made under a pin it cannot take (`tuning.pinned_where_taken`: a scaled attention forward
     # beside its common one) takes its own config, every other kind's pin kept; one it can take, the pin.
@@ -171,7 +176,7 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
         with (tuning.pinned({norm_swiglu.RmsForward: pin,
                              norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)}),
               tuning.pinned_where_taken(rms.op, rms)):
-            taken = launches(step(), *operands(15))
+            taken = launches(step(), *_shapes(15))
         assert taken["rms_norm_forward"] == rows and taken["swiglu_forward"] == ((1, 1), 8)
     # The op's own config (a measured candidate's) likewise: kept where it can take it, else its own.
     for own, kept in ((norm_swiglu.BlockConfig(1024, 4), None), (norm_swiglu.RowsConfig(1, 1),
@@ -189,14 +194,14 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
                                    metadata={})
     # A plain norm's pick beside them: a launch with no branch, which the seam's nearest search passes over.
-    [alone] = recorded(plain, operands(15)[0], operands(15)[2])
+    [alone] = recorded(plain, _shapes(15)[0], _shapes(15)[2])
     picks = tuning.dumps_picks(jax.devices()[0].device_kind, (
         *((ba, tuning.Timings({picked[type(ba.op)]: timing})) for ba in found),
         (alone, tuning.Timings({norm_swiglu.RowsConfig(16, 8): timing}))))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
     stored, tuned, path = fresh(READ, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
     assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
-    heuristics = {str(rows): launches(step(), *operands(rows)) for rows in (13, 15, 40)}
+    heuristics = {str(rows): launches(step(), *_shapes(rows)) for rows in (13, 15, 40)}
     heuristics = json.loads(json.dumps(heuristics))
     for rows in ("13", "15"):
         assert stored[rows]["rms_norm_forward"] == [[-(-int(rows) // 8)], 4]
@@ -211,41 +216,26 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert repeatable != stored
 
 
-DISTINCT = """
-import json
-import jax
-from test_tuning import loss, operands, step
-from dew.nn.kernels import generation, tuning
+def test_a_step_settles_each_distinct_launch_once():
+    """A second layer with the same signatures must add calls without adding tuning work."""
+    def layers(x, branch, scale, gate, up):
+        return loss(x, branch, scale, gate, up) + loss(2 * x, branch, scale, gate, up)
 
+    def observed(function):
+        with generation.assumed("sm80"), tuning.seen() as calls:
+            jax.make_jaxpr(jax.grad(function, argnums=(0, 1, 2, 3, 4)))(*_shapes(15))
+        return calls
 
-def layers(x, branch, scale, gate, up):
-    return loss(x, branch, scale, gate, up) + loss(2 * x, branch, scale, gate, up)
+    def signatures(calls):
+        return [(type(call.op), call.keyed.autotuning_cache_key) for call in calls]
 
-
-def described(trace):
-    # The distinct launches the traced program makes, as the pool decides them (`tuning._distinct`).
-    with tuning.seen() as found:
-        trace()
-    return sorted([type(observed.op).__name__, repr(sorted(observed.keyed.autotuning_cache_key.items()))]
-                  for observed in tuning._distinct(found))
-
-
-with generation.assumed("sm80"):
-    two = described(lambda: jax.make_jaxpr(jax.grad(layers, argnums=(0, 1, 2, 3, 4)))(*operands(15)))
-    one = described(lambda: jax.make_jaxpr(step())(*operands(15)))
-    with tuning.seen() as traced:
-        jax.make_jaxpr(step())(*operands(15))
-    distinct = sorted({(type(observed.op).__name__, repr(sorted(observed.keyed.autotuning_cache_key.items())))
-                       for observed in traced})
-print(json.dumps([two, one, [list(launch) for launch in distinct]]))
-"""
-
-
-def test_a_step_settles_each_distinct_launch_once(tmp_path):
-    """Two layers of one shape launch the same kernels at the same keys, so the pool decides and measures each
-    distinct launch once, not once a layer."""
-    two, one, distinct = fresh(DISTINCT, cache_dir=tmp_path / "cache", flags=keeping_picks())
-    assert one == distinct and two == one
+    one, two = observed(loss), observed(layers)
+    expected = signatures(one)
+    assert expected and len(set(expected)) == len(expected)
+    assert len(two) > len(one)
+    for calls in (one, two):
+        choices = signatures(tuning._distinct(calls))
+        assert len(choices) == len(expected) and set(choices) == set(expected)
 
 
 @pytest.mark.parametrize("capacity", [1, 2])
@@ -422,9 +412,9 @@ class _Facted(norm_swiglu.RmsForward):
 def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.Observed]:
     """One call of `_Facted` at each of `placements`, of a step of `rows` rows (its key's 16 of 13 to 16):
     its keyed arguments its key's, its own the call's."""
-    [norm] = [ba for ba in recorded(step(), *operands(16)) if type(ba.op) is norm_swiglu.RmsForward]
+    [norm] = [ba for ba in recorded(step(), *_shapes(16)) if type(ba.op) is norm_swiglu.RmsForward]
     with tuning.seen() as traced:
-        jax.make_jaxpr(step())(*operands(rows))
+        jax.make_jaxpr(step())(*_shapes(rows))
     [own] = [observed.arguments for observed in traced if type(observed.op) is norm_swiglu.RmsForward]
     fields = {field.name: getattr(norm.op, field.name) for field in dataclasses.fields(norm.op) if field.init}
     op = _Facted(**fields)

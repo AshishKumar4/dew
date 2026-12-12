@@ -31,7 +31,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     dq_shared,
     finishes_whole,
     forward_block_plan,
-    held_hook_program,
+    held_hook,
     powered_in_kernel,
     query_swizzle,
     scopes_products,
@@ -199,9 +199,12 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                               alone=parts == weight_parts == 1 and not (scaled or scaled_products)),
             narrow=tiles.narrow, lhs_swizzle=query_swizzle(family))
         carried = [] if kept else [sums]
-        if scoped and not residuals:
-            # The register-carried walk converts a chunk of its TMEM logits beside the sums.
-            # The natural exponential keeps its split operands live through the product residual.
+        # A raw fp32 store uses the accumulator layout directly. Its TMEM
+        # conversion is already in _scoped_phases. Narrowing or applying an
+        # output hook can keep an additional column chunk live beside the sums.
+        raw = (block_plan is not None and not block_plan.output_hook and not masked and not scaled
+               and block_plan.out_dtype is not None and jnp.dtype(block_plan.out_dtype) == jnp.float32)
+        if scoped and not residuals and not raw:
             chunk = (block_q, min(block_k, READ_BACK_COLUMNS), jnp.float32)
             phases.append([logits, logits, weights, chunk])
             if natural:
@@ -216,7 +219,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         epilogue = _epilogue_registers(family, carried, block_q, value_width, dtype, residuals=residuals,
                                        plan=block_plan, masked=masked)
         held_regs = (_held_registers(family, block_q, params, residuals=residuals,
-                                     natural=natural and (residuals or not scoped))
+                                     natural=natural and (residuals or not scoped or raw))
                      + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
                      + _runs_bounds(family, block_q, runs))
         walked = max(max(resources.live_registers(family, carried, *phases, *products), scored) + held_regs,
@@ -415,7 +418,7 @@ _STAGED_PROLOGUES_HELD = 64
 def staged_prologue_for(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
                         dtypes: tuple[str, ...], widths: tuple[int, ...], *, rewrite_trig: bool = False):
     """Cached `staged_prologue` shared across register pricing, column legality, `approximate`, and
-    `_prologued` emission (`held_hook_program`, never retaining captured arrays or tracers)."""
+    `_prologued` emission (`held_hook`, never retaining captured arrays or tracers)."""
     out_widths = prologue_out_widths(kinds, widths)
     dtype_name = jnp.dtype(dtype).name
 
@@ -426,7 +429,7 @@ def staged_prologue_for(block_q: int, width: int, dtype, hook: Callable, kinds: 
             for kind, kept, cols in zip(kinds, dtypes, out_widths, strict=True)]
         return staged_prologue(hook, tile, params, rewrite_trig=rewrite_trig)
 
-    return held_hook_program(
+    return held_hook(
         hook, ("staged_prologue", block_q, width, dtype_name, kinds, dtypes, out_widths, rewrite_trig),
         make, store=_STAGED_PROLOGUES, cap=_STAGED_PROLOGUES_HELD, extract=lambda staged: staged[0])
 
