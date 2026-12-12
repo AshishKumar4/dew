@@ -521,15 +521,30 @@ def _geometric(ratios: np.ndarray, tails: tuple[float, float],
     """The geometric mean of log ratios `ratios` (one a draw) and its bootstrap interval over the draws, its
     lower and upper `tails` left out, by `resamples` resamples (LOOK_RESAMPLES for a look's share of the
     budget), drawn LOOK_CHUNK at a time."""
-    if not len(ratios):
-        return float("nan"), float("nan"), float("nan")
-    rng, means = np.random.default_rng(0), []
-    for start in range(0, resamples, LOOK_CHUNK):
-        picks = rng.integers(0, len(ratios), (min(LOOK_CHUNK, resamples - start), len(ratios)))
-        means.append(ratios[picks].mean(axis=1))
-    held = np.concatenate(means)
-    return (float(np.exp(ratios.mean())), float(np.exp(np.quantile(held, tails[0]))),
-            float(np.exp(np.quantile(held, 1 - tails[1]))))
+    return _geometrics([(ratios, resamples)], tails)[0]
+
+
+def _geometrics(asked: Sequence[tuple[np.ndarray, int]], tails: tuple[float, float]
+                ) -> list[tuple[float, float, float]]:
+    """`_geometric` of each of `asked` (its log ratios and its resamples), each the one it finds alone: every
+    one of a draw count and resamples resampled by that count's one stream from the fixed key, each chunk of
+    it drawn once and read by every one of them in turn, none held past its chunk."""
+    found: list[tuple[float, float, float]] = [(float("nan"), float("nan"), float("nan"))] * len(asked)
+    groups: dict[tuple[int, int], list[int]] = {}
+    for index, (ratios, resamples) in enumerate(asked):
+        if len(ratios):
+            groups.setdefault((len(ratios), resamples), []).append(index)
+    for (count, resamples), members in groups.items():
+        rng, means = np.random.default_rng(0), {member: [] for member in members}
+        for start in range(0, resamples, LOOK_CHUNK):
+            picks = rng.integers(0, count, (min(LOOK_CHUNK, resamples - start), count))
+            for member in members:
+                means[member].append(asked[member][0][picks].mean(axis=1))
+        for member in members:
+            ratios, held = asked[member][0], np.concatenate(means[member])
+            found[member] = (float(np.exp(ratios.mean())), float(np.exp(np.quantile(held, tails[0]))),
+                             float(np.exp(np.quantile(held, 1 - tails[1]))))
+    return found
 
 
 def _examples_refuse(examples: list[np.ndarray], scalar: bool, tail: float = LOWER_TAIL) -> str | None:
@@ -578,11 +593,31 @@ def _typical_status(mine: np.ndarray, theirs: np.ndarray,
     (one value an example) takes the known null's tail test (`_scalar_tail`). The reason is given in words
     and as the rule that refused (`_Undecided`), None for a pass. Its interval by `resamples` (`_geometric`).
     """
+    ratios = _typical_ratios(mine, theirs, examples)
+    if ratios is None:
+        return _UNPAIRED
+    return _typical_verdict(ratios, tails, examples, scalar, limit, _geometric(ratios, tails, resamples))
+
+
+_UNPAIRED = ("inconclusive", float("nan"), float("nan"), float("nan"), "its draws hold no paired ratio",
+             _Undecided.UNPAIRED)
+"""`_typical_status` of a leaf whose draws hold no paired ratio."""
+
+
+def _typical_ratios(mine: np.ndarray, theirs: np.ndarray,
+                    examples: list[np.ndarray] | None) -> np.ndarray | None:
+    """The draws' paired log ratios `_typical_status` reads (each draw's examples' median where it stacks
+    examples), None where they hold none."""
     ratios = _log_ratios(mine, theirs) if examples is None else _example_medians(examples)
-    if ratios is None or not len(ratios):
-        return ("inconclusive", float("nan"), float("nan"), float("nan"), "its draws hold no paired ratio",
-                _Undecided.UNPAIRED)
-    ratio, low, high = _geometric(ratios, tails, resamples)
+    return None if ratios is None or not len(ratios) else ratios
+
+
+def _typical_verdict(ratios: np.ndarray, tails: tuple[float, float], examples: list[np.ndarray] | None,
+                     scalar: bool, limit: float, geometric: tuple[float, float, float]
+                     ) -> tuple[str, float, float, float, str, _Undecided | None]:
+    """`_typical_status` of paired log ratios `ratios`, their typical draw's ratio and interval `geometric`
+    found already (`_geometric`)."""
+    ratio, low, high = geometric
     if _status(ratio, low, high, limit=limit) != "pass":
         return "inconclusive", ratio, low, high, "the typical draw's ratio does not pass", _Undecided.TYPICAL
     if (spread := float(np.std(ratios))) > QUALIFYING_SPREAD:
@@ -1612,7 +1647,7 @@ def _judged(draws: _Draws, index: int, tails: tuple[float, float] = (LOWER_TAIL,
 
 def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
                typical: bool, limit: float = PARITY, settled: bool = True,
-               judged: tuple[float, float, float] | None = None) -> Finding | None:
+               judged: tuple[float, float, float] | None = None) -> "Finding | _Typical | None":
     """Check 1's rule for a leaf's pooled ratio (`_judgement`'s): its finding where the leaf is over
     `limit` (`_status`: PARITY, or its power against a reference as written) or its draws leave it
     inconclusive, none where it passes; with `typical` (a final verdict), a leaf its pooled ratio leaves
@@ -1632,10 +1667,22 @@ def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
     measure = (_log_sum(a) - _log_sum(b)) / 2
     found = None
     if status == "inconclusive" and contained and typical:
-        # The pooled ratio's sums unresolved: its draws' paired ratios pass it where they qualify.
-        found = _typical_status(a, b, tails, draws.of_examples(index), draws.scalar(index), limit,
-                                BOOTSTRAP if judged is None else LOOK_RESAMPLES)
+        # The pooled ratio's sums unresolved: its draws' paired ratios pass it where they qualify, their
+        # typical draw's interval found with every such leaf's of the judgement (`_Typical`, `_judgement`).
+        examples = draws.of_examples(index)
+        if (ratios := _typical_ratios(a, b, examples)) is not None:
+            return _Typical(leaf, count, measure, (ratio, low, high), limit, tails, ratios, examples,
+                            draws.scalar(index), BOOTSTRAP if judged is None else LOOK_RESAMPLES)
+        found = _UNPAIRED
         status = found[0]
+    return _pooled_finding(leaf, status, measure, (ratio, low, high), count, limit, found)
+
+
+def _pooled_finding(leaf: str, status: str, measure: float, pooled: tuple[float, float, float], count: int,
+                    limit: float, found: tuple | None) -> Finding | None:
+    """`_at_parity`'s finding of a leaf whose pooled ratio and interval `pooled` over `count` seeds is of
+    `status`, its typical draw's verdict `found` where it was asked (`_typical_status`)."""
+    ratio, low, high = pooled
     if status == "inconclusive":
         return Finding(
             leaf, "inconclusive", measure, f"{leaf}: inconclusive: the pooled ratio {ratio:.3f}'s "
@@ -1648,6 +1695,27 @@ def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
                        f"{ratio:.3f} times the reference's over {count} seeds, interval "
                        f"[{low:.3f}, {high:.3f}] (allowed {limit:g})")
     return None
+
+
+class _Typical(NamedTuple):
+    """A leaf `_at_parity` leaves to its typical draw: its pooled finding's parts and its draws' paired log
+    ratios, settled once the draw's geometric mean and interval are found (`settled`), which `_judgement`
+    finds for every such leaf of a judgement at once (`_geometrics`), each the one it would find alone."""
+
+    leaf: str
+    seeds: int
+    measure: float
+    pooled: tuple[float, float, float]
+    limit: float
+    tails: tuple[float, float]
+    ratios: np.ndarray
+    examples: list[np.ndarray] | None
+    scalar: bool
+    resamples: int
+
+    def settled(self, geometric: tuple[float, float, float]) -> Finding | None:
+        found = _typical_verdict(self.ratios, self.tails, self.examples, self.scalar, self.limit, geometric)
+        return _pooled_finding(self.leaf, found[0], self.measure, self.pooled, self.seeds, self.limit, found)
 
 
 def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
@@ -1712,7 +1780,7 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     ratios = {} if ratios is None else ratios
     if bounds is None and looked and len(ratios) < len(draws.names):
         bounds = _look_intervals(ratioed, tails)
-    over, unresolved = [], []
+    over, unresolved, pending = [], [], dict[int, _Typical]()
     for index, name in enumerate(draws.names):
         leaf, count = label + name, len(draws.mine)
         a, b = draws.mine[:, index], draws.theirs[:, index]
@@ -1727,11 +1795,19 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
             over.append(Finding(leaf, "exact reference", _root_mean(a),
                                 f"{leaf}: the reference equals float64 on every seed and dew does not"))
         else:
-            if index not in ratios:
-                ratios[index] = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
-                                     judged=None if bounds is None else bounds[index])
-            if (found := ratios[index]) is not None:
-                (unresolved if found.rule == "inconclusive" else over).append(found)
+            found = ratios[index] if index in ratios else rule(
+                ratioed, index, leaf, tails, contained=contained, typical=typical,
+                judged=None if bounds is None else bounds[index])
+            if isinstance(found, _Typical):
+                # Its place in both lists, the one its typical draw decides kept once every such leaf's
+                # is found.
+                pending[index] = found
+                over.append(found)
+                unresolved.append(found)
+            else:
+                ratios[index] = found
+                if found is not None:
+                    (unresolved if found.rule == "inconclusive" else over).append(found)
         # The paired examples' test keeps its width's factor (its null is exchangeability, whatever a row's
         # error is); the maximum's takes a row one value rules at one value's (`_Draws.factor`).
         factor = row_factor(draws.widths[index]) ** power
@@ -1767,6 +1843,23 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                                 f"{count} seeds than {ROW_FACTOR ** power:g} times the reference's own, "
                                 f"row {at} by "
                                 f"{my_error:.3e} against {their_error:.3e} (`pooled_zero_rows`)"))
+    if pending:
+        # Every leaf left to its typical draw, its interval found with the others' from one stream
+        # (`_geometrics`), its finding taking the place it was given in the list it belongs to and leaving
+        # the other.
+        intervals = _geometrics([(each.ratios, each.resamples) for each in pending.values()], tails)
+        found_typical = {index: each.settled(interval)
+                         for (index, each), interval in zip(pending.items(), intervals, strict=True)}
+        ratios.update(found_typical)
+        by_typical = {id(pending[index]): found for index, found in found_typical.items()}
+
+        def placed(findings: list, kept: Callable[[Finding], bool]) -> list:
+            return [by_typical[id(each)] if isinstance(each, _Typical) else each for each in findings
+                    if not isinstance(each, _Typical)
+                    or ((found := by_typical[id(each)]) is not None and kept(found))]
+
+        over = placed(over, lambda found: found.rule != "inconclusive")
+        unresolved = placed(unresolved, lambda found: found.rule == "inconclusive")
     return over, unresolved
 
 
