@@ -689,13 +689,13 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
         operands = formed_together_at(tuple(operands), gathered)
 
     def held(*operands):
-        return local(*(_gathered_whole(operand, gathered[index]) if index in gathered else operand
+        return local(*(gathered_whole(operand, gathered[index]) if index in gathered else operand
                        for index, operand in enumerate(operands)))
 
     return manual_map(held if gathered else local, specs, spec if out_specs is None else out_specs)(*operands)
 
 
-def _gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax.Array:
+def gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax.Array:
     """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits, the
     gathered value named (`GATHERED_WEIGHTS`) for a plan that saves it rather than gather it again."""
     gathered = operand

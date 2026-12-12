@@ -28,7 +28,7 @@ from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
-from dew.nn.sharding import automatic_axes
+from dew.nn.sharding import automatic_axes, gathered_whole
 from dew.quantization import packed_values
 
 
@@ -1030,8 +1030,7 @@ def test_a_transposed_hooks_custom_derivative_holds_every_order():
 
 
 def test_a_stored_expert_primal_holds_every_order():
-    """An expert layer's primal over its parameters as stored (`moe._stored_primal`, differentiated over them
-    widened): every order finite wherever float64 is a normal float32 and the run itself is."""
+    """A stored expert gathers the product in bf16 and sums the kernel's cotangent in fp32."""
     from dew.nn import moe
 
     indices = jnp.zeros((6,), jnp.int32)
@@ -1039,17 +1038,25 @@ def test_a_stored_expert_primal_holds_every_order():
     def run(x, indices, parameters, weights):
         return (x @ parameters["kernel"]) * weights[:, None]
 
+    def bank(kernel, collect):
+        return jax.vmap(lambda part: collect(part, jax.sharding.PartitionSpec("bank")),
+                        axis_name="bank")(kernel.reshape(2, 8, 4))[0]
+
     def stored(x, kernel, weights):
-        return moe._stored_primal(run, x, indices, {"kernel": kernel}, weights)
+        whole = bank(kernel, lambda shard, spec: moe._gather_bank(shard, spec, jnp.bfloat16))
+        return moe._stored_primal(run, x, indices, {"kernel": whole}, weights)
 
     def plain(x, kernel, weights):
-        return run(x, indices, {"kernel": kernel}, weights)
+        return run(x, indices, {"kernel": bank(kernel, gathered_whole)}, weights)
 
     primals = normal_draw(597, (6, 16), (16, 4), (6,))
     direction = normal_draw(598, (6, 16), (16, 4), (6,))
     (cotangent,) = normal_draw(599, (6, 4))
     assert_contract(stored, primals, direction, cotangent, "a stored expert primal", truth_fn=plain,
                     plain_fn=plain, taking=BOUND_ORDERS)
+    # A bf16 cotangent returning over the gather would turn 257 into 256.
+    gradient = jax.grad(lambda k: 257 * stored(jnp.ones((6, 16)), k, jnp.ones(6))[0].sum())(primals[1])
+    np.testing.assert_array_equal(gradient, 257)
 
 
 def test_a_routers_differentiation_report_holds_every_order():
