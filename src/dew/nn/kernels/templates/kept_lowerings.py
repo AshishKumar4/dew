@@ -4,6 +4,7 @@ it (`report.kernel_identity`), what the lowering is given and reads, and the ins
 
 import dataclasses
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -87,10 +88,8 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     from jax._src.pallas.mosaic_gpu import primitives
     from jax._src.state import types as state
 
-    from dew import _code
     from dew.algebra import terms
     from dew.nn import programs
-    from dew.nn.kernels import tuning
 
     key = terms.parameter_key(body)
     accesses = []
@@ -104,19 +103,30 @@ def _hook_key(body) -> tuple[Hashable, bool]:
             if any(id(eff.input) not in slots for eff in refs):
                 return terms.opaque(key), False
             accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
-        if eqn.primitive is primitives.inline_mgpu_p:
-            # This callable runs during lowering, after the body was keyed. Only a declared
-            # immutable inline form with all its inputs stated can be replayed from the cache.
-            fn = eqn.params["mgpu_fn"]
-            params = vars(type(fn)).get("__dataclass_params__")
-            if not (params is not None and params.frozen and _code.provenance([fn])
-                    and _code.states_its_code([fn]) and tuning.holdable(fn)):
-                return terms.opaque(key), False
+        if eqn.primitive is primitives.inline_mgpu_p and not _portable_inline(eqn.params["mgpu_fn"]):
+            return terms.opaque(key), False
     try:
         return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
     except TypeError as unknown:
         _log.debug("A hook's kernel is local: %s", unknown)
         return terms.opaque(key), False
+
+
+def _portable_inline(fn) -> bool:
+    """An inline function runs after tracing. Accept a declared frozen form, including a
+    register operation defined directly in the module whose code is in the lowering key."""
+    from dew import _code
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import inline_forms
+
+    if type(fn) is inline_forms.RegisterForm:
+        operation = fn.body
+        return (inspect.isfunction(operation) and operation.__module__ == inline_forms.__name__
+                and vars(inline_forms).get(operation.__name__) is operation
+                and not (operation.__closure__ or operation.__defaults__ or operation.__kwdefaults__))
+    params = vars(type(fn)).get("__dataclass_params__")
+    return bool(params is not None and params.frozen and _code.provenance([fn])
+                and _code.states_its_code([fn]) and tuning.holdable(fn))
 
 
 class MosaicLowerings:
