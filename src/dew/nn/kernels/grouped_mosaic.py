@@ -2061,12 +2061,12 @@ class MosaicTgmm(_Mosaic):
     def _split_tile(self, ba, target, admits: Callable | None = None) -> tiling.Tiles | None:
         """The derived tile for `ba` at `target` (of those `admits` takes, where given), split across depth
         where unsplit underfills a wave and the single-pass split walk (`pricing.best_splits`) prices
-        cheaper."""
+        cheaper; a rows-contiguous call's never (`mosaic_tgmm.tgmm`: its whole steps of a group unsplit)."""
         from .templates.gemm import pricing
 
         tile = self._derived(ba, target, admits)
-        # Cotangents side by side run unsplit (`beside.refusal`).
-        if (tile is None or ba.arguments.get('beside') or self.balanced(ba, tile, target)
+        # Cotangents side by side run unsplit (`beside.refusal`), as a rows-contiguous call does.
+        if (tile is None or self.K_MAJOR or ba.arguments.get('beside') or self.balanced(ba, tile, target)
                 or self._splits(ba, tile, target) == 1):
             return tile
         partials, d = self._partials(ba), ba.arguments['tokens'].dtype

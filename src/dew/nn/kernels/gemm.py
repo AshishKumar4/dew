@@ -1496,9 +1496,8 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     a recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's."""
     from dew.nn.kernels.templates import mosaic_sm100
 
-    launch, case = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu,
-                                  launched_whole(lhs.codes, rhs.codes, group_blocks))
     operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, (group_blocks * SCALE_DEPTH).astype(jnp.int32))
+    launch, case = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, launched_whole(*operands))
 
     def portable(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes):
         pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
