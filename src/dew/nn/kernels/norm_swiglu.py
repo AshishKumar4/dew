@@ -61,7 +61,7 @@ from jax.experimental import pallas as pl
 from jax.extend import core
 
 from dew.mesh import logical_spec
-from dew.nn.derivative_kinds import KernelGlue, marked_call_p
+from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
 
@@ -275,23 +275,22 @@ class _Logical:
 
 
 @functools.lru_cache(maxsize=256)
-def _warpgroup_lowers(epilogue, reverse: bool) -> bool:
-    """Whether Mosaic GPU's warpgroup rules lower a norm launch's `epilogue` (the launch's prepared hook of a
-    `_Logical` activation), or with `reverse` its derivative taken forward as the reverse launch takes it
-    (`_reverse_terms`): each operation at any depth of the activation's graph `elementwise` admitted
-    (`_traced`), or of its forward derivative at the same logical shape, a rule's or a marked span's, which
-    lowers as its body (`templates.hooks.lowers`' reading). Where not, the launch's whole tiles take Triton's
-    masked launch too (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted it by (an ELU's
-    `expm1`, which Triton lowers and Mosaic GPU does not)."""
+def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
+    """Whether a norm launch's `epilogue` (the launch's prepared hook of a `_Logical` activation), or with
+    `reverse` its derivative taken forward as the reverse launch takes it (`_reverse_terms`), lowers on the
+    target's Mosaic GPU warpgroups (`templates.hooks.lowers` at the activation's logical shape: the
+    interpreted target's where `interpret`, else the GPU's). Where not, the launch's whole tiles take
+    Triton's masked launch too (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted it by (an
+    ELU's `expm1`, which Triton lowers and Mosaic GPU does not)."""
+    from dew.nn.kernels.templates import hooks
+
     if epilogue is None:
         return True
     logical = epilogue.source
-    shaped = jax.ShapeDtypeStruct(logical.shape, jnp.float32)
-    closed = (jax.make_jaxpr(lambda y: jax.jvp(logical.function, (y,), (jnp.ones_like(y),)))(shaped)
-              if reverse else _traced(logical.function, logical.shape))
-    rules = launches.mosaic_gpu_rules()
-    return all(equation.primitive in rules or equation.primitive is marked_call_p
-               for equation in programs.equations(closed.jaxpr))
+    target = generation.interpreted_target() if interpret else generation.gpu_target()
+    function = ((lambda y: jax.jvp(logical.function, (y,), (jnp.ones_like(y),))[1]) if reverse
+                else logical.function)
+    return hooks.lowers(function, (jax.ShapeDtypeStruct(logical.shape, jnp.float32),), target, None)
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: int) -> bool:
@@ -597,7 +596,8 @@ def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon
     y, stream, mean_square = rows.reduce_rows(
         (x, branch, gate), terms, finish, name="rms_norm_forward",
         dtypes=(out, None if branch is None else stream_dtype), interpret=interpret, weight=scale,
-        row_block=row_block, warps=warps, mosaic=_warpgroup_lowers(epilogue, reverse=False))
+        row_block=row_block, warps=warps,
+        mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret))
     return y, stream, mean_square
 
 
@@ -730,7 +730,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, progra
         (x, gate, dy, ds), terms, finish, name="rms_norm_backward",
         dtypes=(x.dtype, None if gate is None else gate.dtype), interpret=interpret, weight=scale,
         statistics=mean_square, row_block=row_block, warps=warps, programs=programs,
-        mosaic=_warpgroup_lowers(epilogue, reverse=True))
+        mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret))
     return dx, dgate, partial
 
 
