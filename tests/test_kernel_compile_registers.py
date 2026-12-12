@@ -12,7 +12,7 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
 
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import assembled, report, sass
 
 
 @pytest.fixture
@@ -101,6 +101,20 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert len(kc.producer_failures([mixed_rec])) == 1
 
 
+def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles(monkeypatch):
+    """The same refused kernel steps a different rung if the producer spills instead of the consumer."""
+    original = assembled.Binary("cell", None, 128, 8, "mosaic_gpu", spilled_in=(sass.PRODUCER,))
+    certified = report.Certification("cell", 1, False, {"cell": ("m", original)}, False, "sm90")
+    judge = kc._Rebuilt("cuda13", "sm90")
+    program = {"lowered": "m"}
+    monkeypatch.setattr(judge, "_assembled", lambda _, binary: binary)
+    assert kc._judged_alike(program, (certified,), judge) is not None
+    moved = dataclasses.replace(original, spilled_in=(sass.CONSUMERS,))
+    monkeypatch.setattr(judge, "_assembled", lambda *_: moved)
+    assert kc._judged_alike(program, (certified,), judge) is None
+    assert report.spilled([original, moved]) == {"cell": (sass.CONSUMERS, sass.PRODUCER)}
+
+
 @lowers("sm80")
 def test_compile_mosaic_kernels_reports_both_xla_uniquified_triton_cubins():
     """Row 7263: two Pallas-Triton calls sharing one launch-tagged kernel name with distinct shapes force
@@ -123,6 +137,10 @@ def test_compile_mosaic_kernels_reports_both_xla_uniquified_triton_cubins():
     assert all(k["kernel"] == "probe" and k["launch"] == "0123456789" for k in kernels), kernels
     assert all(not k["unread"] for k in kernels), kernels
     assert kc.mosaic_failures(found) == []
+    # Certification must retain both binaries too. One clean sibling cannot clear another's spill.
+    lowered = kc.lowered_for(program, (a, b), "sm80")
+    certified = report._launch_binaries(lowered, {"probe__l0123456789": "module"})
+    assert {binary.index for _, binary in certified.values()} == {None, "1"}
 
 
 @lowers("sm100")

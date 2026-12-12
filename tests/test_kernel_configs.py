@@ -919,6 +919,11 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
                                                    written.__setitem__])
     compile_records.kept(stated, compiled(prints=True), printing=True)
     assert compiles == [False, True, True], compiles
+    # A torn thunk is a miss, just like an incomplete dump. It cannot serve a partial executable.
+    invalid = {**body, "thunks": [[body["thunks"][0][0], "truncated"]]}
+    monkeypatch.setattr(compile_records, "STORE", [{stated: invalid}.get, written.__setitem__])
+    compile_records.kept(stated, compiled(prints=True), printing=True)
+    assert compiles == [False, True, True, True], compiles
 
 
 ROUTED_KEPT = STORED_COMPILE + """
@@ -1736,6 +1741,15 @@ def test_a_kernel_no_ptx_covers_takes_its_binarys_figures_only_under_every_build
         judged[builds[0], gpu] = inherited(dataclasses.asdict(found), {}, gpu)
     taken = judged["cuda13", "sm100"]
     assert (taken["registers"], taken["spilled"]) == (168, 0) and not taken["unread"], taken
+    # A warm compiler often prints no PTX. Its binary's performance losses must still fail the gate.
+    monkeypatch.setattr(kernel_compile, "cuda_builds", lambda: ["cuda13"])
+    for code in (assembled.IGNORED_RAISE, "C7512"):
+        noted = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024,
+                                 notes=(assembled.AssemblerNote(code, "loss"),))
+        [read] = reports({"a": complete}, [noted])
+        judged_kernel = inherited(dataclasses.asdict(read), {}, "sm100")
+        run = {"name": "decode", "limit": 2048, "tmem_limit": 512, "kernels": [{**judged_kernel, "cap": 168}]}
+        assert kernel_compile.mosaic_failures([run])
     for record in (judged["cuda12", "sm90"], judged["cuda12", "sm100"]):
         assert record["registers"] is None and {"registers", "spills"} <= set(record["unread"]), record
 
