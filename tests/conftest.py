@@ -105,17 +105,18 @@ def pytest_runtest_logreport(report):
     apart_records.reported(report)
 
 
-_COMPILE_MARK = pytest.StashKey[int]()
+_COMPILE_MARK = pytest.StashKey[tuple[int, int]]()
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_teardown(item, nextitem):
-    """Mark this case cold only for cache misses observed in this pytest process."""
+    """Mark this case cold only for misses this pytest process observed within it (`CompileAccounting.sample`):
+    native compile-cache misses (`compiled`) and stored derivations derived afresh (`derived`)."""
     yield
     if _accounting is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None:
-        missed = _accounting.misses() - mark
-        if missed > 0:
-            item.user_properties.append(("compiled", missed))
+        for name, before, after in zip(("compiled", "derived"), mark, _accounting.sample(), strict=True):
+            if after > before:
+                item.user_properties.append((name, after - before))
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -247,7 +248,7 @@ def pytest_terminal_summary(terminalreporter):
 
 def pytest_runtest_setup(item):
     if _accounting is not None:
-        item.stash[_COMPILE_MARK] = _accounting.misses()
+        item.stash[_COMPILE_MARK] = _accounting.sample()
     marker = item.get_closest_marker("mesh")
     needed = marker.kwargs.get("devices", lane_environment.MESH_DEVICES) if marker else 0
     if jax.device_count() < needed:
