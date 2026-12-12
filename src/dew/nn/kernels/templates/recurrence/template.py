@@ -849,12 +849,23 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # A longer forward can serve several training chunks. Each product asks the same resource
         # question at each length until a compiler refusal changes its set of available tiles.
         derive = functools.cache(functools.partial(self._derive, ba, target))
+        refused = report.refusals_at(self, ba, target)
+
+        @functools.cache
+        def exhausted(size, training):
+            # A spent ladder can exclude every schedule at this length without excluding the next.
+            # Only a failure to fit even the shallowest ring bounds what a longer chunk can stage.
+            if not refused:
+                return derive(size, training=training, refused=frozenset()) is None
+            return not any(next(self._fitting(ba, block, target, size, training=training), None)
+                           for block in self._blocks(ba, family, training=training))
+
         while chunk <= longest:
-            tiles = self._chunked(ba, target, chunk, max(alone, chunk), quoted, derive)
+            tiles = self._chunked(ba, target, chunk, max(alone, chunk), quoted, derive, exhausted)
             shortest = tiles if chunk == family.role_rows else shortest
             if tiles is not None and self._backward_holds(ba, tiles, target):
                 held.append(tiles)
-            elif tiles is not None or derive(chunk, training=True, refused=frozenset()) is None:
+            elif (tiles is not None and not refused) or exhausted(chunk, True):
                 break
             chunk *= 2
         if len(held) < 2:
@@ -863,7 +874,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training, quoted=quoted))
 
     def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int,
-                 quoted: dict[tuple[mainloop.Tiles, bool], float], derive) -> mainloop.Tiles | None:
+                 quoted: dict[tuple[mainloop.Tiles, bool], float], derive, exhausted) -> mainloop.Tiles | None:
         """`derived`'s tiles at `chunk`, a forward alone's the least priced (`priced_seconds`) of those it
         runs at `chunk` and its own at each doubling of `chunk` up to `alone_chunk` where tiles there hold
         (the longest where the device's multiprocessors are unknown), past each product's tiles a compile
@@ -894,7 +905,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 found = derive(size, training=False, refused=unavailable)
                 if found is not None:
                     longer.append(found)
-                elif not unavailable or derive(size, training=False, refused=frozenset()) is None:
+                elif exhausted(size, False):
                     break
                 size *= 2
             # Each priced as it runs, the forward at `chunk` on the tiles the call runs it on there, so the
@@ -1275,6 +1286,27 @@ class Mosaic(base.Template[mainloop.Tiles]):
         unit = family.narrowest_columns(jnp.bfloat16)
         return [block for block in range(columns - columns % unit, 0, -unit) if columns % block == 0]
 
+    def _fitting(self, ba: tokamax.BoundArguments, block: int, target: targets.GpuTarget, chunk: int,
+                 *, training: bool, walkers: int = 1, wide: int | None = None
+                 ) -> Iterator[tuple[mainloop.Tiles, tuple[mainloop.Launch, ...]]]:
+        """Shallow rings fitting the device, before any compilation. Prefer a fused score gradient,
+        then wider output blocks within each schedule. Only these resource limits grow with the chunk."""
+        family = bundle(target, _dtype(ba))
+        assert family is not None
+        widths = self._blocks(ba, family, training=training) if wide is None else [wide]
+        boundary, grouped = _rate_schedule(ba, training)
+        # An accurate call's products share an accumulator per order. Six independent sums exceed
+        # the register budget of an fp32 output.
+        terms = not ba.arguments.get('rounded', False)
+        for local_scores in (True, False) if _local_score_head(ba, training) else (False,):
+            for width in widths:
+                tiles = mainloop.Tiles(block, 1, None if width == block else width, walkers, chunk=chunk,
+                                       rate_boundary=boundary, grouped_read=grouped,
+                                       local_scores=local_scores, grouped_terms=terms)
+                launches = self._product_launches(ba, tiles, target, training=training)
+                if self._product_fits(ba, tiles, target, training=training, launches=launches):
+                    yield tiles, launches
+
     def _staged(self, ba: tokamax.BoundArguments, block: int, target: targets.GpuTarget, chunk: int, *,
                 walkers: int = 1, wide: int | None = None, training: bool = False,
                 refused: Set[mainloop.Tiles] = frozenset()) -> mainloop.Tiles | None:
@@ -1287,49 +1319,35 @@ class Mosaic(base.Template[mainloop.Tiles]):
         past the tiles a compile `refused` (`_chunked`'s); None where no output block is legal beside it."""
         family = bundle(target, _dtype(ba))
         assert family is not None
-        widths = self._blocks(ba, family, training=training) if wide is None else [wide]
         _, columns, _ = _widths(ba, family, training=training)
 
         # Widest first: the first legal width whose output launch hides latency, else the first legal, each
         # width's launches planned once, for its fit, its output's latency and its rings alike.
-        widest = shallowest = None
-        boundary, grouped = _rate_schedule(ba, training)
-        # An accurate call's three-part products by order, an accumulator an order (`Tiles.grouped_terms`):
-        # six fresh sums a product hold an fp32 output's registers past its cap (row 15347).
-        terms = not ba.arguments.get('rounded', False)
-        # A fused scores' gradient where its launches hold at some width, else the unfused launches.
-        for local_scores in (True, False) if _local_score_head(ba, training) else (False,):
-            for width in widths:
-                tiles = mainloop.Tiles(block, 1, None if width == block else width, walkers, chunk=chunk,
-                                       rate_boundary=boundary, grouped_read=grouped,
-                                       local_scores=local_scores, grouped_terms=terms)
-                if tiles in refused:
-                    continue
-                launches = self._product_launches(ba, tiles, target, training=training)
-                if not self._product_holds(ba, tiles, target, training=training, launches=launches):
-                    continue
-                widest = widest or (tiles, launches)
-                if _output_hides(launches, target, columns // width):
-                    shallowest = (tiles, launches)
-                    break
-            if widest is not None:
+        shallowest = None
+        for tiles, launches in self._fitting(ba, block, target, chunk, training=training, walkers=walkers,
+                                            wide=wide):
+            if shallowest is not None and tiles.local_scores != shallowest[0].local_scores:
                 break
-        shallowest = shallowest or widest
+            if tiles in refused or self._refused(ba, tiles, target, training=training):
+                continue
+            shallowest = shallowest or (tiles, launches)
+            if _output_hides(launches, target, columns // tiles.output_block):
+                shallowest = tiles, launches
+                break
         if shallowest is None:
             return None
         tiles, launches = shallowest
         states = _states_launch(launches)
         order = resources.hidden(family, states.consumers)
-        # Each deeper ring's launches the shallowest's deepened (`Launch.deepened`, as `_planned` deepens its
-        # one trace): planned again, each depth traced the call's layout again, a forked call's table
-        # (`forked_table`) among it (row 12086).
+        # Use the same plan at every depth here and in the wave count and price.
         rings = [(tiles, launches)]
         for stages in range(2, min(_states_ring_limit(ba, chunk),
                                    targets.shared_budget(target) // max(states.step_bytes, 1)) + 1):
             deep = dataclasses.replace(tiles, stages=stages)
-            deepened = tuple(launch.deepened(stages, target) for launch in launches)
-            if deep not in refused and self._product_holds(ba, deep, target, training=training,
-                                                           launches=deepened):
+            if deep in refused:
+                continue
+            deepened = self._product_launches(ba, deep, target, training=training)
+            if self._product_holds(ba, deep, target, training=training, launches=deepened):
                 rings.append((deep, deepened))
         def hidden(ring) -> tuple:
             deep, deepened = ring
