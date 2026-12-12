@@ -1,15 +1,6 @@
-"""Rollout servers over a remote engine: token requests, reported likelihoods, weight reloads.
+"""Publish a policy to vLLM-compatible replicas, then draw and replay an action.
+Exercise the same update order on host collectives and a GPU worker."""
 
-The vLLM and SGLang wire formats are mocked at the HTTP transport, so the
-checks read the request the SDK actually sends and the response each engine
-documents: token-id prompts, seeds, EOS controls, the field that returns the
-sampled ids (vLLM's `return_tokens_as_token_ids` renders them into the
-logprob tokens, SGLang's `return_token_ids` lists them on the choice) and one
-reported log-probability per sampled token. The safetensors reload writes a
-real Qwen2 export that `Pretrained.load` reads back, and posts the reload
-calls to a real local HTTP endpoint in order. The NCCL push runs on GPUs: a real
-group to a replica worker on a second GPU, and a replica that refuses its join.
-"""
 
 import base64
 import ctypes
@@ -218,6 +209,12 @@ class NCCLReplica(BaseHTTPRequestHandler):
         arrived = next(ORDER)
         if path in self.server.refuses:
             status, answer = 500, {}
+        elif path == "/inference/v1/generate":
+            token, = body["sampling_params"]["stop_token_ids"]
+            status, answer = 200, {"choices": [{
+                "token_ids": [body["token_ids"][-1], token], "finish_reason": "stop",
+                "logprobs": {"content": [{"logprob": -0.125}, {"logprob": -0.75}]},
+                "sampling_mask": [[8, 9], [2, 3]]}]}
         elif path == "/get_world_size":
             status, answer = 200, {"world_size": 1}
         else:
@@ -265,22 +262,24 @@ def test_an_emulated_push_delivers_every_tensor_to_each_replica_on_another_devic
 
 
 def a_push_delivers_every_tensor_to_each_replica_on_another_device(fixture, library, worker):
-    """A push from the trainer's device to two one-worker replicas on a second, each standing in for
-    vLLM's weight-transfer endpoints with a worker (`worker(ordinal)`) that receives as vLLM's does,
-    in a group of its own. Each replica is asked its world size and joins its group once, then
-    pauses, starts the update, takes the listing of every tensor, finishes the update under the
-    version, resets its prefix cache and resumes. Each group opens with the sender at rank 0 of two.
-    The tensors go one after another to both groups, in chunks smaller than the policy and than its
-    largest tensor: every replica receives the whole listing after every replica started the update
-    and before any finished it, and each worker holds every listed tensor, the trainer's export of
-    the pushed policy, an FP8 source's E4M3 weights among them."""
+    """Publish the trainer's export, including packed weights. Every worker must receive each
+    tensor before the first replica resumes. A draw then reports the version it sampled."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling import Sampling
+
     engines = nccl_replicas(worker, jax.devices()[1].local_hardware_id, 2)
     source = Pretrained.load(fixture, dtype="float32")
     changed = doubled(source)
     push = NCCLPush(source, tuple(server.url for server in engines), library, chunk=2048, timeout=120)
+    policy = Sampling(temperature=1, top_k=2, eos_token_ids=3)
+    sampler = VLLMGenerateServer(engines[0].url, policy, push)
     try:
-        push(changed, 3)
+        sampler.load(changed, 3)
+        draw = sampler.submit([7, 8], 4, key=0).result()
+        assert draw.version == 3 and draw.tokens == (8, 3) and draw.response(policy) == (8,)
+        assert draw.behavior_log_probs == (-0.125, -0.75) and draw.support == ((8, 9), (2, 3))
     finally:
+        sampler.close()
         push.close()
         for server in engines:
             server.shutdown()
@@ -290,11 +289,12 @@ def a_push_delivers_every_tensor_to_each_replica_on_another_device(fixture, libr
     exported = source.export(sent)
     assert len(exported) > 1 and max(np.asarray(tensor).nbytes for tensor in exported.values()) > 2048
     listings = []
-    for server in engines:
+    for index, server in enumerate(engines):
         assert [path for _, _, path, _, _ in server.seen] == [
             "/get_world_size", "/init_weight_transfer_engine", "/pause", "/start_weight_update",
-            "/update_weights", "/finish_weight_update", "/reset_prefix_cache", "/resume"]
-        world, joined, paused, _, update, finished, _, _ = server.seen
+            "/update_weights", "/finish_weight_update", "/reset_prefix_cache", "/resume",
+            *(["/inference/v1/generate"] if index == 0 else [])]
+        world, joined, paused, _, update, finished, *_ = server.seen
         assert world[3] == "include_dp=true" and paused[3] == "mode=wait"
         assert joined[4]["init_info"]["rank_offset"] == 1 and joined[4]["init_info"]["world_size"] == 2
         assert finished[4] == {"weight_version": "3"}

@@ -266,6 +266,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         rows = [request.scored.rows[index] for request, index in chosen]
         requests = list(dict.fromkeys(request for request, _ in chosen))
         with self._context():
+            waiting = self._behind[0] if self.pooled and self._behind is not None else None
+            token = _WARMING.set(waiting)
             try:
                 ran = finalized(plan, rows)
                 for (request, index), output in zip(chosen, task.forward(variables, ran), strict=True):
@@ -277,6 +279,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                 # many; the step's caller does too.
                 self.fail(failure, requests)
                 raise
+            finally:
+                _WARMING.reset(token)
         now = time.perf_counter()
         for request, answer in zip(done, answers, strict=True):
             self._waiting.queue.remove(request)
@@ -446,14 +450,9 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             while self._waiting.queue:
                 self.step()
                 if self._lazy:
-                    # The first pass answered: every other program the task states compiles behind the
-                    # steps, which this run waits on as it ends (a step driven elsewhere compiles each pass's
-                    # own as it runs), after a warm-up's own compiles behind (`compile_waiting`), which it
-                    # settles first, so their failure is this run's.
                     self._lazy = False
                     task, variables = self._served
-                    compiling = functools.partial(task.compile, variables)
-                    self._behind = _behind(self, functools.partial(_after, self._behind, compiling))
+                    self._behind = _behind(self, functools.partial(task.compile, variables))
         except BaseException:
             self._joined(raising=False)
             raise
@@ -496,30 +495,27 @@ def _nothing() -> None:
     """No engine to wake."""
 
 
-def _after(earlier: tuple[threading.Thread, Future[None]] | None, compiling: Callable[[], Iterable]
-           ) -> Iterable:
-    """`compiling()`'s programs once the compiles behind `earlier` (`_behind`'s) settled, raising where they
-    failed."""
-    if earlier is not None:
-        thread, settled_by = earlier
-        thread.join()
-        if (failure := settled_by.exception()) is not None:
-            raise failure
-    return compiling()
+_WARMING: contextvars.ContextVar[threading.Thread | None] = contextvars.ContextVar(
+    "scoring_warmup", default=None)
+
+
+def before_admission() -> None:
+    """Serialize new admission votes with a pool's warm-up. Steps over ready programs never
+    wait here. The caller of `run` observes a warm-up failure after settling the live requests."""
+    if (worker := _WARMING.get()) is not None:
+        worker.join()
 
 
 def _behind(server: ScoringServer, compiling: Callable[[], Iterable]
             ) -> tuple[threading.Thread, Future[None]]:
-    """Compile the remaining programs together in a copy of the caller's context. Publish success
-    or failure through the future only once the whole block has settled."""
-    from dew.nn.kernels.options import compiled_together
-
+    """Run the task's warm-up in the caller's context. As on the foreground path the task
+    owns its compilation batch, so it can measure it and try smaller shapes before returning."""
     settled_by: Future[None] = Future()
     context = contextvars.copy_context()
 
     def compiled() -> None:
         try:
-            with server._context(), compiled_together():
+            with server._context():
                 compiling()
         except BaseException as failure:
             settled_by.set_exception(failure)

@@ -2128,7 +2128,6 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         another declared window count of its length, keeping the plan's question and option widths."""
         from dew._devices import stated_share
         from dew.decision.walking import admitted_passes
-        from dew.nn.kernels.options import compiling_together
 
         mesh = mesh_of(variables)
         if mesh is None:
@@ -2136,10 +2135,13 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                          None)
             if isinstance(local, jax.Device):
                 mesh = jax.sharding.Mesh(np.asarray([local]), ("data",))
-        if compiling_together() or mesh is None or not any(
+        if mesh is None or not any(
                 d.platform == "gpu" or stated_share(d) is not None for d in mesh.local_devices):
             return [text.shape.rows for text in texts]
         keys = [(mesh, text.shape, text.options, text.questions) for text in texts]
+        if all(key in self._widths for key in keys):
+            return [self._widths[key] for key in keys]
+        scoring.before_admission()
         pending = {key: text for key, text in zip(keys, texts, strict=True) if key not in self._widths}
         while pending:
             attempts = [functools.partial(self.decide._forwarded, text, variables,
