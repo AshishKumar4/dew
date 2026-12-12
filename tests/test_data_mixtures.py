@@ -100,8 +100,8 @@ def pooled(build, processes: int, batches: int, state: bytes | None = None,
     return [[row for held in zip(*step, strict=True) for row in held] for step in zip(*shards, strict=True)]
 
 
-def cursor(build, batches: int, partition=DataPartition()) -> bytes:
-    with contextlib.closing(build(partition)) as stream:
+def cursor(build, batches: int, partition: DataPartition | None = None) -> bytes:
+    with contextlib.closing(build(DataPartition() if partition is None else partition)) as stream:
         collections.deque(itertools.islice(stream, batches), maxlen=0)
         return stream.get_state()
 

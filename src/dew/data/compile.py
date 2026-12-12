@@ -112,9 +112,9 @@ from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejec
 from dew.data.ordering import Places, place_of
 from dew.data.phase_corpora import (
     _continued,
+    _corpora,
     _delivered,
     _order_keys,
-    _corpora,
     _OrderKeys,
     _placed,
     _reorders,

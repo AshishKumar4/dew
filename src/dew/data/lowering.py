@@ -104,7 +104,7 @@ from dew.data.mixing import (
     mixed_indexed,
 )
 from dew.data.ordering import Places, Skipping, place_of
-from dew.data.passes import Passes
+from dew.data.passes import Passes, barren_bound, varies
 from dew.data.pipeline import (
     ACCOUNTS,
     CONSUMED,
@@ -121,7 +121,6 @@ from dew.data.pipeline import (
     CachedOutputs,
     Combined,
     Concatenated,
-    Configured,
     Documents,
     Expansion,
     Filter,
@@ -1053,73 +1052,6 @@ def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, re
     return gx.RepeatIterDataset(passes, epochs)
 
 
-def _varies(stage: Stage) -> bool:
-    """Whether `stage` may hold other records, or other rows of a record, on a later pass of the same
-    input: one that draws, a native Grain step, which states nothing, or one that reads what may change
-    (`_volatile`: a fetch whose failure is transient)."""
-    match stage:
-        case RandomMap() | Native() | Configured(random=True):
-            return True
-        case _:
-            return _volatile(stage)
-
-
-def _varying(stages: Sequence[Stage]) -> tuple[str, ...]:
-    """The steps of `stages` that may hold other records on a later pass (`_same_each_pass`): those that
-    vary (`_varies`) and reseeded shuffles."""
-    return tuple(_identity(stage).name for stage in stages if _varies(stage) or isinstance(stage, Shuffle))
-
-
-def _same_each_pass(stages: Sequence[Stage], shares: int) -> bool:
-    """Whether every pass of an endless repeat after `stages` holds the same records for each of `shares`
-    shares, derived stage by stage from its input's: none that varies (`_varies`); a shuffle reseeded each
-    pass keeps its input's records in another order, so a step after it that keeps records by their place
-    (a limit, a slice, a layout, a batch) holds others, as does the cut of several shares
-    (`index::count`). So a pass that keeps no row keeps none on any (`PassesIterator`, `Accepted`)."""
-    ordered = True
-    for stage in stages:
-        if _varies(stage):
-            return False
-        match stage:
-            case Shuffle():
-                ordered = False
-            case Limit() | Slice() | Pack() | Windows() | BatchStage() | TokenBudget() if not ordered:
-                return False
-    return ordered or shares == 1
-
-
-_UNCHANGING_BEFORE = (Shuffle, Slice, Limit, Map, MapWithIndex, Filter, Prefetch, Workers, Artifact)
-"""Steps before an endless indexed repeat that make each pass the same records, in another order:
-views of the inputs, a cache, and steps of a record alone that draw nothing. Grain's indexed repeat
-draws a random step's values afresh each pass (`_repeated`), so a `RandomMap` there is none."""
-
-_UNCHANGING_AFTER = (Map, Filter, Prefetch)
-"""Steps after an endless indexed repeat, before a filter, that keep its order a pass at a time:
-each record's own, drawing nothing. A shuffle there reads across passes, a slice or take keeps a
-stride of them, an expansion counts its records' pieces, a random step draws by place."""
-
-
-def _barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: int,
-                  shares: int) -> Streak | None:
-    """The run of rejections in a row of the records the steps before `ran` read in order that spans two
-    whole passes of the endless repeat of indexed rows written at `passes[0]`, each of `passes[1]` rows
-    (`Streak`, `Accepted`), where the steps before the repeat are among `_UNCHANGING_BEFORE` and those
-    after it among `_UNCHANGING_AFTER`, none reading what may change (`_volatile`); None elsewhere. It is
-    certain to go on forever where every pass holds the same records for each of `shares`
-    (`_same_each_pass`); else the steps that may hold others on a later pass are named (`varying`)."""
-    if passes is None:
-        return None
-    at, rows = passes
-    prefix = stages[:max(at, 0)]  # at = -1 for an indexed source repeated at its root.
-    before = all(isinstance(stage, _UNCHANGING_BEFORE) for stage in prefix)
-    after = all(isinstance(stage, _UNCHANGING_AFTER) and not _volatile(stage)
-                for stage in stages[at + 1 : ran])
-    if not (before and after and rows):
-        return None
-    varying = () if _same_each_pass(prefix, shares) else _varying(prefix)
-    return Streak(rows, varying)
-
-
 class _ElasticBatches(pygrain.IterDataset):
     """An elastic read's batches (`_Build.elastic_batches`): `rows`, the order one reader reads,
     taken a whole batch's `size` at a time, of which this reader keeps its share (`partition.held`),
@@ -2013,13 +1945,13 @@ class _Build:
         pool = self.owning(pipeline).pool
         if streak is not None and pool is not None and not self.in_order:
             size = partition.rows(self.grouped or self.batch)
-            streak = dataclasses.replace(streak, slack=streak.slack + 2 * pool.count * size)
+            streak = streak.reordered(pool.count, size)
         return streak
 
     def barren_bound(self, pipeline: Pipeline, passes: tuple[int, int] | None, ran: int,
                      partition: DataPartition) -> Streak | None:
         """`_barren_bound` of `pipeline`'s stages for `partition`'s share (`cut_after`)."""
-        return _barren_bound(pipeline.stages, passes, ran, self.cut_after(partition))
+        return barren_bound(pipeline.stages, passes, ran, self.cut_after(partition))
 
     def stage(self, rows: Rows, stage: Stage, pipeline: Pipeline, partition: DataPartition, at: int) -> Rows:
         """`rows` through `stage`, written at `at` in `pipeline`, a shuffle as this build orders it
@@ -2035,7 +1967,7 @@ class _Build:
             # A stream's passes replay its first (`PassesIterator`), its shuffles and its share's cut alike:
             # only a step that varies (`_varies`) may make another row on a later pass.
             before = pipeline.stages[:at]
-            moving = tuple(_identity(written).name for written in before if _varies(written))
+            moving = tuple(_identity(written).name for written in before if varies(written))
             certain = not any(_drops(written) for written in before) or not moving
             varying = () if certain else moving
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
@@ -2191,7 +2123,7 @@ class _Build:
                 # Each of Grain's W workers reads every W-th input a group at a time, and the reading
                 # process takes their groups in turn, so each round of W groups holds W consecutive
                 # groups' inputs in another order: a run of rejections spans two rounds more.
-                streak = dataclasses.replace(streak, slack=streak.slack + 2 * pool.count * size)
+                streak = streak.reordered(pool.count, size)
         flat = gx.FlatMapIterDataset(_as_iter(handed, self.loading), _Ungrouped(size))
         return self.accepted(flat, _name(pipeline), _label(pipeline), streak=streak,
                         rows=_counts_rows(pipeline, at))

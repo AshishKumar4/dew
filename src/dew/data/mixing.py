@@ -247,7 +247,7 @@ def warn_rejections(counts: Mapping[str, CorpusCounts], warn_over: float) -> Non
 @dataclasses.dataclass(frozen=True)
 class Streak:
     """A run of rejections of the records an endless repeat reads in order
-    (`dew.data.lowering._barren_bound`): two whole passes of `rows` each, and `slack` more where loading
+    (`dew.data.passes.barren_bound`): two whole passes of `rows` each, and `slack` more where loading
     workers read them in another order (`after`). Where no step before the repeat may keep another record
     on a later pass (`varying` empty) such a run is certain to go on, and is refused; otherwise it is said
     at every pass's worth past it, naming those steps."""
@@ -255,6 +255,10 @@ class Streak:
     rows: int
     varying: tuple[str, ...] = ()
     slack: int = 0
+
+    def reordered(self, workers: int, batch: int) -> Streak:
+        """Two extra rounds cover the groups buffered out of order across loading workers."""
+        return dataclasses.replace(self, slack=self.slack + 2 * workers * batch)
 
     @property
     def after(self) -> int:
@@ -1473,7 +1477,8 @@ def target_draws(mixture: Mixture, *, accepted: bool = False, training: bool = T
     from dew.data.analysis import _name
 
     keys = ("rows", "valid_targets", "zero_target_windows")
-    facts = [asked(child.source, keys) for child in mixture.pipelines if not isinstance(child.source, Combined)]
+    facts = [asked(child.source, keys) for child in mixture.pipelines
+             if not isinstance(child.source, Combined)]
     rows = [integer(fact["rows"], "rows") for fact in facts]
     targets = [integer(fact["valid_targets"], "valid_targets") for fact in facts]
     if not training and (0, 0) in zip(rows, targets, strict=True):

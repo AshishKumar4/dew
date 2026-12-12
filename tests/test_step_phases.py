@@ -79,10 +79,7 @@ def resumed_pass(loader, steps, stops):
 def read(loader, steps: int, stream=None):
     """`steps` batches of `loader`'s training read, each its real rows' ids and its phase; and the stream."""
     stream = stream if stream is not None else loader.train(DataPartition())
-    batches = []
-    for batch in itertools.islice(stream, steps):
-        batches.append((_ids(batch), batch[PHASE]))
-    return batches, stream
+    return [(_ids(batch), batch[PHASE]) for batch in itertools.islice(stream, steps)], stream
 
 
 @pytest.mark.parametrize("read_as", ["indexed", "streamed"])
