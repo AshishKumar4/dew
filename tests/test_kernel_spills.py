@@ -1116,9 +1116,12 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
         placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
         operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed)
                     for shape in ((ROWS, 32), (1, 32, 16), (1, 32, 32))]
-        mapped = jax.shard_map(two, mesh=mesh, in_specs=PartitionSpec(), out_specs=PartitionSpec(),
+        abstract = generation.gpu_mesh(mesh, target)
+        mapped = jax.shard_map(two, mesh=abstract, in_specs=PartitionSpec(), out_specs=PartitionSpec(),
                                check_vma=False)
-        with generation.assumed(target), jax.set_mesh(mesh):
+        # A concrete mesh would also certify each unplaced caller here, adding a
+        # second replay to the measurement of the two padded calls' one shared trace.
+        with generation.assumed(target), jax.sharding.use_abstract_mesh(abstract):
             for function in (two, mapped):
                 with report.naming() as rebound:
                     lowered_two = jax.jit(function).trace(*operands).lower()
