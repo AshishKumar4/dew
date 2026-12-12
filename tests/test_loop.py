@@ -817,23 +817,11 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                          ids=["by state", "by residual reads", "by residual reads, refined"])
 def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
                                                                                                 refined):
-    """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
-    (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
-    layer's once, its passes' partial sums summed before. Reading it sharded, its passes reduce their own
-    besides, each layer's gradient every pass (row 15418). Counted as the matrices' gradients the compiled
-    step's reductions over more than one device carry, each array of rank two of each all-reduce or
-    reduce-scatter (XLA's combiner may join several in one; a layer its decoder stack ties reduce-scatters
-    its own per shard, `sharding.tied_at_layer`): a norm's scale, of rank one, read by each pass apart, is
-    reduced each pass either way, and an activation's cotangent is of rank three. A loop of residual reads
-    gathers alike, its reads' parameters held replicated (`looping.summed_reads`): a product of them and a
-    pass's weights alone, which a reduced copy failed to type, each pass reducing its rank-one gradient. No
-    read exchanges tokens all-to-all. A refinement query's times (`RefinementLoss`) enter the gathered region
-    through a reshard, which ends a fused product's region (`fusion._one_mesh`). At split 2 a window of two
-    microbatches holds the block's copies across them (`narrow.HandedCopies`), its passes' partial sums
-    reduced once, at its commit: each reduction counted as often as it runs a step (the step's program once
-    a microbatch), every other matrix's twice, so fewer than twice split 1's; where a tensor axis splits
-    the block beside FSDP, none is held whole, and the passes gather it a microbatch
-    (`sharding.splits_beside`)."""
+    """Count transfers of matrix gradients on a four-device FSDP mesh.
+    A gathered pass leaves its partial sums local. An accumulation window can
+    share a copy across microbatches unless a tensor axis also splits it. Rank
+    excludes the norms and activation gradients. Count each matrix separately
+    even if XLA combines their reductions, and check that no tokens move."""
     import optax
     from token_support import repeated_token_batch
 

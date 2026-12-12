@@ -54,7 +54,7 @@ from dew.interop.processors import Processor
 from dew.lora import Adapter
 from dew.mesh import LogicalAxes
 from dew.nn import categorical
-from dew.nn.backbones.looping import exit_objective
+from dew.nn.backbones.looping import exit_objective, query_weights
 from dew.nn.cross_attention import ContextEncoder, crosses_alone
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops
 from dew.nn.inputs import ModelInputs
@@ -642,6 +642,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         refinement = self.refinement if step.training else None
         if refinement is not None:
             refinement.check_count(batch)
+            variables = query_weights(self.model.backbone, variables, component="backbone")
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
             progress=self.progress(step), loop_passes=counted,

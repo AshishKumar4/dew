@@ -74,7 +74,7 @@ from dew.data.chat import ROLES_KEY, Role
 from dew.inference import TextGeneration
 from dew.inference.tasks import Processor, TextSettings, processor_settings
 from dew.inputs import Field, InputSpec
-from dew.nn.backbones.looping import exit_objective, never_exiting
+from dew.nn.backbones.looping import exit_objective, never_exiting, query_weights
 from dew.nn.continuum import feedforward_levels
 from dew.nn.cross_attention import crosses_alone
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops
@@ -1856,6 +1856,8 @@ class LMObjective(TokenScorer):
         exits = self._reads_exits(self.model)
         refining = train and step.training and self.refinement is not None
         drawn, refined_at = self._query_times(prepared, batch, step) if refining else (None, None)
+        if refining and refined_at is None:
+            params = query_weights(self.model, params)
         scores = self.token_scores(
             params, prepared, train=train, rngs=model_rngs(step.key, training=train),
             progress=self.progress(step),
