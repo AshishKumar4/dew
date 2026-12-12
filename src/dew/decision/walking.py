@@ -296,9 +296,9 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
     sure, order = _mapped(put, (sure, order))
     merged = program(_merged, static_argnames="count")
 
-    def completed(result, *kept):
+    def completed(scores, *kept):
         _retained(held, inputs, logits, sure, order, going, passes, *kept)
-        return result
+        return scores
 
     def whole():
         return completed(merged(logits, continued(held, inputs), sure))
