@@ -80,17 +80,19 @@ def entries(value) -> int:
 
 def column_dtype(values: Sequence) -> np.dtype:
     """A dtype for a nonempty column, keeping integers integral. Only a signed/uint64 mix can
-    lack a common integer dtype; its actual endpoints decide which 64-bit type holds it."""
-    types = {value.dtype if hasattr(value, "dtype") else np.asarray(value).dtype for value in values}
+    lack a common integer dtype; its actual endpoints decide which 64-bit type holds it. Empty
+    fields contribute no values to promote unless the entire column is empty."""
+    arrays = (value if hasattr(value, "dtype") else np.asarray(value) for value in values)
+    types = {a.dtype for a in arrays if a.size} or {np.asarray(value).dtype for value in values}
     if len(types) == 1:
         return types.pop()
     dtype = np.result_type(*types)
     if dtype.kind != "f" or any(kind.kind not in "biu" for kind in types):
         return dtype
-    arrays = [np.asarray(value) for value in values]
-    if all(a.dtype.kind != "u" or a.dtype.itemsize < 8 or int(a.max(initial=0)) <= 2**63 - 1 for a in arrays):
+    held = [np.asarray(value) for value in values]
+    if all(a.dtype.kind != "u" or a.dtype.itemsize < 8 or int(a.max(initial=0)) <= 2**63 - 1 for a in held):
         return np.dtype(np.int64)
-    if all(a.dtype.kind != "i" or int(a.min(initial=0)) >= 0 for a in arrays):
+    if all(a.dtype.kind != "i" or int(a.min(initial=0)) >= 0 for a in held):
         return np.dtype(np.uint64)
     raise OverflowError("a field holds both negative integers and unsigned integers above int64's range")
 
@@ -127,6 +129,9 @@ class PackedWindows:
         self.held[window] += 1
         for key, values in self.values.items():
             value = document[key]
+            count = entries(value)
+            if not count:
+                continue  # The document took its segment number; this field has nothing to write.
             dtype = _dtype(value)
             row = values[window]
             start = self.filled[key][window]
@@ -139,7 +144,7 @@ class PackedWindows:
                     if start:
                         shaped[:start] = row[:start]
                     values[window] = row = shaped
-            end = self.filled[key][window] = start + entries(value)
+            end = self.filled[key][window] = start + count
             row[start:end] = value
             if key in self.segment_ids:
                 self.segment_ids[key][window, start:end] = self.held[window]
