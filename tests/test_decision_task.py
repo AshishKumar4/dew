@@ -25,19 +25,11 @@ def decide() -> Decide:
     return Decide.from_pretrained(TINY, param_dtype="float32")
 
 
-PACKED_SEEDS = 16
-"""Check 1's declared seeds for a packed pass against its rows alone."""
-
-
 def answered():
     """Every case's questions, each answered with its first option."""
     return [Example.of({"state": request["state"], "questions": request["questions"],
                         "answers": dict.fromkeys(request["questions"], 0)})
             for request in CASES.values()]
-
-
-MESH_SEEDS = 8
-"""Check 1's declared seeds for a task's logits on a mesh against one device's."""
 
 
 def trained_runs(decide, tmp_path, count: int, name: str) -> list[str]:
@@ -113,7 +105,3 @@ def test_an_averaged_task_of_any_layout_saves_reloads_and_serves_as_it_was(decid
     assert (task.precision, turned.precision) == precisions
     for leaf, again in zip(jax.tree.leaves(task.variables), jax.tree.leaves(turned.variables), strict=True):
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(again))
-
-
-COMMIT = "0" * 39 + "1"
-"""The commit a test hub cache holds its tokenizer snapshot at."""
