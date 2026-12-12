@@ -34,6 +34,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import JSON, json_value, record
+from dew.data.compilation import once
 from dew.data.completion import cuts
 from dew.data.dataset import Records
 from dew.data.pipeline import (
@@ -86,6 +87,7 @@ from dew.data.sources.base import (
     READS,
     SAME_ROWS,
     Read,
+    Selection,
     Source,
     View,
     _consumed,
@@ -136,25 +138,29 @@ class Measuring:
     before: tuple[Stage, ...]
 
 
-def _stated(source: Source, read: Read, measuring: Sequence[Measuring] = (),
-            whole: Callable[[Source], Records] | None = None
-            ) -> tuple[Records | None, Mapping[str, object] | None]:
-    """Read this view, but measure each transformed prefix over the store below its holdouts."""
+@once
+def _memory_rows(source: Source) -> Records:
+    """One physical memory read per compilation, with each holdout selected from its parent's rows."""
+    if isinstance(source, View) and isinstance(source, Selection):
+        return source.part(_memory_rows(source.source))
+    return source.records("memory")
+
+
+def _stated(source: Source, read: Read, measuring: Sequence[Measuring] = ()) -> Mapping[str, object] | None:
+    """Pin this view's facts after reading its rows; measure transformed prefixes below its holdouts."""
     from dew.data.holdout import SelectedGeneration
     from dew.data.lowering import prepared_rows
 
     if read != "memory":
-        return None, source.metadata() if measuring else None
-    records = whole if whole is not None else lambda store: store.records("memory")
-    held = records(source)
-    metadata = source.metadata()  # Some stores infer facts while reading their rows.
+        return source.metadata() if measuring else None
+    _memory_rows(source)  # Some stores infer facts during the read.
+    metadata = source.metadata()
     if not measuring:
-        return held, metadata
+        return metadata
     store = _store(source)
-    base = store.whole if isinstance(store, SelectedGeneration) else store
-    rows = held if base is source else records(base)
-    return held, {**metadata, **{need.measure.fact: need.measure(prepared_rows(rows, need.before))
-                                 for need in measuring}}
+    rows = _memory_rows(store.whole if isinstance(store, SelectedGeneration) else store)
+    return {**metadata, **{need.measure.fact: need.measure(prepared_rows(rows, need.before))
+                         for need in measuring}}
 
 
 def _measures(stages: Sequence[Stage]) -> tuple[Measuring, ...]:
@@ -174,7 +180,7 @@ def _prefix_manifest(source: Source, prefix: Sequence[Stage], read: Read) -> Man
     consumed = _consumed(source, read)
     pipeline = Pipeline(consumed, tuple(prefix))
     if any(isinstance(stage, Configured) for stage in prefix):
-        held = _stated(consumed, read, _measures(prefix))[1]
+        held = _stated(consumed, read, _measures(prefix))
         stated = consumed.metadata() if held is None else held
         pipeline = _configured(pipeline, stated, stated=stated)
     return _cache_manifest(consumed, pipeline.stages, read)
