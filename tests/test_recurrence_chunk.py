@@ -1004,7 +1004,7 @@ def _gradient_arms(hooks, starts, **shape):
 @pytest.mark.parametrize(('hooks', 'packed', 'seeds'), [
     pytest.param(HOOKS[2], False, 8, id='write-one',
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
-    pytest.param(HOOKS[2], True, 8, id='write-packed',
+    pytest.param(HOOKS[2], 'unbounded', 8, id='write-packed',
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
     pytest.param(HOOKS[6], False, 8, id='decayed-write-one',
                  marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
@@ -1035,8 +1035,9 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
     with no port), the truth the recurrence a token at a time in float64."""
     starts = jnp.asarray(marked(PACKED_DOCUMENTS, LENGTH))[:ROWS] if packed else None
     drawn, restarted, truth = _gradient_arms(hooks, starts, value_heads=UNDELTA_HEADS)
-    # Eight-draw sites exercise the unbounded layout. Larger sites use the layer's document bound.
-    bound = {'max_segments': MOST_DOCUMENTS} if packed and seeds > 8 else {}
+    # Packed calls take the layer's document bound; the write's alone the unbounded layout (a slot a token,
+    # alike for every form), whose dead slots the interpreter walks one by one, most of a packed draw's time.
+    bound = {'max_segments': MOST_DOCUMENTS} if packed and packed != 'unbounded' else {}
 
     def on(kernel):
         return restarted(functools.partial(chunk_on, kernel, hooks, chunk_size=CHUNK, **bound))

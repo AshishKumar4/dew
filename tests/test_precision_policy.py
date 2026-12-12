@@ -864,13 +864,12 @@ def test_a_cuda_program_dividing_exactly_compiles_with_fp32_division_rounded_to_
 
 
 ROUNDED_SITES_COMPILE = """
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 import jax
 jax.devices()
 import jax.numpy as jnp
 import numpy as np
 from kernel_compile import compiling_for, lowered_for
-from dew import jit
 from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
 from dew.diffusion.schedules import DiscreteNoiseScheduler
 from dew.nn.division import divided_exactly
@@ -900,22 +899,23 @@ def divided_gradient(x, y):
 image = jax.ShapeDtypeStruct((2, 4, 8, 8), jnp.float32)
 steps = jax.ShapeDtypeStruct((16,), jnp.int32)
 rows = jax.ShapeDtypeStruct((8, 128), jnp.float32)
-@jax.jit
-def block(x):
-    return formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -127))
 
+@jax.jit
 def quantize(x):
-    return block(x)
+    return formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -127))
 
 mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90"), ("data",))
 with compiling_for("sm90", mesh), generation.run_precision(NVFP4):
-    inputs = jax.ShapeDtypeStruct(rows.shape, rows.dtype, sharding=jax.sharding.NamedSharding(
-        mesh, jax.sharding.PartitionSpec()))
-    program = jit(quantize)
+    inputs = rows.update(sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+    program = options.jit(quantize)
     assert not compiling.exactly_divided(program.lower(inputs))
     program.compiled(inputs)
-    ftz = options.owned_program(quantize, step={"xla_gpu_ftz": True})
-    assert not compiling.exactly_divided(ftz._targeted_trace(inputs).lower())
+    flags = os.environ["XLA_FLAGS"]
+    os.environ["XLA_FLAGS"] = flags + " --xla_backend_extra_options=-nvptx-prec-divf32=2"
+    for override in ({"xla_gpu_ftz": True}, {options.BACKEND_OPTIONS: "-nvptx-prec-divf32=1"}):
+        call = options.owned_program(quantize, step=override)
+        assert not compiling.exactly_divided(call._targeted_trace(inputs).lower())
+    os.environ["XLA_FLAGS"] = flags
 sites = {apg_projection: (image, image), apg_clip: (image,), min_snr_weight: (steps,),
          schedule_snr: (steps,), divided_gradient: (rows, rows), quantize: None}
 dumped = pathlib.Path(sys.argv[1])

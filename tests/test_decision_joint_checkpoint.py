@@ -21,6 +21,7 @@ TINY = FIXTURES / "joint_checkpoint" / "tiny"
 BACKBONE = FIXTURES / "hf" / "qwen38-dense-tiny"
 LAYA_TINY = FIXTURES / "laya" / "tiny"
 CASES = json.loads((FIXTURES / "laya" / "cases.json").read_text())
+CODE_ROWS = np.arange(64, dtype=np.float32).reshape(2, 32)
 
 
 @attending("xla")
@@ -32,9 +33,8 @@ def test_a_joint_release_answers_as_its_own_model(tmp_path):
     Its logits are judged against the release's over drawn requests by check 1
     (tests/test_release_parity.py: `joint joint`, and `joint fla` where its
     Gated DeltaNet runs the port, fla's algorithm)."""
-    for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
-        (tmp_path / source.name).symlink_to(source.resolve())
-    decide = replace(Decide.from_pretrained(tmp_path), confidence=TopProbability())
+    loaded = Decide.from_pretrained(released("joint", tmp_path / "release"))
+    decide = replace(loaded, confidence=TopProbability())
     layouts = json.loads((TINY / "layouts.json").read_text())
     with np.load(TINY / "logits.npz") as logits:
         for case, request in CASES.items():
@@ -63,6 +63,27 @@ def released(kind: str, directory: Path) -> Path:
     if kind in ("slot", "slot_lm"):
         source, _ = slot_release(directory, "head" if kind == "slot" else "slot_lm")
         return source
+    if kind == "code":
+        from safetensors.numpy import save_file
+
+        from dew.data.text import HFTokenizer
+
+        # The code rows replace the decoder's vocabulary head; the release stores only its trunk.
+        trunk = Pretrained.load(BACKBONE, text_only=True, prediction_depths=0, param_dtype="float32")
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps(trunk.config))
+        tensors = dict(trunk.export())
+        del tensors["lm_head.weight"]
+        save_file(tensors, str(directory / "model.safetensors"))
+        tokenizer = HFTokenizer(str(BACKBONE), local_files_only=True)
+        tokenizer.save_pretrained(directory)
+        codes = ["A", "B"]
+        config = {"format_version": 1, "attention_mode": "noncausal_full_attention", "pooling": "last",
+                  "prompt_format": "quick-empty-think-medium-v1", "codes": codes,
+                  "token_ids": [tokenizer.encode(code, add_special_tokens=False)[0] for code in codes]}
+        (directory / "decision_config.json").write_text(json.dumps(config))
+        save_file({"weight": CODE_ROWS}, str(directory / "readout.safetensors"))
+        return directory
     directory.mkdir()
     for source in [*BACKBONE.iterdir(), TINY / "joint_head_config.json", TINY / "joint_head.safetensors"]:
         (directory / source.name).symlink_to(source.resolve())
@@ -70,19 +91,45 @@ def released(kind: str, directory: Path) -> Path:
 
 
 @attending("xla")
-@pytest.mark.parametrize("kind", ["joint", "slot", "slot_lm", "laya"])
+@pytest.mark.parametrize("kind", ["joint", "slot", "slot_lm", "laya", "code"])
 def test_a_decision_release_exports_every_tensor_it_saves(tmp_path, kind):
     """A release's `export` is every tensor its `save` writes, the readout's beside the backbone's, by
     its name in the release's files, so a weight push (`NCCLPush`) sends the whole task, where an
     inherited export once gave the backbone's tensors alone; `backbone` exports the backbone alone,
     the saved backbone's tensors."""
-    bundle = Pretrained.load(released(kind, tmp_path / "release"), dtype="float32")
+    source = released(kind, tmp_path / "release")
+    bundle = Pretrained.load(source, dtype="float32")
+    if kind == "code":
+        from safetensors.numpy import save_file
+
+        from dew.decision.sources import PretrainedDecision
+
+        assert isinstance(bundle, PretrainedDecision)
+        np.testing.assert_array_equal(bundle.head_variables["params"]["rows"], CODE_ROWS)
+        with pytest.raises(ValueError):
+            bundle.save(tmp_path / "saved")
+        weights = str(source / "readout.safetensors")
+        save_file({"weight": CODE_ROWS[:1]}, weights)
+        with pytest.raises(ValueError):
+            Pretrained.load(source, weights=False)
+        save_file({"weight": CODE_ROWS}, weights)
+        path = source / "decision_config.json"
+        malformed = {"passes": 2, "blocks": [[0]]}
+        path.write_text(json.dumps({**json.loads(path.read_text()), "midloop": malformed}))
+        with pytest.raises(ValueError):
+            Pretrained.load(source, weights=False)
+        return
     exported = bundle.export()
     bundle.save(tmp_path / "saved")
     written = written_tensors(tmp_path / "saved")
     assert exported.keys() == written.keys()
     for name, tensor in written.items():
         np.testing.assert_array_equal(np.asarray(exported[name]), tensor, err_msg=name, strict=True)
+    if kind == "slot":
+        from dew.decision.layout import SegmentLayout
+
+        with pytest.raises(ValueError):
+            replace(bundle, layout=SegmentLayout.joint_row()).release_plan()
     if kind != "laya":
         backbone = bundle.backbone()
         assert not hasattr(backbone, "head_variables")
