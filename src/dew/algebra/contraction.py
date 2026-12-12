@@ -1,5 +1,6 @@
 """Scaled multilinear contractions (`scaled_contract`, `contracted`): a scalar times an einsum of operands as
-a reference forms it, the scalar on its first operand, its derivatives JAX's."""
+a reference forms it (on its first operand, `scaled_contract`; after its product, `contracted`), its
+derivatives JAX's."""
 
 from __future__ import annotations
 
