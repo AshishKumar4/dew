@@ -47,19 +47,23 @@ def barren_bound(stages: Sequence[Stage], passes: tuple[int, int] | None, ran: i
     eligible = (Shuffle, Slice, Limit, Map, MapWithIndex, Filter, Prefetch, Workers, Artifact)
     if not rows or not all(isinstance(stage, eligible) for stage in before):
         return None
-    if any(not isinstance(stage, (Map, Filter, Prefetch)) or _volatile(stage)
-           for stage in stages[at + 1:ran]):
-        return None
+    # Each window permutes only its own rows. The two ends of a rejection streak may each move
+    # by at most window - 1 places; the displacements add across successive shuffles.
+    slack = 0
+    for stage in stages[at + 1:ran]:
+        if isinstance(stage, Shuffle) and stage.window is not None:
+            slack += 2 * (stage.window - 1)
+        elif not isinstance(stage, (Map, Filter, Prefetch)) or _volatile(stage):
+            return None
     shuffled, certain = False, True
     for stage in before:
         if isinstance(stage, Shuffle):
             shuffled = True
         elif varies(stage) or (shuffled and isinstance(stage, (Slice, Limit))):
             certain = False
-    if certain and (not shuffled or shares == 1):
-        return Streak(rows)
-    return Streak(rows, tuple(_identity(stage).name for stage in before
-                              if varies(stage) or isinstance(stage, Shuffle)))
+    varying = () if certain and (not shuffled or shares == 1) else tuple(
+        _identity(stage).name for stage in before if varies(stage) or isinstance(stage, Shuffle))
+    return Streak(rows, varying, slack)
 
 
 class Passes(pygrain.IterDataset):
