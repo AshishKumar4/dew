@@ -372,25 +372,42 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     np.testing.assert_array_equal(np.asarray(taken[:, 0], np.float32), 128.0)
 
 
-@pytest.mark.parametrize("program", ["jitted", "op by op"])
+@pytest.mark.parametrize("program", ["jitted", "op by op", "launched"])
 def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
-    """Padded blocks and non-square grouped matrices agree in both storage orders."""
+    """Padded blocks and non-square grouped matrices agree in both storage orders; one launch
+    (`mx_quantize.launch`, interpreted) writes XLA's bytes in each, at NaN, infinities and subnormals too."""
+    from dew.nn.kernels import mx_quantize
     from dew.nn.kernels.formats import MxFp8
 
     x = np.zeros((2, 3, 64), np.float32)
     x[..., 32:] = np.linspace(-448, 448, 32) * np.exp2(np.arange(6).reshape(2, 3, 1) - 8)
+    x[0, 1, 32:] *= 2.0 ** -130
+    x[1, 2, 32:36] = np.nan, np.inf, -np.inf, 2.0 ** -140
     def quantized(x, *, transpose=False):
+        if program == "launched":
+            return MxFp8(*mx_quantize.launch(jnp.asarray(x), transpose=transpose, interpret=True)), None
         operand = MxFp8.quantized(x, transpose=transpose)
         return operand, operand.decoded()
 
     run = jax.jit(quantized, static_argnames="transpose")
-    expected, values = run(x)
-    with jax.disable_jit(program != "jitted"):
-        got, out = run(x.swapaxes(-1, -2), transpose=True)
-    for a, b in ((got.codes, expected.codes), (got.scales, expected.scales)):
-        np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    np.testing.assert_array_equal(out, values)
-    np.testing.assert_array_equal(np.asarray(out)[..., :32], x[..., :32])
+    with generation.chosen(mx_quantize="xla"):  # XLA's bytes, apart from the launch under test
+        expected, values = jax.jit(MxFp8.quantized)(x), jax.jit(lambda x: MxFp8.quantized(x).decoded())(x)
+    for transpose, source in ((False, x), (True, x.swapaxes(-1, -2))):
+        with jax.disable_jit(program == "op by op"):
+            got, out = run(source, transpose=transpose)
+        for a, b in ((got.codes, expected.codes), (got.scales, expected.scales)):
+            np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+        if out is not None:
+            np.testing.assert_array_equal(out, values)
+            np.testing.assert_array_equal(np.asarray(out)[..., :32], x[..., :32])
+    if program == "launched":  # named on a B300, the quantizer's route is the launch, lowered for CUDA
+        mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm103")
+        for transpose in (False, True):
+            with (generation.assumed("sm103"), jax.sharding.use_abstract_mesh(mesh),
+                  generation.routes() as routes, generation.chosen(mx_quantize="pallas")):
+                jax.jit(functools.partial(MxFp8.quantized, transpose=transpose)).trace(
+                    jax.ShapeDtypeStruct((256, 2560), jnp.bfloat16)).lower(lowering_platforms=("cuda",))
+            assert [(route.choice, route.kernel) for route in routes] == [("mx_quantize", "pallas")], routes
 
 
 def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():

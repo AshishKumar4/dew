@@ -58,6 +58,7 @@ class Kernels:
     low_rank: Literal['fused', 'xla'] | None = None
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
     merge: Literal['mosaic', 'triton'] | None = dataclasses.field(default=None, kw_only=True)
+    mx_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     mxfp8: Literal['mosaic', 'xla'] | None = None
     narrow_copies: Literal['off', 'on'] | None = None
     nvfp4: Literal['packed', 'xla'] | None = None

@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as jnp
 import mx_matrix
+import pytest
 from blockwise_matrix import step_operands
 from reference_error import assert_as_exact, with_gradients
 
@@ -25,25 +26,30 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
                     operands = ((rows * 2, 2560), (2560, 9216), (rows * 2, 9216))
                     jax.eval_shape(train, *(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in operands))
                 taken = [(r.kernel, r.forced) for r in routes if r.choice == choice]
-                # The forward's and input gradient's cells measured; NVFP4's one-group kernel gradient, its
+                # The forward's and input gradient's cells measured; the one-group kernel gradient, its
                 # product over the tokens, at a cell no receipt timed.
-                unmeasured = [("xla", None)] * (choice == generation.Choice.NVFP4_BLOCK)
-                assert taken == [(expected, None)] * 2 + unmeasured, (preset, rows, taken)
+                assert taken == [(expected, None)] * 2 + [("xla", None)], (preset, rows, taken)
 
 
-def test_an_mxfp8_projections_training_step_is_on_par():
-    """Check both gradients and the output against sums of decoded values."""
-    blocks = jnp.asarray([1, 0, 2], jnp.int32)
+@pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
+def test_an_mxfp8_projections_training_step_is_on_par(blocks):
+    """Check both gradients and the output against sums of decoded values; one group's kernel gradient is the
+    recipe's own MX product over the tokens."""
+    blocks = jnp.asarray(blocks, jnp.int32)
 
     def projection(x, w):
         with generation.chosen(mxfp8="xla"):
             return projections.mxfp8_projection(x, w, blocks, out_dtype=jnp.float32)
 
-    x, w, cotangent = step_operands(0)
+    def draw(seed):
+        x, w, cotangent = step_operands(seed)
+        return x, w[:len(blocks)], cotangent
+
+    x, w, cotangent = draw(0)
     with jax.numpy_dtype_promotion("strict"):  # a strict run reaches the recipe's decodes, 16-bit and fp32
         jax.eval_shape(with_gradients(projection), x.astype(jnp.bfloat16), w.astype(jnp.bfloat16), cotangent)
     plain = mx_matrix.recipe_truth(blocks, jnp.float32)
-    assert_as_exact(jax.jit(with_gradients(projection)), jax.jit(with_gradients(plain)), step_operands,
+    assert_as_exact(jax.jit(with_gradients(projection)), jax.jit(with_gradients(plain)), draw,
                     "mxfp8 training step", seeds=8,
                     truth_fn=with_gradients(mx_matrix.recipe_truth(blocks)))
 
