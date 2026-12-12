@@ -32,16 +32,6 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
                 # The forward, its input gradient and the one-group kernel gradient (its product over the
                 # tokens) each planned, so each the template's, unnamed.
                 assert taken == [("mosaic", None)] * 3, (preset, rows, taken)
-        # A mixture of experts' grouped projection: its kernel gradient over each group's tokens the
-        # template's grouped launch (`MosaicMxTgmm`), unnamed.
-        blocks = jnp.asarray([32, 0, 64], jnp.int32)
-        with generation.routes() as routes, tuning.seen() as seen:
-            jax.eval_shape(lambda x, w, g: jax.vjp(lambda x, w: projections.mxfp8_projection(
-                x, w, blocks, out_dtype=x.dtype), x, w)[1](g), *(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-                                                                for shape in ((12288, 2560), (3, 2560, 9216),
-                                                                              (12288, 9216))))
-        assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
-        assert any(isinstance(each.op, grouped_quantized.MosaicMxTgmm) for each in seen), seen
         # A gated MLP's chain: its products the template's, its up epilogue too; MXFP8's rows and matrices
         # quantized by the quantizing launch.
         shapes = ((24576, 2560), (2560, 9216), (2560, 9216), (9216, 2560))
@@ -56,6 +46,17 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
             assert {r.kernel for r in routes if r.choice == choice} == {"mosaic"}, (choice, routes)
             quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
             assert scales or (len(quantized) >= 4 and set(quantized) == {"pallas"}), routes
+    with generation.assumed("sm103"), projection_role("mlp"):
+        # A mixture of experts' grouped projection: its kernel gradient over each group's tokens the
+        # template's grouped launch (`MosaicMxTgmm`), unnamed.
+        blocks = jnp.asarray([32, 0, 64], jnp.int32)
+        with generation.routes() as routes, tuning.seen() as seen:
+            jax.eval_shape(lambda x, w, g: jax.vjp(lambda x, w: projections.mxfp8_projection(
+                x, w, blocks, out_dtype=x.dtype), x, w)[1](g), *(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+                                                                for shape in ((12288, 2560), (3, 2560, 9216),
+                                                                              (12288, 9216))))
+        assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
+        assert any(isinstance(each.op, grouped_quantized.MosaicMxTgmm) for each in seen), seen
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])

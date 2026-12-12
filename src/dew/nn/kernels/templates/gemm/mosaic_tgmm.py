@@ -108,27 +108,19 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     prologue or split; with `step_scales` besides (`row_scales` `[rows / 128, depth]`, `column_scales`
     `[rows / 128, width]`, fp32; exact sums, 128-row steps), each step's partial times its depth rows' and
     columns' scales before its add (`gmm`'s `step_scales`: a blockwise FP8 recipe's kernel gradient, row
-    4518); with `mx_scales` instead (each operand's block scales along its rows, `[depth / 128, rows / 128,
-    32, 16]` and `[width / 128, rows / 128, 32, 16]` as `mosaic_sm100.scales_tiled` lays them out), its
-    products scale each block in the instruction (`gmm`'s `mx_scales`: an MX or NVFP4 recipe's kernel
-    gradient over its tokens, on a family whose products take block scales; `_mx_refused`). `gather`, a table
-    for either operand (`(lhs_table, rhs_table)`, int32 `[rows]` or None), makes
-    the rows that operand's rows at the table's entries, read where they lie (`gmm`'s `gather`: a mixture of
-    experts' tokens, and a scattered product's cotangent at its slots, row 1376), on a ring family's
-    producer, with no rows-contiguous layout, step scales or dense call. `registers`, `shared` and
+    4518); with `mx_scales` instead (each operand's block scales along its rows as `mosaic_sm100.scales_tiled`
+    lays them out), its products scale each block in the instruction (`gmm`'s `mx_scales`: an MX or NVFP4
+    recipe's kernel gradient, `_layout_refused`). `gather`, a table for either operand (`(lhs_table,
+    rhs_table)`, int32 `[rows]` or None), makes the rows that operand's rows at the table's entries, read
+    where they lie (`gmm`'s `gather`: a mixture of experts' tokens, and a scattered product's cotangent at
+    its slots, row 1376), on a ring family's producer, with no rows-contiguous layout, step scales or dense
+    call. `registers`, `shared` and
     `balanced` as `gmm`'s, its split's runs at the tile unsplit, as the launch prices them. A ping-pong tile
     (`Tiles.pingpong`) is a call's whose stages are read as loaded (`_pingpong_refused`)."""
     block_m, block_k = tiles.block_m, tiles.block_k
     family = family_of(tiles, lhs.dtype)
-    if k_major and (prologue is not None or tiles.splits > 1 or (step_scales is not None and (
-            not exact_sums or block_k != SCALE_DEPTH))):
-        raise ValueError(f"a rows-contiguous kernel gradient takes no prologue or split, and its step "
-                         f"scales an exact {SCALE_DEPTH}-row step, not {tiles}")
-    if prologue is not None and not family.issues_in_consumers:
-        raise ValueError(f"a kernel gradient's prologue requires consumer-issued products, not {tiles}'s")
-    _mx_refused(mx_scales, tiles, family, transpose_rhs=k_major,
-                plain=not exact_sums and all(part is None for part in (prologue, step_scales, gather))
-                and not beside)
+    _layout_refused(tiles, family, k_major=k_major, prologue=prologue, scales=(step_scales, mx_scales),
+                    exact_sums=exact_sums, apart=(gather, beside))
     gather = grouped_launch.tgmm_gather(gather)
     tables = (None, None) if gather is None else gather
     _tgmm_tables_refused(tables, tiles, family, dense=dense, k_major=k_major,
@@ -208,6 +200,25 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, mx_scales=mx_scales, unstaged=unstaged, registers=registers, shared=shared,
         walk=walk, origin=origin, beside=side_by_side, beside_operands=beside)
+
+
+def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prologue, scales: tuple,
+                    exact_sums: bool, apart: tuple) -> None:
+    """Dew: `tgmm`'s refusal of a call its layout does not take: a rows-contiguous call's prologue or split,
+    or its step scales (`scales`' first) at other than an exact 128-row step; a prologue on a family whose
+    products its consumers do not issue; and block scales (`scales`' second) but on a family whose products
+    take them, rows-contiguous, plainly summed, with no prologue, step scales, table or cotangents beside
+    (`apart`: the gather tables and those cotangents; `_mx_refused`)."""
+    step_scales, mx_scales = scales
+    if k_major and (prologue is not None or tiles.splits > 1 or (step_scales is not None and (
+            not exact_sums or tiles.block_k != SCALE_DEPTH))):
+        raise ValueError(f"a rows-contiguous kernel gradient takes no prologue or split, and its step "
+                         f"scales an exact {SCALE_DEPTH}-row step, not {tiles}")
+    if prologue is not None and not family.issues_in_consumers:
+        raise ValueError(f"a kernel gradient's prologue requires consumer-issued products, not {tiles}'s")
+    gather, beside = apart
+    _mx_refused(mx_scales, tiles, family, transpose_rhs=k_major, plain=not exact_sums and not beside
+                and all(part is None for part in (prologue, step_scales, gather)))
 
 
 def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis: int, multiple: int,
@@ -409,32 +420,27 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     grid = walk.grid  # `pricing.tgmm_walk`'s, which its planner prices too
     pair, pairs = tiles.cluster, multiprocessors // tiles.cluster
     stepped, read, fixed = stepped_sides(family, prologue_axes, 'rows')
-    blocked = mx_scales is not None
+    blocked, scaled = mx_scales is not None, step_scales is not None or mx_scales is not None
     allocations, parts = _tgmm_allocated(
         family, tiles, operands, (prologue_operands, prologue_axes), out_dtype=out_dtype, m=m,
         interpret=bool(interpret), unstaged=unstaged, k_major=k_major, scaled=step_scales is not None,
-        blocked=blocked, plain=not exact_sums and all(side is None for side in (step_scales, mx_scales, tail,
-                                                                               beside)))
+        blocked=blocked, plain=not exact_sums and not scaled and tail is None and beside is None)
     prefetching = tgmm_prefetches(family, tiles, rows, lhs.dtype, generation.gpu_target(),
                                   dense=bool(stated) and g == 1, prologue=prologue,  # a split's runs none
-                                  scaled=step_scales is not None or blocked, exact_sums=exact_sums,
-                                  interpret=bool(interpret))
+                                  scaled=scaled, exact_sums=exact_sums, interpret=bool(interpret))
 
     def body(sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem, lhs_gmem,
              rhs_gmem, *refs):
-        table_gmems, beside_gmems, side_gmems, scale_gmems, workspace, o_gmems = _tgmm_refs(
-            tables, refs, tail=tail, scaled=step_scales is not None or blocked, beside=len(beside_operands))
-        # Its scale refs, an MX gradient's block scales or a blockwise one's step scales (`_tgmm_refs`).
-        scale_gmems, mx_gmems = (None, scale_gmems) if blocked else (scale_gmems, None)
+        table_gmems, beside_gmems, side_gmems, (scale_gmems, mx_gmems), workspace, o_gmems = _tgmm_refs(
+            tables, refs, tail=tail, scaled=scaled, blocked=blocked, beside=len(beside_operands))
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
             _tgmm_scheduled, groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem),
             operands=(lhs_gmem, rhs_gmem, side_gmems), tail=tail, programs=pairs, grid=grid,
             tiles=tiles, stepped=stepped, prologue_axes=prologue_axes, interpreted=bool(interpret),
             k_major=k_major, scale_gmems=scale_gmems, mx_gmems=mx_gmems, table_gmems=table_gmems,
-            origin=origin,
-            dense_steps=stated, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)),
-            parts=parts)
+            origin=origin, dense_steps=stated,
+            beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)), parts=parts)
 
         def scope(fixed_smems, fixed_barriers, *meeting, streams):
             halves = meeting[0] if meeting else None
@@ -476,7 +482,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, pingpong=tiles.pingpong,
                            unrolled=_gradient_unrolled(family, unstaged=unstaged, exact_sums=exact_sums,
-                                                       scaled=step_scales is not None or blocked),
+                                                       scaled=scaled),
                            producer=tiles.producers.of(TGMM), exchanged=allocations.exchanged,
                            chunks=tiles.stated(allocations.outputs, family), whole=allocations.whole,
                            **_summed(family, tiles, exact_sums, allocations.held),
@@ -610,16 +616,19 @@ def _tables_placed(tables: tuple, refs: tuple) -> tuple:
     return tuple(placed), refs
 
 
-def _tgmm_refs(tables: tuple, refs: tuple, *, tail, scaled: bool, beside: int = 0) -> tuple:
+def _tgmm_refs(tables: tuple, refs: tuple, *, tail, scaled: bool, blocked: bool = False,
+               beside: int = 0) -> tuple:
     """Dew: a `tgmm` kernel's refs past its rows and cotangent, named: its gather tables' (`_tables_placed`),
-    the further cotangents side by side (`beside` of them), its side operands', its step scales' (where
-    `scaled`), a balanced `tail`'s partials (None without one), and its outputs'."""
+    the further cotangents side by side (`beside` of them), its side operands', its scales' (where `scaled`:
+    its step scales' and its block scales', the one its kind, `blocked`, the other None), a balanced `tail`'s
+    partials (None without one), and its outputs'."""
     table_gmems, refs = _tables_placed(tables, refs)
     beside_gmems, refs = refs[:beside], refs[beside:]
     side_gmems, o_gmems = list(refs[:-1 - beside]), refs[-1 - beside:]
     side_gmems, workspace = (side_gmems, None) if tail is None else (side_gmems[:-1], side_gmems[-1])
     scale_gmems, side_gmems = scales_of.apart(side_gmems, scaled)
-    return table_gmems, beside_gmems, side_gmems, scale_gmems, workspace, o_gmems
+    scales = (None, scale_gmems) if blocked else (scale_gmems, None)
+    return table_gmems, beside_gmems, side_gmems, scales, workspace, o_gmems
 
 
 def _sides_loaded(family: mosaic.Family, side_gmems: list, prologue_axes: tuple, fixed: tuple, refs: list,

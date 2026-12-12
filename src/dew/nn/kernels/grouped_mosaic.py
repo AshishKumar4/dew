@@ -455,13 +455,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         rows where its producer gathers them beside the matrix's whole loads (`Transport.gathers_rows`,
         `gathers_alone`); a prologue over a side tile where its kernels lower one (`takes_prologue_tiles`); a
         paired product where it takes a pair (`takes_pairs`); a step that prepares its operands (a prologue's
-        rewrite, a consumer's own share of the rows' stage, an exactly summed step's product
+        rewrite, a consumer's own share of the rows' stage, which a rows-contiguous kernel gradient's whole
+        steps of one group never need, an exactly summed step's product
         apart, but where its persistent walk sums the windows itself, `sums_in_persist`, or rewrites the
         stage in a role of its own, `rewrites_in_persist`) where its consumers issue their products."""
         dtype = ba.arguments['tokens'].dtype
         summed = bool(ba.arguments.get('exact_sums'))
         prepared = ((ba.arguments['hooks'].prologue is not None and not self._prologue_rewritten(ba, family))
-                    or (self.STAGED_ROWS and not self.unstaged(ba) and not self.rewritten(ba, family))
+                    or (self.STAGED_ROWS and not self.K_MAJOR and not self.unstaged(ba)
+                        and not self.rewritten(ba, family))
                     or (summed and not family.sums_in_persist))
         # Gathered/scattered rows (`gmm_call`'s `gather`/`scatter`) require a ring family's gather/scatter.
         gathered = ba.arguments.get('gather') is not None

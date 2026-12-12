@@ -591,12 +591,13 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
         d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
                             decoded=_mx_decoded(x, cotangent))[None]
     elif one is None and block_scaled_gradient_takes(
-            *(MxFp8.laid(each, transpose=True) for each in (x, cotangent)), group_blocks, MXFP8,
+            MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, MXFP8,
             whole=launched_whole(x, cotangent), interpret_on_cpu=interpret):
         # The template's grouped kernel gradient over each group's tokens, its operands alone quantized to
         # codes along them.
-        d_w = block_scaled_gradient(*(MxFp8.quantized(each, transpose=True) for each in (x, cotangent)),
-                                    group_blocks, MXFP8, interpret_on_cpu=interpret).astype(w.dtype)
+        rows, cotangents = MxFp8.quantized(x, transpose=True), MxFp8.quantized(cotangent, transpose=True)
+        d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8,
+                                    interpret_on_cpu=interpret).astype(w.dtype)
     else:
         d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x, cotangent))
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
