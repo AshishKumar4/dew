@@ -1530,8 +1530,9 @@ def _moment_second_decoupled(slot) -> list:
     one_bind = (eq(o_n).to(one_of(n)), eq(fill_n).to(filled(to_n)))
 
     def state(side) -> _MomentState:
-        return (Term.state(i, side), Term.state(i_hi, side), Term.state(i_sc, side), Term.state(i_n, side),
-                Term.state(i_ax, side), Term.state(i_sx, side), Term.state(i_ay, side), Term.state(i_sy, side))
+        return (Term.state(i, side), Term.state(i_hi, side), Term.state(i_sc, side),
+                Term.state(i_n, side), Term.state(i_ax, side), Term.state(i_sx, side),
+                Term.state(i_ay, side), Term.state(i_sy, side))
 
     first = state(0)
     cov_done = _m_finish_c(String("cov"), n, *first, sign)

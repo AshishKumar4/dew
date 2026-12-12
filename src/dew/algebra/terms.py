@@ -299,7 +299,7 @@ class Opaque:
 
     equation: jcore.JaxprEqn
     inputs: list[Term | None]
-    literals: list[object]
+    literals: list[jax.typing.ArrayLike | None]
     outputs: list[int]
 
 
@@ -1332,7 +1332,7 @@ def materialized(proof: Analysis) -> Region:
         assign(var, Term.leaf(index))
         return index
 
-    def sources(atoms) -> tuple[list[Term | None], list[object]]:
+    def sources(atoms) -> tuple[list[Term | None], list[jax.typing.ArrayLike | None]]:
         return ([None if isinstance(atom, jcore.Literal) else env[atom] for atom in atoms],
                 [atom.val if isinstance(atom, jcore.Literal) else None for atom in atoms])
 
