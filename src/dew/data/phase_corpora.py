@@ -1,6 +1,7 @@
 """Corpora phases share (`dew.data.pipeline.Phases`): what a phase reads (`_corpora`) and where among its
 mixes (`_placed`), a corpus by its content however a chain names it (`_corpus_key`), and the members each
-phase on its own stream continues another's by (`_shared_streams`); of phases read in one global order, each corpus by its name
+phase on its own stream continues another's by (`_shared_streams`); of phases read in one global order,
+each corpus by its name
 (`_order_keys`), what those before one trained of it (`_Trained`, `_delivered`) and the phase reading it
 on past it (`_continued`)."""
 
@@ -40,7 +41,7 @@ def _corpus_key(chain: Pipeline, *, local: bool = False) -> str:
     (`Source.fingerprint`); a concatenation's, its members' in order, each what it reads and the steps it
     reads it through (`dew.data.plan.structured`). With `local`, a store whose content only its name states
     (a Grain dataset, a torch dataset, an iterator), given none, is besides the one object it is in this
-    process (its `id`), which `_corpus_keys` reads its run's corpora apart by and no saved key states: its
+    process (its `id`), which distinguishes the run's corpora but no saved key states: its
     description names an unnamed store by its type alone, alike for two torch datasets of one class (train
     1490's P-F7)."""
     def read_of(pipeline: Pipeline) -> JSON:
@@ -58,23 +59,25 @@ def _corpus_key(chain: Pipeline, *, local: bool = False) -> str:
     return fingerprint(read_of(chain))
 
 
-def _corpus_keys(phases: Phases) -> Callable[[Pipeline], str]:
-    """The first local store with a content keeps the original cursor key. Other anonymous stores
-    stating that same content receive stable ordinals in phase order, even if later phases are appended."""
+def _corpus_reads(phases: Phases) -> dict[str, list[tuple[int, Pipeline]]]:
+    """A cursor key and its occurrences in phase order. Distinct unnamed stores with identical content
+    get disjoint ordinals; appending a phase never changes an earlier occurrence's key."""
     names: dict[str, dict[str, str]] = {}
     assigned: dict[int, str] = {}
-    for pipeline in phases.pipelines:
+    reads: dict[str, list[tuple[int, Pipeline]]] = {}
+    for index, pipeline in enumerate(phases.pipelines):
         for chain in _corpora(pipeline):
-            identity = id(chain.source)
-            if identity in assigned:
-                continue
-            content = _corpus_key(chain)
-            pool = names.setdefault(content, {})
-            local = _corpus_key(chain, local=True)
-            if local not in pool:
-                pool[local] = content if not pool else fingerprint({"content": content, "place": len(pool)})
-            assigned[identity] = pool[local]
-    return lambda chain: assigned[id(chain.source)]
+            store = id(chain.source)
+            if store not in assigned:
+                content = _corpus_key(chain)
+                local = _corpus_key(chain, local=True)
+                aliases = names.setdefault(content, {})
+                if local not in aliases:
+                    aliases[local] = (fingerprint({"content": content, "place": len(aliases)})
+                                      if aliases else content)
+                assigned[store] = aliases[local]
+            reads.setdefault(assigned[store], []).append((index, chain))
+    return reads
 
 
 def _order_keys(phases: Phases, records: Callable[[Pipeline], int | None]) -> _OrderKeys:
@@ -275,12 +278,6 @@ def _shared_streams(phases: Phases) -> tuple[Phases, tuple[dict[str, str], ...]]
     """
     chains = list(phases.pipelines)
     by_phase: list[dict[str, str]] = [{} for _ in chains]
-    reads: dict[str, list[tuple[int, Pipeline]]] = {}
-    key = _corpus_keys(phases)
-    for i, pipeline in enumerate(chains):
-        for corpus in _corpora(pipeline):
-            reads.setdefault(key(corpus), []).append((i, corpus))
-
     @functools.cache
     def direct(i: int) -> dict[int, str]:
         # Built once per mix, not once per member. A repeated object is reached by its first key,
@@ -294,7 +291,7 @@ def _shared_streams(phases: Phases) -> tuple[Phases, tuple[dict[str, str], ...]]
             keys.setdefault(id(part), name)
         return keys
 
-    for corpus, occurrences in reads.items():
+    for corpus, occurrences in _corpus_reads(phases).items():
         first = occurrences[0][0]
         if occurrences[-1][0] == first:
             continue
@@ -309,8 +306,8 @@ def _shared_streams(phases: Phases) -> tuple[Phases, tuple[dict[str, str], ...]]
             name = direct(i).get(id(chain))
             if name is None:
                 other = next(index for index, _ in occurrences if index != i)
-                raise ValueError(f"phases {min(i, other)} and {max(i, other)} share {_name(chain)}, but phase "
-                                 f"{i} reads it inside another chain; use a direct mix member in each phase")
+                raise ValueError(f"phases {min(i, other)} and {max(i, other)} share {_name(chain)}, "
+                                 f"but phase {i} does not read it as a direct mix member")
             if previous is not None:
                 stages, key_name = previous
                 if not _same_view(stages, chain.stages):

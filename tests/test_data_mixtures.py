@@ -518,7 +518,7 @@ def test_a_packed_stream_asks_each_corpus_its_position_only_after_the_corpus_rea
         assert packed_rows(resumed, 4) == rest
 
 
-def test_a_weighted_packed_pass_counts_and_scores_every_corpus(packed_pair):
+def test_a_weighted_packed_pass_counts_and_scores_every_corpus(packed_pair, tmp_path):
     """The pass is the fewest windows in which every corpus has been read once, and
     the validation pass reads each held-out window at most once."""
     stores = dict.fromkeys(packed_pair, 1.)
@@ -536,7 +536,7 @@ def test_a_weighted_packed_pass_counts_and_scores_every_corpus(packed_pair):
     # A short held-out token file forms no complete window. Its mixture ends before any row;
     # the training split still yields complete windows, and a short training mixture is refused.
     short = Pipeline(TokenFiles(document_dir(tmp_path / "short", [[7]]))).windows(8)
-    whole = Pipeline(TokenFiles(first)).windows(8)
+    whole = Pipeline(TokenFiles(packed_pair[0])).windows(8)
     validation = mix([short, whole], by="tokens").batch(1)
     run = compile(whole.repeat().batch(1), validation=validation, read="memory", loading=READ)
     with contextlib.closing(run.train(DataPartition())) as training:
