@@ -64,7 +64,7 @@ from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
 from ..dspark import DSpark
-from ..engram import Engram, EngramHashes, EngramLayer, PLELayer
+from ..engram import Engram, EngramHashes
 from ..flops import counted_flops, parameter_flops
 from ..gemma3n import AltUp, clamped_predictions, rescale_to
 from ..hyper_connections import Carried, HyperConnections, enter_streams, leave_streams, stream_head
@@ -988,15 +988,7 @@ class CausalTransformer(LinearProducts):
             routed=spec.routed,
             media_routed=(spec.routed and not spec.hash_routed
                           and self.mixture is not None and self.mixture.media_bias),
-            engram=None if spec.engram is None or self.engram is None else functools.partial(
-                EngramLayer if self.engram.ple_conv_kernel_size is None else functools.partial(
-                    PLELayer, kernel_size=self.engram.ple_conv_kernel_size,
-                    dilation=self.engram.max_ngram_size, parts=self.engram.table_parts,
-                    use_bias=self.engram.ple_bias),
-                rows=self.engram.num_embeddings[spec.engram], head_dim=self.engram.head_dim,
-                hc_mult=self.hyper_connections.hc_mult if self.hyper_connections else 1,
-                emb_features=self.emb_features, norm_eps=self.norm_eps,
-                dtype=self.dtype, precision=self.precision),
+            engram=None if spec.engram is None else self.engram,
             engram_index=spec.engram,
             cross=(self.cross_attention.block(self, index)
                    if spec.cross is not None and self.cross_attention is not None else None),

@@ -49,6 +49,7 @@ from dew.batch import Coordinates, Forks, document_ranks, prefix_sum, real_place
 from dew.nn.activations import logistic
 from dew.nn.dense import Dense
 
+from .flops import conv_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .kv_cache import Opened, cache_variables, compute_dtype, kept, stated
 from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv, held_conv1d
@@ -138,6 +139,23 @@ class Engram:
         if any(rows % self.table_parts for rows in self.num_embeddings) or self.table_parts < 1:
             raise ValueError(f"each table's rows {self.num_embeddings} split into {self.table_parts} "
                              "equal shards")
+
+    def layer(self, index: int, **options):
+        table = dict(rows=self.num_embeddings[index], head_dim=self.head_dim)
+        if self.ple_conv_kernel_size is None:
+            return EngramLayer(**table, **options)
+        return PLELayer(**table, **options, kernel_size=self.ple_conv_kernel_size,
+                        dilation=self.max_ngram_size, parts=self.table_parts, use_bias=self.ple_bias)
+
+    def flops(self, lengths, width: int, streams: int, *, parameters: bool) -> float:
+        """One key per stream and one shared value from the concatenated hash heads.
+        Only actual convolution taps are learned. The gate reads one key per stream."""
+        lookup = (self.max_ngram_size - 1) * self.n_heads * self.head_dim
+        cost = projection_flops(lengths, lookup, (streams + 1) * width)
+        if self.ple_conv_kernel_size is not None:
+            channels = streams * width
+            cost += conv_flops(lengths, channels, channels, self.ple_conv_kernel_size, groups=channels)
+        return cost if parameters else cost + projection_flops(lengths, width, streams)
 
     @functools.cached_property
     def primes(self) -> tuple[tuple[tuple[int, ...], ...], ...]:

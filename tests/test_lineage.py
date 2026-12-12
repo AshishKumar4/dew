@@ -121,7 +121,7 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
     attention = width * ((3 * 4 + 2 * 2) * 32 + 17 * 16)
     weights = 4 * (routed + 2 * streams) + 2 * memory + 3 * recurrent + attention + 4 * width * 16
     products = 2 * weights * tokens
-    dynamic = tokens * (4 * 2 * width + 2 * 4 * width + 3 * 6 * 4 * 16**2)
+    dynamic = tokens * (4 * 2 * 2 * width + 2 * 2 * 4 * width + 3 * 6 * 4 * 16**2)
     for length in lengths:
         # Dew counts half a causal triangle's diagonal, including at a budget boundary.
         kept = [min(n // 2, 2) * 2 + n % 2 for n in range(length + 1)]
