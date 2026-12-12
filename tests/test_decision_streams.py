@@ -4,7 +4,6 @@ wherever the row lays them. The layout marks each token's stream, a window keeps
 model lowers the record to key runs over each row's own runs of one stream (`stream_runs`), so no token
 reads another row's, and each reads exactly what its stream's record says."""
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -61,19 +60,14 @@ JOINT_QUESTIONS = {"pick": Choice("Which one?", ["a", "b", "c"]), "close": Choic
 ROWS = ["one two three", "four five", "six seven eight nine", "ten eleven", "twelve", "thirteen fourteen"]
 
 
-def stream_objectives(layout: Layout, rows: list[Example]):
+def stream_objectives(layout: Layout):
     """Both real packing geometries over one loaded source and head."""
     source = Pretrained.load(LLAMA, dtype="float32", max_seq_len=1024)
     width, dtype = DecisionModel.head_size(source.model)
     head = (JointSchemaHead(width, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
             if layout is JOINT else LabelReadout(features=width, label_ids=(), dtype=dtype, count=4))
-    longest = max(len(encoded.tokens) for row in rows
-                  for encoded in layout.rows(TOKENIZER, SPECIALS, row.state, row.questions))
-    # Keep each row whole and the same three rows packable. Unused release-length padding need not
-    # take part in the attention reference on every weights draw.
-    return tuple(DecisionObjective(source, tokenizer=TOKENIZER, specials=SPECIALS, head=head, segments=n,
-                                   layout=replace(layout, max_len=min(layout.max_len, longest * n)))
-                 for n in (3, 1))
+    return tuple(DecisionObjective(source, tokenizer=TOKENIZER, specials=SPECIALS, layout=layout, head=head,
+                                   segments=n) for n in (3, 1))
 
 
 def examples(layout: Layout) -> list[Example]:
@@ -106,8 +100,7 @@ def test_packed_rows_in_two_streams_decide_each_row_as_the_row_alone(layout, req
     real options' logits on par from float64 (check 1, over drawn parameters)."""
     name = "joint" if layout is JOINT else "lettered"
     seeds = marked_seeds(request) if layout is JOINT else LETTERED_STREAM_SEEDS
-    rows = examples(layout)
-    assert_packed_as_alone(*stream_objectives(layout, rows), rows,
+    assert_packed_as_alone(*stream_objectives(layout), examples(layout),
                            f"packed {name} rows in two streams", seeds)
 
 
