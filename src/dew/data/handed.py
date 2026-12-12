@@ -3,6 +3,8 @@ run steps on (`native`), and the loader a run reads it through (`native_loader`)
 
 from __future__ import annotations
 
+import json
+
 from collections.abc import Iterator, Mapping
 
 import grain.python as pygrain
@@ -78,11 +80,13 @@ class _Shared(Forwarding):
 
     def get_state(self):
         state = self._source.get_state()
-        # Grain positions are mappings. A tagged sequence survives JSON without claiming a provider key.
-        return ["dew.validation", self._nominal, state] if self.held else state
+        # Checkpoint positions are bytes or mappings. A tagged JSON sequence cannot be a Grain mapping.
+        return json.dumps(["dew.validation", self._nominal, state]).encode() if self.held else state
 
     def set_state(self, state) -> None:
         width = 0
+        if self.held and isinstance(state, bytes):
+            state = json.loads(state)  # A legacy checkpoint encodes only the provider mapping.
         match state:
             case ["dew.validation", saved, provider] if self.held:
                 width = integer(saved, "validation batch width")

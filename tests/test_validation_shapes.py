@@ -13,6 +13,7 @@ from dew.data.compile import fitted
 from dew.data.dataset import Closeable, DataPartition
 from dew.data.handed import native
 from dew.data.pipeline import ObjectiveData, Pipeline, mix
+from dew.distributed.batches import restore_position
 
 
 def split(length: int, windows: int, documents: int) -> Pipeline:
@@ -68,13 +69,14 @@ def test_a_handed_validation_passs_short_last_batch_reads_in_its_whole_ones_shap
             np.testing.assert_array_equal(tail[VALID_ROWS], [True] * 3 + [False] if share.count == 1
                                           else [True, False])
             next(stream)
-            position = json.loads(json.dumps(stream.get_state()))
+            position = stream.get_state()
+            saved = position if isinstance(position, bytes) else json.dumps(position).encode()
             last = next(stream)
             assert last["x"].shape == (8 // share.count, 3)
             assert last[VALID_ROWS].sum() == int(share.index == 0)
             assert next(stream)["x"].shape == (0, 3)
         with contextlib.closing(validation(share)) as restored:
-            restored.set_state(position)
+            restore_position(restored, saved)
             resumed = next(restored)
             np.testing.assert_array_equal(resumed["x"], last["x"])
             np.testing.assert_array_equal(resumed[VALID_ROWS], last[VALID_ROWS])
@@ -82,5 +84,5 @@ def test_a_handed_validation_passs_short_last_batch_reads_in_its_whole_ones_shap
         # A bare provider position predating saved validation widths still restores its next rows.
         with (contextlib.closing(iter(batches.to_iter_dataset())) as provider,
               contextlib.closing(validation(share)) as old):
-            old.set_state(provider.get_state())
+            restore_position(old, json.dumps(provider.get_state()).encode())
             np.testing.assert_array_equal(next(old)["x"], first["x"])
