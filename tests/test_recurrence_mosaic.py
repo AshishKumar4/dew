@@ -1095,13 +1095,18 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
     with report.refusals(), generation.assumed(target):
         target = template.Mosaic.launched()
         bound = template.MOSAIC.bind(*operands, None, None, delta=False, rounded=True)
-        # Walk the offered depths to the two-stage ring. A shorter chunk can fit several more stages
-        # than the longer chunk this call also prices. Each step must keep every other tile fixed.
+        # A shorter chunk can start with a deeper states ring. Each shallower ring can fit more
+        # states programs, changing their producers' caps. The reverse walk has no ring and must
+        # retain the same plan and starting cap through all the depths the tuner offers.
         tiles = template.MOSAIC.derived(bound, target)
         while tiles.stages != 2:
             step = tiles.stages - 1 if tiles.stages > 2 else 2
-            adjacent = dataclasses.replace(tiles, stages=step)
-            assert adjacent in template.MOSAIC.neighbours(bound, tiles), tiles
+            wanted = dataclasses.replace(template._base(tiles), stages=step)
+            adjacent, = [other for other in template.MOSAIC.neighbours(bound, tiles)
+                         if template._base(other) == wanted]
+            assert (adjacent.producers.of('recurrence_reverse') == tiles.producers.of('recurrence_reverse')
+                    and template.MOSAIC._plans(bound, adjacent, target)['recurrence_reverse']
+                    == template.MOSAIC._plans(bound, tiles, target)['recurrence_reverse'])
             tiles = adjacent
         shallower = dataclasses.replace(template._base(tiles), stages=1)
         assert target.generation != 'sm90' or shallower in template.MOSAIC.neighbours(bound, tiles), tiles
