@@ -154,28 +154,21 @@ one's, which the plain loop against itself resolves within no 512 draws."""
 
 
 def scanned_pair(build):
-    """`build`'s decoder, which a plain loop runs unrolled (`unrolled`) and which scans its stack by
-    default, its variables and the ids it was initialized over: its initializer one program, where run op
-    by op Gemma 3n's compiled 448 programs, 16 s of a cold test (row 7860)."""
+    """Initialize one decoder for both the plain and scanned runs, in one compiled call."""
     model = build()
     ids = jax.random.randint(jax.random.key(1), (2, 12), 0, VOCAB)
-    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
-    return model, model, variables, ids
+    return model, nn.unbox(jax.jit(model.init)(jax.random.key(0), ids))
 
 
 class ScanCase:
-    """A shape's scanned stack and plain loop over its declared draws (`draw`): their measured runs
-    (`arms`) and their float64 truth, the plain loop's own in float64 on the CPU backend (every lane
-    keeps one beside its accelerator, and a TPU has no float64). A shape that selects discretely (a
-    mixture's routing, Gemma 3n's gaussian top-k) draws rows whose selections clear their margin
-    (`SCAN_MARGIN`), so every run selects alike. `scanned` overrides the scanned stack's fields, a
-    fault's way in."""
+    """Compare the same draws and variables in a scan, a plain loop and a CPU float64 loop.
+    The optional overrides inject faults into the scanned arm alone."""
 
     def __init__(self, shape: str, **scanned):
         self.shape = shape
         self.build = functools.partial(SHAPES[shape], **SCAN_WIDTHS.get(shape, {}))
-        self.plain, _, self.variables, _ = scanned_pair(self.build)
-        self.scanned = self.build(**scanned)
+        self.plain, self.variables = scanned_pair(self.build)
+        self.scanned = self.build(**scanned) if scanned else self.plain
         self.training = gemma3n_training_variables(self.variables) if shape == "gemma3n" else self.variables
         self.config = SHAPE_CONFIGS[shape](**SCAN_WIDTHS.get(shape, {}))
         rows = SCAN_ROWS.get(shape, BATCH)
@@ -193,12 +186,12 @@ class ScanCase:
             selected = unrolled(selection_margins.capture(self.plain))
             least = SCAN_MARGIN if selection_margins.routes(self.config) else selection_margins.MARGIN
 
+            trees = (self.variables,) if self.training is self.variables else (self.variables, self.training)
+
             def clears(inputs):
-                """Whether the draw's selections, in the forward of both parameter sets the arms read
-                (the logits' and the loss's), clear the shape's margin."""
                 ids = jnp.asarray(inputs[0])
                 return all(selection_margins.margin(self.config, selected(tree, ids), shape) > least
-                           for tree in (self.variables, self.training))
+                           for tree in trees)
 
             self.draw = selection_margins.clearing(drawn, clears)
         else:
@@ -206,10 +199,7 @@ class ScanCase:
         self.cleared: dict = {}
 
     def site_draw(self):
-        """`draw` for one site of those judged apart (`scans_as_the_loop`): each seed's draw found once for
-        every site that asks it (its selections' forwards and margins were a third of a conditioned map
-        task's time, drawn again a site, row 9780), and drawn again where this site asks a seed it asked
-        already, as check 1's repeat of a draw to see it repeat asks (`_of_its_seed`, ledger 2641)."""
+        """Share draws across sites. A repeat at the same site must still draw again."""
         seen: set = set()
 
         def draw(seed):
@@ -227,11 +217,11 @@ class ScanCase:
             def loss(params):
                 logits = model.apply({**trained, "params": params}, ids)
                 if self.shape == "gemma3n":
-                    return next_token_cross_entropy(logits, ids)
-                return jnp.mean(logits ** 2)
-            value, pull = jax.vjp(loss, trained["params"])
+                    return next_token_cross_entropy(logits, ids), model.apply(forward, ids)
+                return jnp.mean(logits ** 2), logits
+            value, pull, logits = jax.vjp(loss, trained["params"], has_aux=True)
             gradients, = pull(cotangent)
-            return {"logits": model.apply(forward, ids), "loss": value, "gradients": gradients}
+            return {"logits": logits, "loss": value, "gradients": gradients}
         return run
 
     def measured(self, model, forward, trained):
@@ -241,22 +231,14 @@ class ScanCase:
     def sites(self) -> tuple[str, ...]:
         """The sites a draw's outputs are judged at apart (`site_of`): the logits and the loss, and each
         top-level parameter's gradients, a block's (`layers_i`) or the embedding's."""
-        shapes = jax.eval_shape(self.computed(self.plain, self.variables, self.training), *self.drawn(0))
-        return ("logits and loss", *sorted(shapes["gradients"]))
+        return ("logits and loss", *sorted(self.training["params"]))
 
     def weighed(self, site: str):
-        """The plain loop's rounding scale of `site`'s outputs at a draw (`rounding_bound.rounding_scale`),
-        which its weighed check reads (`assert_as_exact`'s `conditioning_scale`): its part (`site_of`) of
-        the scale of every output at that draw (`_scaled`), each element's scale the roundings upstream of
-        it alone, so a site's part is its own."""
+        """Project a draw's rounding scale onto the outputs being compared."""
         return lambda inputs, seed: site_of(self._scaled(inputs, seed), site)
 
     def _scaled(self, inputs, seed: int):
-        """The plain loop's rounding scale of every output at a draw, its own program replayed unrewritten
-        (span-walked, `float64_terms.SPAN_STEPS`), walked once a draw for every site that asks it (row 9780,
-        the accuracy gate's ruling: a walk a site, twenty a draw, ran a conditioned map task past its
-        deadline; one a draw takes 128 s to compile and 1.3 s a draw after, 3.3 GiB at its peak), summed as
-        the check's conditioning holds its arms (`summed_as_run`)."""
+        """Walk the unrewritten reference once per draw, sharing its scale across sites."""
         key = (seed, *(np.asarray(value).tobytes() for value in jax.tree.leaves(inputs)))
         if key not in self.scales:
             if "written" not in self.runs:
@@ -403,7 +385,7 @@ def test_a_scanned_moe_stack_sows_and_balances_like_the_plain_loop():
     aux-loss-free bias move as they do under the plain loop: the loss and every metric on par with the plain
     loop's against its float64 twin (check 1), and the moved biases the plain loop's, bit for bit, as each
     moves by the sign of its expert's routed count against the mean (`moe`), which both arms route alike."""
-    plain, scanned, variables, _ = scanned_pair(SHAPES["deepseek"])
+    model, variables = scanned_pair(SHAPES["deepseek"])
     step = Step(step=jnp.zeros((), jnp.int32), key=jax.random.key(3), ema=None)
     balance = ExpertBalance(balance_rate=0.01, aux_loss_alpha=0.1)
 
@@ -423,8 +405,10 @@ def test_a_scanned_moe_stack_sows_and_balances_like_the_plain_loop():
         return as_given(lambda text: run(text)[:2])
 
     with jax.enable_x64(new_val=True):
-        twin, wide = plain.clone(dtype=jnp.float64), float64_held(variables)
+        twin, wide = model.clone(dtype=jnp.float64), float64_held(variables)
     truth = sown(twin, wide)
+    scanned = sown(model, variables)
+    plain = unrolled(scanned)
 
     @as_given
     def truth_scored(text):
@@ -432,11 +416,10 @@ def test_a_scanned_moe_stack_sows_and_balances_like_the_plain_loop():
             return unrolled(truth)(text)[:2]
 
     draw = token_rows_draw(BATCH, 12, 0xD5)
-    assert_as_exact(scored(sown(scanned, variables)), dew_path(scored(unrolled(sown(plain, variables)))),
-                    draw,
+    assert_as_exact(scored(scanned), dew_path(scored(plain)), draw,
                     "a scanned MoE stack's loss and metrics", seeds=MOE_SOWN_SEEDS, truth_fn=truth_scored)
     (text,) = draw(0)
-    moe, scanned_moe = unrolled(sown(plain, variables))(text)[2], sown(scanned, variables)(text)[2]
+    moe, scanned_moe = plain(text)[2], scanned(text)[2]
     assert paths(moe) == paths(scanned_moe)
     for scanned_leaf, leaf in zip(jax.tree.leaves(scanned_moe), jax.tree.leaves(moe), strict=True):
         np.testing.assert_array_equal(scanned_leaf, leaf)
@@ -477,12 +460,8 @@ ONE_STAGE_SEEDS = 8
 @attending("reference")
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_one_stage_state_holds_a_scanned_stack_as_its_scan_reads_it():
-    """On one stage a scanned decoder's stage-local state (`stage_sites` at one stage, `StackView.
-    stage_form`) holds each run as the scan reads it, a periodic run stacked by position of its period,
-    under the one stage's index: the stack reads it in place, its logits and its parameters' gradient,
-    which comes back in the same form, on par with the per-layer store's (check 1), and its program holds
-    fewer temporaries than the per-layer store's, which restacks the run every step (row 4098). Its
-    layers come back as they were stored (`layer_form`, `stored_layers`)."""
+    """Stage one periodic stack. Check row edits, outputs, gradients and the allocation saved by
+    reading parameters directly in the scan."""
     model = hybrid(3)
     ids = jax.random.randint(jax.random.key(1), (2, 10), 0, VOCAB)
     params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
@@ -499,6 +478,14 @@ def test_a_one_stage_state_holds_a_scanned_stack_as_its_scan_reads_it():
 
     same(site.view.layer_form(staged, array_rows), params)
     same(stored_layers(model, {"params": staged})["params"], params)
+    # A write to a middle repeat must preserve both its neighbours and the other positions.
+    layer = params["layers_5"]
+    part = next(iter(layer))
+    same(site.view.stored_layer(staged, 5, part), layer[part])
+    edited = jax.tree.map(lambda leaf: leaf + 1, layer[part])
+    updated = site.view.with_stored_layer(staged, 5, part, edited)
+    same(site.view.layer_form(updated, array_rows), {**params, "layers_5": {**layer, part: edited}})
+    same(site.view.layer_form(staged, array_rows), params)
     gradient = jax.jit(jax.grad(lambda params: jnp.mean(model.apply({"params": params}, ids) ** 2)))
 
     def read(model, held, *, stage: bool):
@@ -527,20 +514,11 @@ BANKED_DECODE_SEEDS = 8
 
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_banked_decode_keeps_its_cache_banked_and_reads_its_layers_as_the_per_layer_cache():
-    """A scanned MoE stack decoding over a banked store (`HeldBanks.place`) allocates its decode cache as
-    the store holds the run's weights, the run's layers one array under the run's name, and every later
-    call reads and writes that bank where it lies, each layer's keys and values at the call's own slots,
-    rather than stacking the layers' caches into a bank and cutting them apart again each call. A prefill
-    and single-token steps over it decode as the same stack's calls over the plain loop's per-layer cache,
-    which the stack stacks and unstacks each call: their logits and each layer's cached keys and values,
-    both from the plain loop's own float64 decode (check 1), two compiled programs being two orders of
-    sums; and each layer of the bank holds the per-layer cache's slots and cursor, exactly."""
+    """Compare a banked cache with the same weights over per-layer entries. Check logits
+    and keys and values against float64, and each layer's exact slot and cursor."""
     routed = {"experts": 4, "top_k": 2, "expert_features": 16, "layers": tuple(range(4))}
     scanned = tiny(num_layers=4, max_seq_len=16, mixture=routed)
-    plain = tiny(num_layers=4, max_seq_len=16, mixture=routed)
-    # Each init and the allocating call one compiled program, where op by op they took most of the test's
-    # 149 s (row 7456).
-    variables = jax.jit(plain.init)(jax.random.key(0), jnp.zeros((2, 10), jnp.int32))
+    variables = jax.jit(scanned.init)(jax.random.key(0), jnp.zeros((2, 10), jnp.int32))
     banked = HeldBanks(variables).place(scanned)
     first = jnp.zeros((2, 1), jnp.int32)
     allocate = jax.jit(lambda store, ids: scanned.apply(store, ids, decode=True, mutable=["cache"])[1])

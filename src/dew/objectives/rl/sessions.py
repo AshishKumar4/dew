@@ -565,21 +565,32 @@ def _compared(sessions: Sequence[Session], estimator: str, truncation: str, cred
     return set(ahead), values, members
 
 
-def reference_penalties(sessions: Sequence[Session], packed: Mapping[str, np.ndarray], reference: np.ndarray,
-                        weight: float) -> dict[int, list[float]]:
-    """Each session's calls' reward-side reference penalty, by session (`advantages`' `shaping`): minus
-    `weight` times the call's summed log-ratio of the proximal policy (`old_log_probs`) to the
-    reference (`reference`, aligned with the packed ids) over its sampled ids, in float64. RLOO's
-    `r - beta log(pi / pi_ref)` (arXiv:2402.14740 equation 3), a session's sequence ratio the sum of
-    its calls'."""
-    sampled = np.asarray(packed[RESPONSE_MASK_KEY]) > 0
-    ratio = (np.asarray(packed[OLD_LOG_PROBS_KEY], np.float64) - np.asarray(reference, np.float64))[sampled]
-    owners = np.asarray(packed[SESSION_INDEX_KEY])[sampled], np.asarray(packed[CALL_INDEX_KEY])[sampled]
-    calls = max((len(session.calls) for session in sessions), default=0)
-    summed = np.zeros((len(sessions), max(calls, 1)), np.float64)
-    np.add.at(summed, owners, ratio)
-    return {index: (-weight * summed[index, :len(session.calls)]).tolist()
-            for index, session in enumerate(sessions)}
+class SampledCalls:
+    """The sampled positions in a fixed pack and the calls that own them."""
+
+    def __init__(self, packed: Mapping[str, np.ndarray]):
+        self.packed = packed
+        self.sampled = np.asarray(packed[RESPONSE_MASK_KEY]) > 0
+        self.owners = (np.asarray(packed[SESSION_INDEX_KEY])[self.sampled],
+                       np.asarray(packed[CALL_INDEX_KEY])[self.sampled])
+
+    def penalties(self, sessions: Sequence[Session], reference: np.ndarray, weight: float):
+        """Sum the proximal/reference log-ratio per call in float64 (RLOO, eq. 3)."""
+        old = np.asarray(self.packed[OLD_LOG_PROBS_KEY])[self.sampled].astype(np.float64)
+        ratios = old - np.asarray(reference)[self.sampled].astype(np.float64)
+        calls = max((len(session.calls) for session in sessions), default=0)
+        summed = np.zeros((len(sessions), calls), np.float64)
+        np.add.at(summed, self.owners, ratios)
+        return {i: (-weight * summed[i, :len(session.calls)]).tolist() for i, session in enumerate(sessions)}
+
+    def placed(self, values: Sequence[np.ndarray]) -> np.ndarray:
+        """Write the new advantages to exactly those positions, leaving other entries alone."""
+        table = np.zeros((len(values), max(map(len, values), default=0)), np.float32)
+        for index, value in enumerate(values):
+            table[index, :len(value)] = value
+        column = np.array(self.packed[ADVANTAGES_KEY], np.float32, copy=True)
+        column[self.sampled] = table[self.owners]
+        return column
 
 
 def centred_moments(sessions: Sequence[Session], *, truncation: str = "mask", credit: str = "session",
@@ -882,22 +893,6 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
         packed[FORK_PARENTS_KEY] = (np.zeros((shape[0], documents), np.int32) if forks is None
                                     else np.asarray(forks.parents, np.int32))
     return packed
-
-
-def placed_advantages(packed: Mapping[str, np.ndarray], values: Sequence[np.ndarray]) -> np.ndarray:
-    """`packed`'s advantage column (`pack`'s) at `values`, each session's advantage at each of its calls
-    (`advantages`): each sampled id its call's, found where the pack placed it (`SESSION_INDEX_KEY`,
-    `CALL_INDEX_KEY`, as `reference_penalties` reads them), every other id as the pack left it, which no loss
-    reads. A column priced after the pack (a reward's reference penalty, `GRPOObjective.reward_kl`) is
-    written into the rows laid, none laid again."""
-    sampled = np.asarray(packed[RESPONSE_MASK_KEY]) > 0
-    owners = np.asarray(packed[SESSION_INDEX_KEY])[sampled], np.asarray(packed[CALL_INDEX_KEY])[sampled]
-    table = np.zeros((len(values), max((len(value) for value in values), default=1)), np.float32)
-    for index, value in enumerate(values):
-        table[index, :len(value)] = value
-    column = np.array(packed[ADVANTAGES_KEY], np.float32, copy=True)
-    column[sampled] = table[owners]
-    return column
 
 
 def _chain_slots(laid: ForkedRows, built: Sequence[_Chain], width: int) -> list[tuple[int, np.ndarray]]:

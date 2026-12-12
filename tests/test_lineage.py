@@ -110,6 +110,25 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
 
     view = decoded()
     assert view.lineage["lineage"] == "qwen4_exp" and view.config["mtp_num_hidden_layers"] == 0
+    # Count the tiny hybrid's active matrices and contractions independently. Two real
+    # sequences cross the indexer's four-key budget and leave different incomplete blocks.
+    lengths = np.array([0, 3, 8, 9])
+    width, tokens = 64, lengths.sum()
+    routed = width * (4 + 3 * 3 * 32 + 1)  # router, two selected experts, shared expert and gate
+    streams = 4 * width * (2 * 8 + 4)
+    memory = 5 * width**2 + 4 * width * 4
+    recurrent = width * (2 * 32 + 3 * 64 + 8) + 128 * 4
+    attention = width * ((3 * 4 + 2 * 2) * 32 + 17 * 16)
+    weights = 4 * (routed + 2 * streams) + 2 * memory + 3 * recurrent + attention + 4 * width * 16
+    products = 2 * weights * tokens
+    dynamic = tokens * (4 * 2 * 2 * width + 2 * 2 * 4 * width + 3 * 6 * 4 * 16**2)
+    for length in lengths:
+        # Dew counts half a causal triangle's diagonal, including at a budget boundary.
+        kept = [min(n // 2, 2) * 2 + n % 2 for n in range(length + 1)]
+        dynamic += 2 * 4 * 64 * (sum(kept) - kept[-1] / 2)
+        dynamic += 2 * 16 * 16 * sum(n // 2 for n in range(1, length + 1))
+    assert view.model.model_flops(lengths) == products + dynamic
+    assert view.model.parameter_flops(lengths) == products
     original = json.loads((qwen / "config.json").read_text())
     original["text_config"]["mtp_num_hidden_layers"] = 2
     (qwen / "config.json").write_text(json.dumps(original))
@@ -124,11 +143,12 @@ def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its
 
     from dew.config import SourceOptions
     from dew.decision.config import DecisionRunConfig, RowBudgets
+    from dew.optim import Muon
     from dew.training.ahead import AheadOfTime, CompiledAhead
     from dew.training.targets import AheadTarget
 
     release = moe(tmp_path, monkeypatch)
-    # A wrong lookup buffer has valid headers. Only a reader of the payload can detect it.
+    # Muon must place the sharded lookup in its AdamW group from headers alone.
     path = release / "model.safetensors"
     tensors = load_file(path)
     name = next(key for key in tensors if key.endswith("layer_multipliers"))
@@ -137,6 +157,7 @@ def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its
     base = decision(tmp_path, drawn=False)
     assert isinstance(base, DecisionRunConfig)
     run = dataclasses.replace(base, pretrained=str(release), validation=None, rows=RowBudgets(max_len=128),
+                              optim=dataclasses.replace(base.optim, optimizer=Muon(consistent_rms=0.2)),
                               source=SourceOptions(text_only=True, prediction_depths=0,
                                                    attention={"full_attention": "causal"}),
                               trainer=dataclasses.replace(base.trainer, steps=2, multi_host=False,
