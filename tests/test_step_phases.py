@@ -1239,9 +1239,10 @@ def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through
                          (lambda _: data.phases[1].train(share), None)], READ.stop_seconds,
                         batches=(8, 8), steps=(2, None))
 
-    resumed = run("resumed").fit(dataclasses.replace(data, train=readers), steps=5,
-                                 log_every=100, checkpoint_every=None)
+    run("resumed").fit(dataclasses.replace(data, train=readers), steps=4, checkpoint_every=None,
+                       checkpoint_final=False)
     assert seeks and len(seeks) == len(set(seeks))
+    resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
     assert int(resumed.step) == 5
     assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")
 
