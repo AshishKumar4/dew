@@ -194,6 +194,23 @@ def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_o
         _held_to_check_1(_wide_rematted, "wide swiglu minimal remat checkpoint")
 
 
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm100", "sm103"))
+def test_the_retained_paired_mlp_holds_check_1_on_each_generations_template(generation_name):
+    """The paired gate and up product with its retained SwiGLU epilogue (`fused_products` with the gated
+    product retained: a decoder's training under no checkpoint, which keeps it), on each generation's
+    template launches, holds check 1 on its value, every first-order gradient and forward-over-reverse."""
+    from dew.nn.residuals import Residual, recomputing
+
+    def retained(r, g, u, d):
+        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
+            return fused_products(r, (g, u, d), "swiglu", interpret_on_cpu=True)
+
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+          generation.routes() as routes):
+        _held_to_check_1(retained, f"retained paired swiglu mosaic on {generation_name}")
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
+
+
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "sm100"))
 def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only(generation_name):
     """Under `minimal` remat (saving gate/up while recomputing `Residual.GATED_PRODUCT`), `wide_products`
