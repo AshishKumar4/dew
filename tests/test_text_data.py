@@ -190,6 +190,30 @@ def test_packed_rows_fill_windows_with_whole_documents(tmp_path):
         assert rows == [[[1, 2, 120000]], [[100000, 100001, 100002]]]
 
 
+@pytest.mark.parametrize("width, rows", [(4, 1), (2, 2)], ids=["one-window", "stacked-windows"])
+def test_mixed_integer_tokens_keep_their_table_bounds_when_packed(width, rows):
+    from dew.inputs import Field, OutsideTable
+    from dew.nn.blocks import TokenTable
+
+    field = Field("text", (width,), table=TokenTable(256, frozenset({-1}), False))
+
+    def tokens(unsigned, signed, policy, read):
+        source = Memory([{"text": np.array(unsigned, np.uint64)}, {"text": np.array(signed, np.int32)}])
+        loader = compile(source.pack(width, bins=rows, policy=policy).batch(rows), read=read, loading=LOADING)
+        return resumed_pass(loader, 1, (), lambda batch: batch["text"])[0]
+
+    for policy, read in (("first-fit", "memory"), ("best-fit", "streamed")):
+        for unsigned, signed, outside in (([1, 2], [3, 256], 256), ([1, 2], [-1, 256], 256),
+                                          ([1, 2**63 + 7], [3, 4], 2**63 + 7)):
+            batch = tokens(unsigned, signed, policy, read)
+            with pytest.raises(OutsideTable) as refused:
+                field.bounded(batch)
+            assert refused.value.token == outside
+            assert batch.ravel().tolist() == unsigned + signed
+        with pytest.raises(OverflowError):
+            tokens([1, 2**63 + 7], [-1, 4], policy, read)
+
+
 # ---------------------------------------------------------------------------------
 # Stream termination on the token paths
 # ---------------------------------------------------------------------------------
