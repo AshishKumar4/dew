@@ -16,6 +16,7 @@ import json
 import logging
 import pickle
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from typing import overload
 
@@ -423,6 +424,7 @@ class DevicePrefetchIterator:
         # The first batch, read and prepared and held on the host while `_placing` is unset, which the
         # first `next` sets (`peek`).
         self._first: Batch | None = None
+        self.first_read: tuple[float, float] | None = None
         self._placing = False
         # The callers holding placements (`held`) and whether a batch is being placed now, both under
         # `_ready`, which a stop notifies too, so a worker waiting out a hold still stops.
@@ -484,6 +486,13 @@ class DevicePrefetchIterator:
         encoded, `dew._position.encoded`, where its source keeps a cursor)."""
         return _position.stored(self.place)
 
+    def _until_placement(self, batch: Batch) -> None:
+        with self._ready:
+            self._first = batch
+            self._notify()
+            self._ready.wait_for(lambda: self._stop.is_set() or self._placing)
+            self._first = None
+
     def _prefetch(self):
         """Read, place and enqueue batches until the source drains or a stop.
 
@@ -493,20 +502,20 @@ class DevicePrefetchIterator:
         failure is published to the consumer, and the `finally` closes the
         source either way.
 
-        `_start` calls this on the caller's thread when the worker could not
-        be created. The stop flag is already set there, so the loop does
-        nothing but finalize.
+        On a failed worker start, the caller runs just finalization with the stop flag set.
         """
         iterator, mesh = self._iterator, self._mesh
         assert iterator is not None and mesh is not None
         source = iterator if isinstance(iterator, Checkpointable) else None
         batch = state = read = placed = None
+        began = time.perf_counter()
         try:
             if not self._stop.is_set() and self.source_state is not None:
                 if source is None:
                     raise TypeError(f"{self._source_name} cannot resume from a saved position")
                 self._restore(source, self.source_state)
             primed, self._primed = self._primed, None
+            initial = primed is None
             while not self._stop.is_set():
                 batch, read = _read_one(iterator, source) if primed is None else primed
                 primed = None
@@ -518,12 +527,11 @@ class DevicePrefetchIterator:
                 if self._prepare is not None:
                     with region("data.place"), bound_rules(self._rules):
                         batch = self._prepare(batch)
+                if initial:
+                    self.first_read = began, time.perf_counter()
+                    initial = False
                 if not self._placing:
-                    with self._ready:
-                        self._first = batch
-                        self._notify()
-                        self._ready.wait_for(lambda: self._stop.is_set() or self._placing)
-                        self._first = None
+                    self._until_placement(batch)
                     if self._stop.is_set():
                         break
                 with self._ready:

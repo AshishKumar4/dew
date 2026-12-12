@@ -197,7 +197,7 @@ def reported_outcome[L, E](trainer: Trainer[L, E], error: BaseException | None,
                 wall = time.perf_counter() - run.started
                 # A run that logged no step reports its start here (`Startup.scalars`).
                 scalars = {**goodput(wall, run.first_step, run.other),
-                           **run.startup.scalars()}
+                           **run.startup.scalars(), **run.startup.warm.scalars(run.startup.began)}
                 trainer._display.summary(run.current, wall, scalars,
                                       None if run.loss is None else float(jax.device_get(run.loss)))
                 if trainer.tracker is not None:

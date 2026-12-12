@@ -1179,8 +1179,11 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         # program takes ahead of them: no function of its key, so none is held and each call
                         # runs the launch itself.
                         return None
-                    made.append(_Held(program.jaxpr, (jax.tree.structure(program.out_info),), tuple(named),
-                                      caller, identity if read else None))
+                    # Finalize each hook at the boundary that owns the trace. Renaming a held
+                    # body's kernels on every bind would give MLIR a different callee per layer.
+                    lowered = report.kernels_renamed(program.jaxpr)
+                    made.append(_Held(lowered, (jax.tree.structure(program.out_info),), tuple(named), caller,
+                                      identity if read else None))
                     return made[-1]
 
                 with report.held_body(body):

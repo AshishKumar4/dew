@@ -1,14 +1,4 @@
-"""Hybrid sharded data parallelism, context parallelism and rollout
-scheduling across real processes, started by `dew launch`.
-
-Each pool is two processes of four simulated CPU devices on this machine,
-launched the way a two-node run is: `dew launch` puts the coordinator, the
-process count and the rank in the environment, and the worker joins through
-`prepare_process`. The reference is the same worker as one process of eight
-devices on plain fsdp. A mesh whose fsdp axis stays inside one process and
-whose data axis crosses the two is hybrid sharding; the losses it trains to
-have to be the reference's.
-"""
+"""Compare real process pools started by `dew launch` with one process over the same devices."""
 
 import functools
 import json
@@ -37,7 +27,6 @@ pytestmark = pytest.mark.mesh
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKER = Path(__file__).with_name("distribution_worker.py")
-SCHEDULER = Path(__file__).with_name("scheduler_worker.py")
 SEEDS = FEWEST_SEEDS
 """The seeds check 1 judges a pool's values by (`launches_as_exact`)."""
 DRAWS = staged_units(SEEDS)
@@ -481,55 +470,3 @@ def a_rank_that_holds_nothing_copies_none_of_the_tree_to_its_host():
     copies = {rank: sum(line.startswith(f"[{rank}] ") and "device-to-host transfer: shape=(" in line
                         and ",37)" in line for line in done.stdout.splitlines()) for rank in "01"}
     assert copies["0"] > 0 and copies["1"] == 0, (copies, done.stdout)
-
-
-def scheduled(tmp_path: Path, mesh: dict, processes: int, *flags: str, draws: range = range(1)
-              ) -> tuple[dict, list[dict[str, np.ndarray]]]:
-    """The record of a RolloutScheduler run over two devices, a step's rows a draw of `draws` (`draws`),
-    and each draw's final parameters."""
-    out = tmp_path / f"{len(list(tmp_path.iterdir()))}.json"
-    done = launch("--processes-per-host", str(processes), "--", sys.executable, str(SCHEDULER),
-                  "--out", str(out), "--mesh", json.dumps(mesh), "--draws", str(len(draws)),
-                  "--first-draw", str(draws.start), *flags, devices=2 // processes,
-                  timeout=600 + DRAW_SECONDS * len(draws))
-    assert done.returncode == 0, done.stdout + done.stderr
-    record = json.loads(out.read_text())
-    with np.load(out.with_suffix(".npz")) as params:
-        finals = [{} for _ in record["draws"]]
-        for name in params.files:
-            index, path = name.split("/", 1)
-            finals[int(index)][path] = params[name]
-    return record, finals
-
-
-def every_row(draw: dict) -> dict[str, np.ndarray]:
-    """Every row every process handed a draw's step, sorted: groups complete in any order."""
-    stacked = {name: np.concatenate(value) for name, value in draw["rows"].items()}
-    order = np.lexsort(stacked["input_ids"].T[::-1])
-    return {name: value[order] for name, value in stacked.items()}
-
-
-def handed(draw: dict, process: int) -> dict[str, np.ndarray]:
-    """The rows `process` handed a draw's step."""
-    return {name: np.asarray(rows[process]) for name, rows in draw["rows"].items()}
-
-
-class Updated:
-    """A RolloutScheduler launch's values by draw (`launches_as_exact`): its final parameters, and where
-    `rows` reads a draw's rows (`every_row`, a process's `handed`) their proximal rescoring
-    (`old_log_probs`), each in the dtype the run computed it in; and its first launch's record, the draws
-    launched as check 1's stages read them (`Staged`)."""
-
-    def __init__(self, tmp_path: Path, mesh: dict, processes: int, *flags: str,
-                 rows: Callable[[dict], dict[str, np.ndarray]] | None = None):
-        self._staged = Staged(lambda draws: scheduled(tmp_path, mesh, processes, *flags, draws=draws))
-        self.record, self._rows = self._staged.first[0], rows
-
-    def __getitem__(self, draw: int) -> dict[str, object]:
-        (record, finals), at = self._staged.at(draw)
-        values: dict[str, object] = {"params": finals[at]}
-        if self._rows is not None:
-            drawn = record["draws"][at]
-            rescored = self._rows(drawn)["old_log_probs"]
-            values["old_log_probs"] = rescored.astype(drawn["dtypes"]["old_log_probs"])
-        return values
