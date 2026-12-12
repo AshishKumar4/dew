@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import contextvars
+import copy
 import dataclasses
 import enum
 import functools
@@ -754,20 +755,25 @@ class _Accepted(NamedTuple):
     outputs: object
 
 
-def _visible_outputs(lowered: jax.stages.Lowered):
+def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
     """Return the public results' formats. JAX discharges reference writes as extra output
     buffers (`pxla.MutationData.out_mut`) absent from the user's tree. Ask JAX for their flat
     formats and rebuild the tree from the ordinary outputs only."""
-    mutation = lowered._lowering.compile_args.get("mut")
+    if isinstance(stage, jax.stages.Lowered):
+        mutation = stage._lowering.compile_args.get("mut")
+    else:
+        executable = stage._executable
+        mutation = executable._mut if isinstance(executable, pxla.MeshExecutable) else None
     if mutation is None:
-        return lowered.out_info
-    if not lowered.out_tree.num_leaves:
-        return lowered.out_tree.unflatten([])
+        return stage.out_info
+    if not stage.out_tree.num_leaves:
+        return stage.out_tree.unflatten([])
     slots = mutation.out_mut
-    tree = jax.tree.structure(list(range(len(slots))))
-    flat = jax.stages.Lowered(lowered._lowering, lowered.args_info, tree)
-    return lowered.out_tree.unflatten([leaf for leaf, index in zip(flat.out_info, slots, strict=True)
-                                       if index is None])
+    # Both stages reconstruct out_info using out_tree. Never change a shared stage's tree.
+    flat = copy.copy(stage)
+    flat.out_tree = jax.tree.structure(list(range(len(slots))))
+    return stage.out_tree.unflatten([leaf for leaf, index in zip(flat.out_info, slots, strict=True)
+                                     if index is None])
 
 
 def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, relowered: Relowered,
@@ -1054,7 +1060,7 @@ class OuterProgram:
             collected.add(kept.digest, executable)
             # Each result with the weak type its compile's own trace gave it, never a trace again:
             # a trace after a settle's own misses JAX's cache.
-            return _outputs(executable.out_info, kept.weak_types)
+            return _outputs(_visible_outputs(executable), kept.weak_types)
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
             outputs = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
@@ -1325,9 +1331,10 @@ class OuterProgram:
         # Their leaves: a tree's static data may hold a closure each trace makes anew,
         # the same function of another object.
         def stated(compiled):
+            outputs = _visible_outputs(compiled)
             return {name: jax.tree.leaves(tree) for name, tree in (
                 ("inputs", compiled.in_avals), ("input formats", compiled.input_formats),
-                ("outputs", compiled.out_info), ("output formats", compiled.output_formats))}
+                ("outputs", outputs), ("output formats", jax.tree.map(lambda leaf: leaf.format, outputs)))}
         differs = {name: (held, guided) for (name, held), guided in zip(
             stated(executable).items(), stated(replacement).values(), strict=True) if held != guided}
         if differs:
