@@ -169,49 +169,42 @@ def runtime_probe(call: str, device: Device, element: str
     import jax
     import jax.numpy as jnp
 
-    from dew.algebra.program import passes
-    from dew.nn.kernels.options import program
-
-    # A probe must exercise XLA's library call. Replacing its product with a custom kernel
-    # would make no handle, even with cuBLASLt explicitly enabled.
     dtype = jnp.dtype(_PROBE_DTYPES[element])
-    wide = jax.enable_x64(new_val=True) if dtype.itemsize == 8 else contextlib.nullcontext()
-    with passes(on=False), wide:
+    with jax.enable_x64(new_val=True) if dtype.itemsize == 8 else contextlib.nullcontext():
         if call == "__cudnn$conv":
             operands = (jax.device_put(jnp.ones((1, 8, 32, 32), jnp.float32), device),
                         jax.device_put(jnp.ones((8, 8, 3, 3), jnp.float32), device))
-            return program(_convolved).compiled(*operands), operands
+        else:
+            square = jax.device_put(jnp.ones((256, 256), dtype), device)
+            operands = (square, square)
+        return _library_program(call, element, operands), operands
+
+
+def _library_program(call: str, element: str, operands: tuple) -> jax.stages.Compiled:
+    """Lower the probe without replacing its library call with a custom kernel."""
+    import jax.numpy as jnp
+
+    from dew.algebra.program import passes
+    from dew.nn.kernels.options import program
+
+    with passes(on=False):
+        if call == "__cudnn$conv":
+            return program(_convolved).compiled(*operands)
         options = {"xla_gpu_enable_triton_gemm": False,
                    "xla_gpu_enable_cublaslt": call == "__cublas$lt$matmul"}
-        summed = jnp.int32 if jnp.issubdtype(dtype, jnp.integer) else None
-        square = jax.device_put(jnp.ones((256, 256), dtype), device)
-        product = functools.partial(jnp.matmul, preferred_element_type=summed)
-        if call != "__cublas$gemm" or element not in ("f32", "f64"):
-            return program(product, step=options).compiled(square, square), (square, square)
-        return program(_solved, step=options).compiled(square, square), (square, square)
+        if call == "__cublas$gemm" and element in ("f32", "f64"):
+            return program(_solved, step=options).compiled(*operands)
+        product = functools.partial(jnp.matmul, preferred_element_type=jnp.int32 if element == "s8" else None)
+        return program(product, step=options).compiled(*operands)
 
 
 def runtime_started(devices: Sequence[Device],
                     calls: Callable[[], Mapping[str, Sequence[str]]] | None = None,
                     probe: RuntimeProbe = runtime_probe) -> dict[int, frozenset[str]]:
-    """Make the GPU runtime's handles on each of `devices` that is a GPU of this process, for every library
-    call (`RUNTIME_CALLS`) or those `calls()` names (a program's own, read only where one is not yet made,
-    each with the element types its calls read, `program_calls`): cuBLAS's, cuBLASLt's and cuDNN's, each by a
-    program of its own that calls it run once (`probe`), tried in the program's own types and then in
-    `PROBED_TYPES` until one calls it alone, read before it runs, so no probe lowered to another call, to none
-    or to one beside it runs (a cuBLASLt handle made where only cuBLAS's was asked, row 15997). The handles
-    take their bytes outside XLA's pool from then on, so every later reading of a GPU's free memory
-    (`gpu_free_bytes`) counts them.
-    Each probe is settled as it completes, or as one never run (`dew.communicators.probed`): its admission
-    charges no later one, the next probe's included, and the handle its run made is never measured as
-    what loading it took. XLA makes the handles as a GPU's first program calling each runs: a step's
-    first run, past the check that admitted it on what was free before them (`dew.communicators.admit`; row
-    15870: a first run with too little free outside the pool refused cuBLASLt's). `ready_process` makes every
-    one; each program's admission, the ones it calls (a process readied under a trace, an abstract initial
-    state's, makes none: its arrays are tracers there). A call no probe of any type lowered to is made by
-    none: each GPU's calls it asked and could not make are returned (empty where all were), which an
-    admission holding a sizing refuses a program calling one for (`dew.communicators.admit`), and asked
-    again at the next."""
+    """Make each required library handle on the process's own GPUs before checking available memory.
+    Probe the program's operand types first, then PROBED_TYPES. Run only a probe that actually
+    calls the requested family and no other. Settle its charge even when its lowering is unsuitable.
+    A sized pool rejects an unmade call before dispatch. Traces and probes never recurse."""
     import jax
     from jax._src import core as jax_core
 
