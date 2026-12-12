@@ -787,24 +787,21 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                          ids=["by state", "by residual reads", "by residual reads, refined"])
 def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
                                                                                                 refined):
-    """A gathered block reduces its matrices once across passes and once per update when
-    multiple microbatches can share copies. Residual reads stay replicated and tensor-sharded
-    weights still gather per microbatch. Also train a nested decoder with a separate readout."""
+    """A gathered block reduces matrices once per window. Residual reads stay replicated."""
     import optax
+    from sharded import between_devices
     from token_support import repeated_token_batch
 
     from dew.distributed.batches import shard_batch
     from dew.objectives.refinement import RefinementLoss
-    from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     def reductions(loop: Loop | None, split: int = 1, tensor: int = 1) -> tuple[int, ...]:
         mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
         advanced = TrainerAdvanced(layout=Layout(min_shard=1))
-        targeted = refined and split > 1
-        term = RefinementLoss(0.5, target="best" if targeted else "last") if refined and loop else None
+        term = RefinementLoss(0.5, target="best") if refined and loop else None
         objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
-                                pass_weights="mean" if targeted else None)
+                                pass_weights="mean" if term else None)
         trainer = Trainer(objective, optax.adam(1e-3), split=split,
                           key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
         trainer.device_mesh = mesh.build(jax.devices()[:4])
@@ -814,21 +811,18 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         commit = trainer._compiled.planned.commit
         # Count a step's reductions once per microbatch and the commit's once per window.
         programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
-        moving = [(instruction, calls) for program, calls in programs
-                  for instruction in hlo_instructions(program).values()
-                  if not (instruction.groups and all(len(group) == 1 for group in instruction.groups))]
-        reduced = [(instruction,
-                    calls * round(instruction.runs) * sum(len(shape) == 2 for shape in instruction.shapes))
-                   for instruction, calls in moving
-                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}]
+        moving = [(op, calls) for program, calls in programs for op in between_devices(program)]
+        reduced = [(op, calls * round(op.runs) * sum(len(shape) == 2 for shape in op.shapes))
+                   for op, calls in moving if {"all-reduce", "reduce-scatter"} & {op.op, *op.fused}]
         exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
             "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
             for instruction, _ in moving)
-        return exchanged, sum(count for _, count in reduced), *(sum(
-            count for instruction, count in reduced if kind in {instruction.op, *instruction.fused}
-            and any("looped" in (name := str(at.op_name)) and "dew_float64_sum" not in name
-                    for at in instruction.traced))
-            for kind in ("reduce-scatter", "all-reduce"))
+        shapes = {x.shape for x in jax.tree.leaves(state.variables["params"]) if x.ndim == 2}
+        scattered = sum(n for op, n in reduced if "reduce-scatter" in {op.op, *op.fused})
+        whole = sum(n for op, n in reduced if "all-reduce" in {op.op, *op.fused}
+                    and shapes.intersection(op.shapes)
+                    and not any("dew_float64_sum" in str(at.op_name) for at in op.traced))
+        return exchanged, sum(count for _, count in reduced), scattered, whole
 
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
     loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
@@ -836,14 +830,12 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
     assert gathered < sharded if refined else gathered <= once < sharded, found
     assert scattered and not whole and not any(row[0] for row in found), found
-    if refined:
-        assert not reductions(loop(gathered=True), split=2)[0]
-    else:
-        split = [reductions(loop(gathered=True), split=2),
-                 *([] if rule else [reductions(loop(gathered=True), split=2, tensor=2)])]
-        (_, windowed, _, held), *_ = split
-        assert windowed < 2 * gathered and not held and not any(row[0] for row in split), split
+    split = reductions(loop(gathered=True), split=2)
+    exchanged, windowed, committed, held = split
+    assert not exchanged and not held and windowed < 2 * gathered, (found, split)
+    assert scattered <= committed < 2 * scattered, (found, split)
     if rule is None:
+        assert not reductions(loop(gathered=True), split=2, tensor=2)[0]
         _decision_window()
 
 
