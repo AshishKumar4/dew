@@ -761,7 +761,10 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
     memory and every operand's gradient on par with the recurrence a token at a time's from float64 (check
     1), over one sequence and packed documents (each document's memory reset at its first token), under the
     accurate forms, as `every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token`
-    holds its forward on a GPU's bundles."""
+    holds its forward on a GPU's bundles. Rows sized by what the float64 truth sums (`terms`): a write
+    gate's gradient cancels by design where the memory already holds a token's value (its correction `v -
+    S^T k`), its row's terms far past its result, where the row's own size held Dew to the reference's
+    residue there and not to the rounding of what the row sums (row 16484)."""
     hooks = FORMED[0]
     bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
     (sample,) = hooked_draw(hooks, packed, 0)
@@ -786,7 +789,7 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
 
     with generation.assumed('v5e', interpreted=True):
         assert_as_exact(dew, reference, drawn, f'the gated delta rule on a TPU core, packed={packed}',
-                        seeds=16)
+                        seeds=16, terms=True)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)
