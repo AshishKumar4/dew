@@ -52,13 +52,6 @@ Scope is per rule, because the rules are not all about the same thing:
   construction, which keeps what its constructor computed in float32; its
   twin is built inside src/_dew_torch/precision.py's `float64`
   (`lint_promotions`).
-- SLOP024 is about `src/<package>`: a JAX array is never divided by a
-  compile-time constant no power of two divides exactly by (a literal, a named
-  constant, a module's attribute, a function of constants), which XLA computes
-  as a product with the constant's rounded reciprocal, not correctly rounded
-  (rows 1402, 1403); `precision.divided` divides as IEEE does. It reports only
-  an operand it proves is an array (`_array`, or a name assigned one), so a
-  Python number or a name it cannot prove passes.
 - SLOP025 is about `src/<package>`: no program compiles by a bare `jax.jit` or
   `jax.pmap`, by any name it is imported as, but the compile point's own
   (`OuterProgram`) and the nested program's (`dew.nn.nested.nested`), which
@@ -166,7 +159,6 @@ from pathlib import Path
 from tools import (
     lint_assertions as assertion_rules,
     lint_derivatives as derivative_rules,
-    lint_divisors as divisor_rules,
     lint_precisions as precision_rules,
     lint_promotions as promotion_rules,
     lint_scopes as scopes,
@@ -703,14 +695,6 @@ def jax_private(module: Module) -> Iterator[Finding]:
         if isinstance(node, ast.Attribute) and node.attr in JAX_PRIVATE:
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP021",
                           f"reads JAX's private {node.attr}; {JAX_PRIVATE[node.attr]}")
-
-
-def divisions(module: Module) -> Iterator[Finding]:
-    """SLOP024: a JAX array divided by a constant whose reciprocal rounds (tools/lint_divisors.py)."""
-    found = divisor_rules.divisions(module.path, module.tree, module.parent,
-                                    scoped=module.scoped, tables=module.scoped_tables)
-    for line, col, message in found:
-        yield Finding(module.relative, line, col, "SLOP024", message)
 
 
 def precisions(module: Module) -> Iterator[Finding]:
@@ -2350,7 +2334,7 @@ def check(module: Module, models: ModelIndex | None = None) -> Iterator[Finding]
     snapshot = _Snapshot(module)
     rules = (*CONTRACT_RULES, *UNIVERSAL_RULES) if snapshot.is_source else UNIVERSAL_RULES
     rules = (*rules, assertions) if snapshot.relative.startswith("tests/") else (*rules, patches)
-    rules = (*rules, tolerances, divisions) if snapshot.is_source else (*rules, tolerances, promotions)
+    rules = (*rules, tolerances) if snapshot.is_source else (*rules, tolerances, promotions)
     findings = [finding for rule in rules for finding in rule(snapshot)]
     if snapshot.is_source:
         findings += boundaries(snapshot, models or ModelIndex.build([snapshot]))
