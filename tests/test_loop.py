@@ -1154,6 +1154,11 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     Doubling their count adds at most a few operations, including in the training walk's backward."""
     from model_support import scanning
 
+    from dew.nn.programs import equations, scan_body
+
+    def scans(body):
+        return (eq for eq in equations(body.jaxpr) if eq.primitive is jax.lax.scan_p)
+
     def lowered(steps):
         model, ids = tiny(num_layers=4, loop=loop(steps)), jnp.zeros((2, 12), jnp.int32)
 
@@ -1164,7 +1169,11 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
         run = model.apply
         if model.loop.sampler == "spread":
             run = jax.value_and_grad(lambda tree, ids: jnp.sum(model.apply(tree, ids, train=True)))
-        return walk(jax.jit(run).lower(tree, ids).compiler_ir().operation)
+        call = jax.jit(run).trace(tree, ids)
+        if train:
+            # A single outer loop can still contain a fully unrolled residual stack.
+            assert any(inner for outer in scans(call.jaxpr) for inner in scans(scan_body(outer)))
+        return walk(call.lower().compiler_ir().operation)
 
     train = loop(4).sampler == "spread"
     measured = scanning(lowered) if train else lowered

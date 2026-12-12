@@ -255,11 +255,8 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
 
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():
-    """A refinement term's training work is one query of the loop's field, its forward and both backward
-    products (`refined_flops` thrice), beside the objective's own: no rollout is replayed. A loop that reads
-    its block gathered once (`Loop.gathered`) answers the query in its own forward, under the copy its passes
-    read (`loop_refining`): its step moves the decoder's matrices in no more collectives than without the
-    term, where a second call of the model asking it gathered and reduced each of them again."""
+    """The trained query costs a forward and backward. A teacher continuation runs
+    forward alone. Neither needs another transfer of the gathered block matrices."""
     rows = ids(2, 13, seed=7)
     batch = {TEXT_KEY: np.asarray(rows)}
     refined, plain = lm(RefinementLoss(1.0)), lm()
@@ -296,7 +293,9 @@ def test_the_term_costs_one_query_of_the_field():
                    if {"all-gather", "reduce-scatter", "all-reduce"} & {instruction.op, *instruction.fused}
                    and matrices & {tuple(shape) for shape in instruction.shapes})
 
-    assert moved(RefinementLoss(0.5)) == moved(None)
+    baseline = moved(None)
+    assert moved(RefinementLoss(0.5)) == baseline
+    assert moved(RefinementLoss(0.5, target_passes=4)) == baseline
 
 
 def test_a_packed_batch_that_names_no_documents_is_refused():
