@@ -39,7 +39,7 @@ from dew.data.pipeline import (
 )
 from dew.data.shared import SharedMapping
 from dew.data.sources.base import asked
-from dew.data.storage import Held, without_mirrors
+from dew.data.storage import without_mirrors
 
 _log = logging.getLogger(__name__)
 
@@ -1073,14 +1073,20 @@ def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Seq
     return reads
 
 
-def unmirrored(position: Held) -> JSON:
-    """Snapshot a member's position as JSON, omitting process-local mirror counters in the same traversal."""
-    if isinstance(position, Mapping):
-        return {text(key, "data position record key"): unmirrored(part)
-                for key, part in without_mirrors(position).items()}
-    if isinstance(position, (tuple, list)):
-        return [unmirrored(part) for part in position]
-    return json_value(position, "a corpus's position")
+def unmirrored(position: Mapping[str, object]) -> JSON:
+    """Detach the iterator's opaque position as JSON, then empty only its process-local counters."""
+    saved = json_value(position, "a corpus's position")
+    pending = [saved]
+    while pending:
+        match pending.pop():
+            case dict() as fields:
+                emptied = without_mirrors(fields)
+                if emptied is not fields:
+                    fields.update(emptied)
+                pending.extend(fields.values())
+            case list() as children:
+                pending.extend(children)
+    return saved
 
 
 def uncounted(position: JSON) -> JSON:
@@ -1107,7 +1113,7 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         super().__init__()
         self._source, self._key, self._stamping = parent, key, stamping
         self._opened: pygrain.DatasetIterator[Batch] | None = None
-        self._cached: Mapping[str, Held] | None = None
+        self._cached: Mapping[str, object] | None = None
         self._counted: Mapping[str, object] | None = None
 
     def _open(self) -> pygrain.DatasetIterator[Batch]:
@@ -1125,15 +1131,14 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
     def __next__(self) -> Batch:
         if self._stamping is None:
             return self._read()
-        return self._stamping.read(self._key, self._read, lambda: {"parent": unmirrored(self._position())})
-
-    def _position(self) -> Mapping[str, Held]:
-        if self._cached is None:
-            self._cached = self._open().get_state()
-        return self._cached
+        return self._stamping.read(self._key, self._read, lambda: unmirrored(self.get_state()))
 
     def get_state(self) -> Mapping[str, object]:
-        return {_UNOPENED: self._counted} if self._opened is None else {"parent": self._position()}
+        if self._opened is None:
+            return {_UNOPENED: self._counted}
+        if self._cached is None:
+            self._cached = self._opened.get_state()
+        return {"parent": self._cached}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         if _UNOPENED in state:
