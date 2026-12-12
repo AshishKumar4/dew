@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post19/ad475c922116713f/simple/
+--extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post20/c2b2998fe3cf1ba3/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -2688,8 +2688,8 @@ jaraco-functools==4.6.0 \
     # via
     #   cheroot
     #   keyring
-jax==0.12.2.post19 \
-    --hash=sha256:da89a61fb2429716abd0898146a55c39638e681eb0521fb71bb4a5caed9534cf
+jax==0.12.2.post20 \
+    --hash=sha256:458df9b88af41191947444ca98cff28c8d0e4f0ace69a744cb5a8434828a913e
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
@@ -2700,21 +2700,17 @@ jax==0.12.2.post19 \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax-cuda12-pjrt==0.12.2.post18 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:84bd8cf742c7b178ce35b76b155e2dea5441109481fdd47a068d669f36ffd13b \
-    --hash=sha256:d40d2f2afc7d5ee644b3057bcc412f9d39d4124d5650fc982028ceb4b83b792e
+jax-cuda12-pjrt==0.12.2.post20 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:0edfae4e94fba2d2c67b59d0319da4e5f2332f78a3e959cc02ac8c1c016c2dff
     # via
     #   dewml (pyproject.toml)
     #   jax-cuda12-plugin
-jax-cuda12-plugin==0.12.2.post18 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:23e45bec2b77ea4e33e9c2335c2195d40e12dfcc0bc018935385d2a83c444bff \
-    --hash=sha256:322b836ee7ad23934c6edad12833827a442c0c7b14b2dac0b4e064540a1082db \
-    --hash=sha256:b81a60268ee770677002f531dc5ecdd769859671f25088b3283a0f4436db965a \
-    --hash=sha256:ca650ddf49c818e97f4886efba69cb1cd975a0e01a3b419e0d6e01c6e540886c \
-    --hash=sha256:eabf8e35421f1c166c7227bf9948b1c62104badd82c7b04bb727bb13c084e6b2 \
-    --hash=sha256:fd579af5823447fc5657ccdfcf3b150248c537f9f2f82083d5d0d163e8274823
+jax-cuda12-plugin==0.12.2.post20 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:0d3754d266abafcb732b0896bccfb1aaa519f13b116ede966273cfa7ffc798f4 \
+    --hash=sha256:ce19165121bb463a489b68dd01b411dd6ab438cb93e11a32a34f2baba5c90136 \
+    --hash=sha256:e5c405262eadeddd2c930d69d480ce6fabe7aebf32c49e002ffa1647045e2bae
     # via dewml (pyproject.toml)
-jaxlib==0.12.2.post18 \
+jaxlib==0.12.2.post18 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     --hash=sha256:08797c11e319edae7b4c15003c686eac93a750c6008a6a3b785849b26679ea94 \
     --hash=sha256:1f7170f97ab1edd6aa189096e7b29a2123fd9d1479faa52e52c86af3aa857c21 \
     --hash=sha256:313496fb1e589f5bb73303728f6777a0ccdab5f681a11ab1d1701f66c1c52062 \
@@ -2727,6 +2723,16 @@ jaxlib==0.12.2.post18 \
     --hash=sha256:abc64ba25658d72366a70203e4798822dcdf22fbe30383e5119ebd18dd33eadc \
     --hash=sha256:c20b986f903f90096e496946530a6d0eae474e1e6ee98da9856c58fae1fc41ab \
     --hash=sha256:fb684293d35c1178e76c78c3b0995c686d070ce6fc62ef754ae8aa63e5227938
+    # via
+    #   dewml (pyproject.toml)
+    #   jax
+    #   optax
+    #   qwix
+    #   tokamax
+jaxlib==0.12.2.post20 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:17d6bc4ea4363dc9e471323373fc0df284f819f9c88776e672b65a923985efcb \
+    --hash=sha256:626f1c8fce4bdaac2346cc4386517f5c085a6fc8fded77b4d4331a713f26538b \
+    --hash=sha256:c60dd72241b1004887310e6278c16f4890342f5f5f909a954b9f8baa82a7e2da
     # via
     #   dewml (pyproject.toml)
     #   jax

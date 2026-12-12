@@ -68,23 +68,42 @@ def agreed(requirements: list[str], names: tuple[str, ...]) -> str:
     return next(iter(found.values()))
 
 
+X86_64 = "platform_machine == 'x86_64'"
+"""The marker of a pin on Linux x86_64 alone, where a native release of Dew's JAX build can come first; its
+negation (`platform_machine != 'x86_64'`) every other machine's."""
+
+
+def machines(requirements: list[str], names: tuple[str, ...]) -> tuple[str, str]:
+    """The one release `requirements` pin every one of `names` at on x86_64, and on every other machine
+    (`agreed`, of each machine's requirements: those whose marker selects it, and those with no machine
+    marker), the release's postN alone."""
+    def on(x86: bool) -> str:
+        unmarked = [r for r in requirements if "platform_machine" not in r]
+        selected = [r for r in requirements if "platform_machine" in r and (X86_64 in r) == x86]
+        return agreed(selected + unmarked, names).rpartition(".")[2]
+    return on(True), on(False)
+
+
 def builds_sentence(project: dict) -> list[str]:
     """Which of Dew's builds of JAX's native packages each install takes, as pyproject.toml pins them: the
     CUDA and PJRT plugins of the `cuda12` and `cuda13` extras and of `kernel-compile`, and jaxlib, Dew's on
     every machine it is built for, as no JAX release has its version (train 1111's review: the page named
     post114's and post111's while the pins were post117's)."""
     optional, dependencies = project["optional-dependencies"], project["dependencies"]
-    plugins = agreed(optional["cuda12"] + optional["cuda13"], tuple(
-        f"jax-cuda{cuda}-{part}" for cuda in (12, 13) for part in ("plugin", "pjrt"))).rpartition(".")[2]
+    x86, aarch64 = machines(optional["cuda12"] + optional["cuda13"], tuple(
+        f"jax-cuda{cuda}-{part}" for cuda in (12, 13) for part in ("plugin", "pjrt")))
+    plugins = (f"{x86}'s on x86_64 and aarch64 (a GH200's Grace) alike" if x86 == aarch64 else
+               f"{x86}'s on x86_64 and {aarch64}'s on aarch64 (a GH200's Grace)")
     compiling = agreed(optional["kernel-compile"],
                        ("jax-cuda12-plugin", "jax-cuda12-pjrt")).rpartition(".")[2]
-    hosts = ", ".join(f"`{r}`" for r in dependencies if r.startswith("jaxlib=="))
+    host_x86, host_other = machines(dependencies, ("jaxlib",))
+    hosts = (f"`jaxlib==0.12.2.{host_x86}` on every machine" if host_x86 == host_other else
+             f"{host_x86}'s on Linux x86_64 and {host_other}'s on every other machine")
     libtpu = agreed(optional["tpu"], ("libtpu",)).removesuffix(".*")
-    return [f"Dew's CUDA and PJRT plugins are {plugins}'s on x86_64 and aarch64 (a GH200's Grace) alike, "
-            f"and the `kernel-compile` extra's (x86_64 only) are {compiling}'s. jaxlib is Dew's build too, "
-            f"{hosts}. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release "
-            f"has that version: the plugin client reads its native metadata, and libtpu {libtpu} loads into it as "
-            f"into the stock one."]
+    return [f"Dew's CUDA and PJRT plugins are {plugins}, and the `kernel-compile` extra's (x86_64 only) are "
+            f"{compiling}'s. jaxlib is Dew's build too, {hosts}. These pins cover Linux x86_64 and aarch64, "
+            f"macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its "
+            f"native metadata, and libtpu {libtpu} loads into it as into the stock one."]
 
 
 def documented_extras(text: str) -> set[str]:

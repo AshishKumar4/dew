@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post19/ad475c922116713f/simple/
+--extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post20/c2b2998fe3cf1ba3/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -2688,8 +2688,8 @@ jaraco-functools==4.6.0 \
     # via
     #   cheroot
     #   keyring
-jax==0.12.2.post19 \
-    --hash=sha256:da89a61fb2429716abd0898146a55c39638e681eb0521fb71bb4a5caed9534cf
+jax==0.12.2.post20 \
+    --hash=sha256:458df9b88af41191947444ca98cff28c8d0e4f0ace69a744cb5a8434828a913e
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
@@ -2700,13 +2700,18 @@ jax==0.12.2.post19 \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax-cuda13-pjrt==0.12.2.post18 \
+jax-cuda13-pjrt==0.12.2.post18 ; platform_machine != 'x86_64' \
     --hash=sha256:ba5b8842c54f1fa3cf7d29d9498c12729321dfbb7fc65c539d1b0fcfc815d669 \
     --hash=sha256:bb72b1f233f6d4bc62222ba378e67493c609b36081df9a123aa11de1f200f70e
     # via
     #   dewml (pyproject.toml)
     #   jax-cuda13-plugin
-jax-cuda13-plugin==0.12.2.post18 \
+jax-cuda13-pjrt==0.12.2.post20 ; platform_machine == 'x86_64' \
+    --hash=sha256:90d7daf507f9e2c0aacd3c7f3924279b3959fc12b969233f7c37769a7a85142a
+    # via
+    #   dewml (pyproject.toml)
+    #   jax-cuda13-plugin
+jax-cuda13-plugin==0.12.2.post18 ; platform_machine != 'x86_64' \
     --hash=sha256:27bf8246e58deb1937abef42617c19ba490c9292de348d2aecce1f2267490d55 \
     --hash=sha256:44044de85ce2e3bc666b5b0d33289ced8a778245dae4dfc0d74e785175900b09 \
     --hash=sha256:684f8a871f3ad47c10249d767c10f9a5bfbd8f8d214ad06621e20a2d94af7f12 \
@@ -2714,7 +2719,12 @@ jax-cuda13-plugin==0.12.2.post18 \
     --hash=sha256:981c325216b92cfdb0e148f24334d90663d62276b0938c58ed5a94239b7370fe \
     --hash=sha256:b62b01355d97ed9a6c94aebcffef8e931646e855fde98e3a8b3ded1a8e8736a1
     # via dewml (pyproject.toml)
-jaxlib==0.12.2.post18 \
+jax-cuda13-plugin==0.12.2.post20 ; platform_machine == 'x86_64' \
+    --hash=sha256:46c1cfdb6a3eda1863568092f5e17e2a4d30c9ee8c847f65fdf177d4a0de47cf \
+    --hash=sha256:4cbec20cae2e529075544c096f6a3baaa740a6b30b95208234d1e520c11df32f \
+    --hash=sha256:976c97899b3b41f2053319f459b936b827bc86e84fcd59b54ee296000b82ad54
+    # via dewml (pyproject.toml)
+jaxlib==0.12.2.post18 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     --hash=sha256:08797c11e319edae7b4c15003c686eac93a750c6008a6a3b785849b26679ea94 \
     --hash=sha256:1f7170f97ab1edd6aa189096e7b29a2123fd9d1479faa52e52c86af3aa857c21 \
     --hash=sha256:313496fb1e589f5bb73303728f6777a0ccdab5f681a11ab1d1701f66c1c52062 \
@@ -2727,6 +2737,16 @@ jaxlib==0.12.2.post18 \
     --hash=sha256:abc64ba25658d72366a70203e4798822dcdf22fbe30383e5119ebd18dd33eadc \
     --hash=sha256:c20b986f903f90096e496946530a6d0eae474e1e6ee98da9856c58fae1fc41ab \
     --hash=sha256:fb684293d35c1178e76c78c3b0995c686d070ce6fc62ef754ae8aa63e5227938
+    # via
+    #   dewml (pyproject.toml)
+    #   jax
+    #   optax
+    #   qwix
+    #   tokamax
+jaxlib==0.12.2.post20 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:17d6bc4ea4363dc9e471323373fc0df284f819f9c88776e672b65a923985efcb \
+    --hash=sha256:626f1c8fce4bdaac2346cc4386517f5c085a6fc8fded77b4d4331a713f26538b \
+    --hash=sha256:c60dd72241b1004887310e6278c16f4890342f5f5f909a954b9f8baa82a7e2da
     # via
     #   dewml (pyproject.toml)
     #   jax
@@ -7445,7 +7465,7 @@ tomlkit==0.14.0 \
     # via
     #   gradio
     #   pylint
-torch==2.14.1 ; sys_platform == 'darwin' \
+torch==2.14.1 ; platform_machine != 'x86_64' and sys_platform == 'darwin' \
     --hash=sha256:17b32fd68abe9429d936c643579e24465e7174a06c168bbfcc01395a881bc8af \
     --hash=sha256:3e4d7679866c4cd68258ccda7c51bcda150797eda095813f26fe63c07934cc21 \
     --hash=sha256:6fe25964e53113a8a1f5640be1103a982a426c07f8907fba48fcca1be1112202 \
@@ -7461,7 +7481,7 @@ torch==2.14.1 ; sys_platform == 'darwin' \
     #   lm-eval
     #   peft
     #   torchvision
-torch==2.14.1+cpu ; sys_platform != 'darwin' \
+torch==2.14.1+cpu ; platform_machine == 'x86_64' or sys_platform != 'darwin' \
     --hash=sha256:100df7e44af5c973606cfef571a14b36b0acfd165d6bbc7aabe3edac95c9ccbd \
     --hash=sha256:192745b92c9ac392298e73de950cd02d8a7886117923073d890625622d343ede \
     --hash=sha256:24b279ee181df14dc353f3e3f0e3f088d88a38175989dadb5645c0194830d4de \
@@ -7505,7 +7525,7 @@ torch==2.14.1+cpu ; sys_platform != 'darwin' \
 torchax==0.0.14.dev20260922 \
     --hash=sha256:9c81effb392e2eb6408cdde2b2cc7bfe250bc1dcb0b9a4cf064a4417d4bc0079
     # via dewml (pyproject.toml)
-torchvision==0.29.1 ; sys_platform == 'darwin' \
+torchvision==0.29.1 ; platform_machine != 'x86_64' and sys_platform == 'darwin' \
     --hash=sha256:25fee78bd73f3a70fd8402959c6eea0fd164c05727c08bf4f59c73350653d7cc \
     --hash=sha256:3b6eb9d2f8fe9b93d9d37637749df361efeed133d96ddd503184a1b5b12bb27f \
     --hash=sha256:81631181cff6389b76195c770dca6292321bffc6fd7954bb72dd690c39c7e375 \
@@ -7515,7 +7535,7 @@ torchvision==0.29.1 ; sys_platform == 'darwin' \
     --hash=sha256:b0b3de76f2ee5678b7950ba9971cf72d9c5887cd7993db61788552f371686fed \
     --hash=sha256:c33cbd596afa13c24de752ead437eb5da48285efd6dc2a06543948821bfde57a
     # via dewml (pyproject.toml)
-torchvision==0.29.1+cpu ; sys_platform != 'darwin' \
+torchvision==0.29.1+cpu ; platform_machine == 'x86_64' or sys_platform != 'darwin' \
     --hash=sha256:0be6a8048d16964d0c56b819c2beaa72c8f8985700add134d8ae02062fddd5d5 \
     --hash=sha256:0ca9fcc7c35ca00682e33a278fbc596233552e56417e2548861bcdd023660b51 \
     --hash=sha256:148aa2e7606117827b9117744c739a38aaba91a519f44c3971a1c6f118508243 \
