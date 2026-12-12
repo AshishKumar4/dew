@@ -56,7 +56,8 @@ DROPPING = tuple(g for g in FAMILY_GPUS
 INFERENCE_HOOKS = ("tile-bias", "band-bias", "key-bias", "row-indexed", "softcap-sinks-alibi")
 REPRESENTATIVE_HOOKS = ("tile-bias", "row-indexed")
 SM90_SPLIT_HOOKS = (*INFERENCE_HOOKS, "temperature")
-SM90_BWD_HOOKS = ("tile-bias", "band-bias", "key-bias", "row-indexed", "softcap-sinks-alibi", "custom-vjp")
+SM90_BWD_HOOKS = ("tile-bias", "band-bias", "key-bias", "row-indexed", "softcap-sinks-alibi",
+                  "custom-vjp", "temperature")
 
 
 @functools.cache
@@ -436,38 +437,59 @@ def _wide_rows() -> list[Row]:
 
     found: list[Row] = []
     sp4k = template.spans(4096, 4096, 1, causal=True)
-    q4_256, k4_256 = _sd(4, 4096, 8, 256), _sd(4, 4096, 2, 256)
+    q_d256, k_d256 = _sd(4, 4096, 8, 256), _sd(4, 4096, 2, 256)
 
-    def sm90_whole_d256():
-        target = generation.gpu_target()
-        op, args = attention_mosaic._forward_call(q4_256, k4_256, k4_256, sp4k, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        derived = op.derived(ba, target)
-        assert derived is not None and op.takes(ba, derived, target)
-        whole = op.completed(ba, dataclasses.replace(
-            derived, consumers=2, columns=None, relaunch_k=None, relaunch_consumers=None,
-            relaunch_columns=None, relaunch_family=None, relaunch_q=None))
-        assert isinstance(whole, attention_mosaic.Tiles) and op.takes(ba, whole, target)
+    for label, kept in (("d256-whole", template.Kept.NONE), ("d256-train", template.Kept.OUTPUT)):
+        def sm90_d256(label=label, kept=kept):
+            target = generation.gpu_target()
+            op, args = attention_mosaic._forward_call(q_d256, k_d256, k_d256, sp4k, None, scale=None,
+                                                      natural=attention_mosaic.NATURAL)
+            ba = op.bind(*args, residuals=kept, interpret=False)
+            whole = None
+            if kept is template.Kept.NONE:
+                derived = op.derived(ba, target)
+                assert derived is not None and op.takes(ba, derived, target)
+                whole = op.completed(ba, dataclasses.replace(
+                    derived, consumers=2, columns=None, relaunch_k=None, relaunch_consumers=None,
+                    relaunch_columns=None, relaunch_family=None, relaunch_q=None))
+                assert isinstance(whole, attention_mosaic.Tiles) and op.takes(ba, whole, target)
+            seen_d256: list = []
 
-        def evidence(traced):
-            return [tuple(tuple(v.aval.shape) for v in eq.invars if isinstance(v.aval, ShapedArray))
-                    for eq in programs.equations(traced.jaxpr.jaxpr)
-                    if eq.primitive is mpmd.mpmd_map_p and assembled.kernel_of(
-                        eq.params["meshes"][0].kernel_name)[0] == "attention_forward"]
+            def forward(query, key, value):
+                pin = {} if whole is None else {attention_mosaic.MosaicForward: whole}
+                with tuning.seen() as traced, tuning.pinned(pin):
+                    out = attention_mosaic.forward(query, key, value, sp4k, None, residuals=kept)
+                seen_d256[:] = list(traced)
+                return out
 
-        def judge(record: dict):
-            _spill_free(record)
-            for run in runs([record]):
-                calls = run["trace_evidence"]
-                assert len(calls) == 1 and q4_256.shape in calls[0] and k4_256.shape in calls[0]
-            assert _report_of(record, "attention_forward").threads == (whole.consumers + 1) * 128
+            def evidence(traced):
+                return [tuple(tuple(v.aval.shape) for v in eq.invars if isinstance(v.aval, ShapedArray))
+                        for eq in programs.equations(traced.jaxpr.jaxpr)
+                        if eq.primitive is mpmd.mpmd_map_p and assembled.kernel_of(
+                            eq.params["meshes"][0].kernel_name)[0] == "attention_forward"]
 
-        return KernelCase("sm90-d256-whole", lambda: (
-            lambda q, k, v: _pinned_fwd(whole, q, k, v, sp4k, template.Kept.NONE),
-            (q4_256, k4_256, k4_256)), trace_evidence=evidence), judge
+            def judge(record: dict):
+                _spill_free(record)
+                if whole is None:
+                    cfg = _chosen(seen_d256)[-1][1]
+                    assert op.legal(ba, cfg, target) and op.takes(ba, cfg, target), cfg
+                    for run in runs([record]):
+                        assert all(not refused for cert in run.get("certifications", ())
+                                   if cert["op"] == "MosaicForward"
+                                   for _, _, refused in cert["kernels"].values()), run
+                else:
+                    cfg = whole
+                    for run in runs([record]):
+                        calls = run["trace_evidence"]
+                        assert len(calls) == 1 and q_d256.shape in calls[0] and k_d256.shape in calls[0]
+                primary = _report_of(record, "attention_forward" if whole is not None or cfg.columns is None
+                                     else f"attention_forward_columns{cfg.columns}")
+                assert whole is None or primary.threads == (whole.consumers + 1) * 128
 
-    found.append(Row("sm90", "d256-whole", sm90_whole_d256))
+            return KernelCase(f"sm90-{label}", lambda: (forward, (q_d256, k_d256, k_d256)),
+                              trace_evidence=evidence if whole is not None else None), judge
+
+        found.append(Row("sm90", label, sm90_d256))
 
     def sm80_c128():
         sp = template.spans(512, 512, 1, causal=True)
@@ -482,7 +504,7 @@ def _wide_rows() -> list[Row]:
 
     found.append(Row("sm80", "d256-64x64-c128", sm80_c128))
 
-    q16_256, k4_256 = _sd(1, 4096, 16, 256), _sd(1, 4096, 4, 256)
+    q16_256, k16_256 = _sd(1, 4096, 16, 256), _sd(1, 4096, 4, 256)
     gate_fn = _gate_of("sigmoid")
 
     def sm90_wide_output():
@@ -511,7 +533,7 @@ def _wide_rows() -> list[Row]:
             _spill_free(record)
             assert seen and all(c.columns is None and c.consumers == 2 for _, c in seen)
 
-        return KernelCase("sm90-wide-output", lambda: (run, (q16_256, k4_256, k4_256, q16_256))), judge
+        return KernelCase("sm90-wide-output", lambda: (run, (q16_256, k16_256, k16_256, q16_256))), judge
 
     found.append(Row("sm90", "wide-output", sm90_wide_output, ops="without"))
     return found

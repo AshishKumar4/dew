@@ -569,7 +569,7 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(widths):
 @INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
     """Prescaled fast fused backward, sm90/sm80 shared-keys & strip-width parity, sm120 single TMA issuer,
-    row 15721 one-slot cp.async refill ordering, and accurate subnormal-tail witnesses (row 6639)."""
+    and row 15721 one-slot cp.async refill ordering."""
     from jax._src.pallas.mosaic_gpu import primitives as mgpu_prims
     from reference_error import equations
     from ring_protocol import programs as ring_programs
