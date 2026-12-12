@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew import _cache
 from dew.data.packing import first_fit_windows
 from dew.decision.inputs import DecisionInputs
 from dew.decision.model import DecisionModel, ScoringCarry
@@ -102,7 +103,8 @@ class _Walk:
         return [(call.executable, *cost) for call, cost in zip(calls, costs, strict=True)]
 
 
-_MEASURING: contextvars.ContextVar[_Walk | None] = contextvars.ContextVar("scoring_walk", default=None)
+_MEASURING: contextvars.ContextVar[_Walk | None] = _cache.untraced(
+    contextvars.ContextVar("scoring_walk", default=None))
 
 
 def _charges(tree, origins, aliases) -> dict[int, int]:

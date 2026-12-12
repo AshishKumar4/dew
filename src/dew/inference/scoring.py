@@ -33,6 +33,7 @@ from typing import Protocol, runtime_checkable
 
 import jax
 
+from dew import _cache
 from dew.batch import Variables
 from dew.inference.engine import Timed, Waiting, normalized, settled
 from dew.inference.tasks import held
@@ -495,8 +496,8 @@ def _nothing() -> None:
     """No engine to wake."""
 
 
-_WARMING: contextvars.ContextVar[threading.Thread | None] = contextvars.ContextVar(
-    "scoring_warmup", default=None)
+_WARMING: contextvars.ContextVar[threading.Thread | None] = _cache.untraced(
+    contextvars.ContextVar("scoring_warmup", default=None))
 
 
 def before_admission() -> None:
