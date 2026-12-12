@@ -2,6 +2,7 @@
 verified against the release's own code (`dew._lineage`, tools/lineage_reference.py), and refused where
 nothing verified it, its structure alone never enough."""
 
+import dataclasses
 import json
 import shutil
 from pathlib import Path
@@ -51,29 +52,29 @@ class HalvedLlama(LlamaForCausalLM):
 
 
 def renamed(tmp_path: Path, wrapper_fields: dict | None = None, **text_fields) -> Path:
-    """The Qwen 3.5 fixture released under a type no family registers, `qwen9_test`, with `wrapper_fields`
-    over its own, its text config `qwen9_test_text` with `text_fields` over its own and its vision config
-    `qwen9_test_vision` (as Qwen4-MoE states `qwen4_moe_vision` where Qwen4-Exp states
-    `qwen4_exp_vision`)."""
-    directory = Path(shutil.copytree(SOURCE, tmp_path / "release"))
+    return renamed_source(SOURCE, tmp_path, "qwen9_test", wrapper_fields, **text_fields)
+
+
+def renamed_source(source, tmp_path, kind, wrapper_fields=None, **text_fields):
+    directory = Path(shutil.copytree(source, tmp_path / "release"))
     config = json.loads((directory / "config.json").read_text())
     config.update(wrapper_fields or {})
-    config["model_type"] = "qwen9_test"
-    config["text_config"] = {**config["text_config"], "model_type": "qwen9_test_text", **text_fields}
-    config["vision_config"] = {**config["vision_config"], "model_type": "qwen9_test_vision"}
+    config["model_type"] = kind
+    config["text_config"].update(model_type=f"{kind}_text", **text_fields)
+    config["vision_config"]["model_type"] = f"{kind}_vision"
     (directory / "config.json").write_text(json.dumps(config))
     return directory
 
 
-def verified(tmp_path: Path, monkeypatch, release: Path) -> None:
-    """A lineage file holding `release` as Qwen 3.5's code under a new name, the process's."""
+def verified(tmp_path: Path, monkeypatch, release: Path, family="qwen3_5") -> None:
     config = json.loads((release / "config.json").read_text())
-    entry = {"model_type": "qwen9_test", "text_model_type": "qwen9_test_text", "candidate": "qwen3_5",
-             "candidate_text": "qwen3_5_text", "transformers": "a commit", "evidence": "a digest",
+    entry = {"model_type": config["model_type"], "text_model_type": config["text_config"]["model_type"],
+             "candidate": family, "candidate_text": f"{family}_text", "transformers": "a commit",
+             "evidence": "a digest",
              "structure": _lineage.structure(config),
              "text_structure": _lineage.structure(config["text_config"]),
              "configs": [_lineage.exact(config), _lineage.exact(config["text_config"])],
-             "sections": section_types(config, "qwen3_5")}
+             "sections": section_types(config, family)}
     path = tmp_path / "lineage.json"
     path.write_text(json.dumps({"releases": [entry]}))
     monkeypatch.setenv(_lineage.FILE, str(path))
@@ -91,13 +92,7 @@ def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_
 
 
 def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_published(tmp_path, monkeypatch):
-    """A release a lineage file verified as Qwen 3.5's code under a new type loads through Qwen 3.5's
-    family, whole and its language model alone: the model and every variable the fixture's own, its record
-    tier 2 through that family, the language model's alone the release's as published (row 15675: a
-    text-only load recorded the view its family reads, which no lineage names), and a save writes its
-    config as published, under its own type, which loads again. The same type stating anything else is
-    refused, nothing verified of it: another activation, another number its structure reads by type alone,
-    or a repository's own code (`auto_map`)."""
+    """Keep the published config for an unchanged release. Verify it before taking a runtime view."""
     release = renamed(tmp_path)
     verified(tmp_path, monkeypatch, release)
     loaded, own = (Pretrained.load(directory, dtype="float32") for directory in (release, SOURCE))
@@ -118,21 +113,95 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
                                               ("setting", {}, {"rms_norm_eps": 0.125}), ("code", code, {})):
         with pytest.raises(ValueError):
             Pretrained.load(renamed(tmp_path / name, wrapper_fields, **text_fields), dtype="float32")
+    qwen = renamed_source(FIXTURES / "qwen4-exp-native-tiny", tmp_path / "moe", "qwen4_moe",
+                          mtp_num_hidden_layers=1)
+    verified(tmp_path / "moe", monkeypatch, qwen, "qwen4_exp")
+    def decoded():
+        return Pretrained.load(qwen, text_only=True, prediction_depths=0,
+                               modeling_overrides={"attention": {"full_attention": "causal"}})
+
+    view = decoded()
+    assert view.lineage["lineage"] == "qwen4_exp" and view.config["mtp_num_hidden_layers"] == 0
+    original = json.loads((qwen / "config.json").read_text())
+    original["text_config"]["mtp_num_hidden_layers"] = 2
+    (qwen / "config.json").write_text(json.dumps(original))
+    with pytest.raises(ValueError):
+        decoded()
+
+
+def test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its_weights(tmp_path, monkeypatch):
+    from run_kinds import decision
+    from safetensors.numpy import load_file, save_file
+
+    from dew.config import SourceOptions
+    from dew.decision.config import DecisionRunConfig, RowBudgets
+    from dew.training._lowering import Lowered
+    from dew.training.targets import LowerFor
+
+    release = renamed_source(FIXTURES / "qwen4-exp-native-tiny", tmp_path, "qwen4_moe",
+                             mtp_num_hidden_layers=1)
+    verified(tmp_path, monkeypatch, release, "qwen4_exp")
+    # A wrong lookup buffer has valid headers. Only a reader of the payload can detect it.
+    path = release / "model.safetensors"
+    tensors = load_file(path)
+    name = next(key for key in tensors if key.endswith("layer_multipliers"))
+    tensors[name] = tensors[name] + 1
+    save_file(tensors, path)
+    base = decision(tmp_path, drawn=False)
+    assert isinstance(base, DecisionRunConfig)
+    run = dataclasses.replace(base, pretrained=str(release), validation=None, rows=RowBudgets(max_len=128),
+                              source=SourceOptions(text_only=True, prediction_depths=0,
+                                                   attention={"full_attention": "causal"}),
+                              trainer=dataclasses.replace(base.trainer, steps=2, multi_host=False,
+                                                          compilation_cache_dir=None))
+    with pytest.raises(Lowered) as lowered:
+        run.lower(LowerFor("sm90"))
+    assert lowered.value.programs
+    with pytest.raises(ValueError, match="layer_multipliers"):
+        run.prepare()
 
 
 @pytest.mark.parametrize("section", ["wrapper", "text"])
 def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its_config(tmp_path, monkeypatch,
                                                                                        section):
-    """A release whose config, or its language model's section, names code of its own (`auto_map`) is
-    refused, whole and its language model alone, though a lineage file states its config exactly: a
-    verification runs transformers' own class, never that code, so a revision changing the code alone, its
-    config and weights as they were, would read as the release verified (train 1656's review)."""
+    """A lineage never authorizes repository code, even for an exact config."""
     code = {"auto_map": {"AutoConfig": "configuration_qwen9.Qwen9Config"}}
     release = (renamed(tmp_path, code) if section == "wrapper" else renamed(tmp_path, **code))
     verified(tmp_path, monkeypatch, release)
     for text_only in (False, True):
         with pytest.raises(ValueError):
             Pretrained.load(release, dtype="float32", text_only=text_only)
+
+
+def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(tmp_path):
+    from dew.data.text import load_tokenizer
+
+    root = Path(shutil.copytree(SOURCE, tmp_path / "source"))
+    config = root / "tokenizer_config.json"
+    compatible = root / "tokenizer-compat"
+    compatible.mkdir()
+    for file in (config, root / "tokenizer.json"):
+        shutil.copy(file, compatible)
+    local = json.loads(config.read_text())
+    local.update(tokenizer_class="LocalTokenizer", auto_map={"AutoTokenizer": [None, "local.LocalTokenizer"]})
+    config.write_text(json.dumps(local))
+    module = root / "local.py"
+    module.write_text("from transformers import GemmaTokenizer\n"
+                      "class LocalTokenizer(GemmaTokenizer):\n"
+                      "    def encode(self, *args, **kwargs): return [13]\n")
+    portable = Pretrained.load(root, text_only=True, weights=False).processor
+    assert portable is not None
+    expected = load_tokenizer(str(SOURCE), local_files_only=True)
+    assert portable.reference is load_tokenizer(str(compatible), local_files_only=True)
+    assert portable.reference(text="hello")["input_ids"] == expected("hello")["input_ids"]
+    shutil.rmtree(compatible)
+    custom = Pretrained.load(root, text_only=True, weights=False, trust_remote_code=True).processor
+    trusted = load_tokenizer(str(root), local_files_only=True, trust_remote_code=True)
+    assert custom is not None and custom.reference is trusted and trusted.encode("hello") == [13]
+    with pytest.raises(ValueError):
+        load_tokenizer(str(root), local_files_only=True)
+    with pytest.raises(ValueError):
+        Pretrained.load(root, text_only=True, weights=False, trust_remote_code=False)
 
 
 def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
