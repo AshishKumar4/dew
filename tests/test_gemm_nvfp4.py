@@ -1068,6 +1068,37 @@ def test_an_nvfp4_projection_at_its_rows_own_tensor_scale_is_the_current_recipes
         np.testing.assert_array_equal(np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16))
 
 
+def test_an_nvfp4_projection_preserves_a_normal_product_across_extreme_tensor_scales():
+    """A single term in the forward and input gradient needs the larger scale first."""
+    tiny = np.finfo(np.float32).tiny
+    first = np.float32((1 + 2.0 ** -9) * tiny)
+    rows, kernel = np.zeros((2, 128, 128), np.float32)
+    rows[0, 0], rows[1, 1] = tiny, 2720 * tiny
+    kernel[0, 0], kernel[16, 16] = 2.0 ** 90, 2688 * 2.0 ** 100
+
+    @jax.jit
+    def applied(rows, kernel, given):
+        def one(x):
+            return projections.nvfp4_projection(x, kernel, jnp.asarray([1], jnp.int32),
+                                                out_dtype=x.dtype, tensor_scale=given)
+
+        value, pull = jax.vjp(one, rows)
+        return value, pull(rows)[0]
+
+    def decoded(x, scale=None):
+        blocks = formats.NvFp4Block.quantized(x, scale)
+        return np.asarray(blocks.decoded(), np.float64) * float(blocks.scale)
+
+    target = decoded(kernel.T).T
+    gradient = (decoded(rows) @ target.T).astype(np.float32)
+    for given in (first, None):
+        expected = (decoded(rows, given) @ target).astype(np.float32)
+        for _ in range(2):
+            value, back = applied(rows, kernel, given)
+            np.testing.assert_array_equal(value, expected)
+            np.testing.assert_array_equal(back, gradient)
+
+
 def test_a_delayed_nvfp4_recipe_takes_its_rows_tensor_scale_and_only_it_does():
     """`LowPrecision.tensor_scaling`, delayed and opt-in (row 12721); a layer's product taking the scale
     it is given is `a_delayed_layers_product_takes_each_call_its_own_tensor_scale`'s."""

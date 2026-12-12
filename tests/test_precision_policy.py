@@ -1164,6 +1164,25 @@ def test_a_correctly_rounded_divisions_denominator_derivative_of_a_special_is_ie
     assert np.isnan(float(jax.vjp(lambda d: divided(zero, d), zero)[1](np.float32(1))[0]))
 
 
+def test_two_scales_preserve_normal_results_and_the_chosen_gradient():
+    from dew.nn.precision import twice_scaled
+
+    tiny = np.finfo(np.float32).tiny
+    left = (1 + 2.0 ** -9) * tiny
+    peak, small = 2.0 ** 100, 33 / 32768
+    product, first, second = np.array([
+        (small, left, peak), (-small, peak, left), (small, tiny * (85 / 84), peak),
+        (-0.0, peak, -left), (2.0 ** 120, peak, 1 / peak), (3.5, 1.25, -2.0),
+        (peak, -0.0, peak),
+    ], np.float32).T
+    value, reverse = jax.vjp(jax.jit(twice_scaled), product, first, second)
+    expected = (product.astype(np.float64) * first * second).astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(value).view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(reverse(jnp.ones_like(value))[0], first * second)
+    for grad in reverse(jnp.zeros_like(value)):
+        np.testing.assert_array_equal(grad, np.zeros_like(product))
+
+
 def test_a_correctly_rounded_divisions_zero_seed_is_zero_beside_an_overflowing_coefficient():
     """Differentiating only the second of `[2^20, 1] / [2^-60, 1]` leaves the first denominator's gradient
     zero, not the NaN of `0` times an infinite `(n / d) / d` (row 13163's review)."""
