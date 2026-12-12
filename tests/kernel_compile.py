@@ -449,7 +449,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         executable = lowered.compile()
         if compiling is not None:
             _held_printed(compiling, modules)
-        evidence = {"thunks": compile_records.encoded(assembled.executable_thunks(executable)), "program": True}
+        evidence = {"thunks": compile_records.encoded(assembled.executable_thunks(executable)),
+                    "program": True}
         if mesh is not None:
             (module,) = executable.runtime_executable().hlo_modules()
             evidence["module"] = base64.b64encode(module.as_serialized_hlo_module_proto()).decode()

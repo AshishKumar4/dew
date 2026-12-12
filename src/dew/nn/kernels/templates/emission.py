@@ -186,10 +186,20 @@ class _Shared:
     threads: int = resources.THREADS
     """The threads a role's body runs over (`_Counting.threads`): a warpgroup's, or a Pallas Triton program's
     warps' (`triton_warps`), which a value's registers a thread spread over (`liveness.words`)."""
-    expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
+    expansions: dict[jax_core.JaxprEqn, tuple | None] = dataclasses.field(default_factory=dict)
+    prices: dict[jax_core.JaxprEqn, Work] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
     numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
+
+    def price(self, equation: jax_core.JaxprEqn) -> Work:
+        """A scan's trips, conditional paths and roles share the equation and its arithmetic.
+        Layout-dependent exchange, issued work and hoisting still belong to the individual visit."""
+        if (work := self.prices.get(equation)) is None:
+            work = self.prices[equation] = operation_work(
+                equation.primitive, [v.aval for v in equation.invars], [v.aval for v in equation.outvars],
+                equation.params, generation.gpu_target(), forms=self.forms)
+        return work
 
 
 class _Numbering:
@@ -201,6 +211,7 @@ class _Numbering:
     def __init__(self) -> None:
         self.ids: dict[Hashable, int] = {}
         self.constants: set[int] = set()
+        self.parameters: dict[jax_core.JaxprEqn, Hashable] = {}
 
     def of(self, key: Hashable, *, constant: bool) -> int:
         """`key`'s number, a new one the first time it is asked for."""
@@ -227,8 +238,9 @@ class _Numbering:
         from dew.algebra import terms
 
         constant = bool(given) and all(number in self.constants for number in given)
-        return self.of((equation.primitive, terms.parameter_key(dict(equation.params)), tuple(given)),
-                       constant=constant)
+        if equation not in self.parameters:
+            self.parameters[equation] = terms.parameter_key(dict(equation.params))
+        return self.of((equation.primitive, self.parameters[equation], tuple(given)), constant=constant)
 
 
 _ISSUED = object()
@@ -1036,9 +1048,7 @@ class _Counting:
                                       equation.primitive, generation.lowering_capability())
             if reduced is not None:
                 return reduced
-        return operation_work(equation.primitive, [variable.aval for variable in equation.invars],
-                              [variable.aval for variable in equation.outvars], equation.params,
-                              generation.gpu_target(), forms=self.shared.forms)
+        return self.shared.price(equation)
 
     def moved(self, equation, values: list, live: collections.Counter) -> list | None:
         """A read or write of a ref in device memory (`emitted`'s `device`) counted as the bytes it moves,
@@ -1074,9 +1084,7 @@ class _Counting:
         if (primitive in programs.SCALAR_FOLDED and values and (operands := programs.admitted(
                 values, [atom.aval.dtype for atom in equation.invars])) is not None):
             if primitive is lax.convert_element_type_p:
-                self.add(operation_work(primitive, [atom.aval for atom in equation.invars],
-                                        [atom.aval for atom in equation.outvars], params,
-                                        generation.gpu_target(), forms=self.shared.forms))
+                self.add(self.shared.price(equation))
             return _folded(equation, operands)
         if (placed := _placed(primitive, values)) is not None:
             return [placed]
@@ -1106,9 +1114,7 @@ class _Counting:
             numbering = self.shared.numbering
             number = numbering.operation(equation, given)
             if primitive in _ARITHMETIC and number not in numbering.constants:
-                self.hoist(operation_work(primitive, [variable.aval for variable in equation.invars],
-                                          [variable.aval for variable in equation.outvars], params,
-                                          generation.gpu_target(), forms=self.shared.forms), number)
+                self.hoist(self.shared.price(equation), number)
             return unknown
         if primitive in _ARITHMETIC:
             self.add(self.computed(equation))
@@ -1570,9 +1576,9 @@ class _Counting:
         visit one, so its equations' sites (`hoist`) are one across them. The equation is held beside it, so
         its identity names it for the count's length."""
         expansions = self.shared.expansions
-        if id(equation) not in expansions:
-            expansions[id(equation)] = (equation, _expanded(equation))
-        return expansions[id(equation)][1]
+        if equation not in expansions:
+            expansions[equation] = _expanded(equation)
+        return expansions[equation]
 
     def owned(self, jaxpr: jax_core.Jaxpr, allocated: int) -> tuple[list, dict]:
         """A body's inputs it holds itself (`run`'s): the refs its scope allocates (its last `allocated`
@@ -2079,7 +2085,7 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
         return _launched(kernel, stated, forms, buffers) if found is None else found
     settled: Launched | None = None
     try:
-        with _records.scoped(_COUNTING_HERE, True):
+        with _records.scoped(_COUNTING_HERE, value=True):
             return (settled := _kept(kernel, stated, key, forms, buffers))
     finally:
         with _COUNTING:
@@ -2367,7 +2373,7 @@ def live_points(kernel) -> tuple[tuple[liveness.Point, ...], ...]:
     at no steps with them asked for (`_Counting.rose`); a body run more than once (a loop's counted trips,
     each warp of a warp-specialized body, each arm of a branch) its points each time. A role's most words
     of any point are its `Launched.live`."""
-    with _records.scoped(_LIVE_POINTS, True):
+    with _records.scoped(_LIVE_POINTS, value=True):
         return tuple(role.points for role in emitted_of(kernel, Stated(steps=0)).roles)
 
 

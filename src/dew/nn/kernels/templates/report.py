@@ -981,7 +981,7 @@ def pulled() -> Iterator[None]:
     (`certified`), the kernels a gradient runs where they are not its call's without one
     (`recurrence_chunk._per_product`). A launch whose derivative is its caller's (a port's raw launch
     inside its rule's custom VJP) is certified as it is called."""
-    with _records.scoped(_PULLED, True):
+    with _records.scoped(_PULLED, value=True):
         yield
 
 

@@ -1333,7 +1333,8 @@ def _staged_together(x, w, *, interpret, shared: bool):
         return issuer.summed_together([[("left", held, right)], [("twice", held * 2, right)]])
 
     tile = plgpu.SMEM((x.shape[0], CHUNK_DEPTH), jnp.bfloat16)
-    return _together(x, w, interpret=interpret, parts=1, groups=2, issue=staged_together, scratch=(tile, tile))
+    return _together(x, w, interpret=interpret, parts=1, groups=2, issue=staged_together,
+                     scratch=(tile, tile))
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["one tile", "a tile each"])

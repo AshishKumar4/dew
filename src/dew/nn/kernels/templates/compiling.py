@@ -447,7 +447,7 @@ def for_devices() -> Iterator[None]:
     ahead, into a file or the persistent cache a run reads, `dew.training.ahead`): it takes every tuned
     choice from the autotune cache a device run wrote and fails where one is missing (`targeted`), so no
     untuned program reaches a device under a tuned key (row 6046)."""
-    with _records.scoped(_FOR_DEVICES, True):
+    with _records.scoped(_FOR_DEVICES, value=True):
         yield
 
 
@@ -457,7 +457,7 @@ def read_offline() -> Iterator[None]:
     `for_devices` holds around it (a call's plan judging a program no device runs, inside a prepare that
     compiles a step ahead): it skips the autotuner and keeps XLA's sorts as they fall back (`offline`,
     `targeted`'s offline compile), so it needs no device run's tuning."""
-    with _records.scoped(_FOR_DEVICES, False):
+    with _records.scoped(_FOR_DEVICES, value=False):
         yield
 
 
@@ -469,7 +469,7 @@ def kernels_read() -> Iterator[None]:
     """Within the block, a GPU compile is one read for its kernels' binaries alone and run nowhere (a
     certification's, `_launch_binaries`): read offline on an attached GPU as on a compile-only one
     (`offline`), so a run's certifications and a deviceless build's are one compile under one key."""
-    with _records.scoped(_KERNELS_READ, True):
+    with _records.scoped(_KERNELS_READ, value=True):
         yield
 
 

@@ -183,8 +183,8 @@ def program_key(lowered: jax.stages.Lowered) -> Hashable:
     held = _identity(lowered)
     if held.program is None:
         types = tuple((a.shape, str(a.dtype), a.weak_type) for a in jax.tree.leaves(lowered.in_avals))
-        held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered),
-                        tuple(_cache.Same(value) for value in constants(lowered)))
+        held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types,
+                        host_callbacks(lowered), tuple(_cache.Same(value) for value in constants(lowered)))
     return held.program
 
 

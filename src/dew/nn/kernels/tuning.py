@@ -554,7 +554,7 @@ def reads_picks() -> bool:
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
     `settled`); outside, the tuner is off and each takes its derived config (kernel-templates.md §7)."""
-    with _records.scoped(_READING, True):
+    with _records.scoped(_READING, value=True):
         yield
 
 
@@ -1425,8 +1425,8 @@ def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, call
             with _placed_in(placed):
                 return config, compiled(config)
 
-    return dict(result for future in compiling.submitted(configs, candidate)
-                if (result := future.result()) is not None)
+    return dict(pair for future in compiling.submitted(configs, candidate)
+                if (pair := future.result()) is not None)
 
 
 def _timeable_at(call: Observed, config: Hashable) -> bool:
@@ -1489,11 +1489,11 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     # where a profile capture holds it on any run, the launch keeps its heuristic until a later compile.
     try:
         with device_time() as device:
-            for config, result in candidates.items():
+            for config, built in candidates.items():
                 try:
-                    if isinstance(result, jax.errors.JaxRuntimeError):
-                        raise result
-                    executable, lowering, compiled_ms = result
+                    if isinstance(built, Exception):
+                        raise built
+                    executable, lowering, compiled_ms = built
                     # Judge the actual replay executable, not a certification at a different shape or
                     # a queued verdict from the enclosing capture. Never time a spilling candidate.
                     if admission is not None and jax.default_backend() == "gpu":

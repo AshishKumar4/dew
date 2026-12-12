@@ -2295,7 +2295,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         Kimi Linear intra walk staged 18 a step, their fences 5.7k of a warp's 85.1k cycles). No product
         issues within it (`issuing`). Each store keeps its own barriers, the fork dropping one that repeats
         the one before it (`core._drop_repeated_barriers`): stores in a row meet once between each two."""
-        with _records.scoped(_STAGING, True):
+        with _records.scoped(_STAGING, value=True):
             yield
         self.published()
 

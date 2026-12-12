@@ -50,7 +50,7 @@ def unread() -> Iterator[None]:
     reads no slot, and whose first fills follow its scope's entry, which every warpgroup meets (a collective
     `run_scoped`). A loading consumer's first fills keep it (`fed.Feed.primed`): its rings' scope may reuse
     memory its own threads were reading."""
-    with _records.scoped(_UNREAD, True):
+    with _records.scoped(_UNREAD, value=True):
         yield
 
 
