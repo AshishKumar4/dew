@@ -230,7 +230,7 @@ class Assignment:
     @functools.cached_property
     def slices(self) -> dict[int, dict[int, int]]:
         """Size of each logical buffer on each page of the allocation."""
-        return {allocation.index: {item.logical_buffer_id: item.size for item in allocation.assigned}
+        return {allocation.index: {part.logical_buffer_id: part.size for part in allocation.assigned}
                 for allocation in self.proto.buffer_allocations}
 
     def live(self) -> tuple[LiveBuffer, ...]:
@@ -260,7 +260,7 @@ class Assignment:
                 continue
             slices = self.slices[index]
             for buffer in ids:
-                size = slices.get(buffer, self.buffers[buffer].size)
+                size = slices[buffer] if buffer in slices else self.buffers[buffer].size
                 fields = self.described(buffer, index)
                 if fields is None:
                     if temporary:

@@ -16,6 +16,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from threading import Barrier
 
 import jax
 import jax.numpy as jnp
@@ -94,26 +95,28 @@ def test_a_run_records_where_its_optimizers_split_sent_each_parameter():
     assert started(None)[0] is None
 
 
+class Warming(Features):
+    """Meet training step two inside the first validation compile, with no live weights."""
+
+    barrier: Barrier | None = None
+
+    def _validation_report(self, variables, batch, step, *, loss, evaluate):
+        if self.barrier is not None:
+            assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
+            self.barrier.wait()
+            self.barrier = None
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     """Compare phase offsets with the first dispatch and with the first result before warming."""
-    from threading import Barrier
-
     from affine_run import FEATURES
 
     from dew.inputs import Field, InputSpec
-    from dew.training.evaluation import Evaluator
     from dew.training.observe import Observe
 
     together, first_pass = Barrier(2, timeout=60), iter([True])
     compile_step = Barrier(2, timeout=60)
-    original = Evaluator.warmed_ahead
-
-    def preparing(evaluator, plan, state, *args, **kwargs):
-        assert all(not isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(state))
-        compile_step.wait()
-        return original(evaluator, plan, state, *args, **kwargs)
-
-    monkeypatch.setattr(Evaluator, "warmed_ahead", preparing)
 
     def train():
         together.wait()
@@ -125,7 +128,8 @@ def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
         yield from val_batches(3)()
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
-    tracker, objective = RecordingTracker(), Features()
+    tracker, objective = RecordingTracker(), Warming()
+    objective.barrier = compile_step
     objective.inputs = InputSpec(Field("x", (FEATURES,)))
     trainer = make_trainer(objective=objective, tracker=tracker)
     trainer.fit(dataset(train=train, val=validate), steps=4, log_every=1, eval_every=3,

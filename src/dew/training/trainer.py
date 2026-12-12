@@ -1096,7 +1096,6 @@ class Trainer(Generic[Loss, Effects]):
             return
         from dew.nn.kernels.templates.compiling import autotuned
         from dew.telemetry.profile import active_profile
-        from dew.training._candidates import _shapes
 
         evaluator = self._evaluator()
         shapes = run.validation_shapes is not None
@@ -1106,9 +1105,11 @@ class Trainer(Generic[Loss, Effects]):
                       and not self.tune_kernels and not pgle_runs()
                       and self.profile is None and (devices[0].platform == "cpu" or not autotuned(devices)))
         began = time.perf_counter()
-        warm = functools.partial(evaluator.warm, plan, _shapes(state) if shapes else state, shardings,
-                                 self._compiler.links(self.device_mesh),
-                                 run.validation_shapes)
+        if shapes:
+            state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
+                                                  compute=None, inner=None))
+        warm = functools.partial(evaluator.warm, plan, state, shardings,
+                                 self._compiler.links(self.device_mesh), run.validation_shapes)
         with contextlib.nullcontext() if background else run.held():
             run.startup.warm.start(warm, background=background)
         run.warmed = rung

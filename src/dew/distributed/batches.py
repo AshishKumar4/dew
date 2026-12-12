@@ -486,6 +486,13 @@ class DevicePrefetchIterator:
         encoded, `dew._position.encoded`, where its source keeps a cursor)."""
         return _position.stored(self.place)
 
+    def _until_placement(self, batch: Batch) -> None:
+        with self._ready:
+            self._first = batch
+            self._notify()
+            self._ready.wait_for(lambda: self._stop.is_set() or self._placing)
+            self._first = None
+
     def _prefetch(self):
         """Read, place and enqueue batches until the source drains or a stop.
 
@@ -524,11 +531,7 @@ class DevicePrefetchIterator:
                     self.first_read = began, time.perf_counter()
                     initial = False
                 if not self._placing:
-                    with self._ready:
-                        self._first = batch
-                        self._notify()
-                        self._ready.wait_for(lambda: self._stop.is_set() or self._placing)
-                        self._first = None
+                    self._until_placement(batch)
                     if self._stop.is_set():
                         break
                 with self._ready:

@@ -1111,9 +1111,8 @@ class Evaluator[L, E]:
         if not plan.evaluates:
             return
         # A warming pass writes nothing; an evaluation writes what it scores where the run says where.
-        kinds = {plan.scored_to is not None}
-        if batches is None and plan.evaluates_midway:
-            kinds.add(False)
+        both = batches is None and plan.evaluates_midway and plan.scored_to is not None
+        kinds = (False, True) if both else (plan.scored_to is not None,)
         averaged = self.averaged(state, shardings)
         # The step the objective's schedules read, of the dtype `schedule_step` reads it in.
         counters = {name: np.ones(getattr(state, name).shape, getattr(state, name).dtype)
@@ -1124,7 +1123,7 @@ class Evaluator[L, E]:
         with self.scoring(links):
             if not scored:
                 _context(state.key, 0, schedule, schedule, averaged)
-            for (name, suite, loss), kept in itertools.product(scored, sorted(kinds)):
+            for (name, suite, loss), kept in itertools.product(scored, kinds):
                 if batches is not None and name not in batches:
                     continue
                 warmed_ahead(self.objective, state.variables, suite.data,
