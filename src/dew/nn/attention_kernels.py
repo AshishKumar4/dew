@@ -25,16 +25,11 @@ from .precision import wide_cpu_arithmetic
 from .precision_values import asks_default_precision
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
-"""The operands FlashAttention's kernels and tokamax's Triton attention are built for, which neither states
-(`dew_flash_attn` holds its architectures alone; tokamax checks no query dtype), and a declared cell's 16-bit
-kind (`CallKind`), whose receipts timed both alike."""
 
 
 @functools.cache
 def _cudnn_takes(dtype: np.dtype) -> bool:
-    """Whether jax.nn's cuDNN attention takes operands of `dtype`: JAX's own check of a call's operands passes
-    them (`fused_attention_stablehlo.check_layout`), on the path jax.nn's call takes, which names no FP8
-    parameters (an 8-bit query is cuDNN's `use_fp8` path alone, its scales the caller's)."""
+    """Whether jax.nn's cuDNN attention accepts `dtype` (excluding 8-bit FP8)."""
     from jax._src.cudnn import fused_attention_stablehlo as cudnn
 
     if dtype.itemsize == 1:
@@ -49,32 +44,25 @@ def _cudnn_takes(dtype: np.dtype) -> bool:
 
 
 def cudnn_takes(dtype) -> bool:
-    """Whether cuDNN's fused attention takes a call of `dtype` (`_cudnn_takes`)."""
     return _cudnn_takes(jnp.dtype(dtype))
 
 
 def cudnn_max_head_dim() -> int:
-    """The widest heads cuDNN's fused bf16/fp16 kernel takes on this GPU: 256 on Hopper and later, 128
-    before (jax's `check_is_flash_attention`, jax/_src/cudnn/fused_attention_stablehlo.py, which
-    raises past it)."""
+    """Max bf16/fp16 head width for cuDNN fused attention (256 on sm90+, 128 earlier)."""
     named = capability(device_generation())
     return 256 if named is not None and named >= (9, 0) else 128
 
 
 FLASH_MAX_HEAD_DIM = 256
-# Its backward takes heads up to 192 wide on sm8x parts other than sm80 ("FlashAttention backward for
-# head dim > 192 requires A100/A800 or H100/H800").
+# FlashAttention backward >192 requires sm80 or sm90+.
 FLASH_MAX_BACKWARD_HEAD_DIM = 192
-# Packed rows run as varlen sequences (each row's documents plus trailing padding), so a row's share of the
-# grid scales with its declared document cap whatever it holds (docs/performance.md).
 FLASH_PACKED_SEGMENTS = 64
-# tokamax's Triton attention miscomputes heads of width 8 or narrower in 16-bit dtypes.
+# tokamax Triton miscomputes 16-bit heads <= 8 wide.
 TRITON_NARROWEST = 9
 
 
 def flash_architectures() -> tuple[str, ...] | None:
-    """The GPU generations the installed dew_flash_attn holds code for, as the wheel reports them
-    (its build's CUDA architectures), or None where it is not installed."""
+    """CUDA architectures compiled into the installed `dew_flash_attn` wheel, or None."""
     if importlib.util.find_spec('dew_flash_attn') is None:
         return None
     return importlib.import_module('dew_flash_attn').ARCHITECTURES
@@ -82,11 +70,7 @@ def flash_architectures() -> tuple[str, ...] | None:
 
 @_facts.traced_fact
 def flash_lowered() -> bool:
-    """Whether FlashAttention's call lowers here for the call's target: the installed wheel holds code for
-    it, on this process's own GPU (`gpu_placed`) or, within `assumed`, for the assumed GPU's compile-only
-    devices, attached or not: the wheel's FFI targets lower and compile for them on any host, the target
-    stated to it (`flash_target`: FlashAttention-3 or -2, and the forward's split of its keys, by the
-    target's generation and multiprocessors, not the host's)."""
+    """Whether FlashAttention can lower for the current or assumed GPU target."""
     architectures = flash_architectures()
     if architectures is None:
         return False
@@ -96,8 +80,7 @@ def flash_lowered() -> bool:
 
 
 def flash_target() -> tuple[str, int] | None:
-    """The GPU a FlashAttention call lowers for, as the wheel takes it (`dew_flash_attn.targeting`): an
-    assumed one's generation and multiprocessors, None for this process's own."""
+    """Target `(generation, multiprocessors)` for an assumed FlashAttention lowering, else None."""
     if generation.assumption() is None:
         return None
     target = generation.gpu_target()
@@ -105,49 +88,23 @@ def flash_target() -> tuple[str, int] | None:
 
 
 def flash_built_for(device: str, architectures: tuple[str, ...]) -> bool:
-    """Whether a wheel built for `architectures` holds code the generation `device` runs: a CUDA
-    binary for X.Y runs on X.Z from Z = Y up, so its own, or sm80's on any 8.x part."""
+    """Whether a CUDA wheel built for `architectures` is binary-compatible with `device`."""
     own = capability(device)
     built = [capability(architecture) for architecture in architectures]
     return own is not None and any(named is not None and named[0] == own[0] and named[1] <= own[1]
                                    for named in built)
 
 
-# Splash's tile size (4 MiB of fp32 logits plus operands at 1024; docs/performance.md).
-# `splash.block_sizes` narrows this to a divisor of each sequence, as the mask blocking needs.
 SPLASH_BLOCK = 1024
-# The kernel tiles the key axis by lanes: the compute block must be a whole
-# number of them (`{bkv_compute=} must be a multiple of {NUM_LANES=}`,
-# splash_attention_kernel.py:970-971) and the mask blocking must divide both
-# sequences (splash_attention_mask_info.py:565-571), so a length that is not
-# a multiple of this has no legal block size and never reaches splash.
+# Splash requires compute blocks and sequence lengths divisible by NUM_LANES (128).
 SPLASH_LANES = 128
-# The two input dtypes a TPU matmul takes; fp16 has no MXU path. The kernel
-# accumulates in fp32 whatever comes in: the logits carry
-# preferred_element_type=float32, and the running max, sum and output stay
-# fp32 to the last block, which is the reference softmax.
 SPLASH_DTYPES = (jnp.bfloat16, jnp.float32)
-# The shortest sequence 'auto' hands splash: shorter sequences stay on XLA where launch and mask overhead
-# outweigh tiling savings (docs/performance.md).
 SPLASH_MIN_LENGTH = 512
 
 
 @dataclasses.dataclass(frozen=True)
 class AttentionCase:
-    """What attention's selector reads of a call (`select_attention`): its shapes `[B, T, N, D]`
-    over `[B, S, K, D]` keys, dtypes and validity, which comes as coordinates, never a mask a cache
-    built: causality and a window, packed documents (a call's own or another sequence's, `aligned`
-    to their last keys under causality or a window, `CrossDocuments`), key lengths and key starts
-    (a windowed decode step's first key, `key_value_seq_starts`), and `spans_only`, what only the
-    template's spans read (`template.spans`): `blocks`, a causal call's block or image groups, whose queries
-    also see their block's later keys, or its keys' validity or the places its window counts, which the
-    generic paths take as their mask; `mask` is an arbitrary mask only the generic path takes.
-    `arithmetic` is a call asking what only the
-    reference path computes (`reference_only`), `narrows` one jax.nn's xla kernel would compute
-    below its query's precision, `folds`
-    one of few query positions `folded_attention` reads on a GPU, and `splash_mask` one whose mask
-    splash's descriptor describes, formed only where splash may run, under a name that may choose it
-    on a TPU (`TPU_BACKEND`), and False elsewhere."""
+    """Selector facts for an attention call (`select_attention`, `ATTENTION`, `DECODE`)."""
 
     queries: int
     keys: int
@@ -168,13 +125,7 @@ class AttentionCase:
     mask: bool
     bias: bool
     bias_hook: bool
-    """Whether the call's bias is one the template reads as a score hook in fp32 (`attention.
-    template_attention`): 4-D, one term a key `[B or 1, H or 1, 1, K]` (ALiBi's) or dense `[B or 1, H or 1,
-    Q, K]`, its rows and heads the call's or one for them all (a key head's `[B, Hk, Q, K]` broadcasts to
-    none of them), of at most fp32's width."""
     dense_bias: bool
-    """Whether the call's bias varies by query (`[B or 1, H or 1, Q, K]`), which the template reads a tile at
-    a time (`template.Biased`)."""
     sinks: bool
     softcap: float | None
     arithmetic: bool
@@ -184,77 +135,31 @@ class AttentionCase:
     splash_mask: bool
     shards: int
     form: str = "fast"
-    """The form the template computes in where it runs the call (`attention_route.FORMS`), as the
-    run's numerics name it (`generation.numerics().forms`): the old routes compute their own arithmetic
-    and take only 'fast', so an accurate call runs the template, or the reference path where the
-    template does not take it."""
     rows: int = 1
-    """The call's rows, every leading axis of the query's `[B, T, N, D]` (a batch, its chunks)."""
     launch: tuple[int, int, int] | None = None
-    """The rows, query heads and key heads one device's launch takes on a mesh that splits them
-    (`attention_parallel.launched`); None where it takes the call's own."""
 
     @property
     def launched(self) -> tuple[int, int, int]:
-        """The rows, query heads and key heads one device's launch takes (`launch`, else the call's)."""
         return (self.rows, self.heads, self.kv_heads) if self.launch is None else self.launch
 
     @property
     def packed(self) -> bool:
-        """Whether cuDNN runs the call's documents as its packed sequences (`cudnn_packs`): its own, bounded,
-        nothing else hiding keys; a call of another sequence's documents or of unbounded ones it takes as
-        their mask."""
         return self.documents is not None and cudnn_packs(
             self.documents == 'own', self.max_segments is not None,
             self.mask or self.bias or self.lengths or self.starts)
 
     quantized: str | None = None
-    """Where a quantized model's rule owns the call's products and quantizes them
-    (`attention_quantized.owner`; an adapter's or an input quantizer's interception owns its projections
-    alone, never attention's products; a rule quantizing no activation leaves them whole,
-    `attention_quantized.whole`), the kernel computing the rule's arithmetic: 'template', its quantized
-    attention rounding the weights at each row's largest where it takes the rule and the call
-    (`attention_quantized.takes`: no sinks, no draw), else 'reference', which forms each product
-    whole before Qwix quantizes it. A kernel forming its products inside a launch the rule never sees (a
-    vendor's or a Pallas kernel: flash, triton, cuDNN, splash) refuses such a call, a
-    declared cell's and a call's own order's included (`_WHOLE_PRODUCTS`): their receipts timed kernels of
-    whole products. jax.nn's xla attention forms its products through dot_general, which the rule quantizes
-    as it does the reference path's, so it takes them where a call or a run names it. None where no rule owns
-    them."""
     range_safe: bool = False
-    """Whether the call asks its logits range-safe, each one its scale keeps finite never overflowing in its
-    product first (`attention.range_safe`: MSA's attention, whose teacher reads the route it takes): the
-    template, its query prescaled before its products, and the reference path take it; every kernel
-    forming its raw products whole (flash, triton, cuDNN, splash, jax.nn's xla attention, the 'inference'
-    routes) hands it on (`_RANGE_SAFE`: Q 2^127 against K -4 at width 16 has logit -2^127, raw product
-    -2^129)."""
     separable_bias: bool = False
-    """Whether the call's bias is a query's term plus a key's (`attention.SeparableBias`, FoX's) or a band of
-    keys about each query (`attention.BandBias`, Inkling 2's relative one), which the template reads as its
-    terms or its band, in O(S) or O(S E), and every other route writes out, `[B, H, S, S]`: not a dense bias
-    (`dense_bias`), the selector keeping it on the template (`_attention_preferred`)."""
     query_sinks: bool = False
-    """Whether the call's sinks are each query's own (`[B, S, H]`, projected from its input), not a head's
-    (`[H]`): the template's initial state (`template.sinks`) and the portable softmax's column read them,
-    and a kernel taking a head's sinks alone refuses the call (`_HEAD_SINKS`)."""
 
     @property
     def cell(self) -> tuple[str | None, "CallKind"]:
-        """The call's cell among its selector's declared ones: the device's generation and the kind of call
-        (`CallKind`), attention's (`DECLARED`) its forward and its training alike, as the kernel is chosen
-        before the call is differentiated (`attention_route.attend`'s `custom_vjp`), a decode step's
-        (`DECODE_DECLARED`, `decodes`) its own. A generation's, never its instruction family's: one family's
-        generations part in speed against their references (kernel-templates.md §7; an A100 receipt does not
-        cover other mma.sync generations). A call outside the shapes its generation's receipts timed for its
-        kind (`MEASURED`) is a cell of its own, which none declares: a receipt is evidence for the shapes it
-        measured alone, and past them the call takes the template. Where a kind's receipts measured different
-        routes at different head widths, its cell is the part of them its width lies in
-        (`CallKind.widths`)."""
+        """Declared receipt cell `(generation, CallKind)`; `measured=False` outside timed shapes."""
         if decodes(self):
             return device_generation(), CallKind.of(self.dtype, decode=True)
         where, kind = device_generation(), CallKind.of(self.dtype)
         parts = MEASURED.get((where, kind))
-        # A kind no receipt declares on its generation (float64's) has no cell to leave.
         if parts is None:
             return where, kind
         held = next((part for part, timed in parts if timed.holds(self)), None)
@@ -262,14 +167,7 @@ class AttentionCase:
 
 
 class CallKind(NamedTuple):
-    """A call as its declared receipts measure it (`AttentionCase.cell`): its operands' `dtype`, bf16 standing
-    for both 16-bit dtypes, whose receipts timed them alike (`SIXTEEN_BIT`); whether it is a `decode` step;
-    and whether it lies within the shapes its kind's receipts timed (`measured`, `MEASURED`), a call outside
-    them a cell none declares; and the head widths its cell parts them to (`widths`), where they measured
-    different routes at different widths (an RTX PRO 6000's 16-bit forward: cuDNN's fastest at 128 wide,
-    FlashAttention-2's at 64 and 256), its receipts' own widths, else None; and whether its cell is a step
-    over a key cache its receipts timed apart (`cache`: a query a row over key lengths the attention
-    selector serves, its query heads too many for the folded decode, `decodes`), a part of its kind's."""
+    """Receipt grouping key: normalized dtype, decode flag, measured flag, width slice, cache."""
 
     dtype: np.dtype
     decode: bool = False
@@ -279,18 +177,14 @@ class CallKind(NamedTuple):
 
     @classmethod
     def of(cls, dtype, *, decode: bool = False) -> "CallKind":
-        """The kind of a call of `dtype` within its receipts' shapes."""
         dtype = jnp.dtype(dtype)
         return cls(SIXTEEN_BIT[0] if dtype in SIXTEEN_BIT else dtype, decode)
 
 
 _Need = Requirement[AttentionCase]
-"""A requirement of a `AttentionCase`, the selectors' case here."""
 
 
 def _flash_widest() -> int:
-    """The widest heads FlashAttention's backward takes on the target: 192 on sm8x parts other than
-    sm80 (FlashAttention's own `is_sm8x`), else `FLASH_MAX_HEAD_DIM`."""
     named = capability(device_generation())
     return (FLASH_MAX_BACKWARD_HEAD_DIM if named is not None and named[0] == 8 and named[1] > 0
             else FLASH_MAX_HEAD_DIM)
@@ -305,16 +199,12 @@ _WHOLE_PRODUCTS = _Need('quantized', lambda case: case.quantized is None,
 _ON_GPU = _Need('backend', lambda case: generation.backend() == 'gpu', "it runs on a GPU", row=INHERENT)
 _HEAD_SINKS = _Need('query_sinks', lambda case: not case.query_sinks,
                     "it takes a head's sinks, not a query's own", row=INHERENT)
-"""A kernel reading one sink a head (splash's), which refuses a call whose every query
-weighs its own (`AttentionCase.query_sinks`), however named."""
 _FAST = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT)
 _FAST_HANDOFF = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT,
                       kind='handoff')
-
 _RANGE_SAFE = _Need('range_safe', lambda case: not case.range_safe,
                     "its raw products formed whole can overflow a logit its scale keeps finite "
                     "(`AttentionCase.range_safe`)", row=INHERENT, kind='handoff')
-"""A kernel forming its raw products whole hands a range-safe call on (`AttentionCase.range_safe`)."""
 
 FLASH_SUPPORTS = (
     _FAST,
@@ -368,19 +258,8 @@ FLASH_SUPPORTS = (
           lambda case: f"the installed dew_flash_attn holds no code for {device_generation()}",
           row='roadmap: flash wheel architectures'),
 )
-"""FlashAttention's requirements (`flash_attention`): a GPU, bf16 or fp16 heads a multiple of 8 up to the
-width its backward takes, a causal or windowed call square or over another sequence's documents (which it
-aligns as FlashAttention aligns them), no arbitrary mask, block groups, key lengths, bias, softcap or sinks,
-no deterministic ops, and a wheel holding code for the target."""
-
 def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
-    """Whether cuDNN runs a call's packed documents as its packed sequences (`attention._cudnn_packed`): a
-    call's `own` documents, `bounded` (`Coordinates.max_segments`), with nothing else hiding keys beside them
-    (`hidden`: a mask, a bias, key lengths or key starts, which its sequences' padding would drop), on a GPU
-    of sm90 or later (jax's `check_is_flash_attention`: "Packed layout requires a GPU with at least Hopper
-    architecture"). The case's need (`CUDNN_SUPPORTS`' `documents`) and the dispatch (`_attention_kernel`)
-    each ask it, so a named cuDNN, which passes the measured need, runs the mask the need would have
-    priced."""
+    """Whether cuDNN runs packed documents natively (own bounded documents, no mask/bias, sm90+)."""
     named = capability(device_generation())
     return own and bounded and not hidden and named is not None and named >= (9, 0)
 
@@ -424,13 +303,6 @@ CUDNN_SUPPORTS = (
           row='roadmap: attention dropout in cuDNN'),
     _ARITHMETIC,
 )
-"""cuDNN's fused attention's requirements (`cudnn_attention`): a GPU of sm80 or later (cuDNN
-refuses bf16 and fp16 below it: "SDPA FP16/BF16 requires SM80"), one of its two dtypes, heads it tiles, no
-softcap or sinks, a window only behind the query, no documents but another sequence's aligned ones (which
-it takes as their mask, `_attention_kernel`), and no block groups or key starts. They are its backward's
-too, under deterministic ops as without: XLA runs cuDNN's deterministic algorithm there. Every fused kernel
-runs at the query's head width, values included (`widen_value_heads`)."""
-
 TRITON_SUPPORTS = (
     _FAST,
     _WHOLE_PRODUCTS,
@@ -469,22 +341,13 @@ TRITON_SUPPORTS = (
           row=INHERENT),
     _ARITHMETIC,
 )
-"""tokamax's Triton flash kernel's requirements (`triton_attention`): a GPU of sm80 or later, bf16 (its
-fp16 dQ store can overflow under external query scaling), heads at least `TRITON_NARROWEST` and at most 64
-wide where it measured faster than cuDNN, and no window, mask, block groups, bias, sinks, softcap, documents
-or key lengths or starts."""
-
 NATIVE_FLOAT16 = _Need('float16', lambda case: (case.dtype != np.dtype(np.float16)
                                                  or generation.gpu_target().float16),
                        "the TPU computes in no float16, so its Mosaic lowers no float16 load the kernel "
                        "issues (`targets.Architecture.float16`)", row=INHERENT)
-"""Splash's and the template's capability on a TPU: float16 only where the TPU computes in it. A capability,
-so a call that names its kernel is refused too (`selection.KernelRefused`) rather than failing its compile."""
 
 TPU_BACKEND = _Need('backend', lambda case: generation.backend() == 'tpu', "it runs on a TPU", row=INHERENT,
                     kind='measured')
-"""Splash's first requirement, a TPU, which the case builder also reads before it builds splash's mask
-descriptor (`AttentionCase.splash_mask`), the one fact that costs host-side work."""
 
 TPU_SUPPORTS = (
     _FAST,
@@ -518,26 +381,12 @@ TPU_SUPPORTS = (
     _Need('dropout', lambda case: not case.dropout, "splash takes no probability dropout", row=INHERENT),
     _ARITHMETIC,
 )
-"""Splash's requirements (`tpu_attention`): a TPU, no bias, block groups or key lengths, one of its two
-dtypes, lengths its blocking tiles and at least `SPLASH_MIN_LENGTH`, a mask its descriptor describes, no
-documents aligned to their last keys (splash's causality aligns to the first), and no automatic
-sequence axis. A call the measured ones turn down still runs when 'tpu' is named, on the pallas flash
-kernel with the call's mask, interpreted off a TPU."""
-
 VALUE_BLOCK = 64
-"""The keys a CPU's fp32 probability-value product sums apart before it joins them
-(`attention.weighted_values`), which jax.nn's xla attention takes in one dot: on a CPU it hands an fp32 call
-over more keys to the reference path (`XLA_SUPPORTS`' 'cpu_long_sums')."""
-
 
 _FITS = _Need('fits', lambda case: _dense_fits(case),
               lambda case: f"jax.nn's xla attention holds the call's scores whole, {_dense_peak(case)} bytes "
                            f"at once in a training step with its operands, past the "
                            f"{generation.device_memory()} a device holds", row='5283', kind='measured')
-"""A differentiated call on jax.nn's xla attention ('xla', and 'inference''s training) fits a device's
-memory (`_dense_fits`): one that does not takes the template, its temporaries growing with the tokens, not
-their square. A call naming the kernel runs it, as a step compiled ahead for a larger device
-than this host's does."""
 
 XLA_SUPPORTS = (
     _Need('sinks', lambda case: not case.sinks, "jax.nn's attention has no sinks", row=INHERENT,
@@ -578,17 +427,8 @@ XLA_SUPPORTS = (
           row=INHERENT, kind='handoff'),
     _FITS,
 )
-"""jax.nn's xla attention's requirements: the generic kernel, which hands what it cannot honour to
-the reference path, and refuses a call whose scores do not fit a device's memory (`_FITS`)."""
-
-
 def _dense_fits(case: AttentionCase) -> bool:
-    """Whether jax.nn's xla attention fits a device's memory for `case`: its training step's peak as XLA
-    analyses it (`_dense_peak`) within the bytes a device holds (`generation.device_memory`); where the
-    device states none (an assumed TPU), or its backend analyses no program's memory, it fits. A training
-    step's, as a call's kernel is chosen before it is differentiated (`attention_route.attend`'s
-    `custom_vjp`); the call's global shapes, a device's share where no sharding splits them (a split call
-    fits the more)."""
+    """Whether XLA dense attention's training step peak fits `generation.device_memory()`."""
     memory = generation.device_memory()
     if memory is None or _dense_bound_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads,
                                          case.head_dim, jnp.dtype(case.dtype).name, case.causal) <= memory:
@@ -600,8 +440,7 @@ def _dense_fits(case: AttentionCase) -> bool:
 @functools.cache
 def _dense_bound_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int, width: int, dtype: str,
                     causal: bool) -> int:
-    """Upper bound in bytes on jax.nn's xla attention training step (every value its traced step makes held
-    at once, traced once a shape via `jax.make_jaxpr`, compiling nothing)."""
+    """Trace-only byte upper bound on XLA attention's training step via `jax.make_jaxpr`."""
     from jax.core import ShapedArray
 
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype)
@@ -614,8 +453,6 @@ def _dense_bound_of(rows: int, queries: int, heads: int, keys: int, kv_heads: in
 
 
 def _dense_step(causal: bool):
-    """jax.nn's xla attention's training step of a call: its gradients of the query, keys and values given
-    the output's cotangent."""
     def step(query, key, value, cotangent):
         def attended(*operands):
             with jax.softmax_custom_jvp(new_val=True):
@@ -627,15 +464,10 @@ def _dense_step(causal: bool):
 
 
 def _dense_peak(case: AttentionCase) -> int | None:
-    """The most bytes jax.nn's xla attention holds at once in a training step of `case`, as XLA's memory
-    analysis of that step, compiled as Dew compiles a program for the device the call is chosen for, states
-    them (`_dense_peak_of`): its operands and the output's cotangent, the gradients it returns and the
-    temporaries beside them (12 to 13 a score in fp32, its logits, weights and their cotangents); None where
-    the backend analyses none."""
+    """Peak bytes XLA allocates for a dense attention training step, or None if unsupported."""
     found = generation.assumption()
     mesh = jax.sharding.get_abstract_mesh()
     if not mesh.empty:
-        # The context's mesh, over whose devices a program in it compiles, each holding the call whole.
         placed = None
     elif found is None or found.interpreted:
         placed = jax.sharding.make_single_device_sharding(generation.placed_devices()[0])
@@ -650,12 +482,6 @@ def _dense_peak(case: AttentionCase) -> int | None:
 @functools.cache
 def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int, width: int, dtype: str,
                    causal: bool, placed, mesh, assumed) -> int | None:
-    """`_dense_peak` of a call of these shapes, each operand `placed` whole (on the context's `mesh` where
-    None), compiled once a shape, mesh and device `assumed` through Dew's compile point (`options.jit`) by
-    Dew's one call of XLA's compile for its target (`compiling.xla_compiled`), offline whatever compiles
-    around it (`compiling.read_offline`: a program read for its memory alone, which no device runs, so a
-    prepare's compile ahead judges a call as its device run does): a device's arguments, its outputs past
-    those they alias, and its temporaries (`compiled_memory`)."""
     del mesh, assumed
     from dew import algebra
     from dew.nn.kernels import options
@@ -672,8 +498,6 @@ def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int
 
 
 def _template():
-    """The attention template's module, imported where a selection reads its facts: a model importing
-    attention loads none of the template's (its Mosaic and Triton machinery and the algebra it lowers)."""
     from .kernels.templates import attention
 
     return attention
@@ -702,25 +526,9 @@ TEMPLATE_SUPPORTS = (
           row='1521'),
     _ARITHMETIC,
 )
-"""The attention template's requirements (`attention_route.attend`, the 'template' kernel): one dtype of fp32,
-bf16 and fp16 on the queries and keys alike, no arbitrary mask and no bias, no sharded sequence axis, and the
-call's default arithmetic. It takes every other call form: causality, windows, documents, key lengths and
-starts, block groups, sinks, a softcap, and probability dropout off a GPU or over 16-bit operands on one
-(`templates.attention.drops`). A call
-on a GPU or a TPU runs it by default, where its cell's declared old route does not take the call
-(`_attention_preferred`, `DECLARED`), and anywhere a call names it (`implementation='template'`, or
-`generation.chosen(attention='template')`)."""
-
-
 @dataclasses.dataclass(frozen=True)
 class Timed:
-    """The calls a kind of call's declared receipts timed (`DECLARED`): its queries and keys alike from
-    `shortest` to `longest` tokens, at the head `widths` and the query heads a key head serves (`groups`),
-    `causal` or full (any of each where None), windowed where `windows`, else no window; and its calls of
-    packed documents `documents`: these same calls (True), none (False), or the calls those receipts timed
-    (a `Timed` of their own); where a receipt timed one call alone, its `rows`, query and key `heads` and
-    `dtypes` exactly (any where None). A receipt that names each call it timed states them as its `cells`
-    alone, no range beside them."""
+    """Shape matcher for a declared receipt (`RECEIPTS`)."""
 
     shortest: int | None = None
     longest: int | None = None
@@ -733,30 +541,15 @@ class Timed:
     heads: tuple[tuple[int, int], ...] | None = None
     dtypes: tuple[str, ...] | None = None
     pairs: tuple[tuple[int, int], ...] | None = None
-    """The (rows, tokens) pairs a sweep timed, queries and keys alike, exactly where given."""
     cells: tuple[tuple[int, int, int, int, int, int], ...] | None = None
-    """The (rows, queries, keys, query heads, key heads, width) calls a receipt timed, exactly where given:
-    a call at any other shape, each axis within the receipt's ranges, none timed. A step over a key cache's
-    as the selector reads it, its query heads grouped as positions over its key heads
-    (`decode_geometry.grouped_query`)."""
     lengths: bool | None = None
-    """Whether its calls carried key lengths (a step over a key cache's, the grouped call keeping them alone),
-    any where None: a call of the same shape without them runs another of the kernel's programs."""
     packed: bool | None = None
-    """Whether its calls' documents ran as cuDNN's packed sequences (`AttentionCase.packed`), any where None:
-    a call of documents cuDNN takes as their mask (another sequence's, aligned) runs a dense bias none
-    timed."""
 
     def holds(self, case: AttentionCase) -> bool:
-        """Whether `case` lies within these calls: none holds a separable bias
-        (`AttentionCase.separable_bias`), which no receipt timed and every declared route would write out
-        whole."""
         if case.separable_bias:
             return False
         if case.documents is not None and not isinstance(self.documents, bool):
             return self.documents.holds(case)
-        # A receipt timed one device's launch: a call on a mesh at the rows and heads each device takes
-        # (`AttentionCase.launched`), not the call's whole.
         rows, heads, kv_heads = case.launched
         return ((self.shortest is None or self.shortest <= min(case.queries, case.keys))
                 and (self.longest is None or max(case.queries, case.keys) <= self.longest)
@@ -781,42 +574,22 @@ FLASH_BACKWARD = (
           "--xla_gpu_deterministic_ops is set, which its backward's atomic sum of the query gradient does "
           "not keep", row=INHERENT),
 )
-"""What FlashAttention's backward refuses beyond its forward (`FLASH_SUPPORTS`): a call whose derivative
-another kernel takes (`FLASH_INFERENCE`'s, the template's) takes none of these."""
 
 FLASH = Kernel[AttentionCase]('flash', (_RANGE_SAFE, *FLASH_SUPPORTS, *FLASH_BACKWARD), reverse_only=True)
 CUDNN_NEEDS = (_RANGE_SAFE, _FAST, *CUDNN_SUPPORTS)
-"""What cuDNN's attention takes, either selector's (`ATTENTION`'s, `DECODE`'s): its raw products formed
-whole, the fast form's alone."""
-
 CUDNN = Kernel[AttentionCase]('cudnn', CUDNN_NEEDS, reverse_only=True)
 XLA = Kernel[AttentionCase]('xla', (_RANGE_SAFE, _FAST_HANDOFF, *XLA_SUPPORTS), generic=True)
 INFERENCE = Kernel[AttentionCase]('inference', (_RANGE_SAFE, _FAST, *TEMPLATE_SUPPORTS, _Need(
     'spans_only', lambda case: not case.spans_only,
     "the call's visibility is spans alone, which a differentiated call's xla attention would build "
     "densely: the template takes it", row=INHERENT), _FITS))
-"""The template for a call no derivative is taken of and xla's attention for one differentiated."""
-
 FLASH_INFERENCE = Kernel[AttentionCase]('flash_inference', (_RANGE_SAFE, *FLASH_SUPPORTS,
                                                              *TEMPLATE_SUPPORTS))
-"""FlashAttention for a call no derivative is taken of and the template for one differentiated, its forward
-and derivatives the template's: where FlashAttention's forward holds check 1 and its backward does not (an
-A100's). Its backward's refusals (`FLASH_BACKWARD`: deterministic ops) are not its own, the
-template taking every derivative."""
-
-
 CUDNN_INFERENCE = Kernel[AttentionCase]('cudnn_inference', (*CUDNN_NEEDS, *TEMPLATE_SUPPORTS))
-"""cuDNN for a call no derivative is taken of and the template for one differentiated, its forward and
-derivatives the template's: where cuDNN's forward holds check 1 and measured fastest and its training does
-not hold it (an RTX PRO 6000's at width 128)."""
 
 
 def primal_alone(kernel: str, dtype, width: int, causal: bool) -> tuple[str, str] | None:
-    """The kernels a split kernel runs (`dew.nn.attention.forward_differentiable`'s `primal_alone`): one for
-    a call no derivative is taken of and one for a differentiated call, its forward and derivatives that
-    one's; None for every other kernel. 'inference' infers on the template where it measured faster
-    (`template_infers`) and trains on xla's attention; 'flash_inference' and 'cudnn_inference' infer on
-    FlashAttention and on cuDNN and train on the template."""
+    """`(inference_kernel, training_kernel)` for split routes, else None."""
     if kernel == INFERENCE.name:
         return ('template' if template_infers(dtype, width, causal) else 'xla'), 'xla'
     if kernel == FLASH_INFERENCE.name:
@@ -827,9 +600,6 @@ def primal_alone(kernel: str, dtype, width: int, causal: bool) -> tuple[str, str
 
 
 class Receipt(NamedTuple):
-    """A declared cell's receipts (`RECEIPTS`): the calls they timed (`timed`), the old route they measured
-    faster than the template there (`kernel`), and their evidence."""
-
     timed: Timed
     kernel: Kernel[AttentionCase]
     evidence: str
@@ -838,52 +608,30 @@ class Receipt(NamedTuple):
 _SWEEP = Timed(1024, 32768, (64, 128), (4,), windows=False, documents=False, heads=((32, 8),),
                dtypes=("bfloat16",),
                pairs=((4, 1024), (2, 2048), (2, 4096), (1, 8192), (1, 16384), (1, 32768)))
-"""An A100's and an H100's timed calls exactly: six (rows, tokens) pairs, widths 64 and 128, 32/8, causal and
-full."""
 _FP32_STEPS = Timed(0, 1024)
 _B200_GRID = tuple((rows, tokens, tokens, heads, kv_heads, width)
                    for rows, tokens in ((64, 256), (32, 512), (16, 1024), (8, 2048), (1, 32768))
                    for heads, kv_heads in ((8, 2), (16, 4), (32, 8)) for width in (64, 128, 256))
-"""A B200's grid of calls from 256 tokens: 64 x 256 to 1 x 32768 at query heads 8/2, 16/4 and 32/8 and widths
-64, 128 and 256, each pair of rows and tokens at every heads and width."""
 _B200_MODELS = ((1, 12288, 12288, 16, 4, 256), (2, 4096, 4096, 16, 4, 256), (2, 4096, 4096, 32, 8, 128),
                 (1, 16384, 16384, 32, 8, 128))
-"""A B200's model calls timed forward and training alike, as a cell declares both: Qwen3.5-4B's full
-attention (16/4 of 256) at 1 x 12288 and 2 x 4096, Qwen3-8B's (32/8 of 128) at 2 x 4096 and 1 x 16384; a
-call whose forward alone was timed is none."""
 _B200 = Timed(causal=True, windows=False,
               documents=Timed(causal=True, windows=False, dtypes=("bfloat16",), packed=True,
                               cells=((1, 12288, 12288, 16, 4, 256), (4, 12288, 12288, 16, 4, 256))),
               dtypes=("bfloat16",), cells=_B200_GRID + _B200_MODELS)
-"""A B200's timed calls, bf16, causal and unwindowed, each at its own shape (`Timed.cells`): its grid
-(`_B200_GRID`) and its model calls (`_B200_MODELS`), its packed documents Qwen3.5-4B's 16/4 at width 256 over
-12288 tokens a row, one row and four. A call at any other shape, heads or dtype none timed."""
 _CACHE_CELLS = ((1, 4096, 64), (1, 4096, 128), (1, 32768, 64), (1, 32768, 128), (8, 4096, 64), (8, 4096, 128))
-"""The steps over a full bf16 key cache where cuDNN's whole call measured more than 15% faster than the
-default route's on every GPU timed, the margin past which a reference holds a cell on its own timing: one and
-eight rows over 4096 keys, one row over 32768, widths 64 and 128."""
 
 
 def _cache_steps(*cells: tuple[int, int, int]) -> Timed:
-    """A step over a full key cache at `cells` (rows, keys, width): one bf16 query a row over its key lengths,
-    32 query heads over 8, no causality, window or documents, as they were timed, read as the selector reads
-    it, its query heads four positions over its 8 key heads (`Timed.cells`). A call of that
-    shape without key lengths (a cross-attention of four queries) is none of them (`Timed.lengths`)."""
     return Timed(causal=False, windows=False, documents=False, dtypes=("bfloat16",), lengths=True,
                  cells=tuple((rows, 4, keys, 8, 8, width) for rows, keys, width in cells))
 
 
 _CACHE_KIND = CallKind.of(jnp.bfloat16)._replace(cache=True)
-"""A bf16 step over a key cache, its cells its receipts' (`CallKind.cache`)."""
 _G4_FLASH = Timed(4096, 8192, (64, 256), (4,), windows=False, documents=False, heads=((32, 8),),
                   dtypes=("bfloat16",), pairs=((1, 4096), (2, 8192)))
-"""An RTX PRO 6000's timed grid at widths 64 and 256 exactly: 1 x 4096 and 2 x 8192, 32 query heads over 8,
-causal and full."""
 _G4_CUDNN = dataclasses.replace(_G4_FLASH, widths=(128,))
-"""An RTX PRO 6000's timed grid at width 128."""
 _G4_PARTS = {timed: CallKind.of(jnp.bfloat16)._replace(widths=timed.widths)
              for timed in (_G4_FLASH, _G4_CUDNN)}
-"""An RTX PRO 6000's 16-bit kinds, parted by width (`CallKind.widths`)."""
 
 RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
     ('sm90', CallKind.of(jnp.bfloat16)): Receipt(_SWEEP, FLASH, (
@@ -932,87 +680,23 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "overlap. Its training fails check 1 at every cell, as FlashAttention-2's does; the template's holds "
         "it, so a differentiated call trains on the template")),
 }
-"""Attention's receipts, by (device generation, kind of call) (`AttentionCase.cell`): the shapes each
-generation's receipts timed for a kind of call, exactly, and the old route they measured faster than the
-template there (`DECLARED`, `MEASURED`, both read off these). A call's kind is its dtype's, 16-bit or fp32:
-its kernel is chosen before the call is differentiated (`attention_route.attend`'s `custom_vjp`), so its
-forward and its training run one kernel, and the receipts cover both.
-A call outside a cell's timed shapes is a cell none declares (`AttentionCase.cell`), which takes the
-template. On a B200 a 16-bit call's: its grid from 256 to 32768 tokens at widths 64, 128 and 256, four query
-heads a key head (8/2, 16/4 and 32/8), and its model calls, causal and unwindowed, cuDNN against the
-template's forward and training step (`DECLARED`), paired at every call but three trainings at 1 x 32768
-where cuDNN alone completed; a full or windowed call none timed. Its calls of packed
-documents those of 12288 tokens, 16/4 at width 256, causal, the one shape timed.
-On an A100 a bf16 call's: 1024 to 32768 tokens (4 x 1024, 2 x 2048, 2 x 4096, 1 x 8192, 1 x 16384,
-1 x 32768), widths 64 and 128, 32 query heads over 8, causal and full, unwindowed and of no documents:
-FlashAttention-2's forward holds check 1 at every one and runs faster than the template's, and its training
-fails it at every one (dK's error past 1.5 times the reference's), so the cell's kernel infers on
-FlashAttention-2 and trains on the template ('flash_inference').
-On an H100 a bf16 call's: the A100's six pairs, widths 64 and 128, 32 query heads over 8, causal and full,
-unwindowed and of no documents: FlashAttention-3's forward and training step hold check 1 at every one and
-run faster than the template's.
-On an H100 and an A100 an fp32 call's: up to 1024 tokens, a training step's attention at Qwen3-8B's widths.
-On an RTX PRO 6000 a bf16 call's: 1 x 4096 and 2 x 8192, widths 64, 128 and 256, 32 query heads over 8,
-causal and full, parted by width (`CallKind.widths`): the fastest qualified forward infers,
-FlashAttention-2's at 64 and 256 wide, cuDNN's at 128; every reference's training fails check 1, does not
-compile or plans past the device's memory at every cell run, the template's holds it, so a differentiated
-call trains on the template ('flash_inference', 'cudnn_inference').
-On an A100, an H100 and an RTX PRO 6000 a bf16 step over a full key cache's, a query a row, 32 query heads
-over 8 (`CallKind.cache`): cuDNN's whole call infers where it measured more than 15% faster than the default
-route (`_CACHE_CELLS`), the template where it measured within 15% (a whole model's step, its fusions
-counted, decides those) and wherever none timed."""
-
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
-"""Attention's declared cells (`Op.declared`), by (device generation, kind of call)
-(`AttentionCase.cell`): where an old route measured faster than the template, the old route and its receipt.
-Every other call takes the template (`_attention_preferred`). Nothing is ranked at runtime: the
-list shrinks as the template wins."""
 
 MEASURED: dict[tuple[str | None, CallKind], tuple[tuple[CallKind, Timed], ...]] = {}
 for (_where, _kind), _receipt in RECEIPTS.items():
     _base = (_where, _kind._replace(widths=None, cache=False))
     MEASURED[_base] = (*MEASURED.get(_base, ()), (_kind, _receipt.timed))
-"""The shapes each kind's receipts timed by generation (`RECEIPTS`), each part of them its own cell's
-(`CallKind.widths`); a call outside them is a cell none declares (`AttentionCase.cell`), which takes the
-template."""
 
 
 def template_infers(dtype, width: int, causal: bool) -> bool:
-    """Whether the template's forward measured faster than xla's attention for a call of `dtype` no
-    derivative is taken of, `width` wide, where its kernel is 'inference'. An fp32 call's (its operands as
-    bf16 parts): at width 64 everywhere and causal at 128, at an RMS error from float64 well under xla's;
-    not at 128 full (one consumer of 64 columns, its QK products' parts run twice), nor at widths unmeasured,
-    at the default precision alone: above it the Mosaic mainloop refuses an fp32 call's parts
-    (`MosaicForward.refusal`, its products' sums unpromoted) and the template's forward is the Pallas-Triton
-    one's, never measured against xla's, whose kernels state no cost Dew's FLOP count reads. A 16-bit
-    call's, which takes 'inference' for its dense bias alone (`_attention_preferred`): everywhere."""
+    """Whether `'inference'` uses the template forward (16-bit always; fp32 at d=64 or causal d=128)."""
     if jnp.dtype(dtype) != jnp.float32:
         return True
     return (width == 64 or (width == 128 and causal)) and asks_default_precision(None, configured=True)
 
 
 def _attention_preferred(case: AttentionCase) -> str:
-    """The kernel `case` runs where its cell declares no old route that takes it (`DECLARED`): the template
-    on every GPU, which hands a call it does not take to the next kernel by legality; splash on a TPU, until
-    a receipt measures the template there; xla on a CPU, which has no instruction family. A bias that varies
-    by query (`AttentionCase.dense_bias`) trains on the template where it is causal on warpgroup MMA alone,
-    and elsewhere infers on it and trains on xla's attention ('inference') where that fits a device
-    (`_FITS`), else on the template too: the template's forward measured faster than xla's in less memory,
-    a table every row shares or one a row, causal and full; its training step faster causal on an H100, but
-    slower full there and on an A100. An accurate call trains on the
-    template whatever its bias, as 'inference' takes the fast form alone (xla's attention computes no
-    other). A call only spans express (`AttentionCase.spans_only`: block groups, key validity, runs or counted
-    places) runs the template on a GPU and a TPU, which alone reads them as spans: every fused kernel there
-    refuses it and the reference path builds its dense mask, `[B, 1, S, S]`; on a CPU it
-    runs as any call there does, jax.nn's xla attention over the dense mask they mean (`visibility_mask`)
-    where its scores fit, else the template. A call
-    whose products a quantized model's rule owns runs the kernel that computes the rule's arithmetic
-    (`AttentionCase.quantized`), which every kernel forming its products whole refuses, a declared cell's
-    included. A separable bias (`AttentionCase.separable_bias`, FoX's) runs the template on every backend,
-    which alone holds its two terms, not the `[B, H, S, S]` bias every other route writes out; a call of
-    each query's own sinks (`AttentionCase.query_sinks`) runs it on a GPU and a TPU, whose initial state
-    holds them as it streams, where splash takes a head's alone and the reference path
-    forms the scores whole."""
+    """Default preferred attention kernel outside declared receipt cells."""
     backend = generation.backend()
     if case.quantized is not None:
         return case.quantized
@@ -1020,28 +704,14 @@ def _attention_preferred(case: AttentionCase) -> str:
         return 'template'
     if (backend == 'gpu' and case.dense_bias and case.form == "fast"
             and not (case.causal and generation.gpu_target().architecture.wgmma)):
-        # Its training xla's attention, where that fits (`_FITS`).
         return 'inference' if _dense_fits(case) else 'template'
     if backend not in ('gpu', 'tpu'):
-        # jax.nn's xla attention is faster on a CPU than the template's plain-JAX mainloop where its scores
-        # fit (`_dense_fits`); else the template, whose temporaries grow with the tokens, not their square:
-        # the reference path after xla in the order holds them whole too.
         return 'xla' if _dense_fits(case) else 'template'
     return 'template' if backend == 'gpu' else 'tpu'
 
 
 def unlowered(kernel: str) -> str | None:
-    """Why this host cannot lower the target's `kernel` for a GPU a step is traced for on it, None where it
-    lowers it: FlashAttention where its call lowers for no GPU here (`flash_lowered`: its wheel holds no code
-    for the target); cuDNN's where this host loads no cuDNN, without which its call traces nothing ("cuDNN
-    not found", a CPU environment's host), or where the program is compiled for any GPU of the generation
-    (`generation.Assumption.portable`), as a cuDNN plan compiled with no device holds to its GPU's model
-    alone: one compiled for a canonical sm90 failed on a GH200 ("CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR:
-    cudnnFinalize Descriptor Failed"), one compiled for that GH200's own topology ran there exactly. The
-    call is refused, not lowered as another kernel: a step
-    compiled ahead with XLA's attention in its place would not match the GPU's program or memory footprint.
-    Dew's own Pallas kernels and tokamax's Triton kernel (`generation.assumed`'s cross-compile) lower for
-    the target on any host; on its own GPU every kernel does."""
+    """Reason this host cannot compile-only lower `kernel` for the assumed target, or None."""
     if gpu_placed():
         return None
     if kernel == 'flash' and not flash_lowered():
@@ -1053,8 +723,6 @@ def unlowered(kernel: str) -> str | None:
         return (f"a cuDNN plan compiled with no device holds to its GPU's model alone, and this program is "
                 f"compiled for any {found.generation}: compile it for the run host's own GPUs "
                 "(`dew.training.ahead.host_gpus`)")
-    # The CUDA plugin's cuDNN as the one probe reads it, which keys a compile's state too
-    # (`_cache.cuda_libraries`: None where the library does not load, read once a GPU's devices are made).
     loaded = dict(_cache.cuda_libraries()).get("cudnn") is not None
     return None if loaded else "this host loads no cuDNN library"
 
@@ -1071,27 +739,9 @@ ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
     FLASH_INFERENCE,
     CUDNN_INFERENCE,
 ), _attention_preferred, unlowered, DECLARED)
-"""Attention's selector: a declared cell's old route where it takes the call (`DECLARED`), else the call's
-kernel (`_attention_preferred`: the template on a GPU or a TPU, xla on a CPU), then flash, triton, cuDNN,
-splash, xla and the reference path, the first that takes the call. The old routes take only the fast
-form (`AttentionCase.form`): an accurate call runs the template, or the reference path on a CPU; a
-decode call keeps its own kernels whatever the form (`DECODE`). The template comes last, after the
-reference path, which takes every call, so it runs where the preference names it or a call names it; and
-'inference' after it, the template for a call no derivative is taken of and xla's attention for one
-differentiated (`dew.nn.attention.forward_differentiable`'s `primal_alone`), where a cell declares it or
-a dense bias's preference names it; 'flash_inference' and 'cudnn_inference' last, FlashAttention or cuDNN
-for a call no derivative is taken of and the template for one differentiated, where a cell declares it
-(`primal_alone`)."""
 
 
 def _decode_preferred(case: AttentionCase) -> str:
-    """The kernel a decode call runs: on a GPU the template's decode (`attention_decode.attend`), which
-    replaced a hand-written decode kernel its receipts timed at parity with it or ahead on an A100 and an RTX
-    PRO 6000 at every step timed and within 15% on an H100 (bf16, one query a row over a full key cache, one
-    and eight rows over 4096 and 32768 keys, widths 64 and 128, 32 query heads over 8), handing a call it does
-    not take to the next kernel by legality, a declared cell's old route first (`DECODE_DECLARED`); xla
-    elsewhere; the kernel computing a quantized model's rule where the rule owns the call's products, as
-    attention's (`AttentionCase.quantized`)."""
     if case.quantized is not None:
         return case.quantized
     return 'template' if generation.backend() == 'gpu' else 'xla'
@@ -1108,10 +758,6 @@ DECODE_DECLARED: dict[tuple[str | None, CallKind], tuple[Kernel[AttentionCase], 
     ('sm90', CallKind.of(jnp.float32, decode=True)): (XLA, _FP32_DECODE.format(
         "on an H100, faster than the decode kernel and the template at every shape")),
 }
-"""The decode selector's declared cells (`Op.declared`), by (device generation, kind of call), each an old
-route measured faster than the template's decode at every shape a receipt timed on the generation, and that
-receipt. cuDNN declares none: faster at most 16-bit rows, it measured slower at some on each generation
-timed."""
 
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
@@ -1120,31 +766,10 @@ DECODE = Op[AttentionCase](Choice.DECODE, (
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True),
 ), _decode_preferred, unlowered, DECODE_DECLARED)
-"""The selector of a call of few query positions over key lengths (`decodes`): the attention template's
-decode (`attention_decode.attend`, through `attention_route.attend`), the default on a GPU
-(`_decode_preferred`), cuDNN and the folded xla attention (`folded_attention`), a declared cell's kernel
-first (`DECODE_DECLARED`), each fused kernel only where it computes the run's declared products
-(`decode_attention.PRODUCTS`), the fast form's alone (`_FAST`), and the reference path, whose scores are
-whole, where every kernel refuses the call."""
 
 
 def keeps_reference_rows(kernel: str, *, masked: bool, filled: bool, sunk: bool, biased: bool) -> bool:
-    """Whether every arm of the attention kernel named `kernel`, its forward and its derivatives, reads each
-    row of a call as the call's reference path does (`reference_attention`): a row of no mass (its every
-    logit -inf) NaN where that reads it NaN and zero where it excludes it, for a call that hides
-    keys (`masked`), fills them (`filled`, `mask_fill`), has sinks (`sunk`) or a bias or score hook that can
-    put -inf on a row's every key (`biased`). The reference path for every call. No other for a fill or
-    sinks: a -inf fill's template call is its masked walk, whose row of no mass that sees a key reads zero,
-    and a sink's state is its own, its row of no mass zero where the reference's softmax over a -inf sink
-    reads NaN. The template for every other call (its spans' exclusion, `KeySpans.excluded`); every kernel
-    for a call neither masked nor biased, whose finite logits leave no row of no mass; xla's attention and
-    the inference route (the template's forward, xla's derivatives) for an unmasked call, jax.nn's softmax
-    op for op, whose finite masked floor reads a row that sees no key as its keys' mean; FlashAttention and
-    cuDNN for an unbiased call, which read a row of no mass zero as the reference's excluded rows read the
-    rows that see no key. Its rows are the logits -inf as written (a bias, a fill, a hidden key): finite
-    products that overflow are a range each kernel answers its own way (the template's prescaled products
-    keep finite what the reference's overflow). The one statement a rewrite onto a kernel reads
-    (`dew.algebra.recognize`)."""
+    """Whether `kernel` matches `reference_attention`'s massless-row semantics (NaN vs 0) in fwd/VJP."""
     if kernel == 'reference':
         return True
     if filled or sunk:
@@ -1157,17 +782,11 @@ def keeps_reference_rows(kernel: str, *, masked: bool, filled: bool, sunk: bool,
 
 
 def reverse_only(kernel: str) -> bool:
-    """Whether the attention kernel named `kernel`, either selector's (`ATTENTION`, `DECODE`), defines its
-    reverse-mode derivative alone (`Kernel.reverse_only`)."""
     return any(each.reverse_only for op in (ATTENTION, DECODE) for each in op.kernels if each.name == kernel)
 
 
 def decodes(case: AttentionCase) -> bool:
-    """Whether a call is the decode selector's (`DECODE`): a few query positions over key lengths, with
-    no mask, key validity, bias, causality, window, documents or dropout. Plain, they are the keys' own
-    heads, which the folded attention reads (`decode_geometry.folds`) and differentiates; with sinks or a
-    softcap, which the template applies itself, any query heads that group over the key heads on a GPU,
-    which the reference path differentiates."""
+    """Whether `case` routes through the `DECODE` selector (few query positions over key lengths)."""
     if case.dropout or not (case.lengths and case.queries <= decode_attention.QUERIES
             and not (case.mask or case.spans_only or case.bias or case.causal) and case.window is None
             and case.documents is None):

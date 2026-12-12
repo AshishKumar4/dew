@@ -468,12 +468,13 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   universe. Each stated magnitude must cover the table's bound at the first 64 instantiations and
   each assignment of the input bounds 2^3, 2^5 and 2^0.
 
-  `tests/test_algebra_rules_sound.py` checks shape facts throughout that universe. For rewrites it
-  checks an admissible symbolic instance and a representative assignment of bounds per rule.
-  `tests/test_algebra_bounds.py` checks the finite-input requirement and interval corners. These
-  checks leave the full range and layout matrices open. The adversarial families and check 2 use each
-  registered family's instance (`rules.instances`). (Today the decoupled set's rules, a derivation's
-  own, are held through the forms they derive (tests/algebra_laws.py), not rule by rule.)
+  `tests/test_algebra_rules_sound.py` reads both sides from the declaration. It uses each admitted
+  layout for the real identity and range checks above, then lifts the largest admitted operand
+  shapes from extents 2 and 3 to 16 and 24 for check 1. `tests/test_algebra_bounds.py` runs the
+  range transfers together by input dtype. It checks each 8-bit integer pair and each 16-bit unary
+  input, wider integer corners, floating point edges and draws, sign transfers and interval floors.
+  Adversarial families and check 2 use the registered family's instance (`rules.instances`).
+  The decoupling rules are checked through the forms they derive (`tests/algebra_laws.py`).
 - **Each program site the pass changes,** in one of two ways:
   - at a site the gate compiles itself: `assert_as_exact(rewritten(fn), fn, draw, label, seeds=...)`, its truth
     `fn` on the inputs widened to float64;
@@ -1260,12 +1261,12 @@ derived one replaced is deleted with it, check 1 holding the derived forms to XL
   carries typed as every operand varies, its decays' prefix restarting at a token whose decay vanishes in
   its dtype (`dew.nn.precision.vanishing`, a segmented compensated scan: a span through it is zero, and no later span's sum
   holds its exponent: a prefix of -2**127 twice is -inf, one of -2**70 loses a later -1), a pair no decay
-  joins selected away before its decay multiplies it. The Mosaic mainloop takes its system's pairs and its readout's scores from the derived forms of tile
-  declarations (`recurrence_algebra.pairs_of`, `scores_of`) over its own products and its compensated
-  prefix's decays, the one path: the derived forms are the hand-written ones' arithmetic, which they replace.
-  Today that holds for a decay a head; a decay a key dimension runs hand-written per-key arithmetic
-  (`key_block_pairs`, `key_diagonal_bands` and their backward) no tile declaration states, an open gap of the
-  recurrence's.
+  joins selected away before its decay multiplies it. The Mosaic mainloop derives its tile maps from
+  `recurrence_algebra.tile_declaration`. A scalar decay gates pairs and scores after the dot product.
+  A per-key decay gates the operands on either side of a shared prefix. The transpose gates the returning
+  gradients by the same factors. Inside a sub-chunk the diagonal band multiplies row and key before decay,
+  except where both are bounded by one and the key can take the decay once. The native word loop emits
+  the same products. The mainloop owns the compensated prefixes, tile traversal and order of summation.
 
 The template's own forms, kept by hand rather than derived, run on every mainloop, the portable plain-JAX
 one among them, in three places:

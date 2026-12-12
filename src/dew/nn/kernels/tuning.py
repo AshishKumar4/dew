@@ -26,7 +26,6 @@ Pallas lowers in jax, which a release moves without jaxlib), in Dew's own JSON (
 from __future__ import annotations
 
 import collections
-import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -555,11 +554,8 @@ def reads_picks() -> bool:
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
     `settled`); outside, the tuner is off and each takes its derived config (kernel-templates.md §7)."""
-    token = _READING.set(True)
-    try:
+    with _records.scoped(_READING, value=True):
         yield
-    finally:
-        _READING.reset(token)
 
 
 _TRACED: dict[Hashable, tuple[tuple[weakref.ref, ...], str | None]] = {}
@@ -1137,18 +1133,19 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
             if builds is not None:
                 given.update({name: given[name].at(builds) for name in configured
                               if given.get(name) is not None})
-            # Each static argument but those its config carries, keyed as a key kept beyond this process is;
-            # where they reach a local function or lambda (`report.unnamed`), which that key reads by its name
-            # alone, with the launch's identity too, which reads each hook by what it computes.
-            stated = tuple((name, given[name]) for name in names if name in given and name not in configured)
-            identified = (stated, report.launch_identity().decode()) if report.unnamed(stated) else stated
+            statics = {name: given[name] for name in names if name in given}
+            stated = tuple((name, value) for name, value in statics.items() if name not in configured)
+            # The form excludes configured fields. A local function also needs the launch's
+            # identity, which keys hooks by what they compute rather than their qualified names.
+            use = _StaticUse()
+            use.visit(stated)
+            identified = (stated, report.launch_identity().decode()) if use.unnamed else stated
             form = opaque(parameter_key(identified))
             with report.forming(form, at=None if at is None else given.get(at)):
-                if unless() or not all(holdable(given[name]) for name in names if name in given):
-                    # Run itself within a trace another launch may hold: that trace reads this launch.
+                if unless() or not use.stable or any(
+                        not holdable(statics[name]) for name in configured if name in statics):
                     report.read_launch()
                     return calling(given)
-                statics = {name: given[name] for name in names if name in given}
                 leaves, operands = jax.tree.flatten({name: value for name, value in given.items()
                                                      if name not in statics})
                 with report.replayed():
@@ -1208,63 +1205,55 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     return decorate
 
 
-def holdable(value: Hashable | jax.Array) -> bool:
-    """Whether a cache may hold `value` without holding an array through it: no array, tracer (a traced
-    ref's too), closure, bound method or callable object but a dataclass (a hook reading an operand's shape
-    may reach the array its call made), mutable container (a hashable static argument's default may hold
-    one, which may change after it is held) or value holding itself, within a partial's arguments, a
-    function's defaults (keyword-only too), a tuple's or frozenset's items, an unchangeable mapping's
-    (`targets.Frozen`) keys and values, a dataclass's fields or a prepared hook's source (`Prepared`)
-    alike."""
-    return _holdable(value, set())
+class _StaticUse:
+    """Decide whether to hold a static and how to name it in one traversal.
 
+    A shared subtree is legal. Only a reference to an active ancestor forms a cycle.
+    Prepared hooks are equal by source, so their rewritten closures are never retained as keys.
+    """
+    def __init__(self):
+        self.path: set[int] = set()
+        self.stable = True
+        self.unnamed = False
 
-def _holdable(value: Hashable | jax.Array, path: set[int]) -> bool:
-    """`holdable` of `value` within the values on the walk's `path`, by identity, those holding it."""
-    if id(value) in path:
-        return False
-    if isinstance(value, (jax.Array, np.ndarray, jax.core.Tracer)) or inspect.ismethod(value):
-        return False
-    if isinstance(value, functools.partial):
-        return _held(value, (value.func, *value.args, *value.keywords.values()), path)
-    if inspect.isfunction(value):
-        return value.__closure__ is None and _held(
-            value, (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values()), path)
-    if type(value) is targets.Frozen:
-        # Its own unchangeable copy: its keys and values.
-        return _held(value, (*value.keys(), *value.values()), path)
-    if isinstance(value, (list, set, bytearray, Mapping)):
-        # Mutable, or a view of what is (a read-only proxy of its caller's dict): what a cache keyed on it
-        # holds may change after, and it may hold itself.
-        return False
-    if isinstance(value, (tuple, frozenset)):
-        return _held(value, value, path)
-    if isinstance(value, Prepared):
-        # Its run its source's rewritten program (`prepared`) or its source itself (`prepared_as`), which
-        # holds nothing its source does not: held as it is equal, as its source. Walked whole, the pass's
-        # closure left every launch of a prepared hook (a softcap's, a paired product's epilogue) traced
-        # again at each call.
-        return _held(value, (value.source,), path)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        parts = [getattr(value, field.name, _UNSET) for field in dataclasses.fields(value)]
-        # A field left unset (`init=False`, never assigned): no value a cache keys on, the hook run uncached.
-        return not any(part is _UNSET for part in parts) and _held(value, parts, path)
-    # Any other callable object may hold an array its call reads, which no check sees; a class is a value.
-    return isinstance(value, type) or not callable(value)
+    def visit(self, value) -> None:
+        if id(value) in self.path or isinstance(value, (jax.Array, np.ndarray, jax.core.Tracer)):
+            self.stable = False
+            return
+        if isinstance(value, functools.partial):
+            parts = (value.func, *value.args, *value.keywords.values())
+        elif inspect.isfunction(value):
+            self.unnamed |= "<" in value.__qualname__
+            self.stable &= value.__closure__ is None
+            parts = (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values())
+        elif type(value) is targets.Frozen:
+            parts = (*value.keys(), *value.values())
+        elif isinstance(value, (list, set, bytearray, Mapping)) or inspect.ismethod(value):
+            self.stable = False
+            return
+        elif isinstance(value, (tuple, frozenset)):
+            parts = value
+        elif isinstance(value, Prepared):
+            parts = (value.source,)
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            parts = tuple(getattr(value, field.name, _UNSET) for field in dataclasses.fields(value))
+        else:
+            self.stable &= value is not _UNSET and (isinstance(value, type) or not callable(value))
+            return
+        self.path.add(id(value))
+        for part in parts:
+            self.visit(part)
+        self.path.remove(id(value))
 
 
 _UNSET = object()
-"""A dataclass field's value where it holds none (`_holdable`)."""
 
 
-def _held(value: Hashable | jax.Array, parts: Iterable, path: set[int]) -> bool:
-    """Whether each of `value`'s `parts` is holdable (`_holdable`), `value` on the walk's `path` while they
-    are read, as `terms.py`'s walks keep theirs: one set a walk, a sibling's reference no cycle."""
-    path.add(id(value))
-    try:
-        return all(_holdable(part, path) for part in parts)
-    finally:
-        path.discard(id(value))
+def holdable(value: Hashable | jax.Array) -> bool:
+    """Whether caching this static would retain only immutable values and no arrays or tracers."""
+    use = _StaticUse()
+    use.visit(value)
+    return use.stable
 
 
 def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
@@ -1400,7 +1389,7 @@ def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
     space the call takes (`KernelOp.pinnable`: one it refuses, measured, raises `Unpinnable`) and the GPU's
     assembler does not refuse alone, as a derivation certifies a config (`report.certified`: it spills, or
     serializes its warpgroup MMAs). A config certification cannot compile alone stays for its own compile."""
-    return _measurable(op, ba, ())
+    return list(_candidate_compiles(op, ba, (), lambda _: True))
 
 
 def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> bool:
@@ -1412,42 +1401,25 @@ def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> boo
 
 def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
                                   compiled: Callable[[Hashable], Compiled]
-                                  ) -> dict[Hashable, concurrent.futures.Future[Compiled]]:
-    """`compiled` of each config of `ba`'s launch (`_measurable`), each on a thread of the process's compile
-    slots (`compiling.compile_threads`) at the first call's placement (the context's where none), the caller's
-    trace context carried in (`_cache.carried`: a pool's thread starts with none), every compile done as
-    this returns."""
-    configs = _measurable(op, ba, calls)
-    placed = calls[0].placed if calls else Placement.current()
-    with _placed_in(placed):
-        entered = _cache.carried()
-
-    def at(config):
-        with entered(), _placed_in(placed):
-            return compiled(config)
-
-    with concurrent.futures.ThreadPoolExecutor(compiling.compile_threads()) as pool:
-        return {config: pool.submit(at, config) for config in configs}
-
-
-def _measurable(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
-    """The configs of `ba`'s launch the tuner times: of its space each of `calls` reads at its own placement
-    (`autotuning_configs`, its derivation and variants its GPU's), in the first's order, those every call
-    takes as its pick (`_takes`) and may time (`_timeable`, a certification that may compile, asked of the
-    configs the spaces and legality leave alone); of its space in the context where no call is given."""
+                                  ) -> dict[Hashable, Compiled]:
+    """As soon as a config passes certification at each placement, compile it at the first.
+    The tuner takes the results in proposal order after all compiles finish."""
     bucket = _live_bucket(op, ba)
     configs = _takes(calls) if calls else list(bucket.autotuning_configs)
+    placed = calls[0].placed if calls else Placement.current()
     entered = _cache.carried()
 
-    def admissible(config):
-        # Each candidate needs its own verdict before it can be timed, independent of the others.
-        # It must never claim a pending slot in the caller's program trace.
+    def candidate(config):
+        # A candidate cannot claim a pending slot in the enclosing trace.
         with entered(), report.unblocked():
-            return (all(_timeable_at(call, config) for call in calls) if calls
-                    else _timeable(op, bucket, config))
+            if not (all(_timeable_at(call, config) for call in calls) if calls
+                    else _timeable(op, bucket, config)):
+                return None
+            with _placed_in(placed):
+                return config, compiled(config)
 
-    allowed = compiling.independent(configs, admissible)
-    return [config for config, ok in zip(configs, allowed, strict=True) if ok]
+    return dict(pair for future in compiling.submitted(configs, candidate)
+                if (pair := future.result()) is not None)
 
 
 def _timeable_at(call: Observed, config: Hashable) -> bool:
@@ -1459,12 +1431,8 @@ def _timeable_at(call: Observed, config: Hashable) -> bool:
 
 
 def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
-    """Every candidate config of `ba`'s launch its `calls` may time and take (`_measurable`, each read at its
-    call's placement, its GPU's facts its own), each compiled on a thread at the first call's placement (its
-    context carried in, `_cache.carried`: a pool's worker starts with none) and timed alone on the device
-    attached: the device time of the launch's own kernels (`dew.telemetry.benchmark.device_time`), each run
-    behind an eviction so every config starts with its operands out of a GPU's cache (`benchmark.eviction`).
-    No `calls`: the context's own placement and space."""
+    """Time admitted candidates individually on the device, with an eviction before each run.
+    Each configuration pays for its own kernels (`dew.telemetry.benchmark.device_time`)."""
     from dew.telemetry.benchmark import CuptiHeld, NoKernels, behind, device_time, eviction
 
     arrays, fill = materialized(op, ba)
@@ -1501,17 +1469,24 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         executable = compiling.xla_compiled(lowered, None)
         return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3
 
+    def attempted(config):
+        try:
+            return compiled(config)
+        except jax.errors.JaxRuntimeError as error:
+            return error
+
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
     read = {}
-    futures = _candidate_compiles(op, ba, calls, compiled)
-    configs = list(futures)
+    candidates = _candidate_compiles(op, ba, calls, attempted)
     # The device reads every run, the flush's own first. CUPTI takes one subscriber, a TPU one capture, so
     # where a profile capture holds it on any run, the launch keeps its heuristic until a later compile.
     try:
         with device_time() as device:
-            for config, future in futures.items():
+            for config, built in candidates.items():
                 try:
-                    executable, lowering, compiled_ms = future.result()
+                    if isinstance(built, Exception):
+                        raise built
+                    executable, lowering, compiled_ms = built
                     # Judge the actual replay executable, not a certification at a different shape or
                     # a queued verdict from the enclosing capture. Never time a spilling candidate.
                     if admission is not None and jax.default_backend() == "gpu":
@@ -1532,7 +1507,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                     continue
                 read[config] = runs, lowering, compiled_ms
     except CuptiHeld as error:
-        return Timings(dict.fromkeys(configs, error))
+        return Timings(dict.fromkeys(candidates, error))
     evidence = {} if admission is None else admission.programs
     return Timings({**timings, **_benchmarks(read, evidence)})
 
@@ -1755,11 +1730,8 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
     """Certification's verdicts and the derived choices kept in `directory` for the block instead of beside
     the compilation cache (`_records_dir`): a store of their own, the compilation cache itself untouched;
     the block's context's alone (its replays' workers copy it, `report.capture`)."""
-    token = _KEPT_IN.set(directory)
-    try:
+    with _records.scoped(_KEPT_IN, directory):
         yield
-    finally:
-        _KEPT_IN.reset(token)
 
 
 def _records_dir(target: str) -> str:
@@ -1818,45 +1790,55 @@ def _stored_record(directory: str, kind: str, key: str) -> _records.JSON:
     return found
 
 
-def _verdict(directory: str, key: str) -> _records.JSON:
-    """A refusal by the enclosing program overrides even a cached standalone acceptance."""
-    refused = _stored_record(directory, REFUSED, key)
-    return _stored_record(directory, ACCEPTED, key) if refused is None else refused
+type _Verdict = dict[str, tuple[str, assembled.Binary]]
 
 
-def stored_verdict(target: str, key: str) -> Rebuilt | None:
-    """Certification's verdict of the launch `key` names, its kernels assembled for `target`
-    (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`) and rebuilt
-    (`decoded`); none where none is stored, or this checkout cannot rebuild it."""
+def _rebuilt[T](read: Callable[[], T], what: str, target: str) -> T | None:
+    """Read a stored decision. An unreadable record leaves this checkout to decide it afresh."""
     try:
-        found = _verdict(_records_dir(target), key)
-        return None if found is None else decoded(found)
+        return read()
     except (OSError, Unreadable, RecursionError) as unread:
-        _log.warning("a certification verdict stored for %s is not this checkout's, so its launch runs "
-                     "again: %s", target, unread)
+        _log.warning("a %s stored for %s is not this checkout's, so it is decided again: %s", what, target,
+                     unread)
         return None
 
 
-def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> dict:
-    """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_records_dir`), as
-    the picks are (`encoded`), as a record of its kind, refused where any kernel is (`Binary.refused`), and
-    the verdict the store holds for it then (`_verdict`): another writer's refusal over this acceptance, the
-    first writer's record of a kind. A store that cannot be written or read keeps this one's."""
-    kind = REFUSED if any(binary.refused for _, binary in verdict.values()) else ACCEPTED
-    payload, directory = encoded(verdict), _records_dir(target)
-    try:
-        _write_record(directory, kind, key, *_VERDICT, payload)
-        selected = _verdict(directory, key)
-    except (OSError, Unreadable) as unwritten:
-        _log.warning("a certification verdict for %s could not be stored in %s: %s", target, directory,
-                     unwritten)
-        return verdict
-    if selected is None or selected == payload:
-        return verdict
-    retained = decoded(selected)
-    if not isinstance(retained, dict):
-        raise Unreadable("a stored certification verdict does not hold kernels")
-    return retained
+def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdict | None:
+    """Publish once per outcome. A program refusal overrides even a cached standalone acceptance."""
+    def decide() -> _Verdict | None:
+        directory = _records_dir(target)
+        outcome, payload = None, None
+        if measured is not None:
+            outcome = REFUSED if any(binary.refused for _, binary in measured.values()) else ACCEPTED
+            payload = encoded(measured)
+            _write_record(directory, outcome, key, *_VERDICT, payload)
+        for kind in (REFUSED, ACCEPTED):
+            if (raw := _stored_record(directory, kind, key)) is None:
+                continue
+            if kind == outcome and raw == payload:
+                return measured
+            kernels = decoded(raw)
+            if not isinstance(kernels, dict) or not all(
+                    isinstance(name, str) and isinstance(pair, tuple) and len(pair) == 2
+                    and isinstance(pair[1], assembled.Binary) for name, pair in kernels.items()):
+                raise Unreadable("a certification must identify the binaries it judged")
+            if any(binary.refused for _, binary in kernels.values()) != (kind == REFUSED):
+                raise Unreadable(f"the kernels do not support the {kind} verdict")
+            return kernels
+        return None
+
+    return _rebuilt(decide, "certification verdict", target)
+
+
+def stored_verdict(target: str, key: str) -> _Verdict | None:
+    """The prevailing certification, or None when this checkout must decide it afresh."""
+    return _verdict(target, key)
+
+
+def store_verdict(target: str, key: str, verdict: _Verdict) -> _Verdict:
+    """Keep this compiler's evidence if the store cannot supply the winning verdict."""
+    held = _verdict(target, key, verdict)
+    return verdict if held is None else held
 
 
 type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
@@ -1872,11 +1854,8 @@ def storing_choices() -> Iterator[None]:
         yield
         return
     pending: _ChoiceBatch = {}
-    token = _CHOICE_BATCH.set(pending)
-    try:
+    with _records.scoped(_CHOICE_BATCH, pending):
         yield
-    finally:
-        _CHOICE_BATCH.reset(token)
     for (target, directory), written in pending.items():
         _store_choices(target, directory, written)
 
@@ -1902,24 +1881,20 @@ def _store_choices(target: str, directory: str, written: dict[str, _records.JSON
 def stored_choice(target: str, key: str) -> Rebuilt | None:
     """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
     (`_records_dir`), read once a process; none where none is stored or this checkout cannot rebuild it."""
-    directory = _records_dir(target)
-    batch = _CHOICE_BATCH.get()
-    queued = None if batch is None else batch.get((target, directory))
-    try:
+    def unsealed() -> Rebuilt | None:
+        directory = _records_dir(target)
+        batch = _CHOICE_BATCH.get()
+        queued = None if batch is None else batch.get((target, directory))
         found = None if queued is None else queued.get(key)
-        if found is None:
-            found = _stored_record(directory, PRICED, key)
-            if found is None:
-                return None
+        if found is None and (found := _stored_record(directory, PRICED, key)) is None:
+            return None
         match found:
             case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
                 return decoded(payload)
             case _:
                 raise Unreadable("the sealed choice does not match its key and payload")
-    except (OSError, Unreadable, RecursionError) as unread:
-        _log.warning("a derived choice stored for %s is not this checkout's, so it is derived again: %s",
-                     target, unread)
-        return None
+
+    return _rebuilt(unsealed, "derived choice", target)
 
 
 def store_choice(target: str, key: str, choice: Hashable) -> None:
@@ -1973,11 +1948,8 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     @functools.wraps(function)
     def within(*args: P.args, **kwargs: P.kwargs) -> R:
         outer = _CALL_SCOPED.get()
-        token = _CALL_SCOPED.set({} if outer is None else outer)
-        try:
+        with _records.scoped(_CALL_SCOPED, {} if outer is None else outer):
             return function(*args, **kwargs)
-        finally:
-            _CALL_SCOPED.reset(token)
 
     return within
 
@@ -2357,7 +2329,7 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
             group = calls[_distinct_key(observed)]
             fastest = None if (held := _timings_of(observed)) is None else _usable(held, group)
             # Timed only at the placement of the first-traced call choosing it for the attached GPU, where its
-            # candidates compile (`_candidate_compiles`); every call's legality still read (`_measurable`).
+            # candidates compile (`_candidate_compiles`), with each call's legality checked there.
             timing = None if fastest is not None or measuring is None else next(
                 (call for call in group if _chosen_for(call.placed, measuring.target)), None)
             if timing is not None and measuring is not None:

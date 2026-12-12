@@ -159,8 +159,6 @@ class FitPlan:
     local_every: Cadence
     metrics: Sequence[Metric]
     preview: bool
-    startup: Startup
-    """The run's startup phases, timed from its plan's first read of its data on (`run_data`)."""
     scored_to: str | None = None
     keep_scores: bool = False
     """Rank zero's decision to write artifacts. Only the writer needs the output path."""
@@ -444,7 +442,7 @@ class FitRun:
 
     started: float
     startup: Startup
-    """Its startup phases, as its plan timed them (`FitPlan.startup`)."""
+    """Startup from fit entry, including checkpoint selection and cursor I/O."""
     restarted: tuple[str, ...] | None = None
     """What differed between a relaxed resume's saved data plan and the run's, which started its data
     again (`dew.data.plan.PlanChanged.differs`); None where the data read on or the run did not resume."""

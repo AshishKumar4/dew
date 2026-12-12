@@ -1,8 +1,4 @@
-"""The paged decode kernel's launch (`PagedDecodeAttention`): its Pallas body, the slices a launch cuts
-a row's keys into (`Split`, derived from the GPU's multiprocessors and what each holds) and the tuner's op,
-which `dew.nn.kernels.decode_attention.attend_paged` launches. The front door's requirements and constants
-are read as a model loads (`dew.nn.kv_cache.PAGED`); this loads where a decode step launches, so a model
-that never decodes on a GPU loads no launch machinery."""
+"""Paged decode attention Pallas-Triton kernel (`PagedDecodeAttention`, loaded lazily by `attend_paged`)."""
 
 import dataclasses
 import functools
@@ -16,9 +12,8 @@ from jax.experimental import pallas as pl
 from dew.nn.kernels import launches
 
 from . import tuning
-from .decode_attention import MAX_SPLITS, QUERIES, WARPS, Split, step_keys
+from .decode_attention import MAX_SPLITS, QUERIES, WARPS, Split, _spans, step_pages
 from .generation import gpu_target
-from .targets import GpuTarget
 from .templates.attention import Capped, kernel_dot, prescaled
 
 if TYPE_CHECKING:
@@ -27,15 +22,7 @@ if TYPE_CHECKING:
 
 
 def _spec(scale: float, power: float, softcap: float | None, dtype, sinks: bool, stored) -> "algebra.Forward":
-    """The algebra's facts for a decode launch: each query block's keys its row's span (`spans`), no
-    documents, the cap as its score hook, the logits natural for fp32 operands (`algebra.Forward.base2`),
-    whose edge logit's base-2 conversion rounded before exp2 can shift large-value outputs, and in either
-    form whether a row's sums of `dtype` values are scaled in the walk (`algebra.headroom`,
-    `algebra.SCALED_WALK`) and keep their additions' rounding (`algebra.compensates`),
-    folded logits a difference of raw products scaled after it is taken (`algebra.Forward.subtracted`: no
-    fold divergence past its reach on a memory-bound walk). A decode block's rows are a key head's query
-    heads and positions (`grouped_query`), so the hook takes no query positions. Its output stored in
-    `stored`, the query's dtype, which its narrowing settles for (`algebra.Forward.narrowed`)."""
+    """Forward algebra spec for paged decode (natural logits on fp32; subtracted fold on 16-bit)."""
     from .templates import attention_algebra as algebra
 
     return algebra.Forward("spans", 0, ids=False, scale=scale,
@@ -86,69 +73,10 @@ def _run_slice(spans_ref, query_ref, read, block: int, refs, *, spec: "algebra.F
 
 
 def _combined(spec: "algebra.Forward", *parts, axis: int):
-    """The slices' states (`[..., splits, ..., QUERIES, D]` sums along `axis`, their maxima and totals, and
-    their rows' scale on the scaled walk, `algebra.exported`) merged at once (`algebra.merged`), as the
-    normalized output in fp32: an empty slice's state (a maximum of -inf) merges as nothing."""
+    """Merge split slice states along `axis` and normalize to fp32 output."""
     from .templates import attention_algebra as algebra
 
     return algebra.finish(spec, algebra.merged(spec, algebra.imported(parts), axis), initial=True)[0]
-
-
-def _outputs(shape: tuple[int, ...], dtype, splits: int, at: int, spec, summed, reduced, *, scaled: bool):
-    """The launch's outputs and their blocks: the output `shape` in `dtype` for one slice, else the
-    slices' fp32 states (`algebra.exported`: sums, maxima and totals, and the rows' exponents and bounds
-    where the walk is `scaled`) with a slices axis at `at` (`spec`, `summed` and `reduced` the blocks)."""
-    if splits == 1:
-        return jax.ShapeDtypeStruct(shape, dtype), spec
-    split = (*shape[:at], splits, *shape[at:])
-    from .templates import attention_algebra as algebra
-
-    sums, rows = jax.ShapeDtypeStruct(split, jnp.float32), jax.ShapeDtypeStruct(split[:-1], jnp.float32)
-    count = algebra.exported_rows(scaled)
-    return [sums, *[rows] * count], [summed, *[reduced] * count]
-
-
-def _space(programs: int, steps: int, processors: int | None) -> set[Split]:
-    """The slices a launch of `programs` programs a slice over `steps` steps of the loop may take on a
-    GPU of `processors` multiprocessors (`GpuTarget.multiprocessors`): one where the programs already
-    fill most of them or none are known, as FlashAttention 2 rules (csrc/flash_attn/flash_api.cpp,
-    `num_splits_heuristic`), else the powers of two up to `min(steps, processors, MAX_SPLITS)`."""
-    if not processors or programs >= 0.8 * processors:
-        return {Split(1)}
-    limit = min(steps, processors, MAX_SPLITS)
-    return {Split(1 << shift) for shift in range(limit.bit_length())} if limit >= 1 else {Split(1)}
-
-
-def _variants(programs: int, steps: int, step_bytes: int, target: GpuTarget) -> tuple[Split, ...]:
-    """The rule's slices (`_heuristic`), then the counts of its space either side of them (`_space`): the
-    configs an opt-in tuning run times beside it (`tuning.KernelOp.variants`)."""
-    chosen = _heuristic(programs, steps, step_bytes, target)
-    counts = sorted(split.splits for split in _space(programs, steps, target.multiprocessors))
-    at = counts.index(chosen.splits)
-    return (chosen, *(Split(count) for count in counts[max(at - 1, 0):at + 2] if count != chosen.splits))
-
-
-def _heuristic(programs: int, steps: int, step_bytes: int, target: GpuTarget) -> Split:
-    """The most slices a launch may take (`_space`) whose programs fill at most the multiprocessor
-    residency (bounded by threads, blocks, and double-buffered `4 * step_bytes` shared memory)."""
-    processors = target.multiprocessors
-    counts = sorted(split.splits for split in _space(programs, steps, processors))
-    if processors is None:
-        return Split(counts[0])
-    mp = target.multiprocessor
-    by_threads = min(mp.resident_threads // (WARPS * 32), mp.resident_blocks)
-    if not target.shared_limit or not step_bytes:
-        resident = max(1, by_threads)
-    else:
-        resident = max(1, min(by_threads, (target.shared_limit + mp.reserved_shared)
-                              // (4 * step_bytes + mp.reserved_shared)))
-    return Split(max((splits for splits in counts if programs * splits <= resident * processors),
-                     default=counts[0]))
-
-
-def _whole(rows: int, keys: int) -> jax.Array:
-    """`rows` spans of every one of `keys` keys."""
-    return jnp.stack([jnp.zeros(rows, jnp.int32), jnp.full(rows, keys, jnp.int32)], axis=1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -165,7 +93,8 @@ class PagedDecodeAttention(tuning.KernelOp):
         arrays = super().operands(specs, seed)
         (rows, per_row), count, page_size = specs[3].shape, specs[1].shape[1], specs[1].shape[2]
         table = (jnp.arange(rows * per_row, dtype=jnp.int32) % count).reshape(rows, per_row)
-        return [*arrays[:3], table, _whole(rows, per_row * page_size), *arrays[5:]]
+        spans = _spans(jnp.full((rows,), per_row * page_size, jnp.int32), None)
+        return [*arrays[:3], table, spans, *arrays[5:]]
 
     def _fwd(self, query: jax.Array, key_pages: jax.Array, value_pages: jax.Array, table: jax.Array,
              spans: jax.Array, sinks: jax.Array | None = None, *, interpret: bool,
@@ -176,17 +105,26 @@ class PagedDecodeAttention(tuning.KernelOp):
         rows, kv_heads, _, width = query.shape
         count, page_size = key_pages.shape[1:3]
         query, scale, power = prescaled(query, 1 / math.sqrt(width))
-        splits, pages = config.splits, max(step_keys(value_pages.dtype, width) // page_size, 1)
+        splits, pages = config.splits, step_pages(value_pages)
         pooled = pl.BlockSpec((None, count, page_size, width), lambda row, head, split: (head, 0, 0, 0))
         queried = pl.BlockSpec((None, None, QUERIES, width), lambda row, head, split: (row, head, 0, 0))
-        summed = pl.BlockSpec((None, None, None, QUERIES, width),
-                              lambda row, head, split: (row, head, split, 0, 0))
-        reduced = pl.BlockSpec((None, None, None, QUERIES), lambda row, head, split: (row, head, split, 0))
         sunk = [] if sinks is None else [pl.BlockSpec((None, QUERIES), lambda row, head, split: (head, 0))]
-
         spec = _spec(scale, power, softcap, value_pages.dtype, sinks is not None, query.dtype)
-        out_shape, out_specs = _outputs(query.shape, query.dtype, splits, 2, queried, summed, reduced,
-                                        scaled=spec.headroom)
+        if splits == 1:
+            out_shape = jax.ShapeDtypeStruct(query.shape, query.dtype)
+            out_specs = queried
+        else:
+            from .templates import attention_algebra as algebra
+
+            count_rows = algebra.exported_rows(spec.headroom)
+            shape = (rows, kv_heads, splits, QUERIES)
+            out_shape = [jax.ShapeDtypeStruct((*shape, width), jnp.float32),
+                         *[jax.ShapeDtypeStruct(shape, jnp.float32)] * count_rows]
+            summed = pl.BlockSpec((None, None, None, QUERIES, width),
+                                  lambda row, head, split: (row, head, split, 0, 0))
+            reduced = pl.BlockSpec((None, None, None, QUERIES),
+                                   lambda row, head, split: (row, head, split, 0))
+            out_specs = [summed, *[reduced] * count_rows]
 
         def body(spans_ref, table_ref, query_ref, key_ref, value_ref, *refs):
             page_size_r, width_r = key_ref.shape[-2:]
@@ -214,20 +152,28 @@ class PagedDecodeAttention(tuning.KernelOp):
         return (out if splits == 1 else _combined(spec, *out, axis=2).astype(query.dtype)), None
 
     def _get_heuristics_config(self, ba) -> Split:
-        return _heuristic(*self._launch(ba))
+        return self.variants(ba)[0]
 
     def variants(self, ba) -> tuple[Split, ...]:
-        return _variants(*self._launch(ba))
+        """The largest resident power-of-two split count and its immediate neighbors."""
+        from .templates import resources
 
-    @staticmethod
-    def _launch(ba) -> tuple[int, int, int, GpuTarget]:
-        """Its programs a slice at its rows' next power of two, a row's steps of the loop over its table, a
-        step's key-tile bytes, and the GPU target."""
-        query, pages = ba.arguments['query'], ba.arguments['value_pages']
-        pages_per_step = max(step_keys(pages.dtype, query.shape[-1]) // pages.shape[2], 1)
-        steps = pl.cdiv(ba.arguments['table'].shape[1], pages_per_step)
-        step_bytes = pages_per_step * pages.shape[2] * query.shape[-1] * jnp.dtype(pages.dtype).itemsize
-        return pl.next_power_of_2(query.shape[0]) * query.shape[1], steps, step_bytes, gpu_target()
+        target = gpu_target()
+        query, pages = ba.arguments["query"], ba.arguments["value_pages"]
+        programs = pl.next_power_of_2(query.shape[0]) * query.shape[1]
+        processors = target.multiprocessors
+        if not processors or programs >= 0.8 * processors:
+            return (Split(1),)
+        per_step = step_pages(pages)
+        steps = pl.cdiv(ba.arguments["table"].shape[1], per_step)
+        limit = min(steps, processors, MAX_SPLITS)
+        step_bytes = per_step * pages.shape[2] * query.shape[-1] * jnp.dtype(pages.dtype).itemsize
+        resident = resources.thread_programs(target, WARPS * target.multiprocessor.warp_threads, 0)
+        if target.shared_limit:
+            resident = resources.shared_programs(resident, 4 * step_bytes, target.shared_limit)
+        fitting = min(limit, max(1, resident) * processors // programs)
+        best = 1 << max(0, fitting.bit_length() - 1)
+        return tuple(Split(n) for n in (best, best // 2, best * 2) if n == best or 1 <= n <= limit)
 
 
 PAGED_DECODE = PagedDecodeAttention()

@@ -828,6 +828,17 @@ def kernel_bodies(calls: Iterable[KernelCall]) -> dict[str, KernelCall]:
     return found
 
 
+def kernel_callers(calls: Iterable[KernelCall]) -> dict[str, dict[str, str]]:
+    """Each Mosaic body's calling launches and their module hashes, in program order.
+    A binary shared by several callers must be checked against every caller's model."""
+    owners: dict[str, dict[str, str]] = {}
+    for call in calls:
+        if call.kind == "mosaic_gpu" and call.caller is not None:
+            name = assembled.launch_name(call.name, call.launch)
+            owners.setdefault(name, {})[call.caller] = call.config
+    return owners
+
+
 def _kernel(call: KernelCall) -> Hashable:
     """A call's kernel as its compiler tells kernels apart: a Mosaic GPU kernel's hash (`KernelCall.config`,
     which Mosaic takes of its module without debug information), any other's IR and config."""
@@ -869,7 +880,7 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         raise TypeError(f"kernels are compiled alone from a jit's lowering over its devices, not "
                         f"{type(lowering).__name__}")
     backend, device = lowering.compile_args["backend"], next(iter(lowering._device_list))
-    overrides = dict(lowering._compiler_options_kvs + tuple((options or {}).items()))
+    overrides = compiling.overrides(lowered, options)
     module = lowering.stablehlo()
     operations: dict[KernelCall, ir.Operation] = {}
 
@@ -887,9 +898,11 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                     walk(inner)
 
     walk(module.operation)
-    # Each kernel once, by its name and launch, as its program's evidence names it (`kernel_bodies`), its
-    # binary the launch's its call names (`KernelCall.caller`).
-    bodies = kernel_bodies(operations)
+    # A Mosaic name identifies one body. XLA assigns Triton indices only at compile time,
+    # so clone each distinct call here even when several shapes share the same name.
+    bodies = kernel_bodies(call for call in operations if call.kind == "mosaic_gpu")
+    bodies.update({f"triton:{i}:{call.name}": call for i, call in enumerate(operations)
+                   if call.kind == "triton"})
     calls = {name: operations[call] for name, call in bodies.items()}
     for call in calls.values():
         config = ir.DictAttr(call.attributes["mhlo.backend_config"])

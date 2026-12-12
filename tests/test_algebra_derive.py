@@ -70,9 +70,7 @@ def held(q, k, v, rows, keys):
 
 
 def held_floored(q, k, v, rows, keys):
-    """The held form over each query's keys up to its own place, the first query seeing none, its maximum
-    floored at fp32's least finite value (`attention_algebra.softmax_of`'s), so that query weighs every key
-    0."""
+    """Causal attention with the maximum floored at the least finite fp32 value."""
     seen = (keys[None, :] <= rows[:, None]) & (rows[:, None] > 0)
     s = jnp.where(seen, (q @ k.T) * WIDTH ** -0.5, -jnp.inf)
     safe = jnp.maximum(jnp.max(s, axis=-1), jnp.finfo(s.dtype).min)[:, None]
@@ -117,10 +115,8 @@ def row_scaled_attention(q, k, v, rows, keys):
 
 
 def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_function():
-    """The derivation joined to the engine (docs/design/algebra.md §6.9): attention's walk derived in one
-    e-graph with the engine's rule sets, a bounded row-scaled contraction admitting a linear rewrite inside
-    the softmax walk, and the derived walk on par with the written whole-operand function against float64
-    (check 1)."""
+    """A linear rewrite inside the derived attention walk fires and
+    holds check 1 against the written whole-operand function (docs/design/algebra.md §6.9)."""
     from dew.nn.kernels.templates import report
 
     derived = walks.derive(declared(row_scaled_attention), accurate=False, saturation=SATURATION)
@@ -135,12 +131,8 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
 
 @pytest.mark.parametrize("stated", ["held", "held floored", "declared numerics", "raw"])
 def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
-    """A declaration under the accurate numerics whose weights hold the largest to 1 by a select (against its
-    maximum, or that maximum floored where a query may see no key), or over raw products scaled after their
-    subtraction, its exponential carrying the scale, or which
-    states its own exponential and rescale (`Reduction.exponential`, `rescale`: attention's accurate
-    forward's), walked over every key tile by its derived step and finished: on par with the whole-operand
-    function against the float64 truth (check 1)."""
+    """Accurate declarations (exact unit weights, a floored maximum, scaled raw logits or a custom
+    exponential and rescale) walk every key tile on par with the whole-operand function (check 1)."""
     function = {"held": held, "held floored": held_floored, "declared numerics": attention,
                 "raw": raw}[stated]
     numerics = {"declared numerics": {"exponential": natural_exp, "rescale": compensated_rescale},
@@ -153,10 +145,8 @@ def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
 
 
 def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
-    """A declaration stating its own division (`Reduction.quotient`: attention's finish, a kernel's reciprocal
-    of a row and a corrected product): its walk's finish divides by it, each denominator a row's total before
-    its broadcast (one along the values' width, so the function divides a row once), and with a quotient
-    that divides as IEEE division does it finishes bit for bit as the plain declaration does."""
+    """An explicit quotient divides by each row total before broadcast and matches
+    plain declaration's where it divides as IEEE does."""
     seen = []
 
     def quotient(a, b):
@@ -171,10 +161,37 @@ def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
     np.testing.assert_array_equal(found, expected)
 
 
+@pytest.mark.parametrize("mode", ["walk", "merge"])
+def test_masked_moments_ignore_empty_tiles_and_merge_their_neighbors(mode):
+    from dew.algebra import moments
+
+    # Dyadic means and variances. Empty tiles contain only inactive observations.
+    rows = jnp.asarray([[1., 3., -9., 11., 5., 7.], [2., 4., 6., 8., 10., 12.]], jnp.float32)
+    mask = jnp.asarray([[True, True, False, False, True, True], [False] * 6])
+    mean, variance = moments.chunked_moments(rows, mask, tile=2, mode=mode)
+    np.testing.assert_array_equal(mean, [4., 0.])
+    np.testing.assert_array_equal(variance, [5., 0.])
+
+
+def test_a_walk_reducing_different_ranks_along_the_same_axis():
+    """The time axis survives the feature reduction on the higher-rank input."""
+    def project(x, y):
+        return jnp.sum(x, axis=0), jnp.sum(y, axis=0)
+
+    axes = {"x": ("time", "features"), "y": ("heads", "features", "time")}
+    declaration = derive.Reduction(project, axes, walked="time")
+    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+    x = jnp.arange(15, dtype=jnp.float32).reshape(5, 3)
+    y = jnp.arange(30, dtype=jnp.float32).reshape(2, 3, 5)
+    tiles = [{"x": x[i:i + 1], "y": y[..., i:i + 1]} for i in range(len(x))]
+    total, _ = forms.finish(walked(forms, tiles), shapes=shaped(tiles[0]))
+    mapped = jnp.concatenate([forms.mapped(tile)[1] for tile in tiles], axis=-1)
+    for actual, expected in zip((total, mapped), project(x, y), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
 def test_a_quotient_divides_at_the_divisions_own_shape():
-    """A declaration's quotient (`Reduction.quotient`) given a row's total before its broadcast, under a
-    numerator of no row axis (a literal one over the total broadcast over a width): its quotient is the
-    division's own shape, the plain division's bit for bit."""
+    """A quotient under a numerator of no row axis divides at the division's own shape, bit for bit."""
     from jax.extend import core as jcore
 
     from dew.algebra import terms

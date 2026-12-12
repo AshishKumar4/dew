@@ -37,10 +37,7 @@ def draws(packed: bool):
 
 
 def test_a_float32_pairs_walk_over_float64_tokens_carries_it_wide():
-    """A pair declared float32 replayed token by token (`Derived.replay`) and
-    differentiated (`Derived.backward`) over float64 tokens carries the pair in float64, its outputs and the
-    pair leaving it float64 and the entering pair's cotangent its own float32, where a carry typed as the
-    entering float32 pair failed the scan."""
+    """A float32 pair replayed and differentiated over float64 tokens carries the pair in float64."""
     with jax.enable_x64(new_val=True):
         forms = scan.derive_scan(DECLARED, saturation=SATURATION)
         tokens = draws(packed=True)(0)

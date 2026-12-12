@@ -771,14 +771,11 @@ def _deep_nonlang(equation: jcore.JaxprEqn, held: dict[jcore.Var, Magnitude | No
                   apart: dict[jcore.Var, Apart], magnitude_of: Callable[..., Magnitude | None],
                   apart_of: Callable[..., Apart], norm_track: _NormTrack, softmax_track: _SoftmaxTrack,
                   depth: int, walk_fn: Callable) -> bool:
-    """Handle slice/stop_gradient, `concatenate_p`, and peeled called bodies for `proven(..., deep=True)`."""
+    """Handle slices, concatenation and nested calls in deep proofs."""
     prim = equation.primitive
-    if (prim in (jax.lax.slice_p, jax.lax.dynamic_slice_p, jax.lax.stop_gradient_p)
-            and len(equation.outvars) == 1):
+    if prim in (jax.lax.slice_p, jax.lax.dynamic_slice_p) and len(equation.outvars) == 1:
         out = equation.outvars[0]
         held[out], apart[out] = magnitude_of(equation.invars[0]), apart_of(equation.invars[0])
-        if prim is jax.lax.stop_gradient_p and isinstance(equation.invars[0], jcore.Var):
-            softmax_track.passthrough(equation.invars[0], out)
         return True
     if (prim is jax.lax.concatenate_p and len(equation.outvars) == 1
             and isinstance(out_aval := equation.outvars[0].aval, ShapedArray)):

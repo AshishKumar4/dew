@@ -13,9 +13,7 @@ from pathlib import Path
 from jax import config, monitoring
 from jax._src import cache_key
 
-BACKEND = "/jax/core/compile/backend_compile_duration"
-CACHE = "/jax/compilation_cache/"
-
+from dew.telemetry.compiles import BACKEND, CacheReads
 
 FIELD = "get_cache_key hash of serialized %s: %s"
 """JAX's debug record of one field of a cache key, hashed alone (`cache_key._log_cache_key_hash`)."""
@@ -115,6 +113,14 @@ class MissKeys(logging.Filter):
         self.logger.setLevel(self.level)
 
 
+def stored() -> dict[str, int]:
+    """This process's stored-derivation lookups by outcome, every scope's (`dew.algebra.records.stored`'s
+    `process`: a `refusals` scope's own view keeps its lookups from the registry's); none where it never
+    imported the algebra's records, which are not initialized here just to report zero lookups."""
+    records = sys.modules.get("dew.algebra.records")
+    return dict(records.stored(process=True)) if records is not None else {}
+
+
 class CompileAccounting:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True)
@@ -125,47 +131,35 @@ class CompileAccounting:
         self.began_cpu = 0
         self.cpu_ns = 0
         self.wall_s = 0.0
-        self.requests = self.eligible = self.hits = self.writes = 0
+        self.requests = 0
         self.lookup = MissKeys()
         self.miss_cpu = self.hit_cpu = self.unknown_cpu = 0
         # Each request of the current busy period, its wall seconds and outcome, and each thread's request in
         # flight: a compile pool's requests overlap, and their process CPU is shared by their walls (`end`).
-        self.period: list[tuple[float, str]] = []
-        self.request = threading.local()
+        self.period: list[tuple[float, str | None]] = []
+        self.cache = CacheReads()
         # A process killed before cleanup leaves an explicit incomplete receipt.
         self.path.write_text(json.dumps({"pid": self.pid, "complete": False}))
         monitoring.register_event_listener(self.cache_event)
         monitoring.register_scalar_listener(self.begin)
         monitoring.register_event_duration_secs_listener(self.end)
 
-    def misses(self) -> int:
-        """Completed or in-flight eligible misses in this pytest process, not other workers' cache writes."""
-        with self.lock:
-            return self.eligible - self.hits
-
+    def sample(self) -> tuple[int, int]:
+        """This pytest process's misses so far, completed or in flight, not other workers' cache writes: its
+        eligible native compile-cache misses, and the stored derivations it derived afresh (`stored`). A case
+        whose run raises either missed a shared store (tests/conftest.py)."""
+        requests, hits, _ = self.cache.counts()
+        return requests - hits, stored().get("miss", 0)
 
     def cache_event(self, event, **_):
-        if os.getpid() != self.pid or not event.startswith(CACHE):
-            return
-        request = getattr(self.request, "outcome", None)
-        with self.lock:
-            if event == CACHE + "compile_requests_use_cache":
-                self.eligible += 1
-                if request is not None:
-                    request["eligible"] = True
-            elif event == CACHE + "cache_hits":
-                self.hits += 1
-                if request is not None:
-                    request["hit"] = True
-            elif event == CACHE + "cache_misses":
-                # post9 emits this when writing an entry, not on every unsuccessful lookup.
-                self.writes += 1
+        if os.getpid() == self.pid:
+            self.cache.event(event)
 
     def begin(self, event, value, **_):
         if event != BACKEND or os.getpid() != self.pid:
             return
         # The cache's events for this request come on its own thread, between its begin and end.
-        self.request.outcome = {"eligible": False, "hit": False}
+        self.cache.take()
         with self.lock:
             if not self.active:
                 self.began_cpu = time.process_time_ns()
@@ -176,10 +170,7 @@ class CompileAccounting:
     def end(self, event, duration, **_):
         if event != BACKEND or os.getpid() != self.pid:
             return
-        outcome = getattr(self.request, "outcome", None)
-        self.request.outcome = None
-        kind = ("unknown" if outcome is None or not outcome["eligible"]
-                else "hit" if outcome["hit"] else "miss")
+        kind = self.cache.take()
         with self.lock:
             if self.active:
                 self.active -= 1
@@ -193,9 +184,9 @@ class CompileAccounting:
                     total = sum(seconds for seconds, _ in self.period)
                     for seconds, kind in self.period:
                         share = elapsed * seconds / total if total > 0 else elapsed / len(self.period)
-                        if kind == "hit":
+                        if kind == "loaded":
                             self.hit_cpu += share
-                        elif kind == "miss":
+                        elif kind == "missed":
                             self.miss_cpu += share
                         else:
                             self.unknown_cpu += share
@@ -207,28 +198,26 @@ class CompileAccounting:
         monitoring.unregister_scalar_listener(self.begin)
         monitoring.unregister_event_duration_listener(self.end)
         monitoring.unregister_event_listener(self.cache_event)
+        eligible, hits, writes = self.cache.counts()
         with self.lock:
             end_cpu = time.process_time_ns() - self.began_cpu if self.active else 0
             result = {"pid": self.pid, "complete": not self.active, "requests": self.requests,
-                      "cache_requests": self.eligible, "cache_hits": self.hits,
-                      "cache_misses": self.eligible - self.hits, "cache_write_events": self.writes,
+                      "cache_requests": eligible, "cache_hits": hits,
+                      "cache_misses": eligible - hits, "cache_write_events": writes,
                       "compile_or_load_wall_s": self.wall_s,
                       "native_misses": dict(self.lookup.by_path), "miss_fields": self.lookup.fields,
                       "cpu_during_hit_s": self.hit_cpu / 1e9,
                       "cpu_during_miss_s": self.miss_cpu / 1e9,
                       "cpu_during_unattributed_s": (self.unknown_cpu + end_cpu) / 1e9,
                       "cpu_during_compile_or_load_s": (self.cpu_ns + end_cpu) / 1e9}
-        # A pytest that never imports the template registry made no stored derivations. Do not
-        # initialize the algebra at process shutdown just to report zero lookups.
-        report = sys.modules.get("dew.nn.kernels.templates.report")
-        stored = report.stored() if report is not None else {}
-        hits, misses, unstorable = (stored.get(k, 0) for k in ("hit", "miss", "unstorable"))
+        found = stored()
+        hits, misses, unstorable = (found.get(k, 0) for k in ("hit", "miss", "unstorable"))
         result.update(derivation_hits=hits, derivation_misses=misses, derivation_unstorable=unstorable)
         print(f"derivation store: {hits} hits, {misses} misses, {unstorable} unstorable", flush=True)
         # The exact extractions' solves by their verdicts' outcome (`dew.algebra.records.verdicts`): a warm
         # store's reuse apart from a cold solve, a refused verdict's and an unkeyable one's.
         algebra_records = sys.modules.get("dew.algebra.records")
-        verdicts = algebra_records.verdicts() if algebra_records is not None else {}
+        verdicts = algebra_records.verdicts(process=True) if algebra_records is not None else {}
         held, solved, refused, unkeyable = (verdicts.get(outcome, 0)
                                             for outcome in ("held", "solved", "refused", "unkeyable"))
         result.update(oracle_held=held, oracle_solved=solved, oracle_refused=refused,

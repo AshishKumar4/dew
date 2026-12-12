@@ -104,7 +104,7 @@ from dew.training.planning import (
 )
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
-from dew.training.rungs import keep_rung, plan_flops, recorded_rung
+from dew.training.rungs import keep_rung, plan_flops, recorded_rung, search_policy
 from dew.training.transaction import Transaction, outcome_of
 from dew.training.whole_step import whole_step_program
 
@@ -299,12 +299,11 @@ def placed_plan(compiled: Compiled, planned: Planned, probes: Sequence[Mapping[s
 
 
 class Plan(NamedTuple):
-    """Where a step's plan stands (`StepCompiler._plans`): the rung it compiles at (`rung_record`) and the
-    split it reads its batch in, or a resumed checkpoint's rung for its layout (`resumed`, no split)."""
+    """A checkpoint's rung alone, or the split and policy a local search measured beside its rung."""
 
     rung: JSON
-    split: int | None
-    resumed: bool = False
+    split: int | None = None
+    policy: tuple | None = None
 
 
 class HostStartup(NamedTuple):
@@ -879,7 +878,7 @@ class StepCompiler[L, E]:
                          "those shapes search their own", refused, self.remat)
         self.climb_to(rung)
         self._resumed_links = {} if rung is None else resumed_link_figures(rung)
-        self._plans.update({key: Plan(shape, None, resumed=True) for key, shape in admitted.items()})
+        self._plans.update({key: Plan(shape) for key, shape in admitted.items()})
 
     def at_base_rung(self, batch: Batch) -> JSON:
         """Put the objective at the rung a newly met shape starts from, and
@@ -905,7 +904,7 @@ class StepCompiler[L, E]:
             # The base modules at the pass count the step being compiled runs, whatever they were taken at.
             self.phase_passes.restored(self.objective)
         recorded = self._plan_of(batch)
-        if recorded is None or not recorded.resumed:
+        if recorded is None or recorded.split is not None:
             return None
         self.climb_to(recorded.rung)
         return self.rung()
@@ -1196,7 +1195,7 @@ class StepCompiler[L, E]:
         probes = refusal.probes
 
         def rungs(split: int | None = None) -> set[str]:
-            return {json.dumps(probe.rung, sort_keys=True) for probe in probes
+            return {probe.rung_key for probe in probes
                     if split is None or probe.split == split}
 
         def report() -> tuple[bool, list[bool], int | None]:
@@ -1339,10 +1338,7 @@ class StepCompiler[L, E]:
             remat_topmost(objective)
 
     def _plan_key(self, batch: Batch) -> tuple[str, Hashable]:
-        """The step a plan is kept for (`_plans`): the layout of its batch as the run reads it, a sampled
-        run's counts no field of it (`counted`), so a checkpoint's rung, recorded for the run's batch, is
-        the plan's; and what it runs beside it (`PhasePasses.program`: its pass count, with its device steps
-        where phases run others), a phase of other passes or device steps another program."""
+        """Key checkpoints by the input layout and phase program. Drawn pass counts are step inputs."""
         read = {name: value for name, value in batch.items() if name != LOOP_PASSES}
         return batch_layout(read), self.phase_passes.program
 
@@ -1475,15 +1471,15 @@ class StepCompiler[L, E]:
                 stepping.settings, ns_group=ns_group, gathered=gathered, loop_gathered=loop_gathered))
             return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
 
-        # Read before anything traces, so a recorded rung is the first one lowered: a record of a run of this
-        # policy and the device steps its phase runs alone (`rung_key`).
+        # Reuse a measured split only under the policy that measured it.
+        policy = search_policy()
         record_path, key, recorded = recorded_rung(self.objective.program_key(), (state, batch), candidates,
                                                    mesh, settings.step, self.remat, settings=settings,
-                                                   device=self.phase_passes.device)
+                                                   policy=policy, device=self.phase_passes.device)
         source = record_path
         if self.ahead is not None and self.ahead.plan is not None:
             recorded, source = self.ahead.plan, "the ahead step"
-        elif (searched := self._plan_of(batch)) is not None and not searched.resumed:
+        elif (searched := self._plan_of(batch)) is not None and searched.policy == policy:
             recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
             source = "this process's search of the step"
         _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
@@ -1561,7 +1557,7 @@ class StepCompiler[L, E]:
         layout, passes = self._plan_key(batch)
         # This process's plan of the step, in place of a resumed checkpoint's rung for its layout.
         self._plans.pop((layout, None), None)
-        self._plans[(layout, passes)] = Plan(rung, planned.split)
+        self._plans[(layout, passes)] = Plan(rung, planned.split, policy)
         flops, counted = plan_flops(recorded, planned.executable)
         chosen = {**rung, 'split': planned.split, 'flops': counted}
         keep = (functools.partial(keep_rung, record_path, key, chosen)

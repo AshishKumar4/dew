@@ -594,46 +594,22 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
     dx_ref[...], db_ref[...], dc_ref[...], da_ref[...], dstate_ref[...] = dx, db, dc, da, dprev
 
 
-def _specs(chunks: int, chunk_size: int, head_dim: int, state_size: int, *,
-           reverse: bool = False):
-    """The block specs of the arrays a chunk reads or writes, in the kernel's
-    own layout: `[B, H, T, P]` for `x` and `y`, `[B, H, T, N]` for `b` and
-    `c`, each chunk `chunk_size` steps of the time, `[B, H, NC, 1, C]` for
-    `a`, `[B, H, NC, P, N]` for the state each chunk entered, and `[B, H, P, N]`
-    for the state crossing the sequence. Returned in that order; a forked
-    call's tokens (`_tokens_spec`) and whole tables (`_whole`) have their own.
-
-    Mosaic blocks the last two dimensions or nothing, which is what puts the
-    heads ahead of the time here (`_heads_first`), and `a`'s chunk in a
-    dimension of its own. A program holds one chunk and the grid counts them,
-    backwards when `reverse`.
+def _specs(chunks: int, chunk_size: int, head_dim: int, state_size: int, *, reverse: bool):
+    """The shared chunk axis runs backwards for the adjoint. Heads precede time because
+    Mosaic blocks the last two dimensions. Even with x64 enabled its maps return int32.
     """
-    def position(grid: tuple[int, ...]) -> tuple[int, int, int]:
-        return grid[0], grid[1], chunks - 1 - grid[2] if reverse else grid[2]
-
-    def indices(*values):
-        # int32 whatever the process's integer width: under x64 a Python
-        # int traces as int64, and Mosaic cannot return one from an index map.
-        return tuple(jnp.asarray(value, jnp.int32) for value in values)
-
-    def over_time(*grid):
-        batch, head, chunk = position(grid)
-        return indices(batch, head, chunk, 0)
+    def over_time(batch, head, index):
+        chunk = chunks - 1 - index if reverse else index
+        return tuple(jnp.asarray(i, jnp.int32) for i in (batch, head, chunk, 0))
 
     def over_chunk(*grid):
-        batch, head, chunk = position(grid)
-        return indices(batch, head, chunk, 0, 0)
+        return (*over_time(*grid), jnp.int32(0))
 
-    def over_carry(*grid):
-        batch, head, _ = position(grid)
-        return indices(batch, head, 0, 0)
-
-    return (pl.BlockSpec((None, None, chunk_size, head_dim), over_time),
-            pl.BlockSpec((None, None, chunk_size, state_size), over_time),
-            pl.BlockSpec((None, None, chunk_size, state_size), over_time),
+    keys = pl.BlockSpec((None, None, chunk_size, state_size), over_time)
+    return (pl.BlockSpec((None, None, chunk_size, head_dim), over_time), keys, keys,
             pl.BlockSpec((None, None, None, None, chunk_size), over_chunk),
             pl.BlockSpec((None, None, None, head_dim, state_size), over_chunk),
-            pl.BlockSpec((None, None, head_dim, state_size), over_carry))
+            _whole((head_dim, state_size)))
 
 
 def _heads_first(t):
@@ -709,81 +685,63 @@ def _whole(shape: tuple[int, ...]):
     return pl.BlockSpec((None, None, *shape), over_carry)
 
 
-def _forward(x, b, c, a, state, chunk_size: int, platform: str, *, keep_entered: bool, forked=None,
-             held: int = 0, apart: int = 0):
-    """The forward kernel. Operands arrive as `_chunk_scan` takes them and
-    the output leaves so; `keep_entered` also returns the state every chunk
-    entered with, which is the residual the backward pass reads; a forked call's
-    documents are walked in place (`forked`, `held` stored, `_tpu_forked_forward`),
-    its stored slots returned beside."""
-    batch, total, heads, head_dim = x.shape
-    chunks, state_size = total // chunk_size, b.shape[-1]
-    x_spec, b_spec, c_spec, a_spec, entered_spec, carry_spec = _specs(chunks, chunk_size, head_dim,
-                                                                      state_size)
-    chunked = jax.ShapeDtypeStruct((batch, heads, chunks, head_dim, state_size), jnp.float32)
-    out_shape = [jax.ShapeDtypeStruct((batch, heads, total, head_dim), jnp.float32),
-                 jax.ShapeDtypeStruct(state.shape, jnp.float32)]
-    out_specs = [x_spec, carry_spec]
-    operands = (_heads_first(x), _heads_first(b), _heads_first(c), _decay_blocks(a, chunk_size), state)
-    in_specs = (x_spec, b_spec, c_spec, a_spec, carry_spec)
-    body = functools.partial(_tpu_forward, apart=apart) if apart else _tpu_forward
-    if forked is not None:
-        given, tokens, written, turning = forked
-        entries = () if written is None else (written,)
-        turned = () if turning is None else turning
-        operands = (*tokens, *operands, given, *entries, *turned)
-        in_specs = ((_tokens_spec(chunks, chunk_size),) * 4 + in_specs
-                    + tuple(_whole(part.shape[2:]) for part in (given, *entries, *turned)))
-        if held:
-            out_shape.append(jax.ShapeDtypeStruct((batch, heads, held, head_dim, state_size), jnp.float32))
-            out_specs.append(_whole((held, head_dim, state_size)))
-        body = functools.partial(_tpu_forked_forward, held=held, entered=written is not None,
-                                 keep=keep_entered, turned=turning is not None, apart=apart)
-    if keep_entered:
-        out_shape.append(chunked)
-        out_specs.append(entered_spec)
-    y, final, *rest = _call(body, "ssd_forward", platform, (batch, heads, chunks), in_specs, out_specs,
-                            out_shape)(*operands)
-    return (_heads_first(y), final, *rest)
+def _walk(x, b, c, a, state, forked, *, chunk_size: int, platform: str, held: int, apart: int,
+          keep: bool = False, cotangent=None, table=None):
+    """One grid and operand layout in both directions. Each gradient writes the block its
+    primal read. Training stores the entering states and the last value of each table slot.
+    The reverse walk consumes these in place of the input state.
+    """
+    batch, total, heads, width = x.shape
+    chunks, columns = total // chunk_size, b.shape[-1]
+    reverse = cotangent is not None
+    xs, bs, cs, gates, entered, carry = _specs(chunks, chunk_size, width, columns, reverse=reverse)
+    tokens = (_heads_first(x), _heads_first(b), _heads_first(c), _decay_blocks(a, chunk_size))
+    blocks = (xs, bs, cs, gates)
+    operands = (*tokens, state)
+    if reverse:
+        dy, dfinal = cotangent
+        operands += (_heads_first(dy), dfinal)
+        inputs = (*blocks, entered, xs, carry)
+        outputs = [*blocks, carry]
+        shapes = [part.shape for part in (*tokens, dfinal)]
+        body, name = _tpu_backward, "ssd_backward"
+    else:
+        inputs = (*blocks, carry)
+        outputs = [xs, carry]
+        shapes = [tokens[0].shape, state.shape]
+        body, name = _tpu_forward, "ssd_forward"
 
-
-def _backward(x, b, c, a, states, dy, dfinal, chunk_size: int, platform: str, forked=None, table=None,
-              held: int = 0, apart: int = 0):
-    """The backward kernel, one reverse pass over the same blocks from the states each chunk entered
-    (`states`); a forked call's (`forked`, its stored slots `table` the forward's, `held` of them) also gives
-    its given memories' gradients `[B, S', H, P, N]` and its entry write's operands' where it gives them
-    (`_tpu_forked_backward`)."""
-    batch, total, heads, head_dim = x.shape
-    chunks, state_size = total // chunk_size, b.shape[-1]
-    x_spec, b_spec, c_spec, a_spec, entered_spec, carry_spec = _specs(
-        chunks, chunk_size, head_dim, state_size, reverse=True)
-    widths = (head_dim, state_size, state_size)
-    out_shape = [jax.ShapeDtypeStruct((batch, heads, total, width), jnp.float32) for width in widths]
-    out_shape.append(jax.ShapeDtypeStruct((batch, heads, chunks, 1, chunk_size), jnp.float32))
-    out_shape.append(jax.ShapeDtypeStruct(dfinal.shape, jnp.float32))
-    out_specs = [x_spec, b_spec, c_spec, a_spec, carry_spec]
-    operands = (_heads_first(x), _heads_first(b), _heads_first(c), _decay_blocks(a, chunk_size), states,
-                _heads_first(dy), dfinal)
-    in_specs = (x_spec, b_spec, c_spec, a_spec, entered_spec, x_spec, carry_spec)
-    body = functools.partial(_tpu_backward, apart=apart) if apart else _tpu_backward
     if forked is not None:
-        given, tokens, written, turning = forked
-        stored = () if table is None else (table,)
-        entries = () if written is None else (written,)
-        turned = () if turning is None else turning
-        operands = (*tokens, *operands, given, *stored, *entries, *turned)
-        in_specs = ((_tokens_spec(chunks, chunk_size, reverse=True),) * 4 + in_specs
-                    + tuple(_whole(part.shape[2:]) for part in (given, *stored, *entries, *turned)))
-        extra = (given, *stored, *entries)
-        out_shape.extend(jax.ShapeDtypeStruct(part.shape, jnp.float32) for part in extra)
-        out_specs.extend(_whole(part.shape[2:]) for part in extra)
-        body = functools.partial(_tpu_forked_backward, held=held, entered=written is not None,
-                                 turned=turning is not None, apart=apart)
-    dx, db, dc, da, dstate, *dforked = _call(body, "ssd_backward", platform, (batch, heads, chunks), in_specs,
-                                             out_specs, out_shape)(*operands)
-    if forked is not None:
-        # The stored slots' gradients are the walk's own (each joined its storing segment's).
-        dforked = [dforked[0], *dforked[1 + bool(held):]]
+        given, marks, written, turning = forked
+        active = tuple(part for part in (given, table, written) if part is not None)
+        sides = (*active, *(turning or ()))
+        operands = (*marks, *operands, *sides)
+        inputs = ((_tokens_spec(chunks, chunk_size, reverse=reverse),) * len(marks) + inputs
+                  + tuple(_whole(part.shape[2:]) for part in sides))
+        options = {"held": held, "entered": written is not None, "turned": turning is not None}
+        if reverse:
+            body = functools.partial(_tpu_forked_backward, **options)
+            shapes.extend(part.shape for part in active)
+            outputs.extend(_whole(part.shape[2:]) for part in active)
+        else:
+            body = functools.partial(_tpu_forked_forward, keep=keep, **options)
+            if held:
+                shapes.append((batch, heads, held, width, columns))
+                outputs.append(_whole((held, width, columns)))
+    if keep:
+        shapes.append((batch, heads, chunks, width, columns))
+        outputs.append(entered)
+    if apart:
+        body = functools.partial(body, apart=apart)
+    types = [jax.ShapeDtypeStruct(shape, jnp.float32) for shape in shapes]
+    launched = _call(body, name, platform, (batch, heads, chunks), inputs, outputs, types)(*operands)
+    if not reverse:
+        y, final, *kept = launched
+        return (_heads_first(y), final, *kept)
+    dx, db, dc, da, dstate, *dforked = launched
+    if table is not None:
+        # Each stored slot's adjoint has already joined its storing segment's.
+        del dforked[1]
     return (_heads_first(dx), _heads_first(db), _heads_first(dc),
             _heads_first(da.reshape(batch, heads, total)), dstate, *dforked)
 
@@ -795,21 +753,18 @@ def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
     materialized entry writes already in kernel layout (`_prepare_forked`). Forward mode and every higher
     order are its route's: the products' wrapper (`recurrence_chunk._per_product`) takes them through the
     portable chunked op, as it does every kernel's (row 9698)."""
-    def primal(x, b, c, a, state, forked):
-        return tuple(_forward(x, b, c, a, state, chunk_size, platform, keep_entered=False, forked=forked,
-                              held=held, apart=apart)[:2])
+    walk = functools.partial(_walk, chunk_size=chunk_size, platform=platform, held=held, apart=apart)
+
+    def primal(*operands):
+        return walk(*operands)[:2]
 
     def forward(x, b, c, a, state, forked):
-        y, final, *kept = _forward(x, b, c, a, state, chunk_size, platform, keep_entered=True,
-                                   forked=forked, held=held, apart=apart)
-        table, entered = (kept[0], kept[1]) if forked is not None and held else (None, kept[0])
-        return (y, final), ((entered, table), (x, b, c, a, forked))
+        y, final, *tables, entered = walk(x, b, c, a, state, forked, keep=True)
+        return (y, final), ((entered, tables[0] if tables else None), (x, b, c, a, forked))
 
     def backward(saved, cotangent):
         (entered, table), (x, b, c, a, forked) = saved
-        dy, dfinal = cotangent
-        dx, db, dc, da, dstate, *dforked = _backward(x, b, c, a, entered, dy, dfinal, chunk_size, platform,
-                                                     forked=forked, table=table, held=held, apart=apart)
+        dx, db, dc, da, dstate, *dforked = walk(x, b, c, a, entered, forked, cotangent=cotangent, table=table)
         dtaken = None
         if forked is not None:
             _, tokens, written, turning = forked

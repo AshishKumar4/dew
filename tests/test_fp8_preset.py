@@ -186,28 +186,24 @@ def test_a_retained_jitted_projection_traces_again_under_another_role():
 
 
 def test_a_projection_the_recipe_takes_under_a_product_wrapper_is_refused():
-    """`RecipeRefused`: with an adapter's or a quantizer's interception holding the product, the
-    projection would otherwise train unquantized, silently."""
+    """`RecipeRefused`: with an adapter's or a quantizer's interception holding the product, or LoRA's fused
+    site (`low_rank.low_rank`, returning before the layer's own product), a projection the recipe takes would
+    train unquantized, silently; one whose role it keeps runs."""
     layer = Dense(WIDTH, dtype=jnp.float32)
-    x = jnp.ones((2, WIDTH), jnp.float32)
+    x = jnp.ones((4, WIDTH), jnp.float32)
     params = layer.init(jax.random.key(0), x)
-    with generation.run_precision(FP8), _cache.INTERCEPTED(new_value=True):
-        with projection_role("mlp"), pytest.raises(RecipeRefused):
-            layer.apply(params, x)
-        with projection_role("router"):
-            layer.apply(params, x)
+    kernel, a, b = jnp.ones((WIDTH, WIDTH)), jnp.ones((WIDTH, 4)), jnp.zeros((4, WIDTH))
 
+    def intercepted():
+        with _cache.INTERCEPTED(new_value=True):
+            return layer.apply(params, x)
 
-def test_an_adapters_fused_product_refuses_a_projection_the_recipe_takes():
-    """`low_rank.low_rank`, LoRA's fused site under `generation.chosen(low_rank='fused')`, returns before
-    the layer's own product: a projection the 'fp8' numerics take would train unquantized, silently."""
-    rows, rank = jnp.ones((4, WIDTH), jnp.float32), 4
-    kernel, a, b = jnp.ones((WIDTH, WIDTH)), jnp.ones((WIDTH, rank)), jnp.zeros((rank, WIDTH))
-    with generation.run_precision(FP8):
-        with projection_role("mlp"), pytest.raises(RecipeRefused):
-            low_rank.low_rank(rows, kernel, a, b, 1.0, out_dtype=jnp.float32)
-        with projection_role("router"):
-            low_rank.low_rank(rows, kernel, a, b, 1.0, out_dtype=jnp.float32)
+    for wrapped in (intercepted, lambda: low_rank.low_rank(x, kernel, a, b, 1.0, out_dtype=jnp.float32)):
+        with generation.run_precision(FP8):
+            with projection_role("mlp"), pytest.raises(RecipeRefused):
+                wrapped()
+            with projection_role("router"):
+                wrapped()
 
 
 def test_a_projection_the_recipe_leaves_runs_under_a_product_wrapper_as_without_the_recipe():
@@ -286,62 +282,15 @@ def test_the_experts_kernel_gradient_keeps_the_master_dtype():
     np.testing.assert_array_equal(np.asarray(gradient), np.full(stack.shape, 257.0, np.float32))
 
 
-def emulated(dtype):
-    """`projections.blockwise_fp8_projection` in `dtype`, gradients `blockwise_matrix.recipe_truth`'s:
-    float64 the step's truth, float32 the fake-quantized reference a recipe is measured against."""
-    def dequantized(codes, scales):
-        return codes.astype(dtype) * jnp.repeat(scales.astype(dtype), 128, axis=-1)
-
-    def blocks(w):
-        codes, scales = projections.blocks_quantized(w)
-        return codes.astype(dtype) * jnp.repeat(jnp.repeat(scales.astype(dtype), 128, axis=1), 128, axis=2)
-
-    def owned(group_blocks, rows):
-        """`[groups, rows]`: whether each row is its group's."""
-        ends = jnp.cumsum(group_blocks) * 128
-        group = jnp.searchsorted(ends, jnp.arange(rows), side="right")
-        return group[None, :] == jnp.arange(group_blocks.shape[0])[:, None]
-
-    def grouped(lhs, matrices, owners):
-        return sum(jnp.where(owners[g][:, None], jnp.matmul(lhs, matrices[g], precision="highest"), 0)
-                   for g in range(matrices.shape[0]))
-
-    @jax.custom_vjp
-    def run(x, w, group_blocks):
-        return grouped(dequantized(*projections.rows_quantized(x)), blocks(w),
-                       owned(group_blocks, x.shape[0]))
-
-    def forward(x, w, group_blocks):
-        return run(x, w, group_blocks), (x, w, group_blocks)
-
-    def backward(residuals, cotangent):
-        x, w, group_blocks = residuals
-        owners = owned(group_blocks, x.shape[0])
-        d_x = grouped(dequantized(*projections.rows_quantized(cotangent)), jnp.swapaxes(blocks(w), 1, 2),
-                      owners)
-        rows_t = dequantized(*projections.rows_quantized(x.T))
-        dy_t = dequantized(*projections.rows_quantized(cotangent.T))
-        d_w = jnp.stack([jnp.matmul(rows_t * owners[g], dy_t.T, precision="highest")
-                         for g in range(w.shape[0])])
-        return d_x.astype(x.dtype), d_w.astype(w.dtype), None
-
-    run.defvjp(forward, backward)
-
-    def projection(x, w, group_blocks, *, out_dtype, interpret_on_cpu=False):
-        del interpret_on_cpu
-        return run(x, w, group_blocks).astype(out_dtype)
-
-    return projection
-
-
 def laid_projection(dtype, recipe: str = "blockwise_fp8"):
     """`projections.recipe_projection` under `recipe`, each group's rows in whole 128-row blocks:
     `run(rows, matrices, sizes)`, a row past `sizes`' sum zero; block-scaled ones need concrete `sizes`."""
+    import blockwise_matrix
     from mx_matrix import mx_values, nvfp4_values, recipe_truth
 
     def project(laid, matrices, group_blocks):
         if recipe == "blockwise_fp8":
-            return emulated(dtype)(laid, matrices, group_blocks, out_dtype=dtype)
+            return blockwise_matrix.recipe_truth(group_blocks, wide=dtype)(laid, matrices)
         quantized = mx_values if recipe == "mxfp8" else nvfp4_values
         return recipe_truth(np.asarray(group_blocks), wide=dtype, quantized=quantized)(laid, matrices)
 
@@ -425,23 +374,23 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
 
 @pytest.mark.parametrize("program", ["jitted", "op by op"])
 def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
-    """`formats.MxFp8.quantized` on a padded row's block of zeros: dividing by its least scale read the
-    scale as zero and the zeros over it NaN (row 6931)."""
+    """Padded blocks and non-square grouped matrices agree in both storage orders."""
     from dew.nn.kernels.formats import MxFp8
 
-    x = np.zeros((1, 64), np.float32)
-    x[0, 32:] = np.linspace(-448.0, 448.0, 32, dtype=np.float32)
+    x = np.zeros((2, 3, 64), np.float32)
+    x[..., 32:] = np.linspace(-448, 448, 32) * np.exp2(np.arange(6).reshape(2, 3, 1) - 8)
+    def quantized(x, *, transpose=False):
+        operand = MxFp8.quantized(x, transpose=transpose)
+        return operand, operand.decoded()
 
-    def decoded(x):
-        return MxFp8.quantized(x).decoded()
-
-    if program == "jitted":
-        out = jax.jit(decoded)(x)
-    else:
-        with jax.disable_jit():
-            out = decoded(x)
-    np.testing.assert_array_equal(np.asarray(out), np.asarray(jax.jit(decoded)(x)))
-    np.testing.assert_array_equal(np.asarray(out)[0, :32], x[0, :32])
+    run = jax.jit(quantized, static_argnames="transpose")
+    expected, values = run(x)
+    with jax.disable_jit(program != "jitted"):
+        got, out = run(x.swapaxes(-1, -2), transpose=True)
+    for a, b in ((got.codes, expected.codes), (got.scales, expected.scales)):
+        np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+    np.testing.assert_array_equal(out, values)
+    np.testing.assert_array_equal(np.asarray(out)[..., :32], x[..., :32])
 
 
 def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():

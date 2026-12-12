@@ -22,8 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.division import short_divide
-from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, largest_peak
+from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, e2m1_quotient, fp8_codes, largest_peak
 from dew.nn.float_bits import narrowed_float32, quiet_nan, raised_exactly, raw_fields, widened_exactly
 from dew.nn.kernels.templates.cost import Work
 from dew.nn.kernels.templates.product import NVFP4
@@ -1031,66 +1030,56 @@ def _quotient_at(dtype):
 
 
 def nvfp4_coded(x: jax.Array, tensor: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A tile `x` `[depth, columns]` of float32 values as NVFP4: its E2M1 codes (`[depth, columns]` uint32,
-    a code each), its block scales (`[depth / 16, columns]` float8_e4m3fn,
-    one for each sixteen along the depth) and its tensor scale (fp32): the tensor scale its largest magnitude
-    over 6 * 448, at least fp32's least normal (1 where the tile is zero), so every block's scale fits e4m3
-    and no tensor scale flushes to zero; a block's scale the least e4m3 at or above its largest magnitude over
-    the tensor scale over 6, so no code saturates; each value over the tensor scale, then over its block's
-    scale, rounded to e2m1 (`encoded`), a block of zeros codes of zero. Each quotient is formed from the
-    tile's values divided down, never by a product of the scales, which could fall below fp32's normals and
-    flush a small tile's codes to zero (audit A24). Its decode (`nvfp4_decoded`) times `NVFP4_OWED` times the
-    tensor scale is each value's rounding, as the GEMM epilogue's NVFP4 output stores it (row 4050). Each
-    quotient is IEEE fp32 division's on every backend (`_quotient_at`; by a block scale or 6, the integer
-    `short_divide`), so a tile's codes and scales are the rule's wherever it is quantized (row 5456: XLA's
-    own division, a CPU's product by the reciprocal and a GPU's approximate quotient, moved codes across an
-    e2m1 midpoint and scales a step), each value divided by the tensor scale once (row 14083); a block's
-    scale rounded up as its ratio's words compare (`scales_rounded_up`). `tensor`, a tensor scale given in
-    place of the tile's own (a delayed-scaling recipe's, row 12721; zero, positive, infinite or NaN), the
-    rule otherwise the same: a block past it saturates its scale at 448 and its codes at 6, as delayed
-    scaling clips."""
-    quotient = _quotient_at(x.dtype)
-    # Unsigned IEEE magnitudes are ordered as integers, including subnormals on an FTZ backend.
-    words, sign, _, _ = raw_fields(x)
-    magnitude = words ^ sign
-    tensor = (nvfp4_tensor_scale(largest_peak(None, x), quotient) if tensor is None
+    """NVFP4 codes for a [depth, columns] matrix, its block scales and its tensor scale."""
+    blocks = x.reshape(-1, NVFP4.depth, x.shape[-1])
+    codes, scales, tensor = nvfp4_blocks(blocks, 1, tensor, encoded=True)
+    return codes.reshape(x.shape), scales, tensor
+
+
+def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, encoded: bool = False):
+    """Quantize each group of sixteen along `axis`, in source layout. The tensor scale
+    divides once, rounded to fp32. Its block's scale is the least E4M3 value at or
+    above that block's largest quotient over six. A supplied scale may saturate both."""
+    quotient = _quotient_at(blocks.dtype)
+    tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), quotient) if tensor is None
               else nvfp4_given_scale(tensor))
-    # Each value over the tensor scale once (row 14083): a block's largest magnitude's quotient is the
-    # largest of its quotients' magnitudes, one division keeping their order, a finite value's NaN quotient
-    # left out (a zero's 0/0 at a zero scale, every finite one's at a NaN scale); a block of them all zero's
-    # quotient, those scales' NaN; signed as the scale is, the quotient dividing it would give (row 14083),
-    # so no block divides apart (one reduction a block). Its words are compared with
-    # infinity's alone, never with zero: a compiler reads a magnitude's test for zero as a float's, which a
-    # flushing platform (XLA's CPU) passes at a subnormal.
-    over = quotient(x, tensor)
-    unsigned, infinity = np.uint32(0x7FFFFFFF), np.uint32(0x7F800000)
-    over_words = jax.lax.bitcast_convert_type(over, jnp.uint32) & unsigned
-    limits = jnp.finfo(x.dtype)
-    finite = magnitude < magnitude.dtype.type(((1 << limits.nexp) - 1) << limits.nmant)
-    counted = jnp.where((over_words > infinity) & finite, np.uint32(0), over_words)
-    peaks = jnp.max(counted.reshape(-1, NVFP4.depth, x.shape[-1]), axis=1)
-    zeros = jax.lax.bitcast_convert_type(quotient(jnp.zeros((), x.dtype), tensor), jnp.uint32) & unsigned
-    largest = jnp.where(peaks == 0, zeros, peaks) | (
-        jax.lax.bitcast_convert_type(tensor, jnp.uint32) & np.uint32(0x80000000))
-    ratio = short_divide(jax.lax.bitcast_convert_type(largest, jnp.float32), np.float32(E2M1_MAX))
-    codes = scales_rounded_up(encoded(jax.lax.bitcast_convert_type(ratio, jnp.uint32), E4M3), ratio)
-    scales = jax.lax.bitcast_convert_type(codes.astype(jnp.uint8), jnp.float8_e4m3fn)
-    each = jnp.repeat(scales_decoded(codes), NVFP4.depth, axis=0)
-    scaled = jnp.where(each > 0, short_divide(over, jnp.where(each > 0, each, 1)), 0)
-    return encoded(jax.lax.bitcast_convert_type(scaled, jnp.uint32), E2M1), scales, tensor
+    over = quotient(blocks, tensor)
+    # Keep subnormal maxima on flushing backends. A finite value yielding NaN does
+    # not set a block peak (zero over zero beside a nonzero value, for example).
+    word = jnp.uint32
+    infinity = word(0x7F800000)
+    magnitude = jax.lax.bitcast_convert_type(over, word) & word(0x7FFFFFFF)
+    peak = jnp.max(jnp.where((magnitude > infinity) & jnp.isfinite(blocks), word(0), magnitude), axis=axis)
+    # A negative or NaN tensor scale, or an all-zero block at scale zero, gets
+    # a NaN block scale. Keep 0/0's positive NaN for the code of a mixed block.
+    scale = jax.lax.bitcast_convert_type(tensor, word)
+    invalid = (scale > infinity) | ((peak == 0) & (scale == 0))
+    # Multiplication by RN(1/6) gives either neighbour on the much coarser E4M3
+    # grid. Compare back in the numerator's units: six times an E4M3 value is
+    # exact, and a step above it divides to at least 2/3 ulp above the boundary.
+    # At zero, the first three subnormal words divided by six round to zero.
+    largest = jax.lax.bitcast_convert_type(peak, jnp.float32)
+    candidate = fp8_codes(largest * np.float32(1 / E2M1_MAX), stored=True)
+    limit = jax.lax.bitcast_convert_type(candidate.astype(jnp.float32) * E2M1_MAX, word)
+    nearest = jax.lax.bitcast_convert_type(candidate, jnp.uint8).astype(word)
+    rounded = _scale_ceiling(nearest, jnp.maximum(limit, word(3)), peak)
+    stored = jnp.where(invalid, word(E4M3.nan), rounded).astype(jnp.uint8)
+    scales = jax.lax.bitcast_convert_type(stored, jnp.float8_e4m3fn)
+    each = jnp.expand_dims(scales.astype(jnp.float32), axis)
+    positive = each > 0
+    values = jnp.where(positive, jnp.where(magnitude > infinity, jnp.inf, over), 0)
+    codes = e2m1_quotient(values, jnp.where(positive, each, 1), encoded=encoded)
+    return codes, scales, tensor
 
 
 def scales_rounded_up(nearest: jax.Array, ratio: jax.Array) -> jax.Array:
-    """The least e4m3 code at or above each block's `ratio` (fp32), from its nearest code `nearest`
-    (`encoded`'s, or a kernel epilogue's cvt): stepped up where its value is below the ratio, never past
-    448's code, the two compared as words, as non-negative floats order as their bits: a ratio below fp32's
-    normals is above zero too, which a flushing comparison (XLA:CPU's) read as zero, leaving its block a
-    scale of zero (row 14083). A ratio whose sign is set or which is NaN (a negative, negative-zero
-    or NaN tensor scale's) codes its block's scale e4m3's NaN, 0x7F, which decodes no value. The one
-    statement `nvfp4_coded` and the GEMM epilogue (`quantized._nvfp4_quantize_epilogue`) round a block scale
-    by, so their stored bytes agree on every ratio."""
+    """The least E4M3 code covering a kernel's already rounded fp32 ratio."""
+    return _scale_ceiling(nearest, jax.lax.bitcast_convert_type(scales_decoded(nearest), jnp.uint32),
+                          jax.lax.bitcast_convert_type(ratio, jnp.uint32))
+
+
+def _scale_ceiling(nearest, limit, target):
+    """Step up by unsigned magnitude, preserving subnormal targets and saturating at 448."""
     word = jnp.uint32
-    ratio_word = jax.lax.bitcast_convert_type(ratio, word)
-    below = jax.lax.bitcast_convert_type(scales_decoded(nearest), word) < ratio_word
-    rounded = jnp.where(below, jnp.minimum(nearest + word(1), word(E4M3.largest)), nearest)
-    return jnp.where(ratio_word > word(0x7F800000), word(E4M3.nan), rounded)
+    rounded = jnp.where(limit < target, jnp.minimum(nearest + word(1), word(E4M3.largest)), nearest)
+    return jnp.where(target > word(0x7F800000), word(E4M3.nan), rounded)

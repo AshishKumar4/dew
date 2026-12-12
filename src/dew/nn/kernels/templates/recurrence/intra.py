@@ -115,6 +115,18 @@ def _later(call: Call) -> int:
     return call.chunk // algebra.SUB - 1
 
 
+def pair_views(call: Call, row, h, k_ref, prefix_refs, *, q_ref=None, reads_ref=None) -> dict:
+    """A key-pairs program's streams' views at chunk `row` and value head `h` (`stream_views`; `_intra`'s,
+    `own_pairs`' forward and backward, `key_backward`'s): its keys and the prefix's limbs (`_prefix`), and
+    its queries and its reads (where the call erases along them) where given, a key block a step."""
+    keyed = h // call.group * call.width
+    views = (("keys", k_ref), ("queries", q_ref), ("reads", reads_ref))
+    return stream_views(lambda i: (0, i),
+                        **{name: call.given.views(ref, row, call.chunk, keyed, call.width)
+                           for name, ref in views if ref is not None},
+                        **limb_views(call, prefix_refs, row, call.chunk, h * call.width, call.width))
+
+
 def _named(launch: str, products: tuple[str, ...]) -> str:
     """The name of `launch`'s walk of `products`: its own where it walks every output (the scores and the
     system), else `<launch>_<output>`, so a walk of one output is a kernel of its own name beside the walk of
@@ -371,13 +383,8 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
         own_refs, sums = rest[:len(own)], rest[len(own):]
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
-        keyed = h // call.group * width
-        views = stream_views(lambda i: (0, i), keys=call.given.views(k_ref, row, chunk, keyed, width),
-                             **limb_views(call, prefix_refs, row, chunk, h * width, width),
-                             **({"queries": call.given.views(q_ref, row, chunk, keyed, width)} if scored
-                                else {}),
-                             **({"reads": call.given.views(reads_ref, row, chunk, keyed, width)} if reading
-                                else {}))
+        views = pair_views(call, row, h, k_ref, prefix_refs, q_ref=q_ref if scored else None,
+                           reads_ref=reads_ref)
         lefts, raised, separated = staging
 
         def step(index, slots, carry, accumulators):

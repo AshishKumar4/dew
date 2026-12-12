@@ -76,56 +76,22 @@ def portable(query, key, value, g, beta, state=None, starts=None, chunk: int = C
                         delta=True, dtype=work)
 
 
-def _torch_rule(rule, query, key, value, g, beta, state):
-    """transformers' `rule` from `state` (a zero one where None), normalising the queries and keys in the
-    rule as Qwen3_5GatedDeltaNet calls it: its output and final state, at the operands' width."""
-    import torch
-
-    return rule(*(torch.as_tensor(np.asarray(x)) for x in (query, key, value, g, beta)),
-                initial_state=None if state is None else torch.as_tensor(np.asarray(state)),
-                output_final_state=True, use_qk_l2norm_in_kernel=True)
-
-
 def torch_chunked(query, key, value, g, beta, state=None):
-    """`torch_chunk_gated_delta_rule` (`_torch_rule`)."""
+    """The transformers chunk rule, with the layer's query and key normalization."""
+    import torch
     from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
 
-    return _torch_rule(torch_chunk_gated_delta_rule, query, key, value, g, beta, state)
+    return torch_chunk_gated_delta_rule(
+        *(torch.as_tensor(np.asarray(x)) for x in (query, key, value, g, beta)),
+        initial_state=None if state is None else torch.as_tensor(np.asarray(state)),
+        output_final_state=True, use_qk_l2norm_in_kernel=True)
 
 
-def torch_recurrent(query, key, value, g, beta, state=None):
-    """`torch_recurrent_gated_delta_rule` (`_torch_rule`)."""
-    from transformers.models.qwen3_5.modeling_qwen3_5 import torch_recurrent_gated_delta_rule
-
-    return _torch_rule(torch_recurrent_gated_delta_rule, query, key, value, g, beta, state)
-
-
-def normalised_chunked(query, key, value, g, beta, state=None):
-    """The public chunked rule (`chunk_gated_delta_rule`, which picks its implementation and its chunk) of
-    the queries and keys normalised before it, as the layer hands them over, at fp32 products (the
-    reference's)."""
-    with jax.default_matmul_precision("highest"):
-        return chunk_gated_delta_rule(l2norm(query), l2norm(key), value, g, beta, state)
-
-
-def normalised_portable(query, key, value, g, beta, state=None):
-    """The portable rule (`portable`) of the queries and keys normalised before it, as the layer hands them
-    over, at fp32 products (the reference's)."""
-    with jax.default_matmul_precision("highest"):
-        return portable(l2norm(query), l2norm(key), value, g, beta, state)
-
-
-def normalised_recurrent(query, key, value, g, beta, state=None):
-    """The recurrent rule (`recurrent_gated_delta_rule`, a token at a time) of the queries and keys normalised
-    before it, at fp32 products (the reference's)."""
-    with jax.default_matmul_precision("highest"):
-        return recurrent_gated_delta_rule(l2norm(query), l2norm(key), value, g, beta, state)
-
-
-FORMS = {"chunked": (normalised_chunked, torch_chunked), "portable": (normalised_portable, torch_chunked),
-         "recurrent": (normalised_recurrent, torch_recurrent)}
-"""Each of Dew's forms of the rule and the transformers form it ports: the public chunked rule, the portable
-math it runs where no kernel takes it (at the upstream's chunk of 64), and the recurrent rule."""
+def normalized(rule):
+    def run(query, key, value, g, beta, state=None):
+        with jax.default_matmul_precision("highest"):
+            return rule(l2norm(query), l2norm(key), value, g, beta, state)
+    return run
 
 
 PACKED_RULE_SEEDS = {(1, False): 8, (1, True): 8, (8, False): 8, (8, True): 8}
@@ -336,7 +302,7 @@ def test_the_chunked_rule_holds_with_aligned_keys(form):
     from interop_support import torch_arms
 
     reference_arm, truth = torch_arms(torch_chunked, torch_chunked)
-    dew, _ = FORMS[form]
+    dew = normalized({"chunked": chunk_gated_delta_rule, "portable": portable}[form])
     assert_as_exact(dew, reference_arm, aligned_draw, f"the {form} rule at aligned keys",
                     seeds=ALIGNED_SEEDS[form], truth_fn=truth)
 

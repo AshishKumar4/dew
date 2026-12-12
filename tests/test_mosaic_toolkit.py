@@ -1,7 +1,5 @@
-"""The Mosaic toolkit (dew.nn.kernels.templates.mosaic) under Mosaic GPU's interpreter: a ring streaming one
-operand across persistent tiles of their own trip counts, one consumer or two sharing its slots. The
-interpreter is coverage, not proof (it treats wgmma_wait as a no-op); each kernel also lowers for an H100
-here, and runs on one in the GPU gate."""
+"""`dew.nn.kernels.templates.mosaic`'s rings, walks, issuers and stores under Mosaic GPU's interpreter, which
+is coverage, not proof (its waits are no-ops); each kernel also lowers here and runs in the GPU gate."""
 
 import dataclasses
 import functools
@@ -121,9 +119,8 @@ def _stream():
 @INTERPRETS
 @pytest.mark.parametrize("consumers", [1, 2])
 def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
-    """A ring's counter runs across persistent tiles of one, two and three steps over two slots: each
-    tile sums exactly its own steps' blocks, one consumer or two sharing each slot and meeting at each
-    step."""
+    """A ring's counter across persistent tiles of one, two and three steps over two slots, one consumer
+    or two sharing each slot: each tile sums exactly its own steps' blocks."""
     x = _stream()
     summed = _ring_sums(x, interpret=INTERPRETED, consumers=consumers)
     np.testing.assert_array_equal(np.asarray(summed), _expected(x))
@@ -131,9 +128,8 @@ def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
 
 @pytest.mark.parametrize("consumers", [1, 2])
 def test_the_ring_lowers_for_an_h100(consumers):
-    """The ring's kernel lowers for an H100 on any host, as the GPU gate runs it; so does a clustered grid's
-    coordinate read afresh at each use (`block_reads.fresh_index`), a move of side effects each, of the
-    block's coordinate Mosaic GPU maps its axis to, divided by its cluster's extent there."""
+    """The ring lowers for an H100 on any host; so does a clustered grid's coordinate read afresh at each
+    use (`block_reads.fresh_index`), divided by its cluster's extent."""
     def fresh(o_ref):
         with launches.tracing_body(interpret=False):
             read = functools.partial(block_reads.fresh_index, grid_names=("a", "b", "c"), cluster=(2,))
@@ -156,11 +152,9 @@ def test_the_ring_lowers_for_an_h100(consumers):
 
 @pytest.mark.parametrize("bundle", ["wgmma", "tcgen05", "tcgen05.pair"])
 def test_an_operands_parts_stream_as_their_family_copies_a_block(bundle):
-    """An fp32 operand's two bf16 parts (`rings.Parted`) stream as one tile of them stacked, a copy a part,
-    where the family copies a step's block in pieces (an H100's TMA rings, a B200's one CTA), and a stream a
-    part on a tcgen05 pair, whose CTAs each copy their half of a block whole: the family's rings allocate
-    them either way, their blocks, copies and swizzles under one set of names (a pair handed its parts
-    stacked refused them: its streams take no copies in pieces)."""
+    """An fp32 operand's two bf16 parts (`rings.Parted`) stream as one stacked tile, a copy a part, where
+    the family copies a block in pieces (H100 TMA, a B200's one CTA), and a stream a part on a tcgen05 pair,
+    whose CTAs copy their halves whole (a pair handed its parts stacked refused them)."""
     from dew.nn.kernels.templates import mosaic_sm90, mosaic_sm100
 
     family = {"wgmma": mosaic_sm90.WGMMA, "tcgen05": mosaic_sm100.RINGS,
@@ -188,10 +182,9 @@ TURNED = {"no active tile": (0, 0, 0), "an odd count": (1, 2, 3), "an inactive t
 
 
 def _turned_tiles(steps: tuple[int, ...], *, interpret):
-    """Two consumers taking persistent tiles in turn (`persistent.consumed`'s `turns`, `mosaic.Turns`, named
-    on a GPU), a tile of `steps[t]` steps active where it takes any: each active tile's taker stores its row,
-    `t + 1` plus a thousand times its own index; then both meet at a second barrier of their own (named on a
-    GPU, the kernel's two named-barrier users) and consumer 0 writes the last row, 7."""
+    """Two consumers taking persistent tiles in turn (`mosaic.Turns`), a tile active where `steps[t]` is
+    nonzero: its taker stores `t + 1` plus a thousand times its own index; then both meet at a second
+    barrier of their own, the kernel's two named-barrier users, and consumer 0 writes the last row."""
     from dew.nn.kernels.templates import mosaic_sm90, persistent
 
     family, tiles = mosaic_sm90.WGMMA, len(steps)
@@ -268,10 +261,8 @@ def _turned_rows(steps: tuple[int, ...], got) -> np.ndarray:
 @INTERPRETS
 @pytest.mark.parametrize("case", sorted(TURNED))
 def test_two_consumers_take_their_tiles_in_turn_whatever_tiles_are_active(case):
-    """Ping-pong's turns (`mosaic.Turns` in `persistent.consumed`) over no active tile, an odd count and an
-    inactive tile between active ones: each active tile its turn's consumer's, alternating over the active
-    tiles alone, every barrier's phases whole at the end (no hang), and a second barrier of the consumers'
-    own met past them."""
+    """Ping-pong's turns alternate over the active tiles alone, every barrier's phases whole at the end (no
+    hang), and a second barrier of the consumers' own is met past them."""
     steps = TURNED[case]
     got = _turned_tiles(steps, interpret=INTERPRETED)
     np.testing.assert_array_equal(_turned_rows(steps, got), _turned_rows(steps, _turned_expected(steps)))
@@ -290,9 +281,8 @@ EXCHANGED_STEPS = 5
 
 
 def _exchanged_steps(*, interpret):
-    """Two consumers exchanging a block a step at a time at its named barriers (`mosaic.Exchange`:
-    FlashAttention 3's P and dS between its MMA warpgroups): each step each claims the block, stages its
-    share, `step * 10 + consumer + 1`, publishes it and reads the whole; each stores the sum of its reads."""
+    """Two consumers exchanging a block a step at a time at named barriers (`mosaic.Exchange`: FlashAttention
+    3's P and dS), each staging its share `step * 10 + consumer + 1` and storing the sum of its reads."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     def body(out_gmem, staged, read, block, smem):
@@ -350,11 +340,9 @@ def _multiplying(family, lhs: str, rhs: str, interpret):
 @pytest.mark.parametrize("unrolled", [False, True])
 @pytest.mark.parametrize("stages", [2, 3, 4, 5])
 def test_a_walk_takes_each_step_of_its_range_once_in_order_at_its_turn(stages, unrolled):
-    """`rings.stepping`'s loops, run in turn as a walk's are, take steps `lo` to `hi` once each and in order,
-    each at its counter's slot and rotation, for every start, length and ring origin over three rotations:
-    rolled, a step a trip; unrolled, the steps taken one a trip are the fewer than `stages` before the whole
-    rotations and the fewer after them, and a rotation's steps know the steps before them in it are the
-    range's. Its eager steps the host CPU's (a tier's prepare computes on no device)."""
+    """`rings.stepping`'s loops take steps `lo` to `hi` once each, in order, at their counter's slot and
+    rotation, for every start, length and ring origin: rolled a step a trip; unrolled, the partial
+    rotations' steps a trip, a whole rotation knowing its steps are the range's. On the host's CPU."""
     taken = []
 
     def turned(index, turn, *state, before=0):
@@ -384,9 +372,8 @@ def test_a_walk_takes_each_step_of_its_range_once_in_order_at_its_turn(stages, u
 
 
 def test_a_pairs_step_is_the_pairs_block_its_ctas_split():
-    """A pair's step (`rings.Paired` indices) is the pair's block, the slot's twice along the axis its CTAs
-    split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block.
-    Its ref the host CPU's (a tier's prepare computes on no device)."""
+    """A pair's step (`rings.Paired`) is the pair's block, the slot's twice along its CTAs' split, where a
+    plain step is the slot's block. On the host's CPU."""
     with on_the_host():
         ref = jax.new_ref(jnp.arange(256 * 512, dtype=jnp.float32).reshape(256, 512))
         block = (64, 128)
@@ -407,88 +394,58 @@ class _Call:
     interpret: bool = True
 
 
-def _issued_sums(a, b, c, d, exponent, *, retired: bool):
-    """`restored(a @ b, exponent) + c @ d` through one prepared-operand issuer (`operands.Issuer.summed`) on
-    warpgroup MMA, interpreted: `a` a scaled register operand (`product.Scaled`), its product in an
-    accumulator of its own and restored by `2**exponent`, `c` a plain register operand, each staged into its
-    product's buffer, `b` and `d` shared tiles (`operands.Parts`); `retired`, each product done before the
-    next is formed."""
-    from dew.nn.kernels.templates import mosaic_sm90, operands, product
+def _check_sums(seed: int, *, retired: bool, carried: bool):
+    """Issue two products through one staging slot. The first is either scaled or supplied
+    in registers to a carried sum. The second always reads the slot."""
+    from dew.nn.kernels.templates import mosaic_sm90, operands
 
-    family = mosaic_sm90.FED  # one warpgroup, no producer
-    tile = ((ISSUED, ISSUED), jnp.bfloat16)
-    call = _Call(family)
+    family = mosaic_sm90.FED
+    shape = (ISSUED, ISSUED)
+    tile = plgpu.SMEM(shape, jnp.bfloat16)
 
-    def body(a_gmem, b_gmem, c_gmem, d_gmem, exponent_gmem, out_gmem):
-        def scoped(staged, b_smem, d_smem):
-            b_smem[...], d_smem[...] = b_gmem[...], d_gmem[...]
-            issuer = operands.Issuer(call, {"scaled": (staged,), "plain": (staged,)},
-                                     restored=lambda value, k: value * jnp.exp2(k.astype(jnp.float32)))
-            products = iter([("scaled", product.Scaled(a_gmem[...], exponent_gmem[0]),
-                              operands.Parts((b_smem,), jnp.bfloat16)),
-                             ("plain", c_gmem[...], operands.Parts((d_smem,), jnp.bfloat16))])
-            out_gmem[...] = issuer.summed(products, retired=retired)
+    def body(a, b, c, d, *tail):
+        def scoped(staged, right, last):
+            right[...], last[...] = b[...], d[...]
+            plain = "plain", c[...], operands.Parts((last,), jnp.bfloat16)
+            first = operands.Parts((right,), jnp.bfloat16)
+            if carried:
+                issuer = operands.Issuer(_Call(family), {"registered": 1, "plain": (staged,)})
+                terms = (("registered", a[...], first), plain)
+                total = issuer.summed(terms, retired=retired, into=family.zeros(shape))
+            else:
+                issuer = operands.Issuer(_Call(family), {"scaled": (staged,), "plain": (staged,)},
+                                         restored=lambda value, k: value * jnp.exp2(k.astype(jnp.float32)))
+                scaled = product.Scaled(a[...], tail[0][0])
+                total = issuer.summed(iter((("scaled", scaled, first), plain)), retired=retired)
+            tail[-1][...] = total
 
-        swizzling.run_scoped(scoped, *(plgpu.SMEM(*tile) for _ in range(3)), collective_axes="wg")
+        swizzling.run_scoped(scoped, tile, tile, tile, collective_axes="wg")
 
-    out = jax.ShapeDtypeStruct((ISSUED, ISSUED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=True, name="issued")(a, b, c, d, exponent)
+    keys = jax.random.split(jax.random.key(seed), 4)
+    values = tuple(jax.random.randint(key, shape, -4, 4).astype(jnp.bfloat16) for key in keys)
+    exponent = () if carried else (jnp.array([3], jnp.int32),)
+    run = family.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(1,),
+                        grid_names=("programs",), consumers=1, interpret=True,
+                        name="carried" if carried else "issued")
+    a, b, c, d = (np.asarray(x, np.float32) for x in values)
+    np.testing.assert_array_equal(np.asarray(run(*values, *exponent)), (1 if carried else 8) * a @ b + c @ d)
 
 
 @INTERPRETS
 @pytest.mark.parametrize("retired", [False, True])
 def test_a_scaled_operands_product_is_summed_apart_and_restored(retired):
-    """Interpreted: a scaled operand's product restored by its power of two and a plain one's, summed by one
-    issuer, the plain product staged into the same buffer the scaled one's operand used: exactly
-    `2**k a @ b + c @ d`, products retired one at a time or not."""
-    keys = jax.random.split(jax.random.key(2), 4)
-    a, b, c, d = (jax.random.randint(key, (ISSUED, ISSUED), -4, 4).astype(jnp.bfloat16) for key in keys)
-    exponent = jnp.array([3], jnp.int32)
-    summed = _issued_sums(a, b, c, d, exponent, retired=retired)
-    f32 = [np.asarray(x, np.float32) for x in (a, b, c, d)]
-    np.testing.assert_array_equal(np.asarray(summed), 8 * f32[0] @ f32[1] + f32[2] @ f32[3])
-
-
-def _carried_sums(a, b, c, d):
-    """`a @ b + c @ d` issued in place into one accumulator a walk carries (`Issuer.summed`'s `into`),
-    interpreted: `a` a register left operand its product takes in registers (its buffers a count, wgmma's
-    register form), `c` staged into a shared buffer, `b` and `d` shared tiles, both products retired."""
-    from dew.nn.kernels.templates import mosaic_sm90, operands
-
-    family = mosaic_sm90.FED  # one warpgroup, no producer
-    call = _Call(family)
-
-    def body(a_gmem, b_gmem, c_gmem, d_gmem, out_gmem):
-        def scoped(staged, b_smem, d_smem):
-            b_smem[...], d_smem[...] = b_gmem[...], d_gmem[...]
-            issuer = operands.Issuer(call, {"registered": 1, "plain": (staged,)})
-            products = (("registered", a_gmem[...], operands.Parts((b_smem,), jnp.bfloat16)),
-                        ("plain", c_gmem[...], operands.Parts((d_smem,), jnp.bfloat16)))
-            out_gmem[...] = issuer.summed(products, retired=True, into=family.zeros((ISSUED, ISSUED)))
-
-        swizzling.run_scoped(scoped, *(plgpu.SMEM((ISSUED, ISSUED), jnp.bfloat16) for _ in range(3)),
-                             collective_axes="wg")
-
-    out = jax.ShapeDtypeStruct((ISSUED, ISSUED), jnp.float32)
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=True, name="carried")(a, b, c, d)
+    _check_sums(2, retired=retired, carried=False)
 
 
 @INTERPRETS
 def test_products_issue_in_place_into_a_carried_accumulator():
-    """Interpreted: a register-operand product and a staged one, issued into one carried accumulator in
-    place: exactly `a @ b + c @ d`."""
-    keys = jax.random.split(jax.random.key(3), 4)
-    a, b, c, d = (jax.random.randint(key, (ISSUED, ISSUED), -4, 4).astype(jnp.bfloat16) for key in keys)
-    f32 = [np.asarray(x, np.float32) for x in (a, b, c, d)]
-    np.testing.assert_array_equal(np.asarray(_carried_sums(a, b, c, d)), f32[0] @ f32[1] + f32[2] @ f32[3])
+    _check_sums(3, retired=True, carried=True)
 
 
 def _merged(partials, combine, *, exchanged: bool = False):
-    """Each of `partials`' leading slices a program's partial of one tile, merged across the programs by
-    `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them; where
-    `exchanged`, moved in bulk through shared buffers by TMA (`stores.PartialBuffers`)."""
+    """`partials`' leading slices, a program's partial each of one tile, merged by `combine`
+    (`Family.fixed_up`) in the tile's first program, walked last; `exchanged`, through shared buffers by
+    TMA (`stores.PartialBuffers`)."""
     from dew.nn.kernels.templates import mosaic_sm90, stores, swizzling
 
     family = mosaic_sm90.FED  # one warpgroup, no producer
@@ -523,10 +480,8 @@ def _merged(partials, combine, *, exchanged: bool = False):
 @pytest.mark.parametrize("slices", [2, 3, 5, 9])
 @pytest.mark.parametrize("block", [(16, 8), (64, 32), (128, 64)])
 def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block, slices):
-    """Interpreted: the programs' partials of one tile merged across the programs (`Family.fixed_up`) by
-    a merge that neither commutes nor associates, `3 * running + partial`: exactly its fold over the programs
-    in order, at tiles whose merger reads one partial at a time or several, and at counts of partials those
-    reads do not divide."""
+    """Partials merged by `3 * running + partial`, which neither commutes nor associates: exactly its fold
+    over the programs in order, a partial a read or several, at counts the reads do not divide."""
     def combine(running, partial):
         return 3 * running + partial
 
@@ -536,11 +491,9 @@ def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block
 
 
 def test_a_launch_adding_into_two_refs_of_one_shape_is_refused_at_its_trace():
-    """Two zeroed refs of one shape and dtype a launch adds into in place are one value to XLA, which a
-    dynamic-slice fusion wrapping the launch passes once for both (row 3180): `mosaic.checked` refuses the
-    launch where it traces them, and takes them stacked into one ref (`stacked.zeros`), each member its own
-    place: a launch writing a value of its own into each view (`stacked.views`) reads each back apart
-    (`stacked.read`), in its shapes' order."""
+    """Two zeroed refs of one shape and dtype are one value to XLA, which a dynamic-slice fusion passes once
+    for both (row 3180): `mosaic.checked` refuses them, and takes them stacked (`stacked.zeros`), each
+    view read back apart (`stacked.read`)."""
     shapes = [(2, 3), (4,), (2, 3)]
 
     def written(*refs):
@@ -577,15 +530,11 @@ def _padded(rows: int, family) -> int:
 def _persisted_products(x, w, *, family, interpret, rows: int | None = None, resident: int = 1,
                         staging: tuple[int, int] | None = None, consumers: int = 1,
                         segments: Callable = lambda step, wg: step):
-    """`x @ w` a tile at a time through `family`'s persistent walk (`Family.persist`): each tile the
-    family's least rows covering `rows` (its own least where None; `_padded`), of which it stores `rows`,
-    tile `t` the tiles' rows `t` on, each step `PERSISTED_DEPTH` of the contraction, the middle tile
-    multiplying nothing (zeros); each tile issued (`issue`'s walk) and finished (`Issuer.chunks`, each
-    chunk stored at its columns), on the family's roles, launched for `resident` programs a multiprocessor,
-    its output staged in `staging`'s chunk columns and buffers (`stores.output_staging`'s by default).
-    Two `consumers` each walk every tile, and the first alone stores it, as a balanced tail's last program
-    to arrive does. Consumer `wg` walks each tile's `segments(step, wg)` (`PersistentWalk`'s step or
-    segments; its one step by default)."""
+    """`x @ w` a tile at a time through `family`'s persistent walk (`Family.persist`), each tile the
+    family's least rows covering `rows`, storing `rows`, the middle tile multiplying nothing; launched for
+    `resident` programs a multiprocessor, its output staged per `staging`. Two `consumers` each walk every
+    tile and the first stores it, as a balanced tail's last arrival does; consumer `wg` walks
+    `segments(step, wg)`."""
     stored = family.rows if rows is None else rows
     rows, columns = _padded(stored, family), w.shape[1]
     family = family.specialized(rows, columns)
@@ -644,11 +593,38 @@ def _persisted_expected(x, w, rows: int) -> np.ndarray:
     return expected
 
 
+@COMPILES_ON_CPU
+def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
+    """Ask a Hopper planner for an Ampere plan and conversely. Vary residency to a boundary
+    at which increasing the ring depth displaces a program."""
+    for chip, ambient in (("sm90", "sm80"), ("sm80", "sm90")):
+        target = generation.gpu_target(chip)
+        family = bundles.of(chip, jnp.bfloat16)
+        assert family is not None
+        one = 32 * 1024
+
+        def operand(depth):
+            return resources.Scope(program=(plgpu.SMEM((depth, 128, 128), jnp.bfloat16),))
+
+        launch = resources.Launch(operand, consumers=1, registers=96, floor=1, most=8)
+        # 164 KiB on Ampere fit four copies of a 32 KiB tile with a 1 KiB reserve each.
+        # Hopper's producer can overlap seven such stages in a single 228 KiB SM.
+        expected = (resources.LaunchPlan(7, 1, 7 * one) if chip == "sm90" else
+                    resources.LaunchPlan(1, 4, one),)
+        with generation.assumed(chip):
+            assert resources.plan([launch], family, target) == expected
+            over = target.multiprocessor.resident_blocks + 1
+            assert resources.plan([launch], family, target, programs=over) is None
+        with generation.assumed(ambient):
+            assert resources.placed(lambda _, item=launch: (item,), (family,), target) == (family, expected)
+            assert resources.plan([launch], family, target) == expected
+            assert generation.device_generation() == ambient
+
+
 def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
-    """A kernel whose output its operands' axes state (`outputs.output`: `x`'s rows by `w`'s columns),
-    lowered for a B200 on any host: its shape is theirs, and its call states the dimensions each output
-    descends from (`outputs.OUTPUT_DIMS`, its operands by their place), which a compile's live buffers read;
-    the TPU core's, interpreted, takes the same statement as its shape."""
+    """An output its operands' axes state (`outputs.output`) takes their shape, and its call states the
+    dimensions each descends from (`outputs.OUTPUT_DIMS`), which a compile's live buffers read; lowered for
+    a B200 and, the TPU core's, interpreted."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     family = mosaic_sm100.RINGS
@@ -662,12 +638,9 @@ def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call():
 @INTERPRETS
 @pytest.mark.parametrize("staging", [None, (32, 1), (16, 2)], ids=["default", "one buffer", "narrower"])
 def test_tcgen05_tiles_walk_into_tensor_memory_and_their_epilogue_reads_it_out_in_chunks(staging):
-    """Interpreted: a persistent walk on tcgen05's bundle (`mosaic_sm100.RINGS`), its product warp issuing
-    each tile's steps into one of two accumulator turns in tensor memory and the epilogue reading each
-    tile's out in chunks, over three tiles (the turns wrap) with the middle one multiplying nothing, as a
-    Blackwell's tensor memory holds them, its output staged in the default chunks, one buffer of them, or
-    narrower chunks double-buffered (`Family.persist`'s `staging`, row 5634: a block a ring stage short):
-    each tile's rows exactly its product, the middle's zeros."""
+    """tcgen05's persistent walk issuing into two accumulator turns of tensor memory, its epilogue reading
+    each tile out in chunks: the default staging, one buffer, or narrower chunks double-buffered (row
+    5634: a block a ring stage short). Each tile's rows exactly its product."""
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.RINGS
     x, w = _persisted_operands(family.rows)
@@ -679,11 +652,9 @@ def test_tcgen05_tiles_walk_into_tensor_memory_and_their_epilogue_reads_it_out_i
 @pytest.mark.parametrize("rows", [4, 8, 16, 24, 32])
 @pytest.mark.parametrize("generation_name", gate_generations())
 def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, rows):
-    """A launch of a decode step's few rows lowers on each bundle its device composes for them
-    (`bundles.layouts`' `rows`: mma.sync's on cp.async on an A100; on an H100 wgmma's two layouts and
-    mma.sync's on TMA rings; on a B200, for a launch stating no accumulators, and on an RTX PRO 6000,
-    mma.sync's on TMA rings, so neither leaves Mosaic, row 4727), its tile padded to the bundle's least rows
-    and storing only its own."""
+    """A decode step's few rows lower on each bundle `bundles.layouts` composes for them (mma.sync on TMA
+    rings for a B200 stating no accumulators and an RTX PRO 6000, so neither leaves Mosaic, row 4727),
+    the tile padded to the bundle's least rows and storing only its own."""
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(64))
     with generation.assumed(generation_name):
         families = bundles.layouts(generation_name, jnp.bfloat16, rows=rows)
@@ -694,10 +665,9 @@ def test_a_few_rows_lower_on_every_bundle_their_device_issues(generation_name, r
 
 
 def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
-    """The persistent walk on tcgen05's bundle lowers for a B200 on any host, as the GPU gate runs it. Tensor
-    memory counts as Pallas allocates it (`resources.tensor_memory_columns`): a union of refs its widest
-    group, beside each ref it does not alias, its tree's leaf (JAX 0.12.2.post17 flattens no union, whose
-    count read it as a ref, and every tcgen05 rows config refused its derivation)."""
+    """tcgen05's persistent walk lowers for a B200. Tensor memory counts as Pallas allocates it: a union
+    its widest group beside each ref it does not alias (post17 flattens no union, and every tcgen05 rows
+    config was refused)."""
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.RINGS
     x, w = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _persisted_operands(family.rows))
@@ -708,14 +678,10 @@ def test_the_tcgen05_persistent_walk_lowers_for_a_b200():
 
 
 def _relayed_products(q, k, v, *, interpret, weighed=lambda scores, side: scores * 2, side=None):
-    """FlashAttention 4's relay on tcgen05's bundle: `S = q k` into tensor memory by the product warp, read
-    out by a role of the table in tensor memory's own layout (`Tcgen05Issuer.read`), its weights
-    `weighed(S, side)` (doubled by default; `side`, where given, a vector over its columns the role loads in
-    the layout that takes each column's from its rows, `native_column`) narrowed and written back as `P`
-    (`write`), and `O = P v` with `P` the left operand from tensor memory (the TS product); `O` read out
-    and stored by the same role. Its roles wait on signals the products' commit and the role's publication
-    arrive at (`signals`). A keys-first backward's relay is the same, its `q` the keys and its `k` the
-    queries' transpose (row 4839)."""
+    """FlashAttention 4's relay on tcgen05: `S = q k` into tensor memory, read out by a role in tensor
+    memory's layout (`Tcgen05Issuer.read`), `weighed(S, side)` (`side` a column vector,
+    `native_column`) written back narrowed as `P`, and `O = P v` from tensor memory (the TS product), its
+    roles waiting on `signals`. A keys-first backward's relay is the same over `k` and `qᵀ` (row 4839)."""
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.RINGS
     rows = q.shape[0]
@@ -795,9 +761,7 @@ def _relayed_operands():
 
 @INTERPRETS
 def test_a_role_relays_scores_through_tensor_memory_into_a_product_that_reads_them_there():
-    """Interpreted: scores issued into tensor memory, read out by a role, doubled and written back narrowed,
-    and the next product reading them from tensor memory as its left operand (tcgen05's TS form, P·V):
-    exactly `2 (q k) v`."""
+    """Scores relayed through tensor memory into tcgen05's TS product: exactly `2 (q k) v`."""
     q, k, v = _relayed_operands()
     got = np.asarray(_relayed_products(q, k, v, interpret=INTERPRETED))
     weights = 2 * (np.asarray(q, np.float32) @ np.asarray(k, np.float32))
@@ -806,9 +770,8 @@ def test_a_role_relays_scores_through_tensor_memory_into_a_product_that_reads_th
 
 
 def _keys_first_products(k, q_t, statistic, do, *, interpret):
-    """A tcgen05 attention backward's keys-first relay (row 4839): `Sᵀ = k qᵀ` into tensor memory with keys as
-    its rows, each query's `statistic` taken from its column (`_relayed_products`' `side`), and
-    `dV = Pᵀ dO` with `Pᵀ` the left operand from tensor memory."""
+    """A keys-first backward relay (row 4839): `Sᵀ = k qᵀ` into tensor memory, each query's `statistic`
+    from its column, and `dV = Pᵀ dO` with `Pᵀ` read from tensor memory."""
     return _relayed_products(k, q_t, do, interpret=interpret, side=statistic,
                              weighed=lambda scores, taken: scores - taken[None, :])
 
@@ -823,9 +786,8 @@ def _keys_first_operands():
 
 @INTERPRETS
 def test_a_keys_first_role_takes_each_querys_statistic_from_its_column_into_a_product_from_tensor_memory():
-    """Interpreted: transposed scores issued into tensor memory with keys as rows, read out by a role in
-    tensor memory's own layout, each query's statistic taken from its column (`native_column`), written back
-    narrowed and read as the left operand of `dV = Pᵀ dO` from tensor memory: exactly `(k qᵀ - l) dO`."""
+    """The keys-first relay with each query's statistic from its column (`native_column`): exactly
+    `(k qᵀ - l) dO`."""
     k, q_t, statistic, do = _keys_first_operands()
     got = np.asarray(_keys_first_products(k, q_t, statistic, do, interpret=INTERPRETED))
     weights = np.asarray(k, np.float32) @ np.asarray(q_t, np.float32) - np.asarray(statistic)[None, :]
@@ -843,10 +805,8 @@ def test_the_relays_through_tensor_memory_lower_for_a_b200(relay):
 
 
 def test_a_tpu_core_walks_the_persistent_tiles_interpreted():
-    """Interpreted on any host: the persistent walk on a TPU core's bundle (`mosaic_tpu.MXU`), each step's
-    blocks DMA'd into its VMEM ring a step ahead and multiplied by the MXU, each tile's rows stored from
-    VMEM, over three tiles with the middle one multiplying nothing: each tile's rows exactly its product,
-    the middle's zeros. On the host's CPU (`on_the_host`)."""
+    """The persistent walk on a TPU core (`mosaic_tpu.MXU`), each step's blocks DMA'd a step ahead into
+    VMEM: each tile's rows exactly its product. On the host's CPU."""
     from dew.nn.kernels.templates import mosaic_tpu
     family = mosaic_tpu.MXU
     x, w = _persisted_operands(family.rows)
@@ -867,11 +827,9 @@ def test_the_tpu_persistent_walk_lowers_for_a_v5e():
 
 @COMPILES_ON_CPU
 def test_a_consumer_launched_at_each_residency_its_family_admits_raises_to_the_gates_cap_spill_free():
-    """A persistent warpgroup-MMA walk, one consumer beside its producer, launched at each residency its
-    family admits a multiprocessor on an H100 (`RegisterModel.most`) and compiled as the GPU gate compiles
-    it: the registers its consumer raises to in its PTX (`setmaxnreg.inc`) are the gate's cap for it at that
-    residency (`RegisterModel.cap`), the cap its record states its launch runs at, and its binary holds its
-    registers within them, spilling nothing."""
+    """At each residency its family admits on an H100 (`RegisterModel.most`), a persistent wgmma walk's
+    consumer raises (`setmaxnreg.inc`) to the gate's cap (`RegisterModel.cap`), the cap its record states,
+    and its binary holds within it, spilling nothing."""
     import kernel_compile
     from fla_gdn_support import KernelCase
 
@@ -895,10 +853,8 @@ RELAYED = 64
 
 
 def _chained(a, b, c, *, m_warps: int, interpret: bool):
-    """`(a @ b) @ c` by mma.sync on `m_warps` warps along the rows (`MmaIssuer.specialized`'s split), each
-    product's left operand a register value (`a` read from a plain tile, then the first product's
-    accumulator) relayed through a tile the consumer binds where the warps split its columns (`relaying`),
-    stored through registers."""
+    """`(a @ b) @ c` by mma.sync on `m_warps` warps along the rows, each left operand a register value (the
+    first an accumulator) relayed through a tile the consumer binds where the warps split its columns."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=m_warps)
     rows = a.shape[0]
 
@@ -935,10 +891,8 @@ one's, a walk's accumulator read in it, the walk's results, and a value added in
 
 
 def _negated(a, b, *, path: str, interpret: bool):
-    """`-(a @ b)` by warpgroup MMA (`mosaic_sm90.FED`, one warpgroup), the accumulator read along `path`
-    (`READS`) and negated before it is stored: a sign op on the accumulator's registers, which ptxas 12.9
-    folded through their value before the MMA where it was an integer op, storing -0.0 (row 4346; the fork's
-    float-sign-ops emits it as a float instruction)."""
+    """`-(a @ b)` by warpgroup MMA, the accumulator read along `path` (`READS`) and negated: ptxas 12.9 folded
+    an integer sign op through the MMA, storing -0.0 (row 4346; the fork emits it as a float instruction)."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     family = mosaic_sm90.FED
@@ -989,9 +943,7 @@ def _negated(a, b, *, path: str, interpret: bool):
 
 
 def every_warpgroup_read_lands_its_products_on_an_h100(path: str):
-    """On an H100: each read path of a warpgroup accumulator (`READS`) gives the products' value to a sign op
-    on its registers, `-(a @ b)` exactly over small integers, where ptxas dropped the MMA and stored -0.0
-    (row 4346); its program compiled in a tier's prepare (`ahead_arm`), its operands NumPy's."""
+    """`_negated` along each read path on an H100: exactly `-(a @ b)` over small integers (row 4346)."""
     rng = np.random.default_rng(7)
     a, b = (rng.integers(-2, 3, (LANDED, LANDED)).astype(jnp.bfloat16) for _ in range(2))
     expected = -(np.asarray(a, np.float32) @ np.asarray(b, np.float32))
@@ -1003,9 +955,8 @@ def every_warpgroup_read_lands_its_products_on_an_h100(path: str):
 @INTERPRETS
 @pytest.mark.parametrize("path", READS)
 def test_every_warpgroup_read_path_gives_the_products_value(path):
-    """Interpreted (Mosaic GPU's interpreter, its waits no-ops): each warpgroup accumulator read path
-    (`READS`) negates `a @ b` exactly; on an H100 the same kernel is the GPU flow's
-    (`every_warpgroup_read_lands_its_products_on_an_h100`)."""
+    """Each warpgroup accumulator read path negates `a @ b` exactly; on an H100,
+    `every_warpgroup_read_lands_its_products_on_an_h100`."""
     keys = jax.random.split(jax.random.key(7))
     a, b = (jax.random.randint(key, (LANDED, LANDED), -2, 3).astype(jnp.bfloat16) for key in keys)
     np.testing.assert_array_equal(np.asarray(_negated(a, b, path=path, interpret=True)),
@@ -1025,10 +976,9 @@ CHAINED = ((16, 1), (32, 2))
 
 @pytest.mark.parametrize(("rows", "m_warps"), CHAINED)
 def test_an_accumulator_feeds_the_next_product_on_any_warp_split(rows, m_warps):
-    """Register values read as mma.sync's left operands, an accumulator's among them, on warps that split
-    its columns (one or two along its rows): lowered for an A100 on a CPU (each warp's columns relayed
-    through the bound tile, where no register cast crosses warps); exact on a GPU
-    (`an_accumulator_feeds_the_next_product_on_a_gpu`, a cell of `test_gpu_gemm`'s toolkit flow)."""
+    """mma.sync's register left operands, an accumulator among them, on warps that split its columns, each
+    warp's columns relayed through the bound tile: lowered for an A100 here; exact on a GPU
+    (`an_accumulator_feeds_the_next_product_on_a_gpu`, in `test_gpu_gemm`'s toolkit flow)."""
     if here() != "cpu":
         pytest.skip(f"lowers for an A100 on a CPU, not on this {here()}")
     a, b, c = _chained_operands(rows)
@@ -1099,12 +1049,10 @@ BOUND_WARPS = (1, 2, 4)
 
 @pytest.mark.parametrize("m_warps", BOUND_WARPS)
 def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_warps):
-    """mma.sync's products by a family bounded at a tile's rows (`Issuer.bounded`: a ragged group's last tile)
-    issue for the 16-row blocks before the bound alone, a nonzero accumulator, each row its own, kept in the
-    rest: two run-time bounds in one trace (-1 keeping every row, 65 issuing all), and a constant one a family
-    carries into one jitted helper at each bound (rows 7091, 12108, 12109), interpreted and lowered for an
-    A100 on a CPU; exact on a GPU (`mma_sync_products_within_a_row_bound_on_a_gpu`, a cell of
-    `test_gpu_gemm`'s toolkit flow)."""
+    """mma.sync's products bounded at a tile's rows (`Issuer.bounded`: a ragged group's last tile) issue
+    the 16-row blocks before the bound alone, keeping a nonzero accumulator's rest: two run-time bounds in a
+    trace and a constant one a jitted helper carries (rows 7091, 12108, 12109); exact on a GPU in
+    `test_gpu_gemm`'s toolkit flow."""
     if here() != "cpu":
         pytest.skip(f"interpreted and lowered on a CPU, not on this {here()}")
     family, (a, b, c), expected = _bound_operands(m_warps)
@@ -1119,10 +1067,8 @@ def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_war
 
 
 def mma_sync_products_within_a_row_bound_on_a_gpu(m_warps):
-    """`test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it`'s products on a GPU: exact,
-    each bound's program compiled in a tier's prepare (`ahead_arm`). Every bound's arm called before any is
-    judged, so a GPU tier's prepare, whose arms give zeros, reaches each (row 10697: it stopped at the first
-    one's check)."""
+    """The bounded products exact on a GPU, every bound's arm called before any is judged so a prepare's
+    zeros reach each (row 10697)."""
     family, (a, b, c), expected = _bound_operands(m_warps)
     got = []
     for bounds, constant in _BOUND_CASES:
@@ -1188,10 +1134,9 @@ def _quantized(dtype, scaled: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]
 @pytest.mark.parametrize("dtype", QUANTIZED)
 @pytest.mark.parametrize("generation_name", gate_generations())
 def test_a_quantized_stage_converts_into_the_tile_its_products_read(generation_name, dtype, scaled):
-    """Int8 and e4m3 codes in shared memory converted into a bf16 tile, each row scaled in fp32: exactly
-    `codes * scale` interpreted on a CPU, and lowered and compiled for a GPU of the generation there. Its
-    native arm is a GPU's alone (`a_quantized_stage_converts_natively`, a cell of `test_gpu_gemm`'s toolkit
-    flow); a host no CPU runs none of it (row 9003)."""
+    """Int8 and e4m3 codes converted into a bf16 tile, each row scaled in fp32: exactly `codes * scale`
+    interpreted, and lowered and compiled for the generation here; natively in `test_gpu_gemm`'s toolkit
+    flow (row 9003)."""
     if here() != "cpu":
         pytest.skip(f"converts interpreted on a CPU, not on this {here()}")
     codes, scale, expected = _quantized(dtype, scaled)
@@ -1212,9 +1157,8 @@ def test_a_quantized_stage_converts_into_the_tile_its_products_read(generation_n
 
 
 def a_quantized_stage_converts_natively(generation_name, dtype, scaled):
-    """`test_a_quantized_stage_converts_into_the_tile_its_products_read`'s codes converted natively on a GPU
-    of the generation: exactly `codes * scale`, its program compiled in a tier's prepare (`ahead_arm`);
-    another GPU runs none of it, whose older generations' arms would share their labels with its own."""
+    """The quantized stage natively on a GPU of the generation, exactly `codes * scale`; another GPU runs
+    none of it, as older generations' arms would share its labels."""
     if here() != generation_name:
         pytest.skip(f"converts natively on a {generation_name} GPU, not on this {here()}")
     codes, scale, expected = _quantized(dtype, scaled)
@@ -1227,10 +1171,9 @@ CHUNK_DEPTH = 64
 
 
 def _chunks_products(x, w, *, interpret):
-    """`x @ w` on tcgen05's chunks (`mosaic_sm100.CHUNKS`) three ways, each from one walk step's slots: both
-    operands from shared memory (`product`); `x` from registers (`registers_product`: staged into the
-    issuer's tile, `product_scratch`'s lefts); and `x` from registers into a sum of ones the walk carries
-    in registers (`register_products`)."""
+    """`x @ w` on tcgen05's chunks from one walk step's slots: from shared memory (`product`), `x` from
+    registers staged into the issuer's tile (`registers_product`), and into a sum the walk carries in
+    registers (`register_products`)."""
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.CHUNKS
     rows, columns = family.rows, w.shape[1]
@@ -1263,10 +1206,8 @@ def _chunks_products(x, w, *, interpret):
 
 
 def _kept_sums(x, w, *, interpret):
-    """`3 + sum_j x_j @ w_j` and `5 + sum_j 2 x_j @ w_j` over a walk of `x`'s and `w`'s depth blocks on
-    tcgen05's chunks, two sums of one width each kept in its own accumulator of the issuer's tensor memory
-    across the walk (`product_scratch`'s `sums`, `accumulated`) from its initial value, each step's register
-    left operand's product added onto it in place."""
+    """`3 + sum_j x_j @ w_j` and `5 + sum_j 2 x_j @ w_j` over a walk on tcgen05's chunks, each sum kept in
+    its own accumulator of tensor memory (`accumulated`), each step's register product added in place."""
     from dew.nn.kernels.templates import mosaic_sm100
     family = mosaic_sm100.CHUNKS
     rows, columns = family.rows, w.shape[1]
@@ -1304,59 +1245,53 @@ def _kept_sums(x, w, *, interpret):
                          interpret=interpret, name="chunks_kept")(x, w)
 
 
-def _stepped_once(family, rings, step, outs, shape, interpret):
-    """A consumer's walk of `rings` for one `step` from a fresh accumulator of `shape` an output of `outs`,
-    each sum stored into its output."""
-    def walked(wg):
-        del wg
-        found, _ = family.walk(rings, ((step, 0, 1),), (family.zeros(shape),) * len(outs), (), interpret)
-        for out_gmem, value in zip(outs, found, strict=True):
-            out_gmem[...] = value
+def _together(x, w, *, interpret, parts, groups, issue, scratch=()):
+    """One step on tcgen05. Each group owns a sum, all groups share the commit and wait."""
+    from dew.nn.kernels.templates import mosaic_sm100
 
-    return walked
+    family = mosaic_sm100.CHUNKS
+    shape = family.rows, w.shape[1]
+    blocks = {f"x{i}": ((shape[0], CHUNK_DEPTH), jnp.bfloat16) for i in range(parts)}
+    blocks.update({f"w{i}": ((CHUNK_DEPTH, shape[1]), jnp.bfloat16) for i in range(parts)})
+
+    def body(x_gmem, w_gmem, *outs):
+        views = {f"x{i}": (x_gmem, lambda j, i=i: (0, i)) for i in range(parts)}
+        views.update({f"w{i}": (w_gmem, lambda j, i=i: (i, 0)) for i in range(parts)})
+
+        def scope(*tiles, streams):
+            opened = family.opened(streams)
+
+            def step(index, slots, carry, accumulators):
+                slots.acquire_all()
+                readers = issue(family, shape, slots, *tiles)
+                return tuple(read() for read in readers), accumulators
+
+            def walked(wg):
+                sums = (family.zeros(shape),) * groups
+                found, _ = family.walk(opened, ((step, 0, 1),), sums, (), interpret)
+                for out, value in zip(outs, found, strict=True):
+                    out[...] = value
+
+            family.scheduled(1, walked, lambda: family.stream(opened, views, 0, 1))
+
+        family.scoped(scope, *scratch, streams=family.streams(blocks, 2, 1),
+                      products=(1, (), (), (), (), (shape[1],) * groups))
+
+    out = jax.ShapeDtypeStruct(shape, jnp.float32)
+    return family.kernel(body, out_type=(out,) * groups, grid=(1,), grid_names=("programs",), consumers=1,
+                         interpret=interpret, name=issue.__name__)(x, w)
 
 
 def _summed_together(x, w, *, interpret, awaiting: bool = False):
-    """`x_0 @ w_0`, `x_1 @ w_1` and `x_0 @ w_1` (`x`'s and `w`'s two depth blocks, each a stream of its own)
-    on tcgen05's chunks from shared memory, three groups of one width summed together in one step
-    (`summed_together`): each issued into its own accumulator of the issuer's together scratch, one commit and
-    one wait for all three, each read where it is stored. `awaiting`, the last group adds a value into its
-    accumulator, which awaits its own products (`added_into`)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-    family = mosaic_sm100.CHUNKS
-    rows, columns = family.rows, w.shape[1]
+    def chunks_together(family, shape, slots):
+        pairs = (("x0", "w0"), ("x1", "w1"), ("x0", "w1"))
+        issues = [lambda acc, a=a, b=b: family.products(acc, slots[a], slots[b]) for a, b in pairs]
+        if awaiting:
+            issues[-1] = lambda acc: family.added_into(family.products(acc, slots["x0"], slots["w1"]),
+                                                       jnp.zeros(shape, jnp.float32), interpret=False)
+        return family.summed_together((shape,) * len(issues), tuple(issues))
 
-    def body(x_gmem, w_gmem, *outs):
-        blocks = dict.fromkeys(('x0', 'x1'), ((rows, CHUNK_DEPTH), jnp.bfloat16))
-        blocks |= dict.fromkeys(('w0', 'w1'), ((CHUNK_DEPTH, columns), jnp.bfloat16))
-
-        def scope(*, streams):
-            rings = family.opened(streams)
-            views = {f'x{k}': (x_gmem, lambda j, k=k: (0, k)) for k in range(2)}
-            views |= {f'w{k}': (w_gmem, lambda j, k=k: (k, 0)) for k in range(2)}
-
-            def step(index, slots, carry, accumulators):
-                del index, carry
-                # Every slot awaited first, so the step's only waits after its first product are the groups'.
-                slots.acquire_all()
-                pairs = (('x0', 'w0'), ('x1', 'w1'), ('x0', 'w1'))
-                issues = [lambda acc, x=x, w=w: family.products(acc, slots[x], slots[w]) for x, w in pairs]
-                if awaiting:
-                    issues[-1] = lambda acc: family.added_into(family.products(acc, slots['x0'], slots['w1']),
-                                                               jnp.zeros((rows, columns), jnp.float32),
-                                                               interpret=False)
-                readers = family.summed_together(((rows, columns),) * 3, tuple(issues))
-                return tuple(read() for read in readers), accumulators
-
-            family.scheduled(1, _stepped_once(family, rings, step, outs, (rows, columns), interpret),
-                             lambda: family.stream(rings, views, 0, 1))
-
-        family.scoped(scope, streams=family.streams(blocks, 2, 1),
-                      products=(1, (), (), (), (), (columns,) * 3))
-
-    out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return family.kernel(body, out_type=(out, out, out), grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="chunks_together")(x, w)
+    return _together(x, w, interpret=interpret, parts=2, groups=3, issue=chunks_together)
 
 
 @INTERPRETS
@@ -1374,9 +1309,8 @@ def test_groups_summed_together_in_tcgen05s_tensor_memory_are_each_its_own_sum()
 
 
 def test_groups_summed_together_on_tcgen05_issue_every_product_before_one_commit_and_wait():
-    """Traced for a B200 (`summed_together` on tcgen05's chunks): the three groups' products are all issued
-    before the role commits its tensor-core barrier once and waits on it once, no commit or wait between
-    them, so no group's wait stands between another's issue and its own."""
+    """Groups summed together issue every product before their one commit and one wait, so no group's wait
+    stands between another's issue and its own."""
     x = jax.ShapeDtypeStruct((64, 2 * CHUNK_DEPTH), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((2 * CHUNK_DEPTH, 128), jnp.bfloat16)
     with generation.assumed("sm100"):
@@ -1390,50 +1324,26 @@ def test_groups_summed_together_on_tcgen05_issue_every_product_before_one_commit
 
 
 def _staged_together(x, w, *, interpret, shared: bool):
-    """`x_0 @ w_0` and `2 x_0 @ w_0` on tcgen05's chunks, summed together by one prepared-operand issuer
-    (`operands.Issuer.summed_together`): each group's left operand a register value its product name stages
-    into a shared tile of its buffers, one tile for both where `shared`, `w_0` the stream's slot; each read
-    where it is stored, in the program's together scratch alone."""
-    from dew.nn.kernels.templates import mosaic_sm100, operands
-    family = mosaic_sm100.CHUNKS
-    rows, columns = family.rows, w.shape[1]
-    call = _Call(family, interpret)
+    """Stage the two register left operands in one tile or separate tiles (row 6527)."""
+    from dew.nn.kernels.templates import operands
 
-    def body(x_gmem, w_gmem, *outs):
-        blocks = {'x': ((rows, CHUNK_DEPTH), jnp.bfloat16), 'w': ((CHUNK_DEPTH, columns), jnp.bfloat16)}
+    def staged_together(family, shape, slots, staging, other):
+        held = family.tile_of(slots["x0"])
+        right = operands.Parts((slots["w0"],), jnp.bfloat16)
+        issuer = operands.Issuer(_Call(family, interpret),
+                                 {"left": (staging,), "twice": (staging if shared else other,)})
+        return issuer.summed_together([[("left", held, right)], [("twice", held * 2, right)]])
 
-        def scope(staging, other, *, streams):
-            rings = family.opened(streams)
-            views = {'x': (x_gmem, lambda j: (0, 0)), 'w': (w_gmem, lambda j: (0, 0))}
-
-            def step(index, slots, carry, accumulators):
-                del index, carry
-                slots.acquire_all()
-                held, right = family.tile_of(slots['x']), operands.Parts((slots['w'],), jnp.bfloat16)
-                issuer = operands.Issuer(call, {"left": (staging,), "twice": (staging if shared else other,)})
-                readers = issuer.summed_together([[("left", held, right)], [("twice", held * 2, right)]])
-                return tuple(read() for read in readers), accumulators
-
-            family.scheduled(1, _stepped_once(family, rings, step, outs, (rows, columns), interpret),
-                             lambda: family.stream(rings, views, 0, 1))
-
-        tile = plgpu.SMEM((rows, CHUNK_DEPTH), jnp.bfloat16)
-        family.scoped(scope, tile, tile, streams=family.streams(blocks, 2, 1),
-                      products=(1, (), (), (), (), (columns,) * 2))
-
-    out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
-    return family.kernel(body, out_type=(out, out), grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="staged_together")(x, w)
+    tile = plgpu.SMEM((x.shape[0], CHUNK_DEPTH), jnp.bfloat16)
+    return _together(x, w, interpret=interpret, parts=1, groups=2, issue=staged_together,
+                     scratch=(tile, tile))
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["one tile", "a tile each"])
 def test_groups_summed_together_stage_no_operand_into_a_tile_a_product_in_flight_reads(shared):
-    """Traced for a B200: two groups summed by one issuer (`operands.Issuer.summed_together`), each left
-    operand a register value staged into a shared tile of its product's buffers, one tile for both or a tile
-    each, in the program's together scratch alone: no staging into shared memory stands between a product's
-    issue and the wait that retires it. A tcgen05 product reads its operands after it issues, until its
-    commit's barrier, so a group staged while another's product is in flight overwrites that product's
-    operand under it."""
+    """No staging stands between a summed-together product's issue and the wait retiring it: a tcgen05
+    product reads its operands until its commit's barrier, so a group staged while another's is in flight
+    overwrites that operand."""
     x = jax.ShapeDtypeStruct((64, CHUNK_DEPTH), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((CHUNK_DEPTH, 128), jnp.bfloat16)
     with generation.assumed("sm100"):
@@ -1456,13 +1366,9 @@ def test_groups_summed_together_stage_no_operand_into_a_tile_a_product_in_flight
                     reason="a tcgen05 product's late operand read is a B200's alone")
 @pytest.mark.parametrize("shared", [True, False], ids=["one tile", "a tile each"])
 def test_groups_summed_together_from_staged_operands_are_each_its_own_sum(shared):
-    """On a B200: two groups summed by one issuer on tcgen05's chunks (`operands.Issuer.summed_together`),
-    each left operand a register value staged into a shared tile, one tile for both or a tile each, its
-    operands distinct small integers: each group's sum is exactly its own, `x @ w` and `2 x @ w`. A tcgen05
-    product reads its operands after it issues, so a group staged while another's product still read the
-    tile gave that product the second group's operand (row 6527: the order-only test held no sum). Mosaic
-    GPU's interpreter runs a product as it issues, so only the device's run can tell (the fix undone, the
-    interpreted sums stay exact)."""
+    """On a B200, staged groups summed together are each exactly their own sum, `x @ w` and `2 x @ w` (row
+    6527: a group staged while another's product still read the tile gave it the second's operand). The
+    interpreter runs a product as it issues, so only the device's run can tell."""
     x = jax.random.randint(jax.random.key(11), (64, CHUNK_DEPTH), -4, 4).astype(jnp.bfloat16)
     w = jax.random.randint(jax.random.key(12), (CHUNK_DEPTH, 128), -4, 4).astype(jnp.bfloat16)
     with generation.assumed("sm100"):
@@ -1473,9 +1379,8 @@ def test_groups_summed_together_from_staged_operands_are_each_its_own_sum(shared
 
 
 def test_a_group_summed_together_that_awaits_its_own_products_is_refused():
-    """A group summed together on tcgen05 whose issue awaits its own products (a value added into its
-    accumulator, `added_into`) is refused as it traces: its wait would leave the groups' one commit behind
-    nothing pending (row 5671)."""
+    """A group summed together whose issue awaits its own products (`added_into`) is refused as it traces:
+    its wait would leave the groups' one commit behind nothing pending (row 5671)."""
     x = jax.ShapeDtypeStruct((64, 2 * CHUNK_DEPTH), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((2 * CHUNK_DEPTH, 128), jnp.bfloat16)
     with generation.assumed("sm100"), pytest.raises(ValueError):
@@ -1484,9 +1389,8 @@ def test_a_group_summed_together_that_awaits_its_own_products_is_refused():
 
 @INTERPRETS
 def test_a_walks_sums_kept_in_tcgen05s_tensor_memory_are_its_products_onto_its_initial_value():
-    """Interpreted: on tcgen05's chunks, a walk's two sums of one width kept in tensor memory across three
-    steps (`Issuer.accumulated`), each in its own accumulator, each step's register product added onto it in
-    place and none read before the walk's end, are exactly each one's initial value plus its products."""
+    """Two sums kept in tcgen05's tensor memory across a walk (`Issuer.accumulated`), none read before its
+    end, are exactly each initial value plus its products."""
     keys = jax.random.split(jax.random.key(4))
     x = jax.random.randint(keys[0], (64, 3 * CHUNK_DEPTH), -4, 4).astype(jnp.bfloat16)
     w = jax.random.randint(keys[1], (3 * CHUNK_DEPTH, 128), -4, 4).astype(jnp.bfloat16)
@@ -1498,10 +1402,8 @@ def test_a_walks_sums_kept_in_tcgen05s_tensor_memory_are_its_products_onto_its_i
 
 @INTERPRETS
 def test_a_register_left_product_on_tcgen05s_chunks_is_its_shared_memory_product():
-    """Interpreted: on tcgen05's chunks, whose product takes no register left operand
-    (`takes_register_left`), a register value staged into the issuer's tile and multiplied from there
-    (`register_products`), alone and into a sum the walk carries in registers, gives exactly the product of
-    the same operands from shared memory, and the carried sum plus it."""
+    """On tcgen05's chunks, which take no register left operand, a register value staged into the issuer's
+    tile gives exactly its shared-memory product, alone and into a carried sum."""
     keys = jax.random.split(jax.random.key(3))
     x = jax.random.randint(keys[0], (64, CHUNK_DEPTH), -4, 4).astype(jnp.bfloat16)
     w = jax.random.randint(keys[1], (CHUNK_DEPTH, 128), -4, 4).astype(jnp.bfloat16)
@@ -1514,9 +1416,8 @@ def test_a_register_left_product_on_tcgen05s_chunks_is_its_shared_memory_product
 
 @pytest.mark.parametrize("shift", [0, 5, -7])
 def test_a_row_shift_takes_each_row_from_its_groups_row_shift_up(shift):
-    """A tile's rows shifted within groups of 16 (`Issuer.row_shifted`, interpreted at an H100's facts):
-    each row whose source lies in its group holds that row's values, the rest masked, on the host's CPU
-    (`on_the_host`)."""
+    """`Issuer.row_shifted` within groups of 16: each row whose source lies in its group holds that row,
+    the rest masked. On the host's CPU."""
 
     tile = np.arange(64 * 32, dtype=np.float32).reshape(64, 32)
     family = bundles.of("sm90", jnp.bfloat16)
@@ -1535,10 +1436,9 @@ def test_a_row_shift_takes_each_row_from_its_groups_row_shift_up(shift):
 @pytest.mark.parametrize("semantics", [plgpu.LoweringSemantics.Lane, plgpu.LoweringSemantics.Warpgroup],
                          ids=["lane", "warpgroup"])
 def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semantics):
-    """A launch's `pl.when(flag)` and `pl.when(~flag)` each run where their condition holds and there alone,
-    under either lowering semantics: post102's warpgroup lowering negated a boolean through ~int(x), -1 or -2,
-    which its conversion to a boolean read as true either way, so a persistent kernel ran its inactive tiles'
-    branch beside every active tile's (seen only as a spill)."""
+    """`pl.when(flag)` and `pl.when(~flag)` each run alone under either lowering semantics: post102's
+    warpgroup lowering negated a boolean through ~int(x), true either way, so a persistent kernel ran its
+    inactive tiles' branch beside every active one (seen only as a spill)."""
     def body(out_gmem):
         program = jax.lax.axis_index("program")
 
@@ -1567,9 +1467,8 @@ def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semant
 
 @pytest.mark.gpu(reason="a warp's lanes hold values of their own only on the device")
 def test_a_uniform_read_gives_each_lane_its_warps_lane_zero_value():
-    """`across.uniform` of a scalar each lane of a warpgroup holds its own of (its thread's index plus 7, as
-    a word each lane reads may differ) gives every lane its warp's lane 0's: one shuffle from a constant
-    lane. Read as each lane holds it, each lane's own (the control), the two in one kernel."""
+    """`across.uniform` gives every lane its warp's lane 0's value by one shuffle; the control reads each
+    lane's own, both in one kernel."""
     from jax.experimental.mosaic.gpu import fragmented_array, utils
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import arith, vector
@@ -1611,9 +1510,8 @@ ONCE_WALKS = [pytest.param(bundle, variant, marks=() if bundle == "mxu" else INT
                            id=f"{bundle}-{variant}")
               for variant in ("once", "prologue", "all_once") for bundle in ("wgmma", "fed", "mxu")
               if (bundle, variant) != ("mxu", "prologue")]
-"""The ways a family walks a once stream (held beside a ring, held by a consumer-fed bundle's loader, and a
-TPU core's fold, its kernels interpreted on any host) by the walk that reads it: alone, beside a prologue (a
-GPU's alone), and with every operand once."""
+"""The ways a family walks a once stream (beside a ring, by a consumer-fed bundle's loader, a TPU core's
+fold), by the walk reading it: alone, beside a prologue (a GPU's alone), and with every operand once."""
 
 
 def _adding_loaded(step):
@@ -1627,13 +1525,10 @@ def _adding_loaded(step):
 
 
 def _walked_once(x, w, *, family, interpret, all_once=False, prologue=False):
-    """`x[:, :PERSISTED_DEPTH] @` the sum of `w`'s `PERSISTED_STEPS` step blocks through one plain walk
-    (`Transport.run`) on `family`'s roles: `x`'s block a once stream (`Walk.once`), its view's at step zero
-    though its index map moves with the step, loaded once outside the ring and read by every step beside
-    `w`'s ringed blocks, the walk's sums read out after its last step (`Walk.read`). `all_once`, `w`'s first
-    block a once stream too: every step reads the two once blocks, and the walk rotates no ring. `prologue`,
-    the walk's prologue reads `w`'s first row from global memory, each step adding it to the walk's carry,
-    which the read adds to every row: the sums plus `PERSISTED_STEPS` times that row."""
+    """`x[:, :PERSISTED_DEPTH] @` the sum of `w`'s step blocks through one walk on `family`'s roles, `x`'s
+    block a once stream (`Walk.once`) read by every step beside `w`'s ringed blocks. `all_once`, `w`'s
+    first block once too and no ring rotated. `prologue`, the prologue reads `w`'s first row from global
+    memory and each step adds it to the carry."""
     rows, columns = family.rows, w.shape[1]
     family = family.specialized(rows, columns)
     shape = (rows, columns)
@@ -1682,10 +1577,8 @@ def _walked_once(x, w, *, family, interpret, all_once=False, prologue=False):
 
 @pytest.mark.parametrize("bundle", ["wgmma", "fed"])
 def test_a_walks_prologue_loads_before_it_waits_on_its_once_streams(bundle):
-    """Traced for an H100: a walk with a prologue and a once stream (`Walk.prologue`, `Walk.once`) on
-    warpgroup MMA's roles and its consumer-fed bundle's: the consumer's prologue reads global memory before
-    it first waits on a barrier, as a prologue's loads are in flight beside the streams' (row 6657); its once
-    streams' acquire waits after them."""
+    """A prologue's global reads precede the consumer's first barrier wait, so they are in flight beside the
+    streams' (row 6657), on warpgroup MMA's and its consumer-fed bundle's roles."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     family = {"wgmma": mosaic_sm90.WGMMA, "fed": mosaic_sm90.FED}[bundle]
@@ -1703,19 +1596,8 @@ def test_a_walks_prologue_loads_before_it_waits_on_its_once_streams(bundle):
 
 @pytest.mark.parametrize(("bundle", "variant"), ONCE_WALKS)
 def test_a_walks_once_streams_are_read_by_every_step(bundle, variant):
-    """Interpreted on the host's CPU (`on_the_host`): a plain walk whose left operand is a once stream
-    (`Walk.once`), its index map moving with the step, on each way a family holds one: warpgroup MMA's
-    producer loading it beside the ring, its consumer-fed bundle's loading consumer before the walk
-    (`fed.ConsumerFed.taken_once`), and a TPU core folding it into its walked streams (`folded`); every step
-    reads its step-zero block with its own ringed block, so the walk sums that block times every step's:
-    exactly, small integers in fp32. `prologue`, on a GPU's two ways: its prologue reads `w`'s first row from
-    global memory before the walk waits on its once streams (row 6657; a TPU core's walk reads HBM only by a
-    copy, its prologue none), every step adding it to the walk's carry, which its read adds to every row
-    (base review 584d4776f F1: a prologue whose value no step read held only the emitted order). `all_once`,
-    both operands once streams and no ring to rotate (a consumer-fed bundle's loading consumer one step
-    deep, as a ring family's walk is): every step reads the two step-zero blocks. (tcgen05's plain walks'
-    accumulators are their persist's or their launch's tensor memory, which this one scopes none of;
-    mma.sync's pipeline refuses a once stream, `test_a_cp_async_walk_refuses_a_once_stream`.)"""
+    """Every step multiplies by the block held once, following its changing index map.
+    The prologue contributes to every row. An all-once walk rotates no ring."""
     family, target, interpret = _once_bundle(bundle)
     x, w = _persisted_operands(family.rows)
     x = x[:family.rows]
@@ -1743,9 +1625,8 @@ def _once_bundle(bundle: str):
 
 @INTERPRETS
 def test_a_cp_async_walk_refuses_a_once_stream():
-    """mma.sync's walk refuses a once stream (`CpAsync.folded`): its pipeline would allocate the block a
-    slot per stage in the walk's scope, where the plan (`lifetimes`) counts one, so a ring depth the plan
-    accepts could overflow an A100's shared memory."""
+    """mma.sync's walk refuses a once stream (`CpAsync.folded`): its pipeline would allocate a slot a stage
+    where the plan counts one, overflowing an A100's shared memory at a depth the plan accepts."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
     x, w = _persisted_operands(family.rows)
     with generation.assumed("sm80"), pytest.raises(NotImplementedError):
@@ -1753,10 +1634,9 @@ def test_a_cp_async_walk_refuses_a_once_stream():
 
 
 def _released_walk(x, w, *, interpret: bool, branched: str | None = None):
-    """`x`'s and `w`'s blocks' products, summed over `PERSISTED_STEPS` steps of mma.sync's walk
-    at one slot, each step releasing both its streams past its product (`rings.ReleasedSlots`), then doubling
-    its sums in registers (`jnp.sin` of zero added, a mark no other work of the kernel makes); `branched`, the
-    release of that stream under a branch of its own, the other outside it."""
+    """`x @ w` summed over mma.sync's one-slot walk, each step releasing both streams past its product
+    (`rings.ReleasedSlots`), then its sums doubled (`jnp.sin` of zero a mark no other work makes);
+    `branched`, one release under a branch of its own."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
     rows, columns = family.rows, w.shape[1]
     shape = (rows, columns)
@@ -1792,9 +1672,8 @@ def _released_walk(x, w, *, interpret: bool, branched: str | None = None):
 
 @INTERPRETS
 def test_a_one_slot_walk_whose_steps_release_every_stream_sums_each_step_once():
-    """Interpreted: mma.sync's one-slot walk refilling its slot for the next step as its step releases its
-    last stream (`_streamed`'s `releases`), under the rest of the step's work: each step's product read before
-    the refill, every step's block once, the sums doubled a step exactly (small integers in fp32)."""
+    """mma.sync's one-slot walk refilling as its step releases its last stream: each step's product read
+    before the refill, every block once, the sums exact."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
     x, w = _persisted_operands(family.rows)
     x = x[:family.rows]
@@ -1809,10 +1688,8 @@ def test_a_one_slot_walk_whose_steps_release_every_stream_sums_each_step_once():
 
 
 def test_a_one_slot_walks_next_copies_run_under_the_work_past_its_steps_last_release():
-    """Traced for an A100: mma.sync's one-slot walk whose step releases both its streams past its product
-    issues the next step's copies there, before the step's work past the release (its `sin`), not past its
-    whole body: an A100's attention backward at one slot waited a step's copies out after its dQ (row
-    15721)."""
+    """The next step's copies issue at the release, before the step's later work, not past its whole body
+    (row 15721: an A100's attention backward waited its copies out after its dQ)."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
     x, w = _persisted_operands(family.rows)
     x = x[:family.rows]
@@ -1827,10 +1704,8 @@ def test_a_one_slot_walks_next_copies_run_under_the_work_past_its_steps_last_rel
 @INTERPRETS
 @pytest.mark.parametrize("branched", ["x", "w"])
 def test_a_one_slot_walk_refuses_a_release_under_a_branch(branched):
-    """mma.sync's one-slot walk refuses a step releasing a stream under a branch of its own
-    (`rings.ReleasedSlots`), the first released or the last: its refill would follow the paths that skip
-    that release, so one reading the stream past it, or one never releasing it, would read the next trip's
-    block, or the next step a slot no copy filled."""
+    """A release under a branch of its own is refused (`rings.ReleasedSlots`): the refill would follow the
+    paths skipping it, reading the next trip's block or a slot no copy filled."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
     x, w = _persisted_operands(family.rows)
     with generation.assumed("sm80"), on_the_host(), pytest.raises(ValueError):
@@ -1838,9 +1713,9 @@ def test_a_one_slot_walk_refuses_a_release_under_a_branch(branched):
 
 
 def test_a_values_parts_sum_back_to_it_exactly_fp32s_largest_among_them():
-    """An fp32 value's three bf16 parts (`product.formed`) sum back to it exactly (`product.whole`), the
-    largest finite values among them: fp32's largest, and bf16's largest past by `2^120 - 2^111`, whose
-    leading two parts summed first reach `2^128`, past fp32's largest, to infinity (rows 6842, 6866)."""
+    """An fp32 value's three bf16 parts (`product.formed`) sum back exactly (`product.whole`), fp32's largest
+    and past bf16's largest by `2^120 - 2^111` among them, whose leading two parts would reach infinity
+    summed first (rows 6842, 6866)."""
     largest = float(np.finfo(np.float32).max)
     past = 2.0**128 - 2.0**111
     x = np.asarray([largest, past, -largest, -past, 1.0 + 2.0**-23], np.float32)
@@ -1854,10 +1729,8 @@ STAGED = (8, 32, 3)
 
 def _staged_launch(waits: tuple[int, ...], stored: tuple[int, ...] = (STAGED[0],) * 2,
                    staging: Callable = stores.staged_chunks, **launch):
-    """A kernel storing tiles in turn of an output staged through two chunk buffers, a chunk a wait of
-    `waits` a tile (`staging`, `stores.staged_chunks` or its unguarded `stores.staged`, at `waits`: chunk c in
-    buffer c % 2), tile t's `stored[t]` rows at its own rows, `STAGED`'s rows and columns a chunk, each its
-    columns' indices plus a thousand times its own; `launch` the kernel's other arguments."""
+    """A kernel storing tiles in turn through two chunk buffers, chunk c in buffer c % 2, at `waits`
+    (`stores.staged_chunks`, or the unguarded `stores.staged`), tile t storing `stored[t]` rows."""
     rows, width, _ = STAGED
     chunks = len(waits)
 
@@ -1876,13 +1749,9 @@ def _staged_launch(waits: tuple[int, ...], stored: tuple[int, ...] = (STAGED[0],
 
 @pytest.mark.parametrize("loosened", [None, 0, 2], ids=["derived", "first-chunk", "third-chunk"])
 def test_a_staged_chunks_buffer_is_rewritten_once_its_last_store_has_read_it(loosened):
-    """An output staged through two chunk buffers three chunks a tile, two tiles in turn (`_staged_launch`),
-    under the GPU interpreter's race detection: at the derived waits (`stores.buffer_waits`: none left in
-    flight before a tile's first chunk, whose buffer the tile before stored last, two before its second, one
-    before its third) every buffer is rewritten only once its last TMA store has read it, the output the
-    tiles' values; a wait allowing one group more at a tile's first chunk or its third rewrites a buffer a
-    store still reads, which the detector names (its second's buffer the first's drain already freed). On
-    the host's CPU (`on_the_host`)."""
+    """At the derived waits (`stores.buffer_waits`) the interpreter's race detection finds every buffer
+    rewritten only after its last TMA store read it; a wait allowing one group more at a tile's first or
+    third chunk rewrites a buffer a store still reads, which it names. On the host's CPU."""
     from jax._src.pallas.mosaic_gpu.interpret.interpret_pallas_call import reset_gpu_interpret_mode_state
 
     rows, width, chunks = STAGED
@@ -1908,17 +1777,12 @@ SKIPPED = (STAGED[0], 0, STAGED[0])
 """Three tiles' stored rows, the second's share storing none (a ragged last tile's second consumer's)."""
 
 SKIPPED_WAITS = stores.buffer_waits(2, 2)
-"""`SKIPPED`'s tiles' waits, two chunks a tile through two buffers: one group left in flight before each, so
-a zero-row share staged anyway writes a buffer another tile's store may still read (three chunks drain every
-store before a tile's first: base review 68e1f210f F3)."""
+"""`SKIPPED`'s waits, one group in flight before each tile, so a zero-row share staged anyway writes a buffer
+another tile's store may still read."""
 
 
 def test_a_share_storing_no_rows_stages_no_chunk_between_stored_tiles():
-    """Three tiles of an output staged through two chunk buffers at the derived waits, the second tile's share
-    storing no rows (`SKIPPED`), under the GPU interpreter's race detection: `stores.staged_chunks` stages
-    nothing for it, no race is named and the output holds the first and third tiles' values. The race a
-    zero-row share staged anyway makes is the protocol checker's, which counts store groups (the next
-    test; base review 5028c8148 F2). On the host's CPU (`on_the_host`)."""
+    """Skipping a zero-row share leaves the neighboring tiles' stores intact."""
     rows, width, _ = STAGED
     chunks = len(SKIPPED_WAITS)
     assert SKIPPED_WAITS == (1, 1)
@@ -1932,12 +1796,8 @@ def test_a_share_storing_no_rows_stages_no_chunk_between_stored_tiles():
 
 @pytest.mark.parametrize("staging", [stores.staged_chunks, stores.staged], ids=["skipped", "staged"])
 def test_a_share_storing_no_rows_issues_no_write_and_no_group(staging):
-    """`SKIPPED`'s launch through the group-aware protocol checker (`ring_protocol`, its stores retired a
-    group at a time): skipped, the second tile's share writes no buffer and issues no group, the program
-    two tiles' staging, and every interleaving holds; staged anyway (`stores.staged`), its chunks write their
-    buffers with no group, so a wait counted in groups leaves the first tile's store reading a buffer as it
-    is written again, which the checker finds where the interpreter, ignoring commits, saw only its order
-    (base review 3150e8dfc F6)."""
+    """A skipped share writes no buffer and issues no group. Staging it anyway lets a wait
+    counted in groups release the buffer while another store still reads it."""
     from ring_protocol import Violation, commits_group, explore, programs
 
     chunks = len(SKIPPED_WAITS)
@@ -1983,9 +1843,8 @@ def _padded_loaded(x, *, generation_name: str, slot_rows: int, interpret):
 @pytest.mark.parametrize(("generation_name", "slot_rows"), [("sm80", 16), ("sm90", 64)],
                          ids=["sm80", "sm90"])
 def test_a_family_loads_shorter_rows_zero_filled(generation_name, slot_rows):
-    """`Family.loaded` accepts a 2-D view shorter than its swizzled ref along the leading axis (`pads_loaded`)
-    and zero-fills rows past the view: exact interpreted on CPU and compiled spill-free via ptxas on
-    sm80 and sm90."""
+    """`Family.loaded` accepts a view shorter than its swizzled ref (`pads_loaded`) and zero-fills past it:
+    exact interpreted, and spill-free under ptxas on sm80 and sm90."""
     if here() != "cpu":
         pytest.skip(f"interpreted and compiled off-GPU on a CPU, not on this {here()}")
     from fla_gdn_support import KernelCase

@@ -43,12 +43,14 @@ from dew.nn.sharding import (
     RESIDUAL,
     automatic_axes,
     constrained,
+    explicit_placement,
     explicit_spec,
     logical_spec,
     on_shards,
     placed_layout,
     shard_shapes,
     spread_apart,
+    stacked_axes,
     stored_path,
 )
 
@@ -381,7 +383,7 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
 
 # The recipe's gradient (`blockwise_fp8_projection`): a derivative of Dew's choosing (`Surrogate`).
 _blockwise_projection = bind(
-    Statement("test_a_blockwise_fp8_projection_holds_every_reverse_order",
+    Statement("test_a_recipe_projection_holds_every_reverse_order",
               law=Reverse(_projection_forward, _projection_backward), nondiff_argnums=(3, 4)),
     Realization(_projection_value, kind=Surrogate()))
 
@@ -555,8 +557,16 @@ def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
 
 
 def _mx_value(x, w, group_blocks, out_dtype, interpret):
-    return mxfp8_product(MxFp8.quantized(x), MxFp8.quantized(jnp.swapaxes(as_groups(w), 1, 2)),
-                         group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
+    return mxfp8_product(MxFp8.quantized(x), MxFp8.quantized(as_groups(w), transpose=True),
+                         group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                         decoded=_mx_decoded(x, w))
+
+
+def _mx_decoded(*sources) -> jnp.dtype:
+    """The dtype an MX product of `sources`' codes decodes in off its template (`mxfp8_product`'s `decoded`):
+    bfloat16, each value exact in it, where every source is 16 bits or narrower, float32 otherwise."""
+    narrow = all(jnp.dtype(each.dtype).itemsize <= 2 for each in sources)
+    return jnp.dtype(jnp.bfloat16 if narrow else jnp.float32)
 
 
 def _mx_forward(x, w, group_blocks, out_dtype, interpret):
@@ -567,19 +577,19 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
     del out_dtype
     x, w, group_blocks = residuals
     d_x = mxfp8_product(MxFp8.quantized(cotangent), MxFp8.quantized(as_groups(w)), group_blocks,
-                        out_dtype=x.dtype, interpret_on_cpu=interpret)
+                        out_dtype=x.dtype, interpret_on_cpu=interpret, decoded=_mx_decoded(cotangent, w))
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
     # scale: a 128-row group's blocks hold whole 32s.
-    rows = MxFp8.quantized(x.T).decoded().T.astype(jnp.bfloat16)
-    cotangents = MxFp8.quantized(cotangent.T).decoded().T.astype(jnp.bfloat16)
+    rows = MxFp8.quantized(x, transpose=True).decoded(jnp.bfloat16).T
+    cotangents = MxFp8.quantized(cotangent, transpose=True).decoded(jnp.bfloat16).T
     d_w = gemm_t(rows, cotangents, sizes, out_dtype=w.dtype, precision=jax.lax.Precision.DEFAULT,
                  interpret_on_cpu=interpret)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
 # The MXFP8 recipe's gradient (`mxfp8_projection`): a derivative of Dew's choosing (`Surrogate`).
 _mx_projection = bind(
-    Statement("test_an_mxfp8_projection_holds_every_reverse_order", law=Reverse(_mx_forward, _mx_backward),
+    Statement("test_a_recipe_projection_holds_every_reverse_order", law=Reverse(_mx_forward, _mx_backward),
               nondiff_argnums=(3, 4)),
     Realization(_mx_value, kind=Surrogate()))
 
@@ -654,7 +664,7 @@ def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, in
     backward quantizes the same tensors at again, each scale one reduction of its tensor a step, not one a
     quantization (row 14083)."""
     rows = NvFp4Block.quantized(x, tensor_scale)
-    matrices = NvFp4Block.quantized(jnp.swapaxes(as_groups(w), 1, 2), weight_scale)
+    matrices = NvFp4Block.quantized(as_groups(w), weight_scale, transpose=True)
     value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return value, (x, w, group_blocks, (rows.scale if tensor_scale is None else None, matrices.scale))
 
@@ -672,7 +682,8 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale,
     # the tensor scales applied: a 128-row group's blocks hold whole 16s.
-    rows, cotangents = NvFp4Block.quantized(x.T, x_scale), NvFp4Block.quantized(cotangent.T, pulled.scale)
+    rows = NvFp4Block.quantized(x, x_scale, transpose=True)
+    cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
     # An FP4 backward's exact fp32 products: the decoded codes times their scales, held whole.
     d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
                  (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes, out_dtype=w.dtype,
@@ -683,7 +694,7 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
 # scales constants of the step (a delayed recipe's, its history's; a whole matrix's), no gradient through
 # them.
 _nvfp4_projection = bind(
-    Statement("test_an_nvfp4_projection_holds_every_reverse_order",
+    Statement("test_a_recipe_projection_holds_every_reverse_order",
               law=Reverse(_nvfp4_forward, _nvfp4_backward), nondiff_argnums=(5, 6)),
     Realization(_nvfp4_value, kind=Surrogate()))
 
@@ -699,7 +710,7 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
 
     rows_scale, hidden_scale = tensor_scales
     rows = NvFp4Block.quantized(x, rows_scale)
-    *gate, up = (NvFp4Block.quantized(jnp.swapaxes(as_groups(matrix), 1, 2)) for matrix in w_ins)
+    *gate, up = (NvFp4Block.quantized(as_groups(matrix), transpose=True) for matrix in w_ins)
     gated = tuple(nvfp4_block_product(rows, matrix, group_blocks, out_dtype=out_dtype,
                                       interpret_on_cpu=interpret) for matrix in gate)
     product, codes, scales = nvfp4_block_finished(
@@ -712,7 +723,7 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
         dense=True, interpret_on_cpu=interpret)
     # The scales cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     hidden = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn), hidden_scale)
-    down = NvFp4Block.quantized(jnp.swapaxes(as_groups(w_down), 1, 2))
+    down = NvFp4Block.quantized(as_groups(w_down), transpose=True)
     out = nvfp4_block_product(hidden, down, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return out, (*gated, product)
 
@@ -760,17 +771,11 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     6740). A `tensor_scale`, the rows' tensor scale under the run's delayed NVFP4 scaling, goes to the
     recipe's product (`recipe_general`); a product the recipe leaves reads none.
 
-    A bias of one value a column joins a whole product a launch takes with it in its epilogue, in the
-    layer's own rounding (`_biased_whole`); `widened`, where given, is the caller's fp32 sums of its
-    operands for a bias it rounds once with the product (`dew.nn.dense._rounds_once`), which an unlaunched
-    product, a recipe's and kept columns' adds to them.
-
-    `columns`, where given, takes the columns of the matrix `rhs` the product keeps (a packed projection's
-    members' own, `dew.nn.dense.column_product`): the matrix placed and gathered whole as its own product's
-    is (`mapped_shards`, `held_whole` at `path`, a device's rows its own call with the whole matrix gathered
-    there), its columns taken after, the product the recipe's, the template's or XLA's over them, the recipe
-    asked once, of them; the bias given as those columns already. A matrix product's alone: a batched one
-    takes none."""
+    Whole and row-sharded products fuse a column bias where the launch accepts it. `widened` gives
+    the caller's fp32 sums for a once-rounded bias (`dew.nn.dense._rounds_once`).
+    `columns` selects a packed projection's columns after the full matrix is placed and gathered.
+    Only a matrix product takes it. The bias already has those columns, and the recipe is asked once
+    for that selection (`dew.nn.dense.column_product`)."""
     def product(lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None, bias=None,
                 tensor_scale=None, widened=None, **kwargs):
         given = (lhs, rhs)
@@ -815,14 +820,25 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             return added(taken)
         if plain and path is not None and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype,
                                                                      precision)) is not None:
-            split, gathered = shards
+            def local(lhs, rhs, tensor_scale, side):
+                if side is not None:
+                    hook = _column_hook(side, out_dtype, rounded_once=False)
+                    hook = _supported_bias(lhs, rhs, hook, out_dtype, precision)
+                    if hook is not None:
+                        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+                out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
+                              tensor_scale=tensor_scale)
+                return out if side is None else biased(out, side)
 
-            def local(lhs, rhs, tensor_scale):
-                # Each device's rows at the run's delayed scale, which the map hands on whole (row 15194).
-                return product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
-                               tensor_scale=tensor_scale)
+            def mapped(lhs, rhs, side=None):
+                split, gathered = shards
+                return on_shards(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3),
+                                 gathered=gathered)
 
-            return added(on_shards(local, split, (lhs, rhs, tensor_scale), whole=(2,), gathered=gathered))
+            if (columns is None and bias is not None and bias.dtype == out_dtype
+                    and _column_bias(bias, rhs.shape[1]) and explicit_spec(bias) is None):
+                return _fused_bias(mapped, mapped, out_dtype, lhs, rhs, bias)
+            return added(mapped(lhs, rhs))
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
         if columns is not None:
@@ -846,7 +862,9 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         placeable = plain and path is not None and columns is None and not keeps_gathered()
         placement = shard_placement(lhs, (rhs,), (path,)) if placeable else None
         kernel = None if placement is None else placement[1][1]
-        placed = () if kernel is None else (kernel, *(() if bias is None else (None,)))
+        # A gathered parameter's gradient is already typed unreduced. Its primal's reduced
+        # placement would force a sum before the gather's transpose.
+        placed = () if kernel is None or kernel.reduced else (kernel, *(() if bias is None else (None,)))
         taken = _in_layer_product(xla, dimension_numbers, precision, preferred_element_type, placed, **kwargs)
         return taken(lhs, (rhs,) if bias is None else (rhs, bias))
 
@@ -859,45 +877,49 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     reported (`declined_recipe`), in the arithmetic the layer's contract states: a bias of the output's dtype
     after the product's rounding, its derivatives the launch's; a bias the caller rounds once with the
     product (`widened`, its fp32 sums), its value the launch's and its tangent the widened product's
-    (`_once_rounded`). None where no launch takes it."""
-    if bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None) is None:
+    (`_fused_bias`). None where no launch takes it."""
+    hook = bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None)
+    if hook is None:
         return None
     declined_recipe(*rhs.shape)
     if path is not None:
         (rhs,) = held_whole(lhs, (rhs,), (path,))
     if widened is None:
-        return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=False)
-    return _once_rounded(out_dtype, precision, widened, lhs, rhs, bias)
+        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+
+    def launched(lhs, rhs, bias):
+        hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=True)
+        if hook is None:
+            raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
+        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+
+    return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
 
-def _launched_biased(lhs, rhs, bias, out_dtype, precision, *, rounded_once: bool) -> jax.Array:
-    """`lhs @ rhs` launched with `bias` in its epilogue (`bias_epilogue`), its rows `lhs`'s leading axes."""
-    hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
-    if hook is None:
-        raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
+def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:
+    """`lhs @ rhs` with the accepted bias epilogue, its rows `lhs`'s leading axes."""
     out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
     return out.reshape(*lhs.shape[:-1], rhs.shape[1])
 
 
-def _once_rounded_value(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
-    """`_once_rounded`'s value: the launch's, the fp32 bias added to its accumulator and rounded once."""
-    del widened
-    return _launched_biased(lhs, rhs, bias, out_dtype, precision, rounded_once=True)
+def _biased_value(launch, product, out_dtype, lhs, rhs, bias):
+    """The accepted launch adds the column bias directly to its output tile."""
+    return launch(lhs, rhs, bias)
 
 
-def _once_rounded_meaning(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
-    """`_once_rounded`'s meaning: the caller's widened product (`widened`, `dew.nn.dense._widened`) with the
-    bias added and rounded to `out_dtype`, as the layer's XLA route linearizes it (row 13701)."""
-    del precision
-    return biased(widened(lhs, rhs), bias).astype(out_dtype)
+def _biased_meaning(launch, product, out_dtype, lhs, rhs, bias):
+    """The caller's unhooked product, with the bias gradient summed over all its rows in fp32.
+
+    A once-rounded projection leaves its product wide. A sharded projection returns its rounded
+    product from the map, keeping the bias's reduction outside the kernel gradient's formation barrier.
+    """
+    return biased(product(lhs, rhs), bias).astype(out_dtype)
 
 
-# A 16-bit layer's fp32 bias rounded once with its product in the template launch's epilogue: its value the
-# launch's, its tangent the widened product's, so the layer is linearized as one whichever route computes it.
-_once_rounded = bind(
-    Statement("test_a_once_rounded_biased_layer_holds_every_order", meaning=_once_rounded_meaning,
+_fused_bias = bind(
+    Statement("test_a_once_rounded_biased_layer_holds_every_order", meaning=_biased_meaning,
               nondiff_argnums=(0, 1, 2)),
-    Realization(_once_rounded_value, kind=KernelGlue()),
+    Realization(_biased_value, kind=KernelGlue()),
 )
 
 
@@ -997,30 +1019,47 @@ def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) ->
         return matrices
     _, gathered, _ = placement
     return tuple(checkpoint_name(constrained(each, jax.sharding.PartitionSpec()), GATHERED_WEIGHTS)
-                 if any(mesh_axes(entry) for entry in gathered[1 + index]) else each
+                 if spec_axes(gathered[1 + index]) else each
                  for index, each in enumerate(matrices))
 
 
 def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple
                     ) -> tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None:
-    """How products of `lhs` by `matrices` (each the parameter at its variables `path`) run per shard where
-    they do, whichever launch takes them (`mapped_shards`' for one projection, `dew.nn.gated_mlp`'s for a
-    fused MLP's three): the rows as `rows_split` splits them, each matrix where the traced program's layout
-    places it (`placing`, `Layout.leaf_spec`), by its index among the map's operands after the rows, gathered
-    whole in the map (`on_shards`' `gathered`), and the rows each shard holds, flattened to a matrix's;
-    None where no rows split alone or no layout is traced under."""
-    split, layout = rows_split(lhs), placed_layout()
-    if split is None or layout is None:
+    """The row split, matrix specs by operand index, and flat local rows, if eligible.
+    Ordinary FSDP gathers shards inside the map. A gathered loop already holds each
+    matrix whole and reduced. Carry that type into the map so its transpose leaves
+    the device's partial gradient unreduced until the loop's one reduce-scatter."""
+    layout = placed_layout()
+    if layout is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
+    if explicit := stacked_axes(mesh, mesh.explicit_axes):
+        axes = frozenset(explicit)
+        placed = explicit_placement(jax.typeof(lhs))
+        if placed is None or lhs.ndim < 2 or stacked_axes(mesh, mesh.auto_axes):
+            return None
+        split = placed.spec
+        partitions = split.partitions
+        if (split.reduced or split.unreduced or stacked_axes(mesh, spec_axes(split)) != explicit
+                or (len(partitions) == lhs.ndim and partitions[-1] is not None)):
+            return None
+        gathered = {}
+        for index, matrix in enumerate(matrices, start=1):
+            weight = explicit_placement(jax.typeof(matrix))
+            if (weight is None or matrix.ndim != 2 or weight.spec.reduced != axes
+                    or weight.spec.unreduced or any(weight.spec.partitions)):
+                return None
+            gathered[index] = weight.spec
+    else:
+        split = rows_split(lhs)
+        if split is None:
+            return None
+        # Read the stored path, or a scanned layer can reshard its full bank every iteration.
+        gathered = {index: layout.leaf_spec(mesh, stored_path(path), each)
+                    for index, (path, each) in enumerate(zip(paths, matrices, strict=True), start=1)}
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
-    # Each matrix where the layout placed it, read at the path it is stored at (`stored_path`): by its
-    # declared axes, or by its shape where it declares none, as the layout placed the stored leaf; read
-    # elsewhere it is resharded on each call, a scanned run's whole bank on each iteration. The
-    # parameters' axes are Auto (`Layout`'s), so the operand's type carries no sharding to read.
-    return split, {1 + index: layout.leaf_spec(mesh, stored_path(path), each)
-                   for index, (path, each) in enumerate(zip(paths, matrices, strict=True))}, rows
+    return split, gathered, rows
 
 
 def kernel_path(layer) -> tuple:
@@ -1058,7 +1097,8 @@ def _rounded_then_added(acc: jax.Array, bias: jax.Array, dtype) -> jax.Array:
     innocuous): the layer's values unchanged (kernel-templates.md, `dew.nn.dense`). Spread at fp32, the
     bias's gradient, JAX's derivative of the epilogue, sums the rows at fp32 and rounds once to the bias's
     dtype, as the layer's own rule sums it."""
-    return (acc.astype(dtype).astype(bias.dtype) + bias).astype(dtype)
+    wide = at_least_fp32(bias.dtype)
+    return (acc.astype(dtype).astype(wide) + bias.astype(wide)).astype(dtype)
 
 
 def _bfloat16_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
@@ -1083,6 +1123,18 @@ module's own function each, closing over nothing, so a call's hooks compare equa
 one and a launch's decision on one is held by it (`gemm.epilogue_capable`)."""
 
 
+def _column_bias(bias: jax.Array, width: int) -> bool:
+    return bool(bias.shape) and bias.shape[-1] == bias.size == width
+
+
+def _column_hook(bias: jax.Array, out_dtype, *, rounded_once: bool) -> Hook | None:
+    """A column side in the dtype held by the launch. A mapped value reads the stored bias directly."""
+    added = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
+    if added is None:
+        return None
+    return Hook(added, (Side(bias.reshape(1, bias.size), (None, "columns")),))
+
+
 def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool = False) -> Hook | None:
     """The template's epilogue adding `bias` to a dense product of `width` columns in `out_dtype`: the
     contract's arithmetic exactly (`_ROUNDED_THEN_BIASED`; `_bias_added` where the caller rounds the bias
@@ -1091,11 +1143,9 @@ def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool 
     `('groups', 'columns')` `[B, N]` under vmap), held at least fp32, so its gradient sums at fp32 as the
     bias's own rule sums it (`precision.broadcast_summed`); None for one of other axes or none (a scalar),
     and for an output of a dtype no epilogue adds in."""
-    added = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
-    if added is None or not bias.shape or math.prod(bias.shape) != width or bias.shape[-1] != width:
+    if not _column_bias(bias, width):
         return None
-    held = jnp.reshape(bias, (1, width))
-    return Hook(added, (Side(held.astype(at_least_fp32(held.dtype)), (None, "columns")),))
+    return _column_hook(bias.astype(at_least_fp32(bias.dtype)), out_dtype, rounded_once=rounded_once)
 
 
 def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype, precision: PrecisionLike, *,
@@ -1116,6 +1166,11 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
     if recipe_takes(*rhs.shape) or not launched_whole(lhs, rhs, bias):
         return None
     hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
+    return _supported_bias(lhs, rhs, hook, out_dtype, precision)
+
+
+def _supported_bias(lhs, rhs, hook: Hook | None, out_dtype, precision) -> Hook | None:
+    """The bias epilogue a device's product accepts, with its side as held on that device."""
     if hook is None:
         return None
     # The rows, kernel and side as the launch reads them: whole (`launched_whole`), so placed nowhere; a

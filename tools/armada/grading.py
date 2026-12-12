@@ -163,8 +163,13 @@ def ynn_switched(cases) -> list[dict]:
             for site in json.loads(item.get("value") or "[]")]
 
 
+def cold(properties) -> bool:
+    """Whether a case's own run missed a shared store, by its (name, value) properties (tests/conftest.py):
+    native compiles the cache lacked (`compiled`), stored derivations derived afresh (`derived`)."""
+    return any(name in ("compiled", "derived") and int(value or 0) > 0 for name, value in properties)
+
+
 def compiled_cold(cases: list) -> list[str]:
-    """Cases whose pytest process observed native JAX compile-cache misses, via its JUnit property."""
+    """Cases whose own run missed a shared store (`cold`), by their JUnit properties."""
     return sorted(node_of(case) for case in cases
-                  if any(item.get("name") == "compiled" and int(item.get("value") or 0) > 0
-                         for item in case.iter("property")))
+                  if cold((item.get("name"), item.get("value")) for item in case.iter("property")))
