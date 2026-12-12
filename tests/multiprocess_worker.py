@@ -1323,6 +1323,7 @@ def mode_evaluation_kept(args) -> dict:
     from dew.artifacts import Representations
     from dew.data.dataset import Loader
     from dew.objectives.base import Aux, Objective
+    from dew.telemetry.compiles import Compiles
     from dew.training import Trainer
 
     class Kept(Objective):
@@ -1340,21 +1341,25 @@ def mode_evaluation_kept(args) -> dict:
     trainer = Trainer(Kept(), optax.sgd(.01), key=jax.random.key(0))
     state, _, _ = trainer.place()
     batch = {"x": np.arange(4, dtype=np.float32)[:, None]}
-    data = Loader(train=lambda partition: iter([batch, batch]), val=lambda partition: iter([batch, batch]),
-                  records=16, batch=8)
+    data = Loader(train=lambda _: iter([batch] * 3), val=lambda _: iter([batch]), records=24, batch=8)
     kept = Path(args.run_dir) / "kept"
-    result = Evaluation.run(trainer.objective, state.variables, data.val, key=state.key, loss=True,
-                            scored_to=kept if jax.process_index() == 0 else None, mesh=trainer.device_mesh)
 
     class Combined(Kept):
         def _validation_scores(self, params, batch, step):
             return self.loss(params, batch, step)[0], self.evaluate(params, batch, step)
 
     live = Path(args.run_dir) / "live"
-    Trainer(Combined(), optax.sgd(.01), key=0).fit(
-        data, steps=2, eval_every=1, scored_to=live if jax.process_index() == 0 else None)
+    root = jax.process_index() == 0
+    with Compiles("_summed") as summed:
+        Trainer(Combined(), optax.sgd(.01), key=0).fit(
+            data, steps=3, eval_every=2, scored_to=live if root else None)
+        assert not summed.count
+        result = Evaluation.run(trainer.objective, state.variables, lambda _: iter([batch, batch]),
+                                key=state.key, loss=True, scored_to=kept if root else None,
+                                mesh=trainer.device_mesh)
+    assert summed.count == 1
     written = sorted(path.name for path in kept.iterdir())
-    assert sorted(path.name for path in (live / "step-1").iterdir()) == written
+    assert sorted(path.name for path in (live / "step-2").iterdir()) == written[:1]
     return {"scores": result.scalars, "written": written}
 
 

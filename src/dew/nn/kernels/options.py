@@ -799,9 +799,7 @@ class _Accepted(NamedTuple):
 
 
 def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
-    """Return the public results' formats. JAX discharges reference writes as extra output
-    buffers (`pxla.MutationData.out_mut`) absent from the user's tree. Ask JAX for their flat
-    formats and rebuild the tree from the ordinary outputs only."""
+    """JAX discharges reference writes as extra buffers absent from the user's output tree."""
     if isinstance(stage, jax.stages.Lowered):
         mutation = stage._lowering.compile_args.get("mut")
     else:
@@ -811,12 +809,24 @@ def _visible_outputs(stage: jax.stages.Lowered | jax.stages.Compiled):
         return stage.out_info
     if not stage.out_tree.num_leaves:
         return stage.out_tree.unflatten([])
-    slots = mutation.out_mut
-    # Both stages reconstruct out_info using out_tree. Never change a shared stage's tree.
     flat = copy.copy(stage)
-    flat.out_tree = jax.tree.structure(list(range(len(slots))))
-    return stage.out_tree.unflatten([leaf for leaf, index in zip(flat.out_info, slots, strict=True)
-                                     if index is None])
+    flat.out_tree = jax.tree.structure(list(range(len(mutation.out_mut))))
+    return stage.out_tree.unflatten(_ordinary(flat.out_info, mutation))
+
+
+def _ordinary(leaves, mutation):
+    return [leaf for leaf, slot in zip(leaves, mutation.out_mut, strict=True) if slot is None]
+
+
+def compiled_output_shapes(step: jax.stages.Compiled):
+    """Preserve layout and weak typing for consumers of a step, including after Ref discharge."""
+    executable = step._executable
+    if not isinstance(executable, pxla.MeshExecutable):
+        raise ValueError("an ahead step needs a JAX mesh executable to determine its result types")
+    avals = executable.out_avals
+    if executable._mut is not None:
+        avals = _ordinary(avals, executable._mut)
+    return _outputs(_visible_outputs(step), _weak_types_of(avals))
 
 
 def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, relowered: Relowered,
@@ -1848,8 +1858,12 @@ def _read_by[R](call: Callable[[], R]) -> tuple[R, Facts | None]:
 def _weak_types(traced: jax.stages.Traced) -> tuple[bool, ...]:
     """A trace's outputs' weak types, in their leaves' order: what an executable's `out_info` drops and its
     results over arrays keep (`_outputs`); none for an output of no array (a token's)."""
+    return _weak_types_of(traced.out_avals)
+
+
+def _weak_types_of(avals) -> tuple[bool, ...]:
     return tuple(isinstance(aval, jax_core.ShapedArray) and aval.weak_type
-                 for aval in jax.tree.leaves(traced.out_avals))
+                 for aval in jax.tree.leaves(avals))
 
 
 def _outputs(out_info, weak_types: tuple[bool, ...]):

@@ -568,7 +568,7 @@ class FitRun:
     one due at its last step, which runs after the step's final save (`Trainer._wind_down`)."""
     warmed: JSON = None
     """The last rung whose scoring programs were prepared."""
-    validation_shapes: dict[str, Batch] | None = None
+    validation_shapes: dict[str, list[Batch]] | None = None
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
         warm = self.startup.warm

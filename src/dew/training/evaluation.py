@@ -539,6 +539,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     tokens: list[int] | None = [0, 0] if objective.counts_tokens and loss else None
     seen: set = set()
     compiled: set = set()
+    first = None
     try:
         def open_source() -> None:
             # Each name is bound as it is built, so a failure part way
@@ -569,10 +570,14 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             records += int(np.sum(held[VALID_ROWS]))
             tokens = _counted_tokens(objective, held, tokens)
             produced = None
-            if alike and (signature := batch_signature(split_fields(batch)[0])) not in compiled:
-                compiled.add(signature)
-                _compiled_alike(objective, variables, batch, context, scored, mesh, split=split, loss=loss,
-                                evaluate=evaluating, score_key=score_key, reduced=len(compiled) == 1)
+            if alike:
+                device = shapes_of(split_fields(batch)[0])
+                signature = batch_signature(device)
+                if scored == 1 or signature not in compiled:
+                    compiled.add(signature)
+                    _compiled_alike(objective, variables, device, context, scored, mesh, split=split,
+                                    loss=loss, evaluate=evaluating, score_key=score_key, first=first)
+                    first = device if not scored else None
             if evaluating or loss:
                 # The objective scores under the mesh, as the step trains
                 # under it: the model's placements and its sequence and stage
@@ -589,7 +594,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             if scored == 0 and preview_enabled:
                 previews = _previewed(objective, variables, batch, context, preview_key=preview_key,
                                       scored=produced, root=root)
-            produced = batch = None
+            produced = batch = held = None
             scored += 1
             if (not metrics and not loss and not kept) or (warm and scored == WARM_BATCHES):
                 break
@@ -680,30 +685,35 @@ def _metrics_read(metrics: Sequence[Metric], batch: Batch, split: str) -> None:
 
 
 def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes, mesh: Mesh,
-                split: str, metrics: Sequence[Metric] = (), *, warming: bool = False) -> Batch | None:
-    """Admit a suite's first batch, keeping its placed device shapes where it will warm."""
+                split: str, metrics: Sequence[Metric] = (), *, warming: bool = False) -> list[Batch]:
+    """Validate the first batch. Keep only the shape prefix the equivalent offline pass reads."""
+    shapes = []
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
-        return None
+        return shapes
     source = iterator = None
     try:
-        def open_source() -> None:
+        def opened() -> None:
             nonlocal source, iterator
             source = batches(DataPartition.of(mesh))
             iterator = iter(source)
 
-        agreed(f"{split} iterator construction", open_source)
+        agreed(f"{split} iterator construction", opened)
         assert iterator is not None
-        # The phases `_score_split` walks for its first batch, so every rank meets its peers.
-        held, available = _next_batch(iterator, 0)
-        if available:
-            _, _, batch = _covered(mesh, held, None, 0, objective.inputs)
-            _admitted(objective, batch, set())
-            _metrics_read(metrics, batch, split)
+        last, seen = None, set()
+        for index in range(WARM_BATCHES if warming else 1):
+            held, available = _next_batch(iterator, index)
+            if not available:
+                break
+            held, last, batch = _covered(mesh, held, last, index, objective.inputs, place=placed_abstract)
+            held = None
+            _admitted(objective, batch, seen)
+            if not index:
+                _metrics_read(metrics, batch, split)
             if warming:
-                return jax.tree.map(shapes_of, split_fields(batch)[0])
-        return None
+                shapes.append(split_fields(batch)[0])
     finally:
         _close_source(iterator if iterator is not None else source)
+    return shapes
 
 
 WARM_BATCHES = 2
@@ -714,7 +724,7 @@ then a later one, which the accumulators pool into it."""
 def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batches: Split | Dataset | None,
                  mesh: Mesh, *, key: jax.Array, schedule: jax.Array,
                  averaged: Variables | None, metrics: Sequence[Metric], loss: bool,
-                 kept: bool = False, admitted: Batch | None = None) -> None:
+                 kept: bool = False, admitted: list[Batch] | None = None) -> None:
     """Collect the scoring and reduction programs over the first batches, matching the live warm pass.
     Episodic and host-read objectives run only when their inputs are available."""
     context = _context(key, 0, schedule, schedule, averaged)
@@ -725,13 +735,17 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     if isinstance(batches, Dataset):
         from dew.data.compile import held
         batches = held(batches, objective=objective.data())
-    iterator = (iter(batches(DataPartition.of(mesh))) if admitted is None
-                else itertools.repeat(admitted, WARM_BATCHES))
-    try:
-        laid = (placed_abstract(mesh, _validated(batch)) if admitted is None else batch
-                for batch in itertools.islice(iterator, WARM_BATCHES))
-        _compile_scores(objective, variables, laid, context, mesh, loss, evaluating,
+    def prepare(shapes):
+        _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
                         _folded(context.key, _SCORE))
+
+    if admitted is not None:
+        prepare(admitted)
+        return
+    iterator = iter(batches(DataPartition.of(mesh)))
+    try:
+        prefix = itertools.islice(iterator, WARM_BATCHES)
+        prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
     finally:
         _close_source(iterator)
 
@@ -764,11 +778,12 @@ def _admitting(mesh: Mesh, phase: str, prepare: Callable[[], None]) -> None:
 
 def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
                     index: int, mesh: Mesh, *, split: str, loss: bool, evaluate: bool, score_key: jax.Array,
-                    reduced: bool) -> None:
-    """At the first batch, repeat the signature to compile both branches of accumulation."""
+                    first: Batch | None) -> None:
+    """Compile a sum only when the second batch exists, even when its signature repeats."""
     def prepare():
-        _compile_scores(objective, variables, [batch] * (2 if reduced else 1), context, mesh,
-                        loss, evaluate, score_key, reduce=reduced)
+        prefix = [batch] if first is None else [first, batch]
+        _compile_scores(objective, variables, prefix, context, mesh, loss, evaluate, score_key,
+                        reduce=index < WARM_BATCHES)
     _admitting(mesh, f"{split} evaluation's programs compiled at batch {index}", prepare)
 
 
@@ -792,15 +807,20 @@ def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
     return batch, available
 
 
-def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int, inputs: InputSpec | None
-             ) -> tuple[Batch, Batch, Batch]:
+def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
+             inputs: InputSpec | None, *, place: Callable[[Mesh, Batch], Batch] = shard_batch
+             ) -> tuple[Batch, Batch | None, Batch]:
     """Check token bounds before placement. Cover a drained rank with a copy marked as all
     repeats, and agree any error before scoring it."""
-    def cover() -> tuple[Batch, Batch, Batch]:
+    def cover() -> tuple[Batch, Batch | None, Batch]:
         if batch is not None:
             if inputs is not None:
                 inputs.bounded(batch)
-            held = kept = _validated(batch)
+            held = _validated(batch)
+            # Only a drained rank needs to replay a previous share. Retain the host rows,
+            # never a placed copy. A reader can also yield process-local device arrays.
+            kept = None if jax.process_count() == 1 else jax.tree.map(
+                lambda x: jax.device_get(x) if isinstance(x, jax.Array) else x, held)
         elif last is None:
             raise ValueError(
                 f"process {jax.process_index()}'s reader yields no batch while a peer's yields one; "
@@ -808,7 +828,7 @@ def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int, in
                 "(`VALID_ROWS` False), and a reader of your own has to as well")
         else:
             held, kept = {**last, VALID_ROWS: np.zeros(rows_of(last), bool)}, last
-        return held, kept, shard_batch(mesh, held)
+        return held, kept, place(mesh, held)
 
     return agreed(f"batch cover and placement {index}", cover)
 
@@ -1077,7 +1097,7 @@ class Evaluator[L, E]:
     tracker: Tracker | None
     ranks: bool
 
-    def admitted(self, plan: FitPlan) -> dict[str, Batch] | None:
+    def admitted(self, plan: FitPlan) -> dict[str, list[Batch]] | None:
         """Validate each suite before training. Retain only the input shapes for compile-only warming."""
         shapes = agreed_same("validation warmup", lambda: plan.evaluates_midway and self.preparable(plan))
         scheduled = plan.midway_suites() if shapes else ()
@@ -1085,7 +1105,7 @@ class Evaluator[L, E]:
         for split, suite in plan.suites.items():
             batch = admit_split(self.objective, suite.data, self.mesh, split, suite.metrics,
                                 warming=scheduled is None or split in scheduled)
-            if batch is not None:
+            if batch:
                 batches[split] = batch
         return batches if shapes else None
 
@@ -1098,7 +1118,7 @@ class Evaluator[L, E]:
             for _, suite, loss in self.scored(plan, plan.midway_suites()))
 
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-             links: Mapping[str, Link], batches: Mapping[str, Batch] | None) -> None:
+             links: Mapping[str, Link], batches: Mapping[str, list[Batch]] | None) -> None:
         """Compile an admitted pass. A pool confirms every local program before any rank runs it."""
         with region("evaluate"):
             if batches is None:
@@ -1109,7 +1129,7 @@ class Evaluator[L, E]:
         noted_outside(self.mesh, "the evaluations' programs warmed")
 
     def warmed_ahead(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-                     links: Mapping[str, Link], *, batches: Mapping[str, Batch] | None = None) -> None:
+                     links: Mapping[str, Link], *, batches: Mapping[str, list[Batch]] | None = None) -> None:
         """Use the same program builder for an offline plan and a live run's abstract warm pass.
         Live runs use their already admitted batches. An offline build opens its own validation reads."""
         if not plan.evaluates:
