@@ -2042,7 +2042,13 @@ def held_hook(hook: Callable | None, key: tuple, make: Callable, *, store: colle
             # A closure or callable may reach an array its caller's trace made: never held across calls.
             return make()
         try:
-            identity = None if hook is None else _Identity(hook)
+            if extract is None:
+                # Immutable analysis results share across equivalent FieldHooks
+                # and their Prepared wrappers. Guard each identity against reuse.
+                leaves = []
+                identity = tuning._held_key(source, leaves), tuple(map(_Identity, leaves))
+            else:
+                identity = None if hook is None else _Identity(hook)
         except TypeError:
             return make()
 

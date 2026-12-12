@@ -123,28 +123,24 @@ def _gated_backward(generation_name: str, width: int, accurate: bool, hooks: str
         return op, ba, op.derived(ba, generation.gpu_target())
 
 
-def _least_beyond(op, ba, generation_name: str):
-    with generation.assumed(generation_name):
-        target = generation.gpu_target()
-        own = targets.shared_budget(target)
+def _least_beyond(op, ba, target):
+    own = targets.shared_budget(target)
 
-    def fits(factor: float) -> bool:
-        with generation.assumed(generation_name):
-            return op._has_config(ba, dataclasses.replace(target, shared_limit=int(own * factor)))
+    def at(factor):
+        return dataclasses.replace(target, shared_limit=int(own * factor))
 
     low, high = 1.0, 4.0
-    if not fits(high):
+    if not op._has_config(ba, at(high)):
         return None
     while high - low > 1 / 256:
         mid = (low + high) / 2
-        low, high = (low, mid) if fits(mid) else (mid, high)
-    with generation.assumed(generation_name):
-        return op.derived(ba, dataclasses.replace(target, shared_limit=int(own * high)))
+        low, high = (low, mid) if op._has_config(ba, at(mid)) else (mid, high)
+    return op.derived(ba, at(high))
 
 
-def _template_step(query, key, value):
+def _template_step(query, key, value, *, causal=True):
     def loss(q, k, v):
-        return scaled_dot_product_attention(q, k, v, implementation="template", causal=True).astype(
+        return scaled_dot_product_attention(q, k, v, implementation="template", causal=causal).astype(
             jnp.float32).sum()
 
     return jax.grad(loss, argnums=(0, 1, 2))(query, key, value)
@@ -338,7 +334,7 @@ def _backward_rows() -> list[Row]:
                             any(r for _, _, r in c["kernels"].values()) for c in refusals)
 
                 return KernelCase(f"backward-{label}", lambda: (backward, (q, k, k, q, shapes))), judge
-            least = _least_beyond(op, ba, gen)
+            least = _least_beyond(op, ba, target)
             assert least is not None, (gen, label)
 
             def beyond(record: dict) -> None:
@@ -996,29 +992,22 @@ def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic
                     initial=i), natural=nat, residuals=template.Kept.SPLIT) for nat in (False, True))
             ).trace(q, kv, kv, params, init).lower(lowering_platforms=("cuda",))
 
-    shape = _sd(1, 333, 12, 64)
-    tiles = attention_mosaic.BackwardTiles(block_q=64, block_k=64, stages=3, consumers=1, fused=True,
-                                           family="mma.sync.fed", columns=1)
     mesh120 = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm120")
-    with (generation.assumed("sm120"), jax.sharding.use_abstract_mesh(mesh120),
-          tuning.pinned({attention_mosaic.MosaicBackward: tiles})):
-        for causal in (False, True):
-            with tuning.seen() as found:
-                jax.jit(lambda q, k, v, c=causal: jax.grad(
-                    lambda a, b, d: jnp.sum(scaled_dot_product_attention(
-                        a, b, d, causal=c, implementation="template").astype(jnp.float32)),
-                    argnums=(0, 1, 2))(q, k, v)).trace(shape, shape, shape).lower(
-                    lowering_platforms=("cuda",))
-            assert [e.config for e in found if isinstance(e.op, attention_mosaic.MosaicBackward)] == [tiles]
+
+    def lower(shape, causal):
+        with tuning.seen() as found:
+            jax.jit(functools.partial(_template_step, causal=causal)).trace(
+                shape, shape, shape).lower(lowering_platforms=("cuda",))
+        (selected,) = [e.config for e in found if isinstance(e.op, attention_mosaic.MosaicBackward)]
+        return selected
 
     short120 = _sd(1, 64, 4, 32)
-    with generation.assumed("sm120"), jax.sharding.use_abstract_mesh(mesh120), tuning.seen() as unpinned:
-        jax.jit(lambda q, k, v: jax.grad(
-            lambda a, b, d: jnp.sum(scaled_dot_product_attention(
-                a, b, d, causal=False, implementation="template").astype(jnp.float32)),
-            argnums=(0, 1, 2))(q, k, v)).trace(short120, short120, short120).lower(
-            lowering_platforms=("cuda",))
-    (chosen,) = [e.config for e in unpinned if isinstance(e.op, attention_mosaic.MosaicBackward)]
+    tiles = attention_mosaic.BackwardTiles(64, 64, 3, 1, fused=True, family="mma.sync.fed")
+    with generation.assumed("sm120"), jax.sharding.use_abstract_mesh(mesh120):
+        with tuning.pinned({attention_mosaic.MosaicBackward: tiles}):
+            for causal in (False, True):
+                assert lower(_sd(1, 333, 12, 64), causal) == tiles
+        chosen = lower(short120, False)
     assert isinstance(chosen, attention_mosaic.BackwardTiles)
     fed_fam = attention_mosaic_program.bundle_of(chosen, jnp.bfloat16, target=generation.gpu_target("sm120"))
     assert (chosen.fused and not chosen.shared_keys and chosen.family == "mma.sync.fed"

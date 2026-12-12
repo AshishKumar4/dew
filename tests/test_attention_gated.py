@@ -91,9 +91,10 @@ def test_epilogue_register_liveness():
     rows, width = cfg.block_q, 256
     carried = [(rows, width, jnp.float32)]
 
-    def price(hook):
+    def price(hook, kinds=(), dtypes=()):
         plan = attention_mosaic_program.forward_block_plan(
-            width, None, jnp.bfloat16, has_output_mod=True, training=False, output=(hook, (), ()), rows=rows)
+            width, None, jnp.bfloat16, has_output_mod=True, training=False,
+            output=(hook, kinds, dtypes), rows=rows)
         return registers._epilogue_registers(family, carried, rows, width, jnp.bfloat16,
                                              residuals=False, plan=plan), plan
 
@@ -126,11 +127,7 @@ def test_epilogue_register_liveness():
         return jax.lax.cond(choose > 0, lambda y: (jnp.sin(y), branched(y)),
                             lambda y: (jnp.cos(y), y), x)[0]
 
-    plan_f = attention_mosaic_program.forward_block_plan(
-        width, None, jnp.bfloat16, has_output_mod=True, training=False,
-        output=(first_branch, (template.Kind.HEAD,), ("float32",)), rows=rows)
-    assert registers._epilogue_registers(family, carried, rows, width, jnp.bfloat16,
-                                         residuals=False, plan=plan_f) == serial
+    assert price(first_branch, (template.Kind.HEAD,), ("float32",))[0] == serial
 
     def prologue(q, positions):
         return siblings(q.astype(jnp.bfloat16)) + positions.astype(jnp.float32)
@@ -140,13 +137,32 @@ def test_epilogue_register_liveness():
     for hook in (prologue, jax.jit(prologue)):
         assert registers.prologue_registers(family, rows, width, jnp.float32, hook, (), (), ()) == expected
 
+    traces = []
+
+    class Counted(template.Capped):
+        def __call__(self, *args):
+            traces.append(args[0].shape)
+            return super().__call__(*args)
+
+    for _ in range(2):
+        capped = tuning.prepared_as(Counted(4.0))
+        attention_mosaic_program.score_places(template.Hooks(score=Hook(capped)))
+    assert len(traces) == 1
+
+    @tuning.one_call
     def captured():
         bias = jnp.asarray(0.125, jnp.float32)
-        hooks = template.Hooks(score=Hook(lambda s, q, k: s + bias))
-        attention_mosaic_program.hook_reduces(hooks)
-        attention_mosaic_program.score_places(hooks)
-        attention_mosaic_program.varying_slopes(hooks)
-        attention_mosaic_program.transposable(hooks)
+        def score(s, q, k):
+            traces.append(s.shape)
+            return s + bias
+
+        hooks = template.Hooks(score=Hook(score))
+        for probe in (attention_mosaic_program.hook_reduces, attention_mosaic_program.varying_slopes,
+                      attention_mosaic_program.transposable, attention_mosaic_program.score_places):
+            probe(hooks)
+            count = len(traces)
+            probe(hooks)
+            assert len(traces) == count
         return weakref.ref(bias)
 
     ref = captured()
@@ -232,8 +248,6 @@ def test_epilogue_caching_and_sharded_xla_hook():
     def xla_gated(out, gate):
         return template.output_hooked_rows(out, _gate, (Side(gate, template.Kind.OUTPUT),))
 
-    def xla_step(out, gate):
-        return jax.grad(lambda o, g: xla_gated(o, g).sum(), argnums=(0, 1))(out, gate)
 
     shape = (2, 64, 4, 32)
     mesh = _device("sm90", (("data", 2),))
