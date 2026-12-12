@@ -1161,6 +1161,9 @@ def with_bounds(opt_state: optax.OptState, bounds: Mapping[str, tuple[float, flo
     """`opt_state` with each bounded param group's clamp (`BoundsState`) set to `bounds`' interval for its
     group, by name, each leaf's in its own dtype and placement: a resumed run clamps to the interval it
     states, as it steps at the rate it states (`with_rates`)."""
+    if not bounds:
+        return opt_state
+
     def put(path: jax.tree_util.KeyPath, node):
         if not isinstance(node, BoundsState):
             return node
@@ -2194,7 +2197,7 @@ class OptimConfig:
         fields in its state (`dew.optim_schedules.scheduled_solver`), so runs at
         rates of one schedule's timings compile one step. A `stated` build's
         solvers hold no step horizons in a fresh state, which the run sets on
-        every state it steps (`horizons`, `with_horizons`).
+        every state it steps (`horizons`, `with_rates`).
         """
         make, opts = self.optimizer.factory(), dict(self.optimizer.options())
         # Gauss-Newton solves its own direction, which it caps at `clip` (the gradient it is handed
@@ -2376,7 +2379,7 @@ class OptimConfig:
     def horizons(self, steps: int | None, clocked: bool = False) -> dict[str | None, dict[str, int | float]]:
         """The step horizons each of `build`'s solvers holds in its state (`RateState.horizons`), over a
         run of `steps` updates, by param group as `rates`: a `stated` build's, which a run sets on every
-        state it steps (`with_horizons`); none of a constant or of a schedule over a `clocked` run's
+        state it steps (`with_rates`); none of a constant or of a schedule over a `clocked` run's
         progress."""
         def of(rate: float | ScheduleBase) -> dict[str, int | float]:
             if not isinstance(rate, ScheduleBase) or (clocked and rate.run_relative()):

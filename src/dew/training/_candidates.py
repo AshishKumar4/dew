@@ -27,7 +27,7 @@ from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
-from dew.distributed.placement import Placement, Validation, allocated_bytes, placed_bytes, placed_shapes
+from dew.distributed.placement import Placement, Validation, allocation, device_bytes, placed_shapes
 from dew.held_updates import holds_back
 from dew.mesh import FSDP_AXIS
 from dew.nn.backbones.looping import planned_gathering
@@ -48,11 +48,12 @@ from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes
 from dew.objectives.drawn import owning
 from dew.objectives.lm.chunked import head_products
-from dew.state import Accumulation, TrainState, apart, taken, together
+from dew.state import TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
+from dew.training._windows import window_shapes
 from dew.training.ahead import stepping_whole, whole_steps
-from dew.training.diloco import group_of, windowed
+from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
 from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
@@ -164,31 +165,20 @@ class StepSettings[LossT, EffectsT]:
 
 @dataclasses.dataclass(frozen=True)
 class Stepping[LossT, EffectsT]:
-    """What a fit search's candidates read of the run, as it stands as it plans (`Trainer._stepping`): the
-    run's settings (`StepSettings`), the value its step traces from beside its arguments, read as each
-    candidate is made at the rung the search stands at (`step_key`, `Trainer._step_key`), where it places
-    a state (`shardings`), its loss's traced shapes (`loss_shape`), where its step keeps a pipelined run
-    (`staging`), its window's accumulation (`initialize_accumulation`), the device steps its batch runs
-    before its model (`device`: its phase's, `PhasePasses.device`), its step's body (`step_body`) and the
-    fields it fetches (`fetched`), the mesh it traces on (`traced_on`), how its batches are cut and counted
-    (`shape`), how
-    the layout validates a state it holds between steps (`validation`) and whether and how a step lays out
-    its window (`builds_window`, `window_of`): read here, none off the trainer itself (row 4555)."""
+    """The phase's immutable inputs and the trainer operations needed to lower one candidate."""
 
     settings: StepSettings[LossT, EffectsT]
     step_key: Callable[[], Hashable | None]
     shardings: Callable[[TrainState], Placement[TrainState]]
     loss_shape: Callable[..., tuple]
     staging: StageLocal
-    initialize_accumulation: Callable[..., TrainState]
+    sampled_passes: bool
     device: tuple[DeviceStep, ...]
     step_body: Callable[..., Callable]
     fetched: Callable[..., TrainState]
     traced_on: TracedOn
     shape: RunShape
     validation: Callable[[TrainState], Validation]
-    builds_window: Callable[[TrainState, Candidate, int], bool]
-    window_of: Callable[[TrainState, Candidate, int, Accumulation | None], TrainState]
     commit_body: Callable[..., Callable] | None = None
     """The commit of a window its step's microbatches pool apart (`commits_apart`,
     `Transaction.commit_window`); None where a run's step is its own (a custom one's)."""
@@ -502,7 +492,7 @@ def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | No
     if mesh is not None:
         return {}
     arguments = [*apart(candidate.prepared), rows]
-    return {device: placed_bytes(arguments, device=device, memory="device") for device in jax.local_devices()}
+    return device_bytes(arguments, jax.local_devices(), memory="device")
 
 
 def _rows_share(given: Batch) -> float:
@@ -540,11 +530,10 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     made = ([] if prepared.compute is None or holds_copies(state.compute, copies,
                                                            prepared.compute.get(GATHERED_COPY))
             else [prepared.compute])
-    # Their bytes among the step's arguments as XLA counts them (`placed_bytes`), and beside it as the
-    # pools charge them, one allocation a shard (`allocated_bytes`).
-    built = 0 if mesh is not None else placed_bytes([*made, *fresh])
-    held = 0 if mesh is not None else (prefetched_bytes(batch, placement, stepping.shape.prefetch)
-                                       + allocated_bytes([*made, *fresh]))
+    held = built = 0
+    if mesh is None:
+        held, built = allocation((made, fresh))
+        held += prefetched_bytes(batch, placement, stepping.shape.prefetch)
     jitted = step_program(stepping, shapes, copies, shardings, placement, replicated, split)
     part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
     # The batch as shapes with the placement it is read under, whoever lowers it: a lowering over the host
@@ -610,34 +599,33 @@ class Prepared(NamedTuple):
 
 def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
                                   schedule: Schedule, split: int, narrow: bool) -> Prepared:
-    """The loss's shapes (None under a custom step), the narrow copies and the state's shapes with the
-    accumulation of an update's window, `split` microbatches a step (DiLoCo's groups' `windowed`), and
-    the copies the step builds, as it traces them over microbatches of `batch`'s shapes, none where
-    `narrow` is off; and the loss's forward program that trace made (None under a custom step)."""
+    """One loss trace supplies the copies, input geometry and window for this microbatch."""
     settings = stepping.settings
     window = split * settings.accumulation
+    if settings.step is not None:
+        return Prepared(None, {}, dataclasses.replace(state, compute=None), None)
     with group_of(state, batch) as (view, rows):
-        traced, shapes = (None, None) if settings.step is not None else stepping.loss_shape(
-            view, rows, window, split)
-    if shapes is not None:
+        traced, shapes, records = stepping.loss_shape(view, rows, window, split)
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
-    # A step the trainer composes narrows, from the loss it traced; a custom step's traces none (`traced`
-    # None).
-    narrows = narrow and copies_narrow(settings, state)
-    reads = state_reads(state, traced) if traced is not None and narrows else None
-    copies = reads.casts if reads is not None else {}
-    handed = handed_of(stepping, state, window, shared=shapes is not None and pooled_by_mean(shapes[0]))
-    compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
-                             state.variables) if copies or handed is not None else None
-    # Its window over its own copies, whose handed ones' stacked partial sums it pools (`empty_window`).
-    prepared = windowed(lambda state, rows, *, shape_only: stepping.initialize_accumulation(
-        state, rows, shapes, window=window, split=split, shape_only=shape_only),
-        dataclasses.replace(state, compute=compute), batch)
+        copies = state_reads(state, traced).casts if narrow and copies_narrow(settings, state) else {}
+        handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
+        compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
+                                 state.variables) if copies or handed is not None else None
+        prepared = dataclasses.replace(state, compute=compute)
+        single = view if state.inner is not None else prepared
+        held = window_shapes(single, rows, shapes, records, window=window, split=split,
+                             objective=settings.objective, sampled=stepping.sampled_passes)
+    if state.inner is None:
+        prepared = held
+    elif held.window is not view.window:
+        groups = jax.tree.leaves(state.inner.variables)[0].shape[0]
+        prepared = prepared.with_window(jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct((groups, *x.shape), x.dtype), held.window))
     return Prepared(shapes, copies, prepared, traced)
 
 
-def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, window: int, *,
-                               shared: bool) -> HandedCopies | None:
+def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, records: Batch,
+                               window: int, *, shared: bool) -> HandedCopies | None:
     """Gather eligible matrices once per update and reduce their partial sums at commit.
     The decoder selects matrices relative to its own parameters. The window holds them at
     their paths in the objective, so other modules' gradients retain their normal placement."""
@@ -657,7 +645,10 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     if (loop is None or loop.blocks is not None or not (loop.gathered or settings.loop_gathered)
             or not gatherable(loop, variables, decoder.gathered_span(), mesh.shape.get(FSDP_AXIS, 1))):
         return None
-    gathered = gathered_axes(stream_axes(settings.layout.axis_rules))
+    # The decoder sees shifted, transformed inputs. A sequence axis may not divide this length.
+    shape = settings.objective.loop_input_shape(records)
+    tokens = () if shape is None else stream_axes(settings.layout.axis_rules, token_shape=shape, mesh=mesh)
+    gathered = gathered_axes(tokens)
     axes = stacked_axes(mesh, gathered)
     if not axes or splits_beside(mesh, gathered):
         return None

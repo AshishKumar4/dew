@@ -536,7 +536,7 @@ class Layout:
         """`placement`, the shardings of a train state (`state`'s, its arrays or their shapes), with each
         field `host` names in pinned host memory but its leaves of no dimensions: an update count, a
         schedule's rate and horizons, a hyperparameter, which the run's own code reads as a value outside the
-        step (a fresh or restored state's rate, `dew.optim_schedules.with_horizons`), computed on where it
+        step (a fresh or restored state's rate, `dew.optim_schedules.with_rates`), computed on where it
         lies, and which XLA computes on in device memory alone (row 15761: E1200
         CompileTimeHostOffloadOutputLocationMismatch before a GH200's first step). Their bytes are none worth
         keeping off the device; the moments, one value a parameter's element, are."""
@@ -901,26 +901,34 @@ def placeable(field) -> bool:
         for leaf in jax.tree.leaves(field))
 
 
-def placed_bytes(tree, placement: Placement | None = None, *, device: Hashable | None = None,
-                 memory: str | None = None) -> int:
-    """The bytes a device holds of `tree`'s arrays, each laid out as its sharding places it (abstract
-    arrays carry their sharding) or as `placement` places it: `device`'s, none of a leaf placed on other
-    devices, where given; those in `memory` alone where given (`"device"`, a device's own memory: a bank in
-    its host's pinned memory is none of it). A key's data counts as its buffer holds it (its dtype's
-    itemsize); a host value of no dtype (a Python count among a step's fields) is none of it."""
+def _shards(tree, placement=None, memory: str | None = None):
+    """Visit each device array once, with its placement and the size of one shard."""
     leaves = jax.tree.leaves(tree)
     placed = None if placement is None else jax.tree.leaves(placement)
     if placed is not None and len(placed) != len(leaves):
         raise ValueError(f"a placement of {len(placed)} leaves places a tree of {len(leaves)}")
-    total = 0
     for index, leaf in enumerate(leaves):
-        if not isinstance(leaf, jax.Array | jax.ShapeDtypeStruct):
-            continue
-        sharding: jax.sharding.Sharding = leaf.sharding if placed is None else placed[index]
-        if ((memory is None or (sharding.memory_kind or "device") == memory)
-                and (device is None or device in sharding.device_set)):
-            total += math.prod(sharding.shard_shape(np.shape(leaf))) * leaf.dtype.itemsize
-    return total
+        if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct):
+            sharding = leaf.sharding if placed is None else placed[index]
+            if memory is None or (sharding.memory_kind or "device") == memory:
+                yield sharding, math.prod(sharding.shard_shape(leaf.shape)) * leaf.dtype.itemsize
+
+
+def placed_bytes(tree, placement: Placement | None = None, *, device: Hashable | None = None,
+                 memory: str | None = None) -> int:
+    """One shard per array, optionally restricted to a memory kind and a particular device."""
+    return sum(size for sharding, size in _shards(tree, placement, memory)
+               if device is None or device in sharding.device_set)
+
+
+def device_bytes(tree, devices, placement: Placement | None = None, *, memory: str | None = None
+                 ) -> dict[Hashable, int]:
+    """Total each distinct placement once, then credit the devices holding its shards."""
+    sizes = collections.Counter()
+    for sharding, size in _shards(tree, placement, memory):
+        sizes[sharding] += size
+    return {device: sum(size for sharding, size in sizes.items() if device in sharding.device_set)
+            for device in devices}
 
 
 ALLOCATION_BYTES = 256
@@ -928,12 +936,17 @@ ALLOCATION_BYTES = 256
 `kMinAllocationSize`): a shard of 4 bytes takes 256 of its pool."""
 
 
+def allocation(tree) -> tuple[int, int]:
+    """Return allocator charge and the payload XLA counts among its arguments."""
+    charged = payload = 0
+    for _, size in _shards(tree):
+        payload += size
+        charged += -(-size // ALLOCATION_BYTES) * ALLOCATION_BYTES
+    return charged, payload
+
+
 def allocated_bytes(tree) -> int:
-    """The bytes a device's BFC pool charges for `tree`'s arrays placed on it, one allocation a shard
-    (`placed_bytes`, each rounded up to `ALLOCATION_BYTES`): what a fit check places beside a step's
-    temporaries (`dew.training.memory.placeable_beside`)."""
-    unit = ALLOCATION_BYTES
-    return sum(-(-placed_bytes(leaf) // unit) * unit for leaf in jax.tree.leaves(tree))
+    return allocation(tree)[0]
 
 
 def placed_shapes[TreeT](tree: TreeT, placement: Placement[TreeT], *, weak: bool = False) -> TreeT:

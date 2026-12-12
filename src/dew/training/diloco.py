@@ -33,7 +33,7 @@ from dew.mesh import DILOCO_AXIS
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
 from dew.state import REPLICA_FIELDS, Replicas, ReplicaState, TrainState
-from dew.training.transaction import cleared, example_groups, window_dropped
+from dew.training.transaction import example_groups, window_dropped
 
 DILOCO_ON_HOST = 8471
 """The ledger row of DiLoCo on a run that keeps its variables on the host (`DiLoCo.admits`,
@@ -230,33 +230,6 @@ def group_of(state: TrainState, batch: Batch) -> Iterator[tuple[TrainState, Batc
         (jnp.shape(leaf)[0] // groups, *jnp.shape(leaf)[1:]) if jnp.ndim(leaf) else (), leaf.dtype), batch)
     with example_groups(groups, 0):
         yield view, share
-
-
-def windowed(initialize: Callable, state: TrainState, batch,
-             place: Callable[[TrainState], Placement[TrainState]] | None = None) -> TrainState:
-    """`initialize(state, batch, shape_only)` (the trainer's window of a batch's shapes,
-    `dew.training._windows.empty_window`) of `state` and `batch`, its shapes alone unless `place` gives the
-    state's placement (`Trainer.shardings`) to allocate it on. Under DiLoCo, of one group's view, its
-    inner state and its share of the batch's rows, the window stacked over the groups as the inner
-    state's: allocated, each group's empty (`cleared`), where `place` puts the stacked window, so no
-    group's rows split over the groups."""
-    if state.inner is None:
-        return initialize(state, batch, shape_only=place is None)
-    groups = jax.tree.leaves(state.inner.variables)[0].shape[0]
-    with group_of(state, batch) as (view, share):
-        held = initialize(view, share, shape_only=True)
-    if held.accumulation is view.accumulation:
-        return state
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct((groups, *leaf.shape), leaf.dtype),
-                          held.accumulation)
-    if place is None:
-        return state.with_window(shapes)
-    placement = place(state.with_window(shapes)).window
-    # The zeros are made inside the program, so they are placed as `placement` places them, never whole.
-    def made():
-        return jax.vmap(cleared)(jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), shapes))
-    window = owned_program(made, out_shardings=placement)()
-    return state.with_window(window)
 
 
 def grouped(shardings: Callable[[TrainState], Placement[TrainState]],

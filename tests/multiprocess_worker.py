@@ -2268,8 +2268,8 @@ def mode_whole_validation(args) -> dict:
     index = int(args.part)
     root = Path(args.run_dir) / f"process{jax.process_index()}"
     windows = corpus_windows(root / "corpus")
-    # What compiles while a pass scores but its signatures' programs compiled alike first (`_compiled_alike`).
-    with compiled_while(evaluation, "_score_split", apart="_compiled_alike") as compiled:
+    # Exclude the coordinated admission. Any later compile while scoring is a miss.
+    with compiled_while(evaluation, "_score_split", apart="_admitting") as compiled:
         passes = {name: evaluated(name, windows, root / name) for name in POOLED[index]}
         if not index:
             grown(windows)

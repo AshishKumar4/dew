@@ -143,10 +143,7 @@ def layered(rows, weights):
 
 
 def test_a_scans_stack_of_the_batchs_rows_scales_with_them():
-    """A scan's stack of per-layer outputs over the batch, assigned at the zeros a broadcast makes before its
-    loop, descends from the batch's rows: a split of the batch holds a share of it (`LiveSet.scaled`), where
-    it was read as descending from none, so a looped step's stacks (44.69 GiB of a 0.8B-shaped decision
-    step's 86 at 16 rows) were priced as no split's, its next split forecast too fine (row 15374)."""
+    """A broadcast initializes the stack, but each layer writes a batch-dependent value."""
     rows = jax.ShapeDtypeStruct((64, 128), jnp.float32)
     weights = jax.ShapeDtypeStruct((8, 128, 128), jnp.float32)
     with uncached():
@@ -159,6 +156,8 @@ def test_a_scans_stack_of_the_batchs_rows_scales_with_them():
     assert held is not None and held.scaled >= sum(buffer.bytes for buffer in stacked)
     arrays = sum(buffer.bytes for buffer in live if buffer.kind == "temporary")
     assert arrays == held.allocation["arrays"] and arrays > 0
+    assert sum(held.allocation[key] for key in ("scaled", "fixed", "unknown")) == arrays
+    assert held.allocation["scaled"] >= sum(x.bytes for x in stacked if x.kind == "temporary")
     assert held.allocation["allocated"] == compiled.memory_analysis().temp_size_in_bytes
 
 

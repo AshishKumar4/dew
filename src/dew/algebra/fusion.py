@@ -591,12 +591,14 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
 def _flattens(equation: jcore.JaxprEqn, form: Form) -> bool:
     """Whether the rows a product of `form` holds in several axes (`product_form`) merge into one as its
     operands are laid out (`_product`): no axis of either is empty, a product of no rows or depth having no
-    work to launch, and each operand its rows are read from lies flat as a merge keeps it (`_placeable`):
-    each such product stays as written, every placement its own."""
+    work to launch, and each value of its rows lies flat as a merge keeps it (`_placeable`), each operand its
+    rows are read from and, for x @ W, the rows it makes, which its replay lays back (`_laid`): each such
+    product stays as written, every placement its own (a sequence axis placed on a mesh axis, a layout's
+    sequence parallelism). Its region over them flattened then has a layout plan (`_laid_plan`)."""
     if any(0 in shape_of(var) for var in equation.invars):
         return False
-    return all(_placeable(forms.aval(var), shape_of(var)[:-1])
-               for var in (equation.invars if form.transpose_lhs else equation.invars[:1]))
+    rows = equation.invars if form.transpose_lhs else (equation.invars[0], *equation.outvars)
+    return all(_placeable(forms.aval(var), shape_of(var)[:-1]) for var in rows)
 
 
 def _follows(operand: tuple[int, ...], shape: tuple[int, ...]) -> bool:
@@ -942,11 +944,11 @@ def _regions(index: Index) -> list[Region]:
             # A product of rows held in several axes (a model's `[batch, sequence, features]`) is the
             # template's over its rows flattened, its region replayed so (`_Laid`); its kernel gradient,
             # whose rows it contracts, alone, its consumers XLA's after it (`gemm.gemm_t`'s).
+            if not _flattens(equation, form):
+                continue
             (out,) = equation.outvars
             alone = _planned(jaxpr, Region((start,), region_inputs(jaxpr, (start,)), (out,), start + 1, start,
                                            form))
-            if not _flattens(equation, form):
-                continue
             if form.transpose_lhs:
                 if index.readers.get(out) or out in escaping:
                     found.append(alone)

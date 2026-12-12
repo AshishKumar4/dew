@@ -942,14 +942,9 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
                   if term is not None and not is_along)]
 
     roots = derivation_roots(ref)
-    declared_roots = [ref(root) for root in region.roots()]
-    declared = Term.bundle(Vec[Term](*declared_roots) if declared_roots else Vec[Term].empty())
     bundle = Term.bundle(Vec[Term](*roots) if roots else Vec[Term].empty())
-    graph.register(declared, bundle)
+    graph.register(bundle)
     schedule = cost.walk(tile.target)
-    # One model prices the declared program and the forms: a node of both is worked once (`cost._worked`).
-    timed = cost.model(region, schedule)
-    _, before = extract.cheapest(graph, declared, timed)
     floors = _floors(graph, region, reductions)
     facts = seq(rules.FACTS.saturate(), derivation.shapes.saturate(), derivation.walking.saturate(),
                 _sets().floored.saturate())
@@ -975,8 +970,8 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
     if parts:
         bundle = Term.bundle(Vec[Term](*roots, *parts))
         graph.register(bundle)
-    chosen, after = engine.extracted(graph, bundle, _priced(timed, schedule), exact=tile.declaration.exact,
-                                      checked=ALGEBRA.value.checked)
+    chosen, after = engine.extracted(graph, bundle, _priced(cost.model(region, schedule), schedule),
+                                     exact=tile.declaration.exact, checked=ALGEBRA.value.checked)
     held = iter(chosen[len(roots):])
     accumulated, added = [], []
     for index in range(len(reductions)):
@@ -991,10 +986,7 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
                          if any(terms.made_by(term) in _READINGS for term in terms.subterms(form)))
         raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
                       "monoid or a decoupled exponent")
-    report = engine.AlgebraReport(region.equations, tuple(saturated.fired), saturated.fired,
-                                   saturated.limits, saturated.iterations, engine.node_count(graph),
-                                   saturated.limited, before.value, after.value,
-                                   time.perf_counter() - tile.began)
+    report = engine.reported(graph, region.equations, saturated, tile.began, after.value)
     extra_pad = (None,) * (len(anchors) + 2 * len(scales))
     count = len(reductions) + len(anchors) + 2 * len(scales)
     steps, merges, finished = chosen[:count], chosen[count:2 * count], iter(chosen[2 * count:])

@@ -9,6 +9,7 @@ each device's free bytes (`dew.training.memory`), and the search bounds how many
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -36,7 +37,7 @@ from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.host import snapshot
-from dew.distributed.placement import Layout, MeshSpec, Placement, explicit_axes, placed_bytes
+from dew.distributed.placement import Layout, MeshSpec, Placement, device_bytes, explicit_axes, placed_bytes
 from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import OuterProgram, compiler_options, program_key, running, shapes_of
@@ -51,8 +52,8 @@ from dew.nn.protocols import (
 )
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
-from dew.state import TrainState, WindowCount, apart, local_count, together
-from dew.telemetry.compiles import Costs
+from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window, local_count, together
+from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.profile import Profiler, active_profile
 from dew.training import keeping
@@ -174,6 +175,11 @@ class Candidate:
     share: float = 1.0
     """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
 
+    def new_window(self, state: TrainState) -> Accumulation | None:
+        """Only a fresh or empty, incompatible window needs the planned allocation."""
+        pending = self.prepared.window
+        return pending if pending is not None and not kept_window(state.window, pending, read=True) else None
+
     @property
     def lowered(self) -> jax.stages.Lowered:
         """The program, which a plan's search and its guided compile read before it is released."""
@@ -294,12 +300,34 @@ def gib(value: int | None) -> str:
     return "unknown" if value is None else f"{value / 2**30:.2f} GiB"
 
 
+class _ProbeCosts(Costs):
+    """A candidate's backend work, including the certifications carried out on compile threads."""
+
+    def __init__(self):
+        super().__init__()
+        self.roles: dict[str, Costs] = collections.defaultdict(Costs)
+
+    @contextlib.contextmanager
+    def measuring(self):
+        with owning() as self.owner, self:
+            yield
+
+    def backend_call(self, seconds: float, metadata: Mapping[str, str | int], cache: str | None) -> None:
+        super().backend_call(seconds, metadata, cache)
+        called = called_name(str(metadata.get("fun_name")))
+        role = ("certification" if report.is_certification(called) else
+                {"step": "step", "committing": "commit"}.get(called, "other"))
+        self.roles[role].heard("compiled", seconds, metadata, cache)
+
+    def backend(self) -> dict[str, JSON]:
+        return {name: {"built": row.built, "hits": row.hits, "misses": row.misses,
+                       "seconds": row.elapsed["compiled"], "load_seconds": row.elapsed.get("loaded", 0.)}
+                for name, row in self.roles.items()}
+
+
 @dataclasses.dataclass(frozen=True)
 class Probe:
-    """One compile of a plan's search (`searched`, `walked`): the split, the rows of its microbatch and the
-    rung (`rung_record`) it compiled at, what the fit check read, this process's tightest headroom and XLA's
-    temporaries and arguments and what the step places beside its temporaries (`beside`), None where none were
-    read."""
+    """One measured candidate, including allocator headroom, compilation work and the next split forecast."""
     split: int
     rows: int
     rung: Mapping[str, JSON]
@@ -308,34 +336,23 @@ class Probe:
     temp: int | None
     argument: int | None
     ahead: bool = False
-    """Whether the executable was compiled before this search, not by it: the step compiled ahead
-    (`FitSearch.ahead`), or one a search before it compiled (`FitSearch.executables`)."""
+    """Reused from an earlier search or supplied ahead of time."""
     compile_seconds: float = 0.0
     """Time spent compiling or loading this program, apart from its shape trace and lowering."""
     spent: Mapping[str, float] = dataclasses.field(default_factory=dict)
-    """The seconds JAX recorded of the candidate's work, its traces, lowerings and backend compile by kind
-    across all its compilation attempts, including a relowering after a spill."""
+    """JAX durations, including all attempts after a spill."""
     beside: int | None = None
-    """The bytes the fit check placed beside the step's temporaries (`placed_beside`): its outputs that write
-    over no donated argument and what the loop holds outside the step (copies, accumulators, a state not
-    placed yet). None where none were read."""
+    """Additional bytes beside temporaries, including outputs that cannot alias their inputs."""
     admitted: tuple[int, int, int] | None = None
-    """The terms the fit check admitted by (`memory.admission`: resident, beside, temporaries), the
-    executable's whose fit it states (the sampled step's where it stands for the step, `FitSearch.measured`);
-    None where it read none."""
+    """Resident, additional and temporary bytes of the program that determined the fit."""
     commit: int | None = None
-    """This process's tightest headroom beside its window's commit, where the step commits it in a program of
-    its own that fits (`Candidate.commit`, row 15740): the plan runs both, so its room is the lesser of this
-    and `headroom`. None where the step commits in its own program."""
+    """The separate optimizer commit's headroom. Both it and the step must fit."""
     weight_gathers: Mapping[str, float] | None = None
-    """The bytes one call of its step's executable, a microbatch's (an update calls it `split` times),
-    all-gathers of the step's weights in its forward, in its backward and in neither it can tell
-    (`dew.telemetry.instrumentation.weight_gathers`): read where its search is the offline frontier's
-    (`FitSearch.frontier`), of the step's own program, never an inspecting run's sampled twin; else None."""
+    """Weight bytes gathered per microbatch by phase on the offline frontier."""
 
     stopped: bool = False
     refusal: str | None = None
-    work: Mapping[str, JSON] = dataclasses.field(default_factory=dict)
+    work: dict[str, JSON] = dataclasses.field(default_factory=dict)
 
     @functools.cached_property
     def rung_key(self) -> str:
@@ -886,23 +903,14 @@ def compiled_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 
 
 HeldExecutables = CodeBounded[ExecutableKey, jax.stages.Compiled]
-"""The executables a run's searches hold for each other and its refits (`FitSearch.executables`), by key
-(`compiled_key`), each charged its device code (`code_bytes`) within the run's bound (`CodeBounded`): each let
-go handed to the table's `released`, which drops what else of the process holds it (the run's compiler's: the
-traced steps it keeps of that program, `dew.training._candidates.forget_program`). Letting one go frees it
-where nothing else holds it, a plan stepping on it holding its own (`Planned`), so a refit of a shape let go
-compiles again, or reads its program back from the persistent cache."""
+"""Device-code budget shared by a run's searches and refits. Eviction also drops the lowering that
+keeps a compiled executable alive. An admitted plan retains the program it is running."""
 
 
 def settled(planned: Planned, probes: Sequence[Probe], search: FitSearch,
             frontier: Sequence[Probe] | None = None,
             lighter: Sequence[Probe] | None = None) -> dict[str, JSON]:
-    """The admitted plan, its kernel report, every compile needed to find it, and the kernels those compiles
-    found spilling and the launch configs refused where it searched (`FitSearch.kernels`), which the run's
-    telemetry reports with it (`StepCompiled`); planned ahead with its `frontier`, each rung above the plan
-    that fits at fewer microbatches (`FitSearch.above`), and each rung below it that the search passed over
-    and that fits (`FitSearch.below`, `lighter`). There is no alternative-policy timing or selection in the
-    record."""
+    """The admitted plan and its measured probes, with the optional offline frontier."""
     _log.info("the step's %s", planned.candidate.kernels.summary())
     above: dict[str, JSON] = {} if frontier is None else {"frontier": [probe.record() for probe in frontier]}
     if lighter is not None:
@@ -1158,15 +1166,11 @@ class FitSearch[LossT, EffectsT]:
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline asks
     none of again (`below`)."""
     executables: HeldExecutables = dataclasses.field(default_factory=HeldExecutables)
-    """The executables its run's searches hold for each other, by key (`compiled_key`), the run's compiler's
-    (`dew.training.compiler.StepCompiler`): a plan of the same program on the same devices, a provisional
-    search's in a placed one's or a refit's, steps on one compiled before, and none is held past the run, a
-    later trainer of the process reading its step back from the persistent compilation cache (row 12131's
-    leak: a process-wide store kept a dropped run's device code and its collectives' room)."""
+    """The run's bounded executable store. Another trainer uses JAX's persistent cache."""
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
     """The keys of the executables it put among `executables`: each a plan may step on, until the search
     settles and drops every one but its plan's (`released_unplanned`)."""
-    initial: tuple[Costs, Recorded] | None = None
+    initial: tuple[_ProbeCosts, Recorded] | None = None
     """Work the first candidate owes to the cold trace used to choose it."""
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
@@ -1202,8 +1206,9 @@ class FitSearch[LossT, EffectsT]:
         if planned is not None:
             winner = planned.candidate.lowered
             stepped.add(self.compiled_key(winner, planned.options))
-            if planned.sampled is not None and planned.sampled.lowered is not None:
-                stepped.add(self.compiled_key(planned.sampled.lowered, planned.options))
+            for companion in (planned.sampled, planned.commit):
+                if companion is not None and companion.lowered is not None:
+                    stepped.add(self.compiled_key(companion.lowered, planned.options))
         for key in self.holding - stepped:
             self.executables.pop(key, None)
         self.holding &= stepped
@@ -1316,16 +1321,24 @@ class FitSearch[LossT, EffectsT]:
         return self.forecast(candidates, index)[0]
 
     def forecast(self, candidates: Sequence[int], index: int) -> tuple[int | None, bool]:
-        """Each rank forecasts the next fitting split. Use the finest of those, or try the finest
-        available split if no forecast fits. A forecast never rules out a coarser split."""
+        """Record the pool's choice and each rank's estimate. Only a measured miss excludes a split."""
         if index + 1 >= len(candidates):
             return None, False
-        miss = self.misses.get((self.rung(), candidates[index]))
+        rung = self.rung()
+        miss = self.misses.get((rung, candidates[index]))
         above = range(index + 1, len(candidates))
         found = None if miss is None else next((at for at in above if miss.fits_at(candidates[at])), None)
         computed = index + 1 if miss is None else len(candidates) - 1 if found is None else found
         read = self.gather([computed, found is not None])
-        return max(each[0] for each in read), all(each[1] for each in read)
+        chosen, predicted = max(each[0] for each in read), all(each[1] for each in read)
+        # The pool chooses one split. The room at it is local to the rank that made this probe.
+        probe = self.last_probe(rung, candidates[index])
+        if probe is not None and not probe.fits:
+            split = candidates[chosen]
+            probe.work["forecast"] = {"split": split, "fits": predicted, "factor": self.factor,
+                                       "scaled": None if miss is None else miss.scaled,
+                                       "headroom": None if miss is None else miss.room_at(split)}
+        return chosen, predicted
 
     def current(self) -> dict[str, JSON]:
         return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
@@ -1386,14 +1399,10 @@ class FitSearch[LossT, EffectsT]:
         if ahead is not None:
             executable, self.ahead = admitted_or_missed(lambda: ahead.taken(candidate.lowered, options),
                                                         self.refusals), None
-        elif candidate.sampled is None and kept is not None:
+        elif kept is not None:
             executable, taken = kept, True
         else:
-            # A run that inspects compiles its sampled step beside the step, at once
-            # (`compiling.attempts`), its compile kept only where the step fits, as the step's own is kept
-            # first: until the search has missed once, past which most of its compiles miss and the
-            # sampled step is lowered and compiled for a step that fits alone (below), where each missed
-            # rung lowered, traced and compiled it for nothing (rows 8411, 10960).
+            # Start the sampled compile alongside the first step. After a miss, admit the step first.
             missed = any(not probe.fits for probe in self.probes)
             early = None if candidate.sampled is None or missed else candidate.sampled()
             firsts = compiling.attempts([(candidate.lowered, options)]
@@ -1407,16 +1416,8 @@ class FitSearch[LossT, EffectsT]:
         # Its lowering's own key, derived again only where a spill relowered it.
         key = looked if relowered is None or relowered.last is None else self.compiled_key(
             candidate.lowered, options)
-        if (relowered is not None and executable is not None and (fit or self.provisional)
-                and not limit_exited(executable)):
-            # Under the program it compiled: the relowered one past a spill, which a plan after it lowers
-            # directly, the spill's refusal held for the process. One that misses on the devices the step
-            # runs on is no step's, its device code held for nothing; one XLA stopped at its limit runs
-            # nowhere, a provisional search's miss sized alone.
-            self.executables.hold(key, executable, code_bytes(executable))
-            self.holding.add(key)
-        elif kept is not None and executable is kept and not fit and not self.provisional:
-            self.executables.pop(key, None)
+        if ahead is None:
+            self._retain(key, executable, fit=fit, cached=kept is not None)
         self.sampled = None
         if fit and candidate.sampled is not None:
             if ahead is not None and ahead.sampled is not None:
@@ -1428,46 +1429,29 @@ class FitSearch[LossT, EffectsT]:
                 loaded = admitted_or_missed(
                     lambda: sampled_ahead.taken(sampled, jax.devices(), options), self.refusals)
                 self.sampled = None if loaded is None else Companion(sampled, loaded)
+                fit, headroom, admitted = self.fitting(loaded, candidate, options)
             else:
-                # The one compiled beside the step's, but where the step was lowered afresh past a spill,
-                # which its sampled step is then too, as one lowered after the step's compile would be.
                 beside = early if relowered is not None and relowered.last is None else None
-                lowered = [candidate.sampled() if beside is None else beside]
-
-                def resampled() -> jax.stages.Lowered:
-                    """The sampled step lowered afresh, its launches derived past a spilled one's
-                    config."""
-                    again = self.relowering(split).sampled
-                    assert again is not None
-                    lowered.append(again())
-                    return lowered[-1]
-                compiled = compiled_if_it_fits(lowered[0], options, self.refusals, relower=resampled,
-                                               first=None if beside is None else firsts[1])
-                self.sampled = (None if compiled is None
-                                else Companion(lowered[-1], compiled))
-            # Admitted by the plan whichever compiled it, ahead or here (training.md: the sampled step is
-            # admitted by the same memory plan).
+                self.sampled, (fit, headroom, admitted) = self._companion(
+                    split, candidate, candidate.sampled() if beside is None else beside, options,
+                    sampled=True, first=None if beside is None else firsts[1])
             judged = None if self.sampled is None else self.sampled.executable
-            fit, headroom, admitted = self.fitting(judged, candidate, options)
+            if not fit:
+                self.sampled = None
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
-            # The commit of the window its microbatches pool apart, compiled under the step's options and
-            # admitted by the same memory plan: the run holds it beside the step and calls it once a step,
-            # over the step's state, its window full and its optimizer's temporaries its own.
-            committing = candidate.commit()
-            compiled = compiled_if_it_fits(committing, options, self.refusals,
-                                           relower=functools.partial(self._recommitted, split))
-            committed, commit_room, _ = self.fitting(compiled, candidate, options)
-            if compiled is None or not committed:
+            self.commit, (committed, commit_room, _) = self._companion(
+                split, candidate, candidate.commit(), options)
+            if not committed:
                 # Where its commit apart does not fit beside the state as the devices hold it now, the
                 # step commits in its own program, measured as any other (`stepping_whole`): its fit, its
                 # forecast and a later placement's or rung's search read that program's need, never the
                 # commit's alone (row 15740).
                 self.whole.add((split, self.rung()))
+                self.commit = None
                 retry = self.measured(split, self.lowering(split))
                 retried = dataclasses.replace(retry[3], compile_seconds=time.perf_counter() - began)
                 return *retry[:3], retried, retry[4]
-            self.commit = Companion(committing, compiled)
         seconds = time.perf_counter() - began
         # Its memory the executable's whose fit it states, the sampled step's where it stood for the step: one
         # measurement its refusal, its diagnostics and its splits' forecast all read.
@@ -1477,11 +1461,38 @@ class FitSearch[LossT, EffectsT]:
                                     admitted=admitted, commit=commit_room)
         return options, candidate, executable, probe, judged
 
-    def _recommitted(self, split: int) -> jax.stages.Lowered:
-        """The commit lowered afresh past a kernel that spilled (`Relowered`), its step's beside it."""
-        again = self.relowering(split).commit
-        assert again is not None
-        return again()
+    def _retain(self, key: ExecutableKey, executable: jax.stages.Compiled | None, *,
+                fit: bool, cached: bool) -> None:
+        """Only a provisional search can reuse a miss when the state is placed."""
+        if not fit and not self.provisional:
+            # A peer's miss can force a fresh compile despite a local entry.
+            self.executables.pop(key, None)
+        elif not cached and executable is not None and not limit_exited(executable):
+            self.executables.hold(key, executable, code_bytes(executable))
+            self.holding.add(key)
+
+    def _companion(self, split: int, candidate: Candidate, lowered: jax.stages.Lowered,
+                   options: jax.stages.CompilerOptions | None, *, sampled: bool = False,
+                   first: compiling.Attempt | None = None):
+        """Load or compile a window program and admit it under the same policy as the step."""
+        key = self.compiled_key(lowered, options)
+        kept = None if first is not None else self.executables.get(key)
+        kept = kept if all(self.gather(kept is not None)) else None
+
+        def again():
+            nonlocal lowered, key
+            step = self.relowering(split)
+            lower = step.sampled if sampled else step.commit
+            assert lower is not None
+            lowered = lower()
+            key = self.compiled_key(lowered, options)
+            return lowered
+
+        compiled = kept if kept is not None else compiled_if_it_fits(
+            lowered, options, self.refusals, relower=again, first=first)
+        admission = self.fitting(compiled, candidate, options)
+        self._retain(key, compiled, fit=admission[0], cached=kept is not None)
+        return (None if compiled is None else Companion(lowered, compiled)), admission
 
     def fits_here(self, split: int) -> bool:
         if self.ruled_out(split):
@@ -1494,9 +1505,9 @@ class FitSearch[LossT, EffectsT]:
         if key in self.lowered and any(probe.split == split and probe.rung == rung
                                        and not probe.fits for probe in self.probes):
             return False
-        ledger, recorded = self.initial or (Costs(), Recorded())
+        ledger, recorded = self.initial or (_ProbeCosts(), Recorded())
         self.initial = None
-        with recording(recorded), ledger:
+        with recording(recorded), ledger.measuring():
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
@@ -1509,7 +1520,7 @@ class FitSearch[LossT, EffectsT]:
             "algebra_seconds": sum(recorded.passes), "passes": len(recorded.passes),
             "derivations": {str(outcome): count for outcome, count in recorded.stored.items()},
             "verdicts": {str(outcome): count for outcome, count in recorded.verdicts.items()},
-            "cache_hits": ledger.hits, "cache_misses": ledger.misses}
+            "cache_hits": ledger.hits, "cache_misses": ledger.misses, "backend": ledger.backend()}
         probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed)
         self.lowered[key] = candidate
         fit, headroom = probe.fits, probe.headroom
@@ -1560,8 +1571,8 @@ class FitSearch[LossT, EffectsT]:
                   if (limit := device_memory(device).get("bytes_limit")) is not None]
         if devices and len(limits) == len(devices):
             state = apart(dataclasses.replace(candidate.prepared, compute=None))
-            over = max(placed_bytes(state, device=device, memory="device") - limit
-                       for device, limit in limits)
+            sizes = device_bytes(state, devices, memory="device")
+            over = max(sizes[device] - limit for device, limit in limits)
         read = [value for value in self.gather(over) if value is not None]
         if read and max(read) > 0:
             self.alone[split] = max(read)
@@ -1639,8 +1650,8 @@ class FitSearch[LossT, EffectsT]:
         if self.mesh.devices.flat[0].platform != "gpu":
             return None
         split = candidates[0]
-        ledger = Costs()
-        with recording(Recorded()) as algebra, ledger:
+        ledger = _ProbeCosts()
+        with recording(Recorded()) as algebra, ledger.measuring():
             candidate = self.lowering(split)
         self.lowered[split, self.rung()] = candidate
         self.initial = ledger, algebra
@@ -1696,10 +1707,8 @@ class FitSearch[LossT, EffectsT]:
                 raise _NoneFits
             split = self.climbed(candidates, start, resumed, named)
         except _NoneFits:
-            # The whole batch's arguments alone past the devices' room (`ruled_out`): no rung or split fits,
-            # and the search ends, every rung it asked recorded.
-            self.said(named)
-            return None
+            split = None
+        self.said(named)
         # The rung the climb fit at asks its looped block read gathered as a fitting start's does (row 16021).
         return None if split is None else self.gathered_beside(self.rung_now(), split)
 
@@ -1718,7 +1727,7 @@ class FitSearch[LossT, EffectsT]:
             self.asked.append(rung)
             self.at(rung)
             named.append(self.rung())
-            _log.warning(said, json.dumps(self.current(), sort_keys=True))
+            _log.warning(said, named[-1])
             return self.kept_walked(candidates, first, rung, after)
 
         narrow, group = self.narrow, self.ns_group
@@ -1745,13 +1754,9 @@ class FitSearch[LossT, EffectsT]:
                 parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
             return split
 
-        # The place the start's whole schedule reads as fitting, at the split it read, asked second (the
-        # fitting place in the second compile), before the start's stacks parted by their count alone; the
-        # climb on past it where it misses, its splits left untried asked at the search's end (`untried`), and
-        # the start's finer splits its first miss left.
+        # Try the most promising place first. Every split left untried remains available below.
         split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
         if split is not None:
-            self.said(named)
             return split
         if resumed is not None:
             # On from where the start's walk stopped: its next split, down past a fit to the one after its
@@ -1759,11 +1764,9 @@ class FitSearch[LossT, EffectsT]:
             self.at(start)
             if (split := walked(candidates, resumed[0], self.fits_here, after,
                                 coarsest=resumed[1] + 1)) is not None:
-                self.said(named)
                 return split
         missed = self.short(named[0])
         if (split := parted(start)) is not None:
-            self.said(named)
             return split
         ordered, read = self.by_shortfall(self.recomputing(start, narrow, group), missed)
         for rung in ordered:
@@ -1775,33 +1778,24 @@ class FitSearch[LossT, EffectsT]:
             if split is None:
                 split = parted(rung)
             if split is not None:
-                self.said(named)
                 return split
         if narrow and any(candidate.copies for candidate in self.lowered.values()):
             split, narrow = self.without_copies(start, named, ask, parted)
             if split is not None:
-                self.said(named)
                 return split
         rungs = [rung for places in self.ladder(start, narrow, group, remat_set=self.remat_set,
                                                 defaults=self.own_defaults()) for rung in places]
         if (split := self.past_copies(rungs, start, named, ask, parted)) is not None:
-            self.said(named)
             return split
-        # Every rung asked joined missed: each parted variant a miss past the stacks' count, or parting
-        # measured futile, deferred, in the climb's order, before the search gives up (the count and the
-        # measure order, and rule none out: a refusal before the state is placed needs each measured,
-        # `unmeasured_lighter`).
+        # Parting estimates only change the order. Try every deferred variant before refusing.
         for variant in parting.deferred:
             if variant in self.asked:
                 continue
             split = ask(variant, "no rung fits the devices with its Newton-Schulz stacks joined; compiling "
                         "one again joining them one at a time (%s)")
             if split is not None:
-                self.said(named)
                 return split
-        split = self.untried(candidates, jumped, self.fits_here)
-        self.said(named)
-        return split
+        return self.untried(candidates, jumped, self.fits_here)
 
     def jumps(self, start: Rung, narrow: bool, group: int | None, candidates: Sequence[int], named: list[str],
               ask: Callable[[Rung, str, int], int | None], parted: Callable[[Rung], int | None]
@@ -2188,8 +2182,9 @@ class FitSearch[LossT, EffectsT]:
         whether a rung's parted step is asked is one (`Parting`, `below`)."""
         return max(self.gather(self.stacks_held()))
 
-    def last_probe(self, rung: str) -> Probe | None:
-        return next((probe for probe in reversed(self.probes) if probe.rung_key == rung), None)
+    def last_probe(self, rung: str, split: int | None = None) -> Probe | None:
+        return next((probe for probe in reversed(self.probes)
+                     if (split is None or probe.split == split) and probe.rung_key == rung), None)
 
     def missed_with_update(self, rung: str) -> tuple[int | None, int | None]:
         """The last attempt's shortfall and the update's share of its temporary memory."""

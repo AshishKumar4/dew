@@ -140,6 +140,14 @@ def run(directory: Path, mode: str) -> None:
                                              optax.adamw(0.003, weight_decay=0.01)), key=jax.random.key(11),
                       accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True), checkpoints=checkpoints,
                       tracker=Interrupting(out / "metrics"))
+
+    def fit():
+        return trainer.fit(data, steps=STEPS, log_every=1, checkpoint_every=CHECKPOINT_STEP)
+
+    if mode == "interrupted":
+        # The real run must reach the kill point without an extra placement or a probe pass.
+        fit()
+        raise AssertionError("the run ended before interruption")
     before, _, before_position = trainer.place()
     assert mode != "resumed" or mid_accumulation(before), "the resume lost the accumulated gradient"
     stream = data.train(DataPartition.of(trainer.device_mesh))
@@ -149,20 +157,22 @@ def run(directory: Path, mode: str) -> None:
     finally:
         stream.close()
     step = Step(step=jnp.int32(0), key=jax.random.key(19), ema=None)
-    stats, _, _ = objective.predict(before.variables, probe, step, train=False)
-    initial_loss = float(objective.reduce_loss(stats)[0])
+    losses = {}
     if mode == "baseline":
+        stats, _, _ = objective.predict(before.variables, probe, step, train=False)
+        losses["initial_loss"] = float(objective.reduce_loss(stats)[0])
         write_reference(out / "reference.npz", source, trainer.stored(before).variables, probe, step)
-    state = trainer.fit(data, steps=STEPS, log_every=1, checkpoint_every=CHECKPOINT_STEP)
+    state = fit()
     cache = compilation_cache_counts()
-    stats, _, _ = objective.predict(state.variables, probe, step, train=False)
-    final_loss = float(objective.reduce_loss(stats)[0])
+    if mode == "baseline":
+        stats, _, _ = objective.predict(state.variables, probe, step, train=False)
+        losses["final_loss"] = float(objective.reduce_loss(stats)[0])
     restored, _, position = trainer.place()
     assert position, "the final checkpoint has no data position"
     np.savez(out / "state.npz", **state_arrays(state, trainer.stored(restored)))
     export(out, source, state.variables, probe)
     (out / "result.json").write_text(json.dumps({
-        "initial_loss": initial_loss, "final_loss": final_loss,
+        **losses,
         "restored_step": int(before.step), "restored_updates": int(before.updates),
         "restored_position": None if before_position is None else before_position.decode(),
         "step": int(state.step), "microstep": int(state.microstep), "updates": int(state.updates),
