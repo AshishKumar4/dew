@@ -607,14 +607,14 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
     with group_of(state, batch) as (view, rows):
         traced, shapes, records = stepping.loss_shape(view, rows, window, split)
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
-    copies = state_reads(state, traced).casts if narrow and copies_narrow(settings, state) else {}
-    handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
-    compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
-                             state.variables) if copies or handed is not None else None
-    prepared = dataclasses.replace(state, compute=compute)
-    single = view if state.inner is not None else prepared
-    held = window_shapes(single, rows, shapes, records, window=window, split=split,
-                         objective=settings.objective, sampled=stepping.sampled_passes)
+        copies = state_reads(state, traced).casts if narrow and copies_narrow(settings, state) else {}
+        handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
+        compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
+                                 state.variables) if copies or handed is not None else None
+        prepared = dataclasses.replace(state, compute=compute)
+        single = view if state.inner is not None else prepared
+        held = window_shapes(single, rows, shapes, records, window=window, split=split,
+                             objective=settings.objective, sampled=stepping.sampled_passes)
     if state.inner is None:
         prepared = held
     elif held.window is not view.window:
