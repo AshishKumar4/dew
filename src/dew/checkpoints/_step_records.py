@@ -24,6 +24,7 @@ from dew.mesh import LogicalAxes
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
+    from dew.checkpoints._laid import _Laid
     from dew.data.dataset import DataPartition
 
 
@@ -92,15 +93,15 @@ class Selected:
 
         if alone:
             return metadata()
-        selected = agreed("resume metadata", lambda: None if checkpoints._lost(step) else metadata())
-        recovery = checkpoints._recovery
-        if recovery is not None and recovery[0] == step:
+        recovery = checkpoints._recovering(step) if local == step else None
+        selected = agreed("resume metadata", lambda: None if recovery and recovery.lost else metadata())
+        if recovery is not None:
             # Only holders have a legacy commit timestamp. Lost replicas read a holder's record.
             def held() -> JSON:
                 assert selected is not None
                 return json_value(selected.custom, "local checkpoint")
 
-            custom = checkpoints._from_holder(recovery[1], held)
+            custom = checkpoints._from_holder(recovery.holders, held)
             if selected is None:
                 selected = cls(step, local, record(custom, "local checkpoint"))
         assert selected is not None
@@ -130,18 +131,16 @@ def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:
     return json_value(checkpoints._custom_of(step).get(key), key)
 
 
-def step_record(deltas: Mapping[str, list[str]], control: dict | None, rung: JSON, artifact: JSON,
-                training: JSON, boxed: Mapping[tuple[str, ...], LogicalAxes] | None,
-                tree: Mapping[str, object] | None = None) -> dict:
+def step_record(tree: Mapping[str, object], deltas: Mapping[str, list[str]], laid: _Laid,
+                control: dict | None, artifact: JSON, identity: str) -> dict:
     """Metadata shared by both tiers. The control snapshot belongs to this exact update. Record the
     writer's environment when the step carries a cursor, so data resume can explain a mismatch."""
     from dew.data.plan import running_environment
 
-    held = tree is not None and "position" in tree
-    return {"deltas": dict(deltas), "control": copy.deepcopy(control or {}), "rung": rung,
-            "artifact": artifact, "training": training, "boxed": boxed_record(boxed),
-            "keys": key_record(tree),
-            **({"environment": running_environment()} if held else {})}
+    return {"deltas": dict(deltas), "control": copy.deepcopy(control or {}), "rung": laid.rung,
+            "artifact": artifact, "training": laid.training, "boxed": boxed_record(laid.boxed),
+            "keys": key_record(tree), "save": identity,
+            **({"environment": running_environment()} if "position" in tree else {})}
 
 
 def key_record(tree: Mapping[str, object] | None) -> dict[str, str]:

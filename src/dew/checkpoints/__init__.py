@@ -70,7 +70,7 @@ import math
 import threading
 from collections.abc import Callable, Mapping, Sequence, Set
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -141,6 +141,7 @@ from dew.checkpoints._state_trees import (
     _with_ema_deltas,
     ahead_done,
     parameter_storage,
+    stored_shapes,
 )
 from dew.checkpoints._step_records import (
     Selected,
@@ -658,17 +659,11 @@ def _host_read(*, from_local: bool) -> ocp.ArrayRestoreArgs:
     return ocp.ArrayRestoreArgs(restore_type=np.ndarray)
 
 
-def _position_reads(metadata, *, from_local: bool) -> tuple[dict, dict]:
-    """The data position's restore template and the args that read it.
-
-    The table's shape follows the process count and the iterator's position,
-    so it comes from the checkpoint's own metadata rather than the run's
-    template. `read_position` reads the table on the host, so it is read
-    there (`_host_read`) wherever the state goes.
-    """
-    template = jax.tree.map(lambda meta: jax.ShapeDtypeStruct(meta.shape, meta.dtype),
-                            dict(metadata['position']))
-    return template, jax.tree.map(lambda _: _host_read(from_local=from_local), template)
+def _host_fields(fields, *, local: bool) -> tuple[dict, dict]:
+    """Read a saved cursor or split at its stored shape, independent of the resume template."""
+    template = stored_shapes(fields)
+    host = _host_read(from_local=local)
+    return template, jax.tree.map(lambda _: host, template)
 
 
 def _filled(template, restored: dict, step: int):
@@ -933,6 +928,26 @@ def _rmtrees(paths: Sequence[epath.Path], failures: list[OSError]) -> None:
             failures.append(error)
 
 
+class _Save(NamedTuple):
+    """Small records used by retention while the arrays are in flight and after commit."""
+
+    metrics: Mapping[str, float]
+    custom: dict
+    payloads: tuple[str, ...]
+
+
+class _Recovery(NamedTuple):
+    """The holders that can supply the local checkpoint a rank lost."""
+
+    step: int
+    holders: frozenset[int]
+    grids: tuple[Grid, ...]
+
+    @property
+    def lost(self) -> bool:
+        return jax.process_index() not in self.holders
+
+
 class Checkpoints:
     """Manages the checkpoints of one run in one directory.
 
@@ -971,8 +986,8 @@ class Checkpoints:
         self._twin: tuple[int, str] | None = None
         # Each committed step's record, read once: its metrics and custom metadata, which `Kept`
         # views are derived from. A save in flight stages its metadata apart, until it commits.
-        self._committed: dict[int, tuple[Mapping[str, float], dict, tuple[str, ...]]] = {}
-        self._staged: dict[int, tuple[dict, tuple[str, ...]]] = {}
+        self._committed: dict[int, _Save] = {}
+        self._staged: dict[int, _Save] = {}
         # The readers each step was kept for at the last retention, and the newest step then, applied once
         # that step's save has landed (`_project`).
         self._plan: tuple[int, dict[int, frozenset[str]]] | None = None
@@ -992,9 +1007,7 @@ class Checkpoints:
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, _StepFacts] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
-        # The newest local step, the processes holding it and where its arrays lie, where some process
-        # lost its copy and recovers it from them (`_local_latest`); None where every process holds it.
-        self._recovery: tuple[int, frozenset[int], tuple[Grid, ...]] | None = None
+        self._recovery: _Recovery | None = None
         # The digests the save still in flight records, which no kept step lists yet.
         self._frozen_pending: set[str] = set()
 
@@ -1024,32 +1037,22 @@ class Checkpoints:
         return bool(self._candidates((ranking,) if isinstance(ranking, Ranking) else ranking))
 
     def _cache_step(self, step: int, store: ocp.CheckpointManager) -> None:
-        """Record `step`'s committed metrics and custom metadata, which its staged save, if any, became: its
-        metrics item as `store` reads it (`metrics`) and its own metadata file
-        (`ocp.metadata.get_step_metadata`), as `_custom` reads it, not the manager's metadata, which opens
-        every array's TensorStore besides (row 3763)."""
+        """Cache the header and metrics when the staged write commits, without opening array stores."""
         custom = ocp.metadata.get_step_metadata(self.path(step)).custom_metadata
-        self._committed[step] = (dict(store.metrics(step) or {}), copy.deepcopy(custom or {}),
-                                 _held_payloads(self.path(step)))
+        self._committed[step] = _Save(dict(store.metrics(step) or {}), copy.deepcopy(custom or {}),
+                                      _held_payloads(self.path(step)))
         self._staged.pop(step, None)
 
+    def _known(self, step: int) -> _Save | None:
+        return self._staged.get(step) or self._committed.get(step)
+
     def _custom(self, step: int) -> dict:
-        """The custom metadata `step` was saved with: a save in flight's as staged, a committed step's as this
-        process read it, or else from its committed metadata, which Orbax reads opening no manager."""
-        if step in self._staged:
-            return self._staged[step][0]
-        if step in self._committed:
-            return self._committed[step][1]
-        return ocp.metadata.get_step_metadata(self.path(step)).custom_metadata or {}
+        held = self._known(step)
+        return held.custom if held else ocp.metadata.get_step_metadata(self.path(step)).custom_metadata or {}
 
     def _payloads(self, step: int) -> tuple[str, ...]:
-        """The items `step` holds (`_held_payloads`): a save in flight's as it writes them, a committed step's
-        as this process read them."""
-        if step in self._staged:
-            return self._staged[step][1]
-        if step in self._committed:
-            return self._committed[step][2]
-        return _held_payloads(self.path(step))
+        held = self._known(step)
+        return held.payloads if held else _held_payloads(self.path(step))
 
     def _roles_held(self, step: int) -> frozenset[str]:
         """The readers `step`'s items serve (`ROLES`): its items, or for a step of one item (`ONE_ITEM`),
@@ -1085,7 +1088,7 @@ class Checkpoints:
                 self._cache_step(step, persistent)
         # Each committed record with its save's published scores; `_kept` copies the rules callers change.
         records = published_records(self, active)
-        return [_kept(step, *records[step], self._committed[step][2])
+        return [_kept(step, *records[step], self._committed[step].payloads)
                 for step in sorted(active) if step in records]
 
     def python_run(self, reasons: Sequence[str]) -> None:
@@ -1156,7 +1159,7 @@ class Checkpoints:
             return self._reading_resume[0].custom
         if step != self._local_latest():
             return self._custom(step)
-        if self._recovery is not None:
+        if self._recovering(step) is not None:
             return self._step_metadata(step, local=True).custom_metadata or {}
         return self._header(step, local=True).custom_metadata or {}
 
@@ -1227,16 +1230,16 @@ class Checkpoints:
         if held is not None and held[:2] == (local, step):
             return held[2]
         metadata: _StepFacts
-        recovery = self._recovery if local else None
-        if recovery is not None and recovery[0] == step:
-            own = agreed("local step metadata", lambda: None if self._lost(step)
+        recovery = self._recovering(step) if local else None
+        if recovery is not None:
+            own = agreed("local step metadata", lambda: None if recovery.lost
                          else _facts(self._open_local().metadata(step)))
 
             def read() -> JSON:
                 assert own is not None
                 return {"custom": own.custom_metadata, "tree": _tree_record(_item_metadata(own))}
 
-            recorded = record(self._from_holder(recovery[1], read), "recovered step")
+            recorded = record(self._from_holder(recovery.holders, read), "recovered step")
             metadata = (_StepFacts(dict(record(recorded["custom"], "custom metadata")),
                                    record(_from_tree_record(json_value(recorded["tree"], "tree")),
                                           "item metadata"))
@@ -1304,7 +1307,7 @@ class Checkpoints:
         grids = tuple(from_record(Grid, grid) for grid in recorded) if isinstance(recorded, list) else None
         if grids is None or not _covered(grids, holders):
             return None
-        self._recovery = newest, holders, grids
+        self._recovery = _Recovery(newest, holders, grids)
         return newest
 
     def _from_holder[T: JSON](self, holders: frozenset[int], read: Callable[[], T]) -> T:
@@ -1312,10 +1315,9 @@ class Checkpoints:
         held = agreed("a holder's read", lambda: read() if jax.process_index() == min(holders) else None)
         return from_every_process(held)[min(holders)]
 
-    def _lost(self, step: int) -> bool:
-        """Whether this process needs another holder's shards of this step."""
-        return self._recovery is not None and self._recovery[0] == step and (
-            jax.process_index() not in self._recovery[1])
+    def _recovering(self, step: int) -> _Recovery | None:
+        recovery = self._recovery
+        return recovery if recovery is not None and recovery.step == step else None
 
     def _complete(self, step: int) -> bool:
         if step in self._committed:
@@ -1365,16 +1367,13 @@ class Checkpoints:
         return str(epath.Path(self.directory) / str(step))
 
     def source(self, step: int) -> str:
-        """Return the directory `restore` reads `step` from.
+        """The selected tier's directory, naming the surviving replica for a process that lost its copy."""
+        return self._local_source(step) if step == self._local_latest() else self.directory
 
-        That is this process's local directory when the step is the local one
-        every process holds, and the persistent directory otherwise; a local step
-        this process lost is read from the first process's copy that holds it.
-        """
-        if step != self._local_latest():
-            return self.directory
-        if self._lost(step) and self._recovery is not None:
-            holder = epath.Path(self.local_directory or '') / f'process{min(self._recovery[1])}'
+    def _local_source(self, step: int) -> str:
+        recovery = self._recovering(step)
+        if recovery is not None and recovery.lost:
+            holder = epath.Path(self.local_directory or '') / f'process{min(recovery.holders)}'
             return f"{holder} (a replica)"
         return self.local_path
 
@@ -1467,16 +1466,14 @@ class Checkpoints:
         rankings = () if ranking is None else (ranking,) if isinstance(ranking, Ranking) else ranking
         rules = self._ranked(rankings, scores)
         identity = broadcast_from_process_zero(generation())
-        custom = {**step_record(deltas, control, _laid.rung, artifact, _laid.training, _laid.boxed,
-                                state_tree),
+        custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
-                  "save": identity}
+                  "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping)}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
-        self._staged[step] = (copy.deepcopy(custom),
-                              tuple(name for name in (*ROLES, ONE_ITEM) if name in payloads))
+        self._staged[step] = _Save(scores, copy.deepcopy(custom),
+                                   tuple(name for name in (*ROLES, ONE_ITEM) if name in payloads))
         held, self._provisional = self._provisional, step if provisional else None
         try:
             with region("checkpoint.submit"):
@@ -1567,11 +1564,9 @@ class Checkpoints:
             self._deleting = deleting, failures, frozenset(int(step) for step in cuts)
         self._swept = True
         for step, kept in cuts.items():
-            if int(step) in self._committed:
-                metrics, custom, _ = self._committed[int(step)]
-                self._committed[int(step)] = metrics, custom, tuple(kept)
-            if int(step) in self._staged:
-                self._staged[int(step)] = self._staged[int(step)][0], tuple(kept)
+            for cache in (self._committed, self._staged):
+                if int(step) in cache:
+                    cache[int(step)] = cache[int(step)]._replace(payloads=tuple(kept))
         if cuts:
             self._metadata = None
 
@@ -1712,7 +1707,8 @@ class Checkpoints:
     def profile_metadata(self, step: int) -> tuple[int, tuple[float, ...]]:
         """Return a snapshot's recorded updates and relative standard deviations, without its averages: the
         run's updates, under DiLoCo the first group's, whose clocks are the run's (`_profile_updates`)."""
-        return self._profile_updates(step)[0][0], self._profile_updates(step)[1]
+        updates, stds, _ = self._profile_updates(step)
+        return updates[0], stds
 
     def _profile_updates(self, step: int) -> tuple[tuple[int, ...], tuple[float, ...], bool]:
         """A snapshot's recorded updates of each holder of its profiles, one, or under DiLoCo each group's
@@ -1830,9 +1826,7 @@ class Checkpoints:
                 args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, _laid.held_apart)),
                 force=True,
                 custom_metadata={
-                    **step_record(deltas, control, _laid.rung, artifact, _laid.training, _laid.boxed,
-                                  state_tree),
-                    "save": identity,
+                    **step_record(state_tree, deltas, _laid, control, artifact, identity),
                     "processes": jax.process_count(),
                     "placement": written,
                     "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],
@@ -1928,13 +1922,14 @@ class Checkpoints:
         if with_ema:
             template["ema"] = without(stored["ema"], unread)
         host_or_placed(on_host, mesh, layout)
-        if on_host and step == self._local_latest() and jax.process_count() > 1:
-            raise ValueError(f"step {step} is held locally, each process holding its own shards of it, so no "
-                             "process reads it whole onto its host; read a persistent step, or read this one "
-                             "without on_host, placed as it was written")
-        if on_host and step != self._local_latest():
-            return _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
-                                       parameter_roots=parameter_roots)
+        if on_host:
+            if step != self._local_latest():
+                return _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
+                                            parameter_roots=parameter_roots)
+            if jax.process_count() > 1:
+                raise ValueError(f"step {step} is held locally, each process holding its own shards of it, "
+                                 "so no process reads it whole onto its host. Read a persistent step, "
+                                 "or read this one without on_host, placed as it was written")
         # On the host, restored onto this process's CPU device, every collection as a placed read restores
         # it, then fetched as host arrays: no accelerator holds them on the way.
         device_mesh = resolve_mesh(DefaultMesh().build(_host_devices()) if on_host
@@ -2036,10 +2031,7 @@ class Checkpoints:
         step = self.pinned(step)
         snapshot = self._step_metadata(step, local=step == self._local_latest())
         _refuse_profiles_alone(step, snapshot)
-        metadata = _item_metadata(snapshot)
-        stored = {name: None if value is None else
-                  jax.tree.map(lambda meta: jax.ShapeDtypeStruct(meta.shape, meta.dtype), value)
-                  for name, value in dict(metadata).items()}
+        stored = stored_shapes(_item_metadata(snapshot))
         for path, deltas in _ema_deltas(snapshot).items():
             stored = _with(stored, path, jax.tree_util.tree_map_with_path(
                 lambda keys, leaf, deltas=deltas: deltas.get(keys, leaf), _at(stored, path)))
@@ -2050,8 +2042,7 @@ class Checkpoints:
                 collections = _at(stored, path)
                 if isinstance(collections, Mapping):
                     stored = _with(stored, path, {**collections, **{
-                        name: jax.tree.map(lambda meta: jax.ShapeDtypeStruct(meta.shape, meta.dtype), dict(
-                            _item_metadata(checkpointer.metadata(frozen / digest))))
+                        name: stored_shapes(_item_metadata(checkpointer.metadata(frozen / digest)))
                         for name, digest in names.items()}})
         return stored
 
@@ -2064,7 +2055,7 @@ class Checkpoints:
         pending = metadata["accumulation"] or (metadata.get("inner") or {}).get("accumulation")
         if pending is None:
             return None
-        arrays = jax.tree.map(lambda meta: jax.ShapeDtypeStruct(meta.shape, meta.dtype), dict(pending))
+        arrays = stored_shapes(dict(pending))
         for name in ("statistics", "effects", "batch_statistics", "replayed_statistics"):
             if arrays.get(name) is not None:
                 arrays[name] = tuple(arrays[name])
@@ -2074,55 +2065,48 @@ class Checkpoints:
             arrays["fill"] = jax.ShapeDtypeStruct(clock.shape, jnp.int32)
         return Accumulation(**arrays)
 
+    def _resume_item(self, step: int, field: str) -> tuple[bool, _StepFacts, Variables]:
+        local = step == self._local_latest()
+        snapshot = self._step_metadata(step, local=local)
+        _refuse_cut_resume(step, snapshot, field)
+        return local, snapshot, _item_metadata(snapshot)
+
     def window_size(self, step: int) -> int:
-        """Read the saved split before compiling a resume. A local save holds device arrays only."""
-        from_local = step == self._local_latest()
-        snapshot = self._step_metadata(step, local=from_local)
-        _refuse_cut_resume(step, snapshot, 'window size')
-        stored = _item_metadata(snapshot)['window_size']
+        """Read the saved split before compiling a resume."""
+        local, _, metadata = self._resume_item(step, "window size")
 
         def read() -> int:
-            wanted = {'window_size': jax.ShapeDtypeStruct(stored.shape, stored.dtype)}
-            args = {'window_size': _host_read(from_local=from_local)}
-            return int(np.asarray(self._restored(step, wanted, args, local=from_local)['window_size']))
+            fields = _host_fields({"window_size": metadata["window_size"]}, local=local)
+            return int(np.asarray(self._restored(step, *fields, local=local)["window_size"]))
 
-        if from_local and self._recovery is not None and self._recovery[0] == step:
-            return self._from_holder(self._recovery[1], read)
-        return read()
+        recovery = self._recovering(step) if local else None
+        return read() if recovery is None else self._from_holder(recovery.holders, read)
 
     def position(self, step: int, share: DataPartition) -> bytes | None:
-        """Read the cursor of `share` before placing the state. None when no position was saved."""
-        from_local = step == self._local_latest()
-        snapshot = self._step_metadata(step, local=from_local)
-        _refuse_cut_resume(step, snapshot, 'data position')
-        metadata = _item_metadata(snapshot)
-        if 'position' not in metadata or (snapshot.custom_metadata or {}).get('tree'):
+        """Read one share's cursor from the saved table. A surviving replica holds every row."""
+        local, snapshot, metadata = self._resume_item(step, "data position")
+        if "position" not in metadata or (snapshot.custom_metadata or {}).get("tree"):
             return None
-        def read() -> dict[str, np.ndarray]:
-            wanted, reads = _position_reads(metadata, from_local=from_local)
-            restored = self._restored(step, {'position': wanted}, {'position': reads}, local=from_local)
-            return jax.tree.map(np.asarray, dict(restored['position']))
 
-        recovery = self._recovery
-        # A lost step's table is the first holder's, every row of the pool's, handed on.
-        table = (_from_table_record(self._from_holder(recovery[1], lambda: _table_record(read())))
-                 if from_local and recovery is not None and recovery[0] == step else read())
-        return read_position(table, self.source(step), share)
+        def read() -> dict[str, np.ndarray]:
+            fields = _host_fields({"position": dict(metadata["position"])}, local=local)
+            return jax.tree.map(np.asarray, dict(self._restored(step, *fields, local=local)["position"]))
+
+        recovery = self._recovering(step) if local else None
+        table = (read() if recovery is None else _from_table_record(self._from_holder(
+            recovery.holders, lambda: _table_record(read()))))
+        return read_position(table, self._local_source(step) if local else self.directory, share)
 
     def rollout_state(self, step: int, template: Mapping[str, object]) -> dict | None:
-        """The rollout's tree the step at `step` holds (`save`'s `rollout`), read alone and placed as
-        `template`'s leaves (`jax.ShapeDtypeStruct`s) are; None for a step saved without one."""
-        from_local = step == self._local_latest()
-        snapshot = self._step_metadata(step, local=from_local)
-        _refuse_cut_resume(step, snapshot, "rollout's state")
-        metadata = _item_metadata(snapshot)
+        """Restore the rollout alone at the template's placement when the step saved one."""
+        from_local, snapshot, metadata = self._resume_item(step, "rollout's state")
         if 'rollout' not in metadata:
             return None
         # A step saved before the rollout held a key holds the rest, which the rollout reads without it.
         held = metadata['rollout']
         typed = {key: value for key, value in template.items() if key in held}
         wanted = _stored_template({'rollout': typed}, metadata)
-        _refuse_reshaped(wanted, metadata, self.source(step))
+        _refuse_reshaped(wanted, metadata, self._local_source(step) if from_local else self.directory)
         restored = self._restored(step, wanted, jax.tree.map(lambda want: _read(want, want.dtype), wanted),
                                   local=from_local)
         return _unstored(_placed(dict(restored['rollout']), wanted['rollout'], _keys(snapshot)), typed)
@@ -2157,7 +2141,7 @@ class Checkpoints:
         resumes = template is not None and not isinstance(template, Mapping)
         step = self._pinned(step, RESUME if resumes else MODEL)
         from_local = step == self._local_latest()
-        where = self.source(step) if from_local else self.path(step)
+        where = self._local_source(step) if from_local else self.path(step)
         if from_local and template is None and jax.process_count() > 1:
             raise ValueError(
                 f"The local checkpoint at {where} holds each process's own shards, "
@@ -2187,11 +2171,10 @@ class Checkpoints:
         else:
             state_tree = _state_tree(template, stored)
             held = _held_apart(state_tree, frozen)
-            lost = from_local and self._lost(step)
-            if lost:
-                self._check_recovered(step, state_tree)
-            elif from_local:
-                self._check_placement(step, state_tree)
+            recovery = self._recovering(step) if from_local else None
+            placement = (snapshot.custom_metadata or {}).get("placement", {})
+            if from_local:
+                self._check_placement(step, state_tree, snapshot, recovery)
             targets, deltas = {}, _ema_deltas(snapshot)
             for path, planes in deltas.items():
                 if _at(state_tree, path) is not None:
@@ -2199,15 +2182,15 @@ class Checkpoints:
                     state_tree = _with(state_tree, path, templated)
             _refuse_reshaped(state_tree, metadata, where)
             positioned = 'position' in stored and not mapping and share is not None
-            if lost:
-                written = _written(state_tree, self._placement(step))
+            if recovery is not None and recovery.lost:
+                written = _written(state_tree, placement)
                 zeros = _placed(jax.tree.map(_zeros, written), written, _keys(snapshot))
                 restored = _merged(zeros, state_tree)
             else:
                 restore_args = jax.tree.map(lambda want: _read(want, want.dtype), state_tree)
                 if positioned:
-                    state_tree['position'], restore_args['position'] = _position_reads(
-                        metadata, from_local=from_local)
+                    state_tree['position'], restore_args['position'] = _host_fields(
+                        dict(metadata["position"]), local=from_local)
                 try:
                     # partial_restore: a key the checkpoint holds and the template
                     # does not is skipped instead of refused. A template asking for
@@ -2235,10 +2218,10 @@ class Checkpoints:
                 keys = _keys(snapshot)
                 restored = {name: value if name == 'position' else _placed(value, state_tree[name], keys)
                             for name, value in restored.items()}
-            if from_local:
+            if recovery is not None:
                 # Exchange the stored representation, including EMA byte planes, before any rank
                 # compiles a decoder. Every process must request these collectives in the same order.
-                restored = self._recovered(step, dict(restored), positioned=positioned)
+                restored = self._recovered(dict(restored), placement, recovery, positioned)
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
@@ -2292,7 +2275,8 @@ class Checkpoints:
                     deltas[keys].shape, deltas[keys].dtype,
                     sharding=None if sharding is None else sharding.with_memory_kind("device"))
         if unread:
-            if local and self._lost(step):
+            recovery = self._recovering(step) if local else None
+            if recovery is not None and recovery.lost:
                 values = [_zeros(unread[key]) for key in unread]
             else:
                 weights = _with({}, weights_path, jax.tree_util.tree_map_with_path(
@@ -2303,9 +2287,8 @@ class Checkpoints:
                 loaded = _by_path(_at(read, weights_path))
                 values = [loaded[key] for key in unread]
             # A cast or host copy cannot undo the XOR. Recover the original words too.
-            if local and self._recovery is not None and self._recovery[0] == step:
-                _, holders, grids = self._recovery
-                values = _from_replicas(values, grids, holders)
+            if recovery is not None:
+                values = _from_replicas(values, recovery.grids, recovery.holders)
             lives.update(zip(unread, values, strict=True))
 
         def average(keys, planes):
@@ -2350,67 +2333,46 @@ class Checkpoints:
         read = {name: dict(restored[name]) for name in wanted}
         return read if by_payload else _from_payloads(read, at)
 
-    def _check_placement(self, step: int, state_tree: Mapping[str, StateLeaf]) -> None:
-        """Check the written leaves against their local shard placement. A single writer holds every
-        shard and can restore onto any placement within its process."""
+    def _check_placement(self, step: int, state_tree: Mapping[str, StateLeaf], snapshot: _StepFacts,
+                         recovery: _Recovery | None) -> None:
+        """Validate the admitted metadata, using replica grids where the local shards are missing.
+        A single writer can restore to any placement in its process."""
         with region("checkpoint.validate"):
-            written = self._open_local().metadata(step).custom_metadata or {}
-            processes = written.get('processes')
+            custom = snapshot.custom_metadata or {}
+            processes = custom.get("processes")
             if processes == jax.process_count() == 1:
                 return
-            placed = self._placement(step)
-            wanted = placement(_written(state_tree, placed))
-            moved = [path for path in wanted if placed.get(path) != wanted[path]]
-            if processes == jax.process_count() and not moved:
-                return
+            placed = custom.get("placement", {})
+            written = _written(state_tree, placed)
             if processes != jax.process_count():
                 difference = (f"written by {counted_processes(processes or 0)}, and this run has "
                               f"{counted_processes(jax.process_count())}")
+            elif recovery is not None and recovery.lost:
+                if Grid.each(written) == recovery.grids:
+                    return
+                difference = f"held by processes {sorted(recovery.holders)} on another mesh or layout"
             else:
-                difference = (f"written with {moved[0]} placed as {placed.get(moved[0])}, and this run "
-                              f"places it as {wanted[moved[0]]}")
+                wanted = placement(written)
+                moved = next((path for path in wanted if placed.get(path) != wanted[path]), None)
+                if moved is None:
+                    return
+                difference = f"written with {moved} placed as {placed.get(moved)}, now {wanted[moved]}"
+            persistent = (self.directory if recovery is not None and recovery.lost
+                          else f"step {self._open().latest_step()} in {self.directory}")
             raise ValueError(
-                f"The local checkpoint at {self.local_path} holds step {step} {difference}; "
-                f"it holds each process's own shards, so it restores onto the mesh, "
-                f"layout and process count it was written with. Resume with those, or "
-                f"delete {self.local_directory} to resume from the persistent checkpoint "
-                f"at step {self._open().latest_step()} in {self.directory}.")
+                f"Local step {step} at {self.local_path} was {difference}. Restore with its original "
+                f"mesh, layout and process count, or delete {self.local_directory} to resume from "
+                f"the persistent checkpoint at {persistent}.")
 
-    def _placement(self, step: int) -> Mapping[str, str]:
-        """Where local `step`'s writer placed each leaf it wrote (`placement`), by its path."""
-        return (self._step_metadata(step, local=True).custom_metadata or {}).get('placement', {})
-
-    def _recovered(self, step: int, restored: dict, *, positioned: bool) -> dict:
-        """`restored`, local `step` as each process read it, each shard the first holder's where some
-        process lost its copy (`_from_replicas`), and its position table the first holder's where
-        `positioned`, which holds every process's row (`gather_positions`); as it is otherwise."""
-        recovery = self._recovery
-        if recovery is None or recovery[0] != step:
-            return restored
-        _, holders, grids = recovery
-        table = restored.pop('position', None)
-        # The leaves the step wrote, from their holders; one it never wrote is each process's own as made.
-        restored = _merged(_from_replicas(_written(restored, self._placement(step)), grids, holders),
-                           restored)
+    def _recovered(self, restored: dict, placement, recovery: _Recovery, positioned: bool) -> dict:
+        """Exchange only written leaves. Keep any unsaved fields each rank supplied in its template."""
+        table = restored.pop("position", None)
+        arrays = _from_replicas(_written(restored, placement), recovery.grids, recovery.holders)
+        restored = _merged(arrays, restored)
         if positioned:
-            restored['position'] = _from_table_record(self._from_holder(
-                holders, lambda: _table_record(jax.tree.map(np.asarray, dict(table or {})))))
+            restored["position"] = _from_table_record(self._from_holder(
+                recovery.holders, lambda: _table_record(jax.tree.map(np.asarray, dict(table or {})))))
         return restored
-
-    def _check_recovered(self, step: int, state_tree: Mapping[str, StateLeaf]) -> None:
-        """Refuse a local step this process lost where this run places the state otherwise than the
-        processes holding it wrote it: its replicas hold the shards of that placement alone. A leaf the
-        template holds made, which the step lacks, every process holds as made (`_written`)."""
-        recovery = self._recovery
-        written = (self._step_metadata(step, local=True).custom_metadata or {})
-        if recovery is not None and written.get('processes') == jax.process_count() and (
-                Grid.each(_written(state_tree, self._placement(step))) == recovery[2]):
-            return
-        raise ValueError(
-            f"This process lost its copy of local step {step}, which the processes "
-            f"{sorted(recovery[1]) if recovery else []} hold placed on the mesh, layout and process count "
-            f"they wrote it with; this run places the state otherwise. Resume with those, or delete "
-            f"{self.local_directory} to resume from the persistent checkpoint in {self.directory}.")
 
     def close(self) -> None:
         """Wait for pending writes, then close the Orbax managers and the threads and metadata stores
