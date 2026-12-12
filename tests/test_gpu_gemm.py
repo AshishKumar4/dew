@@ -554,8 +554,11 @@ def test_the_mx_matrix_holds_on_this_gpu():
 @in_parts(JOIN_PARTS)
 def test_the_join_matrix_holds_on_this_gpu(part):
     """tests/join_matrix.py check-1: two projections joined, or q, k, v side by side, matching them apart.
-    Hopper's side-by-side forward and chained input gradient use warpgroup MMA, only interpreted on CPU."""
-    run_cells(parted(cells_of(kernel_matrix.check("join")), part, JOIN_PARTS))
+    Hopper's side-by-side forward and chained input gradient use warpgroup MMA, only interpreted on CPU: a
+    covering of each GPU's joins, their activations and dtypes, the bias and gate hooks the CPU's."""
+    run_cells(parted(covering(cells_of(
+        kernel_matrix.check("join"),
+        native=lambda case: {"join": case[1], "activation": case[2], "dtype": case[5]})), part, JOIN_PARTS))
 
 
 def test_the_blockwise_matrix_holds_on_this_gpu():

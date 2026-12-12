@@ -144,26 +144,27 @@ def _adapted_plain(rows, kernel, a, b):
     return rows @ kernel + 0.5 * ((rows @ a) @ b)
 
 
-def test_an_mxfp8_projection_holds_every_reverse_order():
-    """`projections.mxfp8_projection`, its custom VJP the recipe's own MX products, declared as a surrogate
-    (row 2513); no forward order, a custom VJP having none."""
-    primals = normal_draw(2519, (256, 128), (3, 128, 128))
-    direction = normal_draw(2520, (256, 128), (3, 128, 128))
-    (cotangent,) = normal_draw(2521, (256, 128))
-    assert_contract(_recipe(projections.mxfp8_projection), primals, direction, cotangent,
-                    "an mxfp8 projection", truth_fn=_recipe_truth(jnp.float64),
-                    plain_fn=_recipe_truth(jnp.float32), without=FORWARD_ORDERS)
+RECIPE_PROJECTIONS = {"mxfp8": ("an mxfp8 projection", 2519), "nvfp4": ("an nvfp4 projection", 2522),
+                      "blockwise_fp8": ("a blockwise fp8 projection", 2513)}
+"""The recipes' projections (`projections.<recipe>_projection`): each contract's site and seed."""
 
 
-def test_an_nvfp4_projection_holds_every_reverse_order():
-    """`projections.nvfp4_projection`, its custom VJP the recipe's own NVFP4 products (row 2513),
-    declared as a surrogate; no forward order, as a custom VJP has none."""
-    primals = normal_draw(2522, (256, 128), (3, 128, 128))
-    direction = normal_draw(2523, (256, 128), (3, 128, 128))
-    (cotangent,) = normal_draw(2524, (256, 128))
-    assert_contract(_recipe(projections.nvfp4_projection), primals, direction, cotangent,
-                    "an nvfp4 projection", truth_fn=_recipe_truth(jnp.float64, nvfp4=True),
-                    plain_fn=_recipe_truth(jnp.float32, nvfp4=True), without=FORWARD_ORDERS)
+@pytest.mark.parametrize("recipe", RECIPE_PROJECTIONS)
+def test_a_recipe_projection_holds_every_reverse_order(recipe):
+    """`projections.mxfp8_projection`, `nvfp4_projection` and `blockwise_fp8_projection` (DeepSeek-V3's
+    blockwise FP8), each custom VJP the recipe's own products, declared as a surrogate
+    (`derivatives.declared_derivative`, row 2513): no forward order, a custom VJP having none. The MX and
+    NVFP4 products held to their quantized operands' step, the blockwise one's to the plain product."""
+    site, seed = RECIPE_PROJECTIONS[recipe]
+    primals, direction = (normal_draw(seed + at, (256, 128), (3, 128, 128)) for at in (0, 1))
+    (cotangent,) = normal_draw(seed + 2, (256, 128))
+    if recipe == "blockwise_fp8":
+        truth = plain = _recipe_plain
+    else:
+        truth, plain = (_recipe_truth(wide, nvfp4=recipe == "nvfp4") for wide in (jnp.float64, jnp.float32))
+    projection = _recipe(getattr(projections, f"{recipe}_projection"))
+    assert_contract(projection, primals, direction, cotangent, site, truth_fn=truth, plain_fn=plain,
+                    without=FORWARD_ORDERS)
 
 
 RECIPE_BLOCKS = (1, 0, 1)
@@ -802,17 +803,6 @@ def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
     integer, no_tangent = exact_output(codes)
     np.testing.assert_array_equal(integer, np.broadcast_to([[0], [4]], codes.shape))
     assert no_tangent.dtype == jax.dtypes.float0
-
-
-def test_a_blockwise_fp8_projection_holds_every_reverse_order():
-    """`projections.blockwise_fp8_projection` (DeepSeek-V3's blockwise FP8 recipe): its custom VJP the
-    recipe's FP8 products, a `derivatives.declared_derivative` surrogate; no forward order (row 2513)."""
-    primals = normal_draw(2513, (256, 128), (3, 128, 128))
-    direction = normal_draw(2514, (256, 128), (3, 128, 128))
-    (cotangent,) = normal_draw(2515, (256, 128))
-    assert_contract(_recipe(projections.blockwise_fp8_projection), primals, direction, cotangent,
-                    "a blockwise fp8 projection", truth_fn=_recipe_plain, plain_fn=_recipe_plain,
-                    without=FORWARD_ORDERS)
 
 
 def _recipe_plain(rows, matrices):

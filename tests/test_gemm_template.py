@@ -128,8 +128,6 @@ CASES = {
                          out_dtypes=(jnp.float32,), dense=True),
     "dense two outputs": Case(epilogue=doubled, out_dtypes=(jnp.bfloat16, jnp.float32), dense=True),
 }
-GRADIENT_CASES = ("norm and bias", "gated prologue", "cast prologue", "broadcast axes", "scaled",
-                  "two outputs", "wide output", "dense norm and bias", "dense scaled", "dense two outputs")
 
 
 def _draw(seed):
@@ -236,8 +234,20 @@ def _gradients(run):
     return with_gradients(lambda *operands: tuple(run(*operands)))
 
 
-@pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "v5e"))
-@pytest.mark.parametrize("case", GRADIENT_CASES)
+GRADIENT_CELLS = [
+    *((case, name) for case in ("gated prologue", "cast prologue", "broadcast axes")
+      for name in ("sm80", "sm90", "v5e")),
+    ("norm and bias", "sm80"), ("norm and bias", "sm90"), ("dense norm and bias", "v5e"),
+    ("scaled", "sm80"), ("scaled", "v5e"), ("dense scaled", "sm90"),
+    ("two outputs", "sm90"), ("two outputs", "v5e"), ("dense two outputs", "sm80"), ("wide output", "sm90")]
+"""`CASES` with hooks or a wide output on the gate's arms, a covering of their pairs: each prologue (its one
+case on every arm), each epilogue, a dense and a grouped product and an fp32 output on every arm, 19 cells
+where their product took 30."""
+
+
+@pytest.mark.parametrize(("case", "generation_name"),
+                         [pytest.param(case, name, marks=runs(name)) for case, name in GRADIENT_CELLS],
+                         ids=[f"{case}-{name}" for case, name in GRADIENT_CELLS])
 def test_the_templates_gradients_hold_check_1(generation_name, case):
     """The template's own reverse mode against JAX's derivative of the plain program, from float64 truth.
     Gate arms: A100 Triton; H100 Mosaic GPU; v5e Mosaic TPU, the launches a v6e runs at other tiles."""

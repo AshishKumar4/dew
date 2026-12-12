@@ -219,40 +219,49 @@ def step_operands(seed: int) -> tuple:
             jnp.asarray(rng.normal(size=(384, 128)), jnp.float32))
 
 
-def recipe_truth(group_blocks) -> callable:
-    """The blockwise FP8 recipe's training step in float64 (`projections.blockwise_fp8_projection`'s truth):
-    `run(x, w)` quantizing as the recipe does (`projections.rows_quantized`, `projections.blocks_quantized`),
-    each group's product of the dequantized values in float64, and its gradients the recipe's: the cotangent
-    quantized 1 x 128 along the width times the dequantized blocks transposed, and the rows and the cotangent
-    each quantized 1 x 128 along the rows, their dequantized product; every product in float64 (a check-1
-    reference arm's truth)."""
-    sizes = np.asarray(group_blocks) * 128
-    starts = np.cumsum([0, *sizes])
-
-    def dequantized(codes, scales, axis):
-        return codes.astype(jnp.float64) * jnp.repeat(scales.astype(jnp.float64), 128, axis=axis)
+def recipe_truth(group_blocks, wide=jnp.float64) -> callable:
+    """The blockwise FP8 recipe's training step summed in `wide` (float64: its projection's truth,
+    `projections.blockwise_fp8_projection`; float32: the fake-quantized reference a recipe is measured
+    against): `run(x, w)` quantizing as the recipe does (`projections.rows_quantized`,
+    `projections.blocks_quantized`), each group's product of the dequantized values, and its gradients the
+    recipe's: the cotangent quantized 1 x 128 along the width times the dequantized blocks transposed, and the
+    rows and the cotangent each quantized 1 x 128 along the rows, their dequantized product. `group_blocks`,
+    each group's 128-row blocks, may be traced (a model's routed counts): each group's rows are read by a
+    mask."""
+    def dequantized(codes, scales):
+        return codes.astype(wide) * jnp.repeat(scales.astype(wide), 128, axis=-1)
 
     def blocks(w):
         codes, scales = projections.blocks_quantized(w)
-        return codes.astype(jnp.float64) * jnp.repeat(jnp.repeat(scales.astype(jnp.float64), 128, axis=1),
-                                                      128, axis=2)
+        return codes.astype(wide) * jnp.repeat(jnp.repeat(scales.astype(wide), 128, axis=1), 128, axis=2)
+
+    def owners(blocks_of, rows: int):
+        """`[groups, rows]`: whether each row is its group's."""
+        ends = jnp.cumsum(blocks_of) * 128
+        group = jnp.searchsorted(ends, jnp.arange(rows), side="right")
+        return group[None, :] == jnp.arange(ends.shape[0])[:, None]
+
+    def products(lhs, matrices, owned):
+        return sum(jnp.where(owned[group][:, None], jnp.matmul(lhs, matrices[group], precision="highest"), 0)
+                   for group in range(matrices.shape[0]))
 
     @jax.custom_vjp
-    def run(x, w):
-        return grouped(group_blocks, dequantized(*projections.rows_quantized(x), axis=-1), blocks(w))
+    def run(x, w, blocks_of):
+        return products(dequantized(*projections.rows_quantized(x)), blocks(w), owners(blocks_of, x.shape[0]))
 
-    def forward(x, w):
-        return run(x, w), (x, w)
+    def forward(x, w, blocks_of):
+        return run(x, w, blocks_of), (x, w, blocks_of)
 
     def backward(residuals, cotangent):
-        x, w = residuals
-        d_x = grouped(group_blocks, dequantized(*projections.rows_quantized(cotangent), axis=-1),
-                      jnp.swapaxes(blocks(w), 1, 2))
-        rows_t = dequantized(*projections.rows_quantized(x.T), axis=-1)
-        dy_t = dequantized(*projections.rows_quantized(cotangent.T), axis=-1)
-        d_w = jnp.stack([rows_t[:, first:last] @ dy_t[:, first:last].T
-                         for first, last in itertools.pairwise(starts)])
-        return d_x.astype(x.dtype), d_w.astype(w.dtype)
+        x, w, blocks_of = residuals
+        owned = owners(blocks_of, x.shape[0])
+        d_x = products(dequantized(*projections.rows_quantized(cotangent)), jnp.swapaxes(blocks(w), 1, 2),
+                       owned)
+        rows_t = dequantized(*projections.rows_quantized(x.T))
+        dy_t = dequantized(*projections.rows_quantized(cotangent.T))
+        d_w = jnp.stack([jnp.matmul(rows_t * owned[group], dy_t.T, precision="highest")
+                         for group in range(w.shape[0])])
+        return d_x.astype(x.dtype), d_w.astype(w.dtype), None
 
     run.defvjp(forward, backward)
-    return run
+    return lambda x, w: run(x, w, jnp.asarray(group_blocks, jnp.int32))
