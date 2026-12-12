@@ -362,7 +362,7 @@ def test_backward_and_liveness_caches_match_fresh():
     assert c2.misses == c1.misses and c2.hits > c1.hits
 
 
-def test_family_pricing_and_cp_async_legality():
+def test_family_pricing_and_cp_async_legality(without_deterministic_ops):
     """sm80 2-resident 64x64 forward, sm120 fused reduction rates, and CpAsync shared-keys legality."""
     sp_f, sp_c = template.spans(4096, 4096, 1, causal=False), template.spans(4096, 4096, 1, causal=True)
     with generation.assumed("sm80"):
@@ -425,6 +425,14 @@ def test_family_pricing_and_cp_async_legality():
             32, 32, 1, 2, fused=True, family="mma.sync.fed", shared_keys=True)
         assert op.legal(ba, tma, sm120)
         assert attention_mosaic.bundle_of(tma, jnp.bfloat16, target=sm120).transposed_rows == 32
+        # Row 16373: preferred fed search requires >1 consumer at search time so 64-key bf16 MHA finds the
+        # 32-row two-consumer fed schedule instead of discarding a 64x64 single-consumer fit.
+        q64 = _sd(1, 64, 4, 32)
+        for causal in (False, True):
+            op64, ba64 = _bound_backward(q64, q64, template.spans(64, 64, 1, causal=causal), natural=False)
+            cfg64 = op64.derived(ba64, sm120)
+            assert (cfg64 and cfg64.fused and not cfg64.shared_keys and cfg64.family == "mma.sync.fed"
+                    and cfg64.block_k == 32 and cfg64.consumers == 2 and op64.legal(ba64, cfg64, sm120))
 
 
 def test_tpu_attention_derives_large_tiles_and_gqa_backward():

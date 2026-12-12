@@ -193,6 +193,28 @@ def test_a_split_launchs_span_is_its_longest_slice():
             shares = getattr(split, unit) * steps[1], getattr(unsplit, unit) * steps[0]
             assert shares[0] == shares[1] if unit == "flops" else shares[0] >= shares[1], (form, unit)
 
+    # Row 16375: GPU attention kernel flow uses declared `contracts.EDGES` only and preserves reachable
+    # small-page, contract-edge, and verify cells under the active `part3`/`part6` tests.
+    import test_contracts_attention as contracts
+    import test_gpu_attention_kernels as gpu_kernels
+
+    def dispatched(gen: str) -> tuple[list[str], list[str]]:
+        seen: list[list[str]] = []
+        with pytest.MonkeyPatch.context() as patch, generation.assumed(gen):
+            patch.setattr(gpu_kernels, "run_cells", lambda cells: seen.append([cell.label for cell in cells]))
+            gpu_kernels.test_the_attention_kernels_run_on_this_gpu_part3()
+            gpu_kernels.test_the_attention_kernels_run_on_this_gpu_part6()
+        return seen[0], seen[1]
+
+    p3, p6 = dispatched("sm90")
+    assert len(p3) + len(p6) == len({*p3, *p6})
+    assert all(label.rsplit(": ", 1)[-1] in contracts.EDGES
+               for label in (*p3, *p6) if "holds every order:" in label)
+    assert any("16-key pages" in label for label in p3) and any("4-key pages" in label for label in p3)
+    assert any("holds every order: normal" in label for label in p6)
+    _, p6_80 = dispatched("sm80")
+    assert any("verify block of 16" in label for label in p6_80)
+
 
 @INTERPRETS
 def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par_interpreted():

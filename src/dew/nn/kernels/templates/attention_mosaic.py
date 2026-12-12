@@ -1270,6 +1270,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                 if self.form == "spans" and self.per_span > 1 else 0, per_span=self.per_span,
                                 runs=(start.shape[-1] if start.ndim == 3 else 1)
                                 if self.form == "spans" and start is not None else 0,
+                                merged=initial is not None and residuals is not Kept.SPLIT,
                                 started=initial is not None and residuals is Kept.SPLIT,
                                 dropped=drop is not None,
                                 weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
@@ -2104,8 +2105,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         params = tuple(zip(self.score_kinds, (kept_dtype(param.dtype) for param in score_params),
                            strict=True))
         return BackwardRegisters(query.dtype, query.shape[-1], value.shape[-1], self.accurate, params,
-                                 self.score_slopes, config.queries_first, self.score_reads,
-                                 bounding_keys(self.form, self.keys))
+                                 self.score_slopes, drop is not None, config.queries_first,
+                                 self.score_reads, bounding_keys(self.form, self.keys))
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         # Backward takes its ranking's first legal config and lets the assembler refuse spills or serialized

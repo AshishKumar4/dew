@@ -921,6 +921,17 @@ def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic
                     lowering_platforms=("cuda",))
             assert [e.config for e in found if isinstance(e.op, attention_mosaic.MosaicBackward)] == [tiles]
 
+    short120 = _sd(1, 64, 4, 32)
+    with generation.assumed("sm120"), jax.sharding.use_abstract_mesh(mesh120), tuning.seen() as unpinned:
+        jax.jit(lambda q, k, v: jax.grad(
+            lambda a, b, d: jnp.sum(scaled_dot_product_attention(
+                a, b, d, causal=False, implementation="template").astype(jnp.float32)),
+            argnums=(0, 1, 2))(q, k, v)).trace(short120, short120, short120).lower(
+            lowering_platforms=("cuda",))
+    (chosen,) = [e.config for e in unpinned if isinstance(e.op, attention_mosaic.MosaicBackward)]
+    assert (chosen.fused and not chosen.shared_keys and chosen.family == "mma.sync.fed"
+            and chosen.block_k == 32 and chosen.consumers == 2)
+
 
 def test_derivation_invariants_and_step_live_tiles():
     """sm80 whole-row residency, sm90 stage deepening, target-independent backward derivation, paged table

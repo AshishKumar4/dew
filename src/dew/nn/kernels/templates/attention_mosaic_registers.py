@@ -124,10 +124,10 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
 
 def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool = False, params: tuple = (), width: int | None = None, parts: int = 1,
-                      scaled: bool = False, positions: int = 0, per_span: int = 1, runs: int = 0,
-                      started: bool = False, dropped: bool = False, weight_parts: int = 1,
-                      scaled_products: bool = False, block_plan: BlockPlan | None = None,
-                      masked: bool = False, ahead: bool = False) -> int:
+                      scaled: bool = False, codes: bool = False, positions: int = 0, per_span: int = 1,
+                      runs: int = 0, merged: bool = False, started: bool = False, dropped: bool = False,
+                      weight_parts: int = 1, scaled_products: bool = False,
+                      block_plan: BlockPlan | None = None, masked: bool = False, ahead: bool = False) -> int:
     """Structural register proposal for forward tile selection, residency, and register-move planning
     (`resources.Counted` records emission's count at launch; ptxas certifies)."""
     block_q, block_k = tiles.block_q, tiles.block_k
@@ -137,6 +137,8 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
         read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))
         role_step = [logits, weights] + ([(block_q, block_k, jnp.int8)] if runs >= 1 else [])
+        if runs == 2:
+            role_step.append(logits)
         role_phases = [role_step, [(block_q, read, jnp.float32)] * 2 + [(block_q, read, ed)]]
         if natural:
             role_phases.append([logits] * 2 + [bits])
@@ -147,24 +149,49 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
         drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []
         masks = _mask_places(family, block_q, block_k)
-        sums = (block_q, value_width, jnp.float32)
+        # Register-operand inference narrows weights one fragment depth at a time beside the logits.
+        sliced = (family.operands_in_registers and not (residuals or scaled or dropped)
+                  and parts == weight_parts == 1)
+        held = (block_q, family.fragment_depth(block_k) * family.lhs_copies, dtype) if sliced else weights
         step = ([logits] * (3 if parts > 1 else 1)
-                + [weights] * ((2 if residuals else 1) + weight_parts - 1) + drop_tiles + masks)
+                + [held] * ((2 if residuals else 1) + weight_parts - 1) + drop_tiles + masks)
+        if residuals:
+            step.append((block_q // 2, block_k, jnp.int32))
+            if family.operands_in_registers:
+                step.append((block_k, value_width * family.rhs_copies, dtype))
         if runs >= 1:
             step.append((block_q, block_k, jnp.int8))
+        if runs == 2:
+            step.append(logits)
+        core = (list(step) if residuals else [logits, weights, *masks]) if parts == 1 else [logits]
+        sums = (block_q, value_width, jnp.float32)
+        shared_operands = not (scopes_products(family) or family.operands_in_registers)
+        scaled_terms = []
         if scaled:
-            step += [logits, sums] + ([weights] * 2 if parts == 1 and jnp.dtype(dtype).itemsize == 2 else [])
+            scaled_terms = [logits] if parts > 1 and scopes_products(family) else [logits, logits]
+            step += [*scaled_terms, sums]
+            if parts == 1:
+                step += [weights] * (3 if jnp.dtype(dtype).itemsize == 2 else 1)
+                if family.operands_in_registers and not residuals:
+                    step.append((block_k, value_width * family.rhs_copies, dtype))
+            elif parts > 1 and scopes_products(family):
+                step += [sums] * 3
         phases = [step + ([sums] if scaled_products and not scaled else [])]
+        if scaled and shared_operands:
+            # `algebra.scaled_parts` emits 3 small-parts accumulators in registers alongside carried `sums`.
+            phases.append([sums] * 3 + [logits])
+        if family.operands_in_registers:
+            phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
         if natural:
-            # `natural_exp` holds split product/residual/bounded score tiles live simultaneously.
-            nat_logits = 2 if family.operands_in_registers else 3
-            phases.append([logits] * nat_logits + [bits])
+            nat_logits = 3 if shared_operands or (scopes_products(family) and not scaled) else 2
+            phases.append([logits] * nat_logits + [bits] + ([*core, *scaled_terms] if scaled else []))
+            if residuals:
+                phases.append([logits, weights, weights, bits, bits, *drop_tiles])
         kept = residuals and family.keeps_sums(value_width)
         if scopes_products(family):
-            added = scaled or scaled_products or jnp.dtype(dtype) == jnp.dtype(jnp.float16)
-            phases[0] = [*phases[0], logits]
-            phases.append([sums if kept or added else (block_q, min(value_width, READ_BACK_COLUMNS),
-                                                       jnp.float32)])
+            phases = _scoped_phases(
+                phases, logits, weights, sums, kept=kept, rescaled=scaled, parted=parts > 1 and not scaled,
+                added=scaled or scaled_products or jnp.dtype(dtype) == jnp.dtype(jnp.float16), merged=merged)
         depth = value_width if width is None else width
         products = _products(
             family, dtype,
@@ -176,6 +203,10 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         if ahead:
             carried.append((block_q, block_k, dtype))
         scored = resources.live_registers(family, carried, [logits, *hooked]) + vectors
+        if codes:
+            limit = swizzling.swizzle_columns(jnp.int8, swizzling.SWIZZLE_BYTES)
+            phases += [[(block_k, chunk, jnp.int32), (block_k, chunk, jnp.float32)]
+                       for chunk in dict.fromkeys(min(w, limit) for w in (depth, value_width))]
         epilogue = _epilogue_registers(family, carried, block_q, value_width, dtype, residuals=residuals,
                                        plan=block_plan, masked=masked)
         held_regs = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
@@ -186,6 +217,22 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     if not positions:
         return walked
     return max(walked, family.scalar_registers() + 4 * min(positions, block_q // per_span + 1))
+
+
+def _scoped_phases(phases: list[list[tuple]], logits: tuple, weights: tuple, sums: tuple, *, kept: bool,
+                   rescaled: bool, parted: bool, added: bool, merged: bool) -> list[list[tuple]]:
+    """TMEM-scoped forward phases (`scopes_products`): read-back conversion, rescaling, and initial merge."""
+    phases = [[*phases[0], logits], *phases[1:]]
+    if kept:
+        if rescaled:
+            phases.append([sums, weights])
+        if added:
+            phases.append([sums] * 2)
+    elif parted:
+        phases[0] += [sums] * 2
+    chunk = (sums[0], min(sums[1], READ_BACK_COLUMNS), sums[2])
+    phases.append([sums, chunk] if kept or added else [chunk])
+    return [*phases, [sums] * 2] if merged else phases
 
 
 def peaks_registers(family: mosaic.Family, tiles: Tiles, dtype, *, params: tuple, width: int) -> int:
@@ -227,6 +274,7 @@ class ForwardRegisters:
     positions: int = 0
     per_span: int = 1
     runs: int = 0
+    merged: bool = False
     started: bool = False
     dropped: bool = False
     weight_parts: int = 1
@@ -278,9 +326,10 @@ class ForwardRegisters:
         return max(before, forward_registers(
             family, tiles, value_width, self.dtype, self.residuals, ahead=ahead,
             natural=tiles.natural_form or self.natural, params=self.params, width=width, parts=self.parts,
-            scaled=self.scaled, positions=self.positions, per_span=self.per_span, runs=self.runs,
-            started=self.started, dropped=self.dropped, weight_parts=self.weight_parts,
-            scaled_products=self.scaled_products, block_plan=plan, masked=masked))
+            scaled=self.scaled, codes=self.codes, positions=self.positions, per_span=self.per_span,
+            runs=self.runs, merged=self.merged, started=self.started, dropped=self.dropped,
+            weight_parts=self.weight_parts, scaled_products=self.scaled_products, block_plan=plan,
+            masked=masked))
 
 
 def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None,
@@ -415,14 +464,26 @@ def _dq_registers(family: mosaic.Family, config: BackwardTiles, width: int, valu
         resources.Product(block_q, block_k, width // config.columns,
                           beside=cotangents[1:], held=True, source="keys"),
         narrow=config.narrow)
+    hooked = [logits] * slopes + held
+    if accurate and family.operands_in_registers:
+        right = resources.operand_fragments(family, block_q, block_k, width // config.columns,
+                                            resources.OperandRead(dtype, parts=0),
+                                            resources.OperandRead(dtype, retained=True))
+        fragments.append([cotangents[0], logits, cotangents[1], *right, *hooked])
+    if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
+        fragments.append([cotangents[0], cotangents[1], cotangents[1],
+                          (block_q, width // config.columns, jnp.float32)])
+    if accurate and hooked:
+        fragments.append([cotangents[0], logits, *hooked])
     return (resources.live_registers(family, carried, products, pullback, cotangents, *fragments)
             + rows + vectors)
 
 
 def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                         accurate: bool, dq: bool, split: bool = False, params: tuple = (),
-                        slopes: int = 0, hooked: tuple[bool, bool] = (False, False),
-                        keys: int | None = None, head: int | None = None) -> int:
+                        slopes: int = 0, dropped: bool = False,
+                        hooked: tuple[bool, bool] = (False, False), keys: int | None = None,
+                        head: int | None = None) -> int:
     """Structural register proposal for backward tile selection, residency, and register-move planning
     (`resources.Counted` records emission's count at launch; ptxas certifies)."""
     block_q, block_k = config.block_q, config.block_k
@@ -442,6 +503,8 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         share = config.consumers
         carried = [(block_k, width // share, jnp.float32), (block_k, value_width // share, jnp.float32)]
         products = [(block_q, block_k // share, jnp.float32)] * 2 + [(block_q, block_k // share, jnp.int8)]
+        if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
+            products += [(block_q, block_k // share, jnp.float32), *[(block_q, block_k // share, dtype)] * 2]
         slope_tiles = [(block_q, block_k // share, jnp.float32)] * slopes
         dq_width = dq_strip_width(family, width // share, dtype)
         return resources.live_registers(family, carried, products + slope_tiles,
@@ -460,14 +523,19 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
             resources.Product(block_k, block_q, width, beside=[logits]),
             resources.Product(block_q, sharers * block_k, dq_width, beside=dq_tile),
             narrow=config.narrow)
-        return resources.live_registers(family, carried, products, pullback, dq_tile, *fragments) + statistics
+        if not family.operands_in_registers:
+            fragments.append([*pullback, (block_q, block_k, dtype)])
+        fused_extra = (([logits] if dropped else [])
+                       + ([logits] * 3 if jnp.dtype(dtype) == jnp.dtype(jnp.float16) else []))
+        return resources.live_registers(family, carried, products + fused_extra, pullback + fused_extra,
+                                        dq_tile, *fragments) + statistics
     return _keys_first_registers(family, config, width, value_width, dtype, carried,
-                                 block_q // config.consumers if split else block_q,
+                                 block_q // config.consumers if split else block_q, accurate=accurate,
                                  params=params, slopes=slopes, hooked=hooked)
 
 
 def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype,
-                          carried: list, queries: int, *, params: tuple, slopes: int,
+                          carried: list, queries: int, *, accurate: bool, params: tuple, slopes: int,
                           hooked: tuple[bool, bool]) -> int:
     """Structural keys-first dK/dV consumer register proposal."""
     block_k = config.block_k
@@ -491,6 +559,12 @@ def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: i
         resources.Product(block_k, queries, width // columns, beside=[weights], held=True),
         *dq_product,
         narrow=config.narrow)
+    if accurate and family.operands_in_registers:
+        right = (queries, width // columns * family.rhs_copies, dtype)
+        fragments.append([step[0], weights, weights, right, *held])
+    if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
+        restore = (block_k, max(width, value_width) // columns, jnp.float32)
+        fragments.append([step[0], weights, weights, restore])
     return (resources.live_registers(family, carried, step, pullback, *added, *fragments)
             + statistics + vectors)
 
@@ -502,7 +576,7 @@ def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq:
     return backward_registers(family, tiles, width, value_width, spec.dtype, accurate=spec.accurate,
                               dq=dq, split=split_queries(family) and not spec.queries_first,
                               params=spec.params, slopes=spec.slopes[0 if dq else 1],
-                              hooked=spec.hooked, keys=spec.keys, head=spec.width)
+                              dropped=spec.dropped, hooked=spec.hooked, keys=spec.keys, head=spec.width)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -520,6 +594,7 @@ class BackwardRegisters:
     accurate: bool
     params: tuple
     slopes: tuple[int, int]
+    dropped: bool
     queries_first: bool
     hooked: tuple[bool, bool]
     keys: int | None

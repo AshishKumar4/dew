@@ -537,12 +537,11 @@ def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Seque
     producer = [family] if fed and raised else []
     layouts = (*producer, *(layout for layout in fed if layout not in producer))
     for layout in layouts:
-        config = derive_backward_rows(
-            layout, dtype, keys, queries,
-            lambda rows, walked, consumers, narrow, layout=layout: BackwardTiles(
-                walked, rows, stages, consumers, fused=True, family=layout.name, narrow=narrow),
-            fits, overlapped=True)
-        if config is not None and config.consumers > 1:
+        if config := derive_backward_rows(
+                layout, dtype, keys, queries,
+                lambda rows, walked, consumers, narrow, layout=layout: BackwardTiles(
+                    walked, rows, stages, consumers, fused=True, family=layout.name, narrow=narrow),
+                lambda config: config.consumers > 1 and fits(config), overlapped=True):
             return config
     if (dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers
             and (config := derive_backward_rows(

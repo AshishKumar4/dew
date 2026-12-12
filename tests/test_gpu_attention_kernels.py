@@ -2,6 +2,7 @@
 small-page/verify decode, dropout finiteness, shared-bias determinism, and decode derivatives."""
 
 import functools
+from collections.abc import Sequence
 
 import attention_triton_stages as triton_stages
 import jax
@@ -48,12 +49,14 @@ def a_shared_bias_step_repeats_bit_for_bit(bias_shape: tuple, kv_heads: int = 8)
                         names=[f"the {name}'s gradient" for name in ("query", "key", "value", "bias")])
 
 
-def _heaviest_apart() -> list[Cell]:
-    """Order longest GPU prepares across `KERNEL_PARTS` so heavy cells stay balanced across parts."""
+def _heaviest_apart(frozen: Sequence[Cell]) -> tuple[list[Cell], list[Cell]]:
+    """Order longest GPU prepares across `KERNEL_PARTS` so `part3` keeps 16/4-key pages, `part6` keeps
+    declared `contracts.EDGES` alone on small-page GPUs (`sm89`/`sm90`/`sm100`), and `part6` keeps a verify
+    block on GPUs without small-page gathers (`sm80`/`sm86`). Returns `(placed, deferred_frozen)`."""
     held = contracts.test_the_paged_decode_kernel_holds_every_order
-    every_order = {edge: Cell(f"the template's paged decode holds every order: {edge}",
-                              functools.partial(held, edge, "template_paged"), "sm90")
-                   for edge in contracts.EDGES}
+    every_order = [Cell(f"the template's paged decode holds every order: {edge}",
+                        functools.partial(held, edge, "template_paged"), "sm90")
+                   for edge in contracts.EDGES]
     pages = [Cell(f"a paged decode step of {page}-key pages is on par",
                   functools.partial(decode_template.a_paged_decode_step_of_small_pages_is_on_par, page))
              for page in decode_template.served_small_pages()]
@@ -61,27 +64,31 @@ def _heaviest_apart() -> list[Cell]:
                    functools.partial(decode_template.a_verify_block_through_the_route_is_on_par, drafts))
               for drafts in (4, 8, 16)]
     if not pages:
-        return [*every_order.values(), *verify]
+        return [*every_order, *verify], list(frozen)
     sixteen, four, one = pages
-    largest, least, normal = (
-        every_order[edge] for edge in ("near the largest", "near the least normal", "normal"))
-    return [sixteen, largest, least, normal, verify[2], one, verify[0], verify[1], four]
+    # Three `triton_stages` prefix cells place slots 3 and 11 in `part3` and slot 6 in `part6`. Keep
+    # `sixteen` at 3, declared `every_order` starting at 6, and `four` at 11 using only declared checks.
+    between = [verify[2], one, *frozen]
+    gap = max(0, 5 - len(every_order))
+    return [sixteen, *verify[:2], *every_order, *between[:gap], four, *between[gap:]], []
 
 
 def _kernels(part: int) -> None:
     """Run `part` of `KERNEL_PARTS` (append new cells at end to preserve prepare cache keys)."""
+    frozen = [Cell(f"the Pallas-Triton backward reads a scaled forward's rows whatever its pass: {family}",
+                   functools.partial(stability.frozen_triton_unsplit_is_finite, family), at_run=FINITE_AT_RUN)
+              for family in sorted(stability.GPU_ONLY["frozen rows"])]
+    placed, tail_frozen = _heaviest_apart(frozen)
     run_cells(parted([
         *cells_of(triton_stages.a_prescaled_tritons_backward_is_on_par_and_repeats_on_an_h100, "sm90"),
-        *_heaviest_apart(),
+        *placed,
         *(Cell(f"the Pallas-Triton mainloop's default is finite at fp32's edges: {family}",
                functools.partial(stability.default_is_finite, family, "triton"), at_run=FINITE_AT_RUN)
           for family in stability.GPU_TRITON_FAMILIES),
         *(Cell(f"the accurate form is finite and as exact as the reference at fp32's edges: {family} {name}",
                functools.partial(stability.accurate_is_as_exact, family, name))
           for family, name in sorted(stability.GPU_ONLY["accurate"])),
-        *(Cell(f"the Pallas-Triton backward reads a scaled forward's rows whatever its pass: {family}",
-               functools.partial(stability.frozen_triton_unsplit_is_finite, family), at_run=FINITE_AT_RUN)
-          for family in sorted(stability.GPU_ONLY["frozen rows"])),
+        *tail_frozen,
         *(Cell(f"decode is finite and as exact as the reference at fp32's edges: {family}",
                functools.partial(stability.decode_is_as_exact, family))
           for family in sorted(stability.GPU_ONLY["decode"])),
