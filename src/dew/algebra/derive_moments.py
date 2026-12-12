@@ -1442,6 +1442,16 @@ def _moment_ssa_tile_rules(ops: dict[str, i64], binds: dict[str, tuple]) -> list
     return made
 
 
+def _mean_parts(n, x, source, axes, p, lift, fill, zero=None) -> tuple[Term, Term]:
+    """Anchor and residual for a weighted or a masked tile."""
+    def part(tag):
+        if zero is None:
+            return _m_wmean(String(tag), n, x, source, axes, p, lift, fill)
+        return _m_mmean(String(tag), n, x, source, zero, axes, p, lift, fill)
+
+    return part("avg"), part("res")
+
+
 def _moment_first_decoupled(slot) -> list:
     """Step, merge, and finish rules for normalized anchored first-moment reductions `(anchor, ux)`."""
     u, sx, n, x, w, mask, z, d, c, mu = vars_("u sx n x w mask z d c mu", Term)
@@ -1473,10 +1483,9 @@ def _moment_first_decoupled(slot) -> list:
                 rewrite(other(sx)).to(_m_combine_u(n, n0, ax0, ux0, count, anchor, residual), *conditions)]
 
     rules_for_steps = []
-    for ref, mean, args, fact in (
-            (w, _m_wmean, (w,), moment_first(sx, n, x, w, a)),
-            (mask, _m_mmean, (mask, z), masked_moment_first(sx, n, x, mask, z, a))):
-        values = [mean(String(tag), n, x, *args, axes, p, lift_x, fill_x) for tag in ("avg", "res")]
+    for ref, zero, fact in ((w, None, moment_first(sx, n, x, w, a)),
+                            (mask, z, masked_moment_first(sx, n, x, mask, z, a))):
+        values = _mean_parts(n, x, ref, axes, p, lift_x, fill_x, zero)
         rules_for_steps.extend(join(Term.stepped, n, *values, (fact, eq(shape(ref)).to(to_x), *step_extra)))
     return [
         *rules_for_steps,
@@ -1488,6 +1497,9 @@ def _moment_first_decoupled(slot) -> list:
              eq(to_c).to(shape(c)), inserts_axis(p_lift, a), guarded_count_lifted(d, n, a), *shared).then(
             union(mu.finished()).with_(mu_lifted), set_(shape(mu_lifted)).to(to_c)),
     ]
+
+
+type _MomentState = tuple[Term, Term, Term, Term, Term, Term, Term, Term]
 
 
 def _moment_second_decoupled(slot) -> list:
@@ -1517,14 +1529,15 @@ def _moment_second_decoupled(slot) -> list:
     one_n = Term.literal(o_n).shaped(String("broadcast_in_dim"), fill_n)
     one_bind = (eq(o_n).to(one_of(n)), eq(fill_n).to(filled(to_n)))
 
-    def state(side):
-        return tuple(Term.state(place, side) for place in (i, i_hi, i_sc, i_n, i_ax, i_sx, i_ay, i_sy))
+    def state(side) -> _MomentState:
+        return (Term.state(i, side), Term.state(i_hi, side), Term.state(i_sc, side), Term.state(i_n, side),
+                Term.state(i_ax, side), Term.state(i_sx, side), Term.state(i_ay, side), Term.state(i_sy, side))
 
     first = state(0)
     cov_done = _m_finish_c(String("cov"), n, *first, sign)
     c_lifted = cov_done.shaped(layout, p_lift)
 
-    def join(action, other, conditions):
+    def join(action, other: _MomentState, conditions):
         # Scale, high correction and covariance use progressively more of the
         # same eight fields. The tile and a second carried state share this join.
         _, _, scale, count, ax, _, ay, _ = first
@@ -1535,15 +1548,17 @@ def _moment_second_decoupled(slot) -> list:
                 rewrite(action(moment_hi(t))).to(high, *conditions),
                 rewrite(action(t)).to(_m_combine_c(n, *first, *other, sign), *conditions)]
 
-    def means(mean, *args):
-        return tuple(mean(String(tag), n, value, *args, axes, p, lift_x, fill_x)
-                     for value in (x, y) for tag in ("avg", "res"))
+    def means(source, zero=None):
+        return (*_mean_parts(n, x, source, axes, p, lift_x, fill_x, zero),
+                *_mean_parts(n, y, source, axes, p, lift_x, fill_x, zero))
 
-    weighted = (*(_m_wcov_tile(String(tag), n, x, y, w, axes, p, lift_x, fill_x, sign)
-                  for tag in ("plain", "hi")),
-                _m_wcov_scale(n, x, y, axes, lift_x, fill_x), n, *means(_m_wmean, w))
+    def weighted_part(tag):
+        return _m_wcov_tile(String(tag), n, x, y, w, axes, p, lift_x, fill_x, sign)
+
+    weighted = (weighted_part("plain"), weighted_part("hi"),
+                _m_wcov_scale(n, x, y, axes, lift_x, fill_x), n, *means(w))
     masked = (_m_mcov_tile(n, x, y, mask, z, axes, p, lift_x, fill_x, sign),
-              zero_n, one_n, n, *means(_m_mmean, mask, z))
+              zero_n, one_n, n, *means(mask, z))
     return [
         *join(Term.stepped, weighted, (central_moment(t, sx, sy, n, x, y, w, a, sign),
                                       eq(shape(w)).to(to_x), *step_extra)),

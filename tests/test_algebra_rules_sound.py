@@ -375,13 +375,13 @@ def _instantiations(matched, conditions, *, symbolic: bool):
     inputs = sorted(n for n, role in roles.items() if role == "term" and n not in units)
     parameters = sorted(n for n, role in roles.items() if role != "term" and n not in units)
 
-    def operands(shapes, real):
+    def operands(shapes, *, real):
         return {n: _operand(n, shape, symbolic=real, positive=n in positive)
                 for n, shape in zip(inputs, shapes, strict=True)} | {
                     n: np.asarray(1, dtype=object if real else float) for n in units}
 
     for shapes in itertools.product(SHAPES, repeat=len(inputs)):
-        concrete = operands(shapes, False)
+        concrete = operands(shapes, real=False)
         symbols = None
         for chosen in itertools.product(*(CANDIDATES[roles[n]] for n in parameters)):
             params = dict(zip(parameters, chosen, strict=True))
@@ -394,7 +394,7 @@ def _instantiations(matched, conditions, *, symbolic: bool):
                 continue
             if symbolic:
                 if symbols is None:
-                    symbols = operands(shapes, True)
+                    symbols = operands(shapes, real=True)
                 run = Evaluated(symbols, params, symbolic=True)
                 run.bound[name] = run.value(pattern)
                 assert all(run.holds(fact) for fact in conditions)

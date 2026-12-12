@@ -429,8 +429,10 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
     else:
         made = {var for place in places for var in index.jaxpr.eqns[place].outvars}
         inputs = [var for var in fusion.region_inputs(index.jaxpr, places) if var not in index.consts]
-        inputs += [var for candidate in members for var in candidate.operands if var not in made
-                   and var not in inputs]
+        # Candidate operands can overlap. Captured inputs are already bound by the window.
+        captured = {var for var in index.consts if index.readers[var].intersection(places)}
+        inputs.extend(dict.fromkeys(var for member in members for var in member.operands
+                                   if var not in made and var not in inputs and var not in captured))
         wanted = list(dict.fromkeys(var for member in members for var in (*member.operands, *member.outputs)))
         evaluate, consts = _window(index, places, inputs, wanted)
         widths = [len(member.outputs) for member in members]
@@ -457,13 +459,13 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
         return
     region = terms.region(closed)
     admitted = rules.admitted(accurate)
-    results = region.outputs
+    roots = region.outputs
     with engine.fresh_graph(rules.FACTS, *(group.ruleset for group in admitted)) as graph:
         engine.graphed(region, graph)
         engine.saturate(graph, region, admitted, SATURATION, facts_settled=True)
         matches = [number for number, at, to, width in pending
                    if all(a is not None and b is not None and graph.check_bool(eq(a).to(b))
-                          for a, b in zip(results[at:at + width], results[to:to + width], strict=True))]
+                          for a, b in zip(roots[at:at + width], roots[to:to + width], strict=True))]
     yield from matches
 
 

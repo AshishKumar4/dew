@@ -1332,7 +1332,7 @@ def materialized(proof: Analysis) -> Region:
         assign(var, Term.leaf(index))
         return index
 
-    def sources(atoms):
+    def sources(atoms) -> tuple[list[Term | None], list[object]]:
         return ([None if isinstance(atom, jcore.Literal) else env[atom] for atom in atoms],
                 [atom.val if isinstance(atom, jcore.Literal) else None for atom in atoms])
 
