@@ -119,9 +119,9 @@ def lowering_rules(target) -> dict:
         from jax._src.pallas.mosaic import core as tpu_core, lowering as mosaic_tpu_lowering
 
         return mosaic_tpu_lowering.lowering_rules[tpu_core.CoreType.TC]
-    from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_gpu_lowering
+    from dew.nn.kernels import launches
 
-    return mosaic_gpu_lowering.mosaic_lowering_rules[plgpu_core.WGxWG_SEMANTICS]
+    return launches._register_mosaic_gpu_lowerings()
 
 
 def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], target,

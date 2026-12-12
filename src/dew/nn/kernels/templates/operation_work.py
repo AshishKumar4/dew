@@ -145,7 +145,8 @@ sqrt and an rsqrt a MUFU.RSQ beside two FMULs and an FSETP. A tanh, a logistic, 
 to slow paths or call a division's, which a static count misstates: one exponential an element."""
 
 
-ELEMENTWISE = OPERATIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p}
+ELEMENTWISE = (OPERATIONS | SPECIAL_FUNCTIONS
+               | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p})
 """All elementwise prices, including changes to a value's format with or without a change of dtype."""
 
 
