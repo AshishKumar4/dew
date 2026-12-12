@@ -356,18 +356,24 @@ again."""
 
 def as_written(name: str) -> bool:
     """Whether a process kept `name`'s body as one the pass leaves as written (`keep_as_written`), in Dew's
-    cache or the read-only store."""
-    return any(os.path.exists(os.path.join(held, AS_WRITTEN, name)) for held in (directory(), shipped()))
+    cache or the read-only store: a `hit` where it did."""
+    found = any(os.path.exists(os.path.join(held, AS_WRITTEN, name)) for held in (directory(), shipped()))
+    if found:
+        records.record_stored("hit")
+    return found
 
 
 def keep_as_written(name: str) -> None:
     """`name`'s body kept as one the pass leaves as written (`as_written`): an empty entry, renamed into place
-    whole; none where the store is the read-only one or cannot be written, the body walked again where
-    next asked."""
+    whole, a `miss`; `unstorable` where the store is the read-only one or cannot be written, the body walked
+    again where next asked."""
     try:
         _write(os.path.join(directory(), AS_WRITTEN, name), "")
     except (OSError, Unstated) as error:
-        _log.debug("the body %s left as written not kept: %s", name, error)
+        _log.info("the body %s left as written not kept: %s", name, error)
+        records.record_stored("unstorable")
+        return
+    records.record_stored("miss")
 
 
 VERDICTS = "verdicts"

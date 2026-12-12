@@ -1128,12 +1128,9 @@ def heads(primitive: str, operands: Sequence[str | None], *, post_ad: bool = Fal
                if (dev_patterns := _DEV_PATTERNS.get(name, {}).get(primitive)))
 
 
-def reorderable(region: terms.Region) -> bool:
-    """A reordering needs a bounded nonliteral term. Each new intermediate and the replacement value
-    must be dominated by an operand with a proved magnitude bound. The region's skeleton suffices to
-    decide whether to try reordering before building its terms."""
-    literals = region.literal_keys
-    return any(bound is not None and named not in literals for named, bound in region.magnitudes.items())
+def reorderable(proof: terms.Analysis) -> bool:
+    """A nonliteral variable with a bound can justify a reordered intermediate."""
+    return any(bound is not None for bound in proof.held.values())
 
 
 @contextlib.contextmanager
@@ -1172,11 +1169,11 @@ def admitted_key(accurate: bool, *, post_ad: bool = False) -> tuple[str | Same, 
     return tuple(group.name for group in sets) if sourced(sets) else tuple(map(Same, sets))
 
 
-def firing(sets: tuple[Rules, ...], region: terms.Region) -> tuple[Rules, ...]:
+def firing(sets: tuple[Rules, ...], proof: terms.Analysis) -> tuple[Rules, ...]:
     """The sets of `sets` that may change `region`: every one where a reordering rule may fire
     (`reorderable`); else the `exact` ones, whose rewrites read no bound, and none where those are saturation
     aids alone, which change no program by themselves (`Rules.aid`)."""
-    if reorderable(region):
+    if reorderable(proof):
         return sets
     exact = tuple(held for held in sets if held.rounding == "exact")
     return () if all(held.aid for held in exact) else exact
