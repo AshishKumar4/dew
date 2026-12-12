@@ -14,7 +14,8 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
-from dew.nn.float_bits import exact_power2
+from dew.nn.fake_quant import E4M3_MAX
+from dew.nn.float_bits import exact_power2, largest_magnitude
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.formats import mxfp8_scale_bytes
 from dew.nn.kernels.generation import INHERENT, Choice
@@ -31,9 +32,6 @@ DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32
 RECEIVED = frozenset({'sm103'})
 """The generations a receipt measured the launch faster than XLA's passes or at parity, its bytes theirs: a
 B300's. Elsewhere XLA's stays the default and the launch runs where a call names it."""
-
-E4M3_LARGEST = float(jnp.finfo(jnp.float8_e4m3fn).max)
-
 
 @dataclasses.dataclass(frozen=True)
 class QuantizeCase:
@@ -141,21 +139,19 @@ def _quantize(x_ref, codes_ref, scales_ref, *, transpose: bool, rows: int, tile:
 
 def _coded(x: jax.Array, *, along: int) -> tuple[jax.Array, jax.Array]:
     """A float32 tile's E4M3 codes and E8M0 scale bytes (uint8), its blocks of 32 along axis `along`: each
-    block's scale `formats.mxfp8_scale_bytes`' of its largest magnitude, read off its words (a NaN's above
-    an infinity's above every finite one's, as `float_bits.largest_magnitude` orders them), the values times
-    the scale's exact reciprocal power, then rounded to E4M3, past 448 saturated and a NaN kept."""
+    block's scale `formats.mxfp8_scale_bytes`' of its largest magnitude (`float_bits.largest_magnitude`'s),
+    the values times the scale's exact reciprocal power, then rounded to E4M3, past 448 saturated and a NaN
+    kept."""
     rows, columns = x.shape
     per = MXFP8.depth
     blocks = x.reshape(rows // per, per, columns) if along == 0 else x.reshape(rows, columns // per, per)
     reduced = 1 if along == 0 else 2
-    words = jax.lax.bitcast_convert_type(blocks, jnp.uint32) & np.uint32(0x7FFFFFFF)
-    peak = jax.lax.bitcast_convert_type(jnp.max(words, axis=reduced, keepdims=True), jnp.float32)
-    exponent, stored = mxfp8_scale_bytes(peak)
+    exponent, stored = mxfp8_scale_bytes(largest_magnitude(blocks, reduced, keepdims=True))
     power = exact_power2(-exponent, jnp.float32)
     scaled = blocks * power
     # Past E4M3's largest a value saturates there, as the CUDA convert's satfinite does; a NaN stays one.
-    saturated = jnp.where(scaled > 0, E4M3_LARGEST, -E4M3_LARGEST)
-    scaled = jnp.where(jnp.abs(scaled) > E4M3_LARGEST, saturated, scaled)
+    saturated = jnp.where(scaled > 0, E4M3_MAX, -E4M3_MAX)
+    scaled = jnp.where(jnp.abs(scaled) > E4M3_MAX, saturated, scaled)
     codes = scaled.astype(jnp.float8_e4m3fn).reshape(rows, columns)
     scales = stored.astype(jnp.uint8).squeeze(reduced)
     return codes, scales

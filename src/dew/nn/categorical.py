@@ -29,7 +29,7 @@ import optax
 
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.float_bits import exact_power2
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened_reduction
 
 __all__ = ["brier", "cross_entropy", "entropy", "group_divergence", "kl_divergence", "label_derivative",
            "label_entry", "label_logit", "label_terms", "log_probs", "partition", "probabilities",
@@ -323,24 +323,25 @@ def label_logit(logits: jax.Array, labels: jax.Array) -> jax.Array:
         logits, jnp.clip(labels, 0, columns - 1)[..., None], axis=-1)[..., 0], 0.0)
 
 
+def _scored_rows(rows, targets=None, *, save: bool = True):
+    """Use one rounding for both soft and hard target probabilities, including one-hot targets."""
+    peak, mass, shifted = partition(rows)
+    terms = () if targets is None else (target_loss(peak, mass, label_logit(rows, targets)),
+                                         peak + jnp.log(mass))
+    return (*terms, shifted / mass[..., None]) if save else terms
+
+
 def _label_terms(logits: jax.Array, labels: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Each row's label cross entropy over the last axis and its log partition, of logits taken as they
-    are (`widened` by the callers): the one rule of the family for both, `label_terms`' meaning, whose
-    first-order reverse is the label's derivative (`label_derivative`) and the row's probabilities, taken
-    once from the row's partition (`partition`, `_label_pulled`); its forward mode and higher orders JAX's of
-    this. `cross_entropy` and the whole-logits head (`dew.objectives.lm.chunked.logits_cross_entropy`) read
-    it.
-    A label outside the row (`label_logit`) takes the log partition, its derivative the probabilities."""
-    peak, mass, _ = partition(logits)
-    return target_loss(peak, mass, label_logit(logits, labels)), peak + jnp.log(mass)
+    """Whole-row loss and log partition. Keep the probabilities only for the reverse pass."""
+    loss, log_z = widened_reduction(functools.partial(_scored_rows, save=False), logits, labels)
+    return loss, log_z
 
 
 def _label_forward(logits: jax.Array, labels: jax.Array):
     """`label_terms`' value and what its reverse reads: the row's probabilities, from its partition taken
     once, and the labels."""
-    peak, mass, shifted = partition(logits)
-    value = target_loss(peak, mass, label_logit(logits, labels)), peak + jnp.log(mass)
-    return value, (shifted / mass[..., None], labels)
+    loss, log_z, probability = widened_reduction(_scored_rows, logits, labels)
+    return (loss, log_z), (probability, labels)
 
 
 def _label_pulled(saved, operands, cotangent, live: tuple[int, ...]) -> tuple:
@@ -397,7 +398,7 @@ def _soft_value(logits: jax.Array, targets: jax.Array) -> jax.Array:
 
 def _soft_derivative(logits: jax.Array, targets: jax.Array) -> jax.Array:
     """`soft_cross_entropy`'s derivative in its logits, `p (T - t) - t (1 - p)`."""
-    probability = jax.nn.softmax(logits, axis=-1)
+    (probability,) = widened_reduction(_scored_rows, logits)
     # Each class's `1 - p`, the label's rule: only a class past a half, the most probable, takes the others'
     # sum, the rest `1 - p` rounded once.
     top = jax.nn.one_hot(jnp.argmax(probability, axis=-1), logits.shape[-1], dtype=bool)

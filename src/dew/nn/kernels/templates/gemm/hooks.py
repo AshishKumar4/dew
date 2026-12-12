@@ -319,7 +319,7 @@ def column_local(hook) -> bool:
             hook = hook.args[0]
         elif isinstance(hook, QuantizedRows):
             # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
-            # activation is none or declared so (`quantized.nvfp4_epilogue`).
+            # activation is none or declared so (`quantized.QuantizedRows`).
             return hook.activation is None or column_local(hook.activation)
         else:
             return False

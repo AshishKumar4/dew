@@ -84,10 +84,12 @@ def test_a_ruled_loss_holds_every_order(edge):
 
 @pytest.mark.parametrize("edge", EDGES)
 def test_the_label_terms_hold_every_order(edge):
-    """`categorical.label_terms` (a custom JVP, the categorical's own derivative, which the whole-logits head
-    reads): each row's cross entropy and log partition of whole logits, every order finite wherever float64
-    is a normal float32 and the plain formula, jax.nn's log-softmax and logsumexp as written, is."""
+    """Whole-row CE differentiates like a one-hot target, and matches the formula at every order."""
     targets = jnp.asarray([0, 3, 6, 2], jnp.int32)
+    rows = jnp.arange(28, dtype=jnp.float32).reshape(4, 7)
+    hard = jax.grad(lambda x: categorical.cross_entropy(x, targets).sum())
+    soft = jax.grad(lambda x: categorical.soft_cross_entropy(x, jax.nn.one_hot(targets, 7)).sum())
+    np.testing.assert_array_equal(hard(rows), soft(rows))
 
     def whole(logits):
         return jnp.stack(categorical.label_terms(logits, targets))

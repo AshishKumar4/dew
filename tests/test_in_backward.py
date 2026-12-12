@@ -621,11 +621,19 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
             batches.append(rows)
         return np.stack(batches), np.int64(seed)
 
+    def pairings(inputs):
+        # The two microbatches take alternate rows. Try all three pairings of four rows in
+        # both arms. A nearly cancelling first gradient can move Adam by a full learning rate.
+        rows, seed = inputs
+        return inputs, (rows[:, [0, 2, 1, 3]], seed), (rows[:, [0, 1, 3, 2]], seed)
+
     compared_steps(built, initial, lambda rows, _: ({"text": row} for row in rows), draw,
-                   f"a scanned step over {objective}", seeds=seeds, updates=4 // batches, dtype=dtype)
+                   f"a scanned step over {objective}", seeds=seeds, updates=4 // batches, dtype=dtype,
+                   orders=pairings if periodic else None)
 
 
-def compared_steps(build, initial, data, draw, label, *, seeds, updates, dtype=None, backbone=False):
+def compared_steps(build, initial, data, draw, label, *, seeds, updates, dtype=None, backbone=False,
+                   orders=None):
     """One executable per arm. Give every arm its own copy of the same draw before donation."""
     from arm_forms import as_given, dew_programs
     from test_stage_local import wide
@@ -660,7 +668,7 @@ def compared_steps(build, initial, data, draw, label, *, seeds, updates, dtype=N
         return run
 
     assert_as_exact(stepped(scan=True), dew_path(stepped(scan=False)), draw, label, seeds=seeds,
-                    truth_fn=stepped(scan=False, exact=True))
+                    truth_fn=stepped(scan=False, exact=True), orders=orders)
 
 
 def test_an_accumulating_scanned_step_that_watches_its_layers_logs_what_they_made():

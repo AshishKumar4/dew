@@ -22098,12 +22098,12 @@ null,
 null,
 1406988288
 ],
-"tests/test_fp8_preset.py::test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart[gelu]": [
+"tests/test_fp8_preset.py::test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart[gelu-blockwise_fp8]": [
 2.669,
 3.327,
 1406988288
 ],
-"tests/test_fp8_preset.py::test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart[swiglu]": [
+"tests/test_fp8_preset.py::test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_apart[swiglu-blockwise_fp8]": [
 3.439,
 2.591,
 1406988288
@@ -23298,12 +23298,12 @@ null,
 null,
 2391138304
 ],
-"tests/test_gemm_nvfp4_chain.py::test_a_delayed_nvfp4_chain_through_the_template_is_its_projections_apart[gated]": [
+"tests/test_gemm_nvfp4_chain.py::test_a_block_scaled_chain_through_the_template_is_its_projections_apart[gated-nvfp4]": [
 27.641,
 48.925,
 2297610240
 ],
-"tests/test_gemm_nvfp4_chain.py::test_a_delayed_nvfp4_chain_through_the_template_is_its_projections_apart[ungated]": [
+"tests/test_gemm_nvfp4_chain.py::test_a_block_scaled_chain_through_the_template_is_its_projections_apart[ungated-nvfp4]": [
 24.347,
 33.719,
 2297610240
