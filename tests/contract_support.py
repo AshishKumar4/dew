@@ -154,6 +154,14 @@ def normal_float32(values) -> np.ndarray:
     return (size == 0) | ((size >= LEAST) & (size <= MOST))
 
 
+def bound_launch(meaning):
+    """Use the same function as a launch's executable and its derivative's meaning."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
+                Realization(meaning, launch=True))
+
+
 def pulled(fn, primals, cotangent):
     """`fn`'s reverse derivative at `primals` pulling back `cotangent` in the output's own dtype."""
     out, pull = jax.vjp(fn, *primals)

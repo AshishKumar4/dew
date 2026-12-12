@@ -1,7 +1,7 @@
 """A process makes the GPU runtime's handles before a program calling the libraries is admitted on what its
-GPUs have free outside XLA's pool (`dew._devices.runtime_started`, at `dew.training.runtime.ready_process` and
-at each program's admission, `dew.communicators.admit`; row 15870), so the program's first run takes no more
-room there than loading it."""
+GPUs have free outside XLA's pool (`dew.runtime_calls.runtime_started`, at
+`dew.training.runtime.ready_process` and at each program's admission, `dew.communicators.admit`; row 15870),
+so the program's first run takes no more room there than loading it."""
 
 import itertools
 import json
@@ -72,7 +72,7 @@ import json
 import jax
 import jax.numpy as jnp
 from dew import communicators
-from dew._devices import runtime_started
+from dew.runtime_calls import runtime_started
 from dew.communicators import Needs, RuntimeUnmade, Sizing, admit
 from dew.nn.kernels.options import program
 
@@ -126,7 +126,7 @@ def test_a_programs_library_calls_are_read_with_the_types_they_read():
     operand's), the types a probe of the call is tried in first: a float32 product's cuBLAS call is probed
     in float32, whatever product the GPU's XLA lowers a bfloat16 one to (a bfloat16 probe can leave
     cuBLAS's handle unmade where a float32 program calls it); a kernel's own call none."""
-    from dew._devices import program_calls
+    from dew.runtime_calls import program_calls
 
     module = """HloModule calls
 
@@ -164,8 +164,8 @@ def _probed(lowered: dict[str, tuple[str, ...]], call: str = "__cublas$lt$matmul
     left unmade, the element types whose probes ran, the load every other program admitted and not run
     charged each probe's admission on its GPU, and what one after them all is charged there."""
     from dew import communicators
-    from dew._devices import runtime_started
     from dew.communicators import Collectives, Loaded, Needs
+    from dew.runtime_calls import runtime_started
 
     resident, gpu = communicators._RESIDENT, next(_ORDINALS)
     roomy = Needs(collective={}, exchanged={}, permuted={}, connections={}, runtime={gpu: 0}, seconds=1.0)
@@ -231,7 +231,7 @@ import json
 import jax
 import jax.numpy as jnp
 from dew import communicators
-from dew._devices import program_calls
+from dew.runtime_calls import program_calls
 from dew.communicators import Needs, RuntimeUnmade, Sizing
 from dew.nn.kernels.options import program
 

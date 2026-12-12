@@ -93,6 +93,21 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     np.testing.assert_array_equal(point(x, y, jnp.zeros((2, 5))), first)
     np.testing.assert_array_equal(point(x, y, jnp.ones((2, 5))), last)
 
+    # A tie goes to the first pass, the second document prefers the middle one and the third the
+    # last. Only the last uses the continued teacher, as does the unscored slot.
+    policy = RefinementLoss(1, target="best", target_passes=6)
+    unit = jnp.ones(4)
+    scores = [jnp.array(row) for row in ((0, 1, 2, 0), (0, 0, 1, 0), (1, 1, 0, 0))]
+    best = policy.best(scores, unit, jnp.arange(4), jnp.array([1., 1., 1., 0.]))
+    np.testing.assert_array_equal(best, [0, 1, 2, 2])
+    start = jnp.zeros((1, 2, 2, 1))
+    walk = Ends(start[0], start, start + 2, estimates=jnp.stack([start + 1, start + 2]))
+    # Three time-one steps add three. A query at time zero returns zero, travel to the endpoint is 25.
+    found = refinement_terms(lambda site, anchor, at, tau: at + jnp.max(tau), {"": walk}, step(2), rows=2,
+                             documents=jnp.zeros((2, 2, 2)), segments=jnp.array([[1, 2], [1, 2]]),
+                             query_times=jnp.zeros((2, 3)), term=policy, best=best,
+                             model=decoder(Loop(3, step_norm=False, rule=LOOP.rule)))
+    np.testing.assert_array_equal(found, np.array([0, 1 / 25, 1, 1], np.float32))
 
 
 def walked_terms(first: np.ndarray, last: np.ndarray, segments: np.ndarray,

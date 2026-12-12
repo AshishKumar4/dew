@@ -96,7 +96,7 @@ class SourceLeaf:
             return np.asarray(member[index], dtype=self.dtype, order="C")
         index = (*index, *(slice(None) for _ in range(member.ndim - len(index))))
         stored = (*index[:-2], index[-1], index[-2])
-        return swapped(np.asarray(member[stored], dtype=self.dtype, order="C"))
+        return swapped(np.asarray(member[stored]), self.dtype)
 
     def read(self, index: tuple[slice, ...] | None = None) -> np.ndarray:
         """The leaf's values at `index` (None: all of it), C-ordered in `dtype`.

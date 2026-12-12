@@ -11,6 +11,7 @@ from dew.algebra import scan
 from dew.nn.sharding import varying_like
 
 from .chunked_launch import Forked, entry_write
+from .templates.recurrence.table import TURN_LOAD_SCALE
 
 
 def table_read(given, table, slot):
@@ -62,7 +63,7 @@ def _opened_scaled(given, table, slot, adds, entry, document, turning=None):
         if term is not None:
             peak = jnp.maximum(peak, jnp.max(jnp.abs(term)))
     large = (jax.lax.stop_gradient(peak) > np.float32(2. ** 125)) & (first.dtype == jnp.float32)
-    scale = jnp.where(large, jnp.asarray(4., first.dtype), one)
+    scale = jnp.where(large, jnp.asarray(TURN_LOAD_SCALE, first.dtype), one)
     taken = first / scale
     if second is not None:
         taken = taken + second / scale

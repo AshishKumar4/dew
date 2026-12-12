@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from typing import TYPE_CHECKING
 
 import jax
@@ -237,53 +237,27 @@ _TILE = 64
 16 KiB, so a block and its transpose stay in a core's cache."""
 
 
-def swapped(values: np.ndarray) -> np.ndarray:
-    """`values` with its last two axes swapped, C-ordered.
-
-    numpy copies a whole transposed matrix with one strided pass, which
-    misses the cache on every element: 0.39 GiB/s for a 10240x4096 float32
-    kernel, where a contiguous copy runs at 9.7. Square tiles small enough
-    for the cache copy at 3.5 GiB/s."""
+def swapped(values: np.ndarray, dtype: np.dtype | None = None) -> np.ndarray:
+    """Swap the last two axes into a contiguous destination. Cast in cache-sized tiles so loading
+    a narrower projection needs no second full matrix, even for a strided shard."""
     *lead, rows, columns = values.shape
-    if values.size == 0:
-        return np.empty((*lead, columns, rows), values.dtype)
-    flat = np.ascontiguousarray(values).reshape(-1, rows, columns)
-    out = np.empty((flat.shape[0], columns, rows), values.dtype)
+    out = np.empty((*lead, columns, rows), values.dtype if dtype is None else dtype)
     for row in range(0, rows, _TILE):
         for column in range(0, columns, _TILE):
-            out[:, column:column + _TILE, row:row + _TILE] = (
-                flat[:, row:row + _TILE, column:column + _TILE].swapaxes(-1, -2))
-    return out.reshape(*lead, columns, rows)
+            tile = values[..., row:row + _TILE, column:column + _TILE]
+            out[..., column:column + _TILE, row:row + _TILE] = tile.swapaxes(-1, -2)
+    return out
 
 
-def _copy(stored: Stored, dtype: np.dtype, order: tuple[int, ...] | None) -> Stored:
-    """Cast in contiguous source order before copying the native layout, a
-    swap of the last two axes (every linear kernel) in tiles (`swapped`)."""
-    leaf = stored.astype(dtype, copy=False)
+def copied(stored: Stored, dtype: np.dtype, order: tuple[int, ...] | None) -> Stored:
+    """Read directly into the native layout and dtype, tiling linear kernels."""
     if order is None:
-        return leaf
-    if not valued(leaf):
-        return leaf.transpose(order)
-    if order == (*range(leaf.ndim - 2), leaf.ndim - 1, leaf.ndim - 2):
-        return swapped(leaf)
-    return np.ascontiguousarray(leaf.transpose(order))
-
-
-def _leaves[LeafT](tensors: Mapping[str, Stored], path_of: TensorPath, param_dtype: str,
-                   read: Callable[[Stored, np.dtype, tuple[int, ...] | None], LeafT]
-                   ) -> Iterator[tuple[str, tuple[str, ...], LeafT, tuple[int, ...] | None]]:
-    """Choose native paths, layout and precision for an eager or mapped reader.
-
-    Frozen constants stay FP32 independently of parameter precision.
-    """
-    for name, tensor in tensors.items():
-        path = path_of(name)
-        if path is None:
-            continue
-        stored = held(tensor)
-        order, transpose = orders(path, stored.ndim)
-        dtype = checkpoint_dtype(stored.dtype, param_dtype, path=path)
-        yield name, path, read(stored, dtype, order), transpose
+        return stored.astype(dtype, copy=False)
+    if not valued(stored):
+        return stored.transpose(order).astype(dtype)
+    if order == (*range(stored.ndim - 2), stored.ndim - 1, stored.ndim - 2):
+        return swapped(stored, dtype)
+    return np.ascontiguousarray(stored.transpose(order), dtype=dtype)
 
 
 def orders(path: tuple[str, ...], rank: int) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None]:
@@ -293,7 +267,7 @@ def orders(path: tuple[str, ...], rank: int) -> tuple[tuple[int, ...] | None, tu
     if path[-1] != "kernel":
         return None, None
     order = (*range(2, rank), 1, 0)
-    return order, tuple(int(axis) for axis in np.argsort(order))
+    return order, tuple(order.index(axis) for axis in range(len(order)))
 
 
 def native_shape(path: tuple[str, ...], shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -305,8 +279,8 @@ def native_shape(path: tuple[str, ...], shape: tuple[int, ...]) -> tuple[int, ..
 def stored_shape(path: tuple[str, ...], shape: tuple[int, ...]) -> tuple[int, ...]:
     """The shape of the source tensor a leaf of `shape` at `path` is read from (`orders`' inverse):
     a kernel's axes as the source stores them, any other leaf's as they are."""
-    order, _ = orders(path, len(shape))
-    return tuple(shape) if order is None else tuple(shape[order.index(axis)] for axis in range(len(shape)))
+    _, inverse = orders(path, len(shape))
+    return tuple(shape) if inverse is None else tuple(shape[axis] for axis in inverse)
 
 
 def native_layouts(variables: Mapping[str, Mapping[str, object]], name_of: Callable[[tuple[str, ...]], str],
@@ -331,17 +305,18 @@ def source_layouts(component: str, shapes: Mapping[str, tuple[int, ...]], path_o
     tensor's leaf under `prefix` and the transpose that writes it back, named under
     `component` (as stored where it is empty), for a tree bound from saved variables
     rather than read (`components.bind_component`)."""
-    return tuple(_layout(component, name, shape, path, prefix)
+    return tuple(_binding(component, name, shape, path, prefix)[1]
                  for name, shape in shapes.items() if (path := path_of(name)) is not None)
 
 
-def _layout(component: str, name: str, shape: tuple[int, ...], path: tuple[str, ...],
-            prefix: tuple[str, ...]) -> WeightLayout:
-    """The layout that writes the leaf at `prefix + path` back as the `shape`d tensor `name`."""
+def _binding(component: str, name: str, shape: tuple[int, ...], path: tuple[str, ...],
+             prefix: tuple[str, ...]) -> tuple[tuple[int, ...] | None, WeightLayout]:
+    """The tensor's read order and the layout that writes it back, for payload and header reads alike."""
     from dew.interop.streaming import WeightLayout
 
-    return WeightLayout(f"{component}/{name}" if component else name, ((*prefix, *path),), tuple(shape),
-                        orders(path, len(shape))[1])
+    order, inverse = orders(path, len(shape))
+    return order, WeightLayout(f"{component}/{name}" if component else name, ((*prefix, *path),),
+                               tuple(shape), inverse)
 
 
 def placed[A: (np.ndarray, Stored)](tensors: Mapping[str, A], path_of: TensorPath,
@@ -350,40 +325,29 @@ def placed[A: (np.ndarray, Stored)](tensors: Mapping[str, A], path_of: TensorPat
     their storage precision), and the layout that writes each tensor placed back under its own
     name from its path in that tree; a tensor `path_of` leaves out has none. It is
     `record_layouts`' binding pass (`_bound`) with each tensor read whole, under no component."""
-    return _bound("", tensors, path_of, (), param_dtype, _copy)
+    return _bound("", tensors, path_of, (), param_dtype, copied)
 
 
 def _bound[LeafT](component: str, tensors: Mapping[str, Stored], path_of: TensorPath,
                   prefix: tuple[str, ...], param_dtype: str,
                   read: Callable[[Stored, np.dtype, tuple[int, ...] | None], LeafT]
                   ) -> tuple[dict, tuple[WeightLayout, ...]]:
-    """The one binding pass, eager (`placed`) or mapped (`record_layouts`): each tensor
-    `path_of` places, read by `read` into its leaf, source aliases sharing the leaf of the
-    first (`_aliased`), and the layout that writes each back from the path it was read at,
-    under `component` and `prefix` (`_layout`); `path_of` is asked once a tensor."""
+    """Bind each native leaf once. Equal source aliases keep their own export layouts."""
     parameters: dict = {}
     layouts = []
-    owners, locate = _aliased(tensors, path_of)
-    for name, path, leaf, _ in _leaves(tensors, locate, param_dtype, read):
-        if owners[path] == name:
-            insert(parameters, path, leaf, name)
-        layouts.append(_layout(component, name, np.shape(tensors[name]), path, prefix))
-    return parameters, tuple(layouts)
-
-
-def _aliased(tensors: Mapping[str, Stored], path_of: TensorPath
-             ) -> tuple[dict[tuple[str, ...], str], TensorPath]:
-    """The first tensor each path holds, filled as the returned `path_of` is asked, which
-    compares each later alias with it before any cast (`source_alias`)."""
     owners: dict[tuple[str, ...], str] = {}
-
-    def locate(name: str) -> tuple[str, ...] | None:
+    for name, tensor in tensors.items():
         path = path_of(name)
-        if path is not None:
-            source_alias(tensors, owners, path, name)
-        return path
-
-    return owners, locate
+        if path is None:
+            continue
+        source_alias(tensors, owners, path, name)
+        stored = held(tensor)
+        order, layout = _binding(component, name, stored.shape, path, prefix)
+        if owners[path] == name:
+            dtype = checkpoint_dtype(stored.dtype, param_dtype, path=path)
+            insert(parameters, path, read(stored, dtype, order), name)
+        layouts.append(layout)
+    return parameters, tuple(layouts)
 
 
 def nested(layouts: tuple[WeightLayout, ...], depth: int, *keys: str) -> tuple[WeightLayout, ...]:
@@ -408,7 +372,7 @@ def record_layouts(component: str, tensors: Mapping[str, Stored], path_of: Tenso
     from dew.interop.streaming import SourceLeaf, materialize
 
     def mapped(stored: Stored, dtype: np.dtype, order: tuple[int, ...] | None) -> Stored | SourceLeaf:
-        return (_copy(stored, dtype, order) if order is not None and stored.ndim != 2
+        return (copied(stored, dtype, order) if order is not None and stored.ndim != 2
                 else SourceLeaf((stored,), dtype, transposed=order is not None))
 
     parameters, layouts = _bound(component, tensors, path_of, prefix, param_dtype, mapped)

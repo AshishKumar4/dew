@@ -1,11 +1,4 @@
-"""The scaled value and the convex mean over it (docs/design/algebra.md §6.12), by what each holds exactly:
-the construct's arithmetic lands the float the reals' result is where its intermediates pass fp32's range; the
-merge of finished states at fp32's edges stays within its outputs' hull and finite where its value is, keeps
-what exactly opposite terms leave, and its second derivative is the law's own, jitted and op by op. Its
-accuracy against float64 is held through the gate (check 1: the finished merge's cells of
-tests/test_attention_algebra.py) and every order's finiteness by its contract
-(tests/test_contracts_algebra.py)."""
-
+"""The convex mean's second derivatives and float64 cancellation, jitted and op by op (§6.12)."""
 
 import jax
 import jax.numpy as jnp
@@ -14,9 +7,6 @@ import pytest
 from reference_error import ahead_arm
 
 from dew.algebra import means, windows
-
-LARGEST = float(np.finfo(np.float32).max)
-
 
 NATURAL = windows.Units()
 """Natural anchors, compensated: the accurate form's units (`windows.Units`)."""
@@ -54,30 +44,6 @@ FLOAT64_WAYS = [way for way in WAYS if way.values != ("on a tpu",)]
 """The ways a float64 law runs (`WAYS`), a TPU's apart: a TPU keeps float64 as pairs of float32s within
 float32's range (`arm_arithmetic.float64_host`), where 2^900 is none, and a float64 truth computes on its
 host's CPU, the CPU lane's way (rows 10664, 10759: the TPU tiers' float64 merge was red on v5e and v6e)."""
-
-
-L = LARGEST
-CASES = {
-    "V1, outputs of both signs near fp32's largest, masses 1 and 1/3": ([[0.9 * L], [-0.8 * L]], [1.0, 1 / 3],
-                                                                        [0.0, 0.0]),
-    "V2, sixteen masses near 2^124": ([[1.0 + k / 16] for k in range(16)], [2.0 ** 124] * 16, [0.0] * 16),
-    "V3, two masses near 2^127": ([[1.0], [1.2]], [1.5 * 2.0 ** 126, 1.9 * 2.0 ** 126], [0.0, 0.0]),
-    "V5, masses in [2^126, 2^127]": ([[1.0], [1.0 + 2.0 ** -10]], [2.0 ** 126, 1.7 * 2.0 ** 126], [0.0, 0.0]),
-    "V6, an anchor 100 below the joined one, its total 2^120": ([[1.0], [2.0]], [1.0, 2.0 ** 120],
-                                                                [0.0, -100.0]),
-    "V7, an empty state beside a mass of 2^127": ([[5.0], [1.0]], [0.0, 1.5 * 2.0 ** 126], [3.0, 0.0]),
-    "two outputs at fp32's largest, shares 29/30 and 1/30": ([[L], [L]], [29.0, 1.0], [0.0, 0.0]),
-}
-
-
-MIXED = {
-    # Each: outputs, totals, a mass direction, then an output direction; the mixed second derivative.
-    "D13, equal outputs at unit masses, along 2^60 and 2^67": (
-        [[0.0], [0.0]], [1.0, 1.0], [2.0 ** 60, 0.0], [[2.0 ** 67], [0.0]], 2.0 ** 125),
-    "D13 at masses 1 and 3": (
-        [[0.0], [0.0]], [1.0, 3.0], [2.0 ** 60, 0.0], [[2.0 ** 67], [0.0]], 3 * 2.0 ** 123),
-    "a subnormal gap at unit masses": ([[0.0], [2.0 ** -130]], [1.0, 1.0], [1.0, 0.0], [[0.0], [1.0]], -0.25),
-}
 
 
 def _gradients_derivatives_along(o, w, along_outputs, along_masses):

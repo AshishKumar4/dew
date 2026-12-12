@@ -234,18 +234,23 @@ def test_a_served_int8_decoder_computes_scanned_what_it_computes_unrolled(overri
                            f"a served int8 decoder and its quantized training, {named}")
 
 
+def _direct_ptq(model, variables, qtype, weight_only):
+    """Qwix's rules and quantized tree built independently of the task wrapper."""
+    qwix = pytest.importorskip("qwix")
+    fields = {"op_names": ("dot_general", "einsum", "dot")} if weight_only else {}
+    rule = qwix.QuantizationRule(module_path=".*_proj", weight_qtype=qtype,
+                                 act_qtype=None if weight_only else qtype, **fields)
+    direct = quantize_with(model, qwix.PtqProvider([rule]), methods=entry_methods(model))
+    shapes = nn.unbox(jax.eval_shape(direct.init, jax.random.key(0), jnp.zeros((1, 1), jnp.int32)))
+    return direct, {**variables, "params": qwix.quantize_params(variables["params"], shapes["params"])}
+
+
 def test_a_direct_qwix_ptq_decoder_computes_scanned_what_it_computes_unrolled():
-    """A decoder Qwix's own PTQ quantizes (`qwix.PtqProvider`, its params `qwix.quantize_params`) computes
-    under the layer scan what it computes unrolled, on par from float64 (check 1: two programs; row 12078:
-    7e-2 apart before)."""
+    """The layer scan must also preserve Qwix's direct quantization."""
     qwix = pytest.importorskip("qwix")
     model = tiny()
     variables = initialized(model, jnp.zeros((1, 4), jnp.int32))
-    rules = [qwix.QuantizationRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
-    direct = quantize_with(model, qwix.PtqProvider(rules), methods=entry_methods(model))
-    shapes = nn.unbox(jax.eval_shape(
-        functools.partial(direct.init, jax.random.key(0), jnp.zeros((1, 1), jnp.int32))))
-    held = {**variables, "params": qwix.quantize_params(variables["params"], shapes["params"])}
+    direct, held = _direct_ptq(model, variables, jnp.int8, weight_only=False)
     # The truth is Qwix's own quantized training of the same rules in float64 over the float weights.
     rule = qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)
     trained = quantize_with(model, qwix.QtProvider([rule]), methods=entry_methods(model))
@@ -278,18 +283,11 @@ def test_serving_stores_int8_kernels_and_computes_what_training_quantized():
 @pytest.mark.parametrize("dtype", ["int8", "fp8"])
 @pytest.mark.parametrize("weight_only", [False, True])
 def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, weight_only):
-    """Qwix 0.1.8 PTQ with fp32 compute, compared bitwise with the public task.
-
-    Greedy agreement with bf16 compute over the same fp32 master weights is
-    reported separately; quantization changes the policy.
-    """
-    import functools
-
+    """Compare the task with Qwix bitwise and report greedy agreement with the bf16 policy."""
     from dew.inference import TextGeneration
-    from dew.quantization import entry_methods
     from dew.sampling import Sampling
 
-    qwix = pytest.importorskip("qwix")
+    pytest.importorskip("qwix")
     model = tiny()
     prompt = jnp.asarray(token_batch()["text"][:, :4])
     variables = initialized(model, prompt)
@@ -297,17 +295,7 @@ def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, 
     spec = Quantization(dtype=dtype, weight_only=weight_only, patterns=(".*_proj",))
     served = task.quantized(spec)
     qtype = jnp.int8 if dtype == "int8" else jnp.float8_e4m3fn
-    fields = {"op_names": ("dot_general", "einsum", "dot")} if weight_only else {}
-    rules = [qwix.QuantizationRule(module_path=".*_proj", weight_qtype=qtype,
-                                  act_qtype=None if weight_only else qtype, **fields)]
-    reference = quantize_with(model, qwix.PtqProvider(rules),
-                                    methods=entry_methods(model))
-    abstract = nn.unbox(jax.eval_shape(functools.partial(reference.init, jax.random.key(0),
-                                               jnp.zeros((1, 1), jnp.int32))))
-    expected_variables = {
-        **variables,
-        "params": qwix.quantize_params(variables["params"], abstract["params"]),
-    }
+    reference, expected_variables = _direct_ptq(model, variables, qtype, weight_only)
     expected_logits = jax.jit(reference.apply)(expected_variables, prompt)
     logits = jax.jit(served.model.apply)(served.variables, prompt)
     np.testing.assert_array_equal(logits, expected_logits)
@@ -356,14 +344,11 @@ def flux_task(tmp_path_factory):
 
 
 def test_quantizing_host_weights_keeps_numpy_storage_and_matches_qwix():
-    """Host kernels use Qwix 0.1.8 on the active backend and retain host storage."""
-    import functools
-
+    """Host kernels retain host storage and match Qwix on the active backend."""
     from dew.inference import TextGeneration
-    from dew.quantization import entry_methods
     from dew.sampling import Sampling
 
-    qwix = pytest.importorskip("qwix")
+    pytest.importorskip("qwix")
     model = tiny()
     prompt = jnp.asarray(token_batch()["text"][:, :4])
     resident = initialized(model, prompt)
@@ -374,13 +359,7 @@ def test_quantizing_host_weights_keeps_numpy_storage_and_matches_qwix():
     assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(served.variables))
     # The weights its generations read are placed once, a quantized kernel's buffers included.
     assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(served.placed))
-    reference = quantize_with(model, qwix.PtqProvider([
-        qwix.QuantizationRule(module_path=".*_proj", weight_qtype=jnp.int8,
-                              op_names=("dot_general", "einsum", "dot"))]),
-        methods=entry_methods(model))
-    abstract = nn.unbox(jax.eval_shape(functools.partial(reference.init, jax.random.key(0),
-                                               jnp.zeros((1, 1), jnp.int32))))
-    reference_variables = {**host, "params": qwix.quantize_params(resident["params"], abstract["params"])}
+    reference, reference_variables = _direct_ptq(model, resident, jnp.int8, weight_only=True)
     expected = TextGeneration(reference, jax.device_get(reference_variables), sampling=task.sampling)
     np.testing.assert_array_equal(jax.jit(served.model.apply)(served.variables, prompt),
                                   jax.jit(expected.model.apply)(expected.variables, prompt))
@@ -400,15 +379,14 @@ def test_quantizing_packed_pipeline_weights_matches_the_canonical_quantized_mode
     the unquantized model in float64 over the canonical served weights dequantized exactly (int8
     times scale in float64; weight-only, the activations are not quantized). The greedy draws are the
     canonical ones, and their behaviour log-likelihoods its exact zeros."""
-    from pathlib import Path
+    from model_support import serving_truth
 
     import dew
     from dew.inference.serving import Server
     from dew.interop import Pretrained
-    from dew.quantization import Annotated
     from dew.sampling import Sampling
 
-    qwix = pytest.importorskip("qwix")
+    pytest.importorskip("qwix")
     directory = Path(__file__).parent / "fixtures/hf/llama-tiny"
     spec = Quantization(weight_only=True, patterns=(".*_proj",))
     canonical = Pretrained.load(directory, dtype="float32").text_generation(
@@ -454,19 +432,8 @@ def test_quantizing_packed_pipeline_weights_matches_the_canonical_quantized_mode
         return {"logits": np.asarray(canonical_logits(prompt_of(seed))), "task": raw(expected),
                 "server": raw(expected)}
 
-    def exact(params):
-        """The served weights as the float64 values they hold: each quantized kernel's integers times
-        its scales, computed in float64."""
-        def value(node):
-            return qwix.dequantize(node.array.astype(jnp.float64)) if isinstance(node, Annotated) else node
-        return jax.tree.map(value, params, is_leaf=lambda node: isinstance(node, Annotated))
-
-    wide = canonical.model.clone(dtype=jnp.float64)
-    with jax.enable_x64(new_val=True):
-        weights = jax.tree.map(lambda leaf: np.asarray(leaf, np.float64)
-                               if np.issubdtype(np.asarray(leaf).dtype, np.floating) else leaf,
-                               {**reference.variables, "params": exact(reference.variables["params"])})
-        wide_logits = jax.jit(lambda tokens: wide.apply(weights, tokens))
+    wide, weights = serving_truth(reference, canonical.model)
+    wide_logits = jax.jit(lambda tokens: wide.apply(weights, tokens))
 
     @as_given
     def truth(seed):
@@ -499,12 +466,10 @@ def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
     value: the unquantized model in float64 over the served packed weights dequantized exactly. A
     rule that quantizes activations and names the packed site alone keeps that group packed, its members
     named by no rule: the objective's forward is the served task's."""
-    from pathlib import Path
+    from model_support import serving_truth
 
     import dew
     from dew.interop import Pretrained
-    from dew.objectives.lm import LMObjective
-    from dew.quantization import Annotated
 
     qwix = pytest.importorskip("qwix")
     directory = Path(__file__).parent / "fixtures/hf/llama-tiny"
@@ -524,22 +489,11 @@ def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
         np.testing.assert_array_equal(np.concatenate(members, axis=-1),
                                       qwix.dequantize(packed_layer[block][packed_name]["kernel"].array))
     canonical = Pretrained.load(directory, dtype="float32").model
-    wide = canonical.clone(dtype=jnp.float64)
-    vocab = canonical.vocab_size
+    wide, weights = serving_truth(served, canonical)
 
     def draw(seed):
-        return (np.random.default_rng([0x1313, seed]).integers(1, vocab, size=(2, 5)).astype(np.int32),)
-
-    def value(node):
-        """A leaf in float64: a quantized kernel its integers times its scales."""
-        if isinstance(node, Annotated):
-            return np.asarray(qwix.dequantize(node.array.astype(jnp.float64)), np.float64)
-        floating = np.issubdtype(np.asarray(node).dtype, np.floating)
-        return np.asarray(node, np.float64) if floating else np.asarray(node)
-
-    with jax.enable_x64(new_val=True):
-        weights = jax.tree.map(value, dict(served.variables),
-                               is_leaf=lambda node: isinstance(node, Annotated))
+        tokens = np.random.default_rng([0x1313, seed]).integers(1, canonical.vocab_size, size=(2, 5))
+        return (tokens.astype(np.int32),)
 
     assert_as_exact(lambda tokens: served.model.apply(held, tokens),
                     lambda tokens: served.model.apply(served.variables, tokens), draw,

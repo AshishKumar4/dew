@@ -12,8 +12,8 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict
 from model_support import TINY_DECODER, stacked
 from process_support import fresh, keeping_picks
-from reference_error import as_given, assert_as_exact
-from test_stage_local import LORA_OPTIMIZER, SEEDS, draw, initials, lora, stepped
+from reference_error import as_given
+from test_stage_local import LORA_OPTIMIZER, assert_trains_as_unstaged, lora
 
 from dew.batch import FROZEN
 from dew.data.dataset import Loader
@@ -94,30 +94,16 @@ def test_a_one_stage_scan_reads_a_frozen_fp8_base_where_it_lies():
         assert held[True] <= held[False], (remat, held)
 
 
-def trained(run):
-    """`run`'s steps (`stepped`, `per_step`) as what they train: each step's loss and optimizer state, whose
-    first moment holds that step's gradient of the adapter's factors, and the factors they leave."""
-    def factors(tokens, seed):
-        held = run(tokens, seed)
-        return {"params": held["variables"]["params"], "losses": held["losses"], "moments": held["moments"]}
-    return as_given(factors)
-
-
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=1)
 def test_a_one_stage_scan_over_an_fp8_base_trains_its_adapter_as_one_holding_no_stage_state():
-    """`QUANTIZATION` among `LAYER_ROWS`; FP8 cast its one rounding (`quantization._fp8_rows_exactly`,
-    check 1, row 14107: a float64 cast may decide a block apart from bfloat16's, held by the budget);
-    per step (train 1455's review), layers apart (row 14082: memory bound alone holds a wrong row read)"""
+    """Compare each step to catch the wrong packed row even when the memory bound holds."""
     model = decoder(num_layers=4)
-    adapted, given = lora(0, model, record)
-    # No EMA: what the check holds is the factors' training (an FP8 base's average is its own test's).
-    initial = initials(adapted, LORA_OPTIMIZER, lambda seed: lora(seed, model, record)[1], ema=None)
-    local, whole = (trained(stepped(adapted, LORA_OPTIMIZER, MeshSpec(), 1, initial, variables=given,
-                                    stage_local=held, ema=None, per_step=True)) for held in (True, False))
-    truth = trained(stepped(adapted, LORA_OPTIMIZER, MeshSpec(), 1, initial, variables=given, exact=True,
-                            stage_local=False, ema=None, per_step=True))
-    assert_as_exact(local, whole, draw, "an FP8 base's rows read where they lie", seeds=SEEDS, truth_fn=truth)
+    adapted, first = lora(0, model, record)
+    def given(seed):
+        return first if seed == 0 else lora(seed, model, record)[1]
+
+    assert_trains_as_unstaged(adapted, LORA_OPTIMIZER, "a frozen FP8 base", given, per_step=True)
 
 
 ELSEWHERE = "sm90" if device_generation() == "sm80" else "sm80"

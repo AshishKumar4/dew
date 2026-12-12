@@ -1,9 +1,4 @@
-"""A coupled pair's chunk forms derived from its token update (`dew.algebra.coupled_scan`, `scan.Scan` of a
-pair state): Momentum DeltaNet's memory and momentum, stated token by token, walked in chunks through the
-derived step and outputs and held to the float64 truth (check 1) against the token-by-token scan, one
-sequence and packed documents' resets; and pairs no coupled form holds, or whose ranges no declaration
-bounds, refused."""
-
+"""Replay and differentiate a coupled scan whose tokens widen its state."""
 
 import jax
 import jax.numpy as jnp
@@ -19,21 +14,6 @@ DECLARED = declaration(1.0, STATE, WIDTH, jnp.float32, reset=True, bound=1.0)
 erase key's read of the memory gathered into the momentum, the memory stepping along it, packed documents'
 resets marked."""
 OPERANDS = tuple(DECLARED.operands)
-
-
-def step(pair, token):
-    """One token of the declared update and its readout, a document's first entering a zero pair."""
-    *operands, first = token
-    named = dict(zip(OPERANDS, operands, strict=False))
-    pair = DECLARED.update(tuple(jnp.where(first, 0.0, s) for s in pair), **named)
-    return pair, DECLARED.readout(pair, **named)
-
-
-def tokenwise(*tokens):
-    """The recurrence token by token (`lax.scan`): its outputs and the final pair `[2, STATE, WIDTH]`."""
-    zero = jnp.zeros((STATE, WIDTH), tokens[0].dtype)
-    final, outputs = jax.lax.scan(step, (zero, zero), tokens)
-    return outputs, jnp.stack(final)
 
 
 def draws(packed: bool):
@@ -56,32 +36,8 @@ def draws(packed: bool):
     return draw
 
 
-def walked(forms):
-    """`forms`' chunk outputs and steps over every chunk in order from a zero pair, finished."""
-    def derived(*tokens):
-        values = dict(zip(OPERANDS, tokens, strict=True))
-        state, outputs = forms.init({}), []
-        for index in range(TOKENS // CHUNK):
-            chunk = {name: value[index * CHUNK:(index + 1) * CHUNK] for name, value in values.items()}
-            prepared = forms.prepare(chunk)
-            leaving, kept = forms.step(state, prepared)
-            outputs.append(forms.mapped(prepared, state, kept))
-            state = leaving
-        return jnp.concatenate(outputs), forms.finish(state, values)
-
-    return derived
-
-
-def per_key(pair, q, k, v, g, beta, p, mu):
-    """The declared update with each key's own memory decay."""
-    del q
-    h, m = pair
-    m = jnp.exp(mu) * m + k[:, None] * (p @ h - v)[None, :]
-    return jnp.exp(g * k)[:, None] * h - beta * m, m
-
-
 def test_a_float32_pairs_walk_over_float64_tokens_carries_it_wide():
-    """ReviewMomentum1454's x64 case: a pair declared float32 replayed token by token (`Derived.replay`) and
+    """A pair declared float32 replayed token by token (`Derived.replay`) and
     differentiated (`Derived.backward`) over float64 tokens carries the pair in float64, its outputs and the
     pair leaving it float64 and the entering pair's cotangent its own float32, where a carry typed as the
     entering float32 pair failed the scan."""
@@ -95,3 +51,5 @@ def test_a_float32_pairs_walk_over_float64_tokens_carries_it_wide():
         cotangents = jnp.ones_like(leaving), jnp.ones_like(outputs)
         d_entering, _ = forms.backward(chunk, (None, entering), *cotangents)
     assert (outputs.dtype, leaving.dtype, d_entering.dtype) == (jnp.float64, jnp.float64, jnp.float32)
+    # The first token starts a new document. No gradient can reach its entering pair.
+    np.testing.assert_array_equal(d_entering, np.zeros(entering.shape, np.float32))

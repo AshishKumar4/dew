@@ -209,159 +209,42 @@ REGIMES = {
 """Each regime's transform of a draw's operands (`(operands, hooks, rng, normal)`: its uniforms the NumPy
 generator's, its normals `normal(shape)`'s) and its tokens (the draw's own where None)."""
 
-GRADIENT_SEEDS = {
-    ('scalar delta', 'decays near one'): 8,
-    ('scalar delta', 'decays near zero'): 64,
-    ('scalar delta', 'the decay bound'): 16,
-    ('scalar delta', 'aligned keys'): 8,
-    ('scalar delta', 'resets on chunk edges'): 8,
-    ('scalar delta', 'saturated gates'): 8,
-    ('scalar delta', 'spread gates'): 8,
-    ('scalar delta', 'a long sequence'): 8,
-    ('scalar delta', 'a fading memory'): 8,
-    ('scalar delta', 'steep then mild'): 8,
-    ('vector delta', 'decays near one'): 8,
-    ('vector delta', 'decays near zero'): 64,
-    ('vector delta', 'the decay bound'): 16,
-    ('vector delta', 'aligned keys'): 8,
-    ('vector delta', 'resets on chunk edges'): 8,
-    ('vector delta', 'saturated gates'): 8,
-    ('vector delta', 'spread gates'): 8,
-    ('vector delta', 'a long sequence'): 8,
-    ('vector delta', 'a fading memory'): 8,
-    ('vector delta', 'steep then mild'): 8,
-    ('scalar write', 'decays near one'): 8,
-    ('scalar write', 'decays near zero'): 64,
-    ('scalar write', 'the decay bound'): 8,
-    ('scalar write', 'aligned keys'): 8,
-    ('scalar write', 'resets on chunk edges'): 8,
-    ('scalar write', 'saturated gates'): 8,
-    ('scalar write', 'spread gates'): 8,
-    ('scalar write', 'a long sequence'): 8,
-    ('scalar write', 'a fading memory'): 8,
-    ('scalar write', 'steep then mild'): 8,
-    ('gated', 'decays near one'): 32,
-    ('gated', 'decays near zero'): 512,
-    ('gated', 'the decay bound'): 64,
-    ('gated', 'aligned keys'): 64,
-    ('gated', 'resets on chunk edges'): 64,
-    ('gated', 'saturated gates'): 128,
-    ('gated', 'spread gates'): 128,
-    ('gated', 'a long sequence'): 32,
-    ('gated', 'a fading memory'): 64,
-    ('gated', 'steep then mild'): 64,
-    ('rated', 'decays near one'): 16,
-    ('rated', 'decays near zero'): 128,
-    ('rated', 'the decay bound'): 256,
-    ('rated', 'aligned keys'): 128,
-    ('rated', 'resets on chunk edges'): 16,
-    ('rated', 'saturated gates'): 16,
-    ('rated', 'spread gates'): 128,
-    ('rated', 'a long sequence'): 32,
-    ('rated', 'a fading memory'): 256,
-    ('rated', 'steep then mild'): 256,
+# Check 1 sample sizes, by regime. A row of the gradient table also sizes the template's gradient.
+# Each regime names its own counts so reordering or adding regimes cannot silently shift a column.
+_GRADIENT_FORMS = ('scalar delta', 'vector delta', 'scalar write', 'gated', 'rated', 'turned', 'mamba3')
+_GRADIENT_COUNTS = {
+    'decays near one':       (8,  8,  8,  32,  16,  64,  64),
+    'decays near zero':     (64, 64, 64, 512, 128, 128, 128),
+    'the decay bound':      (16, 16,  8,  64, 256,  64,  64),
+    'aligned keys':          (8,  8,  8,  64, 128,  64,  64),
+    'resets on chunk edges': (8,  8,  8,  64,  16,  64,  64),
+    'saturated gates':       (8,  8,  8, 128,  16,  64,  64),
+    'spread gates':          (8,  8,  8, 128, 128,  64,  64),
+    'a long sequence':       (8,  8,  8,  32,  32,  64,  64),
+    'a fading memory':       (8,  8,  8,  64, 256,  64,  64),
+    'steep then mild':       (8,  8,  8,  64, 256,  64,  64),
 }
+GRADIENT_SEEDS = {(name, regime): seeds for regime, counts in _GRADIENT_COUNTS.items()
+                  for name, seeds in zip(_GRADIENT_FORMS, counts, strict=True)}
 
-"""Each site's declared seeds for its gradient's check 1, sized by `seeds_for`."""
-
-SEEDS = {
-    ('scalar delta', 'decays near one', None): 8,
-    ('scalar delta', 'decays near zero', None): 64,
-    ('scalar delta', 'the decay bound', None): 32,
-    ('scalar delta', 'aligned keys', None): 32,
-    ('scalar delta', 'resets on chunk edges', None): 16,
-    ('scalar delta', 'saturated gates', None): 32,
-    ('scalar delta', 'a long sequence', None): 8,
-    ('scalar delta', 'spread gates', None): 32,
-    ('scalar delta', 'a fading memory', None): 8,
-    ('scalar delta', 'steep then mild', None): 16,
-    ('vector delta', 'decays near one', None): 8,
-    ('vector delta', 'decays near zero', None): 64,
-    ('vector delta', 'the decay bound', None): 32,
-    ('vector delta', 'aligned keys', None): 16,
-    ('vector delta', 'resets on chunk edges', None): 8,
-    ('vector delta', 'saturated gates', None): 16,
-    ('vector delta', 'a long sequence', None): 8,
-    ('vector delta', 'spread gates', None): 32,
-    ('vector delta', 'a fading memory', None): 8,
-    ('vector delta', 'steep then mild', None): 8,
-    ('scalar write', 'decays near one', None): 8,
-    ('scalar write', 'decays near zero', None): 64,
-    ('scalar write', 'the decay bound', None): 32,
-    ('scalar write', 'aligned keys', None): 16,
-    ('scalar write', 'resets on chunk edges', None): 16,
-    ('scalar write', 'saturated gates', None): 32,
-    ('scalar write', 'a long sequence', None): 8,
-    ('scalar write', 'spread gates', None): 32,
-    ('scalar write', 'a fading memory', None): 8,
-    ('scalar write', 'steep then mild', None): 8,
-    ('gated', 'decays near one', 'accurate'): 8,
-    ('gated', 'decays near zero', 'accurate'): 8,
-    ('gated', 'the decay bound', 'accurate'): 8,
-    ('gated', 'aligned keys', 'accurate'): 8,
-    ('gated', 'resets on chunk edges', 'accurate'): 16,
-    ('gated', 'saturated gates', 'accurate'): 8,
-    ('gated', 'a long sequence', 'accurate'): 8,
-    ('gated', 'spread gates', 'accurate'): 8,
-    ('gated', 'a fading memory', 'accurate'): 8,
-    ('gated', 'steep then mild', 'accurate'): 16,
-    ('rated', 'decays near one', 'fast'): 8,
-    ('rated', 'decays near zero', 'fast'): 8,
-    ('rated', 'the decay bound', 'fast'): 8,
-    ('rated', 'aligned keys', 'fast'): 8,
-    ('rated', 'resets on chunk edges', 'fast'): 8,
-    ('rated', 'saturated gates', 'fast'): 8,
-    ('rated', 'a long sequence', 'fast'): 8,
-    ('rated', 'spread gates', 'fast'): 8,
-    ('rated', 'a fading memory', 'fast'): 8,
-    ('rated', 'steep then mild', 'fast'): 8,
-    ('rated', 'decays near one', 'accurate'): 8,
-    ('rated', 'decays near zero', 'accurate'): 8,
-    ('rated', 'the decay bound', 'accurate'): 32,
-    ('rated', 'aligned keys', 'accurate'): 128,
-    ('rated', 'resets on chunk edges', 'accurate'): 32,
-    ('rated', 'saturated gates', 'accurate'): 8,
-    ('rated', 'a long sequence', 'accurate'): 32,
-    ('rated', 'spread gates', 'accurate'): 32,
-    ('rated', 'a fading memory', 'accurate'): 8,
-    ('rated', 'steep then mild', 'accurate'): 32,
+# The two forms of the rated scan have different references. Keep each measured count, including
+# the 128 draws the accurate scan needs under aligned keys.
+_FORWARD_FORMS = (('scalar delta', None), ('vector delta', None), ('scalar write', None),
+                  ('gated', 'accurate'), ('rated', 'fast'), ('rated', 'accurate'))
+_FORWARD_COUNTS = {
+    'decays near one':        (8,  8,  8,  8, 8,   8),
+    'decays near zero':      (64, 64, 64,  8, 8,   8),
+    'the decay bound':       (32, 32, 32,  8, 8,  32),
+    'aligned keys':          (32, 16, 16,  8, 8, 128),
+    'resets on chunk edges': (16,  8, 16, 16, 8,  32),
+    'saturated gates':       (32, 16, 32,  8, 8,   8),
+    'spread gates':          (32, 32, 32,  8, 8,  32),
+    'a long sequence':        (8,  8,  8,  8, 8,  32),
+    'a fading memory':        (8,  8,  8,  8, 8,   8),
+    'steep then mild':       (16,  8,  8, 16, 8,  32),
 }
-"""Each template site's declared seeds for its forward's check 1 by form, regime and the run's forms
-(`test_recurrence_template_stability.forms_of`), sized by `seeds_for`: the gated delta net's and the rated
-scan's the most a qualification sized them for the template paired with its reference
-(DEW_CHECK1_QUALIFY), interpreted where the CPU runs the site and natively on an A100 and a GH200 (the GPU
-tier's template stability families); the other forms' as sized before, the
-fewest for which the token-by-token reference compared with itself resolves the factor in both leaves.
-Sized that way and shared by the rated scan's two forms, most sites drew more than their check 1 sizes,
-and three drew less (the rated scan under aligned keys and the accurate forms), a qualification's
-StaleSeeds."""
-
-TURNED_GRADIENT_SEEDS = {
-    ('turned', 'decays near one'): 64,
-    ('turned', 'decays near zero'): 128,
-    ('turned', 'the decay bound'): 64,
-    ('turned', 'aligned keys'): 64,
-    ('turned', 'resets on chunk edges'): 64,
-    ('turned', 'saturated gates'): 64,
-    ('turned', 'spread gates'): 64,
-    ('turned', 'a long sequence'): 64,
-    ('turned', 'a fading memory'): 64,
-    ('turned', 'steep then mild'): 64,
-    ('mamba3', 'decays near one'): 64,
-    ('mamba3', 'decays near zero'): 128,
-    ('mamba3', 'the decay bound'): 64,
-    ('mamba3', 'aligned keys'): 64,
-    ('mamba3', 'resets on chunk edges'): 64,
-    ('mamba3', 'saturated gates'): 64,
-    ('mamba3', 'spread gates'): 64,
-    ('mamba3', 'a long sequence'): 64,
-    ('mamba3', 'a fading memory'): 64,
-    ('mamba3', 'steep then mild'): 64,
-}
-"""The turned sites' gradients' declared seeds for check 1 (`PORTABLE_SITES`), sized as `GRADIENT_SEEDS`."""
-
-GRADIENT_SEEDS |= TURNED_GRADIENT_SEEDS
-
+SEEDS = {(name, regime, forms): seeds for regime, counts in _FORWARD_COUNTS.items()
+         for (name, forms), seeds in zip(_FORWARD_FORMS, counts, strict=True)}
 
 FLOORS = {'decays near one': -1.5e-4, 'decays near zero': -35.0, 'the decay bound': -5.0,
           'a long sequence': -1.5e-3, 'a fading memory': -0.15}
@@ -423,17 +306,20 @@ def restarting(fn, regime: str):
     return lambda operands: fn(_reset(operands))
 
 
-def assert_finite_and_on_par(dew, reference, draws, label: str, *, seeds: int, upstream=None) -> None:
-    """A scan path's claim here: every leaf of `dew` finite and on par with `reference`'s from float64 over
-    `seeds` (check 1, which refuses a leaf a value of which is not finite on any of its draws), or where an
-    `upstream` arm is given (a port's own library, `_mamba_ssm`), with that arm's, the float64 `reference`
-    the truth. Plain functions: the gate compiles both arms alike (`reference_error._arms`). Each draw's
-    finiteness was checked apart first, Dew and the float64 reference computed twice over the same draws
-    (the kernel tests' audit, 11-12)."""
-    if upstream is None:
-        assert_as_exact(dew, reference, draws, label, seeds=seeds)
-    else:
-        assert_as_exact(dew, upstream, draws, label, seeds=seeds, truth_fn=reference)
+@functools.cache
+def _scan_arms(name, regime, *, port=False, gradients=True):
+    """Same program for all draws with the same layout. Only the reset layout binds a document
+    bound and reinstates starts outside the differentiable operands. Length is an input shape."""
+    hooks = PORTABLE_SITES[name]
+    scan = ssd_port if port else functools.partial(chunk_on, 'xla')
+    arms = (functools.partial(scan, hooks, chunk_size=CHUNK, **bounded(regime)),
+            functools.partial(token_by_token, hooks))
+    return tuple(with_gradients(restarting(fn, regime)) for fn in arms) if gradients else arms
+
+
+def layout(regime: str) -> str:
+    """Ordinary draws share the first regime's programs. Resets require their own."""
+    return regime if regime == 'resets on chunk edges' else 'decays near one'
 
 
 CASES = [pytest.param(name, regime, id=f'{name}-{regime}') for name in PORTABLE_SITES for regime in REGIMES]
@@ -466,19 +352,10 @@ them."""
 def test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime):
     """The portable math's gradient finite wherever the reference's in float64 is, and on par with the
     token-by-token recurrence's from float64 (check 1) over the site's declared seeds."""
-    _gradient_holds_check_1(name, regime)
-
-
-def _gradient_holds_check_1(name, regime, seeds: int | None = None):
-    """A case's gradient check (`test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences`), over
-    `seeds`, its `GRADIENT_SEEDS` where None."""
-    hooks = PORTABLE_SITES[name]
-    assert_finite_and_on_par(
-        with_gradients(restarting(
-            functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
-        with_gradients(restarting(functools.partial(token_by_token, hooks), regime)),
-        functools.partial(cotangents, hooks, regime), f"the portable math's gradient, {name} under {regime}",
-        seeds=GRADIENT_SEEDS[name, regime] if seeds is None else seeds)
+    scan, reference = _scan_arms(name, layout(regime))
+    draws = functools.partial(cotangents, PORTABLE_SITES[name], regime)
+    assert_as_exact(scan, reference, draws, f"the portable math's gradient, {name} under {regime}",
+                    seeds=GRADIENT_SEEDS[name, regime])
 
 
 def ssd_port(hooks, *args, **kwargs):
@@ -491,21 +368,13 @@ def ssd_port(hooks, *args, **kwargs):
 
 
 PORT_SEEDS = {
-    'decays near one': 8, 'decays near zero': 8, 'the decay bound': 8, 'aligned keys': 8,
-    'resets on chunk edges': 8, 'saturated gates': 8, 'spread gates': 32, 'a long sequence': 8,
-    'a fading memory': 8, 'steep then mild': 8,
+    'decays near one': (8, 16), 'decays near zero': (8, 256), 'the decay bound': (8, 512),
+    'aligned keys': (8, 32), 'resets on chunk edges': (8, 8), 'saturated gates': (8, 16),
+    'spread gates': (32, 128), 'a long sequence': (8, 8), 'a fading memory': (8, 256),
+    'steep then mild': (8, 128),
 }
-"""Each regime's declared seeds for the SSD port's output and final memory over RATED_HEADS value heads
-(check 1), sized by `seeds_for` paired with the port on an A100, where the port compiles (a CPU's
-interpretation of a kernel judges its host's arithmetic, not the kernel's; receipt
-gate-1341-ssd-port-sizing-heads)."""
+"""Forward and gradient counts for the SSD port at RATED_HEADS, sized against mamba_ssm on A100."""
 
-PORT_GRADIENT_SEEDS = {
-    'decays near one': 16, 'decays near zero': 256, 'the decay bound': 512, 'aligned keys': 32,
-    'resets on chunk edges': 8, 'saturated gates': 16, 'spread gates': 128, 'a long sequence': 8,
-    'a fading memory': 256, 'steep then mild': 128,
-}
-"""Each regime's declared seeds for the SSD port's gradient (check 1), sized as `PORT_SEEDS` are."""
 
 def _mamba_ssm(regime: str, draws, seeds: int, *, gradients: bool):
     """mamba_ssm's own scan (`ssd_support.mamba_side`) on the regime's draws in the port's chunks, the SSD
@@ -546,34 +415,27 @@ def _mamba_ssm(regime: str, draws, seeds: int, *, gradients: bool):
                         keyed=lambda operands, *cotangents: operands)
 
 
-def the_ssd_port_stays_finite_and_exact_where_chunked_forms_break(regime):
-    """The rated scan on the SSD port (row 1341: the suite held the portable math alone): its output and
-    final memory finite wherever the float64 token-by-token recurrence's are on every declared seed, and
-    on par with mamba_ssm's own (`_mamba_ssm`) from that float64 truth (check 1)."""
+def _port_case(regime, *, gradients):
+    """Check each output, final memory and (for training) cotangent against live mamba_ssm.
+    The token recurrence supplies float64 truth. The GPU prepare needs only the first draw's shapes."""
     hooks = SITES['rated']
-    draws, seeds = functools.partial(stressed, hooks, regime, value_heads=RATED_HEADS), PORT_SEEDS[regime]
-    upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=False)
-    # A regime's draws its tokens and heads at every seed (`stressed`): a prepare learns their shapes from
-    # the first seed's (`ShapedAlike`).
-    drawn = ShapedAlike(drawn)
-    assert_finite_and_on_par(functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)),
-                             functools.partial(token_by_token, hooks), drawn, f'the SSD port under {regime}',
-                             seeds=seeds, upstream=upstream)
+    forward, backward = PORT_SEEDS[regime]
+    seeds = backward if gradients else forward
+    draws = (functools.partial(cotangents, hooks, regime) if gradients else
+             functools.partial(stressed, hooks, regime, value_heads=RATED_HEADS))
+    upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=gradients)
+    port, truth = _scan_arms('rated', layout(regime), port=True, gradients=gradients)
+    label = "the SSD port's gradient" if gradients else "the SSD port"
+    assert_as_exact(port, upstream, ShapedAlike(drawn), f"{label} under {regime}",
+                    seeds=seeds, truth_fn=truth)
+
+
+def the_ssd_port_stays_finite_and_exact_where_chunked_forms_break(regime):
+    _port_case(regime, gradients=False)
 
 
 def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
-    """The SSD port's gradient (its custom VJP's) finite wherever the float64 token-by-token recurrence's
-    is, and on par with mamba_ssm's own (`_mamba_ssm`) from that float64 truth (check 1) over the regime's
-    declared seeds."""
-    hooks = SITES['rated']
-    draws, seeds = functools.partial(cotangents, hooks, regime), PORT_GRADIENT_SEEDS[regime]
-    upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=True)
-    drawn = ShapedAlike(drawn)  # as the forward's (`the_ssd_port_stays_finite_and_exact_...`)
-    assert_finite_and_on_par(
-        with_gradients(restarting(
-            functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
-        with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), drawn,
-        f"the SSD port's gradient under {regime}", seeds=seeds, upstream=upstream)
+    _port_case(regime, gradients=True)
 
 
 def bf16(operands: Chunk, hooks) -> Chunk:

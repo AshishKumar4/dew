@@ -44,8 +44,6 @@ from dew._devices import (
     pool_statement,
     preallocate_gpu_pool,
     refuse_cpu_only_jax,
-    refuse_unsafe_cublas,
-    runtime_started,
     write_share,
     xla_flag,
 )
@@ -60,6 +58,7 @@ from dew._pool import (
     slurm_tasks_here,
 )
 from dew.clusters import LOCAL_DEVICES, ClusterEnvironment, Joining, Scheduler, detected_environment
+from dew.runtime_calls import refuse_unsafe_cublas, runtime_started
 from dew.training import faults
 
 _log = logging.getLogger(__name__)
@@ -213,8 +212,8 @@ def ready_process() -> None:
     if jax.distributed.is_initialized():
         share_host_once(from_every_process)
     # The runtime's handles made on each local GPU before any program is admitted on what its GPUs have
-    # free outside XLA's pool (`dew._devices.runtime_started`), which then counts them; none under a trace,
-    # each program's admission making those it calls then.
+    # free outside XLA's pool (`dew.runtime_calls.runtime_started`), which then counts them; none under a
+    # trace, each program's admission making those it calls then.
     runtime_started(jax.local_devices())
 
 

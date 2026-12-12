@@ -103,8 +103,10 @@ class RefinementLoss:
             return None
         if losses is None or len(losses) < 2:
             raise ValueError("the best refinement target needs task scores from every pass")
-        costs = jnp.stack([owned_masses(jnp.where(weights > 0, loss, 0) * weights, owned, masses.size)
-                           for loss in losses])
+        def cost(loss):
+            return owned_masses(jnp.where(weights > 0, loss, 0) * weights, owned, masses.size)
+
+        costs = jax.vmap(cost)(jnp.stack(losses))
         return jnp.where(masses > 0, jnp.argmin(costs, axis=0), len(losses) - 1)
 
 
@@ -312,6 +314,16 @@ def _ratios(errors: jax.Array, travels: jax.Array) -> jax.Array:
     return jnp.where(moved, errors / jnp.where(moved, travels, 1), 0)
 
 
+def _chosen_endpoint(chosen: jax.Array, first: jax.Array, estimates: jax.Array,
+                     endpoint: jax.Array) -> jax.Array:
+    """Index by pass without building a stack that duplicates the whole history."""
+    def select(index, current):
+        return jnp.where(chosen == index, estimates[index - 1], current)
+
+    start = jnp.where(chosen == 0, first, endpoint)
+    return jax.lax.fori_loop(1, len(estimates), select, start) if len(estimates) > 1 else start
+
+
 def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
                     documents: jax.Array | None = None, segments: jax.Array | None = None,
                     real: jax.Array | None = None, query_times: jax.Array | None = None,
@@ -340,17 +352,23 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
         reach = target = walk.last
         if targeted:
             assert term is not None and query is not None
-            for _ in range(term.continued(sites.get(site, model))):
-                reach = jax.lax.stop_gradient(query(site, walk.anchor, reach, jnp.float32(1)))
+            continued = term.continued(sites.get(site, model))
+            if continued:
+                # Continue the detached teacher at time one. A zero-length loop would still trace the field.
+                def onward(_, held, anchor=walk.anchor, site=site):
+                    return jax.lax.stop_gradient(query(site, anchor, held, jnp.float32(1)))
+
+                reach = jax.lax.fori_loop(0, continued, onward, reach)
             target = reach
             if best is not None:
                 if walk.estimates is None:
                     raise ValueError("the best refinement target needs each pass's estimate")
-                # The final pass selects the continued endpoint; ties belong to their earliest pass.
-                last_pass = len(walk.estimates)
-                chosen = jnp.where(owned >= 0, best[jnp.maximum(owned, 0)], last_pass)[None, ..., None]
-                for i, state in enumerate((walk.first, *walk.estimates[:-1])):
-                    target = jnp.where(chosen == i, state, target)
+                # Keep the endpoint for the last pass and padding. Read one estimate at a time, with
+                # each token choosing within its own row even when the batch is split across devices.
+                choices = best if documents is None else jnp.pad(best.reshape(rows, -1), ((0, 0), (1, 0)))
+                chosen = query_at(choices, rows, tokens, documents, segments)
+                chosen = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
+                target = _chosen_endpoint(chosen, walk.first, walk.estimates, reach)
         if walk.estimate is not None and not targeted:
             estimate = walk.estimate
         elif query is not None:

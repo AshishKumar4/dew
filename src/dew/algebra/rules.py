@@ -40,7 +40,7 @@ from egglog import (
 )
 from jax.typing import DTypeLike
 
-from dew._cache import ALGEBRA
+from dew._cache import ALGEBRA, Same
 from dew.algebra import terms
 from dew.algebra.terms import Term
 
@@ -1165,10 +1165,11 @@ def admits(sets: Rules) -> bool:
     return sets.name not in ALGEBRA.value.without
 
 
-def admitted_names(accurate: bool, *, post_ad: bool = False) -> tuple[str, ...]:
-    """The admitted sets by name, in their order: what a derivation kept keys on beside its program, so a set
-    registered later derives afresh (the program pass's windows, a reduction's forms)."""
-    return tuple(sets.name for sets in admitted(accurate, post_ad=post_ad))
+def admitted_key(accurate: bool, *, post_ad: bool = False) -> tuple[str | Same, ...]:
+    """Only the rules in this source have portable names. Runtime sets key in-process rewrites by
+    identity and make the whole key opaque to `terms.plain_key` for cross-process reuse."""
+    sets = admitted(accurate, post_ad=post_ad)
+    return tuple(group.name for group in sets) if sourced(sets) else tuple(map(Same, sets))
 
 
 def firing(sets: tuple[Rules, ...], region: terms.Region) -> tuple[Rules, ...]:

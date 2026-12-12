@@ -13,7 +13,7 @@ versions, each its exact build's (Dew's patched egglog build where pyproject.tom
 release elsewhere): an entry is read only by the egglog that derived it, so a shipped one is read where the
 package's build was derived and derived afresh elsewhere, never an entry another build could saturate or
 extract otherwise. The program's digest states each primitive by its name, so a program is keyed only where
-each of its primitives, at every depth, is the one JAX binds to that name (`_bound`): a region tells
+each of its primitives, at every depth, is the one JAX binds to its name (`named_primitives`): a region tells
 primitives apart by identity (`terms.OPERATIONS`), and a user's primitive of a JAX name is not keyed.
 An entry is keyed by all of them (`key`, each part by the algebra's structural key, `terms.plain_key`: an
 unordered collection sorted, a structure by its fields, a part held by identity keying nothing), every mesh by
@@ -64,11 +64,11 @@ import jax
 import numpy as np
 from egglog import ConvertError, String, Vec, f64, get_callable_args, i64
 from jax.core import ShapedArray
-from jax.extend.core import Jaxpr, JaxprEqn, Primitive, primitives
+from jax.extend.core import Jaxpr, Primitive, primitives
 
 from dew import _code, _environment, _files
 from dew._builds import dew_cache_dir
-from dew.algebra import records, rules, terms
+from dew.algebra import _bind, records, rules, terms
 from dew.algebra.terms import Term
 
 if TYPE_CHECKING:
@@ -123,17 +123,17 @@ def shipped() -> str:
     return _environment.read("DEW_DERIVATIONS") or SHIPPED
 
 
-def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[object]) -> str | None:
+def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Sequence[str],
+        parts: Sequence[object]) -> str | None:
     """The entry's name of a derivation of the traced `closed` saturated with the source's rule sets named
     `sets` (`rules.sourced`), in their order, beside `parts` (everything else it reads, `derive._derived`'s),
     each by the algebra's structural key (`terms.plain_key`), every mesh among them by its axes' names and
     types (`terms.unsized`), and egglog's, JAX's, NumPy's and Python's versions and the code of the algebra
     (`dew._code.code_digest` of `derive`'s closure: its rules, extractor and pricing among it), so a store
     shared across machines reads an entry only where every input of its derivation is the reader's; None
-    where its program (a primitive its name does not identify, `_bound`), a captured constant (an outer
-    trace's value, or one on a device) or a part is held by identity."""
-    equations = _equations(closed)
-    if equations is None or not _bound(equations):
+    where a primitive cannot be identified by name, a captured constant lives on a device or in an
+    outer trace, or any part is held by identity."""
+    if not named_primitives(closed):
         _log.info("a derivation not keyed: a primitive its name does not identify")
         return None
     if not all(isinstance(const, (np.ndarray, np.generic, bool, int, float)) for const in closed.consts):
@@ -141,10 +141,9 @@ def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[objec
         return None
     with terms.unsized():
         digest, opaques = terms.jaxpr_digest(closed, in_process=False)
-        interned = _inventory(region)
-        stated = None if interned is None else terms.plain_key((list(closed.consts), interned, list(sets),
-                                                                tuple(parts), *_versions(),
-                                                                _code.code_digest("dew.algebra.derive")))
+        stated = None if indexed is None else terms.plain_key((list(closed.consts), indexed[0], list(sets),
+                                                               tuple(parts), *versions(),
+                                                               _code.code_digest("dew.algebra.derive")))
     if opaques or stated is None:
         _log.info("a derivation not keyed: a program or part held by identity")
         return None
@@ -152,7 +151,7 @@ def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[objec
 
 
 @functools.cache
-def _versions() -> tuple[str, str, str, tuple[int, ...]]:
+def versions() -> tuple[str, str, str, tuple[int, ...]]:
     """egglog's, JAX's, NumPy's and Python's versions (`key`), read once: egglog's package metadata is a
     millisecond's file reading at each ask."""
     return importlib.metadata.version("egglog"), jax.__version__, np.__version__, tuple(sys.version_info[:2])
@@ -224,20 +223,9 @@ def bound(record: Mapping, region: terms.Region, assembled: Callable[..., _Forms
     return made
 
 
-def _inventory(region: terms.Region) -> list | None:
-    """`region` (the traced program's, `key`'s) as a derivation reads it, in order, each term by its index in
-    one table of the store's codec (`_Writer`: a term once, its slots' and literals' indices within it): each
-    output by its position (None a literal's), each opaque equation's inputs by theirs, each shaped term and
-    its extent in the region's order, and the parameter table its terms index, normalized as the region
-    interns it (`terms.Region.interned`): an entry's forms and indices then bind alike in every region of
-    one key. None where a term is of no stored kind."""
-    written = _indexed_inventory(region)
-    return None if written is None else written[0]
-
-
-def _indexed_inventory(region: terms.Region) -> tuple[list, Mapping[Hashable, int]] | None:
-    """`_inventory`'s, beside each written term's index in its table by the term's key (`terms.key`): where a
-    reader names a term (`dew.algebra.derive._shape_of`'s facts of terms), by its index, never its text."""
+def inventory(region: terms.Region) -> tuple[list, Mapping[Hashable, int]] | None:
+    """One table of the traced region's terms, outputs, opaque inputs, shapes and indexed parameters.
+    Both the size class and the persistent key use this order. Return each term's index beside it."""
     writer = _Writer()
     try:
         outputs = [writer.maybe(term) for term in region.outputs]
@@ -349,11 +337,37 @@ def written(name: str, record: Mapping) -> None:
     store, `OSError` where it cannot be written. Renamed into place whole but not flushed to the disk first
     (`durable=False`): an entry is read only where its digest is its own (`_record`), so one a crash leaves
     torn is a miss, derived again (110 flushes, 1.1 s of a cold laws case's 54 s)."""
-    text = _framed(name, record)
+    _write(os.path.join(directory(), f"{name}.json"), _framed(name, record))
+
+
+def _write(path: str, text: str) -> None:
     if _one_directory(directory(), shipped()):
         raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
-    os.makedirs(directory(), exist_ok=True)
-    _files.write_atomically(os.path.join(directory(), f"{name}.json"), text, durable=False)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _files.write_atomically(path, text, durable=False)
+
+
+AS_WRITTEN = "as-written"
+"""The directory, within the store's (`directory`), of the bodies the program pass leaves as written
+(`dew.algebra.program._closed`): each an empty entry named by the body, what its rewrite read and the code
+that rewrote it (`dew.algebra.program._as_written_name`), so a process starting cold walks none of them
+again."""
+
+
+def as_written(name: str) -> bool:
+    """Whether a process kept `name`'s body as one the pass leaves as written (`keep_as_written`), in Dew's
+    cache or the read-only store."""
+    return any(os.path.exists(os.path.join(held, AS_WRITTEN, name)) for held in (directory(), shipped()))
+
+
+def keep_as_written(name: str) -> None:
+    """`name`'s body kept as one the pass leaves as written (`as_written`): an empty entry, renamed into place
+    whole; none where the store is the read-only one or cannot be written, the body walked again where
+    next asked."""
+    try:
+        _write(os.path.join(directory(), AS_WRITTEN, name), "")
+    except (OSError, Unstated) as error:
+        _log.debug("the body %s left as written not kept: %s", name, error)
 
 
 VERDICTS = "verdicts"
@@ -403,14 +417,10 @@ def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
     writes an entry (not flushed: a torn one is no verdict, `verdict`); none where it is the read-only store
     or cannot be written, the program solved again where next asked."""
     try:
-        if _one_directory(directory(), shipped()):
-            return
-        path = _verdict_path(name)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        _files.write_atomically(path, _framed(name, {"format": VERDICT_FORMAT, "optimum": float(optimum),
-                                                     "chosen": np.asarray(chosen, float).tolist()}),
-                                durable=False)
-    except OSError as error:
+        record = {"format": VERDICT_FORMAT, "optimum": float(optimum),
+                  "chosen": np.asarray(chosen, float).tolist()}
+        _write(_verdict_path(name), _framed(name, record))
+    except (OSError, Unstated) as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 
 
@@ -431,7 +441,7 @@ def verdict_code(*writers: Callable) -> str | None:
     verdict is named, read or kept then, and every program is solved."""
     digest = hashlib.blake2b(f"{VERDICT_FORMAT}".encode(), digest_size=20)
     try:
-        for function in (*writers, verdict, keep_verdict, _verdict_path, _record, _framed, _summed):
+        for function in (*writers, verdict, keep_verdict, _verdict_path, _write, _record, _framed, _summed):
             digest.update(_syntax(function).encode())
     except (OSError, TypeError) as unread:
         _log.info("the oracle's verdicts are neither read nor kept: their code is unread: %s", unread)
@@ -599,9 +609,9 @@ def _operated(name: str, values: list, primitive: Primitive, rescaled: frozenset
 def _argument(kind: str, value):
     """A term's argument other than a term, of its `kind`, checked of its type."""
     if kind == "i" and integral(value):
-        return i64(value)
+        return _bind.int_lit(value)
     if kind == "s" and isinstance(value, str):
-        return String(value)
+        return _bind.str_lit(value)
     if kind == "f" and isinstance(value, str):
         return f64(float.fromhex(value))
     if kind in ("v", "u"):
@@ -610,8 +620,8 @@ def _argument(kind: str, value):
         if not all(len(axis) == 2 and axis[0] == "i" and integral(axis[1]) for axis in axes) or (
                 kind == "u" and not axes):
             raise ValueError(f"a vector {value!r} of no integers")
-        return Vec[i64](*(i64(axis[1]) for axis in axes)) if kind == "v" else Vec(*(i64(axis[1])
-                                                                                  for axis in axes))
+        sizes = tuple(axis[1] for axis in axes)
+        return _bind.shape_vec(sizes) if kind == "v" else Vec(*map(_bind.int_lit, sizes))
     raise ValueError(f"an argument of no stored kind {kind!r}")
 
 
@@ -670,15 +680,13 @@ def _primitives() -> Mapping[str, Primitive]:
 
 _PLAIN = (type(None), bool, int, float, complex, str, bytes, np.dtype, np.generic, np.ndarray, enum.Enum,
           type, ShapedArray, jax.sharding.Sharding, jax.sharding.Mesh, jax.sharding.AbstractMesh)
-"""The parameter values that hold no program: what `_bound` reads past without descending."""
+"""Parameter values that hold no program."""
 
 
-def _equations(closed: Jaxpr) -> list[JaxprEqn] | None:
-    """Each equation of `closed` and of every program its parameters hold, at any depth, in one order: its
-    parameters read through sequences and mappings (their keys and values), each once, to programs and plain
-    values (`_PLAIN`); None where a parameter of any other kind, which may hold a program out of this walk's
-    sight, is met."""
-    found: list[JaxprEqn] = []
+def named_primitives(closed: Jaxpr) -> bool:
+    """Check JAX's bindings through nested programs. A parameter of unknown type could itself
+    hold a program, so a digest of that body is usable only within this process."""
+    bound = _primitives()
     pending: list = [closed]
     seen: set[int] = set()
     while pending:
@@ -688,21 +696,16 @@ def _equations(closed: Jaxpr) -> list[JaxprEqn] | None:
         seen.add(id(value))
         if isinstance(value, Jaxpr):
             for equation in value.jaxpr.eqns:
-                found.append(equation)
+                if bound.get(equation.primitive.name) is not equation.primitive:
+                    return False
                 pending.extend(equation.params.values())
         elif isinstance(value, (tuple, list, set, frozenset)):
             pending.extend(value)
         elif isinstance(value, Mapping):
             pending.extend((*value.keys(), *value.values()))
         else:
-            return None
-    return found
-
-
-def _bound(equations: Sequence[JaxprEqn]) -> bool:
-    """Whether each primitive of `equations` is the one JAX binds to its name (`_primitives`)."""
-    bound = _primitives()
-    return all(bound.get(equation.primitive.name) is equation.primitive for equation in equations)
+            return False
+    return True
 
 
 def _primitive_name(primitive) -> str:

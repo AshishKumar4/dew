@@ -28,7 +28,6 @@ form that holds its laws at two and breaks them at more (a sum as a tile's maxim
 no kernel's certificate. That a law proven at three holds at a kernel's extents is not proven: a form whose
 reductions treat their elements alike holds its laws at any extent in every case the suite has seen."""
 
-import collections
 import dataclasses
 import functools
 import itertools
@@ -46,7 +45,7 @@ from sympy.core.sorting import default_sort_key
 from sympy.core.sympify import sympify
 from sympy.functions.elementary.miscellaneous import Max, Min
 
-from dew.algebra import SATURATION, derive, forms, setting, walks
+from dew.algebra import SATURATION, forms, walks
 from dew.nn import programs
 
 LAWS = ("identity", "associative", "consistent", "declared")
@@ -158,32 +157,20 @@ def _outputs(value) -> tuple:
     return value if isinstance(value, tuple) else (value,)
 
 
-def skeletons(declaration, shapes: Mapping,
-              classes: collections.OrderedDict | None = None) -> tuple[str, ...]:
-    """The structure of `declaration`'s forms at a tile of `shapes` (`dew.algebra.derive.Reduction`'s, each
-    operand's shape and dtype): each step's, merge's, finish's and output's along the walked axis
-    (`skeleton`), one for two tiles exactly where their forms compute alike up to the extents they hold. The
-    forms are the ones `walks.derive` binds there: a tile of a size class takes the forms its class's
-    canonical sizes derive (`derive._classed`), the classes held in `classes` across a declaration's tiles
-    (a fresh holding where None)."""
-    names = tuple(declaration.operands)
-    walked = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
-              if declaration.walked in axes}
-    made = derive._derived(declaration, names, walked, shapes, accurate=False, saturation=SATURATION,
-                           context=setting.context(), target=setting.target(),
-                           classes=collections.OrderedDict() if classes is None else classes)
+def skeletons(declaration, shapes: Mapping, at=None) -> tuple[str, ...]:
+    """The steps, merges, finishes and outputs the executable walk binds at these shapes."""
+    if at is None:
+        _, at = walks._binding(declaration, accurate=False, saturation=SATURATION)
+    made = at(shapes)
     terms = (*made.steps, *made.merges, *made.finishes, *made.outputs)
     return tuple(skeleton(term, made.region) for term in terms if term is not None)
 
 
-def certified(declaration, shapes: Mapping) -> Certificate:
-    """`declaration`'s derived forms (the fast class's, `dew.algebra.walks.derive`) certified at a tile of
-    `shapes` (`certify`)."""
-    made = walks.derive(declaration, accurate=False, saturation=SATURATION)
-    walked = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
-              if declaration.walked in axes}
+def certified(declaration, shapes: Mapping, made) -> Certificate:
+    """Certify the same walk that supplied the witness's structure."""
     return certify(init=made.init, step=made.step, merge=made.merge, finish=made.finish,
-                   declared=declaration.function, shapes=shapes, walked=walked, mapped=made.mapped)
+                   declared=declaration.function, shapes=shapes, walked=declaration.walked_axes,
+                   mapped=made.mapped)
 
 
 SHAPES = frozenset({"shape", "new_sizes", "sizes"})

@@ -224,44 +224,74 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
 
 @attending("xla")
 def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(decide):
-    """A scoring server whose budget holds one window a pass, sixteen requests of one row a window each
-    waiting at its first step: each step's pass closes at the row that no longer fits (`PassPlan.add`, which
-    leaves the plan as it stood) and runs the rows before it as placed (`PassPlan.final`), so its steps
-    answer every request in passes of their own, as a server of a budget of many windows answers them, its
-    rows each in a window of its own there too; a warm-up of its waiting requests
-    (`ScoringServer.compile_waiting`) compiles each program they run, so serving them compiles nothing (row
-    15824). Every executable an earlier test compiled is released first, so none of them serves a pass the
-    warm-up left out."""
+    """One window per pass, all windows together and splitting a planned pass after admission
+    give the same answers in the same order without a compile on the first live pass."""
     from dataclasses import replace
 
     from dew.decision import Question
-    from dew.nn.kernels.options import release
+    from dew.nn.kernels.options import keeping, release
     from dew.telemetry.compiles import Compiles
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.training.ahead import stand_in_gpus
+    from dew.training.memory import admission, least_limit
 
-    task = replace(decide, budget=replace(decide.budget, lengths=1))
+    task = replace(decide, budget=replace(decide.budget, lengths=1, counts=(1, 16), rows=16))
     (length,) = {shape.length for shape in task.pass_shapes}
     first = next(iter(REQUEST["questions"]))
     bodies = [{"state": f"Ticket {index}: is the site down?",
                "questions": {first: REQUEST["questions"][first]}} for index in range(16)]
-    for body in bodies:
-        asked = {name: Question.from_wire(wire) for name, wire in body["questions"].items()}
-        [row] = task.rows([(body["state"], asked)])[0]
-        # A window holds one such row alone, in either server.
-        assert length // 2 < len(row.tokens) <= length, (len(row.tokens), length)
+    asked = {first: Question.from_wire(bodies[0]["questions"][first])}
+    rows = [row for group in task.rows([(body["state"], asked) for body in bodies]) for row in group]
+    assert all(length // 2 < len(row.tokens) <= length for row in rows)
     release()
     jax.clear_caches()
     narrow = ScoringServer(*replace(task, budget=replace(task.budget, rows=1)).scoring())
     futures = [narrow.submit(body) for body in bodies]
-    narrow.compile_waiting()
+    peaks = []
+
+    def measured(program, lowered, executable):
+        charged = compiled_memory(executable)
+        if charged is not None:
+            peaks.append(least_limit(jax.devices()[0], [admission(charged)]))
+
+    with keeping(measured):
+        narrow.compile_waiting()
     with Compiles(None) as compiles:
         narrow.run()
-    assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
+    assert not compiles.count, compiles.programs
     passes = sum(value for name, value in narrow.metrics().items() if name.endswith("/passes"))
     assert passes == len(bodies), narrow.metrics()
     whole = ScoringServer(*task.scoring())
     again = [whole.submit(body) for body in bodies]
-    whole.run()
+    small = max(peaks)
+    peaks.clear()
+    with keeping(measured):
+        whole.run()
     assert [future.result() for future in futures] == [future.result() for future in again]
+    # A device with room for the small executable must split at existing windows.
+    limited = ScoringServer(*task.scoring())
+    with stand_in_gpus(jax.devices(), (small + max(peaks)) // 2, share=1):
+        split = [limited.submit(body) for body in bodies]
+        limited.compile_waiting()
+        with Compiles(None) as warm:
+            limited.run()
+    assert warm.count == 0 and limited.metrics() == narrow.metrics()
+    assert [future.result() for future in futures] == [future.result() for future in split]
+
+    # The first live answer remains usable if the allocator cannot hold the remaining
+    # programs. Lazy warming must report the same refusal as warming the declared ladder.
+    stated = replace(task, budget=replace(task.budget, options=4))
+    lazy = ScoringServer.from_task(*stated.scoring())
+    initial = lazy.submit(bodies[0])
+    with stand_in_gpus(jax.devices(), small * 2, share=1):
+        lazy.step()
+    final = lazy.submit(bodies[0])
+    with stand_in_gpus(jax.devices(), 1, share=1):
+        with pytest.raises(MemoryError):
+            ScoringServer.from_task(*stated.scoring(), ahead=True)
+        with pytest.raises(MemoryError):
+            lazy.run()
+    assert initial.result() == final.result() == futures[0].result()
 
 
 @attending("xla")

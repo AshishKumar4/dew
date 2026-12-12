@@ -123,22 +123,6 @@ def scalar_case_batch(function: Callable, size: int, batched, *operands):
     return chosen, jax.tree.map(lambda _: True, chosen)
 
 
-def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, values: Sequence,
-                bind: Callable[[jcore.JaxprEqn, list], Sequence] = programs.bound) -> list:
-    """`jaxpr`'s outputs over `values`, as `jax.core.eval_jaxpr` evaluates it, each equation's results as
-    `bind` gives them over its operands' values (`programs.bound`, as JAX binds one, unless given)."""
-    env = dict(zip(jaxpr.constvars, consts, strict=True))
-    env.update(zip(jaxpr.invars, values, strict=True))
-
-    def read(atom):
-        return atom.val if isinstance(atom, jcore.Literal) else env[atom]
-
-    for equation in jaxpr.eqns:
-        made = bind(equation, [read(atom) for atom in equation.invars])
-        env.update(zip(equation.outvars, made, strict=True))
-    return [read(atom) for atom in jaxpr.outvars]
-
-
 def lazily(closed, values: Sequence) -> Callable[[jcore.Var], jax.Array]:
     """A reader of `closed`'s values over its inputs' `values`: a value's first read evaluates, in order, the
     equations it reads (`programs.read_by`) that no earlier read evaluated, each bound by `programs.bound`."""
@@ -282,27 +266,6 @@ def softmax_primal(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     return primal
 
 
-def dews_logistic(equation: jcore.JaxprEqn) -> jcore.JaxprEqn | None:
-    """The span of Dew's one logistic (`activations.logistic`) where `equation` is it, None for any other
-    equation: the span itself, of the kind the binder binds the logistic in (`activations.LOGISTIC_KIND`,
-    `derivatives.bound_kind`), or its declaration, a declared derivative whose primal is that single span
-    and whose rule is no barrier, the call written in its place differentiating it alike
-    (`precision.logistic_and_slope`). A span of any other kind, another protected one among them, is its
-    own boundary (docs/design/algebra.md: protection is the marker's)."""
-    from dew.nn.activations import LOGISTIC_KIND
-    from dew.nn.derivative_kinds import marked_call_p
-
-    span = equation
-    if equation.primitive is jcore.primitives.custom_jvp_call_p:
-        primal = equation.params["call_jaxpr"].jaxpr
-        if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
-            return None
-        (span,) = primal.eqns
-    if span.primitive is not marked_call_p or span.params["kind"] != LOGISTIC_KIND:
-        return None
-    return span
-
-
 _JAX_NN_SOURCE = inspect.getsourcefile(jax.nn.softmax) or ""
 """The file `jax.nn.softmax` is defined in (`jax._src.nn.functions`), which its custom JVP's primal is traced
 from (`softmax_primal`)."""
@@ -339,7 +302,7 @@ def softmax_stopped(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
                 for var, value in zip(each.outvars, programs.bound(each, operands), strict=True)]
 
     held = _STOPPED[closed] = jax.make_jaxpr(
-        lambda *values: interpreted(primal, closed.consts, values, shift_stopped))(
+        lambda *values: programs.interpreted(primal, closed.consts, values, shift_stopped))(
             *(var.aval for var in primal.invars))
     return held
 
@@ -395,6 +358,6 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
             return operands
         return programs.bound(equation, operands)
 
-    return interpreted(jaxpr, consts, values, inline)
+    return programs.interpreted(jaxpr, consts, values, inline)
 
 

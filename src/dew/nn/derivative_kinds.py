@@ -11,8 +11,7 @@ and not the declarations' (`dew._code`)."""
 from __future__ import annotations
 
 import dataclasses
-import json
-from collections.abc import Callable, Hashable
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from jax.extend.core import create_call_primitive
@@ -50,31 +49,15 @@ class Protected:
         return hash(self.key())
 
     def key(self) -> tuple:
-        """What the kind is compared and hashed by: what it `computes` and its statement as `_keyed` holds it,
+        """What the kind is compared and hashed by: what it `computes` and its statement's key,
         read once a kind at its first comparison."""
         if self.declared is None:
             return (self.computes,)
         held = self.__dict__.get("keyed")
         if held is None:
-            held = (self.computes, _keyed(self.declared))
+            held = (self.computes, self.declared.key())
             object.__setattr__(self, "keyed", held)
         return held
-
-
-def _keyed(value) -> Hashable:
-    """`value` as a protected kind's key holds it: itself where it hashes, compared by its own equality; else
-    its identity's statement (`dew._stated.stated`), read only then, so binding a kind (at its module's
-    import) states nothing; else an object equal to no other, never to another value's."""
-    try:
-        hash(value)
-    except TypeError:
-        from dew._stated import Unestablished, stated  # read at a comparison: it reaches the kernels
-
-        try:
-            return json.dumps(stated(value, "a protected span's declaration"), sort_keys=True)
-        except Unestablished:
-            return object()
-    return value
 
 
 def stated_operation(equation) -> Callable | None:

@@ -257,8 +257,8 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
     (`ForkedTable`). The delta rule's keys erase along reads of their own where `reads` `[B, T, H, Dk]` is
     given (`recurrence.Hooks.erase` 'read', the preconditioned delta rules'): `S' = (I - beta k b^T) D S +
     beta k v^T`, the system's rows and the weights the reads' (`beta b k^T`, `w = X (b beta exp g)`), the
-    memory's writes and the scores the keys' (`_solved`; under a decay a key dimension `_paired` and
-    `_key_weighted`). Where `normed` (`norms.OutputNorm`) is given, the output leaves through the gated
+    memory's writes and the scores the keys' (`prepared`). Where `normed` (`norms.OutputNorm`) is given,
+    the output leaves through the gated
     RMS norm in the output launch's epilogue (`output.Normed`), its gate `gate` `[B, T, HV, Dv]` and `weight`
     `[Dv]`, in the operands' dtype; a norm over several heads (`norms.OutputNorm.heads`) the launch's
     statistics alone, each head's totals emitted beside the output and the group's norm finished from them
@@ -332,35 +332,19 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
                       scale=run.scale, out_dtype=landed, scores=run.scores, skip=fused, normed=epilogue,
                       sides=sides, turn_loads=turn_loads)
-    final = run.final
-
-    def unlaid(o):
-        return run.unlaid(o.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
-
-    if epilogue is not None:
-        if epilogue.emits and normed is not None:
-            # Each head's totals `[HV, R]` laid as its rows are: the group's norm finished from them in one
-            # pass over the output (`norms.grouped_finished`).
-            o, totals = o
-            o = norms.grouped_finished(normed, unlaid(o), run.unlaid(totals.T), gate, weight, out_dtype,
-                                       jnp.float32)
-        else:
-            o = unlaid(o)
-        return o, final, (run.a, (run.w, run.h, run.corrected, run.stored,
-                                  run.prefix if call.per_key else None))
-    # The output as a launch with no norm returns it, in its returned dtype (the raw landing apart): the
-    # skip added after the launch where it is not fused, then read by a norm that follows it in that dtype.
+    grouped = epilogue is not None and epilogue.emits
+    o, totals = o if grouped else (o, None)
+    o = run.unlaid(o.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
     returned = jnp.dtype(jnp.float32 if wide else run.dtype)
-    o = unlaid(o)
     if later:
         o = recurrence.skip_added(o, skip, v, jnp.float32).astype(returned)
-    if after is not None:
+    if normed is not None and totals is not None:
+        o = norms.grouped_finished(normed, o, run.unlaid(totals.T), gate, weight, out_dtype, jnp.float32)
+    elif after is not None:
         read = o.astype(after.read_in or jnp.float32)
-        return norms.output_normed(after, read, gate, weight, returned, jnp.float32), final, (
-            run.a, (run.w, run.h, run.corrected, run.stored, None))
-    assert final is not None, "a forward runs its states launch"
-    prefix = run.prefix if call.per_key else None
-    return o, final, (run.a, (run.w, run.h, run.corrected, run.stored, prefix))
+        o = norms.output_normed(after, read, gate, weight, returned, jnp.float32)
+    prefix = run.prefix if call.per_key and after is None else None
+    return o, run.final, (run.a, (run.w, run.h, run.corrected, run.stored, prefix))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -421,18 +405,6 @@ class _Run:
                                                                             :self.value_width]
 
 
-def _paired(q, k, decays, beta, taken, call, *, scale: float, solves: bool, prefix=None, reads=None) -> tuple:
-    """The scores, the system's inverse less its unit diagonal where the call `solves` (`intra._intra`'s),
-    and the decay's prefix (`intra._prefix`'s, or `prefix` where given, the forward's kept): the prefix's
-    launch, then each sub-chunk's own pairs and their system's inverses a launch of their own
-    (`own_pairs.intra_own`), then the walk placing the own scores and merging the inverse; the system's rows
-    the `reads`' where given."""
-    prefix = _prefix(decays, taken, call) if prefix is None else prefix
-    products = ("scores", "system") if solves else ("scores",)
-    own = own_pairs.intra_own(q, k, prefix, beta, taken, call, scale=scale, products=products, reads=reads)
-    return (*_intra(q, k, prefix, beta, taken, own, call, scale=scale, solves=solves, reads=reads), prefix)
-
-
 def _scalar_prefix(g, decays, taken, chunks, chunk, heads):
     """Lay both compensated scalar prefix words out for each head's walkers."""
     if g.ndim == 1:
@@ -462,17 +434,6 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
                                   "local backward the skip's gradient (`mainloop_backward._local_back`); the "
                                   "delta rule's is added after it (`recurrence_chunk.chunk`)")
     return family
-
-
-def _key_weighted(k, v, a, prefix: tuple, beta, taken, call, reads) -> tuple:
-    """Under a decay a key dimension `(w, u, the keys decayed to their chunk's end)` (`mainloop._weighted`'s),
-    the weights the `reads`' where given (`recurrence.Hooks.erase` 'read', `w = X (b beta exp g)`) and the
-    decayed keys the keys' apart (the weighted launch without the delta rule's system)."""
-    if reads is None:
-        return _weighted(k, v, a, prefix, beta, taken, call)
-    w, u, _ = _weighted(reads, v, a, prefix, beta, taken, call)
-    (keys,) = _weighted(k, v, None, prefix, beta, taken, dataclasses.replace(call, delta=False))
-    return w, u, keys
 
 
 def _reads_taken(reads, k, *, delta: bool) -> None:
@@ -568,46 +529,37 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     landed = jnp.dtype(jnp.float32 if skipped and not call.gated_keys else out_dtype or dtype)
     beta = laid(beta).reshape(rows, heads).T
     q, k, v, *reads = (given.split(laid(x).reshape(rows, -1)) for x in (q, k, v, *reads))
-    # The system's rows and the weights the reads' where the call takes them, else the keys'.
-    reads, rows_of = (reads[0], reads[0]) if reads else (None, k)
-    a, w, u, keys, scores, system = None, None, v, k, None, []
+    reads = reads[0] if reads else None
+    # Every product uses the same transition. Replaying it reuses the forward's inverse and, when
+    # retained, its weights and states. Only a per-key decay needs a separate pairs launch.
+    a, w, u, keys, scores = inverse, None, v, k, None
+    solves = delta and inverse is None and kept is None
     decays = None if g.ndim == 1 else laid(g).reshape(rows, -1)
     if per_key:
-        # A decay a key dimension's prefix's limbs `[R, HV * Dk]` and its scores, and its system's inverse
-        # where the call solves it (no inverse given), merged after the walk's pairs (`_paired`).
-        solves = delta and kept is None and inverse is None
-        scores, *system, prefix = _paired(q, k, decays, beta, taken, call, scale=scale, solves=solves,
-                                          prefix=None if kept is None else kept[4], reads=reads)
+        prefix = _prefix(decays, taken, call) if kept is None or kept[4] is None else kept[4]
+        products = ("scores", "system") if solves else ("scores",)
+        own = own_pairs.intra_own(q, k, prefix, beta, taken, call, scale=scale, products=products,
+                                  reads=reads)
+        scores, *system = _intra(q, k, prefix, beta, taken, own, call, scale=scale, products=products,
+                                 reads=reads)
+        if solves:
+            a, = system
     else:
         prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads)
-    if per_key and delta and kept is not None:
-        # The forward's inverse, weights, memories and corrected values given (`kept`): its scores and gated
-        # keys alone formed again, the weighted launch without the delta rule's system.
-        (keys,) = _weighted(k, v, None, prefix, beta, taken, dataclasses.replace(call, delta=False))
-        a = inverse
-    elif per_key and delta and inverse is not None:
-        # The forward's inverse given without its states (a recomputed forward, `delta_memory`): its weights
-        # from the inverse, the system's launch and the solve not repeated.
-        a = inverse
-        w, u, keys = _key_weighted(k, v, a, prefix, beta, taken, call, reads)
-    elif per_key and delta:
-        # The walk's inverse (`_paired`'s, merged from the own blocks' after the pairs).
-        a = system[0]
-        w, u, keys = _key_weighted(k, v, a, prefix, beta, taken, call, reads)
-    elif per_key:
-        (keys,) = _weighted(k, v, None, prefix, beta, taken, call)
-    elif delta and inverse is None:
-        # The forward's residuals come in pairs: a recomputed forward has neither.
-        assert kept is None, "a kept forward keeps its inverse"
-        if _solves_apart(call):
-            (a,) = _solved(k, v, *prefix, beta, taken, call, applies=False, reads=reads)
-            w, u = _weighted(rows_of, v, a, prefix, beta, taken, call)
-        else:
-            a, w, u = _solved(k, v, *prefix, beta, taken, call, keeps=keeps, reads=reads)
-    elif delta:
-        a = inverse
-        if kept is None:
-            w, u = _weighted(rows_of, v, a, prefix, beta, taken, call)
+        if solves:
+            separate = _solves_apart(call)
+            a, *applied = _solved(k, v, *prefix, beta, taken, call, applies=not separate,
+                                  keeps=keeps or separate, reads=reads)
+            if applied:
+                w, u = applied
+    if delta and kept is None and w is None:
+        # The system erases along the reads. The memory always writes along the keys.
+        rows_of = k if reads is None else reads
+        w, u, *gated = _weighted(rows_of, v, a, prefix, beta, taken, call)
+        if gated and reads is None:
+            keys, = gated
+    if per_key and (not delta or kept is not None or reads is not None):
+        keys, = _weighted(k, v, None, prefix, beta, taken, dataclasses.replace(call, delta=False))
     h0 = h0.reshape(-1, columns)
     run = _Run(call, tiles, dtype, scale, key_width, value_width, batch, q, k, v, prefix, beta, a,
                w, keys, scores, None, None, None, taken, sequences, laid, unlaid, u=u, h0=h0,

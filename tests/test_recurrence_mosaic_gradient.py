@@ -1,10 +1,8 @@
 """The recurrence template's Mosaic GPU mainloop's gradient (`mainloop_backward.gradients`, its fast backward)
-through the chunked op's explicit route, as test_recurrence_mosaic holds its forward: check 1 of the rule's
-gradient against its reference's, both from float64, over a GPU's cases and, interpreted off one, the cases
-that cover each launch (`INTERPRETED_GRADIENT`); a gradient the fast backward does not take, refused. A file
-of its own: interpreted, the forward's and the gradient's checks together took 37 minutes in one process, past
-a CI task's deadline."""
+through the chunked op's explicit route. Check 1 holds each launch against its independent reference.
+Gradients the fast backward does not take must be refused."""
 
+import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable
@@ -20,7 +18,6 @@ from test_recurrence_chunk import ROUTES, chunk_on, cotangents, formed, on_route
 from test_recurrence_mosaic import (
     COVERED,
     DTYPES,
-    INTERPRETED_GRADIENT,
     NARROW,
     PACKED_DOCUMENTS,
     SHAPES,
@@ -78,11 +75,7 @@ def recurred(hooks: recurrence.Hooks) -> Callable:
 
 
 def interpreted_gradient(case: str, dtype: str, remat: str) -> Callable:
-    """An interpreted gradient case's test, its one declaration: the case among `INTERPRETED_GRADIENT` and
-    its check 1 (`the_mosaic_gradient_is_as_exact_as_its_reference`) run by the test it decorates, a check-1
-    site of its own (its `check1_shards` mark): a whole case exceeds a task's budget (ledger 2127), so each
-    case is a site apart, on the routes its covering gives it (`COVERED`, `routed`)."""
-    assert (case, dtype, remat) in INTERPRETED_GRADIENT, (case, dtype, remat)
+    """The routes selected for one gradient site by the forward and backward coverage table."""
     return routed(lambda: the_mosaic_gradient_is_as_exact_as_its_reference(case, DTYPES[dtype], remat),
                   COVERED[case, dtype, remat])
 
@@ -119,8 +112,7 @@ def test_an_fp32_gradient_under_a_decay_a_key_dimension_is_as_exact_as_its_refer
 @pytest.mark.check1_shards(seeds=128, per_task=12)
 @interpreted_gradient('a ragged length', 'fp32', 'kept')
 def test_a_ragged_fp32_gradient_is_as_exact_as_its_reference():
-    """`the_mosaic_gradient_is_as_exact_as_its_reference` at a ragged length in fp32, from the forward's
-    memories kept: 5.1 s a seed."""
+    """An fp32 call with padding in its last chunk, retaining the forward memories."""
 
 
 def the_mosaic_gradient_is_as_exact_as_its_reference(case, dtype, remat):
@@ -137,53 +129,48 @@ def the_mosaic_gradient_is_as_exact_as_its_reference(case, dtype, remat):
     test_recurrence_chunk holds (row 1926: no kernel falls back inside itself)."""
     hooks = case_hooks(case)
 
-    # Packed documents bounded as a layer bounds them (`PACKED_DOCUMENTS`).
-    bound = {'max_segments': PACKED_DOCUMENTS} if SHAPES[case].get('packed') else {}
-    shape = geometry(case, dtype, remat)
-
-    # Plain functions: the gate compiles both arms alike (`reference_error._arms`).
-    def compiled(fn):
-        recomputed, saved = REMATS[remat]
-
-        def traced(*arguments):
-            run = restarted(functools.partial(fn, **bound), shape)
-            if saved is not None:
-                run = jax.checkpoint(run, policy=RematPolicy(save=saved).checkpoint_policy())
-            with recomputing(recomputed):
-                return with_gradients(run)(*arguments)
-
-        return traced
-
     on = on_the_mainloop(hooks, case, dtype, passed=remat)
     if on is None:
         return
-    draws = functools.partial(drawn, dtype, **shape)
-    # Drawn on the host: a GPU tier's prepare runs no program on its device (row 7869).
-    with jax.default_device(jax.devices("cpu")[0]):
-        (sample,) = jax.device_get(draw(dtype, 0, **shape))
-    # Judged under the forms the call runs (`on_the_mainloop`'s fast ones): an fp32 call's rounding reads the
-    # product precision they set (`recurrence_chunk.fast_rounding`).
-    if not formed('fast', trained)(sample, hooks):
-        refuses_its_gradient(compiled(on), *draws(0))
-        return
+    shape = geometry(case, dtype, remat)
     recomputed, saved = REMATS[remat]
-
-    def rule(given: Chunk):
-        run = functools.partial(on, **bound)
-        if saved is not None:
-            run = jax.checkpoint(run, policy=RematPolicy(save=saved).checkpoint_policy())
-        return run(given)
+    rule = functools.partial(on, max_segments=PACKED_DOCUMENTS) if SHAPES[case].get("packed") else on
+    if saved is not None:
+        rule = jax.checkpoint(rule, policy=RematPolicy(save=saved).checkpoint_policy())
 
     def under(run):
         def traced(*arguments):
             with recomputing(recomputed):
                 return run(*arguments)
-
         return traced
 
+    with jax.default_device(jax.devices("cpu")[0]):
+        (sample,) = jax.device_get(draw(dtype, 0, **shape))
+    if not formed("fast", trained)(sample, hooks):
+        # Document starts are structure. The gradient is only of the floating operands.
+        refuses_its_gradient(under(with_gradients(restarted(rule, shape))), *drawn(dtype, 0, **shape))
+        return
     the_template_is_as_exact_as_fla(rule, recorded_site(case, dtype, remat),
                                     label=f'the mosaic gradient, {case} in {jnp.dtype(dtype).name}',
                                     under=under)
+
+
+_TRAINED = ('query', 'key', 'value', 'log_decay', 'beta', 'state')
+
+
+def _training_launches(common, target=None):
+    """Run one forward and reverse at explicit tiles. Return gradients in the operands' original dtypes."""
+    def trained(given, cotangent):
+        operands = tuple(getattr(given, name) for name in _TRAINED)
+        with contextlib.nullcontext() if target is None else generation.assumed(target, interpreted=True):
+            out, final, (inverse, kept) = chunk_forward.kept_forward(*operands, **common)
+            grads, _ = mainloop_backward.kept_backward(*operands, *cotangent, inverse=inverse, kept=kept,
+                                                       **common)
+        return (out, final), dataclasses.replace(given, **{
+            name: grad.astype(operand.dtype)
+            for name, grad, operand in zip(_TRAINED, grads[:len(operands)], operands, strict=True)})
+
+    return jax.jit(trained)
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
@@ -193,10 +180,8 @@ def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
     """The template's forward and fast backward (`chunk_forward.kept_forward`,
     `mainloop_backward.kept_backward`) at 128 tokens a chunk (`Tiles.chunk`), interpreted on wgmma's and
     mma.sync's bundles, on par from float64
-    with the same launches at 64 (check 1, the truth the recurrence a token at a time in float64): the output,
-    final memory and every operand's gradient in bf16 (row 4770). No rule derives 128 at the scoreboard's
-    geometries, whose launches at 128 pass a GPU's resources (`template.chunk_of`'s step down), so the
-    launches are called as the rule calls them."""
+    with the same launches at 64 (check 1, the truth the recurrence a token at a time in float64).
+    Both arms train in bf16 at the stated chunk, regardless of which one the planner chooses."""
     hooks, dtype = case_hooks(case), jnp.bfloat16
     bundle = bundles.of({'wgmma': 'sm90', 'mma.sync': 'sm80'}[family], jnp.bfloat16)
     (sample, _) = drawn(dtype, 0, **geometry(case))
@@ -206,18 +191,7 @@ def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
     def at(chunk):
         common = {'tiles': dataclasses.replace(tiles, chunk=chunk), 'family': bundle, 'interpret': True,
                   'delta': hooks.delta, 'rounded': True}
-
-        def trained(given, cotangent):
-            operands = (given.query, given.key, given.value, given.log_decay, given.beta, given.state)
-            out, final, (inverse, kept) = chunk_forward.kept_forward(*operands, **common)
-            grads, _ = mainloop_backward.kept_backward(*operands, *cotangent, inverse=inverse, kept=kept,
-                                                       **common)
-            # Its gradients of the operands, the skip's last beside them none.
-            names = ('query', 'key', 'value', 'log_decay', 'beta', 'state')
-            return (out, final), dataclasses.replace(given, **{
-                name: grad.astype(operand.dtype)
-                for name, grad, operand in zip(names, grads[:len(names)], operands, strict=True)})
-        return jax.jit(trained)
+        return _training_launches(common)
 
     assert_as_exact(at(128), at(64), functools.partial(drawn, dtype, **geometry(case)),
                     f'128-token chunks training on {family}, {case}', seeds=8,
@@ -233,7 +207,7 @@ def walked_launches(given: Chunk, target, common: dict) -> dict[str, mainloop.La
     operands at its `common` forms, planned (`template.planned`) at `target`'s facts (a generation's, or a
     target's own), by name."""
     facts = target if isinstance(target, targets.GpuTarget) else generation.gpu_target(target)
-    operands = (given.query, given.key, given.value, given.log_decay, given.beta, given.state)
+    operands = tuple(getattr(given, name) for name in _TRAINED)
     shapes = [None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype) for x in operands]
     forms = {name: value for name, value in common.items() if name != 'interpret'}
     launches = template.planned(*shapes, target=facts, backward=True, **forms)
@@ -267,20 +241,8 @@ def a_walked_value_row_trains_as_whole_rows_do(bundled: str, walked, whole) -> N
         values = 'recurrence_key_values_back'
         assert walking[values].programs < taking[values].programs, (walking[values], taking[values])
 
-    def at(target):
-        def trained(given, cotangent):
-            operands = (given.query, given.key, given.value, given.log_decay, given.beta, given.state)
-            with generation.assumed(target, interpreted=True):
-                out, final, (inverse, kept) = chunk_forward.kept_forward(*operands, **common)
-                grads, _ = mainloop_backward.kept_backward(*operands, *cotangent, inverse=inverse, kept=kept,
-                                                           **common)
-            names = ('query', 'key', 'value', 'log_decay', 'beta', 'state')
-            return (out, final), dataclasses.replace(given, **{
-                name: grad.astype(operand.dtype)
-                for name, grad, operand in zip(names, grads[:len(names)], operands, strict=True)})
-        return jax.jit(trained)
-
-    assert_as_exact(at(walked), at(whole), functools.partial(drawn, dtype, **shape),
+    assert_as_exact(_training_launches(common, walked), _training_launches(common, whole),
+                    functools.partial(drawn, dtype, **shape),
                     f'a value row walked on {bundled}, {case}', seeds=8,
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
 
@@ -454,12 +416,8 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     rule's decay a head and Mamba2's rated scan (row 9700), each, where the template takes it, trains on the
     recurrence template's fast backward, output, final memory and every operand's gradient on par with the
     recurrence a token at a time from float64 (check 1, its oracle: no release rounds these forms), the turned
-    form's two ranks a token, which no decode step takes, with the portable math's, as its bf16 cell is
-    (test_recurrence_mosaic's turned call, row 7971); one it takes none of (the gated delta rule's at its
-    draws' widths, no config whose launches the device holds) refused, its forced training call as check 1
-    would run it. The rated scan's packed rate gradient, a head's sum over every token, was inconclusive at 40
-    seeds: 128, 12 a task (32 a task exceeded its budget, row 14410). The turned form's packed eight seeds
-    two tasks: whole, they exceed a task's budget (row 10885)."""
+    form's two ranks a token with the portable math. Check the forced training call's refusal where
+    the device cannot hold it. The packed rate gradient sums every token and needs the larger sample."""
     from map_judge import marked_seeds
     from test_recurrence_chunk import assert_packed_on_par, marked
     from test_recurrence_mosaic import LENGTH, REFUSED, TURNED, hooked_draw, taken

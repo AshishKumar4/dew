@@ -257,9 +257,15 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     """`declaration`'s monoid forms along its walked axis (the module's account), saturated beside the
     engine's sets `accurate` admits under `saturation`'s limits, each tile shape's rewrite in the kernel
     report (`records.rewrites`); refused (`Refused`) where a form keeps a reading no rule rewrites."""
+    return _binding(declaration, accurate=accurate, saturation=saturation)[0]
+
+
+def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation
+             ) -> tuple[Derived, Callable[[Mapping], derivation._Forms]]:
+    """The executable walk and its forms by shape. The law proofs read the same forms the walk runs."""
     names = tuple(declaration.operands)
-    walked_axes = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
-                   if declaration.walked in axes}
+    walked_axes = declaration.walked_axes
+    traces: collections.OrderedDict = collections.OrderedDict()
     declared = _numerics(declaration)
     held: collections.OrderedDict = collections.OrderedDict()
     classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
@@ -267,7 +273,7 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     def derived_at(keyed: tuple, context: tuple) -> derivation._Forms:
         shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
         made = derivation._derived(declaration, names, walked_axes, shapes, accurate, saturation,
-                                   context=context, target=setting.target(), classes=classes)
+                                   context=context, target=setting.target(), classes=classes, traces=traces)
         records.record_rewrite(made.report)
         return made
 
@@ -277,7 +283,7 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
         # held through `_cache.holding`, the latest `derive.FORMS_HELD`.
         keyed = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
         context = setting.context()
-        return _cache.holding(held, (context, rules.admitted_names(accurate), keyed),
+        return _cache.holding(held, (context, rules.admitted_key(accurate), keyed),
                               lambda: derived_at(keyed, context), derivation.FORMS_HELD)
 
     def shaped(values):
@@ -370,7 +376,7 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
 
     return Derived(init, step, merge, finish, mapped,
                    {"rounding": "reorders", "walked": declaration.walked, "exponent": declaration.exponent,
-                    "rules": ("walking", "decoupled")}, slots=slots)
+                    "rules": ("walking", "decoupled")}, slots=slots), forms
 
 
 def forms_value(region_: terms.Region, forms: Sequence[Term], values: Sequence) -> list[jax.Array]:

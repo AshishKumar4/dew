@@ -5,7 +5,7 @@ for its accumulator, row 1376), and the widths its cotangents arrive in (a joine
 import jax
 import jax.numpy as jnp
 
-from dew.nn.float_bits import dtype_lossless_in
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.programs import called, computed
 
 

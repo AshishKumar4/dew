@@ -250,41 +250,41 @@ def translate_unet_weights(tensors: Mapping[str, Stored], model: UNet2DCondition
     """
     from dew.interop.streaming import SourceLeaf
     parameters: LazyTree = {}
+    layouts = []
     owners: dict[tuple[str, ...], str] = {}
     for name, tensor in tensors.items():
         stored = held_stored(tensor)
-        path, transpose, heads = _unet_leaf(name, stored.shape, model)
+        layout, order, heads = _unet_leaf(name, stored.shape, model)
+        layouts.append(layout)
+        path = layout.paths[0][1:]
         source_alias(tensors, owners, path, name)
+        if owners[path] != name:
+            continue
         dtype = checkpoint_dtype(stored.dtype, param_dtype)
-        kernel = transpose is not None
-        if lazy and not (kernel and stored.ndim == 4) and valued(stored):
-            value = SourceLeaf((stored,), dtype, transposed=kernel)
+        if lazy and (order is None or stored.ndim == 2) and valued(stored):
+            value = SourceLeaf((stored,), dtype, transposed=order is not None)
         else:
-            value = stored.astype(dtype, copy=False)
-            if kernel:
-                value = value.transpose(2, 3, 1, 0) if value.ndim == 4 else value.T
-        if heads is not None:
-            value = value.reshape(heads)
-        if owners[path] == name:
-            insert(parameters, path, value, name)
-    shapes = {name: held_stored(tensor).shape for name, tensor in tensors.items()}
-    return parameters, unet_layouts(shapes, model)
+            value = weights.copied(stored, dtype, order)
+        insert(parameters, path, value if heads is None else value.reshape(heads), name)
+    return parameters, tuple(layouts)
 
 
 def _unet_leaf(name: str, shape: tuple[int, ...], model: UNet2DCondition
-               ) -> tuple[tuple[str, ...], tuple[int, ...] | None, tuple[int, ...] | None]:
-    """A UNet tensor's leaf (`_unet_path`), the transpose writing it back as stored (None where it is
-    stored as it is), and the per-head shape an attention kernel's `[in, out]` splits into (else None)."""
+               ) -> tuple[WeightLayout, tuple[int, ...] | None, tuple[int, ...] | None]:
+    """The export layout, read order and optional per-head shape of an attention kernel."""
+    from dew.interop.streaming import WeightLayout
+
     path = _unet_path(name, len(shape))
-    if path[-1] != "kernel":
-        return path, None, None
-    if "Attention1" not in path and "Attention2" not in path:
-        return path, (3, 2, 0, 1) if len(shape) == 4 else (1, 0), None
-    stage = _unet_stage(model, path)
-    width = stage.features // stage.heads
-    if path[-2] in ("to_q", "to_k", "to_v"):
-        return path, (1, 2, 0), (shape[1], stage.heads, width)
-    return path, (2, 0, 1), (stage.heads, width, stage.features)
+    order, inverse = weights.orders(path, len(shape))
+    heads = None
+    if inverse is not None and ("Attention1" in path or "Attention2" in path):
+        stage = _unet_stage(model, path)
+        width = stage.features // stage.heads
+        if path[-2] in ("to_q", "to_k", "to_v"):
+            inverse, heads = (1, 2, 0), (shape[1], stage.heads, width)
+        else:
+            inverse, heads = (2, 0, 1), (stage.heads, width, stage.features)
+    return WeightLayout("unet/" + name, (("params", *path),), shape, inverse), order, heads
 
 
 def _unet_stage(model: UNet2DCondition, path: tuple[str, ...]) -> UNetStage:
@@ -301,13 +301,7 @@ def unet_layouts(shapes: Mapping[str, tuple[int, ...]], model: UNet2DCondition) 
     """The layouts `translate_unet_weights` returns, from the stored tensors' shapes
     alone: a convolution's kernel transposed back from `[h, w, in, out]`, a
     linear's from `[in, out]`, and an attention kernel from its per-head axes."""
-    from dew.interop.streaming import WeightLayout
-
-    layouts = []
-    for name, shape in shapes.items():
-        path, transpose, _ = _unet_leaf(name, tuple(shape), model)
-        layouts.append(WeightLayout("unet/" + name, (("params", *path),), tuple(shape), transpose))
-    return tuple(layouts)
+    return tuple(_unet_leaf(name, tuple(shape), model)[0] for name, shape in shapes.items())
 
 
 
