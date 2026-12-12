@@ -540,7 +540,7 @@ def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
         return eqn.replace(params=params, source_info=source.replace(
             name_stack=dataclasses.replace(source.name_stack, stack=scopes)))
 
-    return _rewritten(jaxpr, kernel)
+    return rewrite_calls(jaxpr, kernel)
 
 
 @contextlib.contextmanager
@@ -714,10 +714,10 @@ def recalled(jaxpr: "jax_core.Jaxpr", caller: str | None, launched: str | None) 
         return eqn.replace(ctx=core.JaxprEqnContext._create(tuple(sorted(carried.items())) or None,
                                                             eqn.ctx.configs))
 
-    return _rewritten(jaxpr, call)
+    return rewrite_calls(jaxpr, call)
 
 
-def _rewritten(jaxpr: "jax_core.Jaxpr", rewrite: Callable) -> "jax_core.Jaxpr":
+def rewrite_calls(jaxpr: "jax_core.Jaxpr", rewrite: Callable) -> "jax_core.Jaxpr":
     """`jaxpr`, each equation `rewrite` answers (its rewrite) replaced by that answer, and every program a
     call or loop runs rewritten alike (`programs.with_bodies`), a kernel's body (`programs.opaque`) none;
     each program and call rebuilt only where an equation within it is, so the rest stay the trace's own."""

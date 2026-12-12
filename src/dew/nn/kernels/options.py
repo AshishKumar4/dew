@@ -754,6 +754,22 @@ class _Accepted(NamedTuple):
     outputs: object
 
 
+def _visible_outputs(lowered: jax.stages.Lowered):
+    """Return the public results' formats. JAX discharges reference writes as extra output
+    buffers (`pxla.MutationData.out_mut`) absent from the user's tree. Ask JAX for their flat
+    formats and rebuild the tree from the ordinary outputs only."""
+    mutation = lowered._lowering.compile_args.get("mut")
+    if mutation is None:
+        return lowered.out_info
+    if not lowered.out_tree.num_leaves:
+        return lowered.out_tree.unflatten([])
+    slots = mutation.out_mut
+    tree = jax.tree.structure(list(range(len(slots))))
+    flat = jax.stages.Lowered(lowered._lowering, lowered.args_info, tree)
+    return lowered.out_tree.unflatten([leaf for leaf, index in zip(flat.out_info, slots, strict=True)
+                                       if index is None])
+
+
 def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, relowered: Relowered,
               refused: tuple, reads: Facts) -> _Accepted:
     """The jit, refusals and facts read of the lowering a compile kept (`kept_from`'s, else `lowered`): a
@@ -762,8 +778,8 @@ def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, 
     accepted = kept_from[-1] if kept_from else lowered
     for fresh, relowering, under, read in relowered:
         if relowering is accepted:
-            return _Accepted(fresh, under, read, accepted.out_info)
-    return _Accepted(None, refused, reads, lowered.out_info)
+            return _Accepted(fresh, under, read, _visible_outputs(accepted))
+    return _Accepted(None, refused, reads, _visible_outputs(lowered))
 
 
 _PASSING: contextvars.ContextVar[bool] = contextvars.ContextVar("outer_program_passing", default=False)
@@ -1015,7 +1031,7 @@ class OuterProgram:
                            for leaf in jax.tree.leaves((args, kwargs)))
             lowered = traced.lower(lowering_platforms=platforms if abstract else None)
             lowerings.append((self.called, lowered))
-            return _outputs(lowered.out_info, _weak_types(traced))
+            return _outputs(_visible_outputs(lowered), _weak_types(traced))
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         refusals = report.refusal_snapshot()
         if (collected := _COLLECTED.get()) is not None:
@@ -1221,7 +1237,7 @@ class OuterProgram:
         if (lowering := together.get((id(self), key))) is not None:
             if _holds(lowering.reads, key[1]):
                 _facts.replay(lowering.reads)
-                return lowering.lowered.out_info
+                return _visible_outputs(lowering.lowered)
             # A fact its lowering's trace read answers otherwise now: the call lowered afresh, the lowering
             # the block compiles under its reservation.
             traced, refused, reads = self._snapshot_trace(args, kwargs)
@@ -1229,7 +1245,7 @@ class OuterProgram:
             together[id(self), key] = dataclasses.replace(
                 lowering, lowered=lowered, args=args, kwargs=kwargs, refused=refused, reads=reads,
                 relowered=[], kept_from=[])
-            return lowered.out_info
+            return _visible_outputs(lowered)
         pending, owner = self._reserved(key)
         if not owner:
             # Another's compile, done or not: its shapes as the call traces, none waited for; a done one's
@@ -1242,16 +1258,17 @@ class OuterProgram:
         try:
             traced, refused, reads = self._snapshot_trace(args, kwargs)
             lowered = traced.lower()
+            outputs = _visible_outputs(lowered)
         except BaseException as failure:
             self._released(key, pending, failure)
             raise
         # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
         if (ahead := taken(lowered, self.options)) is not None:
-            accepted = _Accepted(None, refused, reads, lowered.out_info)
+            accepted = _Accepted(None, refused, reads, outputs)
             self._settle(key, pending, ahead(), accepted, args, kwargs)
         else:
             together[id(self), key] = _Lowering(self, key, pending, lowered, args, kwargs, refused, reads)
-        return lowered.out_info
+        return outputs
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
                 executable: jax.stages.Compiled, settled: _Accepted,
