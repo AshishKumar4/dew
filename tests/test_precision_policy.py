@@ -875,7 +875,7 @@ from dew import jit
 from dew.diffusion import EpsilonPredictionTransform, MinSNR, Process
 from dew.diffusion.schedules import DiscreteNoiseScheduler
 from dew.nn.division import divided_exactly
-from dew.nn.kernels import formats, generation
+from dew.nn.kernels import formats, generation, options
 from dew.nn.kernels.templates import compiling
 from dew.nn.numerics import NVFP4
 from dew.sampling.guidance import _clipped, _projected_components
@@ -915,6 +915,8 @@ with compiling_for("sm90", mesh), generation.run_precision(NVFP4):
     program = jit(quantize)
     assert not compiling.exactly_divided(program.lower(inputs))
     program.compiled(inputs)
+    ftz = options.owned_program(quantize, step={"xla_gpu_ftz": True})
+    assert not compiling.exactly_divided(ftz._targeted_trace(inputs).lower())
 sites = {apg_projection: (image, image), apg_clip: (image,), min_snr_weight: (steps,),
          schedule_snr: (steps,), divided_gradient: (rows, rows), quantize: None}
 dumped = pathlib.Path(sys.argv[1])
