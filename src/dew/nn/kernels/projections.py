@@ -182,9 +182,9 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
                                                                         ("weight_scale", weight_scale))
               if scale is not None}
     if group_sizes is None and groups == 1:
-        # A dense projection's rows its one group's, laid in whole blocks as `recipe_chain` lays them: the
-        # product at its own rows, its padding dropped.
-        laid = jnp.pad(rows, ((0, -count % edge), (0, 0)))
+        # A dense projection's rows its one group's, laid in whole blocks as `recipe_chain` lays them, one
+        # block at least (an empty call's): the product at its own rows, its padding dropped.
+        laid = jnp.pad(rows, ((0, -count % edge if count else edge), (0, 0)))
         product = taken.projection(laid, matrix, jnp.asarray([laid.shape[0] // edge], jnp.int32),
                                    out_dtype=summed_dtype, **scaled)[:count]
         return (product if bias is None else product + bias[0].astype(jnp.float32)).astype(out_dtype)
