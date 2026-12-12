@@ -1378,9 +1378,8 @@ class RunConfig:
 
         prepare_process(None, self.trainer.multi_host, self.diagnostics.xla_flags,
                         self.trainer.compilation_cache_dir)
-        # The build needs the source layout and dtypes, never the trained values. Scope this to
-        # preparation so neither a saved config nor a following training call inherits it.
-        token = SOURCE_SHAPES.set(True)
+        # An ahead build uses abstract state. A target check still places a real step.
+        token = SOURCE_SHAPES.set(isinstance(target, AheadTarget))
         try:
             prepared = self.prepare()
         finally:
