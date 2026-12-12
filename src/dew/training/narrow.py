@@ -43,7 +43,7 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 from jax.extend import core
 
-from dew.batch import FROZEN, Variables, merge, select, unboxed, under_roots
+from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.derivatives import formed_outputs
 from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import branches, called, own_derivative, scan_body
