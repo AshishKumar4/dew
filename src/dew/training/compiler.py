@@ -1196,7 +1196,7 @@ class StepCompiler[L, E]:
         probes = refusal.probes
 
         def rungs(split: int | None = None) -> set[str]:
-            return {json.dumps(probe.rung, sort_keys=True) for probe in probes
+            return {probe.rung_key for probe in probes
                     if split is None or probe.split == split}
 
         def report() -> tuple[bool, list[bool], int | None]:

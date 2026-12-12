@@ -34,7 +34,7 @@ from dew.averaging import ema_update
 from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_path, merge, under_roots
 from dew.data.dataset import rows_of
 from dew.gauss_newton import solves_equations
-from dew.held_updates import holds_back, input_taken, refuse_untold, update_applied
+from dew.held_updates import holds_back, refuse_untold, update_applied, update_status
 from dew.newton_schulz import spread_on
 from dew.nn import in_backward
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, rolled, rolled_waiting
@@ -481,18 +481,8 @@ def pooled_by_mean(stats_shape) -> bool:
 
 def consumed_where_made(optimizer: optax.GradientTransformation, state: TrainState, window: int, *,
                         shared: bool, progressed: bool) -> bool:
-    """Whether the step reads each gradient where it is made into the buffers its state donates, so it
-    holds none beside another: with the state it commits
-    (`COMMIT_FIELDS`) in device memory, a window of several microbatches that pools them by mean (`shared`,
-    `pooled_by_mean`) sums each into its accumulator's gradient leaf in device memory, where one that
-    replays them keeps their gradients for the replay; and a window of one updates each by `optimizer`,
-    where its update reads each gradient into its own leaf's results alone (`leaf_local`, `progressed` the
-    run handing it its progress). A dynamically scaled loss commits only once every gradient is known
-    finite, a committed state fetched from the host is fetched behind one barrier over every gradient
-    (`Transaction.finish_attempt`'s commit), and an update that reads them together (clipping by the
-    global norm) holds them all until it has read the last. A head that takes its gradient in the backward
-    a tile at a time (`head_tile`, unfused) has XLA run every layer's weight gradient after the whole
-    backward (row 3653), each gradient then read where it is made as any head's."""
+    """A device-local mean can consume each gradient when it is formed. A single update must
+    also act leaf by leaf. Dynamic scaling, replay and host state keep gradients until commit."""
     if state.scale is not None or not in_device([getattr(state, field) for field in COMMIT_FIELDS]):
         return False
     if window > 1:
@@ -503,9 +493,7 @@ def consumed_where_made(optimizer: optax.GradientTransformation, state: TrainSta
 
 
 def _placeholder(node) -> bool:
-    """Whether `node` is the place an optimizer's per-parameter tree holds for a parameter it keeps no value
-    of: a partitioned optimizer's group's for one another group steps (`optax.multi_transform`'s masks), or
-    an 8-bit moment's scales' for a parameter it keeps unquantized (None, `dew._moments.int8_moments`)."""
+    """A masked parameter or an absent scale for an unquantized moment."""
     return node is None or isinstance(node, optax.MaskedNode)
 
 
@@ -516,59 +504,58 @@ def _laid_as(params) -> Callable[[optax.OptState], bool]:
     return lambda node: jax.tree.structure(node, is_leaf=_placeholder) == shape
 
 
-def _copy_of(params) -> Callable[[optax.OptState], bool]:
-    """Whether a node of an optimizer's state is a copy of `params`' tree (Adam's moments): laid out as it
-    (`_laid_as`), at each parameter a float leaf of its shape or a placeholder, one at least a value."""
-    laid, shapes = _laid_as(params), [np.shape(leaf) for leaf in jax.tree.leaves(params)]
+def _copies(opt_state, params):
+    """Flatten the optimizer once, treating a complete moment tree as a leaf. A matching
+    tree contains at least one float array, with the parameter's shape wherever unmasked."""
+    parameters, layout = jax.tree.flatten(params)
+    matched = set()
 
-    def copy(node) -> bool:
-        if not laid(node):
+    def selected(node):
+        if jax.tree.structure(node, is_leaf=_placeholder) != layout:
             return False
-        held = jax.tree.leaves(node, is_leaf=_placeholder)
-        valued = [(leaf, want) for leaf, want in zip(held, shapes, strict=True) if not _placeholder(leaf)]
-        return bool(valued) and all(np.shape(leaf) == want and jnp.issubdtype(leaf.dtype, jnp.floating)
-                                    for leaf, want in valued)
-    return copy
+        values = jax.tree.leaves(node, is_leaf=_placeholder)
+        stored = False
+        for leaf, param in zip(values, parameters, strict=True):
+            if not _placeholder(leaf):
+                if np.shape(leaf) != np.shape(param) or not jnp.issubdtype(leaf.dtype, jnp.floating):
+                    return False
+                stored = True
+        if stored:
+            matched.add(id(node))
+        return stored
 
-
-def _placeholders_of(params) -> Callable[[optax.OptState], bool]:
-    """Whether a node of an optimizer's state is laid out as `params`' tree (`_laid_as`), holding no value."""
-    laid = _laid_as(params)
-    return lambda node: laid(node) and not jax.tree.leaves(node)
-
-
-def _param_copies(opt_state, params) -> list[Variables]:
-    """The copies of `params`' tree an optimizer's state holds (Adam's moments), in the state's order."""
-    copy = _copy_of(params)
-    return [node for node in jax.tree.leaves(opt_state, is_leaf=copy) if copy(node)]
+    nodes, structure = jax.tree.flatten(opt_state, is_leaf=selected)
+    positions = [i for i, node in enumerate(nodes) if id(node) in matched]
+    return nodes, structure, positions
 
 
 def _with_copies(opt_state, params, replaced: Callable[[int, Variables], Variables]):
-    """`opt_state` with its `k`th copy of `params`' tree (`_param_copies`) `replaced(k, copy)`."""
-    copy = _copy_of(params)
-    counted = iter(range(len(_param_copies(opt_state, params))))
-
-    def each(node):
-        return replaced(next(counted), node) if copy(node) else node
-    return jax.tree.map(each, opt_state, is_leaf=copy)
+    """Replace the optimizer's complete copies in parameter order."""
+    nodes, structure, positions = _copies(opt_state, params)
+    for number, index in enumerate(positions):
+        nodes[index] = replaced(number, nodes[index])
+    return structure.unflatten(nodes)
 
 
 def _placeholders_at(opt_state, params, path: tuple[str, ...]):
-    """`opt_state` with each of its trees laid out as `params` that holds no value (`_placeholders_of`) cut to
-    its subtree at `path`, as a layer's update reads them."""
-    empty = _placeholders_of(params)
+    """Restrict masked parameter trees to the current layer without dropping their placeholders."""
+    matches = _laid_as(params)
+
+    def empty(node):
+        return matches(node) and not jax.tree.leaves(node)
+
     return jax.tree.map(lambda node: _nested(path, _at(node, path)) if empty(node) else node, opt_state,
                         is_leaf=empty)
 
 
-def _held_in_copies(opt_state, params) -> bool:
-    """Whether every leaf of `opt_state` a parameter owns lies in one of its copies of `params`' tree
-    (`_param_copies`), the rest scalars (a count): a factored optimizer's state holds its parameters' rows
-    and columns (Adafactor's), and an 8-bit one's its moments' codes and their blocks' scales
-    (`dew._moments.int8_moments`), none of which a layer's slice reads as the layer's own, nor a backward
-    writes as a float cotangent."""
-    rest = _with_copies(opt_state, params, lambda index, copy: {})
-    return all(np.ndim(leaf) == 0 for leaf in jax.tree.leaves(rest))
+def _param_copies(opt_state, params):
+    """Return moment trees when the only remaining state is scalar. Row-factored state,
+    quantized codes and block scales cannot be written as a layer's floating cotangents."""
+    nodes, _, positions = _copies(opt_state, params)
+    copied = set(positions)
+    if any(np.ndim(leaf) for index, leaf in enumerate(nodes) if index not in copied):
+        return None
+    return [nodes[index] for index in positions]
 
 
 def _nested(path: tuple[str, ...], subtree) -> Variables:
@@ -1488,7 +1475,7 @@ class Transaction:
             # The update moves the weights, and each post-step effect of this update (QK-Clip's
             # rescale, a bounded group's clamp) acts on them (`stepped`): on a gated step's only where it is
             # taken, as the effect's count steps with the zero gradient's step of a rejected one.
-            order = post_step_order(self.optimizer, stored)
+            order = post_step_order(self.optimizer, stored, current.opt_state)
             moved = stepped(stored, update, current.opt_state, opt_state, order)
             if gated and order:
                 moved = _chosen(native_finite, moved, stored)
@@ -1499,7 +1486,8 @@ class Transaction:
                 moved = applied.onto(dataclasses.replace(current, variables=params, opt_state=opt_state))
                 params, opt_state = moved.variables, moved.opt_state
             params = {**params, "params": self.objective.projected(params["params"], updated=True)}
-            done = update_applied(current.opt_state, opt_state) & (native_finite | (not gated))
+            applied_now, took_input = update_status(current.opt_state, opt_state)
+            done = applied_now & (native_finite | (not gated))
             if self.aux_shape.effects is not None:
                 written = write_back(params, self.objective.apply_effects(
                     params, self.effects_tree.unflatten(effects)))
@@ -1516,7 +1504,7 @@ class Transaction:
                 # that applies one rolls the largest of them and its own.
                 if NVFP4_PENDING in params:
                     histories, waiting = rolled_waiting(params[NVFP4_HISTORY], params[NVFP4_PENDING], amax,
-                                                        done, input_taken(current.opt_state, opt_state))
+                                                        done, took_input)
                     params = {**params, NVFP4_HISTORY: histories, NVFP4_PENDING: waiting}
                 else:
                     params = {**params, NVFP4_HISTORY: _chosen(done, rolled(params[NVFP4_HISTORY], amax),
@@ -1826,16 +1814,15 @@ class Transaction:
             advanced = dataclasses.replace(advanced, scale=_advance_scale(scale, finite))
         # An update the optimizer holds back commits nothing yet: its tokens wait in the state
         # (`TrainState.deferred`) for the update that applies them (`update_applied`).
-        # An input the optimizer skipped trains no update, so its tokens wait for none (`input_taken`).
+        # An input the optimizer skipped trains no update, so its tokens wait for none (`update_status`).
         # A gated step (no loss scale, skipped where not finite) committed nothing: no update, no tokens
         # (`commit`); one taken as formed committed its update whatever it held.
-        done = update_applied(state.opt_state, advanced.opt_state) & (finite | (scale is not None)
-                                                                      | taken_as_formed)
+        applied, taken = update_status(state.opt_state, advanced.opt_state)
+        trained = finite | (scale is not None) | taken_as_formed
+        done = applied & trained
         counted = due & accepted & done
         if state.deferred is not None:
-            taken = input_taken(state.opt_state, advanced.opt_state)
             held = TokenCount.add(state.deferred, jnp.where(taken, held, 0).astype(jnp.uint32))
-            trained = finite | (scale is not None) | taken_as_formed
             waiting = jnp.where(due & accepted & trained & ~done, held, jnp.where(counted, 0, state.deferred))
             advanced = dataclasses.replace(advanced, deferred=waiting.astype(jnp.uint32))
         if self.split == 1:
@@ -1907,7 +1894,7 @@ class Transaction:
         (`_planned_accumulation`); for a window of one read whole, where the step reads each gradient where
         it is made into the update (`consumed_where_made`), with no post-step effect, sampled summary,
         QK-Clip, held update or adapter (a frozen base), and its optimizer holds what each parameter owns in
-        copies of their tree (`_held_in_copies`); None elsewhere. A run the model cannot update so (a routed
+        copies of their tree (`_param_copies`); None elsewhere. A run the model cannot update so (a routed
         or adapted one) runs as before.
 
         The backward writes where the step commits (`dew.nn.in_backward.gated`, its loss's `active`): a
@@ -1931,12 +1918,11 @@ class Transaction:
         # stacked run traced a whole update it then discarded).
         params = state.variables["params"]
         runs = _stage_runs(params)
-        if not runs or not _held_in_copies(state.opt_state, params):
+        if not runs or (copies := _param_copies(state.opt_state, params)) is None:
             return None
         if not consumed_where_made(self.optimizer, state, 1, shared=self.shared,
                                    progressed=self.bound is not None):
             return None
-        copies = _param_copies(state.opt_state, params)
         names = tuple(f"{in_backward.MOMENTS}_{index}" for index in range(len(copies)))
         progress = None if self.bound is None else self.progress(state)
 
@@ -1958,13 +1944,13 @@ class Transaction:
             descent = layer(jax.tree.map(_descending, gradient, weights))
 
             moved, after = optimizer_update(self.optimizer, descent, before, held, progress=progress)
-            stepped_held = stepped(held, moved, before, after, post_step_order(self.optimizer, held))
+            stepped_held = stepped(held, moved, before, after, post_step_order(self.optimizer, held, before))
             # Each copy's new value where the update leaves it in the state it read, which the update keeps
             # laid out as it was: a group with no parameter in this run holds placeholders alone there.
             laid = _laid_as(held)
-            slots = [slot for copy in copies
-                     for slot, node in enumerate(jax.tree.leaves(before, is_leaf=laid)) if node is copy]
-            stepped_copies = [jax.tree.leaves(after, is_leaf=laid)[slot] for slot in slots]
+            slots = {id(node): slot for slot, node in enumerate(jax.tree.leaves(before, is_leaf=laid))}
+            written = jax.tree.leaves(after, is_leaf=laid)
+            stepped_copies = [written[slots[id(copy)]] for copy in copies]
             return unlayer(stepped_held), {name: unlayer(copy) for name, copy in zip(names, stepped_copies,
                                                                                    strict=True)}
 

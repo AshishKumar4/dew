@@ -50,7 +50,7 @@ from dew._schedule_pieces import (
     ramp,
 )
 from dew.gauss_newton import gauss_newton, solved_directions
-from dew.held_updates import holds_state, input_taken, refuse_untold, update_applied
+from dew.held_updates import holds_state, refuse_untold, update_applied, update_status
 from dew.laprop import laprop
 from dew.mesh import LogicalAxes
 from dew.newton_schulz import (
@@ -734,16 +734,8 @@ def scale_by_qk_clip(tau: float = 100.0) -> optax.GradientTransformationExtraArg
 
 
 def pooled_update(update: Callable[[optax.OptState], tuple], opt_state, params, qk_stats) -> tuple:
-    """`update(opt_state)`, a call of an optimizer that may hold its update back over several calls, with
-    this call's attention logit maxima (`qk_stats`, over `params`) pooled in every QK-Clip state it holds,
-    however the optimizer composes the clip: before it, each leaf the state holds (a clip a partition
-    masks holds its group's alone) pools the largest of its maxima and this call's (`_leaf_maxima`), which
-    the clip's update takes with its own; after it, the pool is emptied where the call applied an update
-    (`held_updates.update_applied`), and is as it was before the call where the wrapper skipped its input
-    (`held_updates.input_taken`: a microstep `optax.MultiSteps` rejects trains nothing, so its logits clip
-    nothing). The one thing a step's commit calls for the clip: the update that applies is clipped by the
-    maxima of every microstep it trained on, whether the wrapper runs the clip at the window's last call
-    alone (`optax.MultiSteps`) or every call (`optax.apply_every`)."""
+    """Pool QK maxima across held inputs. Skip restores the old maxima and commit clears them.
+    Keep a separate pool for each optimizer group owning a QK clip."""
     def is_clip(node) -> bool:
         return isinstance(node, QKClipState)
 
@@ -758,7 +750,7 @@ def pooled_update(update: Callable[[optax.OptState], tuple], opt_state, params, 
         return state._replace(pooled=maxima)
 
     updates, after = update(jax.tree.map(fold, opt_state, is_leaf=is_clip))
-    applied, taken = update_applied(opt_state, after), input_taken(opt_state, after)
+    applied, taken = update_status(opt_state, after)
 
     def settled(before, state):
         if not is_clip(state):
@@ -802,11 +794,15 @@ POST_STEP = (QKClipState, BoundsState)
 """The optimizer states whose effect acts on the weights an update moved (`stepped`)."""
 
 
-def post_step_order(optimizer: optax.GradientTransformation, params) -> tuple[tuple, ...]:
+def post_step_order(optimizer: optax.GradientTransformation, params, state=None) -> tuple[tuple, ...]:
     """The paths of `optimizer`'s post-step effects' states (`POST_STEP`) in its state over `params` (arrays
     or shapes), in the order its chain declares them: read from the state its init builds, as it builds it,
     before any flattening (a step's argument, `optax.MultiSteps`' `lax.cond`) sorts a named chain's names.
     The order `stepped` acts in."""
+    # A normal step already has an initialized state. Do not trace init over every layer again
+    # to discover an empty order. A named chain with effects still needs its original order.
+    if state is not None and not holds_state(state, POST_STEP):
+        return ()
     order: list[tuple] = []
 
     def init(held) -> None:
@@ -827,36 +823,33 @@ def stepped(params, updates, before, after, order: Sequence[tuple]):
     a wrapper zeroes while its transforms run (`optax.apply_every`, row 7262) leaves the weights as the
     update moved them."""
     moved = optax.apply_updates(params, updates)
-    applied = update_applied(before, after)
-    # Either state may hold a named chain sorted by name: effects pair by their paths, in the chain's order.
-    previous, current = dict(_post_step_effects(before)), dict(_post_step_effects(after))
-    pairs = [(previous[path], current[path]) for path in order]
-    if not pairs:
+    if not order:
         return moved
-    paths, leaves = zip(*jax.tree_util.tree_leaves_with_path(moved), strict=True)
-    held = dict(zip(map(jax.tree_util.keystr, paths), leaves, strict=True))
-    # Each leaf's entries in the effects' states, by the stored layers it stands for (`layers_of`).
-    entries = {}
-    for path in paths:
-        layers, stacked = layers_of(path)
-        entries[jax.tree_util.keystr(path)] = ([jax.tree_util.keystr(layer) for layer in layers], stacked)
-    for previous, current in pairs:
-        taken = (current.steps != previous.steps) & applied
-        acted = current.rescales if isinstance(current, QKClipState) else current.bounds
-        lacking = acted.keys() - {entry for layers, _ in entries.values() for entry in layers}
+    applied = update_applied(before, after)
+    previous, current = dict(_post_step_effects(before)), dict(_post_step_effects(after))
+    values, tree = jax.tree_util.tree_flatten_with_path(moved)
+    entries = [([jax.tree_util.keystr(layer) for layer in axes], stacked)
+               for axes, stacked in (layers_of(path) for path, _ in values)]
+    available = {entry for layers, _ in entries for entry in layers}
+    leaves = [leaf for _, leaf in values]
+    for path in order:
+        effect = current[path]
+        taken = (effect.steps != previous[path].steps) & applied
+        acted = effect.rescales if isinstance(effect, QKClipState) else effect.bounds
+        lacking = acted.keys() - available
         if lacking:
             raise ValueError(f"the optimizer's state acts on {sorted(lacking)} after a step, which the "
                              "stepped parameters lack: step the tree the optimizer was updated with")
-        for path, (layers, stacked) in entries.items():
+        for index, (layers, stacked) in enumerate(entries):
             if layers[0] not in acted:
                 continue
-            leaf, first = held[path], acted[layers[0]]
+            leaf, first = leaves[index], acted[layers[0]]
             # A stacked leaf's layers' entries, stacked as the leaf stacks its layers.
             operand = jnp.stack([acted[layer] for layer in layers]).reshape(
                 (*leaf.shape[:stacked], *first.shape)) if stacked else first
-            done = (_rescaled(leaf, operand) if isinstance(current, QKClipState) else _clamped(leaf, operand))
-            held[path] = jnp.where(taken, done, leaf)
-    return jax.tree_util.tree_unflatten(jax.tree_util.tree_structure(moved), list(held.values()))
+            done = _rescaled(leaf, operand) if isinstance(effect, QKClipState) else _clamped(leaf, operand)
+            leaves[index] = jnp.where(taken, done, leaf)
+    return tree.unflatten(leaves)
 
 
 def _post_step_effects(state, path: tuple = ()) -> list[tuple[tuple, QKClipState | BoundsState]]:
@@ -1116,7 +1109,7 @@ def power_profiles(solver: optax.GradientTransformation,
         if params is None:
             raise ValueError("power_profiles averages the parameters, so its update needs them")
         updates, inner = solver.update(updates, state.inner, params, **extra_args)
-        produced = stepped(params, updates, state.inner, inner, post_step_order(solver, params))
+        produced = stepped(params, updates, state.inner, inner, post_step_order(solver, params, state.inner))
         # An update `solver` holds back moves no average and no count (`update_applied`).
         done = update_applied(state.inner, inner)
         averages = tuple(jax.tree.map(lambda new, old: jnp.where(done, new, old), ema_update(

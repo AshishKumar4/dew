@@ -3,7 +3,7 @@
 `optax.MultiSteps` and `optax.apply_every` apply no update on some calls, and over the whole update each
 says by its state which call applied one. The trainer counts its clocks, its update count, its average
 and its committed tokens by the updates applied (`update_applied`), keeps the tokens of a held call
-waiting (`waiting`) and drops a skipped one's (`input_taken`), and refuses an optimizer whose state does
+waiting (`waiting`) and drops a skipped one's (`update_status`), and refuses an optimizer whose state does
 not say (`refuse_untold`).
 """
 
@@ -48,6 +48,7 @@ def _holds() -> Mapping[type, _Hold]:
     }
 
 
+@functools.cache
 def _passed_through() -> Mapping[type, str]:
     """The wrappers whose update is their inner optimizer's, by their states' types, each with the field
     that holds the inner optimizer's state: a held update under one is still the whole update."""
@@ -57,7 +58,7 @@ def _passed_through() -> Mapping[type, str]:
             PowerProfilesState: "inner", PhasedState: "inner"}
 
 
-def holds_state(opt_state: optax.OptState, kind: type) -> bool:
+def holds_state(opt_state: optax.OptState, kind: type | tuple[type, ...]) -> bool:
     """Whether `opt_state` holds a state of `kind` (a transform's state type), however its optimizer
     composes the transform: a run reads what that transform asks of its step from it."""
     return any(isinstance(node, kind) for node in jax.tree.leaves(
@@ -69,27 +70,20 @@ def holds_back(opt_state: optax.OptState) -> bool:
     return bool(_outermost(opt_state))
 
 
+def update_status(before: optax.OptState, after: optax.OptState) -> tuple[jax.Array, jax.Array]:
+    """Read both clocks in one walk. An optimizer can take an input without applying an update,
+    or skip it entirely. Only applied updates advance the model and its averages."""
+    applied = taken = jnp.asarray(True)
+    table = _holds()
+    for previous, current in zip(_outermost(before), _outermost(after), strict=True):
+        rule = table[type(current)]
+        applied &= rule.applied(previous, current)
+        taken &= rule.taken(previous, current)
+    return applied, taken
+
+
 def update_applied(before: optax.OptState, after: optax.OptState) -> jax.Array:
-    """Whether the call that took the optimizer's state from `before` to `after` applied an update: the
-    wrapper that holds the whole update back applied its own (`_holds`), true where none holds any (row
-    1870). The trainer counts its clocks, the update count, the average and the committed tokens, and
-    `power_profiles` its averages, by the updates applied."""
-    table = _holds()
-    done = jnp.asarray(a=True)
-    for previous, current in zip(_outermost(before), _outermost(after), strict=True):
-        done = done & table[type(current)].applied(previous, current)
-    return done
-
-
-def input_taken(before: optax.OptState, after: optax.OptState) -> jax.Array:
-    """Whether the call that took the optimizer's state from `before` to `after` took its input in, to
-    apply now or with a later update: false where the wrapper that holds the whole update back skipped it
-    (`optax.MultiSteps`' `should_skip_update_fn`), whose tokens no update trains on."""
-    table = _holds()
-    taken = jnp.asarray(a=True)
-    for previous, current in zip(_outermost(before), _outermost(after), strict=True):
-        taken = taken & table[type(current)].taken(previous, current)
-    return taken
+    return update_status(before, after)[0]
 
 
 def input_held(opt_state: optax.OptState) -> jax.Array:
@@ -163,8 +157,6 @@ def _outermost(opt_state: optax.OptState, *, refuse: bool = False) -> list:
                           f"applied one: {composition}; {instead}")
 
     def visit(node, where: str | None, routed: bool) -> None:
-        if not refuse and where is not None:
-            return
         if isinstance(node, optax.ApplyIfFiniteState) and refuse:
             raise refused("optax.apply_if_finite", "drop non-finite steps with "
                           "TrainerAdvanced(dynamic_scale=...), which leaves a non-finite attempt uncounted "
@@ -178,11 +170,20 @@ def _outermost(opt_state: optax.OptState, *, refuse: bool = False) -> list:
             if where is not None:
                 raise refused(f"{name} {where}")
             whole.append(node)
-            for field in node:
-                visit(field, f"within {name}", routed)
+            if refuse:
+                for field in node:
+                    visit(field, f"within {name}", routed)
             return
         if type(node) in passed:
             visit(getattr(node, passed[type(node)]), where, routed or isinstance(node, PhasedState))
+            return
+        if not refuse:
+            # A validated chain can hold back an update only at its end. Its normal step
+            # never has to traverse the moment trees of the other transformations.
+            if type(node) in (tuple, list) and node:
+                visit(node[-1], None, routed)
+            elif isinstance(node, dict) and node:
+                visit(next(reversed(node.values())), None, routed)
             return
         if isinstance(node, (optax.MaskedState, optax.PartitionState)):
             inner = "under optax.masked" if isinstance(node, optax.MaskedState) else "under optax.partition"
@@ -195,7 +196,7 @@ def _outermost(opt_state: optax.OptState, *, refuse: bool = False) -> list:
                       routed)
             return
         if type(node) in (tuple, list) or isinstance(node, dict):
-            members = list(node.values()) if isinstance(node, dict) else list(node)
+            members = node.values() if isinstance(node, dict) else node
             for index, member in enumerate(members):
                 visit(member, where if index == len(members) - 1 else "before a later transform in its chain",
                       routed)

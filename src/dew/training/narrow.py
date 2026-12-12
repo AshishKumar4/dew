@@ -34,6 +34,7 @@ The gradients are the cast's on split meshes as partitioned for the CPU
 its first should compare a few steps against copies off.
 """
 
+import functools
 from typing import NamedTuple
 
 import jax
@@ -81,25 +82,23 @@ operands': a cast of the result is the stack of its operands' casts, and its cot
 theirs."""
 
 
-def _uses(var, jaxpr) -> list[tuple]:
-    return [(eqn, index) for eqn in jaxpr.eqns for index, operand in enumerate(eqn.invars) if operand is var]
+def _uses(body: core.Jaxpr) -> dict:
+    """Each sole operand use by variable, or None if returned or read more than once."""
+    uses = {value: None for value in body.outvars if isinstance(value, core.Var)}
+    for equation in body.eqns:
+        for index, value in enumerate(equation.invars):
+            if isinstance(value, core.Var):
+                uses[value] = None if value in uses else (equation, index)
+    return uses
 
 
-def _read_once(var, jaxpr) -> bool:
-    """Whether `var` is read by one equation of `jaxpr` and returned by none."""
-    return len(_uses(var, jaxpr)) == 1 and var not in jaxpr.outvars
-
-
-def _cast_once(var, jaxpr, weights: frozenset) -> jnp.dtype | None:
-    """The narrower float dtype `var`'s one use in `jaxpr` casts it to, or None: through a call
-    that passes it on (`_inner`), and through the stack a scanned run builds of its layers'
-    weights (`_STACKING`), whose stacked operand the scan slices and casts. A stack of several is
-    followed only where every operand is a weight (`weights`, the variables in `jaxpr` the
-    parameters are bound to) of the one dtype read nowhere else, each copied as the others are: the
-    stack takes one dtype, which a copy of some and not others would split."""
-    if not _read_once(var, jaxpr):
+def _cast_once(var, jaxpr, weights: frozenset, indexed) -> jnp.dtype | None:
+    """Return the sole narrowing cast, following calls and stacks that all weights traverse
+    unchanged and branches that agree. Each nested body has its own operand index."""
+    uses = indexed(jaxpr)
+    if (use := uses.get(var)) is None:
         return None
-    eqn, index = _uses(var, jaxpr)[0]
+    eqn, index = use
     if eqn.primitive is jax.lax.convert_element_type_p:
         dtype = jnp.dtype(eqn.params["new_dtype"])
         narrower = jnp.issubdtype(dtype, jnp.floating) and dtype.itemsize < var.aval.dtype.itemsize
@@ -111,14 +110,14 @@ def _cast_once(var, jaxpr, weights: frozenset) -> jnp.dtype | None:
         if not isinstance(stacked.aval, ShapedArray) or len(sized) != len(operands):
             return None
         if len(operands) > 1 and not all(operand in weights and aval.dtype == stacked.aval.dtype
-                                         and _read_once(operand, jaxpr)
+                                         and uses.get(operand) is not None
                                          for operand, aval in zip(operands, sized, strict=True)):
             return None
         # A broadcast that repeats elements would read one weight in many places, whose
         # cotangents it sums in the weight's dtype.
         if stacked.aval.size != sum(aval.size for aval in sized):
             return None
-        return _cast_once(stacked, jaxpr, weights | {stacked})
+        return _cast_once(stacked, jaxpr, weights | {stacked}, indexed)
     if eqn.primitive is jax.lax.cond_p and index > 0:
         # A conditional's operand reaches each branch as it is, and runs where its branch is taken (a loop's
         # pass a call's count runs, `loop_passes`): cast alike by every branch that reads it, it is that
@@ -126,8 +125,8 @@ def _cast_once(var, jaxpr, weights: frozenset) -> jnp.dtype | None:
         found = set()
         for branch in branches(eqn):
             bound = branch.jaxpr.invars[index - 1]
-            if _uses(bound, branch.jaxpr) or bound in branch.jaxpr.outvars:
-                found.add(_cast_once(bound, branch.jaxpr, frozenset()))
+            if bound in indexed(branch.jaxpr):
+                found.add(_cast_once(bound, branch.jaxpr, frozenset(), indexed))
         return found.pop() if len(found) == 1 and None not in found else None
     if eqn.primitive is jax.lax.optimization_barrier_p or forms_together(eqn):
         # A barrier, or an ordering tie (a stack's layer boundary, `layer_boundary`), returns each operand as
@@ -137,16 +136,17 @@ def _cast_once(var, jaxpr, weights: frozenset) -> jnp.dtype | None:
         if position < 0:
             return None
         returned = eqn.outvars[position]
-        return _cast_once(returned, jaxpr, weights | {returned})
+        return _cast_once(returned, jaxpr, weights | {returned}, indexed)
     callee = _inner(eqn, index)
     if callee is None:
         return None
     # The weights the callee binds: each of the call's operands that is a weight read by the call
     # alone, where it is passed on unchanged.
     inner = frozenset(bound[1] for position, operand in enumerate(eqn.invars)
-                      if isinstance(operand, core.Var) and operand in weights and _read_once(operand, jaxpr)
+                      if isinstance(operand, core.Var) and operand in weights
+                      and uses.get(operand) is not None
                       and (bound := _inner(eqn, position)) is not None)
-    return _cast_once(callee[1], callee[0], inner)
+    return _cast_once(callee[1], callee[0], inner, indexed)
 
 
 class Reads(NamedTuple):
@@ -159,35 +159,25 @@ class Reads(NamedTuple):
 
 
 def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] = ()) -> Reads:
-    """How `closed`, a program whose first inputs are `tree`'s leaves, reads those under `within` (relative
-    to it), its other inputs read as it reads them (`Reads`). Uses are counted in its live equations alone
-    (`partial_eval.dce_jaxpr`): a read whose value nothing takes (a selector's probe that declined its cast)
-    is none, the program as it runs reading the weight once, and a leaf it reads nowhere is no part of what
-    it computes."""
+    """Index live uses of weights under the mapping `within`. JAX removes dead selectors but
+    preserves effectful reads. Non-dictionary leaves cannot receive a copied overlay."""
     leaves = jax.tree_util.tree_flatten_with_path(tree)[0]
-    # The program its uses are counted in, its dead equations dropped; JAX's dead-code elimination keeps an
-    # effectful equation whatever reads it. Only the counting reads it: the step runs `closed` as traced.
     live, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=[True] * len(closed.jaxpr.outvars),
                                      instantiate=True)
-    # Every leaf bound to its input in order, those under `within` kept where a mapping reaches them, as a
-    # copy's overlay does (`narrowed`, `batch.select`): a leaf of another collection, or one reached through
-    # an attribute or an index, is read as the program reads it and named nowhere (row 11730: a packed
-    # checkpoint's `quantization`, NvFp4's attributes, raised before a step).
     held = [(tuple(key.key for key in path)[len(within):], leaf, var)
             for (path, leaf), var in zip(leaves, live.invars[:len(leaves)], strict=True)
             if under_roots(path, (within,))
             and all(isinstance(key, jax.tree_util.DictKey) for key in path)]
     weights = frozenset(var for _, _, var in held)
+    indexed = functools.cache(_uses)
+    used = indexed(live)
     casts = {}
     for path, leaf, var in held:
         if isinstance(var, core.Var) and jnp.issubdtype(leaf.dtype, jnp.floating):
-            dtype = _cast_once(var, live, weights)
+            dtype = _cast_once(var, live, weights, indexed)
             if dtype is not None:
                 casts[path] = dtype
-    # Every variable the live equations read, in one pass over them.
-    used = {id(operand) for eqn in live.eqns for operand in eqn.invars}
-    returned = {id(var) for var in live.outvars}
-    return Reads(casts, frozenset(path for path, _, var in held if id(var) in used | returned))
+    return Reads(casts, frozenset(path for path, _, var in held if var in used))
 
 
 def narrowed(variables: Variables, paths: dict[tuple[str, ...], jnp.dtype]) -> Variables:

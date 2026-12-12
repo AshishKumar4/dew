@@ -337,6 +337,11 @@ class Probe:
     refusal: str | None = None
     work: Mapping[str, JSON] = dataclasses.field(default_factory=dict)
 
+    @functools.cached_property
+    def rung_key(self) -> str:
+        """The search key used for this probe's measured shortfall and retained live buffers."""
+        return json.dumps(self.rung, sort_keys=True)
+
     @property
     def kind(self) -> str:
         if self.fits:
@@ -1482,10 +1487,11 @@ class FitSearch[LossT, EffectsT]:
         if self.ruled_out(split):
             # Its arguments alone are past the devices' room at every rung: no compile asks it again.
             return False
-        key = (split, self.rung())
+        rung = self.current()
+        key = (split, json.dumps(rung, sort_keys=True))
         # Returning from a speculative walk to the base can cross an earlier miss. A refusal is
         # common to the pool even where only one rank's allocator reported a shortfall.
-        if key in self.lowered and any(probe.split == split and probe.rung == self.current()
+        if key in self.lowered and any(probe.split == split and probe.rung == rung
                                        and not probe.fits for probe in self.probes):
             return False
         ledger, recorded = self.initial or (Costs(), Recorded())
@@ -1735,8 +1741,8 @@ class FitSearch[LossT, EffectsT]:
                         f"short by {gib(short)}, within the {gib(parting.estimate)} they hold and the "
                         f"{gib(updating)} its miss's peak holds of the update; compiling it again joining "
                         "one at a time (%s)")
-            if split is None and (last := self.last_shortfall(named[-1])) is not None:
-                parting.measured(self.shortfall_at(at, last[0]), last[1])
+            if split is None and (last := self.last_probe(named[-1])) is not None:
+                parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
             return split
 
         # The place the start's whole schedule reads as fitting, at the split it read, asked second (the
@@ -2156,7 +2162,7 @@ class FitSearch[LossT, EffectsT]:
         not measure, at any split it asked (`PlanRefused.variants`): the rung without its narrow copies where
         the step reads them, or with its joined Newton-Schulz stacks parted, each rung's own whatever another
         rung measured."""
-        measured = {json.dumps(probe.rung, sort_keys=True) for probe in self.probes}
+        measured = {probe.rung_key for probe in self.probes}
         copies = any(candidate.copies for candidate in self.lowered.values())
         parts = self.parting is not None and (self.parting.estimate > 0 or self.parting.futile)
         for probe in self.probes:
@@ -2178,31 +2184,20 @@ class FitSearch[LossT, EffectsT]:
         whether a rung's parted step is asked is one (`Parting`, `below`)."""
         return max(self.gather(self.stacks_held()))
 
-    def last_shortfall(self, rung: str) -> tuple[int, int | None] | None:
-        """The split of the last attempt the search made at `rung` and what it fell short by there
-        (`MemoryMiss.shortfall`, in bytes), None for a miss that measured nothing (an allocation refusal with
-        no figure); None where it attempted none there."""
-        split = next((probe.split for probe in reversed(self.probes)
-                      if json.dumps(probe.rung, sort_keys=True) == rung), None)
-        return None if split is None else (split, self.shortfall_at(rung, split))
+    def last_probe(self, rung: str) -> Probe | None:
+        return next((probe for probe in reversed(self.probes) if probe.rung_key == rung), None)
 
     def missed_with_update(self, rung: str) -> tuple[int | None, int | None]:
-        """The last miss `rung` measured (`last_shortfall`), and what its miss's peak held of the update's own
-        values (`LiveSet.updating`), each None where it measured none: what a rung's parting is read against
-        (`Parting.after`)."""
-        joined = self.last_shortfall(rung)
+        """The last attempt's shortfall and the update's share of its temporary memory."""
+        joined = self.last_probe(rung)
         if joined is None:
             return None, None
-        live = self.live.get((rung, joined[0]))
-        # Both a device's bytes: the miss is read per device already (`shortfall_at`), as a live set is.
-        # Parting frees temporaries alone, at most what the miss held of them: a miss its arguments made, a
-        # compile XLA stopped holding none, is none of parting's (row 15669).
-        temporaries = next(probe.temp for probe in reversed(self.probes)
-                           if json.dumps(probe.rung, sort_keys=True) == rung and probe.split == joined[0])
+        live = self.live.get((rung, joined.split))
+        temporaries = joined.temp
         held = None if live is None else live.updating()
         if temporaries is not None:
             held = temporaries if held is None else min(held, temporaries)
-        return joined[1], held
+        return self.shortfall_at(rung, joined.split), held
 
     def shortfall_at(self, rung: str, split: int) -> int | None:
         """What the search fell short by at `rung` at `split`, None where it measured no miss there."""
