@@ -1550,23 +1550,6 @@ def widest_layout(call: Call) -> mosaic.Family:
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
 
 
-SOLVE_KEPT_REGISTERS = 250
-"""The registers a thread of tcgen05's chunked solve keeping its inverse without applying it holds (its role
-selector live across its producer's and consumers' common join): at two programs it spills at every rung of
-its producer's ladder, at one program's 250 none. A change to the solve's program measures it again."""
-
-
-def _solve_entry(call: Call, *, keeps: bool, applies: bool) -> int:
-    """The registers a thread of the solve (`_solved`) launches with at least beyond its products' (0 where
-    those are its need): on tcgen05's chunked family keeping its inverse without applying it, what its
-    program holds (`SOLVE_KEPT_REGISTERS`), so the planner holds the programs a multiprocessor's registers
-    give that (`resources.plan`, `entry_registers`, row 15510)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    kept = keeps and not applies and isinstance(call.family, mosaic_sm100.Tcgen05Chunks)
-    return SOLVE_KEPT_REGISTERS if kept else 0
-
-
 def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -> tuple:
     """`_solved`'s model FLOPs a tile, held tiles, staging tiles and landings: those of its keys' products
     and the inverse's doubling, and where it `applies` the inverse, of its application to each key and value
@@ -1724,8 +1707,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                            | vector_blocks(call, "gate", "low", "write", "column_gate", "column_low"),
                            stages=1, live=chunk_liveness(len(inputs) - 1), steps=1, model=model,
                            held=held_tiles, staging=staging, landing=landing,
-                           persistent=solve_persistent(call), reduces=False,
-                           holds=_solve_entry(call, keeps=keeps, applies=applies))(*inputs)
+                           persistent=solve_persistent(call), reduces=False)(*inputs)
     return solved if keeps else (None, *solved)
 
 

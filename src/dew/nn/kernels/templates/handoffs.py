@@ -224,7 +224,10 @@ class Schedule:
             for (start, bound), branch in zip(itertools.pairwise((0, *bounds)), branches, strict=True):
                 pl.when(wg < bound if start == 0 else (wg >= start) & (wg < bound))(branch)
             if lowered:
-                pl.when(wg == first)(lower)
+                # The warpgroup read again past the raised roles' bodies, not held across them: held, ptxas
+                # spilled it at the consumers' raise (tcgen05's chunked solve at two programs a
+                # multiprocessor).
+                pl.when(lax.axis_index(self.axis) == first)(lower)
             return None
         index = sum((wg >= bound).astype(jnp.int32) for bound in bounds[:-1])
         if lowered:
