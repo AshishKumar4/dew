@@ -819,8 +819,6 @@ def _triton_rows() -> dict[str, list[tuple]]:
     from fla_gdn_support import KernelCase
     from kernel_compile import failures
 
-    from dew.nn.attention import scaled_dot_product_attention
-
     rows: dict[str, list] = {"sm80": [], "sm90": [], "sm86": [], "sm120": []}
     causal512 = template.spans(512, 512, 1, causal=True)
 
@@ -860,24 +858,6 @@ def _triton_rows() -> dict[str, list[tuple]]:
                     f"accurate-{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}",
                     lambda fn=acc, s=shp: (fn, (s,) * 4)), None))
 
-    # Row 6507: wide fp32 route calls compile spill-free on H100 in the shared sm90 compile session.
-    def no_spills(record: dict) -> None:
-        assert not failures([record]), record
-        kernels = [b["kernel"] for b in record["binaries"]]
-        assert all(k.startswith("attention_forward") for k in kernels) and (kernels or record["thunks"])
-        assert not [(b["kernel"], b["frame"]) for b in record["binaries"] if b["frame"]], record
-
-    for width, packed in ((256, False), (256, True), (512, False)):
-        qlen = 2048 if packed else 512
-        q_w = jax.ShapeDtypeStruct((1, qlen, 16, width), jnp.float32)
-        k_w = jax.ShapeDtypeStruct((1, qlen, 4, width), jnp.float32)
-        docs = jnp.repeat(jnp.arange(4, dtype=jnp.int32), qlen // 4)[None] if packed else None
-        rows["sm90"].append((KernelCase(
-            f"fp32-route-{width}-{'packed' if packed else 'row'}",
-            lambda ops=(q_w, k_w, k_w), d=docs: (
-                lambda q, k, v: scaled_dot_product_attention(
-                    q, k, v, causal=True, segment_ids=d, implementation="template"), ops)), no_spills))
-
     causal1k = template.spans(1024, 1024, 1, causal=True)
     own = _pinned_step(causal1k, pins=False)
     for width in (64, 128):
@@ -908,6 +888,31 @@ def test_each_triton_program_compiles_within_its_block(generation_name):
     for (_, judge), record in zip(rows, found, strict=True):
         if judge is not None:
             judge(record)
+    if generation_name == "sm90":
+        import tempfile
+
+        from fla_gdn_support import KernelCase
+        from kernel_compile import _compiled
+
+        from dew.nn.attention import scaled_dot_product_attention
+
+        for width, packed in ((256, False), (256, True), (512, False)):
+            qlen = 2048 if packed else 512
+            q_w = jax.ShapeDtypeStruct((1, qlen, 16, width), jnp.float32)
+            k_w = jax.ShapeDtypeStruct((1, qlen, 4, width), jnp.float32)
+            docs = jnp.repeat(jnp.arange(4, dtype=jnp.int32), qlen // 4)[None] if packed else None
+            rec: dict = {}
+            with tempfile.TemporaryDirectory(prefix="dew-fp32-") as directory:
+                _compiled(KernelCase(
+                    f"fp32-route-{width}-{'packed' if packed else 'row'}",
+                    lambda ops=(q_w, k_w, k_w), d=docs: (
+                        lambda q, k, v: scaled_dot_product_attention(
+                            q, k, v, causal=True, segment_ids=d, implementation="template"), ops)),
+                    "sm90", rec, directory, decoded=False)
+            assert "error" not in rec and "shared" not in rec, (width, packed, rec)
+            kernels = [b["kernel"] for b in rec["binaries"]]
+            assert all(k.startswith("attention_forward") for k in kernels) and (kernels or rec["thunks"])
+            assert not [(b["kernel"], b["frame"]) for b in rec["binaries"] if b["frame"]], rec
 
 
 @COMPILES_ON_CPU

@@ -22,7 +22,7 @@ from jax.core import ShapedArray
 
 from dew import _cache
 from dew._facts import Held
-from dew.nn.kernels import options, targets, tuning
+from dew.nn.kernels import targets, tuning
 from dew.nn.kernels.templates import attention_algebra as algebra, report
 from dew.nn.kernels.templates.attention import Kept, Kind, Side
 from dew.nn.kernels.templates.attention_mosaic_program import Tiles, _Identity, _width, bundle_of
@@ -486,7 +486,9 @@ def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_posit
     bound = op.bind(*args, residuals=residuals, interpret=False)
     if plain.pinned(alone) is not None or op.pinned(bound) is not None:
         return compute()
+    side_leaves, side_structure = jax.tree.flatten(args[-1])
     key = (identity, report.derivation_inputs(plain, alone, target),
-           options.abstract_signature(args[-1]), op.query_kinds, op.query_dtypes, op.query_widths,
-           max_position, host_param_bounds(op.query_kinds, sides), check_scaled, *derivation_contexts())
+           (side_structure, tuple(jax.typeof(leaf) for leaf in side_leaves)), op.query_kinds,
+           op.query_dtypes, op.query_widths, max_position, host_param_bounds(op.query_kinds, sides),
+           check_scaled, *derivation_contexts())
     return _cache.holding(_PROLOGUE_HELD, key, compute, DERIVATIONS_HELD)

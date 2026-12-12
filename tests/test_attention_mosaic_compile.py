@@ -785,7 +785,7 @@ def _edge_rows() -> list[Row]:
 COMPILE_ROWS: list[Row] = [*_forward_rows(), *_backward_rows(), *_decode_rows(), *_wide_rows(),
                            *_schedule_rows(), *_prologue_and_ultra_rows(), *_runs_and_walked_rows(),
                            *_edge_rows()]
-ROW_BATCH = 16
+ROW_BATCH = 4
 
 
 def _row_batches() -> list[tuple[str, str, str, tuple[Row, ...]]]:
