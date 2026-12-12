@@ -252,7 +252,7 @@ _logistic_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float64[1]',) * 3,)):
         _logistic_0,
     ('accurate', 'sm90', (*('float64[1]',) * 3,)):
-        _logistic_0,
+        _logistic_1,
 }, shaped=False)
 
 
