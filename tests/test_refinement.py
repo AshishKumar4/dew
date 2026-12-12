@@ -267,20 +267,24 @@ def test_the_term_costs_one_query_of_the_field():
     from dew.batch import FROZEN, freeze, unboxed
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.looping import handed_copies
+    from dew.nn.protocols import GATHERED_COPY
     from dew.nn.sharding import placing
     from dew.training import MeshSpec
 
     mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1, frozen_whole=True)
 
-    def moved(refinement, frozen=False):
+    def moved(refinement, frozen=False, handed=False):
         objective = LMObjective(decoder(Loop(2, step_norm=False, rule=LOOP.rule, gathered=True)), 12,
                                 refinement=refinement, pad_id=0, token_accuracy=False)
         variables = unboxed(objective.init(jax.random.key(0)))
         if frozen:
-            variables = freeze(variables, lambda path: not path[1].startswith("layers_"))
+            variables = freeze(variables, lambda path: "mlp" not in path)
         held = variables[FROZEN if frozen else "params"]
         matrices = {x.shape for x in jax.tree.leaves(held) if x.ndim >= 2}
         def loss(params, other):
+            if handed:
+                other[GATHERED_COPY] = handed_copies(params, ("fsdp",), mesh, objective.model.summed_reads)
             return objective.reduce_loss(objective.loss({**other, "params": params}, batch, step(2))[0])[0]
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
             tree = jax.device_put(variables, layout.shardings(mesh, variables))
@@ -292,7 +296,8 @@ def test_the_term_costs_one_query_of_the_field():
     baseline = moved(None)
     assert moved(RefinementLoss(0.5)) == baseline
     teacher = RefinementLoss(0.5, target_passes=4)
-    assert moved(teacher) <= baseline and not moved(teacher, frozen=True)
+    assert moved(teacher) <= baseline
+    assert not any(moved(teacher, frozen=True, handed=window) for window in (False, True))
 
 
 def test_a_packed_batch_that_names_no_documents_is_refused():
