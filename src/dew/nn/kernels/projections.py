@@ -752,17 +752,11 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     6740). A `tensor_scale`, the rows' tensor scale under the run's delayed NVFP4 scaling, goes to the
     recipe's product (`recipe_general`); a product the recipe leaves reads none.
 
-    A bias of one value a column joins a whole product a launch takes with it in its epilogue, in the
-    layer's own rounding (`_biased_whole`); `widened`, where given, is the caller's fp32 sums of its
-    operands for a bias it rounds once with the product (`dew.nn.dense._rounds_once`), which an unlaunched
-    product, a recipe's and kept columns' adds to them.
-
-    `columns`, where given, takes the columns of the matrix `rhs` the product keeps (a packed projection's
-    members' own, `dew.nn.dense.column_product`): the matrix placed and gathered whole as its own product's
-    is (`mapped_shards`, `held_whole` at `path`, a device's rows its own call with the whole matrix gathered
-    there), its columns taken after, the product the recipe's, the template's or XLA's over them, the recipe
-    asked once, of them; the bias given as those columns already. A matrix product's alone: a batched one
-    takes none."""
+    Whole and row-sharded products fuse a column bias where the launch accepts it. `widened` gives
+    the caller's fp32 sums for a once-rounded bias (`dew.nn.dense._rounds_once`).
+    `columns` selects a packed projection's columns after the full matrix is placed and gathered.
+    Only a matrix product takes it. The bias already has those columns, and the recipe is asked once
+    for that selection (`dew.nn.dense.column_product`)."""
     def product(lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None, bias=None,
                 tensor_scale=None, widened=None, **kwargs):
         given = (lhs, rhs)
@@ -807,27 +801,25 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             return added(taken)
         if plain and path is not None and (shards := mapped_shards(lhs, (rhs,), (path,), out_dtype,
                                                                      precision)) is not None:
-            split, gathered = shards
-
-            # A column bias is whole on each device. Widen it BEFORE the map so its transpose sums
-            # the partial gradients over devices in fp32 before rounding back to the stored dtype.
-            side = None
-            if (columns is None and bias is not None and bias.dtype == out_dtype and bias.shape
-                    and bias.shape[-1] == bias.size == rhs.shape[1] and explicit_spec(bias) is None):
-                side = bias.astype(at_least_fp32(bias.dtype))
-
             def local(lhs, rhs, tensor_scale, side):
                 if side is not None:
-                    hook = _supported_bias(lhs, rhs, side, out_dtype, precision)
+                    hook = _column_hook(side, out_dtype, rounded_once=False)
+                    hook = _supported_bias(lhs, rhs, hook, out_dtype, precision)
                     if hook is not None:
                         return _launched_biased(lhs, rhs, hook, out_dtype, precision)
-                # Each device's rows at the run's delayed scale, which the map hands on whole (row 15194).
                 out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
                               tensor_scale=tensor_scale)
-                return out if side is None else biased(out.astype(side.dtype), side).astype(out_dtype)
+                return out if side is None else biased(out, side)
 
-            out = on_shards(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3), gathered=gathered)
-            return added(out) if side is None else out
+            def mapped(lhs, rhs, side=None):
+                split, gathered = shards
+                return on_shards(local, split, (lhs, rhs, tensor_scale, side), whole=(2, 3),
+                                 gathered=gathered)
+
+            if (columns is None and bias is not None and bias.dtype == out_dtype
+                    and _column_bias(bias, rhs.shape[1]) and explicit_spec(bias) is None):
+                return _fused_bias(mapped, mapped, out_dtype, lhs, rhs, bias)
+            return added(mapped(lhs, rhs))
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
         if columns is not None:
@@ -864,7 +856,7 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     reported (`declined_recipe`), in the arithmetic the layer's contract states: a bias of the output's dtype
     after the product's rounding, its derivatives the launch's; a bias the caller rounds once with the
     product (`widened`, its fp32 sums), its value the launch's and its tangent the widened product's
-    (`_once_rounded`). None where no launch takes it."""
+    (`_fused_bias`). None where no launch takes it."""
     hook = bias_hook(lhs, rhs, bias, out_dtype, precision, rounded_once=widened is not None)
     if hook is None:
         return None
@@ -873,7 +865,14 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
         (rhs,) = held_whole(lhs, (rhs,), (path,))
     if widened is None:
         return _launched_biased(lhs, rhs, hook, out_dtype, precision)
-    return _once_rounded(out_dtype, precision, widened, lhs, rhs, bias)
+
+    def launched(lhs, rhs, bias):
+        hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=True)
+        if hook is None:
+            raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
+        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+
+    return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
 
 def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:
@@ -882,28 +881,24 @@ def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:
     return out.reshape(*lhs.shape[:-1], rhs.shape[1])
 
 
-def _once_rounded_value(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
-    """`_once_rounded`'s value: the launch's, the fp32 bias added to its accumulator and rounded once."""
-    del widened
-    hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=True)
-    if hook is None:
-        raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
-    return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+def _biased_value(launch, product, out_dtype, lhs, rhs, bias):
+    """The accepted launch adds the column bias directly to its output tile."""
+    return launch(lhs, rhs, bias)
 
 
-def _once_rounded_meaning(out_dtype, precision, widened, lhs, rhs, bias) -> jax.Array:
-    """`_once_rounded`'s meaning: the caller's widened product (`widened`, `dew.nn.dense._widened`) with the
-    bias added and rounded to `out_dtype`, as the layer's XLA route linearizes it (row 13701)."""
-    del precision
-    return biased(widened(lhs, rhs), bias).astype(out_dtype)
+def _biased_meaning(launch, product, out_dtype, lhs, rhs, bias):
+    """The caller's unhooked product, with the bias gradient summed over all its rows in fp32.
+
+    A once-rounded projection leaves its product wide. A sharded projection returns its rounded
+    product from the map, keeping the bias's reduction outside the kernel gradient's formation barrier.
+    """
+    return biased(product(lhs, rhs), bias).astype(out_dtype)
 
 
-# A 16-bit layer's fp32 bias rounded once with its product in the template launch's epilogue: its value the
-# launch's, its tangent the widened product's, so the layer is linearized as one whichever route computes it.
-_once_rounded = bind(
-    Statement("test_a_once_rounded_biased_layer_holds_every_order", meaning=_once_rounded_meaning,
+_fused_bias = bind(
+    Statement("test_a_once_rounded_biased_layer_holds_every_order", meaning=_biased_meaning,
               nondiff_argnums=(0, 1, 2)),
-    Realization(_once_rounded_value, kind=KernelGlue()),
+    Realization(_biased_value, kind=KernelGlue()),
 )
 
 
@@ -1064,7 +1059,8 @@ def _rounded_then_added(acc: jax.Array, bias: jax.Array, dtype) -> jax.Array:
     innocuous): the layer's values unchanged (kernel-templates.md, `dew.nn.dense`). Spread at fp32, the
     bias's gradient, JAX's derivative of the epilogue, sums the rows at fp32 and rounds once to the bias's
     dtype, as the layer's own rule sums it."""
-    return (acc.astype(dtype).astype(bias.dtype) + bias).astype(dtype)
+    wide = at_least_fp32(bias.dtype)
+    return (acc.astype(dtype).astype(wide) + bias.astype(wide)).astype(dtype)
 
 
 def _bfloat16_biased(acc: jax.Array, bias: jax.Array) -> jax.Array:
@@ -1089,6 +1085,18 @@ module's own function each, closing over nothing, so a call's hooks compare equa
 one and a launch's decision on one is held by it (`gemm.epilogue_capable`)."""
 
 
+def _column_bias(bias: jax.Array, width: int) -> bool:
+    return bool(bias.shape) and bias.shape[-1] == bias.size == width
+
+
+def _column_hook(bias: jax.Array, out_dtype, *, rounded_once: bool) -> Hook | None:
+    """A column side in the dtype held by the launch. A mapped value reads the stored bias directly."""
+    added = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
+    if added is None:
+        return None
+    return Hook(added, (Side(bias.reshape(1, bias.size), (None, "columns")),))
+
+
 def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool = False) -> Hook | None:
     """The template's epilogue adding `bias` to a dense product of `width` columns in `out_dtype`: the
     contract's arithmetic exactly (`_ROUNDED_THEN_BIASED`; `_bias_added` where the caller rounds the bias
@@ -1097,11 +1105,9 @@ def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool 
     `('groups', 'columns')` `[B, N]` under vmap), held at least fp32, so its gradient sums at fp32 as the
     bias's own rule sums it (`precision.broadcast_summed`); None for one of other axes or none (a scalar),
     and for an output of a dtype no epilogue adds in."""
-    added = _bias_added if rounded_once else _ROUNDED_THEN_BIASED.get(jnp.dtype(out_dtype))
-    if added is None or not bias.shape or math.prod(bias.shape) != width or bias.shape[-1] != width:
+    if not _column_bias(bias, width):
         return None
-    held = jnp.reshape(bias, (1, width))
-    return Hook(added, (Side(held.astype(at_least_fp32(held.dtype)), (None, "columns")),))
+    return _column_hook(bias.astype(at_least_fp32(bias.dtype)), out_dtype, rounded_once=rounded_once)
 
 
 def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype, precision: PrecisionLike, *,
@@ -1121,12 +1127,12 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
         return None
     if recipe_takes(*rhs.shape) or not launched_whole(lhs, rhs, bias):
         return None
-    return _supported_bias(lhs, rhs, bias, out_dtype, precision, rounded_once=rounded_once)
-
-
-def _supported_bias(lhs, rhs, bias, out_dtype, precision, *, rounded_once: bool = False) -> Hook | None:
-    """The bias epilogue a device's product accepts, with its side as held on that device."""
     hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=rounded_once)
+    return _supported_bias(lhs, rhs, hook, out_dtype, precision)
+
+
+def _supported_bias(lhs, rhs, hook: Hook | None, out_dtype, precision) -> Hook | None:
+    """The bias epilogue a device's product accepts, with its side as held on that device."""
     if hook is None:
         return None
     # The rows, kernel and side as the launch reads them: whole (`launched_whole`), so placed nowhere; a
