@@ -40,11 +40,11 @@ from dew.nn.mixers import AttentionMixer
 from dew.nn.mlp import GatedMLP
 from dew.nn.norms import cosine
 from dew.nn.precision import (
-    EXACT_FLOAT32,
     accumulated,
     at_least_fp32,
     capped_logits,
     computed_einsum,
+    exact_float32,
     scaled_logits,
     span_means,
 )
@@ -618,10 +618,11 @@ class LabelReadout(_TypedHead):
             jnp.zeros(ids.shape, _wide(table.matrix.dtype, self.dtype)) if table.bias is None
             else drawn(jnp.take(table.bias, ids.reshape(-1)).reshape(ids.shape))))
         answers = table.states(answer_states(states, inputs))
-        # Exact in at least fp32, as the tied table's reader takes its columns (`OutputTable.columns`'
-        # `exact`): an untied readout drawn from a tied one scores its labels alike.
+        # In at least fp32 at the precision the tied table's reader takes its columns (`OutputTable.columns`'
+        # `exact`, `exact_float32`: IEEE under the accurate forms): an untied readout drawn from a tied one
+        # scores its labels alike.
         answers = answers.astype(_wide(jnp.result_type(answers, rows), self.dtype))
-        logits = jnp.einsum("bqd,kvd->bqkv", answers, rows[:width], precision=EXACT_FLOAT32)
+        logits = jnp.einsum("bqd,kvd->bqkv", answers, rows[:width], precision=exact_float32(None))
         capped = capped_logits(scaled_logits(logits, None, bias[:width]), table.softcap)
         return _past_labels(jax.nn.logsumexp(capped, axis=-1), width)
 
@@ -665,7 +666,7 @@ class CodeReadout(_TypedHead):
         answers = answer_states(states, inputs)
         wide = _wide(jnp.result_type(answers, rows), self.dtype)
         scores = jnp.einsum("bqd,kd->bqk", answers.astype(wide), rows[:width].astype(wide),
-                            precision=EXACT_FLOAT32)
+                            precision=exact_float32(None))
         return _past_labels(scores, width)
 
 

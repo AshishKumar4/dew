@@ -140,6 +140,27 @@ DecisionObjective(CausalTransformer(vocab_size=50368, num_layers=12, causal=Fals
 DecisionObjective(Pretrained.load("Qwen/Qwen3-8B").adapt(LoRA(rank=256, modules=("q_proj", "v_proj")), key=0))
 ```
 
+A looped backbone trains every pass count at once. `pass_weights={"first": 0.1}` weighs the first pass's answers at 0.1 and the last pass's at 0.9, a vector weighs each pass by its own share, and a pass of weight zero runs no exit, so its coda costs the step nothing. A loop whose layers read a time-indexed field (`ResidualReads(..., TimeReads(5, shortcut=True))`) also learns a full jump beside each iterative step, and `refinement=RefinementLoss(0.5, target="endpoints")` regresses the field toward whichever of the first and the last pass's states scores the lower loss on each document, which holds when each microbatch draws its own pass count:
+
+```python
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.pass_rules import ResidualReads, TimeReads
+from dew.objectives.refinement import RefinementLoss
+from dew.optim import Muon
+from dew.training import SampledPasses, TrainerAdvanced
+
+base = Pretrained.load("Qwen/Qwen3.5-4B", text_only=True)
+looped = base.with_model(base.model.with_loop(Loop(8, layers=(12, 24), step_norm=False, sampler="spread",
+                                                   rule=ResidualReads(6, TimeReads(5, shortcut=True)))),
+                         key=0)
+objective = DecisionObjective(looped, pass_weights={"first": 0.1},
+                              refinement=RefinementLoss(0.5, target="endpoints"))
+trainer = Trainer(objective, Muon(), lr=2e-4, split=1, remat="selective",
+                  advanced=TrainerAdvanced(sampled_passes=SampledPasses(4.0, 0.5, 8)))
+```
+
+The planner reads each step whole where it fits, and otherwise splits the batch before it recomputes anything; `split=1, remat="selective"` keeps the batch whole and recomputes the least short of whole layers that fits instead, which a looped 4B step on 8 GPUs fits at.
+
 A run saves like any other: `Decide.from_run(run)` and `dew.pipeline(run)` rebuild the task from its record, and `decide.save(run)` writes the fitted calibration into it. Runs of one task trained apart from one start (the same held head, or a fresh head drawn from the same trainer key, over the same backbone and layout) average: `Decide.averaged([run_a, run_b], calibrate_on=held_out)` returns the task over the fp32 mean of their weights (`dew.checkpoints.averaged`, which averages any runs of one model), its temperatures refit on the held-out answers, since a calibration belongs to one set of weights. Its `weights` record every run it averaged, so no one run's directory holds it: `averaged.save("runs/averaged")` writes it to a directory of its own as a run, which `Decide.from_run` and `dew.pipeline` load and serve as any run, whatever its layout.
 
 ## From a table, on the command line

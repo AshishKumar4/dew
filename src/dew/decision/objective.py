@@ -85,7 +85,7 @@ from dew.objectives.base import (
     joined,
     model_rngs,
 )
-from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, weighed
+from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, exits_weighed, weighed
 from dew.objectives.refinement import (
     RefinementLoss,
     mass_weighted,
@@ -258,15 +258,12 @@ class DecisionObjective(Objective[Ratio | Weighted]):
 
     def _exits(self, model: DecisionModel, *, every: bool = False) -> DecisionModel:
         """`model` as the loss runs it: its backbone's passes exiting where the loss weighs them
-        (`pass_weights`: those of a nonzero weight, `PassWeights.exits`; `exit_entropy`, or a refinement
-        reading each pass's scores, `RefinementLoss.reads_every_pass`: every one), else as it is; every pass
-        where `every` (a validation's report of each)."""
+        (`exits_weighed`), else as it is; every pass where `every` (a validation's report of each)."""
         if self.exit_entropy is None and (self.pass_weights is None
                                           or self.pass_weights.of_model(model.backbone) is None):
             return model
-        every = every or self.exit_entropy is not None or (self.refinement is not None
-                                                           and self.refinement.reads_every_pass)
-        weighs = None if every else self.pass_weights
+        weighs = exits_weighed(self.pass_weights, every=every, exit_entropy=self.exit_entropy,
+                               refinement=self.refinement)
         return replace(model, backbone=exiting(model.backbone, weighs))
 
     def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:

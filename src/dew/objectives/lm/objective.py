@@ -149,7 +149,7 @@ from dew.objectives.lm.chunked import (
 )
 from dew.objectives.lm.head import HeadedObjective
 from dew.objectives.lm.stacking import stacked_scores
-from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, weighed
+from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, exits_weighed, weighed
 from dew.objectives.refinement import (
     RefinementLoss,
     mass_weighted,
@@ -814,13 +814,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return exiting(model, self._weighing(train=True)) if self._reads_exits(model) else model
 
     def _weighing(self, *, train: bool) -> PassWeights | None:
-        """The weights whose passes a step's exits run (`exiting`): a training step's loss's passes of a
-        nonzero weight (`PassWeights.exits`); every pass under the exit objective, beside a refinement
-        reading each pass's scores (`RefinementLoss.reads_every_pass`) and in a validation, which reports
-        each pass."""
-        every = self.exit_entropy is not None or (self.refinement is not None
-                                                  and self.refinement.reads_every_pass)
-        return self.pass_weights if train and not every else None
+        """The weights whose passes a step's exits run (`exits_weighed`), a validation's every pass."""
+        return exits_weighed(self.pass_weights, every=not train, exit_entropy=self.exit_entropy,
+                             refinement=self.refinement)
 
     def model_flops(self, model, batch: Batch) -> float:
         """Hidden states plus predictions within real documents; never padded logits."""

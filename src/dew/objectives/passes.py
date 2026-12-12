@@ -23,6 +23,7 @@ from flax import struct
 from dew.artifacts import Artifacts
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Ratio, Weighted
+from dew.objectives.refinement import RefinementLoss
 
 PassWeighting = Literal["mean"] | Sequence[float] | Mapping[str, float]
 """Equal shares, a fixed vector, or {"first": w}: pass one at w and the actual output at 1-w."""
@@ -144,6 +145,17 @@ class PassWeights:
             raise ValueError(f"pass_weights scores each earlier pass's exit, and a {type(model).__name__}'s "
                              "loop gives its passes none (`Looping.with_passes(exits=True)`)")
         return weights
+
+
+def exits_weighed(weights: PassWeights | None, *, every: bool, exit_entropy: float | None,
+                  refinement: RefinementLoss | None) -> PassWeights | None:
+    """The weights whose passes a loss's exits run (`exiting`): a training step's passes of a nonzero weight
+    (`PassWeights.exits`); every pass (None) under the exit objective (`exit_entropy`), beside a refinement
+    reading each pass's scores (`RefinementLoss.reads_every_pass`), and where `every` (a validation, which
+    reports each pass). The one policy of the LM and decision objectives."""
+    if every or exit_entropy is not None or (refinement is not None and refinement.reads_every_pass):
+        return None
+    return weights
 
 
 def exiting[M](model: M, weights: PassWeights | None = None) -> M:
