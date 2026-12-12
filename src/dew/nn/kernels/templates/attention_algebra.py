@@ -203,7 +203,7 @@ def across(x: jax.Array, like: jax.Array) -> jax.Array:
 class RunStream(NamedTuple):
     """Read each interval on demand when the list is wider than the working tile."""
 
-    count: int
+    length: int
     read: Callable[[jax.Array], tuple[jax.Array, jax.Array]]
 
 
@@ -828,7 +828,7 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
                                         matches(read(jnp.int32(0))))
         else:
             runs = [matches(bounds) for bounds in coords.spans]
-            visible = runs[0] if len(runs) == 1 else sum(r.astype(jnp.int32) for r in runs) > 0
+            visible = runs[0] if len(runs) == 1 else jnp.asarray(sum(r.astype(jnp.int32) for r in runs)) > 0
     elif spec.form == "causal":
         visible = _keys_before(coords, coords.q_pos + 1)
     if spec.form != "spans" and (spec.keys % coords.key_count(like) or spec.walked_keys is not None):

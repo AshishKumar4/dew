@@ -728,20 +728,11 @@ def test_the_backward_is_on_par_interpreted():
                            ("sm80", "default")), width=64)
 
 
-@INTERPRETS
-def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
-    """Block-selected causal calls, FP8 block-mask prefill, tcgen05.chunks (64+256), fp32 bf16-parts
-    forward, 256-wide relaunch with/without sinks, and unseen Hopper-class target."""
-    from dew.nn.kv_cache import dequantize, quantize
-
-    # Block-selected causal forward+backward on sm90+sm80.
-    sp512 = template.spans(512, 512, 1, causal=True, runs=jnp.asarray(block_selected(512, 64)))
-    _check_spans("block-selected", sp512, (1, 512, 2, 1),
-                      (("sm90", "default"), ("sm90", "fused"), ("sm80", "default")),
-                      interpret=True, backward=True, width=64)
-
-    # Each query ranks complete four-key windows and keeps the incomplete tail.
-    # More windows than fit in a tile exercise the streamed interval walk.
+@pytest.mark.parametrize("interpret", [
+    pytest.param(True, marks=INTERPRETS, id="interpreted"),
+    pytest.param(False, marks=pytest.mark.gpu(reason="native indexed attention"), id="native")])
+def test_qsa_selected_windows_and_unfinished_tail(interpret):
+    """Compare selected runs to explicit ranking, then differentiate the indexed walk."""
     from dew.nn.qsa import QSA, QSAIndexer, qsa_runs, qsa_selection
 
     spec = QSA(2, 16, 256, 4)
@@ -749,6 +740,7 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
 
     def choose(indexer, x):
         qi, ki = indexer(x)
+
         def turn(keys, first):
             return keys
 
@@ -760,9 +752,22 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
     (runs, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
     selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=runs)
     np.testing.assert_array_equal(template.dense(selected), expected)
-    _check_spans("selected windows", selected, (1, 512, 2, 1),
-                 (("sm80", "default"), ("sm90", "default")), interpret=True, backward=True,
-                 include_forward=True)
+    targets_ = ("sm80", "sm90", "sm103") if interpret else (here(),)
+    _check_spans("selected windows", selected, (1, 512, 2, 1), [(gen, None) for gen in targets_],
+                 interpret=interpret, width=256, backward=True, include_forward=True, routed=False)
+
+
+@INTERPRETS
+def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
+    """Block-selected causal calls, FP8 block-mask prefill, tcgen05.chunks (64+256), fp32 bf16-parts
+    forward, 256-wide relaunch with/without sinks, and unseen Hopper-class target."""
+    from dew.nn.kv_cache import dequantize, quantize
+
+    # Block-selected causal forward+backward on sm90+sm80.
+    sp512 = template.spans(512, 512, 1, causal=True, runs=jnp.asarray(block_selected(512, 64)))
+    _check_spans("block-selected", sp512, (1, 512, 2, 1),
+                      (("sm90", "default"), ("sm90", "fused"), ("sm80", "default")),
+                      interpret=True, backward=True, width=64)
 
     # FP8 block-mask sparse prefill.
     def draw_fp8(seed: int):
