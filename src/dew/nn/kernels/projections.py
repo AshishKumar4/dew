@@ -381,7 +381,7 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
 
 # The recipe's gradient (`blockwise_fp8_projection`): a derivative of Dew's choosing (`Surrogate`).
 _blockwise_projection = bind(
-    Statement("test_a_blockwise_fp8_projection_holds_every_reverse_order",
+    Statement("test_a_recipe_projection_holds_every_reverse_order",
               law=Reverse(_projection_forward, _projection_backward), nondiff_argnums=(3, 4)),
     Realization(_projection_value, kind=Surrogate()))
 
@@ -587,7 +587,7 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
 
 # The MXFP8 recipe's gradient (`mxfp8_projection`): a derivative of Dew's choosing (`Surrogate`).
 _mx_projection = bind(
-    Statement("test_an_mxfp8_projection_holds_every_reverse_order", law=Reverse(_mx_forward, _mx_backward),
+    Statement("test_a_recipe_projection_holds_every_reverse_order", law=Reverse(_mx_forward, _mx_backward),
               nondiff_argnums=(3, 4)),
     Realization(_mx_value, kind=Surrogate()))
 
@@ -691,7 +691,7 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
 # scales constants of the step (a delayed recipe's, its history's; a whole matrix's), no gradient through
 # them.
 _nvfp4_projection = bind(
-    Statement("test_an_nvfp4_projection_holds_every_reverse_order",
+    Statement("test_a_recipe_projection_holds_every_reverse_order",
               law=Reverse(_nvfp4_forward, _nvfp4_backward), nondiff_argnums=(5, 6)),
     Realization(_nvfp4_value, kind=Surrogate()))
 
