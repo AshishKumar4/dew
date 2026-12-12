@@ -50,24 +50,6 @@ def deepgemm():
         return dict(loaded)
 
 
-def decode_e4m3fn(codes):
-    """E4M3FN bytes as float32, from their bit fields alone.
-
-    OCP FP8's E4M3: a sign bit, a four-bit exponent biased by seven, three
-    mantissa bits, no infinity, and S.1111.111 its only NaN. Spelled out
-    here so what a file holds is read by something that shares no code with
-    the writer, ml_dtypes and torch alike.
-    """
-    codes = np.asarray(codes, np.uint8)
-    exponent = ((codes >> 3) & 0xF).astype(np.int32)
-    mantissa = (codes & 0x7).astype(np.float32)
-    magnitude = np.where(exponent == 0, mantissa * np.float32(2.0 ** -9),
-                         (np.float32(1.0) + mantissa / np.float32(8.0))
-                         * np.exp2((exponent - 7).astype(np.float32)))
-    signed = np.where((codes >> 7) == 1, -magnitude, magnitude).astype(np.float32)
-    return np.where((exponent == 0xF) & (mantissa == 7), np.float32(np.nan), signed)
-
-
 def expanded(scale_inv, shape, block):
     """A block scale grid stretched over the elements each scale covers."""
     grid = np.repeat(np.repeat(scale_inv, block, axis=0), block, axis=1)

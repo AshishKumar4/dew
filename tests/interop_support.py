@@ -145,7 +145,7 @@ def dtype_arms(run):
 
 
 def torch_coder_walk(model, call, dtype, inputs) -> dict:
-    """A source autoencoder's vector-Jacobian product, as check 1 compares it (`coder_walk`): `call(model,
+    """A source autoencoder's vector-Jacobian product, as check 1 compares it: `call(model,
     operand)`'s outputs, a tuple, over a draw's channel-first `operand` at `dtype`, under the draw's
     `probes`, differentiated for the operand and every parameter the source trains
     (`reference_error.torch_with_gradients`, the parameters swapped in by `torch.func.functional_call`):
@@ -177,25 +177,6 @@ def torch_coder_walk(model, call, dtype, inputs) -> dict:
     return {"outputs": tuple(channels_last(output) for output in outputs),
             "operand": channels_last(grad_operand),
             "parameters": {name.removeprefix("model."): gradient for name, gradient in grad_weights.items()}}
-
-
-def coder_walk(call, params, layouts):
-    """Dew's arm of a source autoencoder's vector-Jacobian product (`torch_coder_walk`), run as given:
-    `call(params, operand)`'s outputs, a tuple, over a draw's channel-first `operand` moved channels last,
-    under its probes (`reference_error.with_gradients`), each of `layouts`' parameters' gradient written
-    into its source tensor's layout as an export writes it, by the source tensor's name."""
-    pulled = jax.jit(with_gradients(call))
-
-    @as_given
-    def walked(inputs):
-        probes = tuple(channels_last(probe) for probe in inputs["probes"])
-        outputs, grad_params, grad_operand = pulled(params, channels_last(inputs["operand"]), probes)
-        exported = {"autoencoder": grad_params}
-        return {"outputs": tuple(np.asarray(output) for output in outputs),
-                "operand": np.asarray(grad_operand),
-                "parameters": {layout.name.removeprefix("vae/"): np.asarray(layout.export(exported))
-                               for layout in layouts}}
-    return walked
 
 
 def transformers_arms(model, run, *, source=None, twin=None):
@@ -313,34 +294,6 @@ def packed(latent: np.ndarray) -> np.ndarray:
     return grouped.transpose(0, 1, 3, 5, 2, 4).reshape(batch, height * width // 4, channels * 4)
 
 
-PUBLISHED_SEEDS = 8
-"""Check 1's declared seeds for a published checkpoint's batches (`assert_published_checkpoint`)."""
-
-
-def assert_published_checkpoint(checkpoint: str, revision: str, name: str) -> None:
-    """A published checkpoint at its pinned `revision`, run as `tools.wrapper_checkpoint_parity` runs it
-    (`checkpoint_runs`): each batch's logits at every position on par with the reference's fp32 run over
-    the text and image prompts PUBLISHED_SEEDS draw (`parity_batches`), its float64 run the truth (check 1),
-    and Dew's greedy continuation of the first draw the reference's wherever every step's top reference
-    logit clears the next by the gate's selection margin (`selection_margins.MARGIN`), so that float32
-    rounding cannot pick another token. A continuation with a step nearer a tie decides nothing, and is
-    not compared."""
-    from selection_margins import MARGIN, top_margin
-
-    from tools.wrapper_checkpoint_parity import checkpoint_runs, parity_batches
-
-    runs = checkpoint_runs(checkpoint, revision)
-    for index, modality in enumerate(("text", "image")):
-        def draw(seed, index=index):
-            return (parity_batches(runs.processor, runs.model_type, seed)[index],)
-
-        assert_as_exact(as_given(runs.dew), as_given(runs.reference), draw, f"published {name} {modality}",
-                        seeds=PUBLISHED_SEEDS, truth_fn=as_given(runs.truth))
-        mine, theirs, logits = runs.continued(draw(0)[0])
-        if np.all(top_margin(np.asarray(logits, np.float64), 1) > MARGIN):
-            np.testing.assert_array_equal(mine, theirs)
-
-
 def written_tensors(directory) -> dict[str, np.ndarray]:
     """Every tensor a saved checkpoint holds, by its name in its file: its safetensors shards and a slot
     readout's `readout_head.pt` where it writes one."""
@@ -418,15 +371,6 @@ def assert_transformer_exports(source: Path, name: str, layouts, params) -> None
 def channels_last(array) -> np.ndarray:
     """A channels-first source array `[B, C, ...]` channels last `[B, ..., C]`."""
     return np.moveaxis(np.asarray(array), 1, -1)
-
-
-def posterior_of(moments) -> tuple[jax.Array, jax.Array]:
-    """The posterior's mean and standard deviation, split from an encoder's stacked moments as
-    Diffusers' `DiagonalGaussianDistribution` splits them."""
-    from dew.nn.autoencoders.kl import posterior_moments
-
-    mean, log_variance = posterior_moments(moments)
-    return mean, jnp.exp(0.5 * log_variance)
 
 
 def assert_walk_as_recorded(path: Path, label: str, draw, call, params, layouts, *, wide,

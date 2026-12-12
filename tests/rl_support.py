@@ -107,16 +107,6 @@ def recorded_grpo_config(tmp_path, *cli: str, prompt: str = "hi there " * 8, **o
                             "--trainer.log-every", "1", *cli], default=default)
 
 
-class Published:
-    """An asynchronous scheduler's publisher that serves no weights: it takes each version published as
-    loaded."""
-
-    version = 0
-
-    def load(self, variables, version):
-        self.version = version
-
-
 def rollout_prompts() -> dict:
     """Eight left-padded prompts whose lengths and EOS timing differ by rank.
 
