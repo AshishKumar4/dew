@@ -32,6 +32,7 @@ from dew.nn.kernels.gemm import (
     gemm_t,
     mxfp8_finished,
     mxfp8_product,
+    mxfp8_takes,
     nvfp4_block_finished,
     nvfp4_block_product,
 )
@@ -548,18 +549,15 @@ def _mx_forward(x, w, group_blocks, out_dtype, interpret):
     return _mx_value(x, w, group_blocks, out_dtype, interpret), (x, w, group_blocks)
 
 
-def _one_group_tokens(x: jax.Array, cotangent: jax.Array, group_blocks: jax.Array
-                      ) -> tuple[jax.Array, jax.Array] | None:
+def _one_group_tokens(x: jax.Array, group_blocks: jax.Array) -> tuple[jax.Array, jax.Array] | None:
     """A one-group projection's kernel gradient as its recipe's own block-scaled product over the tokens
-    (`_mx_backward`'s, `_nvfp4_backward`'s), `x`'s depth its rows: the cotangent's rows past the group zeroed,
-    as a one-group bank `[1, rows, width]` to quantize along the tokens, and the depth's 128-row blocks, the
-    product's one group. None for several groups or a depth of no whole blocks, each group's product its
-    own."""
+    (`_mx_backward`'s, `_nvfp4_backward`'s), `x`'s depth its rows: the group's rows (int32, the bound past
+    which the cotangent's rows read as zeros) and the depth's 128-row blocks, the product's one group. None
+    for several groups or a depth of no whole blocks, each group's product its own."""
     if group_blocks.shape != (1,) or x.shape[1] % SCALE_DEPTH:
         return None
-    routed = jnp.arange(cotangent.shape[0], dtype=jnp.int32) < group_blocks[0].astype(jnp.int32) * SCALE_DEPTH
-    return (jnp.where(routed[:, None], cotangent, 0)[None],
-            jnp.asarray([x.shape[1] // SCALE_DEPTH], jnp.int32))
+    live = group_blocks[0].astype(jnp.int32) * SCALE_DEPTH
+    return live, jnp.asarray([x.shape[1] // SCALE_DEPTH], jnp.int32)
 
 
 def _mx_backward(out_dtype, interpret, residuals, cotangent):
@@ -569,16 +567,27 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
                         out_dtype=x.dtype, interpret_on_cpu=interpret, decoded=_mx_decoded(cotangent, w))
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
     # scale: a 128-row group's blocks hold whole 32s.
-    if (one := _one_group_tokens(x, cotangent, group_blocks)) is not None:
-        kept, blocks = one
-        d_w = mxfp8_product(MxFp8.quantized(x, transpose=True), MxFp8.quantized(kept, transpose=True), blocks,
-                            out_dtype=w.dtype, interpret_on_cpu=interpret,
+    sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
+
+    def decoded_product(decoded):
+        # Each operand's values quantized along the tokens in one launch apiece, never its codes stored and
+        # decoded again, contracted over each group's rows (the group sizes bound the cotangent's).
+        rows, cotangents = (MxFp8.dequantized(each, transpose=True, dtype=decoded) for each in (x, cotangent))
+        return gemm_t(rows, cotangents, sizes, out_dtype=w.dtype, precision=jax.lax.Precision.DEFAULT,
+                      interpret_on_cpu=interpret)
+
+    one = _one_group_tokens(x, group_blocks)
+    tokens = cotangent[None]
+    if one is not None and mxfp8_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(tokens, transpose=True),
+                                       one[1], out_dtype=w.dtype, whole=launched_whole(x, tokens),
+                                       interpret_on_cpu=interpret):
+        # The template's product over the tokens, whose operands alone are quantized to codes.
+        live, blocks = one
+        rows, kept = MxFp8.quantized(x, transpose=True), MxFp8.quantized(tokens, transpose=True, live=live)
+        d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
                             decoded=_mx_decoded(x, cotangent))[None]
     else:
-        rows = MxFp8.quantized(x, transpose=True).decoded(jnp.bfloat16).T
-        cotangents = MxFp8.quantized(cotangent, transpose=True).decoded(jnp.bfloat16).T
-        d_w = gemm_t(rows, cotangents, (group_blocks * SCALE_DEPTH).astype(jnp.int32), out_dtype=w.dtype,
-                     precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret)
+        d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x, cotangent))
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
 # The MXFP8 recipe's gradient (`mxfp8_projection`): a derivative of Dew's choosing (`Surrogate`).
@@ -715,13 +724,14 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
                               out_dtype=x.dtype, interpret_on_cpu=interpret)
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale: a
     # 128-row group's blocks hold whole 16s.
-    if (one := _one_group_tokens(x, cotangent, group_blocks)) is not None:
+    if (one := _one_group_tokens(x, group_blocks)) is not None:
         # Its tensor scales applied once after the sums as the forward's and the input gradient's are; the
         # zeroed rows whole scale blocks under the cotangent's given tensor scale, the group's codes and
         # scales the grouped path's.
-        kept, blocks = one
+        live, blocks = one
         d_w = nvfp4_block_product(NvFp4Block.quantized(x, x_scale, transpose=True),
-                                  NvFp4Block.quantized(kept, pulled.scale, transpose=True), blocks,
+                                  NvFp4Block.quantized(cotangent[None], pulled.scale, transpose=True,
+                                                       live=live), blocks,
                                   out_dtype=w.dtype, interpret_on_cpu=interpret)[None]
     else:
         rows = NvFp4Block.quantized(x, x_scale, transpose=True)

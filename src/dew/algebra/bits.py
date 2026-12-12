@@ -15,7 +15,7 @@ import functools
 import hashlib
 import itertools
 import operator
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -1040,25 +1040,39 @@ def nvfp4_coded(x: jax.Array, tensor: jax.Array | None = None) -> tuple[jax.Arra
     return codes.reshape(x.shape), scales, tensor
 
 
-def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, encoded: bool = False):
+def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, encoded: bool = False,
+                 over: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
+                 candidate: Callable[[jax.Array], jax.Array] | None = None):
     """Quantize each group of sixteen along `axis`, in source layout. The tensor scale
     divides once, rounded to fp32. Its block's scale is the least E4M3 value at or
-    above that block's largest quotient over six. A supplied scale may saturate both."""
+    above that block's largest quotient over six. A supplied scale may saturate both.
+    Two hooks a kernel tracing the rule supplies (a Pallas Triton launch's, which lowers
+    no platform branch or barrier), None today's arithmetic: `over(blocks, tensor)`, the
+    per-element quotient alone, the caller's division. The bytes are the rule's exactly
+    only under IEEE fp32 division rounded to nearest with subnormals kept; a faster one
+    (`div.full`) may move a code whose quotient lies within its error of an E2M1
+    midpoint, and a block's scale by one E4M3 step where its peak lies within it of six
+    times an E4M3 value; `candidate(x)`, the E4M3FN code of
+    `x` that `fake_quant.fp8_codes`' CUDA arm gives (float8_e4m3fn), clipped to +-448 then
+    rounded to nearest even. `_scale_ceiling` corrects a candidate one step low alone; a NaN never
+    reaches it (the peak masks it), and an infinite peak clips to 448, never to NaN."""
     quotient = _quotient_at(blocks.dtype)
     tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), quotient) if tensor is None
               else nvfp4_given_scale(tensor))
-    if _cache.TARGETED_DIVISION.value and blocks.dtype == jnp.float32:
+    if over is not None:
+        quotients = over(blocks, tensor)
+    elif _cache.TARGETED_DIVISION.value and blocks.dtype == jnp.float32:
         # Only the per-element quotient has a dynamic divisor. Keep the scalar
         # scale calculation exact even if XLA rewrites division by a constant.
-        over = jax.lax.platform_dependent(blocks, jax.lax.optimization_barrier(tensor),
-                                          cuda=divided_exactly, default=quotient)
+        quotients = jax.lax.platform_dependent(blocks, jax.lax.optimization_barrier(tensor),
+                                               cuda=divided_exactly, default=quotient)
     else:
-        over = quotient(blocks, tensor)
+        quotients = quotient(blocks, tensor)
     # Keep subnormal maxima on flushing backends. A finite value yielding NaN does
     # not set a block peak (zero over zero beside a nonzero value, for example).
     word = jnp.uint32
     infinity = word(0x7F800000)
-    magnitude = jax.lax.bitcast_convert_type(over, word) & word(0x7FFFFFFF)
+    magnitude = jax.lax.bitcast_convert_type(quotients, word) & word(0x7FFFFFFF)
     peak = jnp.max(jnp.where((magnitude > infinity) & jnp.isfinite(blocks), word(0), magnitude), axis=axis)
     # A negative or NaN tensor scale, or an all-zero block at scale zero, gets
     # a NaN block scale. Keep 0/0's positive NaN for the code of a mixed block.
@@ -1069,15 +1083,16 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     # exact, and a step above it divides to at least 2/3 ulp above the boundary.
     # At zero, the first three subnormal words divided by six round to zero.
     largest = jax.lax.bitcast_convert_type(peak, jnp.float32)
-    candidate = fp8_codes(largest * np.float32(1 / E2M1_MAX), stored=True)
-    limit = jax.lax.bitcast_convert_type(candidate.astype(jnp.float32) * E2M1_MAX, word)
-    nearest = jax.lax.bitcast_convert_type(candidate, jnp.uint8).astype(word)
+    ratio = largest * np.float32(1 / E2M1_MAX)
+    code = fp8_codes(ratio, stored=True) if candidate is None else candidate(ratio)
+    limit = jax.lax.bitcast_convert_type(code.astype(jnp.float32) * E2M1_MAX, word)
+    nearest = jax.lax.bitcast_convert_type(code, jnp.uint8).astype(word)
     rounded = _scale_ceiling(nearest, jnp.maximum(limit, word(3)), peak)
     stored = jnp.where(invalid, word(E4M3.nan), rounded).astype(jnp.uint8)
     scales = jax.lax.bitcast_convert_type(stored, jnp.float8_e4m3fn)
     each = jnp.expand_dims(scales.astype(jnp.float32), axis)
     positive = each > 0
-    values = jnp.where(positive, jnp.where(magnitude > infinity, jnp.inf, over), 0)
+    values = jnp.where(positive, jnp.where(magnitude > infinity, jnp.inf, quotients), 0)
     codes = e2m1_quotient(values, jnp.where(positive, each, 1), encoded=encoded)
     return codes, scales, tensor
 

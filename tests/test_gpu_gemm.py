@@ -262,11 +262,14 @@ def _chain_cells() -> tuple[Cell, ...]:
 def _encode_cells() -> tuple[Cell, ...]:
     """The quantize epilogue's FP8 encodes: `bits.encode_form`'s PTX inline (`inline_forms.registers`),
     which the interpreter runs as the form's evaluation instead (algebra.md §7.3, row 14105)."""
-    return tuple(
-        Cell(f"the quantize epilogue's {name} encode is bits.encoded's on {gpu}",
-             functools.partial(gemm_nvfp4.the_quantize_epilogue_encodes_as_bits_encoded, minifloat), gpu,
-             mosaic=gpu == "sm80", fault=INLINE_ENCODE, at_run=EXACT_CODES)
-        for gpu in ("sm90", "sm80") for name, minifloat in (("E4M3", bits.E4M3), ("E5M2", bits.E5M2)))
+    return (
+        *(Cell(f"the quantize epilogue's {name} encode is bits.encoded's on {gpu}",
+               functools.partial(gemm_nvfp4.the_quantize_epilogue_encodes_as_bits_encoded, minifloat), gpu,
+               mosaic=gpu == "sm80", fault=INLINE_ENCODE, at_run=EXACT_CODES)
+          for gpu in ("sm90", "sm80") for name, minifloat in (("E4M3", bits.E4M3), ("E5M2", bits.E5M2))),
+        Cell("an NVFP4 launch writes its quantizer's bytes, div.rn.f32 holding them",
+             functools.partial(gemm_nvfp4.an_nvfp4_launch_writes_its_quantizers_bytes, interpret=False),
+             "sm90", at_run=EXACT_CODES, native={"launch": "nvfp4 quantize", "division": "div.rn.f32"}))
 
 
 def _syrk_and_tail_cells():

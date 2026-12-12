@@ -42,7 +42,7 @@ import functools
 import types
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -59,7 +59,7 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection, targets, xla_products
-from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
+from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import (
     MX_CELLS,
@@ -1478,6 +1478,80 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     return out
 
 
+def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype, whole: bool,
+                interpret_on_cpu: bool = False) -> bool:
+    """Whether `mxfp8_product` into `out_dtype` runs the template on operands laid as `lhs` and `matrices`
+    (their codes and scales abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources),
+    decided as its selector decides and published nowhere: a caller forms its operands' codes only on the
+    route that reads them, its other route's operands its own (`projections._mx_backward`'s dequantized
+    kernel gradient)."""
+    case = _scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, dtypes=(jnp.dtype(out_dtype),),
+                   whole=whole).case
+    return selection.decided(MXFP8, case).kernel == 'mosaic'
+
+
+class _Scaled(NamedTuple):
+    """A block-scaled call's launch, its hooks, stored dtype, row tables and output forms, and the case its
+    selector weighs (`_scaled`)."""
+
+    launch: grouped_quantized.MosaicMxGmm
+    hooks: Hooks
+    stored: str
+    tables: tuple
+    out_forms: tuple | None
+    case: ScaledCase
+
+
+def _scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, interpret: bool,
+            gather: jax.Array | None = None, *, epilogue: Callable | None = None, sides: tuple = (),
+            side_axes: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),), out_forms: tuple | None = None,
+            dense: bool = False, whole: bool) -> _Scaled:
+    """`_block_scaled`'s call as its selector weighs it, from its operands' shapes alone (`lhs` and
+    `matrices` arrays or `MxFp8.laid`'s abstract ones), placed `whole`."""
+    from dew.nn.kernels import grouped_quantized
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    from .templates.gemm import quantized
+
+    launch = grouped_quantized.MosaicMxGmm()
+    tables = (() if gather is None else (gather,))
+    out_forms = quantized.forms_of(out_forms, dtypes) or None
+    hooks = NO_HOOKS if epilogue is None else Hooks(
+        epilogue=epilogue, epilogue_axes=side_axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
+        out_forms=out_forms)
+    stored = dtypes[0].name
+    # Gathered rows' block scales are the same table's rows of the rows' scales, laid out for the products:
+    # planned from `mosaic_sm100.scale_tiles` alone so gathers and tiling run only in the chosen branch.
+    rows_count = lhs.scales.shape[0] if gather is None else gather.shape[0]
+    rows_scales_spec = jax.ShapeDtypeStruct((rows_count, *lhs.scales.shape[1:]), lhs.scales.dtype)
+    mat_scales_spec = jax.ShapeDtypeStruct(matrices.scales.shape, matrices.scales.dtype)
+    sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
+    tileable = all(mosaic_sm100.scales_tileable(each) for each in (rows_scales_spec, mat_scales_spec))
+
+    def _tiled_spec(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
+        *lead, rows_dim, cols_dim = spec.shape
+        return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows_dim, cols_dim)), spec.dtype)
+
+    scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
+    codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
+    tables_spec = _abstract(*tables)
+
+    def bound():
+        # The launch bound to the call's specs alone, where the selector weighs the template.
+        return None if scales_spec is None else launch.bind(
+            *codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec, out_dtype=stored,
+            trans_rhs=True, interpret=interpret, scales=scales_spec, hooks=hooks, dense=dense)
+
+    # Its cell its extents and walk (`selection.Op`'s lookup); with an epilogue, its program's digest too,
+    # read only where its generation declares an epilogue's cell of those extents: no other call traces it.
+    cell = _block_shape(lhs, matrices, gather, dense)
+    if epilogue is not None:
+        cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                                  dtypes=dtypes, out_forms=out_forms)
+                if _epilogue_declared(op, lhs, matrices, gather, dense) else None)
+    return _Scaled(launch, hooks, stored, tables, out_forms, _scaled_case(launch, cell, bound, whole=whole))
+
+
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
                    out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
                    decoded=jnp.float32, apart: Callable[[], tuple] | None = None) -> tuple[jax.Array, ...]:
@@ -1511,40 +1585,13 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     epilogue of its `sides` (each at its `side_axes`; `nvfp4_block_finished`), XLA's the same function of its
     sums (`_finished`). `apart`, where given, a caller's same outputs from its products apart, each on its
     own route: an epilogue's call the template does not take (none named, no receipt's cell) runs it."""
-    from dew.nn.kernels import grouped_quantized
     from dew.nn.kernels.templates import mosaic_sm100
 
-    from .templates.gemm import quantized
-
-    launch = grouped_quantized.MosaicMxGmm()
     tables = (() if gather is None else (gather,))
-    out_forms = quantized.forms_of(out_forms, dtypes) or None
-    hooks = NO_HOOKS if epilogue is None else Hooks(
-        epilogue=epilogue, epilogue_axes=side_axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
-        out_forms=out_forms)
-    stored = dtypes[0].name
-    # Gathered rows' block scales are the same table's rows of the rows' scales, laid out for the products:
-    # planned from `mosaic_sm100.scale_tiles` alone so gathers and tiling run only in the chosen branch.
-    rows_count = lhs.scales.shape[0] if gather is None else gather.shape[0]
-    rows_scales_spec = jax.ShapeDtypeStruct((rows_count, *lhs.scales.shape[1:]), lhs.scales.dtype)
-    mat_scales_spec = jax.ShapeDtypeStruct(matrices.scales.shape, matrices.scales.dtype)
-    sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
-    tileable = all(mosaic_sm100.scales_tileable(each) for each in (rows_scales_spec, mat_scales_spec))
-
-    def _tiled_spec(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
-        *lead, rows_dim, cols_dim = spec.shape
-        return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows_dim, cols_dim)), spec.dtype)
-
-    scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
-
-    codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
-    tables_spec = _abstract(*tables)
-
-    def bound():
-        # The launch bound to the call's specs alone, where the selector weighs the template.
-        return None if scales_spec is None else launch.bind(
-            *codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec, out_dtype=stored,
-            trans_rhs=True, interpret=interpret, scales=scales_spec, hooks=hooks, dense=dense)
+    operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
+    launch, hooks, stored, tables, out_forms, case = _scaled(
+        lhs, matrices, group_blocks, op, interpret, gather, epilogue=epilogue, sides=sides,
+        side_axes=side_axes, dtypes=dtypes, out_forms=out_forms, dense=dense, whole=launched_whole(*operands))
 
     def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
@@ -1566,15 +1613,6 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
                      trans_rhs=True, interpret=interpret, scales=scales, hooks=hooks, dense=dense)
         return (out,) if epilogue is None else tuple(out)
 
-    operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    # Its cell its extents and walk (`selection.Op`'s lookup); with an epilogue, its program's digest too,
-    # read only where its generation declares an epilogue's cell of those extents: no other call traces it.
-    cell = _block_shape(lhs, matrices, gather, dense)
-    if epilogue is not None:
-        cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
-                                  dtypes=dtypes, out_forms=out_forms)
-                if _epilogue_declared(op, lhs, matrices, gather, dense) else None)
-    case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
     route = selection.decided(op, case)
     if apart is not None and route.kernel != 'mosaic':
         # An epilogue's call the template does not take, where its caller has the products apart: theirs,

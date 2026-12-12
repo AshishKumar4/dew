@@ -63,6 +63,7 @@ class Kernels:
     narrow_copies: Literal['off', 'on'] | None = None
     nvfp4: Literal['packed', 'xla'] | None = None
     nvfp4_block: Literal['mosaic', 'xla'] | None = None
+    nvfp4_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None
     qkv: Literal['apart', 'joined'] | None = None
     rms_norm: Literal['pallas', 'xla'] | None = None

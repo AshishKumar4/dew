@@ -4,6 +4,7 @@ on the projections whose role it takes, the rest in the run's dtypes."""
 import contextlib
 import dataclasses
 import functools
+import itertools
 
 import flax.linen as nn
 import jax
@@ -375,7 +376,9 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
 @pytest.mark.parametrize("program", ["jitted", "op by op", "launched"])
 def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
     """Padded blocks and non-square grouped matrices agree in both storage orders; one launch
-    (`mx_quantize.launch`, interpreted) writes XLA's bytes in each, at NaN, infinities and subnormals too."""
+    (`mx_quantize.launch`, interpreted) writes XLA's bytes in each, at NaN, infinities and subnormals too, its
+    values alone in the source's layout (`decoded_launch`) the decoded codes', and a bound on the live rows
+    (`live`) quantizes the rows past it as zeros, in the launch and in XLA's arithmetic alike."""
     from dew.nn.kernels import mx_quantize
     from dew.nn.kernels.formats import MxFp8
 
@@ -402,12 +405,28 @@ def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
             np.testing.assert_array_equal(np.asarray(out)[..., :32], x[..., :32])
     if program == "launched":  # named on a B300, the quantizer's route is the launch, lowered for CUDA
         mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm103")
-        for transpose in (False, True):
+        for transpose, entry in itertools.product((False, True), (MxFp8.quantized, MxFp8.dequantized)):
             with (generation.assumed("sm103"), jax.sharding.use_abstract_mesh(mesh),
                   generation.routes() as routes, generation.chosen(mx_quantize="pallas")):
-                jax.jit(functools.partial(MxFp8.quantized, transpose=transpose)).trace(
+                jax.jit(functools.partial(entry, transpose=transpose)).trace(
                     jax.ShapeDtypeStruct((256, 2560), jnp.bfloat16)).lower(lowering_platforms=("cuda",))
             assert [(route.choice, route.kernel) for route in routes] == [("mx_quantize", "pallas")], routes
+        for transpose, source in ((False, x), (True, x.swapaxes(-1, -2))):
+            decoded = mx_quantize.decoded_launch(jnp.asarray(source), transpose=transpose, interpret=True,
+                                                 dtype=jnp.float32)
+            np.testing.assert_array_equal(decoded, values.swapaxes(-1, -2) if transpose else values)
+        # Each matrix's rows past the bound, whichever way its blocks lie: 32 of each group's 64 blocked
+        # along them, 2 of each matrix's 3 blocked along the depth.
+        for transpose, source, live in ((True, x.swapaxes(-1, -2), 32), (False, x, 2)):
+            kept = np.arange(source.shape[-2])[:, None] < live
+            with generation.chosen(mx_quantize="xla"):
+                zeroed = MxFp8.quantized(np.where(kept, source, 0), transpose=transpose)
+                bounded = MxFp8.quantized(source, transpose=transpose, live=jnp.int32(live))
+            launched = MxFp8(*mx_quantize.launch(jnp.asarray(source), transpose=transpose, interpret=True,
+                                                 live=jnp.int32(live)))
+            for got in (bounded, launched):
+                for a, b in ((got.codes, zeroed.codes), (got.scales, zeroed.scales)):
+                    np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
 
 
 def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():

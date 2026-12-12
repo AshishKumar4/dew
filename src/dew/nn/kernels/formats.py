@@ -9,7 +9,7 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -372,17 +372,26 @@ class MxFp8:
     scales: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array, *, transpose: bool = False) -> "MxFp8":
+    def quantized(cls, x: jax.Array, *, transpose: bool = False, live: jax.Array | None = None) -> "MxFp8":
         """OCP MX: scale each 32 values by their largest binary exponent less eight,
         then round and saturate to E4M3. Reduce in source layout, even when the product
-        needs its last two axes transposed, and write the codes in contraction order."""
-        from dew.nn import fake_quant
+        needs its last two axes transposed, and write the codes in contraction order.
+        `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros."""
         from dew.nn.kernels import mx_quantize
 
         x = jnp.asarray(x)
         # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
-        if (launched := mx_quantize.quantized(x, transpose=transpose)) is not None:
+        if (launched := mx_quantize.quantized(x, transpose=transpose, live=live)) is not None:
             return cls(*launched)
+        return cls._arithmetic(x, transpose=transpose, live=live)
+
+    @classmethod
+    def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None) -> "MxFp8":
+        """`quantized`'s arithmetic in XLA, no selector asked."""
+        from dew.nn import fake_quant
+
+        if live is not None:
+            x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
         wide = at_least_fp32(x.dtype)
         if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
             x = x.astype(wide)
@@ -398,12 +407,43 @@ class MxFp8:
             scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)
         return cls(fake_quant.fp8_codes(scaled, stored=True), scales)
 
+    @staticmethod
+    def laid(x, *, transpose: bool = False) -> "Laid":
+        """`quantized`'s operand of `x` abstract: its codes and scales as shapes and dtypes alone, what a
+        product's selector weighs before any quantization runs (`gemm.mxfp8_takes`)."""
+        shape = (*x.shape[:-2], x.shape[-1], x.shape[-2]) if transpose else tuple(x.shape)
+        return Laid(jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((*shape[:-1], shape[-1] // formats_of.MXFP8.depth),
+                                         formats_of.MXFP8.scale))
+
+    @classmethod
+    def dequantized(cls, x: jax.Array, *, transpose: bool = False, dtype=jnp.float32) -> jax.Array:
+        """`x`'s values quantized (`quantized`'s, along its rows with `transpose`) and decoded (`decoded`'s in
+        `dtype`), in `x`'s own layout: one launch where its selector takes the call, the codes never stored
+        (`mx_quantize.decoded_launch`), else the two in XLA."""
+        from dew.nn.kernels import mx_quantize
+
+        x = jnp.asarray(x)
+        if mx_quantize.launched(mx_quantize.QUANTIZE, x, transpose=transpose):
+            # Its derivative zero, a rounding's: the launch reads `x` past a gradient stop.
+            return mx_quantize.decoded_launch(jax.lax.stop_gradient(x), transpose=transpose,
+                                              interpret=mx_quantize.interpreted(), dtype=dtype)
+        values = cls._arithmetic(x, transpose=transpose).decoded(dtype)
+        return values.swapaxes(-1, -2) if transpose else values
+
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. A NaN code keeps
         its sign at a valid scale; scale byte 255 gives a positive quiet NaN (OCP MX 5.4.1)."""
         exponent, invalid = e8m0_exponents(self.scales)
         exponent, invalid = (jnp.repeat(x, formats_of.MXFP8.depth, axis=-1) for x in (exponent, invalid))
         return _decode_mxfp8(jax.dtypes.canonicalize_dtype(dtype), self.codes, exponent, invalid)
+
+
+class Laid(NamedTuple):
+    """A block-scaled operand's codes and scales as shapes and dtypes alone (`MxFp8.laid`)."""
+
+    codes: jax.ShapeDtypeStruct
+    scales: jax.ShapeDtypeStruct
 
 
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
@@ -525,11 +565,21 @@ class NvFp4Block:
     scale: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *,
-                  transpose: bool = False) -> "NvFp4Block":
+    def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *, transpose: bool = False,
+                  live: jax.Array | None = None) -> "NvFp4Block":
         """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
-        Only the codes and scales a transposed product reads change orientation."""
+        Only the codes and scales a transposed product reads change orientation. `live`, an int32 scalar:
+        the rows (the last axis but one) from it on read as zeros, a tensor scale of `x`'s own too."""
+        from dew.nn.kernels import nvfp4_quantize
+
         x = jnp.asarray(x)
+        # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes in the
+        # accurate forms; the fast forms' division may round a quotient at a code's midpoint otherwise.
+        launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live)
+        if launched is not None:
+            return cls.packed(*launched)
+        if live is not None:
+            x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
         blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
         values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis, tensor_scale)
         values = values.reshape(x.shape)

@@ -27,8 +27,10 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
                     jax.eval_shape(train, *(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in operands))
                 taken = [(r.kernel, r.forced) for r in routes if r.choice == choice]
                 # The forward's and input gradient's cells measured; the one-group kernel gradient, its
-                # product over the tokens, at a cell no receipt timed.
-                assert taken == [(expected, None)] * 2 + [("xla", None)], (preset, rows, taken)
+                # product over the tokens, at a cell no receipt timed: NVFP4's in XLA, MXFP8's apart, its
+                # operands dequantized in one launch apiece and contracted by `gemm_t`.
+                tail = [("xla", None)] if choice == generation.Choice.NVFP4_BLOCK else []
+                assert taken == [(expected, None)] * 2 + tail, (preset, rows, taken)
         # A gated MLP's chain at a measured cell, whose up epilogue no receipt names: its three products on
         # their measured routes, as apart; MXFP8's hidden activation quantized by the measured launch.
         shapes = ((24576, 2560), (2560, 9216), (2560, 9216), (9216, 2560))
