@@ -1355,14 +1355,15 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
             with own_streams(loader, share) as stream:
                 before, _ = read(loader, 4, stream)
                 place = stream.get_state()
-                read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
+                read(loader, 2, stream)  # Read-ahead after the commit is never trained.
             with own_streams(loader, share) as ending:
                 ended = ending.ending(ending.ending(place))
                 after, _ = read(loader, 20, ending)
             saved = json.loads(ended)[STEP_PHASES]
             assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
                                                                                        [10**6, 10**6 + 1]]
-            assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
+            assert {phase for _, phase in before} == {Phase(0)}
+            assert {phase for _, phase in after} == {Phase(2)}
             with own_streams(loader, share) as resumed:
                 resumed.set_state(ended)
                 assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"

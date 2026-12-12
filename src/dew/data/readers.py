@@ -17,7 +17,14 @@ from dew import _position
 from dew._records import JSON, json_value, record
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.dataset import (
-    Closeable, DataPartition, Ends, Forwarding, GlobalReader, Position, Reader, _CheckpointableMapping,
+    Closeable,
+    DataPartition,
+    Ends,
+    Forwarding,
+    GlobalReader,
+    Position,
+    Reader,
+    _CheckpointableMapping,
 )
 from dew.data.mixing import CorpusCounts, data_metrics, state_counts
 from dew.data.pipeline import HostStep, Map
