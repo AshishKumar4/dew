@@ -164,25 +164,24 @@ def test_mosaic_forward_and_certified_prologues_interpreted():
     cos, sin = _angles(width)
     tiles1 = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA)
 
+    def variants(qw, kw):
+        both = hooks(qw, kw, width, weighed)
+        angled = template.Hooks(query=Hook(_angled, (Side(qw, template.Kind.WIDTH), cos, sin)))
+        return {"angled": angled, "cert_key": dataclasses.replace(both, query=NO_HOOK), "cert_both": both}
+
     def ours_small(q, k, v, qw, kw):
-        h_ang = template.Hooks(query=Hook(_angled, (Side(qw, template.Kind.WIDTH), cos, sin)))
-        h_both = hooks(qw, kw, width, weighed)
-        h_key = dataclasses.replace(h_both, query=NO_HOOK)
+        choices = variants(qw, kw)
         with _device(interpret=True, target=target):
             with _pinned(tiles1):
-                out_ang = attention_mosaic.forward(q, k, v, spans, h_ang, interpret=True)
+                result = {"angled": attention_mosaic.forward(q, k, v, spans, choices.pop("angled"),
+                                                             interpret=True)}
             with jax.default_matmul_precision("default"):
-                _, (c_key, _, _) = attention_mosaic.certified(q, k, v, spans, h_key, interpret=True)
-                _, (c_both, _, _) = attention_mosaic.certified(q, k, v, spans, h_both, interpret=True)
-        return {"angled": out_ang, "cert_key": c_key, "cert_both": c_both}
+                for name, h in choices.items():
+                    _, (result[name], _, _) = attention_mosaic.certified(q, k, v, spans, h, interpret=True)
+        return result
 
     def ref_small(q, k, v, qw, kw):
-        h_ang = template.Hooks(query=Hook(_angled, (Side(qw, template.Kind.WIDTH), cos, sin)))
-        h_both = hooks(qw, kw, width, weighed)
-        h_key = dataclasses.replace(h_both, query=NO_HOOK)
-        return {"angled": template.reference(q, k, v, spans, h_ang),
-                "cert_key": template.reference(q, k, v, spans, h_key),
-                "cert_both": template.reference(q, k, v, spans, h_both)}
+        return {name: template.reference(q, k, v, spans, h) for name, h in variants(qw, kw).items()}
 
     assert_as_exact(jax.jit(ours_small), jax.jit(ref_small), lambda s: drawing(jnp.bfloat16, width)(s)[:5],
                     "mosaic angled and certified prologues", seeds=SEEDS)
@@ -202,32 +201,34 @@ def test_public_attention_prologues_and_output_hooks_match_reference():
     routes = ("template", "reference", "xla")
     freq = frequencies(width)
 
-    def run_all(q, k, v, qw, kw, gate, dq, dg):
-        out = {}
-        for impl in routes:
-            fn_p = with_gradients(lambda q, k, v, qw, kw, impl=impl: scaled_dot_product_attention(
-                q, k, v, causal=True, implementation=impl,
-                query_prologue=Hook(_angled, (Side(qw, template.Kind.WIDTH), cos, sin)),
-                key_prologue=Hook(_angled, (Side(kw, template.Kind.WIDTH), cos, sin))))
-            fn_g = with_gradients(lambda q, k, v, g, impl=impl: scaled_dot_product_attention(
-                q, k, v, causal=True, implementation=impl,
-                output_hook=Hook(_gated, (Side(g, template.Kind.OUTPUT),))))
-            out[f"pro-{impl}"] = fn_p(q, k, v, qw, kw, dq)
-            out[f"gate-{impl}"] = fn_g(q, k, v, gate, dg)
-        return out
+    def run_all(q, k, v, qw, kw, gate, do):
+        def angled(weight):
+            return Hook(_angled, (Side(weight, template.Kind.WIDTH), cos, sin))
+
+        def run(impl):
+            def pro(q, k, v, qw, kw):
+                return scaled_dot_product_attention(q, k, v, causal=True, implementation=impl,
+                                                    query_prologue=angled(qw), key_prologue=angled(kw))
+
+            def gated(q, k, v, g):
+                hook = Hook(_gated, (Side(g, template.Kind.OUTPUT),))
+                return scaled_dot_product_attention(q, k, v, causal=True, implementation=impl,
+                                                    output_hook=hook)
+
+            return with_gradients(pro)(q, k, v, qw, kw, do), with_gradients(gated)(q, k, v, gate, do)
+        return {impl: run(impl) for impl in routes}
 
     ref_p = with_gradients(lambda q, k, v, qw, kw: template.reference(
         _written_out(q, qw, freq), _written_out(k, kw, freq), v, spans))
     ref_g = with_gradients(lambda q, k, v, g: _gated(template.reference(q, k, v, spans), g))
 
-    def run_ref(q, k, v, qw, kw, gate, dq, dg):
-        p, g = ref_p(q, k, v, qw, kw, dq), ref_g(q, k, v, gate, dg)
-        return {**{f"pro-{r}": p for r in routes}, **{f"gate-{r}": g for r in routes}}
+    def run_ref(q, k, v, qw, kw, gate, do):
+        return dict.fromkeys(routes, (ref_p(q, k, v, qw, kw, do), ref_g(q, k, v, gate, do)))
 
     def draw(seed):
         q, k, v, qw, kw, dq = drawing(jnp.float32, width)(seed)
         gate = jax.random.normal(jax.random.key(seed + 1000), q.shape, jnp.float32)
-        return q, k, v, qw, kw, gate, dq, dq
+        return q, k, v, qw, kw, gate, dq
 
     assert_as_exact(jax.jit(run_all), jax.jit(run_ref), draw, "public prologued+gated routes", seeds=SEEDS)
 
@@ -243,37 +244,28 @@ def test_trigonometric_prologues_in_kernel_and_signed_zero_interpreted():
     width, half, quarter = 128, 64, 32
     spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
     target = generation.gpu_target("sm90")
-    q_s = jax.ShapeDtypeStruct((ROWS, TOKENS, HEADS, width), jnp.bfloat16)
-    k_s = jax.ShapeDtypeStruct((ROWS, TOKENS, KV_HEADS, width), jnp.bfloat16)
-    w_s = jax.ShapeDtypeStruct((1, width), jnp.float32)
-    forms = (("fast", False), ("accurate", True))
-    for _, acc in forms:
-        seen = []
-        with _device(interpret=True, target=target):
-            jax.eval_shape(
-                lambda q, k, v, qw, kw, a=acc, seen=seen: (seen.append(attention_mosaic._forward_call(
-                    q, k, v, spans, hooks(qw, kw, width, _rotated_shifted), scale=None, natural=a,
-                    residuals=template.Kept.SPLIT)[0]), q)[1], q_s, k_s, k_s, w_s, w_s)
-        assert seen[0].query_mod is not None and seen[0].query_trig
-
     def ours_train(q, k, v, qw, kw, dout):
         h = hooks(qw, kw, width, _rotated_shifted)
         trained = {}
         with _device(interpret=True, target=target):
-            for name, acc in forms:
-                out, *saved = attention_mosaic.forward(q, k, v, spans, h, natural=acc,
-                                                       residuals=template.Kept.SPLIT, interpret=True)
+            for name in attention_route.FORMS:
+                acc = name == "accurate"
+                op, bound = attention_mosaic.bind_forward(
+                    q, k, v, spans, h, scale=None, natural=acc, residuals=template.Kept.SPLIT,
+                    interpret=True, in_key=False)
+                assert op.query_mod is not None and op.query_trig
+                out, *saved = op.run_bound(bound)
                 grads = attention_mosaic.backward(q, k, v, spans, h, dout, residuals=tuple(saved),
                                                   natural=acc, accurate=acc, interpret=True)
-                dq, (dqw, _) = attention_route._pulled(q, _rotated_shifted, h.query.sides, grads.query)
-                dk, (dkw, _) = attention_route._pulled(k, _rotated_shifted, h.key.sides, grads.key)
-                trained[name] = (out, dq, dk, grads.value, dqw, dkw)
+                dq, q_hook = attention_route._pulled(q, h.query, grads.query)
+                dk, k_hook = attention_route._pulled(k, h.key, grads.key)
+                trained[name] = (out, dq, dk, grads.value, q_hook.sides[0].value, k_hook.sides[0].value)
         return trained
 
     ref_train = with_gradients(lambda q, k, v, qw, kw: template.reference(
         q, k, v, spans, hooks(qw, kw, width, _rotated_shifted)))
     assert_as_exact(jax.jit(ours_train),
-                    jax.jit(lambda *xs: {"fast": ref_train(*xs), "accurate": ref_train(*xs)}),
+                    jax.jit(lambda *xs: dict.fromkeys(attention_route.FORMS, ref_train(*xs))),
                     drawing(jnp.bfloat16, width), "mosaic split trig training fast+accurate", seeds=SEEDS)
 
     full = template.spans(TOKENS, TOKENS, ROWS, causal=False)
@@ -303,12 +295,13 @@ def test_trigonometric_prologues_in_kernel_and_signed_zero_interpreted():
                     jnp.bfloat16),
                 (v_sign.astype(jnp.float32) + np.float32(0.1) * vr.astype(jnp.float32)).astype(jnp.bfloat16))
 
-    with _device(interpret=True, target=target):
-        op, _ = attention_mosaic._forward_call(*draw_z(0), full, h_zero, scale=None, natural=True)
-        assert op.query_mod is not None and op.query_trig
     def ours_z(q, k, v):
         with _device(interpret=True, target=target):
-            return attention_mosaic.forward(q, k, v, full, h_zero, natural=True, interpret=True)
+            op, bound = attention_mosaic.bind_forward(q, k, v, full, h_zero, scale=None, natural=True,
+                                                      residuals=template.Kept.NONE, interpret=True,
+                                                      in_key=False)
+            assert op.query_mod is not None and op.query_trig
+            return op.run_bound(bound)
 
     assert_as_exact(jax.jit(ours_z), jax.jit(lambda q, k, v: template.reference(q, k, v, full, h_zero)),
                     draw_z, "mosaic forward signed zero trig", seeds=SEEDS)

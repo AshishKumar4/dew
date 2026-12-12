@@ -552,20 +552,20 @@ class MergedPadded(tuning.KernelOp):
         return _Merge(self.units, self.queries, self.width, self.raw_scale, self.out_dtype, self.out_heads,
                       self.output_mod, self.output_kinds, self.normalized, self.massless)
 
-    def _get_heuristics_config(self, ba) -> MergeConfig:
+    def _planned(self, ba, target) -> tuple[MergeLaunch, MergeConfig]:
         launch = self._call().typed(ba.arguments["padded"], ba.arguments["stacked"],
                                     *ba.arguments.get("extra", ()))
-        return MergeConfig(_planned_block(launch, generation.gpu_target(), merge="mosaic")[0])
+        return launch, MergeConfig(_planned_block(launch, target, merge="mosaic")[0])
 
+    def _get_heuristics_config(self, ba) -> MergeConfig:
+        return self._planned(ba, generation.gpu_target())[1]
 
     def remaining(self, ba) -> MergeConfig | None:
         target = generation.gpu_target()
-        derived = self._get_heuristics_config(ba)
+        launch, derived = self._planned(ba, target)
         if not report.refused(self, ba, derived, target):
             return derived
-        init_args, _ = merged_mosaic.split_extra(ba.arguments.get("extra", ()), self.output_kinds)
-        total_slices = ba.arguments["padded"].shape[1] + int(bool(init_args))
-        for block in _candidate_blocks(self.width, total_slices):
+        for block in _candidate_blocks(self.width, launch.slices):
             candidate = MergeConfig(block)
             if not report.refused(self, ba, candidate, target):
                 return candidate
