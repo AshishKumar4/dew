@@ -129,6 +129,21 @@ def _cloned(lowered):
 
 
 @lowers("sm90")
+def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
+    """The helper runs first, but its definition follows the main function in the module."""
+    from dew.nn.kernels.lowered import compiled_alone, kernel_calls
+
+    shape = jax.ShapeDtypeStruct((128,), jnp.float32)
+    nested = jax.jit(kc.triton_kernel(lambda row: row * 2, shape, "inner"))
+    direct = kc.triton_kernel(lambda row: row + 1, shape, "outer")
+    lowered = kc.lowered_for(lambda x: direct(nested(x)), (shape,), "sm90")
+    assert [call.name for call in kernel_calls(lowered)] == ["inner", "outer"]
+    clones = compiled_alone(lowered, None, lambda call: True)
+    assert clones and [binary.kernel for clone in clones.values() for binary in clone.binaries] == [
+        "outer", "inner"]
+
+
+@lowers("sm90")
 def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
     from dew.nn.kernels import tuning
     from dew.nn.kernels.generation import compile_only_gpus
