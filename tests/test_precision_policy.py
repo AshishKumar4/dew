@@ -41,7 +41,6 @@ from dew.nn.precision import (
     compensated_add,
     compensated_difference,
     exact_products,
-    float64_sum,
     fp32_result_dot_general,
     two_product,
     two_sum,
@@ -1817,14 +1816,28 @@ def test_an_exact_power_of_two_past_float32s_range_is_its_field():
     np.testing.assert_array_equal(ceiling.view(np.uint32), np.uint32([0, 0x7F800000, 0x80000000]))
 
 
-def test_a_float64_sum_widens_its_subnormal_operands_exactly():
-    """`float64_sum`, Dew's wide CPU arithmetic's sum, of fp32 operands below the least normal: `2^-149 2^127`
-    and `(2^-126 - 2^-149) 2^127` taken in float64 and rounded once to fp32, `2^-22` and `2 - 2^-22`, where
-    widened by a cast XLA:CPU flushed them and each product was 0 (rows 8966, 9780)."""
-    lhs = jnp.asarray(np.asarray([[1], [0x7FFFFF]], np.uint32).view(np.float32))
-    found = float64_sum(jnp.matmul, lhs, jnp.asarray([[2.0 ** 127]], jnp.float32), dtype=jnp.float32)
-    assert found.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(found), np.float32([[2.0 ** -22], [2.0 - 2.0 ** -22]]))
+def test_a_float64_sum_widens_its_subnormal_operands_exactly(monkeypatch):
+    """Deriving a product traces it once. Reusing it on the CPU must still widen subnormals."""
+    from dew.algebra.forms import inlined
+    from dew.nn.precision import WIDE_CPU_ARITHMETIC, accumulated
+
+    traces = []
+    def product(a, b, **options):
+        traces.append(a.dtype)
+        return jnp.matmul(a, b, **options)
+
+    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, "1")
+    contracted = jax.jit(lambda a, b: accumulated(product, a, b))
+    with jax.default_device(jax.devices("cpu")[0]):
+        lhs = jnp.asarray(np.uint32([[1], [0x7FFFFF]]).view(np.float32))
+        rhs = jnp.asarray([[2.0 ** 127]], jnp.float32)
+        jax.make_jaxpr(inlined(contracted))(lhs, rhs)
+        assert len(traces) == 1
+        found, pull = jax.vjp(lambda x: contracted(x, rhs), lhs)
+        (gradient,) = pull(lhs)
+    for value in (found, gradient):
+        assert value.dtype == jnp.float32
+        np.testing.assert_array_equal(value, np.float32([[2.0 ** -22], [2.0 - 2.0 ** -22]]))
 
 
 def test_a_host_scalar_widens_at_its_destination():
@@ -1853,20 +1866,6 @@ def test_an_exact_widening_is_strongly_typed():
     with jax.enable_x64(new_val=True):
         found = jax.jit(lambda w: widened_exactly(w, jnp.float64) + jnp.float32(1.0))(weak)
     assert found.dtype == jnp.float64 and float(found) == 1.0 + 2.0 ** -25
-
-
-def test_a_wide_products_cotangent_widens_exactly(monkeypatch):
-    """The gradient of a wide CPU product (`accumulated`, Dew's wide arithmetic) of float32 `[[1]]` and
-    `[[2^127]]` at the subnormal cotangent `2^-149` (built from its bits): `2^-22`, the cotangent widened
-    from its bits into the float64 sum, where XLA:CPU's cast flushed it and the gradient was 0 (base review
-    7fa8fe6c2 F3)."""
-    from dew.nn.precision import WIDE_CPU_ARITHMETIC, accumulated
-
-    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, "1")
-    rhs = jnp.asarray([[2.0 ** 127]], jnp.float32)
-    _, pullback = jax.vjp(lambda lhs: accumulated(jnp.matmul, lhs, rhs), jnp.ones((1, 1), jnp.float32))
-    (gradient,) = pullback(jnp.asarray(np.asarray([[1]], np.uint32).view(np.float32)))
-    np.testing.assert_array_equal(np.asarray(gradient), np.float32([[2.0 ** -22]]))
 
 
 def test_an_integer_compensated_sum_includes_a_supplied_residual():
