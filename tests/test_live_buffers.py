@@ -170,7 +170,9 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
     def ordered(keys, table):
         k, v = jax.lax.sort_key_val(keys, jnp.arange(keys.size))
         v = ad_checkpoint.checkpoint_name(ad_checkpoint.checkpoint_name(v, "values"), "rows,cols")
-        return k, v, table[v]
+        # A packed buffer is filled by generated indices at a capacity derived from token count.
+        slots = jnp.arange(table.shape[0] * 2) // 2
+        return k, v, table[v], table[slots]
 
     # Integer names are placed directly on sort results, with no floating-point precision anchor.
     x = jax.ShapeDtypeStruct((8,), jnp.int32)
@@ -185,8 +187,10 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
                  if op.opcode == "get-tuple-element"}
     assert projected == {0: (), 1: ("rows,cols", "values")}
     # Expert dispatch gathers one row per sorted slot, even when the permutation starts as an iota.
-    gathered, = (op for op in assignment.instructions.values() if op.opcode == "gather")
-    assert assignment.descended[gathered.id] == ({(0, 0)}, {(1, 1)})
+    gathered = {op.shape.dimensions[0]: assignment.descended[op.id]
+                for op in assignment.instructions.values() if op.opcode == "gather"}
+    assert gathered[8] == ({(0, 0)}, {(1, 1)})
+    assert gathered[32] == (None, {(1, 1)})
 
     module = module_bytes(
         "HloModule outputs\n\nmade {\n  x = f32[8]{0} parameter(0)\n  y = f32[8]{0} parameter(1)\n"

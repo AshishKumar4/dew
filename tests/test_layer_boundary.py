@@ -84,14 +84,13 @@ def test_a_deeper_decoder_holds_no_more_unreduced_gradients_than_the_one_layer_i
 
 
 def tied(model, ids: jax.ShapeDtypeStruct | jax.Array, variables) -> int:
-    """How many ties (`forms_together`'s calls) `model`'s training forward over `ids` traces, every call's
-    body read."""
+    """Count each tie once across all nested calls in the training forward."""
     import jax.extend.core as jcore
 
-    from dew.nn.derivatives import forms_together
+    from dew.nn.derivatives import formed_outputs
 
     def counted(body: jcore.Jaxpr) -> int:
-        return sum(forms_together(equation) + sum(counted(inner) for inner in jcore.jaxprs_in_params(
+        return sum(bool(formed_outputs(equation)) + sum(counted(inner) for inner in jcore.jaxprs_in_params(
             equation.params)) for equation in body.eqns)
 
     def loss(variables, ids) -> jax.Array:
@@ -118,7 +117,7 @@ def test_a_training_stack_ties_a_run_of_one_layer_only_after_another(layer_types
     backward a tie before the scan would hold the next layer's unreduced gradients through), none inside a
     scanned run's body, a period's layers each a run of one there (`within_scanned_run`), and none where
     the layout replicates the weights (an Auto data-parallel mesh's: no reduce-scatter to defer, row 15908).
-    Counted as `forms_together`'s calls in the traced forward."""
+    Counted in the traced forward."""
     from dew.distributed.placement import Layout
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.kernels import generation
@@ -142,8 +141,7 @@ def test_a_lone_layers_projections_keep_their_own_ties_and_each_later_layer_trad
     shard and gathering their weights there (`placing` a run's layout, `on_shards`), traced: a one-layer
     decoder's projections tie their own gathered weights (row 12898), no boundary before its lone run (row
     15471: a call's first run had them left out); each layer past the first adds one tie, the
-    boundary before it, its projections leaving theirs out (`tied_at_layer`). Counted as `forms_together`'s
-    calls."""
+    boundary before it, its projections leaving theirs out (`tied_at_layer`)."""
     from flax import linen as nn
     from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH
 
