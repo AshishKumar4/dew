@@ -10,6 +10,7 @@ import contextvars
 import dataclasses
 import functools
 import gc
+import logging
 import os
 import subprocess
 import tempfile
@@ -25,18 +26,24 @@ import optax
 import pytest
 from lane_environment import DETERMINISTIC_OPS
 from generation_support import lowers
+from jax.experimental import pallas as pl
 from jax.experimental.layout import Format, Layout
+from jax.experimental.pallas import triton as pltriton
+from jax.sharding import NamedSharding, PartitionSpec
 from kernel_compile import Uncounted
 from model_support import attending
 from process_support import fresh, keeping_picks
 
 from dew.inputs import Field, InputSpec
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, grouped_matmul
+from dew.nn.kernels import generation, grouped_matmul, tuning
+from dew.nn.kernels.generation import compile_only_gpus, routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
 from dew.nn.kernels.templates import assembled, report, sass
 from dew.nn.kernels.templates.gemm.hooks import Hooks
+from dew.nn.norms import stream_rms_normalized
 from dew.nn.numerics import Numerics
+from dew.objectives.lm import LMObjective
 from dew.objectives.supervised import Supervised
 from dew.telemetry.compiles import Compiles
 from dew.training import Layout as StepLayout, Trainer, TrainerAdvanced
@@ -194,9 +201,8 @@ def recurrent_ahead(kind: str) -> dict:
     from token_support import token_rows
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels.generation import chosen, compile_only_gpus
+    from dew.nn.kernels.generation import chosen
     from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-    from dew.objectives.lm import LMObjective
     from dew.training import MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
@@ -624,8 +630,6 @@ def _drawn_objective(kind: str):
     premise reads, and that decoder's variables out of the objective's: its own model, a decision model's
     backbone, PPO's actor (its critic its own init), a distillation's student (its feature probe its own
     init)."""
-    from dew.objectives.lm import LMObjective
-
     if kind == "lm":
         model = _templated()
         objective = LMObjective(model, 31)
@@ -659,8 +663,6 @@ def test_an_objectives_draw_of_its_variables_selects_no_kernel():
     """An objective's draw of its variables (an LM's, a decision model's, PPO's, a distillation's) selects no
     kernel and reports no route (`generation.drawing`, rows 11803, 12029, 12090), where its decoder's forward
     over the drawn variables selects its kernels (row 12093)."""
-    from dew.nn.kernels.generation import routes
-
     for kind in ("lm", "decision", "ppo", "distillation"):
         objective, model, decoders = _drawn_objective(kind)
         with routes() as drawn_routes:
@@ -684,7 +686,6 @@ def test_a_models_abstract_draw_selects_no_kernel():
     shapes (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100, much of a cold
     start), where the model's forward over the drawn variables selects its kernels."""
     from dew.interop.drawn import initialized
-    from dew.nn.kernels.generation import routes
 
     model = _templated()
     with routes() as drawn_routes:
@@ -733,9 +734,6 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
     binary and recorded as any template launch's is (`report.misses`), whatever kernels share its program
     (row 3960: the compile read binaries only beside a Mosaic kernel). The 9B's stream norm, 4096 wide, and
     its reverse at their derived configs spill nothing (row 16057: its reverse's four warps spilled)."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.nn.norms import stream_rms_normalized
 
     def softmax(x_ref, o_ref):
         x = x_ref[...]
@@ -790,12 +788,6 @@ def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
 def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
     """A program of one Pallas-Triton launch of `kernel` over an fp32 block of `shape`, named `name`, at
     `warps` warps, for a compile-only H100: a maker of its lowering and its mesh."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import triton as pltriton
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
     block = jax.ShapeDtypeStruct(shape, jnp.float32)
 
     def program(x):
@@ -810,10 +802,6 @@ def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
 def _paired(launch):
     """A compile-only H100's mesh, a maker of one paired SwiGLU step through `launch` (a function of its own
     each call, which JAX's trace cache keys anew), and its operands placed on the mesh."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
     devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
     operands = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
                 for shape in ((ROWS, FEATURES), (EXPERTS, FEATURES, WIDTH), (EXPERTS, FEATURES, WIDTH))]
@@ -854,8 +842,6 @@ def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compi
     step-down after its compile compiled it whole each step (row 5359: most of a step-down's time on an
     sm100 step); the program kept spills nothing, as the launch's last step alone did not: a kernel's code
     alone is its code in the program, the fact certification rests on."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
     devices, lowered = _paired_step(TwiceUncounted())
     with (report.refusals(), generation.assumed("sm90"), Compiles("stepped") as compiles,
           report.certifying(compile_only_gpus("sm90")[0]),
@@ -874,9 +860,6 @@ def _aside(devices, lowered_first, relowered):
     retries it made. A host's store keeps
     an earlier run's verdict of the same launch, which certification reads in place of compiling it again, so
     a second run on the host retried nothing (row 12915)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
-
     retries: list[int] = []
 
     def retried():
@@ -935,8 +918,6 @@ def test_a_program_whose_launch_spills_at_every_config_left_is_refused_not_kept(
     kernel never spills (docs/design/kernel-templates.md), its misses recorded as not stepped, its launch
     having no config to step to (audit K2-6: the program found spilling was kept; row 6162: certification
     recorded them stepped)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
     devices, lowered = _paired_step(SpillingOnly())
     with (report.refusals(), generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
           jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
@@ -987,9 +968,6 @@ def test_a_kept_refusal_is_kept_no_longer_once_its_launch_is_refused_at_another_
     at another tile too (a handed plan's refusal, `report.refuse`), after which its derivation steps past
     both, the program launching the first tile is lowered afresh past it again (row
     5556's review: a kept refusal went stale)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
-
     devices, lowered = _paired_step(ReofferedUntilAnother())
     with (tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store), report.refusals(),
           generation.assumed("sm90"), report.certifying(compile_only_gpus("sm90")[0]),
@@ -1014,11 +992,6 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
     and its function traced once, its spill the program's one miss (row 5556); where it steps past it
     (`Uncounted`), its fresh trace takes the next tile; where it reads its refusal not (`Unread`), the
     refusal is kept and named once, a second program launching it traced once (row 16057)."""
-    import logging
-
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
-
     devices, made, operands = _paired(launch)
     stepped, traced = made(), []
 
@@ -1060,11 +1033,6 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
     """A program traced again within its own refusals scope reads the first trace's verdict, steps past the
     refused tile in place and is traced once (`report.refusals_held`); a program given the refused tile as its
     config is traced again, where the call now refuses it (`Unpinnable`)."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import triton as pltriton
-
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.generation import compile_only_gpus
 
     def added(x_ref, o_ref):
         o_ref[...] = x_ref[...] + 1.0
@@ -1157,7 +1125,6 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     so a start certifying it on a compile-only H100 reads each kernel's evidence on its own
     (`report.certified`, whose read of one, the names alike, missed the other's 8-byte spill) and a step-down
     compiles each alone (`lowered.compiled_alone`)."""
-    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import compiled_alone, kernel_calls
 
     op = TwoKernels()
@@ -1248,8 +1215,6 @@ def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
     on the device the call runs on (JAX's default device) and runs there: a target a run names
     (`report.targeting`) leaves a plain call's certification where it was. Its arithmetic is
     test_norm_swiglu's."""
-    from dew.nn.norms import stream_rms_normalized
-
     # Rows of no other test's, so this process certifies the launch here.
     x = jax.random.normal(jax.random.key(0), (232, 384), jnp.bfloat16)
     scale = jnp.ones((384,), jnp.bfloat16)
@@ -1268,8 +1233,6 @@ def test_a_launchs_rungs_traced_under_a_compile_only_gpus_mesh_are_certified_on_
     compile-only H100's mesh, no device named to certify on: each certified on that mesh's GPU
     (`Certification.device`), which the certifying thread reads, and none on another: never the host's own
     GPU, nor nothing on a host of none, a config no assembler checked kept (row 6791)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
     op = TwoKernels()
     devices = jax.sharding.Mesh(np.array(compile_only_gpus("sm90")), ("data",))
     operands = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
@@ -1298,13 +1261,7 @@ def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(consta
     binary, which states no registers: row 3858), and the Mosaic kernel once, from its kernel proto, each
     stating its registers; the fusion, whose thunk carries its cubin too, names no launch and is no
     template's."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import triton as pltriton
-    from jax.sharding import NamedSharding, PartitionSpec
     from kernel_compile import staged_copy
-
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.generation import compile_only_gpus
 
     def added(x_ref, y_ref, o_ref):
         o_ref[...] = x_ref[...] + y_ref[...]
