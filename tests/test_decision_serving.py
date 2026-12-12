@@ -1,7 +1,6 @@
 """examples/serve_decisions.py: Jev's endpoint over Starlette, on Laya's toy checkpoint."""
 
 import json
-import threading
 from pathlib import Path
 
 import jax
@@ -10,8 +9,6 @@ import optax
 import pytest
 from decision_support import decision_rows
 from model_support import attending
-from tool_support import load
-
 from dew.checkpoints import Checkpoints
 from dew.decision import Choice, Decide, Example
 from dew.decision.objective import DecisionObjective
@@ -25,46 +22,20 @@ REQUEST = json.loads((FIXTURES / "cases.json").read_text())["quickstart"]
 
 
 @pytest.fixture(scope="module")
-def example():
-    return load("serve_decisions", "examples")
-
-
-@pytest.fixture(scope="module")
 @attending("xla")
 def decide() -> Decide:
     # Float32 masters, as a decision run trains (`DecisionObjective` keeps a task's weights as loaded).
     return Decide.from_pretrained(FIXTURES / "tiny", param_dtype="float32")
 
 
-class Counted:
-    """`task` whose passes are counted, each by the rows it scores; its first pass waits until
-    `expected` requests were admitted, so the rest wait in the queue meanwhile."""
+class HostTokens(tuple):
+    """A request's tokens that record each time a scoring pass materializes them on the host."""
 
-    def __init__(self, task, expected: int):
-        self.task, self.expected, self.calls = task, expected, []
-        self.admitted, self.all_in = 0, threading.Event()
+    reads = 0
 
-    def admit(self, request):
-        scored = self.task.admit(request)
-        self.admitted += 1
-        if self.admitted == self.expected:
-            self.all_in.set()
-        return scored
-
-    def planned(self):
-        return self.task.planned()
-
-    def forward(self, variables, rows):
-        if not self.calls:
-            self.all_in.wait()
-        self.calls.append(len(rows))
-        return self.task.forward(variables, rows)
-
-    def compile(self, variables):
-        return self.task.compile(variables)
-
-    def answer(self, payload, outputs):
-        return self.task.answer(payload, outputs)
+    def __array__(self, dtype=None, copy=None):
+        self.reads += 1
+        return np.fromiter(self, dtype=dtype, count=len(self))
 
 
 @attending("xla")
@@ -199,7 +170,9 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     from dataclasses import replace
 
     from dew.decision import Question
+    from dew.nn.kernels.options import release
     from dew.telemetry.compiles import Compiles
+    from dew.training.ahead import stand_in_gpus
 
     bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
     asked = [(body["state"], {name: Question.from_wire(wire) for name, wire in body["questions"].items()})
@@ -211,7 +184,18 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
     known.compile_waiting()
     assert known.programs and set(known.programs) < set(online.programs)
-    rows = [row for laid in task.rows(asked) for row in laid]
+    scored, variables = task.scoring()
+    admitted = [row for body in bodies for row in scored.admit(body).rows]
+    tokens = [HostTokens(row.encoded.tokens) for row in admitted]
+    wire = [replace(row, encoded=replace(row.encoded, tokens=ids))
+            for row, ids in zip(admitted, tokens, strict=True)]
+    with stand_in_gpus(jax.devices(), 8 * 2**30, share=1):
+        for expected_reads in (1, 2):
+            assert scored.compile_passes(variables, [wire]) == known.programs
+            assert all(ids.reads == expected_reads for ids in tokens)
+            if expected_reads == 1:
+                release()  # A remembered width must still warm its evicted executable on the next call.
+    rows = [row for group in task.rows(asked) for row in group]
     task.compile_passes(None, [rows])
     with Compiles(None) as compiles:
         for server in (online, known):
