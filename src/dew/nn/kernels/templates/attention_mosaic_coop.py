@@ -87,7 +87,9 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     swizzle = (family.relay_swizzle if family.operands_in_registers
                else swizzling.swizzle_for(dtype, block_k // consumers, block_q, block_k))
     parts = staged_parts(dtype)
-    kv_swizzle = (min(swizzling.SWIZZLE_BYTES // 2, family.right_swizzle(dtype, columns))
+    # S and dP read transposed K and V over one consumer's keys. Each half-lane
+    # group must take a whole swizzle there and across dQ's share of the width.
+    kv_swizzle = (min(family.right_swizzle(dtype, block_k // consumers), family.right_swizzle(dtype, columns))
                   if scopes_products(family) else None)
     scoped = [family.staged_memory((block_k, width), dtype, kv_swizzle),
               family.staged_memory((block_k, width), dtype, kv_swizzle),

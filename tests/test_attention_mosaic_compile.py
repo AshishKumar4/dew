@@ -831,7 +831,7 @@ def _gated_coop_rows() -> list[Row]:
                 return out, *pullback(do)
 
         def judge(record: dict) -> None:
-            _spill_free_binaries(record, carries="attention_dkv_shared")
+            _spill_free_binaries(record, primary="attention_forward", carries="attention_dkv_shared")
             for run in runs([record]):
                 names = [entry["kernel"] for entry in run.get("binaries", ())]
                 assert not any(n.startswith(("attention_dq", "attention_dkv_columns")) for n in names), names
