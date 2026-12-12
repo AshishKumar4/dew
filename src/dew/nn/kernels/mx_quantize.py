@@ -88,16 +88,6 @@ def quantized(x: jax.Array, *, transpose: bool, live: jax.Array | None = None
     return launch(jax.lax.stop_gradient(x), transpose=transpose, interpret=interpreted(), live=live)
 
 
-def dequantized(x: jax.Array, *, transpose: bool, dtype) -> jax.Array | None:
-    """`x`'s MXFP8 values in its own layout (each code times its block's scale in `dtype`, as
-    `formats.MxFp8.decoded` forms them, blocked along the last axis or with `transpose` along the rows) from
-    the launch where its selector takes it, the codes never stored; None where XLA's arithmetic does. Its
-    derivative is zero, a rounding's."""
-    if not launched(QUANTIZE, x, transpose=transpose):
-        return None
-    return decoded_launch(jax.lax.stop_gradient(x), transpose=transpose, interpret=interpreted(), dtype=dtype)
-
-
 def launched(op: Op[QuantizeCase], x: jax.Array, *, transpose: bool) -> bool:
     """Whether `op` (`QUANTIZE`, `nvfp4_quantize.QUANTIZE`) runs its launch on `x` (blocked along its rows
     with `transpose`, each group's), as its selector decides (`QuantizeCase`)."""
@@ -170,7 +160,7 @@ def _quantize(x_ref, live_ref, codes_ref, scales_ref=None, *, transpose: bool, r
     live = held & ((n % rows) < live_ref[0])[:, None]
     x = plgpu.load(x_ref.at[n[:, None], c[None, :]], mask=live, other=0).astype(jnp.float32)
     if scales_ref is None:
-        values = _coded(x, along=0 if transpose else 1, decoded=codes_ref.dtype)
+        values = _decoded(x, along=0 if transpose else 1, dtype=codes_ref.dtype)
         plgpu.store(codes_ref.at[n[:, None], c[None, :]], values, mask=held)
         return
     codes, scales = _coded(x, along=0 if transpose else 1)
@@ -189,11 +179,27 @@ def _quantize(x_ref, live_ref, codes_ref, scales_ref=None, *, transpose: bool, r
                 mask=(c[:, None] < depth) & (starts[None, :] < total))
 
 
-def _coded(x: jax.Array, *, along: int, decoded=None):
-    """A float32 tile's E4M3 codes and E8M0 scale bytes (uint8), its blocks of 32 along axis `along`: each
-    block's scale `formats.mxfp8_scale_bytes`' of its largest magnitude (`float_bits.largest_magnitude`'s),
-    the values times the scale's exact reciprocal power, then rounded to E4M3, past 448 saturated and a NaN
-    kept; with `decoded`, a dtype, the tile's values in it instead (`formats.MxFp8.decoded`'s arithmetic)."""
+def _coded(x: jax.Array, *, along: int) -> tuple[jax.Array, jax.Array]:
+    """A float32 tile's E4M3 codes and E8M0 scale bytes (uint8), its blocks of 32 along axis `along`
+    (`_blocked`)."""
+    codes, stored, reduced = _blocked(x, along)
+    return codes.reshape(x.shape), stored.astype(jnp.uint8).squeeze(reduced)
+
+
+def _decoded(x: jax.Array, *, along: int, dtype) -> jax.Array:
+    """A float32 tile's values quantized (`_blocked`) and decoded in `dtype` (`formats.MxFp8.decoded`'s
+    arithmetic): each code times its block's scale."""
+    codes, stored, _ = _blocked(x, along)
+    held = stored.astype(jnp.int32)
+    exponent, invalid = (jnp.broadcast_to(each, codes.shape) for each in (held - 127, held == 0xFF))
+    return formats._mxfp8_decoded(dtype, codes, exponent, invalid).reshape(x.shape)
+
+
+def _blocked(x: jax.Array, along: int) -> tuple[jax.Array, jax.Array, int]:
+    """A float32 tile's blocks of 32 along axis `along`: their E4M3 codes in the blocks' shape, each block's
+    scale `formats.mxfp8_scale_bytes`' of its largest magnitude (`float_bits.largest_magnitude`'s) kept
+    along the reduced axis, and that axis; the values times the scale's exact reciprocal power, then rounded
+    to E4M3, past 448 saturated and a NaN kept."""
     rows, columns = x.shape
     per = MXFP8.depth
     blocks = x.reshape(rows // per, per, columns) if along == 0 else x.reshape(rows, columns // per, per)
@@ -204,9 +210,4 @@ def _coded(x: jax.Array, *, along: int, decoded=None):
     # Past E4M3's largest a value saturates there, as the CUDA convert's satfinite does; a NaN stays one.
     saturated = jnp.where(scaled > 0, E4M3_MAX, -E4M3_MAX)
     scaled = jnp.where(jnp.abs(scaled) > E4M3_MAX, saturated, scaled)
-    codes = scaled.astype(jnp.float8_e4m3fn)
-    if decoded is not None:
-        exponent, invalid = (jnp.broadcast_to(each, blocks.shape)
-                             for each in (stored.astype(jnp.int32) - 127, stored.astype(jnp.int32) == 0xFF))
-        return formats._mxfp8_decoded(decoded, codes, exponent, invalid).reshape(rows, columns)
-    return codes.reshape(rows, columns), stored.astype(jnp.uint8).squeeze(reduced)
+    return scaled.astype(jnp.float8_e4m3fn), stored, reduced

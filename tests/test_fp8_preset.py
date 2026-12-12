@@ -4,6 +4,7 @@ on the projections whose role it takes, the rest in the run's dtypes."""
 import contextlib
 import dataclasses
 import functools
+import itertools
 
 import flax.linen as nn
 import jax

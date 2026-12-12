@@ -385,7 +385,7 @@ class MxFp8:
         if (launched := mx_quantize.quantized(x, transpose=transpose, live=live)) is not None:
             return cls(*launched)
         if live is not None:
-            x = jnp.where((jnp.arange(x.shape[-2]) < live)[:, None], x, 0)
+            x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
         wide = at_least_fp32(x.dtype)
         if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
             x = x.astype(wide)
@@ -405,12 +405,14 @@ class MxFp8:
     def dequantized(cls, x: jax.Array, *, transpose: bool = False, dtype=jnp.float32) -> jax.Array:
         """`x`'s values quantized (`quantized`'s, along its rows with `transpose`) and decoded (`decoded`'s in
         `dtype`), in `x`'s own layout: one launch where its selector takes the call, the codes never stored
-        (`mx_quantize.dequantized`), else the two in XLA."""
+        (`mx_quantize.decoded_launch`), else the two in XLA."""
         from dew.nn.kernels import mx_quantize
 
         x = jnp.asarray(x)
-        if (values := mx_quantize.dequantized(x, transpose=transpose, dtype=dtype)) is not None:
-            return values
+        if mx_quantize.launched(mx_quantize.QUANTIZE, x, transpose=transpose):
+            # Its derivative zero, a rounding's: the launch reads `x` past a gradient stop.
+            return mx_quantize.decoded_launch(jax.lax.stop_gradient(x), transpose=transpose,
+                                              interpret=mx_quantize.interpreted(), dtype=dtype)
         values = cls.quantized(x, transpose=transpose).decoded(dtype)
         return values.swapaxes(-1, -2) if transpose else values
 
