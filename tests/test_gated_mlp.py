@@ -35,10 +35,9 @@ def _apart(activation, limit, *, truth: bool = False):
 
 
 def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
-    """The selector reads the MLP product dtype (fp32 for bf16 rows over fp32 kernels, bf16
-    where the layer states it) and routes by its price (`gated_mlp.priced`) in the epilogue it executes: a 4B
-    MLP on an H100 fused, priced once for its layers, apart where no local remat leaves the gated product
-    after the pair, a biased one apart unpriced; a `GatedMLP` named apart asks no fused launch."""
+    """Price the actual product dtype and retained outputs. The unbiased H100 layer
+    and ordinary Blackwell training fuse. Bias or an explicit separate route keeps them apart."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.gated_mlp import _paired_cheaper, gated_case
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import recomputing
@@ -71,9 +70,18 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     with jax.default_matmul_precision("highest"):
         routes_of(step, rows, choice="gated_mlp")
     assert _paired_cheaper.cache_info().misses == 2
-    # With no local remat the gated product runs after the pair, so the pair is priced with no epilogue.
+    # A plain recompute context supplies no retained product. Training a decoder without
+    # a checkpoint keeps the down projection's input, so its producer can write it.
     with jax.default_matmul_precision("default"), recomputing(()):
         assert routes_of(step, rows, choice="gated_mlp") == [("gated_mlp", "apart")]
+    decoder = CausalTransformer(vocab_size=64, num_layers=1, emb_features=depth, mlp_features=hidden,
+                                num_heads=16, head_dim=128, max_seq_len=128, dtype=jnp.bfloat16)
+    block, = decoder.counted_blocks()
+    batch = rows.update(shape=(TOKENS // 128, 128, depth))
+    params = jax.eval_shape(block.init, jax.random.key(0), batch)
+    with generation.assumed("sm103"), jax.default_matmul_precision("default"), generation.routes() as routes:
+        jax.eval_shape(lambda p, x: block.apply(p, x, train=True), params, batch)
+    assert [r.kernel for r in routes if r.choice == "gated_mlp"] == ["fused"]
 
 
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])

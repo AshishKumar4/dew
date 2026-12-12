@@ -54,7 +54,7 @@ from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.residuals import GATHERED_WEIGHTS, RECOMPUTED, RETAINED, Residual, recomputing
+from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, recomputing
 
 from .activations import (
     GatedActivation,
@@ -85,7 +85,7 @@ from .precision import (
     softplus,
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
-from .sharding import automatic_axes, declared, on_shards
+from .sharding import automatic_axes, declared, gathered_whole, on_shards
 
 # 'softmax' normalizes a token's affinities over the experts (Mixtral,
 # Qwen3.5); 'sigmoid' scores each expert on its own (DeepSeek V3, GLM, Kimi,
@@ -808,22 +808,10 @@ def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4
     permutation). `tensor_scale`, the rows' NVFP4 tensor scale under a delayed-scaling recipe that takes the
     experts (`ExpertLinear.history`, `projections.recipe_projection`'s), which it requires (row 12721).
 
-    Every implementation runs the GEMM template
-    (`dew.nn.kernels.gemm.gemm`), which selects each of its
-    launches where it runs (`grouped_matmul.GROUPED`: the template's kernels on
-    a GPU, an old route on a declared cell, XLA's program off a GPU and on a
-    call no launch takes, each route reported with its reason) and holds the
-    law in every differentiation mode; 'xla' names XLA's ragged dot for every
-    launch (`generation.chosen`), and 'auto' and 'pallas' alike leave the
-    choice to the gemm. `generation.chosen(grouped_matmul=...)` names a
-    kernel, a launch's name raising where it cannot run the call
-    (`selection.KernelRefused`). A CPU process runs XLA's program: a test
-    interprets the kernels by calling the template's interpreter itself. XLA's
-    ragged dot runs a product over every expert, 70 to 200 times the kernels'
-    time on an H100 at Qwen3-30B-A3B's and Kimi Linear's experts (GMM-h100-2),
-    so where the kernels run they are the choice. tests/test_moe_precision.py
-    measures it against float64 sums and three Adam steps on every expert/fsdp
-    layout.
+    `gemm.gemm` selects each grouped launch where it runs. Both 'auto' and
+    'pallas' use this selection. 'xla' forces ragged dot, also the CPU route.
+    `generation.chosen(grouped_matmul=...)` requests a particular kernel
+    and raises `selection.KernelRefused` if that launch cannot run the call.
     """
     stack, layer = (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
     packed = isinstance(stack, formats.NvFp4)
@@ -1291,6 +1279,17 @@ _stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order",
                       Realization(_stored, kind=KernelGlue(), schedule=_formed))
 
 
+def _product_shards(matrix, spec, dtype):
+    """Only the operand bits travel. The product still sees a master matrix for differentiation."""
+    return gathered_whole(matrix.astype(dtype), spec).astype(matrix.dtype)
+
+
+_gather_bank = bind(
+    Statement("test_a_stored_expert_primal_holds_every_order", nondiff_argnums=(1, 2),
+              meaning=lambda matrix, spec, dtype: gathered_whole(matrix, spec)),
+    Realization(_product_shards, kind=KernelGlue()))
+
+
 def _dispatched[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array | tuple[jax.Array, jax.Array], parameters: Parameters,
@@ -1364,29 +1363,25 @@ def _dispatched[Parameters](
     whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
     counted = sizes if not exchanging and whole else None
 
+    def gathered(parameter, spec):
+        if _layered(parameter):
+            spec = P(*spec.stack[1:])
+        if exchanging:
+            # The expert axis owns complete local experts. Only their other axes gather.
+            spec = kept_axes(spec, lambda axis: axis != EXPERT_AXIS)
+        if not spec_axes(spec):
+            return parameter
+        if _layered(parameter):
+            parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
+        # An unpacked matrix is rounded to the product dtype by every projection.
+        # Biases and packed scales keep their storage precision. The transpose
+        # reduces and scatters the master gradient before any rounding.
+        if (parameter.ndim == 3 and parameter.dtype == jnp.float32
+                and output_dtype in (jnp.bfloat16, jnp.float16)):
+            return _gather_bank(parameter, spec, output_dtype)
+        return gathered_whole(parameter, spec)
+
     def body(x, indices, parameters, input_weights, sizes):
-        def gathers(spec: P) -> list[tuple[int, tuple[str, ...]]]:
-            """The dimensions a parameter of `spec` gathers over the manual axes, but its experts under
-            the exchange."""
-            named = [(dimension, tuple(axis for axis in mesh_axes(entry)
-                                       if not (exchanging and dimension == 0 and axis == EXPERT_AXIS)))
-                     for dimension, entry in enumerate(spec)]
-            return [(dimension, axes) for dimension, axes in named if axes]
-
-        def gathered(parameter, spec):
-            if _layered(parameter):
-                layer_spec = P(*spec.stack[1:])
-                if not gathers(layer_spec):
-                    return parameter
-                # A gathered kernel is a new array whatever is read: its layer's alone is gathered.
-                parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
-                spec = layer_spec
-            if not (taken := gathers(spec)):
-                return parameter
-            for dimension, axes in taken:
-                parameter = jax.lax.all_gather(parameter, axes, axis=dimension, tiled=True)
-            return checkpoint_name(parameter, GATHERED_WEIGHTS)
-
         projected, observed = inner(x, indices, jax.tree.map(gathered, parameters, held, is_leaf=_layered),
                                     input_weights, **({} if sizes is None else {"sizes": sizes}))
         # The largest magnitudes over every device's rows, each stage's its own (a pipeline's stages run
