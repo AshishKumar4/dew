@@ -64,6 +64,9 @@ class Recorded:
 
 _PROCESS = Records()
 """The process's records, every thread's."""
+_TOTAL = Records()
+"""Every stored lookup and verdict the process made, a `scope`'s among them (`stored(process=True)`): what a
+process's cold or warm work is graded by, whichever scope recorded it."""
 _SCOPE: contextvars.ContextVar[Records | None] = _cache.untraced(
     contextvars.ContextVar("algebra_records", default=None))
 """A `scope`'s own records (a `refusals` scope's, a proposal's), in its context alone."""
@@ -120,7 +123,7 @@ def _count(outcome: str, outcomes, counter: Callable[[Records | Recorded], colle
     if outcome not in get_args(outcomes):
         raise ValueError(f"no outcome {outcome!r} among {get_args(outcomes)}")
     with _GUARD:
-        for held in (_current(), *_STORED_RECORDING.get()):
+        for held in (_current(), _TOTAL, *_STORED_RECORDING.get()):
             counter(held)[outcome] += 1
 
 
@@ -138,16 +141,18 @@ def passes() -> tuple[float, ...]:
         return tuple(_current().passes)
 
 
-def stored() -> Mapping[StoredOutcome, int]:
-    """Each stored derivation's lookup by its outcome (`record_stored`): a `scope`'s own within it."""
+def stored(*, process: bool = False) -> Mapping[StoredOutcome, int]:
+    """Each stored derivation's lookup by its outcome (`record_stored`): a `scope`'s own within it; with
+    `process`, every lookup the process made, each scope's too."""
     with _GUARD:
-        return dict(_current().stored)
+        return dict((_TOTAL if process else _current()).stored)
 
 
-def verdicts() -> Mapping[VerdictOutcome, int]:
-    """Each exact extraction's solve by its outcome (`record_verdict`): a `scope`'s own within it."""
+def verdicts(*, process: bool = False) -> Mapping[VerdictOutcome, int]:
+    """Each exact extraction's solve by its outcome (`record_verdict`): a `scope`'s own within it; with
+    `process`, every solve the process made, each scope's too."""
     with _GUARD:
-        return dict(_current().verdicts)
+        return dict((_TOTAL if process else _current()).verdicts)
 
 
 @contextlib.contextmanager
