@@ -521,6 +521,7 @@ def _read(h, q, k, v, g, beta):
     return q @ h
 
 
+@pytest.mark.mesh(devices=2)
 @pytest.mark.shards(units=16, per_task=2)
 def test_the_derived_delta_rule_chunks_hold_their_orders():
     """All orders through the scalar and per-key chunk rules near float32's least normal."""
