@@ -275,17 +275,18 @@ class _Logical:
 
 
 @functools.lru_cache(maxsize=256)
-def _warpgroup_lowers(epilogue: _Logical | None, reverse: bool) -> bool:
-    """Whether Mosaic GPU's warpgroup rules lower a norm launch's `epilogue` as the launch runs it: its graph
-    `elementwise` admitted, or with `reverse` its derivative's, each operation at any depth a rule's or a
-    marked span's, which lowers as its body (`templates.hooks.lowers`' reading). Where not, the launch's
-    whole tiles take Triton's masked launch too (`rows.reduce_rows`' `mosaic`), whose rules admitted it (an
-    ELU's `expm1`, which Triton lowers and Mosaic GPU does not)."""
+def _warpgroup_lowers(epilogue, reverse: bool) -> bool:
+    """Whether Mosaic GPU's warpgroup rules lower a norm launch's `epilogue` (the launch's prepared hook of a
+    `_Logical` activation) as the launch runs it, or with `reverse` its derivative: each operation at any
+    depth a rule's or a marked span's, which lowers as its body (`templates.hooks.lowers`' reading), traced
+    at the activation's logical shape. Where not, the launch's whole tiles take Triton's masked launch too
+    (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted it by (an ELU's `expm1`, which Triton
+    lowers and Mosaic GPU does not)."""
     if epilogue is None:
         return True
-    shaped = jax.ShapeDtypeStruct(epilogue.shape, jnp.float32)
+    shaped = jax.ShapeDtypeStruct(epilogue.source.shape, jnp.float32)
     closed = (jax.make_jaxpr(lambda y, dy: jax.vjp(epilogue, y)[1](dy))(shaped, shaped) if reverse
-              else _traced(epilogue.function, epilogue.shape))
+              else jax.make_jaxpr(epilogue)(shaped))
     rules = launches.mosaic_gpu_rules()
     return all(equation.primitive in rules or equation.primitive is marked_call_p
                for equation in programs.equations(closed.jaxpr))
@@ -494,9 +495,8 @@ class SwigluCase:
     placed: bool
 
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
-    Requirement('capability', lambda case: generation.cuda_at_least(8, 0),
-                "the SiLU product's kernels need a CUDA GPU of sm80 or later, whose multiprocessor's "
-                "registers size their tiles", row=INHERENT),
+    Requirement('capability', lambda case: generation.triton_runs(),
+                "the SiLU product needs a Pallas Triton lowering", row=INHERENT),
     *_dtype_requirements('SwiGLU', SwigluCase),
     Requirement('shape', lambda case: case.shape_fits,
                 "SwiGLU needs nonempty equal shapes, not broadcasting, or a packed [..., 2, H] gate and up",
