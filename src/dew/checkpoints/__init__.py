@@ -1285,20 +1285,16 @@ class Checkpoints:
             return self._reading_resume[0].local
         if self.local_directory is None:
             return None
-        held = None
+        held: int | None = None
         if self._local_manager is not None or epath.Path(self.local_path).is_dir():
             manager = self._open_local()
-            if pinned is None:
-                held = manager.latest_step()
-            elif pinned in manager.all_steps():
-                held = pinned
+            if pinned is None or pinned in manager.all_steps():
+                held = pinned if pinned is not None else manager.latest_step()
         steps = from_every_process(held)
         self._recovery = None
-        if None not in steps and len(set(steps)) == 1:
+        if len(set(steps)) == 1:
             return steps[0]
-        newest = max((step for step in steps if step is not None), default=None)
-        if newest is None:
-            return None
+        newest = max(step for step in steps if step is not None)
         holders = frozenset(index for index, step in enumerate(steps) if step == newest)
         recorded = self._from_holder(holders, lambda: _grids_recorded(
             self._open_local().metadata(newest).custom_metadata or {}))
