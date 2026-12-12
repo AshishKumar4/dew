@@ -22,8 +22,8 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from recording import RecordingTracker
 from recorded_runs import assert_as_exact_as_recorded
+from recording import RecordingTracker
 from reference_error import assert_as_exact, declared_seeds
 
 from dew.batch import FROZEN, coordinates
