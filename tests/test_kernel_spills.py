@@ -720,8 +720,7 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
     def norm():
         return jax.jit(jax.grad(normed, argnums=(0, 1, 2))).trace(rows, rows, scale).lower()
 
-    with (report.refusals(), generation.assumed("sm90"),
-          jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90"))):
+    with _on_an_h100(devices, certifying=False):
         report.compiled(lowered(), relower=lowered)
         report.compiled(norm(), relower=norm)
         missed = [(miss.kernel, miss.spilled > 0) for miss in report.misses()]
@@ -1326,11 +1325,28 @@ def test_a_program_within_another_takes_the_enclosing_programs_options():
 
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_under_an_eager_transformation_compiles_under_its_own_options():
-    """Under an eager `jax.vmap` or `jax.grad` a program compiles under its own options as a direct call does,
-    so an option XLA does not know is refused there too."""
+    """A jit keeps its options under transforms and cannot borrow a different jit's executable."""
+    from dew.nn.kernels import options
+    from dew.nn.kernels.templates import compiling
+
+    def double(x):
+        return x * 2.0
+
+    plain, rows = owned_program(double), jnp.ones((2, 3))
     with compiled_with({"xla_dew_no_such_option": True}):
-        unknown = owned_program(lambda x: x * 2.0)
-    rows = jnp.ones((2, 3))
+        unknown = owned_program(double)
+    with compiling.compiled_once():
+        sent = plain.compiled(rows)
+        with pytest.raises(jax.errors.JaxRuntimeError):
+            unknown.compiled(rows)
+    with options.attempting(options.compiling(plain, rows)), pytest.raises(jax.errors.JaxRuntimeError):
+        unknown.compiled(rows)
+    held = {program_digest(plain.lower(rows)): lambda: sent}
+    with taking(held):
+        assert plain.compiled(rows) is sent
+        with pytest.raises(jax.errors.JaxRuntimeError):
+            unknown.compiled(rows)
+    assert program_digest(unknown.lower(rows)) != program_digest(plain.lower(rows))
     for called in (lambda: unknown(rows), lambda: jax.vmap(unknown)(rows),
                    lambda: jax.grad(lambda x: jnp.sum(unknown(x)))(rows)):
         with pytest.raises(jax.errors.JaxRuntimeError):
