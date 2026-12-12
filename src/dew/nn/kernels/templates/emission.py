@@ -140,25 +140,30 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
             raise ValueError(f"classes {alike} of a launch's places partition none of its {len(places)}")
         first = [min(group) for at in first for group in alike if at in group]
 
-    def counted() -> list[Role]:
-        roles: list[Role] = []
-        for at, place in enumerate(places):
-            if first[at] != at:
-                roles.append(roles[first[at]])
-                continue
-            counting = _Counting(place, shared, root)
-            counting.run(body, values)
-            roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
-                              counting.peak, streamed=counting.streamed, proven=tuple(counting.proven),
-                              ordered=counting.ordered, points=tuple(counting.points)))
-        return roles
+    arrivals, roles, waits = shared.arrivals, {}, {}
 
-    roles = counted()
-    if segments is not None and any(role.walks and len(role.walks) % len(segments) for role in roles):
+    def count(at: int) -> Role:
+        counting = _Counting(places[at], shared, root)
+        counting.run(body, values)
+        return Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
+                    counting.peak, streamed=counting.streamed, proven=tuple(counting.proven),
+                    ordered=counting.ordered, points=tuple(counting.points))
+
+    for at in dict.fromkeys(first):
+        arrivals.waits = set()
+        roles[at] = count(at)
+        waits[at] = arrivals.waits
+    if segments is not None and any(role.walks and len(role.walks) % len(segments)
+                                    for role in roles.values()):
         raise ValueError(f"a launch states {len(segments)} segments of its walk where its warpgroups walk "
-                         f"{sorted({len(role.walks) for role in roles if role.walks})} loops")
-    return Emitted(tuple(counted() if shared.arrivals.collected() else roles), frozenset(shared.touched),
-                   math.prod(cluster.values()), segments)
+                         f"{sorted({len(role.walks) for role in roles.values() if role.walks})} loops")
+    # Only a role which waited on an arrival it could not see needs its price revised.
+    arrivals.ready = True
+    for at, waited in waits.items():
+        if not waited.isdisjoint(arrivals.landed):
+            roles[at] = count(at)
+    return Emitted(tuple(roles[at] for at in first), frozenset(shared.touched), math.prod(cluster.values()),
+                   segments)
 
 
 _DEVICE = object()
@@ -737,7 +742,8 @@ class _Counting:
 
     def tailed(self, work: Work) -> None:
         # Issued past each one-slot cp.async group in flight (`tails`): an equation's, a loop's.
-        self.tails = {groups: tail.then(work) for groups, tail in self.tails.items()}
+        if self.tails:
+            self.tails = {groups: tail.then(work) for groups, tail in self.tails.items()}
 
     @property
     def groups(self) -> Groups:
@@ -1615,7 +1621,7 @@ class _Counting:
         positions (`handing`) and the values. None for another equation."""
         scope = equation.primitive is pallas.run_scoped_p
         carries = _carried(equation)
-        if self.expanded(equation) is None and not scope and carries is None:
+        if carries is None and (not dying or (not scope and self.expanded(equation) is None)):
             return (), []
         # Each dying owner handed once, at its first position: an operand and its alias (`x` and a barrier
         # of it) are one value's registers, which the body holds once.

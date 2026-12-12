@@ -20,7 +20,7 @@ import logging
 import threading
 import types
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack
 
@@ -1021,42 +1021,33 @@ class OuterProgram:
         arguments = {name: value for name, value in self.arguments.items() if name != "compiler_options"}
         return jax.jit(_fresh(self.function if whole else self._rewriting), **arguments)
 
+    def _trace_facts(self, program: jax_core.Jaxpr, reads: Facts | None) -> Facts | None:
+        """A fresh trace recorded its own facts. A JAX cache hit must replay the facts of
+        exactly that program. A racing writer may not have published them yet."""
+        with self._compiling:
+            if reads is not None:
+                self._programs[program] = reads
+                return reads
+            found = self._programs.get(program)
+        if found is None or not _facts.still(found):
+            return None
+        _facts.replay(found)
+        return found
+
     def _held_call(self, mode: Hashable, made: Callable[[], jax.stages.Wrapped], args: tuple, kwargs: dict):
-        """A call within another trace or under an eager transformation by the jit it holds for `mode`
-        (`made`'s, `_nested_jits`), so every call alike shares one program. Its trace is taken first, its
-        facts by the program it made (`_programs`): those it read recorded into the recordings open where its
-        function ran, a cache-answered trace's read again; the call binds that program (`_bound`), never its
-        jit's cache looked up again, which a concurrent trace at its signature may have answered otherwise
-        between. A cached program whose facts are not held, answer otherwise now, or were another signature's
-        (row 12296) answers no call: the call runs a jit of its own, the held one let go. A trace that ran is
-        taken as it ran: a fact it read under a context of its own answers otherwise outside it."""
+        """Bind the exact nested trace whose facts held. Looking up the jit again could bind a
+        concurrent trace of another signature, or a stale program after a refusal."""
         with self._compiling:
             held = self._nested_jits.get(mode)
             if held is None:
                 held = self._nested_jits[mode] = made()
         traced, reads = _read_by(lambda: held.trace(*args, **kwargs))
-        program = traced.jaxpr
-        if reads is None:
+        if self._trace_facts(traced.jaxpr, reads) is None:
             with self._compiling:
-                reads = self._programs.get(program)
-            if reads is None or not _facts.still(reads):
-                with self._compiling:
-                    if self._nested_jits.get(mode) is held:
-                        self._nested_jits[mode] = made()
-                return made()(*args, **kwargs)
-            _facts.replay(reads)
-        else:
-            with self._compiling:
-                self._programs[program] = reads
-        return self._bound(traced, args, kwargs)
-
-    def _bound(self, traced: jax.stages.Traced, args: tuple, kwargs: dict):
-        """`traced`'s program called at `args` and `kwargs` in the trace around it, bound as its jit's call
-        binds it (`Traced.call`), at its dynamic arguments alone, a static position counted from the end as
-        jit counts it."""
-        static = {at + len(args) if at < 0 else at for at in self.numbers}
-        dynamic = tuple(arg for at, arg in enumerate(args) if at not in static)
-        named = {name: value for name, value in kwargs.items() if name not in self.names}
+                if self._nested_jits.get(mode) is held:
+                    del self._nested_jits[mode]
+            return made()(*args, **kwargs)
+        _, dynamic, named = self._arguments(args, kwargs)
         return traced.call(*dynamic, **named)
 
     def __call__(self, *args, **kwargs):
@@ -1535,23 +1526,13 @@ class OuterProgram:
                 unheld = True
                 continue
             traced, (made, under), program = outcome
+            reads = self._trace_facts(program, reads)
             if reads is None:
-                with self._compiling:
-                    reads = self._programs.get(program)
-                if reads is None or not _facts.still(reads):
-                    # JAX's trace cache answered the held jit with a program whose facts are not held
-                    # (another thread's trace not yet returned) or answer otherwise now: let go, traced by
-                    # a jit of its own. A trace that ran is taken as it ran: a fact it read under a context
-                    # of its own answers otherwise outside it.
-                    if held is not None:
-                        self._invalidated(key, held)
-                    withdrawn(marks)
-                    unheld = True
-                    continue
-                _facts.replay(reads)
-            else:
-                with self._compiling:
-                    self._programs[program] = reads
+                if held is not None:
+                    self._invalidated(key, held)
+                withdrawn(marks)
+                unheld = True
+                continue
             raced = report.refusal_snapshot() != under
             if held is not None and (raced or under != refusals):
                 self._invalidated(key, held)
@@ -1573,22 +1554,24 @@ class OuterProgram:
         program alike in it lower one program, so a begun compile's lowering serves both (`attempting`)."""
         return self._keyed(args, kwargs, _abstract_signature)[0]
 
+    def _arguments(self, args: tuple, kwargs: dict) -> tuple[Collection[int], tuple, dict]:
+        """Split arguments the same way for direct dispatch and calls inside another trace."""
+        if not self.numbers and not self.names:
+            return (), args, kwargs
+        numbers = {n % len(args) for n in self.numbers if -len(args) <= n < len(args)}
+        dynamic = tuple(arg for at, arg in enumerate(args) if at not in numbers)
+        named = {name: value for name, value in kwargs.items() if name not in self.names}
+        return numbers, dynamic, named
+
     def _keyed(self, args: tuple, kwargs: dict, signature: Callable[..., Hashable]
                ) -> tuple[Hashable, tuple, dict]:
-        """`key_of`'s key with each dynamic leaf as `signature` states it."""
-        if not self.numbers and not self.names:
-            leaves, structure = jax.tree.flatten((args, kwargs))
-            return (len(args), ((), ()), structure, tuple(map(signature, leaves)),
-                    jax_config.trace_context(), jax.sharding.get_mesh()), args, kwargs
-        numbers = {number % len(args) for number in self.numbers if -len(args) <= number < len(args)}
-        dynamic = tuple(arg for number, arg in enumerate(args) if number not in numbers)
-        named = {name: value for name, value in kwargs.items() if name not in self.names}
+        numbers, dynamic, named = self._arguments(args, kwargs)
+        # Include static types, as jit does. True and 1 are two programs.
+        positional = tuple((n, type(args[n]), args[n]) for n in sorted(numbers)) if numbers else ()
+        keywords = (tuple((k, type(kwargs[k]), kwargs[k]) for k in sorted(kwargs) if k in self.names)
+                    if self.names else ())
         leaves, structure = jax.tree.flatten((dynamic, named))
-        # A static value keys by its type too, as jit's do: True and 1 are two programs.
-        statics = (tuple((number, type(args[number]), args[number]) for number in sorted(numbers)),
-                   tuple(sorted(((name, type(value), value) for name, value in kwargs.items()
-                                 if name in self.names), key=lambda static: static[0])))
-        return (len(args), statics, structure, tuple(map(signature, leaves)),
+        return (len(args), (positional, keywords), structure, tuple(map(signature, leaves)),
                 jax_config.trace_context(), jax.sharding.get_mesh()), dynamic, named
 
 

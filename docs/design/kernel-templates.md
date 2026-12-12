@@ -271,6 +271,15 @@ A call of spans therefore keeps one `BlockMap` (`templates/attention.py`'s `bloc
 
 ## 6. Toolkit and mainloops
 
+**Whole rows and packed blocks.** When a reduction crosses the columns of a contraction tile,
+`templates.rows` owns the standalone launch. A consumer supplies the elementwise operations
+and their rounding points. One warpgroup holds a complete row in `scan.blocked` order.
+A wide row reduces every column step before the output pass. Programs sharing a periodic
+weight accumulate partial gradients by residue. Block transforms apply a live-row limit per
+matrix, then place codes and scales along the chosen axis. Inputs and results packed along
+the last axis use separate column ranges in the original matrix. Masked GMEM and indexed
+scatter use Pallas Triton where Mosaic GPU cannot express the accesses.
+
 **Toolkit, per generation, shared by every template.** It reuses JAX's machinery directly, with no wrapper that renames a native API:
 - **Pipelines:**
   - sm80, sm86 and sm89: Mosaic GPU's cp.async pipeline, the mma.sync bundle's walk; sm120, and mma.sync on every device Mosaic moves blocks by TMA on, rings its consumer fills by TMA (`bundles.MmaFed`);

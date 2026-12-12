@@ -69,20 +69,18 @@ class Arrivals:
     lands outside a loop's trip arrives for none, its wait a round trip."""
 
     def __init__(self):
-        self.landed: dict[tuple[Barrier | Groups, jax_core.Jaxpr | None], tuple[Chain, ...]] = {}
-        self.arrived: dict[tuple[Barrier | Groups, jax_core.Jaxpr | None], tuple[Chain, ...]] = {}
+        self.landed: dict[Barrier | Groups, dict[jax_core.Jaxpr | None, Work]] = {}
+        self.waits: set = set()
+        self.ready = False
 
     def left(self, landing: Mapping, loop: jax_core.Jaxpr | None) -> None:
-        """Collect what a trip of the loop of body `loop` left unwaited (`landing`)."""
-        for barrier, chain in landing.items():
-            if isinstance(barrier, Barrier | Groups):
-                held = Work(chains=self.landed.get((barrier, loop), ()))
-                self.landed[(barrier, loop)] = (held + Work(chains=(chain,))).chains
-
-    def collected(self) -> bool:
-        """Take what the count left as what arrives on each barrier; whether anything does."""
-        self.arrived = dict(self.landed)
-        return bool(self.arrived)
+        """Freeze arrivals after the first traversal. Replayed roles read that same snapshot."""
+        if not self.ready:
+            for barrier, chain in landing.items():
+                if isinstance(barrier, Barrier | Groups):
+                    loops = self.landed.setdefault(barrier, {})
+                    work = Work(chains=(chain,))
+                    loops[loop] = loops[loop] + work if loop in loops else work
 
     def arriving(self, barrier, loop: jax_core.Jaxpr | None) -> tuple[Chain, ...]:
         """The paths that arrive on `barrier` for a wait within a trip of the loop of body `loop`: what that
@@ -90,8 +88,12 @@ class Arrivals:
         producer's copies, a prologue's fills before a walk that refills none); none where the count took
         none. A walk refilling its slot each trip waited a prologue's fills at every trip's wait, each its
         own copies' or the prologue's in turn: a path through every one of them whole."""
-        own = self.arrived.get((barrier, loop), ()) if loop is not None else ()
-        if own:
-            return own
-        return sum((Work(chains=chains) for (held, _), chains in self.arrived.items() if held == barrier),
-                   Work()).chains
+        if not self.ready:
+            self.waits.add(barrier)
+            return ()
+        loops = self.landed.get(barrier)
+        if not loops:
+            return ()
+        if loop is not None and loop in loops:
+            return loops[loop].chains
+        return sum(loops.values(), Work()).chains

@@ -152,6 +152,10 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
         if primitive is gpu_core.layout_cast_p:
             # As its lowering reads it (`new_layout.to_mgpu()`).
             return [mgpu_layout(params["new_layout"])]
+        if primitive is gpu.async_load_tmem_p:
+            # async_load_tmem(layout=...) places a cast on the first result to select
+            # the load's register layout. An optional reduction has its own layout.
+            return [hint, *unknown[1:]]
         if primitive is gpu.wgmma_accumulator_deref_p:
             return [fragments.WGMMA_LAYOUT]
         if primitive is gpu.inline_mgpu_p:
@@ -266,7 +270,8 @@ def _propagated(jaxpr, given: Sequence, found: MutableMapping, facts: _Facts) ->
         note(var, fact)
     for at, equation in enumerate(jaxpr.eqns):
         # A layout cast of its first output right after it hints its layout (the lowering's lookahead).
-        load = isinstance(facts, _Layouts) and equation.primitive in (state.get_p, gpu.load_p)
+        load = isinstance(facts, _Layouts) and equation.primitive in (state.get_p, gpu.load_p,
+                                                                       gpu.async_load_tmem_p)
         following = jaxpr.eqns[at + 1] if load and at + 1 < len(jaxpr.eqns) else None
         hint = (mgpu_layout(following.params["new_layout"]) if following is not None
                 and following.primitive is gpu_core.layout_cast_p and following.invars == equation.outvars[:1]

@@ -505,31 +505,28 @@ def test_a_stale_verdict_cannot_accept_a_spilling_launch(tmp_path):
 
 
 def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
-    """Eight threads storing a launch's acceptance and refusal at once, unlocked: each kind's record written
-    once by its first writer, and every refusing writer's verdict and every read after the refusal."""
-    barrier = threading.Barrier(8)
-    returned: dict = {}
+    """Both records are immutable and every writer observes rejection once it is published."""
+    from concurrent.futures import ThreadPoolExecutor
 
-    def writer(index: int) -> None:
+    ready = threading.Barrier(8)
+
+    def store(index):
         with tuning.verdicts_kept_in(str(tmp_path)):
-            barrier.wait()
-            returned[index] = tuning.store_verdict("sm90", "launch key", _certified(64 * (index % 2)))
+            ready.wait()
+            return tuning.store_verdict("sm90", "launch key", _certified(64 * (index % 2)))
 
-    threads = [threading.Thread(target=writer, args=(index,)) for index in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    with tuning.verdicts_kept_in(str(tmp_path)):
+    def records():
         directory = tuning._records_dir("sm90")
-        inodes = {kind: os.stat(tuning._record_path(directory, kind, "launch key")).st_ino
-                  for kind in (tuning.ACCEPTED, tuning.REFUSED)}
+        return [os.stat(tuning._record_path(directory, kind, "launch key")).st_ino
+                for kind in (tuning.ACCEPTED, tuning.REFUSED)]
+
+    with ThreadPoolExecutor(8) as pool:
+        returned = list(pool.map(store, range(8)))
+    assert returned[1::2] == [_certified(64)] * 4
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        before = records()
         tuning.store_verdict("sm90", "launch key", _certified(0))
-        assert {kind: os.stat(tuning._record_path(directory, kind, "launch key")).st_ino
-                for kind in inodes} == inodes
-        assert tuning.stored_verdict("sm90", "launch key") == _certified(64)
-    # A refusing writer reads its refusal back, the one record of its kind whichever wrote it.
-    assert len(returned) == 8 and all(returned[index] == _certified(64) for index in (1, 3, 5, 7)), returned
+        assert records() == before and tuning.stored_verdict("sm90", "launch key") == _certified(64)
 
 
 def _derivation_call():
@@ -550,77 +547,43 @@ def _derivation_call():
     raise AssertionError("no declared attention cell's backward derives a config")
 
 
-def _counted(derive, calls: list, *, reading: str | None = None):
-    """`derive` counting its calls into `calls`, named as it is (its stored key the same), reading the
-    refusals of the launch `reading` names first where given."""
-    from dew.nn.kernels.templates import report
-
-    @functools.wraps(derive)
-    def counted(op, ba, target):
-        calls.append(1)
-        if reading is not None:
-            report.refusals_of(reading)
-        return derive(op, ba, target)
-
-    return counted
-
-
 def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_path, monkeypatch):
-    """A derivation kept in the tuning store by what decides it is read by a later start, unrun (row 15392:
-    half a Qwen3.5-9B scoring program's lowering); another context derives again. A setting its key states
-    (`base.SETTINGS`) keeps it per setting (row 15490); a fact it omits keeps it for no start; refusals moved
-    past its snapshot (`report.derivation_inputs`) keep it for no start (row 15491)."""
+    """Only facts named by a key and unchanged during derivation can survive a restart."""
     from dew.nn.kernels.templates import base, report
     from dew.nn.precision import WIDE_CPU_ARITHMETIC, wide_cpu_arithmetic
 
     op, ba, target, inputs, contexts, derive = _derivation_call()
+    calls = []
 
-    def kept(store: str, counted, under=contexts):
+    def kept(store, under=contexts, observe=lambda: None):
+        @functools.wraps(derive)
+        def counted(*args):
+            calls.append(observe())
+            return derive(*args)
+
+        tuning._RECORDS.clear()
         with tuning.verdicts_kept_in(str(tmp_path / store)):
             return base._kept_derivation(counted, op, ba, target, inputs, under)
 
-    calls: list = []
-    first = kept("read", _counted(derive, calls))
-    # A start after: nothing this process holds of the store.
-    tuning._RECORDS.clear()
-    again = kept("read", _counted(derive, calls))
-    assert first is not None and again == first and len(calls) == 1, (first, again, calls)
-    kept("read", _counted(derive, calls), (*contexts[:2], (("attention", "xla"),), *contexts[3:]))
-    assert len(calls) == 2, calls
-
-    settings: list = []
-
-    @functools.wraps(derive)
-    def reading(op, ba, target):
-        settings.append(wide_cpu_arithmetic())
-        return derive(op, ba, target)
-
+    first = kept("read")
+    assert first is not None and kept("read") == first and len(calls) == 1
+    kept("read", (*contexts[:2], (("attention", "xla"),), *contexts[3:]))
+    assert len(calls) == 2
+    calls.clear()
     for setting in ("1", "1", "0"):
         monkeypatch.setenv(WIDE_CPU_ARITHMETIC, setting)
-        tuning._RECORDS.clear()
-        kept("setting", reading, base.derivation_contexts())
-    assert settings == [True, False], settings
-
-    unkeyed: list = []
+        kept("setting", base.derivation_contexts(), wide_cpu_arithmetic)
+    assert calls == [True, False]
+    calls.clear()
     for _ in range(2):
-        tuning._RECORDS.clear()
-        kept("unkeyed", _counted(derive, unkeyed, reading="another launch"))
-    assert len(unkeyed) == 2, unkeyed
+        kept("unkeyed", observe=lambda: report.refusals_of("another launch"))
+    assert len(calls) == 2
 
     common = derive(op, ba, target)
-
-    @functools.wraps(derive)
-    def stepping(op, ba, target):
-        report.refuse([(inputs[0], common, frozenset({"kernel"}))])
-        return derive(op, ba, target)
-
     with report.refusals():
-        stepped = kept("moved", stepping)
-    tuning._RECORDS.clear()
+        stepped = kept("moved", observe=lambda: report.refuse([(inputs[0], common, frozenset({"kernel"}))]))
     with report.refusals():
-        again = kept("moved", _counted(derive, []))
-    assert stepped != common, "the refusal stepped nothing: the premise fails"
-    assert again == common, (again, common)
+        assert kept("moved") == common != stepped
 
 
 def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_another(tmp_path):
