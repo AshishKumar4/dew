@@ -19,6 +19,7 @@ from dew.data.sources.base import (
     Source,
     _consumed,
     counted,
+    records_of,
     stated,
     tokenizer_contract,
 )
@@ -56,7 +57,7 @@ class Concatenate(Dataset):
         return all(source.supports(read) for source in self.sources)
 
     def records(self, read: Read) -> Records:
-        return grain.MapDataset.concatenate([grain.MapDataset.source(source.records(read))
+        return grain.MapDataset.concatenate([grain.MapDataset.source(records_of(source, read))
                                              for source in self.sources])
 
     def metadata(self) -> Mapping[str, object]:

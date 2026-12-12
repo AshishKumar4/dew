@@ -17,17 +17,7 @@ from dew import _position
 from dew._records import JSON, json_value, record
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.dataset import (
-    Closeable,
-    DataPartition,
-    Ends,
-    FilledBatch,
-    Forwarding,
-    GlobalReader,
-    Position,
-    Reader,
-    _CheckpointableMapping,
-    rows_of,
-    take_batch,
+    Closeable, DataPartition, Ends, Forwarding, GlobalReader, Position, Reader, _CheckpointableMapping,
 )
 from dew.data.mixing import CorpusCounts, data_metrics, state_counts
 from dew.data.pipeline import HostStep, Map
@@ -130,7 +120,7 @@ class _CanonicalPass:
             buffer = np.frombuffer(payload, np.uint8).copy() if root else np.zeros(size, np.uint8)
             payload = np.asarray(multihost_utils.broadcast_one_to_all(buffer, is_source=root)).tobytes()
         whole = record(decode(payload), "canonical validation batch")
-        return _FillShare(self._partition, self._batch)(whole)
+        return self._partition.filled(whole, self._partition.rows(self._batch))
 
     def close(self) -> None:
         if isinstance(self._source, Closeable):
@@ -459,16 +449,6 @@ def statistics_of(sources: Sequence[_Statistics]) -> Mapping[str, float]:
         for name, value in counts.items():
             totals[name] = totals.get(name, 0.0) + float(value)
     return {**data_metrics([*corpora.values(), *read.values()]), **totals}
-
-
-@dataclasses.dataclass(frozen=True)
-class _FillShare:
-    partition: DataPartition
-    batch: int
-
-    def __call__(self, batch: Batch) -> Batch:
-        held, real = self.partition.held(rows_of(batch))
-        return FilledBatch(self.partition.rows(self.batch), real=real).map(take_batch(batch, held))
 
 
 class Replayed:

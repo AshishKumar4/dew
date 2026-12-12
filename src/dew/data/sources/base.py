@@ -27,6 +27,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, Self, TypeGuard, runtime_checkable
 
 from dew._records import JSON, integer, json_value
+from dew.data.compilation import once
 from dew.data.text import same_tokenizer
 
 if TYPE_CHECKING:
@@ -420,7 +421,7 @@ class View[S: Source]:
         return read in self.reads and self.source.supports(read)
 
     def records(self, read: Read) -> Records:
-        return self.source.records(read)
+        return records_of(self.source, read)
 
     def manifest(self) -> ShardManifest:
         return self.source.manifest()
@@ -468,12 +469,14 @@ class View[S: Source]:
         return self
 
 
-@runtime_checkable
-class Selection(Protocol):
-    """A view whose records are a part of its source's alone (a holdout's), so a part is taken of records
-    its source's read gave once (`part`), as a compile shares one read of a store among its parts."""
+@once
+def memory_records(source: Source) -> Records:
+    """Read this source once per compilation, running its own metadata inference before returning its rows."""
+    return source.records("memory")
 
-    def part(self, records: Records) -> Records: ...
+
+def records_of(source: Source, read: Read) -> Records:
+    return memory_records(source) if read == "memory" else source.records(read)
 
 
 def beneath(source: Source, through: Collection[Rows]) -> Iterator[Source]:

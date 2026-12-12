@@ -555,7 +555,7 @@ class PackedSource(View[Source]):
         return self.source.supports("indexed" if read == "streamed" else read)
 
     def records(self, read: Read) -> _PackedRows:
-        return _PackedRows(self.source.records(read), self.plan)
+        return _PackedRows(super().records(read), self.plan)
 
     def _own(self) -> Mapping[str, Callable[[], Stated]]:
         return {

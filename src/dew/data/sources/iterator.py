@@ -107,6 +107,8 @@ class _StreamIterator[Rows: Iterator[Batch]](grain.DatasetIterator):
         self._closed = False
 
     def __next__(self) -> Batch | bytes:
+        if self._closed:
+            raise StopIteration
         row = None
         while row is None:
             row = source_record(next(self._rows))
@@ -126,6 +128,7 @@ class _StreamIterator[Rows: Iterator[Batch]](grain.DatasetIterator):
     def set_state(self, state: Mapping[str, object]) -> None:
         if isinstance(self._rows, Replayed):
             self._rows.set_state(state)
+            self._closed = False
             return
         if self._load_state is None:
             raise ValueError(
@@ -141,7 +144,11 @@ class _StreamIterator[Rows: Iterator[Batch]](grain.DatasetIterator):
         self.close()
         rows = self._factory()
         self._rows, self._closed = rows, False
-        self._load_state(rows, position)
+        try:
+            self._load_state(rows, position)
+        except BaseException:
+            self.close()
+            raise
         self._read = read
 
     def request_stop(self) -> None:
