@@ -1,11 +1,10 @@
-"""Scaled multilinear contractions (`scaled_contract`, `contracted`): a scalar times an einsum of operands as
-a reference forms it (on its first operand, `scaled_contract`; after its product, `contracted`), its
-derivatives JAX's."""
+"""Scaled multilinear contractions (`scaled_contract`): a scalar times an einsum of operands as a reference
+forms it, the scalar on its first operand, its derivatives JAX's."""
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 
 import jax.numpy as jnp
 import numpy as np
@@ -16,15 +15,6 @@ def portable_einsum(subscripts: str, *operands):
     from dew.nn.kernels import recurrence_algebra
 
     return recurrence_algebra.portable_einsum(subscripts, *operands)
-
-
-def contracted(axes: Sequence[str], output: str, operands: tuple, scale, dtype, *,
-               einsum: Mapping | None = None):
-    """The contraction of `operands` (each along its `axes`) to `output` in `dtype`, at `einsum`'s keywords
-    where given (the site's own dot's precision and preferred element type), times `scale` after it, as the
-    site's own product takes it: every derivative its operations to the bit."""
-    return jnp.einsum(f"{','.join(axes)}->{output}", *(jnp.asarray(operand, dtype) for operand in operands),
-                      **dict(einsum or {})) * scale
 
 
 @functools.cache

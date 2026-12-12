@@ -737,12 +737,11 @@ def scored(subscripts: str, query: jax.Array, key: jax.Array, *, precision, dtyp
         return product(query, key)
     if not safe:
         return product(query, key) * template.logit_scale(query.shape[-1], query_scale)
-    return range_safe(subscripts, product, query, key, dtype, query_scale,
-                      _scores_dot(precision, dtype, scale_logits)[0])
+    return range_safe(product, query, key, dtype, query_scale)
 
 
-def range_safe(subscripts: str, product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.Array,
-               key: jax.Array, dtype, query_scale: float | None, dot: dict) -> jax.Array:
+def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.Array, key: jax.Array, dtype,
+               query_scale: float | None) -> jax.Array:
     """`product(query, key)` taken by the call's scale after it, jax.nn's form, each logit
     jax.nn's own wherever that is finite (its arithmetic to the bit: a small bf16 query's low bits kept,
     whatever else its row holds); a logit whose raw product is not, where `dtype`'s `template.prescale` states
@@ -756,8 +755,7 @@ def range_safe(subscripts: str, product: Callable[[jax.Array, jax.Array], jax.Ar
     raw NaN or infinity the prescaled product keeps is its own (a NaN key's, an infinite one's). The prescaled
     products are formed only where some raw one is not finite (`lax.cond`).
 
-    Its derivatives at every order are the plain contraction's (`dew.algebra.contraction.contracted`, at
-    `subscripts` and its site's own `dot`), JAX's own.
+    Its derivatives at every order are the site's own product's, scaled after it (jax.nn's form), JAX's own.
     Its value is the range-safe form above."""
     from .kernels.templates import attention as template
 
@@ -783,13 +781,8 @@ def range_safe(subscripts: str, product: Callable[[jax.Array, jax.Array], jax.Ar
         return jax.lax.cond(jnp.all(finite), lambda: raw,
                             lambda: jnp.where(finite, raw, prescaled(query, key)))
 
-    from dew.algebra.contraction import contracted
-
-    inputs, output = subscripts.split("->")
-    formed = jax.eval_shape(product, query, key).dtype
-
     def meaning(query, key):
-        return contracted(inputs.split(","), output, (query, key), scale, formed, einsum=dot)
+        return product(query, key) * scale
 
     return bind(Statement("test_jax_nns_range_safe_form_holds_every_order", meaning=meaning),
                 Realization(safe, kind=Protected()))(query, key)
