@@ -1409,11 +1409,8 @@ class FitSearch[LossT, EffectsT]:
         # Its lowering's own key, derived again only where a spill relowered it.
         key = looked if relowered is None or relowered.last is None else self.compiled_key(
             candidate.lowered, options)
-        if (relowered is not None and executable is not None and (fit or self.provisional)
-                and not limit_exited(executable)):
-            self._retain(key, executable)
-        elif kept is not None and executable is kept and not fit and not self.provisional:
-            self.executables.pop(key, None)
+        if ahead is None:
+            self._retain(key, executable, fit=fit, cached=kept is not None)
         self.sampled = None
         if fit and candidate.sampled is not None:
             if ahead is not None and ahead.sampled is not None:
@@ -1425,26 +1422,26 @@ class FitSearch[LossT, EffectsT]:
                 loaded = admitted_or_missed(
                     lambda: sampled_ahead.taken(sampled, jax.devices(), options), self.refusals)
                 self.sampled = None if loaded is None else Companion(sampled, loaded)
+                fit, headroom, admitted = self.fitting(loaded, candidate, options)
             else:
                 beside = early if relowered is not None and relowered.last is None else None
-                self.sampled = self._companion(split, candidate.sampled() if beside is None else beside,
-                                               options, sampled=True,
-                                               first=None if beside is None else firsts[1])
-            # Admitted by the plan whichever compiled it, ahead or here (training.md: the sampled step is
-            # admitted by the same memory plan).
+                self.sampled, (fit, headroom, admitted) = self._companion(
+                    split, candidate, candidate.sampled() if beside is None else beside, options,
+                    sampled=True, first=None if beside is None else firsts[1])
             judged = None if self.sampled is None else self.sampled.executable
-            fit, headroom, admitted = self.fitting(judged, candidate, options)
+            if not fit:
+                self.sampled = None
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
-            self.commit = self._companion(split, candidate.commit(), options)
-            compiled = None if self.commit is None else self.commit.executable
-            committed, commit_room, _ = self.fitting(compiled, candidate, options)
-            if compiled is None or not committed:
+            self.commit, (committed, commit_room, _) = self._companion(
+                split, candidate, candidate.commit(), options)
+            if not committed:
                 # Where its commit apart does not fit beside the state as the devices hold it now, the
                 # step commits in its own program, measured as any other (`stepping_whole`): its fit, its
                 # forecast and a later placement's or rung's search read that program's need, never the
                 # commit's alone (row 15740).
                 self.whole.add((split, self.rung()))
+                self.commit = None
                 retry = self.measured(split, self.lowering(split))
                 retried = dataclasses.replace(retry[3], compile_seconds=time.perf_counter() - began)
                 return *retry[:3], retried, retry[4]
@@ -1457,31 +1454,38 @@ class FitSearch[LossT, EffectsT]:
                                     admitted=admitted, commit=commit_room)
         return options, candidate, executable, probe, judged
 
-    def _retain(self, key: ExecutableKey, executable: jax.stages.Compiled) -> None:
-        self.executables.hold(key, executable, code_bytes(executable))
-        self.holding.add(key)
+    def _retain(self, key: ExecutableKey, executable: jax.stages.Compiled | None, *,
+                fit: bool, cached: bool) -> None:
+        """Only a provisional search can reuse a miss when the state is placed."""
+        if not fit and not self.provisional:
+            if cached:
+                self.executables.pop(key, None)
+        elif not cached and executable is not None and not limit_exited(executable):
+            self.executables.hold(key, executable, code_bytes(executable))
+            self.holding.add(key)
 
-    def _companion(self, split: int, lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
-                   *, sampled: bool = False, first: compiling.Attempt | None = None) -> Companion | None:
-        """Reuse an inspected step or commit under the same bound as its step. Admission still runs."""
-        kept = None if first is not None else self.executables.get(self.compiled_key(lowered, options))
-        if all(self.gather(kept is not None)) and kept is not None:
-            return Companion(lowered, kept)
+    def _companion(self, split: int, candidate: Candidate, lowered: jax.stages.Lowered,
+                   options: jax.stages.CompilerOptions | None, *, sampled: bool = False,
+                   first: compiling.Attempt | None = None):
+        """Load or compile a window program and admit it under the same policy as the step."""
+        key = self.compiled_key(lowered, options)
+        kept = None if first is not None else self.executables.get(key)
+        kept = kept if all(self.gather(kept is not None)) else None
 
         def again():
-            nonlocal lowered
+            nonlocal lowered, key
             step = self.relowering(split)
             lower = step.sampled if sampled else step.commit
             assert lower is not None
             lowered = lower()
+            key = self.compiled_key(lowered, options)
             return lowered
 
-        compiled = compiled_if_it_fits(lowered, options, self.refusals, relower=again, first=first)
-        if compiled is None:
-            return None
-        if not limit_exited(compiled):
-            self._retain(self.compiled_key(lowered, options), compiled)
-        return Companion(lowered, compiled)
+        compiled = kept if kept is not None else compiled_if_it_fits(
+            lowered, options, self.refusals, relower=again, first=first)
+        admission = self.fitting(compiled, candidate, options)
+        self._retain(key, compiled, fit=admission[0], cached=kept is not None)
+        return (None if compiled is None else Companion(lowered, compiled)), admission
 
     def fits_here(self, split: int) -> bool:
         if self.ruled_out(split):

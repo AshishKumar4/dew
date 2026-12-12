@@ -24,7 +24,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import newton_schulz
 from dew.algebra.program import traced_as
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
-from dew.data.dataset import Stage, rows_of
+from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocation, device_bytes, placed_shapes
@@ -646,9 +646,9 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
             or not gatherable(loop, variables, decoder.gathered_span(), mesh.shape.get(FSDP_AXIS, 1))):
         return None
     # The decoder sees shifted, transformed inputs. A sequence axis may not divide this length.
-    length = settings.objective.row_tokens(records)
-    shape = None if length is None else (rows_of(records), length)
-    gathered = gathered_axes(stream_axes(settings.layout.axis_rules, token_shape=shape, mesh=mesh))
+    shape = settings.objective.loop_input_shape(records)
+    tokens = () if shape is None else stream_axes(settings.layout.axis_rules, token_shape=shape, mesh=mesh)
+    gathered = gathered_axes(tokens)
     axes = stacked_axes(mesh, gathered)
     if not axes or splits_beside(mesh, gathered):
         return None
