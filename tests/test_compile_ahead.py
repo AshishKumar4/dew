@@ -600,7 +600,7 @@ def a_watched_run_handed_its_steps_compiled_ahead_compiles_neither(tmp_path):
             state = run.fit(batch, steps=1, log_every=1)
     first, *_ = listed(record(run.plan, "plan")["probes"], "probes", read=record, what="probes")
     assert int(state.step) == 1 and first["ahead"] is True
-    assert not record(first["spent"], "spent").get("compiled")
+    assert "compiled" not in record(first["spent"], "spent")
 
 
 FAST = {"tensor": Link(1e18, 1e9)}
@@ -734,8 +734,9 @@ def _cpu_fit(path, count, *, build):
             return None
         with _using_inventory(saved, inspected=inspection is not None) as compiles:
             state = trainer.fit(data, **fit)
-        first = trainer.plan["probes"][0]
-        assert not first["spent"].get("compiled")
+        probes = record(trainer.plan, "plan")["probes"]
+        first, *_ = listed(probes, "probes", read=record, what="probes")
+        assert "compiled" not in record(first["spent"], "spent")
         return [int(state.updates), first["ahead"], compiles.built + compiles.hits]
 
 
