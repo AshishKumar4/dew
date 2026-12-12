@@ -131,6 +131,8 @@ def _score_program(names: tuple):
 def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *, rows: int = ROWS,
                 heads: int = 4):
     def draw(seed: int):
+        if not names:
+            return (), None
         streams = jax.random.split(jax.random.fold_in(jax.random.key(77), seed), 6)
         params = []
         if "alibi" in names:
