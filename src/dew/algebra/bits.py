@@ -1046,10 +1046,11 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     above that block's largest quotient over six. A supplied scale may saturate both.
     Two hooks a kernel tracing the rule supplies (a Pallas Triton launch's, which lowers
     no platform branch or barrier), None today's arithmetic: `over(blocks, tensor)`, the
-    per-element quotient alone, whose division the caller chooses (its bytes are this
-    rule's own where it is IEEE fp32 division rounded to nearest with subnormals kept;
-    a fast one, `div.full`'s, may round a quotient at a code's midpoint otherwise, and
-    the rest of the rule reads its quotients alike); `candidate(x)`, the E4M3FN code of
+    per-element quotient alone, the caller's division. The bytes are the rule's exactly
+    only under IEEE fp32 division rounded to nearest with subnormals kept; a faster one
+    (`div.full`) may move a code whose quotient lies within its error of an E2M1
+    midpoint, and a block's scale by one E4M3 step where its peak lies within it of six
+    times an E4M3 value; `candidate(x)`, the E4M3FN code of
     `x` that `fake_quant.fp8_codes`' CUDA arm gives (float8_e4m3fn), clipped to +-448 then
     rounded to nearest even. `_scale_ceiling` corrects a candidate one step low alone; a NaN never
     reaches it (the peak masks it), and an infinite peak clips to 448, never to NaN."""

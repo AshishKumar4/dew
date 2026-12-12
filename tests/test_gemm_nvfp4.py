@@ -975,7 +975,8 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
     orientations, at a supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and
     its neighbours, both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in
     subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' launch is its division by `/`, which
-    moves some code of the midpoint rows: `div.rn.f32`'s rounding is what holds them."""
+    moves some code of the midpoint rows (`div.rn.f32`'s rounding is what holds them) and no byte beyond a
+    fast division's error of a boundary."""
     from dew.nn.kernels import nvfp4_quantize
     from dew.nn.numerics import ACCURATE
 
@@ -1005,7 +1006,11 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
         # The fast forms' launch is its division by `/`, codes and scales; on the ties times three over a
         # tensor scale of three, whose exact quotients are the codes' midpoints, it moves some code from
         # the accurate forms' bytes, which `div.rn.f32`'s rounding holds.
-        midpoints = jnp.asarray(table[:, None] * np.r_[ties, -ties] * 3)  # exact: seven significant bits
+        # Each block's peak 6v (its first column, a zero tie's), so its scale is v and its ties' quotients
+        # over it the codes' midpoints; every value exact tripled (at most nine significant bits).
+        peaked = table[:, None] * np.r_[ties, -ties]
+        peaked[:, 0] = 6 * table
+        midpoints = jnp.asarray(peaked * 3)
         launched = (nvfp4_quantize.launch(midpoints, np.float32(3), transpose=False, interpret=False,
                                           over=over) for over in (None, lambda b, t: b / t))
         fast, explicit = (formats.NvFp4Block.packed(*each, np.float32(3)) for each in launched)
@@ -1013,7 +1018,29 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
         with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
             want = formats.NvFp4Block.quantized(midpoints, np.float32(3))
-        assert not np.array_equal(*(np.asarray(each.codes).view(np.uint8) for each in (fast, want)))
+        tie = np.r_[ties, -ties] != 0
+        assert not np.array_equal(*(np.asarray(each.decoded())[:, tie] for each in (fast, want)))
+        # Elsewhere the fast bytes are the accurate ones: on drawn rows, every block scale whose peak quotient
+        # lies beyond three ulps (`div.full`'s two and a rounding's half) of six times an E4M3 value, and in
+        # such a block every code whose quotient lies beyond them of an E2M1 midpoint times its scale.
+        rng = np.random.default_rng(14)
+        spread = 2.0 ** rng.integers(-8, 9, (1024, 1))
+        drawn = jnp.asarray(rng.standard_normal((1024, 64)) * spread, jnp.float32)
+        fast = formats.NvFp4Block.packed(*nvfp4_quantize.launch(drawn, np.float32(3), transpose=False,
+                                                                interpret=False), np.float32(3))
+        with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
+            want = formats.NvFp4Block.quantized(drawn, np.float32(3))
+        quotients = np.abs(np.asarray(drawn, np.float64).reshape(-1, 16)) / 3
+        error = 3 * np.spacing(quotients.astype(np.float32)).astype(np.float64)
+        peak = quotients.max(axis=1)
+        held = np.abs(peak[:, None] - 6 * table).min(axis=1) > 3 * np.spacing(peak.astype(np.float32))
+        scales = [np.asarray(each.scales).view(np.uint8).reshape(-1) for each in (fast, want)]
+        np.testing.assert_array_equal(scales[0][held], scales[1][held])
+        scale = np.asarray(want.scales, np.float64).reshape(-1, 1)
+        midpoints = np.r_[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5] * scale[..., None]
+        kept = held[:, None] & (np.abs(quotients[..., None] - midpoints).min(axis=-1) > error)
+        decoded = [np.asarray(each.decoded()).reshape(-1, 16)[kept] for each in (fast, want)]
+        np.testing.assert_array_equal(*decoded)
 
 
 def _projected(x, w, scale, cotangent=None):
