@@ -1,10 +1,12 @@
-"""A release of an unregistered model_type read through a registered family whose reading of it was
-verified against the release's own code (`dew._lineage`, tools/lineage_reference.py), and refused where
-nothing verified it, its structure alone never enough."""
+"""A new model type requires verified semantics, including the backward pass."""
 
 import dataclasses
+import hashlib
 import json
+import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import jax
@@ -22,8 +24,6 @@ SOURCE = FIXTURES / "qwen35-native-tiny"
 
 
 class HalvedConfig(LlamaConfig):
-    """Llama's config under a type of its own, registered at runtime by a test."""
-
     model_type = "tier2-backward-halved"
 
 
@@ -54,8 +54,7 @@ def verified(tmp_path: Path, monkeypatch, release: Path, family="qwen3_5") -> No
     config = json.loads((release / "config.json").read_text())
     entry = {"model_type": config["model_type"], "text_model_type": config["text_config"]["model_type"],
              "candidate": family, "candidate_text": f"{family}_text", "transformers": "a commit",
-             "evidence": "a digest",
-             "structure": _lineage.structure(config),
+             "evidence": "a digest", "structure": _lineage.structure(config),
              "text_structure": _lineage.structure(config["text_config"]),
              "configs": [_lineage.exact(config), _lineage.exact(config["text_config"])],
              "sections": section_types(config, family)}
@@ -72,9 +71,7 @@ def moe(tmp_path, monkeypatch):
 
 
 def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_named(tmp_path):
-    """A release of an unregistered type whose fields and weight names Qwen 3.5's wrapper reads whole is
-    not loaded on that match, which says nothing of its code: it is refused, its candidate the family a
-    lineage verification would test (`structural_candidates`)."""
+    """A structural match is a candidate, never permission to load."""
     release = renamed(tmp_path)
     config = json.loads((release / "config.json").read_text())
     assert ("qwen3_5", "qwen3_5_text", ()) in structural_candidates(config)
@@ -164,20 +161,17 @@ def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its
 
 
 def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(tmp_path, monkeypatch):
-    import os
-    import subprocess
-    import sys
-
     import huggingface_hub.constants as hub
+    from etils import epath
 
-    from dew.data.text import HFTokenizer, held_copy, load_tokenizer, pin_files
+    from dew.data.text import HFTokenizer, held_copy, load_tokenizer
     from dew.decision.layout import SegmentLayout, Specials
     from dew.decision.objective import tokenizer_of
     from dew.decision.task import DecideSettings, _held_processor
     from dew.inference.tasks import RunProcessor, _hold, recorded_files, recorded_tokenizer
+    from dew.interop.processors import source_files
     from dew.interop.sources import SourceReference
     from dew.registry import trust_sources, trusts_source
-    from etils import epath
 
     cache, repo = tmp_path / "first", "offline/reader"
     monkeypatch.setattr(hub, "HF_HUB_CACHE", str(cache))
@@ -224,7 +218,7 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     changed = Path(shutil.copytree(source.parent, tmp_path / "changed"))
     module = changed / "model" / "local.py"
     module.write_text(module.read_text().replace("[13]", "[17]"))
-    files = pin_files(str(changed), ("*.py", "*.json"))[0]["files"]
+    files = source_files(SourceReference(str(changed), remote_code=True))
     _hold(run, lambda: epath.Path(changed), files)
     copied = held_copy(run, files)
     assert copied is not None
@@ -236,7 +230,9 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     def encoded():
         held = _held_processor(run, settings, model)
         assert held is not None
-        return held.reference.encode("hello")
+        reader = tokenizer_of(held)
+        assert reader is not None
+        return reader.encode("hello")
 
     assert encoded() == [13] and not trusts_source(copied)
     trust_sources((run,))
@@ -285,8 +281,6 @@ def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_i
 
 
 class TabledConfig(LlamaConfig):
-    """Llama's config beside a table of `table_rows` rows, a size no field tier 2's probe shrinks."""
-
     model_type = "tier2-unshrunk-table"
 
     def __init__(self, table_rows: int = 1 << 25, **fields):
@@ -294,34 +288,27 @@ class TabledConfig(LlamaConfig):
         super().__init__(**fields)
 
 
-TABLES_BUILT: list[str] = []
-"""The device each `TabledLlama` built its table on, in order."""
-
-
 class TabledLlama(LlamaForCausalLM):
-    """Llama with a table of its config's `table_rows` rows beside it, which its forward reads nowhere; each
-    build names the device its table lies on (`TABLES_BUILT`)."""
-
     config_class = TabledConfig
+    builds: list[str] = []
 
     def __init__(self, config):
         super().__init__(config)
         self.table = torch.nn.Embedding(config.table_rows, 1)
-        TABLES_BUILT.append(self.table.weight.device.type)
+        self.builds.append(self.table.weight.device.type)
 
 
 def test_a_probe_whose_shrunken_reference_keeps_a_release_sized_tensor_is_refused_before_it_is_built():
     """Reject an unshrunk tensor on the meta skeleton, before allocating it."""
-    TABLES_BUILT.clear()
+    TabledLlama.builds.clear()
     with pytest.raises(verify.ProbeUnavailable):
         _probe(TabledLlama)
-    assert TABLES_BUILT and set(TABLES_BUILT) == {"meta"}, TABLES_BUILT
+    assert set(TabledLlama.builds) == {"meta"}
 
 
 def _write_dist_record(site: Path, dist: Path) -> None:
     """Write a PEP 376 `RECORD` manifest hashing every file under `site / 'transformers'`."""
     import base64
-    import hashlib
 
     lines = []
     for path in sorted((site / "transformers").rglob("*")):
@@ -348,7 +335,6 @@ def _transformers_site(site: Path, revision: str | None, fault: str):
               "__version__ = '9.9.9'\nCONFIG_MAPPING = {}\n"
               "class AutoConfig: pass\nclass PretrainedConfig: pass\n")
     if fault == "stale":
-        import os
         import py_compile
 
         init.write_text(source.replace("verified_py", "stale___pyc"))
@@ -372,41 +358,31 @@ def _transformers_site(site: Path, revision: str | None, fault: str):
     if fault == "tampered":
         init.write_text(source + "TAMPERED = True\n")
 
-    # Stub huggingface_hub so an unverified CLI that skips revision verification reaches Hub.
+    # Exercise the real CLI offline. Reaching either hub operation records a marker.
     hub_marker = site / "hub_called"
-    hub_pkg = site / "huggingface_hub"
-    hub_pkg.mkdir(parents=True)
-    (hub_pkg / "errors.py").write_text(
-        "class LocalEntryNotFoundError(Exception): pass\n"
-        "class IncompleteSnapshotError(LocalEntryNotFoundError): pass\n"
-    )
-    (hub_pkg / "__init__.py").write_text(
-        "import json\n"
-        "from pathlib import Path\n"
-        "from types import SimpleNamespace\n"
-        f"MARKER = Path({str(hub_marker)!r})\n"
-        "constants = SimpleNamespace(HF_HUB_OFFLINE=True)\n"
-        "class HfApi:\n"
-        "    def model_info(self, repo):\n"
-        "        MARKER.write_text(repo)\n"
-        "        return SimpleNamespace(sha='0' * 40)\n"
-        "def snapshot_download(repo, revision=None, allow_patterns=None):\n"
-        "    MARKER.write_text(f'{repo}:{revision}')\n"
-        "    snap = MARKER.parent / 'snap'\n"
-        "    snap.mkdir(exist_ok=True)\n"
-        "    (snap / 'config.json').write_text(json.dumps({'model_type': 'unknown_fake_family'}))\n"
-        "    return str(snap)\n"
-    )
+    hub = site / "huggingface_hub"
+    hub.mkdir()
+    (hub / "errors.py").write_text("LocalEntryNotFoundError = IncompleteSnapshotError = FileNotFoundError\n")
+    (hub / "__init__.py").write_text(f"""from pathlib import Path
+from types import SimpleNamespace
+marker = Path({str(hub_marker)!r})
+constants = SimpleNamespace(HF_HUB_OFFLINE=True)
+class HfApi:
+    def model_info(self, repo):
+        marker.write_text(repo)
+        return SimpleNamespace(sha='0' * 40)
+def snapshot_download(repo, **kwargs):
+    marker.write_text(repo)
+    return str(marker.parent / "snap")
+""")
+    snap = site / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps({"model_type": "unknown_fake_family"}))
     return imported, hub_marker
 
 
 def test_lineage_reference_refuses_unverified_or_mismatched_transformers_and_writes_no_record(tmp_path):
     """Both CLI paths verify provenance before any import or Hub call and bypass stale bytecode."""
-    import hashlib
-    import os
-    import subprocess
-    import sys
-
     root = Path(__file__).resolve().parents[1]
     checkout = tmp_path / "checkout"
     script, record = checkout / "tools/lineage_reference.py", checkout / "src/dew/lineage.json"
