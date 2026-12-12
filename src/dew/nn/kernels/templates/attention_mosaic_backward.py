@@ -59,11 +59,13 @@ before dK restoration in the fast default; `accurate=True` retains the unscaled 
 
 def _prepared_rows(peak, total, *, accurate: bool):
     """Loop-invariant per-query row statistics for query-walked backward launches (`_Backward.inverted`):
-    `safe_peak` (fast form only) and the IEEE reciprocal `1 / where(stored_zero(total), 1, total)` through
-    `correctly_rounded_divide`, keeping subnormal reciprocals and subnormal totals even under XLA FTZ."""
+    `safe_peak` (fast form only) and the reciprocal `1 / where(stored_zero(total), 1, total)`, XLA's
+    division as FlashAttention's backward takes its rows' (the accurate form's correctly rounded, keeping
+    subnormal reciprocals and subnormal totals even under XLA FTZ)."""
     safe_total = jnp.where(stored_zero(total), jnp.float32(1.0), total)
-    return (peak if accurate else gradient.safe_peak(peak),
-            correctly_rounded_divide(jnp.float32(1.0), safe_total))
+    if accurate:
+        return peak, correctly_rounded_divide(jnp.float32(1.0), safe_total)
+    return gradient.safe_peak(peak), 1.0 / safe_total
 
 
 def _row_stats(walk: _Backward, peak, total):

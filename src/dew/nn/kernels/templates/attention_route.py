@@ -368,7 +368,7 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
                          rounded=config.operand_dtypes is None, query_only=query_only, interpret=False,
                          offset=offset)
 
-    split = config.out_dtype is not None and not config.stats
+    split = config.out_dtype is not None and not config.stats and _narrows_range(narrow_query.dtype)
     grads = _by_range(backward, dout, narrow_query.dtype) if split else backward(dout)
     if query_only:
         dq = grads.query if isinstance(grads, Gradients) else grads
@@ -398,9 +398,18 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
     return tuple(leaves[index] for index in live)
 
 
+def _narrows_range(dtype) -> bool:
+    """Whether a launch at `dtype` narrows an fp32 cotangent's exponent range (fp16's), which `_by_range`
+    splits around; one holding fp32's exponents (bf16) rounds its mantissa alone, as FlashAttention's
+    backward takes an fp32 output hook's cotangent, so it launches once."""
+    narrow, wide = jnp.finfo(dtype), jnp.finfo(jnp.float32)
+    return narrow.maxexp < wide.maxexp or narrow.minexp > wide.minexp
+
+
 def _by_range(backward: Callable, dout: jax.Array, dtype):
     """Split an fp32 hooked `dout` into up to two power-of-two scaled backward passes so narrow `dtype`
-    launches neither overflow large entries nor flush smaller entries below `dtype`'s smallest normal."""
+    launches (`_narrows_range`) neither overflow large entries nor flush smaller entries below `dtype`'s
+    smallest normal."""
     from dew.nn.kernels.templates.attention_algebra import once
 
     lift = jnp.maximum(_lift(dout, dtype), 0)

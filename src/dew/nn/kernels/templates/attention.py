@@ -1956,11 +1956,10 @@ def gradient_operands(query, key, value, spans, hooks, dout, residuals, *, block
 
 
 def _shifted_heads(shift, *arrays):
-    """Scale [B, T, H, D] arrays only when some head needs it. Grouped keys share one exponent."""
-    def rescale():
-        return tuple(shifted(x, shift[:, None, ::shift.shape[1] // x.shape[2], None]) for x in arrays)
-
-    return jax.lax.cond(jnp.any(shift != 0), rescale, lambda: arrays)
+    """[B, T, H, D] arrays raised by their heads' shifts, grouped keys by their key head's: an elementwise
+    select (`shifted`) that XLA fuses into each array's slice and cast, where a conditional's unshifted side
+    copied every gradient whole on an ordinary call."""
+    return tuple(shifted(x, shift[:, None, ::shift.shape[1] // x.shape[2], None]) for x in arrays)
 
 
 def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare,
@@ -2022,8 +2021,6 @@ def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certi
     delta, anchor, peak, total, mass, lost = (array[:, :, :queries] for array in softmax)
     rows = None if prior is None else BackwardRows(
         anchor, prior[:, :, :queries], chosen[:, :, :queries], delta, lost, total)
-    # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and its anchor's sum.
-    delta, low = two_sum(anchor, delta)
     if dk.shape[2] != kv_heads:
         # Sum each group's parts in their shared units, then raise dK once.
         dk, dv = (g.reshape(batch, g.shape[1], kv_heads, group, g.shape[-1]).sum(axis=3)
@@ -2051,6 +2048,9 @@ def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certi
         initial = None
     else:
         assert cotangent is not None
+        # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and its anchor's
+        # sum: the state's gradients alone read them.
+        delta, low = two_sum(anchor, delta)
         initial = _initial_gradients(
             state, starts, peak, total, mass, delta, low, lost, cotangent,
             functools.partial(shifted, shift=shift[:, :, None]))
