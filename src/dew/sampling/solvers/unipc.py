@@ -181,7 +181,7 @@ class UniPC:
                           jnp.asarray(_split(predictor, dtype)))
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
-        interval = jnp.argmin(jnp.abs(state.grid - t.reshape(-1)[0]))
+        interval = jnp.argmin(jnp.abs(state.grid - t.reshape(-1)[0])).astype(state.steps.dtype)
         here = denoised if self.predict_x0 else eps
         history = [state.outputs[-k] for k in range(1, self.order + 1)]
         row = state.corrector[interval, state.last_order]

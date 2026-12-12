@@ -688,19 +688,19 @@ def test_solver_matches_diffusers_latents_and_gradient(name):
                     truth_fn=truth)
 
 
-def test_a_unipc_walk_started_inside_its_grid_tapers_at_the_same_endpoint():
-    process, model = flow_process()
-    solver = UniPC(order=3)
-    grid = jnp.array([0.9, 0.7, 0.5, 0.3, 0.1])
-    x, key = jnp.array([[1.0, -2.0]]), jax.random.key(0)
-    suffix = grid[2:]
-
-    def walked(prepared):
-        return sample(process.denoiser(model, {}, {}), x, solver=solver, key=key, times=suffix,
-                      initial=solver.init(x, prepared, process, key=key), final_denoise=False,
-                      record=lambda latent, state, clean: latent)[1]
-
-    np.testing.assert_array_equal(walked(grid), walked(suffix))
+@pytest.mark.parametrize("wide", [False, True])
+def test_a_unipc_walk_started_inside_its_grid_tapers_at_the_same_endpoint(wide):
+    # The clean prediction is zero, so x follows sigma exactly. Two adjacent double-precision
+    # grid points can share their float32 rounding without being the same solver interval.
+    with jax.enable_x64(new_val=wide):
+        process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+        solver = UniPC(order=3)
+        grid = jnp.array([0.875, 0.5 + (2 ** -28 if wide else 0.125), 0.5, 0.25, 0.125])
+        x, key = jnp.array([[1.0, -2.0]]), jax.random.key(0)
+        _, trajectory = sample(process.denoiser(ZeroEndpoint(), {}, {}), x, solver=solver, key=key,
+                               times=grid[2:], initial=solver.init(x, grid, process, key=key),
+                               final_denoise=False, record=lambda latent, state, clean: latent)
+        np.testing.assert_array_equal(trajectory, [[[0.5, -1.0]], [[0.25, -0.5]]])
 
 
 @pytest.mark.parametrize("solver", [DPMSolverMultistep(order=1), DPMSolverSinglestep(order=1), DEIS(order=1)],
