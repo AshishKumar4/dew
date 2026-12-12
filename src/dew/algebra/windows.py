@@ -19,7 +19,7 @@ from jax.sharding import PartitionSpec
 from dew.algebra import scaled
 from dew.algebra.scaled import Scaled
 from dew.nn.float_bits import exact_power2, raw_fields, rounded_binary
-from dew.nn.precision import at_least_fp32, correctly_rounded_divide, power2, two_product, two_sum
+from dew.nn.precision import at_least_fp32, power2, two_product, two_sum
 
 
 @dataclasses.dataclass(frozen=True)
@@ -643,16 +643,20 @@ def _normal(high, low, exponent):
 
 
 def _quotient(numerator, denominator, *, normal: bool = False):
-    """A double float's quotient by another's (`_summed`'s): the high parts' correctly rounded quotient and
-    its exact residual (`two_product`) giving the low part, `(high, low, exponent)`; zero over a zero
-    denominator (a row of no mass). The denominator taken as it is where `normal` (a power past the first,
-    `_raised`'s: its normal form itself)."""
+    """A double float's quotient by another's (`_summed`'s): the high parts' quotient by the backend's own
+    division and its residual giving the low part (`two_product` supplies the exact product tail, and
+    `n_high - product` is exact by Sterbenz), `(high, low, exponent)`; zero over a zero denominator (a row
+    of no mass). The low part carries whatever the high part's rounding left, so the pair is the quotient
+    within `O(u^2)` whichever division rounded the high part (XLA:GPU's `div.full`, up to 2 ulps off, or a
+    correctly rounded one): no correctly rounded division is worth its software here, under any forms, and
+    the quotient reads no run's numerics (its primitives lower in whatever context lowers them). The
+    denominator taken as it is where `normal` (a power past the first, `_raised`'s: its normal form
+    itself)."""
     n_high, n_low, n_exponent = _normal(*numerator)
     d_high, d_low, d_exponent = denominator if normal else _normal(*denominator)
     none = d_high == 0
     divisor = jnp.where(none, 1.0, d_high).astype(n_high.dtype)
-    quotient = (correctly_rounded_divide(n_high, divisor) if n_high.dtype == jnp.float32
-                else n_high / divisor)
+    quotient = n_high / divisor
     product, residual = two_product(quotient, divisor)
     low = (((n_high - product) - residual) + n_low - quotient * d_low) / divisor
     return (jnp.where(none, 0.0, quotient), jnp.where(none, 0.0, low),

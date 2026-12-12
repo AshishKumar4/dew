@@ -1778,8 +1778,8 @@ Direct covariance returns each variable's own marginal mean, independent of the 
 or missing observations. Its covariance term centers and differentiates only pairs that are present.
 
 **The proof of the emitted arithmetic.** With `u = 2^-24` and `gamma_n = n u / (1 - n u)`: each term is within
-`gamma_(K+5)` of its real value (a mass's three products, the total's `K - 1` sums, the correctly rounded
-quotient, the product by the output and its landing); the compensated sum `S` of the terms is within `u |S| +
+`gamma_(K+5)` of its real value (a mass's three products, the total's `K - 1` sums, the quotient, its
+residual carried whichever division rounds its high part, the product by the output and its landing); the compensated sum `S` of the terms is within `u |S| +
 gamma_(K-1) sum |e_i|` of their exact sum, `e_i` its partial sums' exact errors, each within `u` of its partial
 sum; landed at `2^s` and back, the terms and the sum move by an exact power of two, so the bound is the
 same, `S` read at `2^s`. The power `2^s` is each output element's own, from its terms' magnitudes summed, a
