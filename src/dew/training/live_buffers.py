@@ -1447,6 +1447,11 @@ def _gathered(instruction, operands) -> Dims:
     dropped = set(numbers.collapsed_slice_dims) | set(numbers.operand_batching_dims)
     kept = [axis for axis in range(len(operand)) if axis not in dropped]
     batched = dict(zip(numbers.start_indices_batching_dims, numbers.operand_batching_dims, strict=True))
+    # Packed calls index the tokens through a generated slot table. Its iotas carry no argument
+    # dimensions even when the number of slots is computed from the indexed axis at trace time.
+    # An empty index lineage therefore leaves that extent unknown. Only a proven row axis can
+    # earn a rematerialization saving.
+    generated = any(operand[axis] != frozenset() for axis in numbers.start_index_map)
     indexed = [axis for axis in range(len(indices)) if axis != numbers.index_vector_dim]
     rank = len(offsets) + len(indexed)
     dims: list[frozenset[tuple[int, int]] | None] = [frozenset()] * rank
@@ -1459,6 +1464,8 @@ def _gathered(instruction, operands) -> Dims:
             dims[axis] = indices[index]
             if index in batched:
                 dims[axis] = _union(dims[axis], operand[batched[index]])
+            elif generated and not dims[axis]:
+                dims[axis] = None
     return tuple(dims)
 
 
