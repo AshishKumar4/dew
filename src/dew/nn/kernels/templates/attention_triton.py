@@ -107,7 +107,7 @@ class _Staged:
 
 @dataclasses.dataclass(frozen=True)
 class Staging:
-    """Modelled Triton shared-memory bytes (`whole=True` marks an liveness-overlap upper bound)."""
+    """Modelled Triton shared-memory bytes (`whole=True` marks a liveness-overlap upper bound)."""
 
     bytes: int
     whole: bool = False
@@ -440,8 +440,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         return self.staging(ba, config, target).bytes
 
     def staging(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> Staging:
-        """Modelled Triton forward shared memory (`whole=True` where allocator liveness overlap gives an
-        upper bound: scaled walks, key/tile score parameters, or short-query `mma.sync` split walks)."""
+        """Charge whole tiles where Triton can reuse storage across the two products."""
         query, value = ba.arguments["query"], ba.arguments["value"]
         size = jnp.dtype(query.dtype).itemsize
         width, value_width = query.shape[-1], value.shape[-1]
@@ -451,8 +450,12 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         elements = (stages if staged.fp32 else held) * keys * width + held * keys * value_width + rows * width
         if staged.fp32 or (not staged.warpgroup and rows < value_width):
             elements += rows * keys
-        extra, whole = staged.barrier_bytes(2), False
-        if _kept(ba.arguments.get("residuals")) is Kept.SPLIT and not staged.fp32:
+        split = _kept(ba.arguments.get("residuals")) is Kept.SPLIT
+        # tcgen05 inference and per-query hooks can use fewer slots and barriers
+        # than two full product rings. Admission still budgets both rings.
+        whole = staged.tensor_memory and (not split or Kind.QUERY in self.score_kinds)
+        extra = staged.barrier_bytes(2)
+        if split and not staged.fp32:
             if staged.tensor_memory:
                 elements += (stages - 1) * rows * width
                 extra += rows * 4

@@ -43,14 +43,13 @@ pytestmark = pytest.mark.kernel
 
 GATED = gate_generations(scoped=True, tpu=True, by_facts=True,
                          needs=lambda family, _: attention_mosaic_program.qualified(family))
-FAMILY_GPUS = ("sm80", "sm86", "sm90", "sm100", "sm120")
 BACKWARD_GATED = gate_generations(tpu=True, by_facts=True,
                                   needs=lambda family, _: attention_mosaic_program.runs_backward(family))
 ULTRA = ("sm103",)
 FP32_GATED = gate_generations(scoped=True, tpu=True, by_facts=True,
                               needs=lambda family, _: (attention_mosaic_program.qualified(family)
                                                        and attention_mosaic_program.loads_parts(family)))
-DROPPING = tuple(g for g in FAMILY_GPUS
+DROPPING = tuple(g for g in GATED
                  if (f := bundles.of(g, jnp.float16, scoped=True, tpu=True)) is not None
                  and not f.places_on_role)
 INFERENCE_HOOKS = ("tile-bias", "band-bias", "key-bias", "row-indexed", "softcap-sinks-alibi")
@@ -72,9 +71,9 @@ def _takes(gen: str, accurate: bool, hooks: str) -> bool:
 
 
 FORWARD_GATE = [(g, w, template.Kept.SPLIT, "none", jnp.bfloat16)
-                for g in (*FAMILY_GPUS, *ULTRA) for w in (64, 128, 256)]
+                for g in (*GATED, *ULTRA) for w in (64, 128, 256)]
 FORWARD_GATE += [(g, 128, kept, "none", jnp.bfloat16)
-                 for g in (*FAMILY_GPUS, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)]
+                 for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)]
 FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in INFERENCE_HOOKS]
 FORWARD_GATE += [("sm90", 128, template.Kept.SPLIT, h, jnp.bfloat16) for h in SM90_SPLIT_HOOKS]
 FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16)
@@ -82,12 +81,12 @@ FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16)
                  for h in (("tile-bias", "band-bias", "row-indexed", "softcap-sinks-alibi")
                            if g in ("sm80", "sm100") else REPRESENTATIVE_HOOKS)]
 FORWARD_GATE += [(g, 256, template.Kept.NONE, "softcap", jnp.bfloat16) for g in ("sm90", "sm100")]
-FORWARD_GATE += [(g, 64, template.Kept.SPLIT, "none", jnp.float16) for g in (*FAMILY_GPUS, "sm89")]
+FORWARD_GATE += [(g, 64, template.Kept.SPLIT, "none", jnp.float16) for g in (*GATED, "sm89")]
 FORWARD_GATE += [(g, 128, template.Kept.SPLIT, "dropout", jnp.float16) for g in DROPPING]
 FORWARD_GATE += [("sm89", 128, kept, "none", jnp.bfloat16)
                  for kept in (template.Kept.SPLIT, template.Kept.NONE)]
 
-_BWD_GPUS = (*[x for x in FAMILY_GPUS if x in BACKWARD_GATED], *ULTRA)
+_BWD_GPUS = (*[x for x in GATED if x in BACKWARD_GATED], *ULTRA)
 BACKWARD_GATE = [case for case in (
     *[(g, w, False, "none") for g in _BWD_GPUS for w in (64, 128, 256)],
     *[(g, 128, True, "none") for g in _BWD_GPUS],
@@ -365,7 +364,7 @@ def _decode_rows() -> list[Row]:
             assert all(any(r for _, _, r in c["kernels"].values()) for c in offered), failed
 
     found: list[Row] = []
-    decode_specs = [*[(g, 256 if g != "sm86" else 128, "bfloat16", "decode") for g in FAMILY_GPUS],
+    decode_specs = [*[(g, 256 if g != "sm86" else 128, "bfloat16", "decode") for g in GATED],
                     ("sm90", 32, "bfloat16", "prefill"), ("sm89", 128, "bfloat16", "prefill"),
                     ("sm90", 64, "int8", "decode"), ("sm90", 64, "float32", "decode")]
     for gen, width, stored, call in decode_specs:
@@ -401,7 +400,7 @@ def _decode_rows() -> list[Row]:
     def _paged_fn(spans, ops):
         return lambda: (lambda q_, k_, v_, t_: attention_decode.attend(q_, k_, v_, spans, table=t_), ops)
 
-    for gen in FAMILY_GPUS:
+    for gen in GATED:
         for page in (16, 1) if gen == "sm90" else (16,):
             rows, keys = (16, 4096) if page == 16 else (32, 512)
             q, pool = _sd(rows, 1, 32, 64), _sd(8, rows * keys // page, page, 64)
@@ -791,7 +790,7 @@ def _runs_and_walked_rows() -> list[Row]:
 
 
 def _gated_coop_rows() -> list[Row]:
-    from dew.nn.mixers.attention import gated as gate
+    from test_attention_mosaic import gated_step
 
     def gated_coop_256():
         target = generation.gpu_target()
@@ -820,15 +819,11 @@ def _gated_coop_rows() -> list[Row]:
         tiny_op, tiny_ba = _bound_backward(qw, kw, _PACKED_12K, saved, scale=2.0 ** -12)
         assert not tiny_op.legal(tiny_ba, coop, target)
 
-        def step(q, k, v, g, do):
-            def fn(q_, k_, v_, g_):
-                hooks = template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
-                                                   (Side(g_, template.Kind.OUTPUT),)))
-                return attention_route.attend(q_, k_, v_, _PACKED_12K, hooks)
+        pull = gated_step(attention_route.attend, _PACKED_12K)
 
+        def step(*operands):
             with tuning.pinned({attention_mosaic.MosaicBackward: coop}):
-                out, pullback = jax.vjp(fn, q, k, v, g)
-                return out, *pullback(do)
+                return pull(*operands)
 
         def judge(record: dict) -> None:
             _spill_free_binaries(record, primary="attention_forward", carries="attention_dkv_shared")

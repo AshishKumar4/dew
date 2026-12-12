@@ -122,19 +122,32 @@ def _form_tiles(generation_name: str | None = None) -> attention_mosaic.Tiles:
 
 
 def _drawn(shape: tuple[int, int, int, int], dtype, width: int = 128, keys: int | None = None,
-           value_width: int | None = None):
+           value_width: int | None = None, *, gate: bool = False):
     rows, tokens, heads, kv_heads = shape
     keys = tokens if keys is None else keys
     value_width = width if value_width is None else value_width
 
     def draw(seed):
-        streams = jax.random.split(jax.random.key(seed), 4)
+        streams = jax.random.split(jax.random.key(seed), 5 if gate else 4)
         dims = ((heads, tokens, width), (kv_heads, keys, width), (kv_heads, keys, value_width),
-                (heads, tokens, value_width))
+                *((heads, tokens, value_width),) * (2 if gate else 1))
         return tuple(jax.random.normal(stream, (rows, count, heads_, depth), jnp.float32).astype(dtype)
                      for stream, (heads_, count, depth) in zip(streams, dims, strict=True))
 
     return draw
+
+
+def gated_step(attend, spans):
+    """Differentiate the output gate with the attention it wraps, including its own cotangent."""
+    from reference_error import with_gradients
+
+    from dew.nn.mixers.attention import gated
+
+    def forward(q, k, v, gate):
+        hook = Hook(lambda o, s: gated(o, s, "sigmoid"), (Side(gate, template.Kind.OUTPUT),))
+        return attend(q, k, v, spans, template.Hooks(output=hook))
+
+    return with_gradients(forward)
 
 
 @pytest.fixture(autouse=True)

@@ -26,20 +26,7 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
 
-KEYS = 256
 SEEDS = 8
-PAGE = 128
-CALLS = {"one-query": (1, 8, 2), "verify-four": (4, 8, 2)}
-LENGTHS, STARTS = (200, 37), (0, 16)
-
-
-def _spans(positions: int) -> template.KeySpans:
-    return template.spans(positions, KEYS, len(LENGTHS), lengths=jnp.asarray(LENGTHS, jnp.int32),
-                          starts=jnp.asarray(STARTS, jnp.int32))
-
-
-def _normals(query_shape: tuple[int, ...], kv_shape: tuple[int, ...], dtype, seed: int) -> tuple:
-    return qkv(query_shape, dtype, seed, kv_shape)
 
 
 def a_verify_block_through_the_route_is_on_par(drafts: int) -> None:
@@ -59,7 +46,7 @@ def a_verify_block_through_the_route_is_on_par(drafts: int) -> None:
 
         return attend
 
-    draw = functools.partial(_normals, (rows, drafts, 32, 128), (rows, keys, 8, 128), jnp.bfloat16)
+    draw = functools.partial(qkv, (rows, drafts, 32, 128), jnp.bfloat16, kv_shape=(rows, keys, 8, 128))
     assert_as_exact(jax.jit(attended("template")), jax.jit(attended("reference")), draw,
                     f"verify block of {drafts} through the route", seeds=SEEDS)
 
@@ -70,75 +57,46 @@ def served_small_pages() -> tuple[int, ...]:
     return (16, 4, 1) if family is not None and family.gathers_rows else ()
 
 
-def a_paged_decode_step_of_small_pages_is_on_par(page: int) -> None:
-    """GPU cell (`test_gpu_attention_kernels.py`): sub-tile paged decode on GPU vs dense reference."""
-    keys, kv_heads = 4096, 8
-    per_row = keys // page
-    lengths = np.asarray([keys, keys - 77], np.int32)
-    table = np.random.default_rng(page).permutation(2 * per_row).reshape(2, per_row).astype(np.int32)
+def _paged_check(page: int, keys: int, positions: int, heads: int, kv_heads: int, width: int,
+                 lengths: tuple[int, ...], starts=None, devices: tuple[str, ...] = ()) -> None:
+    batch, pages = len(lengths), len(lengths) * (keys // page)
+    table = jnp.asarray(np.random.default_rng(page).permutation(pages).reshape(batch, -1), jnp.int32)
+    spans = template.spans(positions, keys, batch, lengths=jnp.asarray(lengths, jnp.int32),
+                           starts=None if starts is None else jnp.asarray(starts, jnp.int32))
 
     def gathered(pool):
-        rows = pool[:, table]
-        return jnp.transpose(rows, (1, 2, 3, 0, 4)).reshape(2, keys, kv_heads, pool.shape[-1])
+        return pool[:, table].transpose(1, 2, 3, 0, 4).reshape(batch, keys, kv_heads, width)
 
-    draw = functools.partial(_normals, (2, 1, 32, 128), (kv_heads, 2 * per_row, page, 128), jnp.bfloat16)
+    def ours(q, k, v):
+        if not devices:
+            return attention_decode.attend(q, k, v, spans, table=table)
+        out = {}
+        for device in devices:
+            with generation.assumed(device):
+                out[device] = attention_decode.attend(q, k, v, spans, table=table, interpret=True)
+        return out
 
-    def ours(query, key_pool, value_pool):
-        spans = template.spans(1, keys, 2, lengths=lengths)
-        return attention_decode.attend(query, key_pool, value_pool, spans, table=jnp.asarray(table))
+    def reference(q, k, v):
+        out = template.reference(q, gathered(k), gathered(v), spans)
+        return dict.fromkeys(devices, out) if devices else out
 
-    def reference(query, key_pool, value_pool):
-        return template.reference(query, gathered(key_pool), gathered(value_pool),
-                                  template.spans(1, keys, 2, lengths=lengths))
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"paged decode of {page}-key pages on a GPU",
-                    seeds=SEEDS)
+    draw = functools.partial(qkv, (batch, positions, heads, width), jnp.bfloat16,
+                             kv_shape=(kv_heads, pages, page, width))
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+                    f"paged decode of {positions} queries over {keys} keys in pages of {page}", seeds=SEEDS)
 
 
-_PAGED_DECODE_CASES = (
-    (("sm90",), PAGE, 64, "verify-four"),
-    (("sm90", "sm80"), 16, 128, "verify-four"),
-    (("sm90", "sm80"), 1, 64, "one-query"),
-)
+def a_paged_decode_step_of_small_pages_is_on_par(page: int) -> None:
+    """Sub-tile GPU decode against the dense reference."""
+    _paged_check(page, 4096, 1, 32, 8, 128, (4096, 4019))
 
 
 @INTERPRETS
 def test_a_paged_decode_step_through_the_template_is_on_par_interpreted():
-    """Paged decode over whole-tile (`128`), 16-key width-128 (`piece_copies`), and 1-key pages across
-    Hopper and Ampere under the interpreter holds Check 1 against dense reference."""
-    for devices, page, width, call in _PAGED_DECODE_CASES:
-        positions, heads, kv_heads = CALLS[call]
-        spans = _spans(positions)
-        per_row = KEYS // page
-        table = jnp.asarray(np.random.default_rng(page).permutation(2 * per_row).reshape(2, per_row),
-                            jnp.int32)
-
-        def gathered(pool, table=table, kv_heads=kv_heads):
-            rows = pool[:, table]
-            return jnp.transpose(rows, (1, 2, 3, 0, 4)).reshape(len(LENGTHS), KEYS, kv_heads, pool.shape[-1])
-
-        def ours(query, key_pool, value_pool, devices=devices, spans=spans, table=table):
-            out = {}
-            for device in devices:
-                with generation.assumed(device):
-                    out[device] = attention_decode.attend(query, key_pool, value_pool, spans, interpret=True,
-                                                          table=table)
-            return out
-
-        def reference(query, key_pool, value_pool, devices=devices, gathered=gathered, spans=spans):
-            return dict.fromkeys(devices, template.reference(query, gathered(key_pool), gathered(value_pool),
-                                                             spans))
-
-        def draw(seed: int, positions=positions, heads=heads, width=width, kv_heads=kv_heads,
-                 per_row=per_row, page=page):
-            streams = jax.random.split(jax.random.key(seed), 3)
-            query = jax.random.normal(streams[0], (len(LENGTHS), positions, heads, width), jnp.bfloat16)
-            pools = (jax.random.normal(stream, (kv_heads, 2 * per_row, page, width), jnp.bfloat16)
-                     for stream in streams[1:])
-            return query, *pools
-
-        assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                        f"template paged decode {call} {page} {width} {'+'.join(devices)}", seeds=SEEDS)
+    """Whole tiles, sub-tile copies and one-key pages with unequal starts and lengths."""
+    for devices, page, width, positions in ((("sm90",), 128, 64, 4), (("sm90", "sm80"), 16, 128, 4),
+                                             (("sm90", "sm80"), 1, 64, 1)):
+        _paged_check(page, 256, positions, 8, 2, width, (200, 37), (0, 16), devices)
 
 
 @COMPILES_ON_CPU
@@ -215,7 +173,7 @@ def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par
 
     eval_keys = 128
     eval_spans = template.spans(1, eval_keys, 1, lengths=jnp.full((1,), eval_keys, jnp.int32))
-    draw = functools.partial(_normals, (1, 1, 4, 64), (1, eval_keys, 1, 64), jnp.float32)
+    draw = functools.partial(qkv, (1, 1, 4, 64), jnp.float32, kv_shape=(1, eval_keys, 1, 64))
 
     def ours(q_in, k_in, v_in):
         with generation.assumed("sm90"), jax.default_matmul_precision("default"):
@@ -249,32 +207,26 @@ _GEN_VARIANTS = {
 
 
 def _hooked_step(step: str) -> tuple:
-    if step in ("single", "split"):
-        batch, keys = (32, 256) if step == "single" else (1, 1024)
-        q = jax.ShapeDtypeStruct((batch, 1, 8, 128), jnp.bfloat16)
-        k = jax.ShapeDtypeStruct((batch, keys, 2, 128), jnp.bfloat16)
-        spans = template.spans(1, keys, batch, causal=False)
-        sinks = jnp.zeros((8,), jnp.float32)
+    batch, keys = (1, 1024) if step == "split" else (32, 256)
+    q = jax.ShapeDtypeStruct((batch, 1, 8, 128), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((batch, keys, 2, 128), jnp.bfloat16)
+    spans = template.spans(1, keys, batch)
+    match step:
+        case "single-head":
+            param, kind, mod = jax.ShapeDtypeStruct((8,), jnp.float32), template.Kind.HEAD, _head_gated
+        case "single-query":
+            param = jax.ShapeDtypeStruct((batch, 8, 1), jnp.bfloat16)
+            kind, mod = template.Kind.QUERY, _query_gated
+        case _:
+            param, kind, mod = q, template.Kind.OUTPUT, _gated
 
-        def gated(q_in, k_in, v_in, g_in):
-            hooks = template.Hooks(initial=template.sinks(sinks, batch, 1, 128),
-                                   output=Hook(_gated, (Side(g_in, template.Kind.OUTPUT),)))
-            return attention_decode.attend(q_in, k_in, v_in, spans, hooks, interpret=False)
+    def gated(q_in, k_in, v_in, side):
+        initial = (template.sinks(jnp.zeros((8,), jnp.float32), batch, 1, 128)
+                   if kind == template.Kind.OUTPUT else None)
+        hooks = template.Hooks(initial=initial, output=Hook(mod, (Side(side, kind),)))
+        return attention_decode.attend(q_in, k_in, v_in, spans, hooks)
 
-        return gated, (q, k, k, q), _gated if step == "split" else None
-    param, kind, mod = {"single-head": (jax.ShapeDtypeStruct((8,), jnp.float32), template.Kind.HEAD,
-                                        _head_gated),
-                        "single-query": (jax.ShapeDtypeStruct((32, 8, 1), jnp.bfloat16), template.Kind.QUERY,
-                                         _query_gated)}[step]
-    q = jax.ShapeDtypeStruct((32, 1, 8, 128), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((32, 256, 2, 128), jnp.bfloat16)
-    spans = template.spans(1, 256, 32, causal=False)
-
-    def deferred(q_in, k_in, v_in, p_in):
-        hooks = template.Hooks(output=Hook(mod, (Side(p_in, kind),)))
-        return attention_decode.attend(q_in, k_in, v_in, spans, hooks, interpret=False)
-
-    return deferred, (q, k, k, param), mod
+    return gated, (q, k, k, param), None if step == "single" else mod
 
 
 def _softcap_or_windowed(case: str) -> tuple:
@@ -416,5 +368,5 @@ def test_decode_skips_query_pad_and_stats_transpose_interpreted():
             return attention_decode.attend(q, k, v, spans, interpret=True)
 
     assert_as_exact(jax.jit(ours_interp), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
-                    functools.partial(_normals, (b, 1, h, d), (b, keys, kv, d), jnp.bfloat16),
+                    functools.partial(qkv, (b, 1, h, d), jnp.bfloat16, kv_shape=(b, keys, kv, d)),
                     "unpadded short-query decode", seeds=SEEDS)

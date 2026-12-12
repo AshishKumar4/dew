@@ -152,10 +152,17 @@ def _a_backward_256_wide_of_one_stage_on_par():
 
 @pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])
 def _a_gated_call_256_wide_whole_on_par_on_a_b200(backward):
-    from dew.nn.kernels.templates import attention as template
+    from dew.nn.kernels.templates import attention as template, attention_route
 
-    mosaic._check_spans("causal", template.spans(1024, 1024, 1, causal=True), (1, 1024, 4, 1),
-                        interpret=False, backward=backward, gate=True, width=256)
+    spans = template.spans(1024, 1024, 1, causal=True)
+    shape = (1, 1024, 4, 1)
+    if not backward:
+        mosaic._check_spans("causal", spans, shape, interpret=False, gate=True, width=256)
+        return
+    draw = mosaic._drawn(shape, jnp.bfloat16, width=256, gate=True)
+    assert_as_exact(jax.jit(mosaic.gated_step(attention_route.attend, spans)),
+                    jax.jit(mosaic.gated_step(template.reference, spans)), draw,
+                    "gated width-256 output and pullback", seeds=mosaic.SEEDS)
 
 
 def _a_documents_shared_keys_producer_backward_is_on_par_on_an_h100():
