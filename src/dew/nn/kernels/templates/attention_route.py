@@ -295,7 +295,7 @@ def _epilogue_takes(output: Hook, rows: tuple[int, ...], width: int) -> bool:
     from dew.nn.kernels.templates import attention_mosaic_program
 
     fn = output.fn
-    if not declared_entrywise(fn):
+    if fn is None or not declared_entrywise(fn):
         return False
     batch, queries, heads = rows
     extents = {"batch": batch, "queries": queries, "heads": heads, "width": width}

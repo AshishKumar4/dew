@@ -459,23 +459,48 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family)
         truth_fn=lambda *xs: dict.fromkeys(routes, truth(*xs)))
 
 
-def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(monkeypatch):
-    """An output-gated mixer (Qwen3.5's) on the template's route hands its gate to the template as its output
-    hook (`attention_route.attend`'s `Hooks.output`, its fast form's epilogue's) in a call no derivative is
-    taken of, and gates its output past the template in a differentiated one, its training form unchanged
-    (its gradients, its deferred norm's and rotation's among them, the prologued mixer test's); its
-    inference output holds Check 1 against the same layer in float64 beside the xla route's. No logits are
-    sown, so the mixer defers its heads' norm and rotation into the template (`_sows`)."""
+def test_a_declared_gate_rides_the_templates_launch_where_no_derivative_is_taken():
+    """A gate declared entrywise (`attention_route.epilogue_hook`, as a model's is) on the template's route is
+    the template's own output hook in a call no derivative is taken of: the call's output is the route's
+    given the gate (`Hooks.output`: its fp32 output gated, rounded once), and a differentiated call's
+    gradients are those of the gate applied past the call, training's form unchanged."""
+    gate = attention_route.epilogue_hook(lambda out, g: out * jax.nn.sigmoid(g).astype(out.dtype))
+    draws = jax.random.split(jax.random.key(3), 5)
+    q, g = (jax.random.normal(draw, (1, 128, 4, 32), jnp.bfloat16) for draw in draws[:2])
+    k, v = (jax.random.normal(draw, (1, 128, 2, 32), jnp.bfloat16) for draw in draws[2:4])
+    cotangent = jax.random.normal(draws[4], (1, 128, 4, 32), jnp.float32)
+    spans = template.spans(128, 128, 1, causal=True)
+
+    def hooked(q, k, v, g):
+        with generation.chosen(attention="template"):
+            return scaled_dot_product_attention(q, k, v, causal=True,
+                                                output_hook=Hook(gate, (Side(g, template.Kind.OUTPUT),)))
+
+    def routed(q, k, v, g):
+        return attention_route.attend(q, k, v, spans,
+                                      template.Hooks(output=Hook(gate, (Side(g, template.Kind.OUTPUT),))))
+
+    def past(q, k, v, g):
+        with generation.chosen(attention="template"):
+            out = scaled_dot_product_attention(q, k, v, causal=True)
+        return template.output_hooked_rows(out, gate, (Side(g, template.Kind.OUTPUT),))
+
+    def gradients(fn):
+        def loss(*operands):
+            return jnp.sum(fn(*operands).astype(jnp.float32) * cotangent)
+        return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3)))(q, k, v, g)
+
+    assert jnp.array_equal(jax.jit(hooked)(q, k, v, g), jax.jit(routed)(q, k, v, g))
+    for mine, theirs in zip(gradients(hooked), gradients(past), strict=True):
+        assert jnp.array_equal(mine, theirs)
+
+
+def test_a_gated_mixers_inference_on_the_template_is_on_par_with_its_float64_self():
+    """An output-gated mixer (Qwen3.5's, its heads' norm and rotation deferred into the template) whose gate
+    rides the template's launch in a call no derivative is taken of holds Check 1 against the same layer in
+    float64, beside the xla route's gate past the call."""
     layer = MIXER_LAYERS["qwen3.5"]()
     params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros((2, TOKENS, 128), jnp.bfloat16)))
-    taken = []
-    attend = attention_route.attend
-
-    def spied(query, key, value, spans, hooks=None, **forms):
-        taken.append(hooks is not None and hooks.output.fn is not None)
-        return attend(query, key, value, spans, hooks, **forms)
-
-    monkeypatch.setattr(attention_route, "attend", spied)
 
     def applied(route: str):
         def run(p, inp):
@@ -483,23 +508,11 @@ def test_a_gated_mixer_gives_the_template_its_gate_where_no_derivative_is_taken(
                 return layer.apply(p, inp)
         return run
 
-    x = jnp.ones((2, TOKENS, 128), jnp.bfloat16)
-    jax.jit(applied("template")).trace(params, x)
-    assert taken and all(taken)
-    taken.clear()
-
-    def loss(p, inp):
-        return jnp.sum(applied("template")(p, inp).astype(jnp.float32))
-
-    jax.jit(jax.grad(loss)).trace(params, x)
-    assert taken and not any(taken)
-
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
     assert_as_exact(
         applied("template"), dew_path(applied("xla")),
         lambda s: (params, jax.random.normal(jax.random.key(s), (2, TOKENS, 128)).astype(jnp.bfloat16)),
-        "a gated mixer's inference on the template", seeds=SEEDS,
-        truth_fn=wide.apply)
+        "a gated mixer's inference on the template", seeds=SEEDS, truth_fn=wide.apply)
 
 
 def test_an_undeclared_output_hook_takes_a_grouped_decode_steps_output_as_its_call_returns_it():
