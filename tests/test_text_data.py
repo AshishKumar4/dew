@@ -197,21 +197,41 @@ def test_mixed_integer_tokens_keep_their_table_bounds_when_packed(width, rows):
 
     field = Field("text", (width,), table=TokenTable(256, frozenset({-1}), media=False))
 
-    def tokens(unsigned, signed, policy, read):
-        source = Memory([{"text": np.array(unsigned, np.uint64)}, {"text": np.array(signed, np.int32)}])
-        loader = compile(source.pack(width, bins=rows, policy=policy).batch(rows), read=read, loading=LOADING)
-        return resumed_pass(loader, 1, (), lambda batch: batch["text"])[0]
+    def packed(documents, policy, read):
+        source = Memory([{"text": doc} for doc in documents])
+        chain = source.pack(width, bins=rows, policy=policy).repeat(1).batch(rows)
+        return resumed_pass(compile(chain, read=read, loading=LOADING), 1, (), lambda b: b)[0]
 
     for policy, read in (("first-fit", "memory"), ("best-fit", "streamed")):
         for unsigned, signed, outside in (([1, 2], [3, 256], 256), ([1, 2], [-1, 256], 256),
                                           ([1, 2**63 + 7], [3, 4], 2**63 + 7)):
-            batch = tokens(unsigned, signed, policy, read)
+            batch = packed((np.array(unsigned, np.uint64), np.array(signed, np.int32)), policy, read)["text"]
             with pytest.raises(OutsideTable) as refused:
                 field.bounded(batch)
             assert refused.value.token == outside
             assert batch.ravel().tolist() == unsigned + signed
         with pytest.raises(OverflowError):
-            tokens([1, 2**63 + 7], [-1, 4], policy, read)
+            packed((np.array([1, 2**63 + 7], np.uint64), np.array([-1, 4], np.int32)), policy, read)
+
+        # Empty documents still take segment numbers, but their empty float arrays carry no token dtype.
+        documents = [[], [1, 256], []] if rows == 1 else [[], [1, 256], [], [7, 8], []]
+        batch = packed(documents, policy, read)
+        with pytest.raises(OutsideTable) as refused:
+            field.bounded(batch["text"])
+        assert refused.value.token == 256
+        assert batch["text"].tolist() == ([[1, 256, 0, 0]] if rows == 1 else [[1, 256], [7, 8]])
+        coordinates = batch["text_coordinates"]
+        assert coordinates.segments.tolist() == ([[2, 2, 0, 0]] if rows == 1 else [[2, 2], [1, 1]])
+        assert coordinates.positions.tolist() == ([[0, 1, 0, 0]] if rows == 1 else [[0, 1], [0, 1]])
+        if rows == 2:
+            # Causal windows concatenate documents before stacking rows; an empty document also
+            # has no values to widen an unfinished stream carry or a held token column.
+            source = Memory([{"text": doc} for doc in ([], [1], [], [2, 3, 256], [])])
+            loader = compile(source.windows(1, stride=2).repeat(1).batch(rows), read=read, loading=LOADING)
+            tokens, = resumed_pass(loader, 1, (), lambda b: b["text"])
+            with pytest.raises(OutsideTable) as refused:
+                field.bounded(tokens)
+            assert refused.value.token == 256 and tokens.tolist() == [[1, 2], [3, 256]]
 
 
 # ---------------------------------------------------------------------------------
