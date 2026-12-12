@@ -99,7 +99,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     `MosaicPackedGmm`); None: its family's (`mosaic.Family.depths`)."""
 
     def eligible(self, ba, target) -> bool:
-        return self._capable(ba, target) and self.derived(ba, target) is not None
+        return self.eligible_tile(ba, target) is not None
+
+    def eligible_tile(self, ba, target) -> tiling.Tiles | None:
+        """The tile the launch takes the call at on `target` (`derived`), None where it takes no tile or the
+        call is none it can run: what `eligible` asks, derived once for a caller that reads the tile too."""
+        return self.derived(ba, target) if self._capable(ba, target) else None
 
     def _capable(self, ba, target) -> bool:
         first, second = (value.dtype for name, value in ba.arguments.items()

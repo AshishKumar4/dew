@@ -172,19 +172,9 @@ class Binary:
 
 
 def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
-    """Every Mosaic GPU and Pallas-Triton kernel binary `executable` carries, read from its thunks
-    (`executable_thunks`): XLA keeps a Mosaic kernel's cubin in its custom call's state
-    (`MosaicGpuKernelProto`) whether this compile ran ptxas for it, another thread's program compiled it
-    first (Mosaic compiles a module once a process) or the executable came from the persistent cache, and a
-    Pallas-Triton template launch's in its custom kernel's (`_custom_kernel`), its kernel naming its launch:
-    the thunk's own `binary` is its module's, in a program holding a constant that constant's module alone,
-    no kernel's code in it. Nothing is read
-    from or written to the process's environment or disk: Mosaic's dump settings are process-wide, so a
-    compile setting them hands its directory to every other thread's compile and removes it under them, and
-    they turn on every dump Mosaic has. `decoded`, each binary's SASS findings too (`sass_findings_of`),
-    each cubin disassembled from a file of its own; `spills`, each spilling binary's roles its spill stands
-    in (`Binary.spilled_in`; certification's ladder steps by them), its cubin disassembled alike."""
-    return _decode_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
+    """Read cubins from the executable, including cache hits. Decode SASS on demand, or just the
+    spilling roles needed to select a replacement configuration."""
+    return decoded_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
 
 
 def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]]:
@@ -232,7 +222,8 @@ def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: b
                                                       spills=spills))
 
 
-def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spills: bool) -> list[Binary]:
+def decoded_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool,
+                    spills: bool = False) -> list[Binary]:
     """Finish `carried_entries` into `Binary` records, decoding cubins only when requested."""
     if not decoded and not spills:
         return [binary for binary, _ in entries]
@@ -242,7 +233,7 @@ def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spill
 def carried(executable, decoded: bool = False, spills: bool = False) -> list[Binary]:
     """`binaries`' reading of an executable jaxlib compiled (a kernel's compiled alone,
     `lowered.compiled_alone`), its thunks read one at a time (`carried_thunks`)."""
-    return _decode_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
+    return decoded_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
 
 
 def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:

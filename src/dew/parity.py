@@ -266,7 +266,7 @@ LOOK_CHUNK = 2000
 """Resamples a look's intervals draw at once (`_look_intervals`), bounding their counts' memory."""
 SCALED_SPAN = 700.0
 """The span of a leaf's log squared errors past which a resample's sum is taken by its logs
-(`_resampled_logs`): scaled by its largest, an error 708 below it is a subnormal float64, its digits lost,
+(`_Resampled`): scaled by its largest, an error 708 below it is a subnormal float64, its digits lost,
 and one 745 below it nothing."""
 
 
@@ -274,48 +274,80 @@ def _look_intervals(draws: "_Draws", tails: tuple[float, float]) -> list[tuple[f
     """Each leaf's pooled ratio and its interval over `draws` (`_judged`'s, its `tails` left out), every leaf
     resampled by the same LOOK_RESAMPLES resamples of the seeds, each a count of every seed in it: an arm's
     resampled sum of squared errors is the counts' product with its errors, each leaf's scaled by its largest
-    so float64 holds the sum (`_resampled_logs`), at a look's cost of one product for every leaf. A leaf with
+    so float64 holds the sum (`_Resampled`), at a look's cost of one product for every leaf. A leaf with
     a value not finite has none (NaN), which its rule fails without a ratio (`_judgement`)."""
-    mine, theirs = np.asarray(draws.mine, np.float64), np.asarray(draws.theirs, np.float64)
-    # An error past float64 (+inf, a value not finite's) or none (NaN) resampled as an exact one, its leaf's
-    # interval NaN: summed, its infinity less the largest would be NaN, which NumPy warns of.
-    unread = np.any(np.isnan(mine) | (mine == np.inf) | np.isnan(theirs) | (theirs == np.inf), axis=0)
-    mine, theirs = np.where(unread, -np.inf, mine), np.where(unread, -np.inf, theirs)
-    count, rng, ratios = len(mine), np.random.default_rng(0), []
-    for start in range(0, LOOK_RESAMPLES, LOOK_CHUNK):
-        rows = min(LOOK_CHUNK, LOOK_RESAMPLES - start)
-        picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
-        counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count).astype(np.float64)
-        ratios.append(_ratio_of_logs(_resampled_logs(counts, mine), _resampled_logs(counts, theirs)))
-    held = np.concatenate(ratios)
+    return _shared_intervals([draws], tails)[0]
+
+
+def _shared_intervals(parts: Sequence["_Draws"], tails: tuple[float, float]
+                      ) -> list[list[tuple[float, float, float]]]:
+    """`_look_intervals` of each of `parts` (a look's references, `staged_site`), its resamples the ones it
+    would draw alone: every part of a seed count resampled by that count's one stream (LOOK_RESAMPLES of
+    them from the fixed key), each chunk of it drawn once for every part that reads it."""
     nothing = (float("nan"), float("nan"), float("nan"))
-    return [nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
-                                          *_quantiles(held[:, leaf], tails))
-            for leaf in range(mine.shape[1])]
+    prepared, held, groups = [], [], {}
+    for index, draws in enumerate(parts):
+        mine, theirs = np.asarray(draws.mine, np.float64), np.asarray(draws.theirs, np.float64)
+        # An error past float64 (+inf, a value not finite's) or none (NaN) resampled as an exact one, its
+        # leaf's interval NaN: summed, its infinity less the largest would be NaN, which NumPy warns of.
+        unread = np.any(np.isnan(mine) | (mine == np.inf) | np.isnan(theirs) | (theirs == np.inf), axis=0)
+        mine, theirs = np.where(unread, -np.inf, mine), np.where(unread, -np.inf, theirs)
+        # Each arm's errors scaled once for the look, every chunk's product taking them as they are.
+        prepared.append((mine, theirs, unread, (_Resampled(mine), _Resampled(theirs))))
+        held.append(np.empty((LOOK_RESAMPLES, mine.shape[1])))
+        groups.setdefault(len(mine), []).append(index)
+    for count, members in groups.items():
+        rng = np.random.default_rng(0)
+        for start in range(0, LOOK_RESAMPLES, LOOK_CHUNK):
+            rows = min(LOOK_CHUNK, LOOK_RESAMPLES - start)
+            picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
+            counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count)
+            counts = counts.astype(np.float64)
+            logged = functools.cache(lambda counts=counts: _logs_of(counts))
+            for index in members:
+                arms = prepared[index][3]
+                held[index][start:start + rows] = _ratio_of_logs(*(arm.summed(counts, logged)
+                                                                   for arm in arms))
+    found = []
+    for (mine, theirs, unread, _), resampled in zip(prepared, held, strict=True):
+        found.append([nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
+                                                    *_quantiles(resampled[:, leaf], tails))
+                      for leaf in range(mine.shape[1])])
+    return found
 
 
-def _resampled_logs(counts: np.ndarray, logs: np.ndarray) -> np.ndarray:
-    """The log of each resample's sum (rows of `counts`, each seed's count in it) of the squared errors whose
-    logs are `logs` (seed by leaf), -inf where every seed it holds is exact: the counts' product with each
-    leaf's errors scaled by its largest, which float64 holds whole where its errors span less than
-    SCALED_SPAN of a log; a leaf whose errors span more, some scaled into float64's subnormals or past them,
-    summed by its logs (SciPy's log-sum-exp), every resample of it."""
-    from scipy.special import logsumexp
+def _logs_of(counts: np.ndarray) -> np.ndarray:
+    """The counts' logs, -inf for a seed a resample does not hold."""
+    with np.errstate(divide="ignore"):
+        return np.log(counts)
 
-    top = np.max(logs, axis=0)
-    shift = np.where(top > -np.inf, top, 0.0)
-    with np.errstate(under="ignore", divide="ignore"):
-        summed = np.log(counts @ np.exp(logs - shift)) + shift
-    least = np.min(np.where(logs > -np.inf, logs, np.inf), axis=0)
-    wide = np.nonzero(top - least > SCALED_SPAN)[0]
-    if len(wide):
-        # The counts' logs only where a leaf is summed by its logs: they cost more than the product itself
-        # (a look of 2,560 seeds: 37 ms against its 24 ms), every resample chunk of every look.
-        with np.errstate(divide="ignore"):
-            held = np.log(counts)
-        for leaf in wide:
-            summed[:, leaf] = logsumexp(logs[:, leaf] + held, axis=1)
-    return summed
+
+class _Resampled:
+    """An arm's errors, their logs `logs` (seed by leaf), as each resample chunk of a look sums them
+    (`summed`), scaled once a look: each leaf's errors scaled by its largest, which float64 holds whole where
+    they span less than SCALED_SPAN of a log, and the leaves whose errors span more (`wide`), some scaled into
+    float64's subnormals or past them, which are summed by their logs (SciPy's log-sum-exp)."""
+
+    def __init__(self, logs: np.ndarray):
+        top = np.max(logs, axis=0)
+        self.logs, self.shift = logs, np.where(top > -np.inf, top, 0.0)
+        with np.errstate(under="ignore"):
+            self.scaled = np.exp(logs - self.shift)
+        least = np.min(np.where(logs > -np.inf, logs, np.inf), axis=0)
+        self.wide = np.nonzero(top - least > SCALED_SPAN)[0]
+
+    def summed(self, counts: np.ndarray, logged: Callable[[], np.ndarray]) -> np.ndarray:
+        """The log of each resample's sum (rows of `counts`, each seed's count in it) of the arm's squared
+        errors, -inf where every seed it holds is exact: the counts' product with the scaled errors, a wide
+        leaf's by its logs over the counts' logs (`logged`, found once a chunk for every arm that asks: they
+        cost more than the product itself, a look of 2,560 seeds 37 ms against its 24 ms)."""
+        from scipy.special import logsumexp
+
+        with np.errstate(under="ignore", divide="ignore"):
+            summed = np.log(counts @ self.scaled) + self.shift
+        for leaf in self.wide:
+            summed[:, leaf] = logsumexp(self.logs[:, leaf] + logged(), axis=1)
+        return summed
 
 
 def _control_interval(mine: np.ndarray, control: np.ndarray,
@@ -490,15 +522,30 @@ def _geometric(ratios: np.ndarray, tails: tuple[float, float],
     """The geometric mean of log ratios `ratios` (one a draw) and its bootstrap interval over the draws, its
     lower and upper `tails` left out, by `resamples` resamples (LOOK_RESAMPLES for a look's share of the
     budget), drawn LOOK_CHUNK at a time."""
-    if not len(ratios):
-        return float("nan"), float("nan"), float("nan")
-    rng, means = np.random.default_rng(0), []
-    for start in range(0, resamples, LOOK_CHUNK):
-        picks = rng.integers(0, len(ratios), (min(LOOK_CHUNK, resamples - start), len(ratios)))
-        means.append(ratios[picks].mean(axis=1))
-    held = np.concatenate(means)
-    return (float(np.exp(ratios.mean())), float(np.exp(np.quantile(held, tails[0]))),
-            float(np.exp(np.quantile(held, 1 - tails[1]))))
+    return _geometrics([(ratios, resamples)], tails)[0]
+
+
+def _geometrics(asked: Sequence[tuple[np.ndarray, int]], tails: tuple[float, float]
+                ) -> list[tuple[float, float, float]]:
+    """`_geometric` of each of `asked` (its log ratios and its resamples), each the one it finds alone: every
+    one of a draw count and resamples resampled by that count's one stream from the fixed key, each chunk of
+    it drawn once and read by every one of them in turn, none held past its chunk."""
+    found: list[tuple[float, float, float]] = [(float("nan"), float("nan"), float("nan"))] * len(asked)
+    groups: dict[tuple[int, int], list[int]] = {}
+    for index, (ratios, resamples) in enumerate(asked):
+        if len(ratios):
+            groups.setdefault((len(ratios), resamples), []).append(index)
+    for (count, resamples), members in groups.items():
+        rng, means = np.random.default_rng(0), {member: np.empty(resamples) for member in members}
+        for start in range(0, resamples, LOOK_CHUNK):
+            picks = rng.integers(0, count, (min(LOOK_CHUNK, resamples - start), count))
+            for member in members:
+                means[member][start:start + len(picks)] = asked[member][0][picks].mean(axis=1)
+        for member in members:
+            ratios, held = asked[member][0], means[member]
+            found[member] = (float(np.exp(ratios.mean())), float(np.exp(np.quantile(held, tails[0]))),
+                             float(np.exp(np.quantile(held, 1 - tails[1]))))
+    return found
 
 
 def _examples_refuse(examples: list[np.ndarray], scalar: bool, tail: float = LOWER_TAIL) -> str | None:
@@ -547,11 +594,31 @@ def _typical_status(mine: np.ndarray, theirs: np.ndarray,
     (one value an example) takes the known null's tail test (`_scalar_tail`). The reason is given in words
     and as the rule that refused (`_Undecided`), None for a pass. Its interval by `resamples` (`_geometric`).
     """
+    ratios = _typical_ratios(mine, theirs, examples)
+    if ratios is None:
+        return _UNPAIRED
+    return _typical_verdict(ratios, tails, examples, scalar, limit, _geometric(ratios, tails, resamples))
+
+
+_UNPAIRED = ("inconclusive", float("nan"), float("nan"), float("nan"), "its draws hold no paired ratio",
+             _Undecided.UNPAIRED)
+"""`_typical_status` of a leaf whose draws hold no paired ratio."""
+
+
+def _typical_ratios(mine: np.ndarray, theirs: np.ndarray,
+                    examples: list[np.ndarray] | None) -> np.ndarray | None:
+    """The draws' paired log ratios `_typical_status` reads (each draw's examples' median where it stacks
+    examples), None where they hold none."""
     ratios = _log_ratios(mine, theirs) if examples is None else _example_medians(examples)
-    if ratios is None or not len(ratios):
-        return ("inconclusive", float("nan"), float("nan"), float("nan"), "its draws hold no paired ratio",
-                _Undecided.UNPAIRED)
-    ratio, low, high = _geometric(ratios, tails, resamples)
+    return None if ratios is None or not len(ratios) else ratios
+
+
+def _typical_verdict(ratios: np.ndarray, tails: tuple[float, float], examples: list[np.ndarray] | None,
+                     scalar: bool, limit: float, geometric: tuple[float, float, float]
+                     ) -> tuple[str, float, float, float, str, _Undecided | None]:
+    """`_typical_status` of paired log ratios `ratios`, their typical draw's ratio and interval `geometric`
+    found already (`_geometric`)."""
+    ratio, low, high = geometric
     if _status(ratio, low, high, limit=limit) != "pass":
         return "inconclusive", ratio, low, high, "the typical draw's ratio does not pass", _Undecided.TYPICAL
     if (spread := float(np.std(ratios))) > QUALIFYING_SPREAD:
@@ -1581,7 +1648,7 @@ def _judged(draws: _Draws, index: int, tails: tuple[float, float] = (LOWER_TAIL,
 
 def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
                typical: bool, limit: float = PARITY, settled: bool = True,
-               judged: tuple[float, float, float] | None = None) -> Finding | None:
+               judged: tuple[float, float, float] | None = None) -> "Finding | _Typical | None":
     """Check 1's rule for a leaf's pooled ratio (`_judgement`'s): its finding where the leaf is over
     `limit` (`_status`: PARITY, or its power against a reference as written) or its draws leave it
     inconclusive, none where it passes; with `typical` (a final verdict), a leaf its pooled ratio leaves
@@ -1601,10 +1668,22 @@ def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
     measure = (_log_sum(a) - _log_sum(b)) / 2
     found = None
     if status == "inconclusive" and contained and typical:
-        # The pooled ratio's sums unresolved: its draws' paired ratios pass it where they qualify.
-        found = _typical_status(a, b, tails, draws.of_examples(index), draws.scalar(index), limit,
-                                BOOTSTRAP if judged is None else LOOK_RESAMPLES)
+        # The pooled ratio's sums unresolved: its draws' paired ratios pass it where they qualify, their
+        # typical draw's interval found with every such leaf's of the judgement (`_Typical`, `_judgement`).
+        examples = draws.of_examples(index)
+        if (ratios := _typical_ratios(a, b, examples)) is not None:
+            return _Typical(leaf, count, measure, (ratio, low, high), limit, tails, ratios, examples,
+                            draws.scalar(index), BOOTSTRAP if judged is None else LOOK_RESAMPLES)
+        found = _UNPAIRED
         status = found[0]
+    return _pooled_finding(leaf, status, measure, (ratio, low, high), count, limit, found)
+
+
+def _pooled_finding(leaf: str, status: str, measure: float, pooled: tuple[float, float, float], count: int,
+                    limit: float, found: tuple | None) -> Finding | None:
+    """`_at_parity`'s finding of a leaf whose pooled ratio and interval `pooled` over `count` seeds is of
+    `status`, its typical draw's verdict `found` where it was asked (`_typical_status`)."""
+    ratio, low, high = pooled
     if status == "inconclusive":
         return Finding(
             leaf, "inconclusive", measure, f"{leaf}: inconclusive: the pooled ratio {ratio:.3f}'s "
@@ -1617,6 +1696,27 @@ def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
                        f"{ratio:.3f} times the reference's over {count} seeds, interval "
                        f"[{low:.3f}, {high:.3f}] (allowed {limit:g})")
     return None
+
+
+class _Typical(NamedTuple):
+    """A leaf `_at_parity` leaves to its typical draw: its pooled finding's parts and its draws' paired log
+    ratios, settled once the draw's geometric mean and interval are found (`settled`), which `_judgement`
+    finds for every such leaf of a judgement at once (`_geometrics`), each the one it would find alone."""
+
+    leaf: str
+    seeds: int
+    measure: float
+    pooled: tuple[float, float, float]
+    limit: float
+    tails: tuple[float, float]
+    ratios: np.ndarray
+    examples: list[np.ndarray] | None
+    scalar: bool
+    resamples: int
+
+    def settled(self, geometric: tuple[float, float, float]) -> Finding | None:
+        found = _typical_verdict(self.ratios, self.tails, self.examples, self.scalar, self.limit, geometric)
+        return _pooled_finding(self.leaf, found[0], self.measure, self.pooled, self.seeds, self.limit, found)
 
 
 def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
@@ -1653,7 +1753,9 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                contained: bool = True, typical: bool = False, ratio_rule=None,
                power: int = 1, deferring: bool = False, rated: int | None = None,
                looked: bool = False, settled: bool = True,
-               ratios: dict[int, Finding | None] | None = None) -> tuple[list[Finding], list[Finding]]:
+               ratios: dict[int, Finding | None] | None = None,
+               bounds: list[tuple[float, float, float]] | None = None
+               ) -> tuple[list[Finding], list[Finding]]:
     """Check 1's findings over `draws` (`assert_as_exact`): each leaf its pooled ratio fails (`ratio_rule`:
     by default over PARITY, `_at_parity`; under the FP8 products' contract not below a named arm,
     `_below_one`), a row or a value it fails, and each leaf its draws leave inconclusive; with `typical` (a
@@ -1671,12 +1773,19 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     (`_look_intervals`); `settled`, the site's last look, where a resolved interval decides an over
     (`_status`). `ratios`, each leaf's ratio finding by its index where another judgement of the same
     look's seeds found it already, those this one finds kept there: a look over a judge's pool and over its
-    own seeds rates the one prefix, bootstrapped once (`staged_site`)."""
+    own seeds rates the one prefix, bootstrapped once (`staged_site`). `bounds`, the intervals `looked` reads
+    where the caller found them already, with its other references' (`_shared_intervals`).
+    """
     rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power, settled=settled)
     ratioed = draws if rated is None or rated >= len(draws.mine) else draws.between(0, rated)
     ratios = {} if ratios is None else ratios
-    bounds = _look_intervals(ratioed, tails) if looked and len(ratios) < len(draws.names) else None
-    over, unresolved = [], []
+    if bounds is None and looked and len(ratios) < len(draws.names):
+        bounds = _look_intervals(ratioed, tails)
+    over: list[Finding] = []
+    unresolved: list[Finding | None] = []
+    # Each leaf left to its typical draw, with its slot in `unresolved`: that draw passes it or leaves it
+    # inconclusive (`_typical_verdict`), never over.
+    pending: dict[int, tuple[_Typical, int]] = {}
     for index, name in enumerate(draws.names):
         leaf, count = label + name, len(draws.mine)
         a, b = draws.mine[:, index], draws.theirs[:, index]
@@ -1691,11 +1800,16 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
             over.append(Finding(leaf, "exact reference", _root_mean(a),
                                 f"{leaf}: the reference equals float64 on every seed and dew does not"))
         else:
-            if index not in ratios:
-                ratios[index] = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
-                                     judged=None if bounds is None else bounds[index])
-            if (found := ratios[index]) is not None:
-                (unresolved if found.rule == "inconclusive" else over).append(found)
+            found = ratios[index] if index in ratios else rule(
+                ratioed, index, leaf, tails, contained=contained, typical=typical,
+                judged=None if bounds is None else bounds[index])
+            if isinstance(found, _Typical):
+                pending[index] = found, len(unresolved)
+                unresolved.append(None)
+            else:
+                ratios[index] = found
+                if found is not None:
+                    (unresolved if found.rule == "inconclusive" else over).append(found)
         # The paired examples' test keeps its width's factor (its null is exchangeability, whatever a row's
         # error is); the maximum's takes a row one value rules at one value's (`_Draws.factor`).
         factor = row_factor(draws.widths[index]) ** power
@@ -1731,7 +1845,13 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                                 f"{count} seeds than {ROW_FACTOR ** power:g} times the reference's own, "
                                 f"row {at} by "
                                 f"{my_error:.3e} against {their_error:.3e} (`pooled_zero_rows`)"))
-    return over, unresolved
+    if pending:
+        # Every leaf left to its typical draw, its interval found with the others' from one stream
+        # (`_geometrics`), its verdict in the slot it was given.
+        intervals = _geometrics([(each.ratios, each.resamples) for each, _ in pending.values()], tails)
+        for (index, (each, slot)), interval in zip(pending.items(), intervals, strict=True):
+            ratios[index] = unresolved[slot] = each.settled(interval)
+    return over, [found for found in unresolved if found is not None]
 
 
 DECIDING = frozenset({"pooled", "not finite"})
@@ -1821,10 +1941,18 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
 
         def judged(parts: list[_Draws], last: bool = last, look: int = look,
                    rated: list[dict[int, Finding | None]] = rated) -> list:
+            # The look's intervals of every reference still to rate, found together: each reference's
+            # resamples its own, the look's one stream drawn once for all of them (`_shared_intervals`).
+            asked = [index for index, (part, ratios) in enumerate(zip(parts, rated, strict=True))
+                     if not two_stages and len(ratios) < len(part.names)]
+            shared = dict(zip(asked, _shared_intervals(
+                [parts[index] if look >= len(parts[index].mine) else parts[index].between(0, look)
+                 for index in asked], tails), strict=True))
             return [_judgement(part, label, tails, typical=last and at is None, ratio_rule=ratio_rule,
                                power=power, deferring=deferring, rated=look, looked=not two_stages,
-                               settled=last or two_stages, ratios=ratios)
-                    for part, label, power, ratios in zip(parts, labels, powers, rated, strict=True)]
+                               settled=last or two_stages, ratios=ratios, bounds=shared.get(index))
+                    for index, (part, label, power, ratios)
+                    in enumerate(zip(parts, labels, powers, rated, strict=True))]
 
         # The look's own seeds, and every seed evaluated where the site holds more (a judge's pool): it passes
         # where both pass, and fails where either decides.

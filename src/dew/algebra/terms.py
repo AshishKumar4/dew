@@ -16,7 +16,6 @@ import enum
 import functools
 import hashlib
 import math
-import threading
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
@@ -287,106 +286,25 @@ class Term(Expr):
     def finished(self) -> Term: ...
 
 
-class Skeleton:
-    """A term's structure without its egglog expression: `Term`'s constructors over plain tuples (`form`: its
-    constructor's name, its operands' skeletons and its other arguments), equal exactly where the terms are
-    (`region`'s `forms`). What the pass reads of a window to decide whether a rule may fire in it
-    (`rules.reorderable`), and of a whole program to bound its windows' inputs (`dew.algebra.program._held`),
-    at a fraction of its terms' cost: a Dory-4B training step's windows, every one refused, spent most of the
-    pass building their terms.
-
-    Hash-consed: a skeleton is made once for its form (`made`, the process's table of the skeletons alive), so
-    two equal skeletons are one object, compared by identity and hashed by it, in constant time. A program's
-    value read by many others is one skeleton many forms hold, and equal values traced apart (a computation
-    traced twice over the same inputs, which JAX does not merge) one skeleton too: compared as plain nested
-    tuples, each comparison walked every path through that sharing, 2**depth of them (a LAMB step's whole
-    program never finished; train 902 F1)."""
-
-    __slots__ = ("__weakref__", "form")
-
-    def __init__(self, form: tuple) -> None:
-        self.form = form
-
-    def __repr__(self) -> str:
-        return f"Skeleton{self.form!r}"
-
-    @classmethod
-    def made(cls, form: tuple) -> Skeleton:
-        """The one skeleton of `form` (its operands' skeletons in it, each already one): the live one where
-        the process holds it, else a new one, held while it lives."""
-        with _MAKING:
-            held = _MADE.get(form)
-            if held is None:
-                held = _MADE[form] = cls(form)
-            return held
-
-    @classmethod
-    def leaf(cls, index: int) -> Skeleton:
-        return cls.made(("leaf", index))
-
-    @classmethod
-    def literal(cls, index: int) -> Skeleton:
-        return cls.made(("literal", index))
-
-    def binary(self, name: str, other: Skeleton, params: int) -> Skeleton:
-        return Skeleton.made(("binary", self, name, other, params))
-
-    def compare(self, name: str, other: Skeleton, params: int) -> Skeleton:
-        return Skeleton.made(("compare", self, name, other, params))
-
-    def unary(self, name: str, params: int) -> Skeleton:
-        return Skeleton.made(("unary", self, name, params))
-
-    def select(self, false: Skeleton, true: Skeleton) -> Skeleton:
-        return Skeleton.made(("select", self, false, true))
-
-    def clamp(self, operand: Skeleton, upper: Skeleton) -> Skeleton:
-        return Skeleton.made(("clamp", self, operand, upper))
-
-    def convert(self, params: int) -> Skeleton:
-        return Skeleton.made(("convert", self, params))
-
-    def shaped(self, name: str, params: int) -> Skeleton:
-        return Skeleton.made(("shaped", self, name, params))
-
-    def reduce(self, monoid: str, axes: Vec[i64], params: int) -> Skeleton:
-        # The reduced axes are among the parameters `params` indexes.
-        del axes
-        return Skeleton.made(("reduce", self, monoid, params))
-
-    def dot(self, other: Skeleton, params: int) -> Skeleton:
-        return Skeleton.made(("dot", self, other, params))
-
-
-_MADE: weakref.WeakValueDictionary[tuple, Skeleton] = weakref.WeakValueDictionary()
-"""Each live skeleton by its form (`Skeleton.made`): a form's operands are skeletons, hashed and compared by
-identity, so a form's hash and its comparison take its own arguments alone."""
-_MAKING = threading.Lock()
-
-
-def reduce_of(term: Term | Skeleton) -> tuple[str, Hashable] | None:
-    """A reduction's monoid and its operand's key (`key`), None where `term` is no reduction: an egglog
-    term's or a skeleton's alike."""
-    if isinstance(term, Skeleton):
-        return (term.form[2], term.form[1]) if term.form[0] == "reduce" else None
-    if (args := args_of(term, Term.reduce)) is None:
-        return None
-    return text(args[1]), key(args[0])
+def reduce_of(term: Term) -> tuple[str, Hashable] | None:
+    """A reduction's monoid and the key of its operand."""
+    args = args_of(term, Term.reduce)
+    return None if args is None else (text(args[1]), key(args[0]))
 
 
 @dataclasses.dataclass
-class Opaque[Node: (Term, Skeleton)]:
+class Opaque:
     """An equation outside the language: its inputs' terms (None for a literal, kept in `literals`) and the
     leaves of its outputs."""
 
     equation: jcore.JaxprEqn
-    inputs: list[Node | None]
-    literals: list[object]
+    inputs: list[Term | None]
+    literals: list[jax.typing.ArrayLike | None]
     outputs: list[int]
 
 
 @dataclasses.dataclass
-class Region[Node: (Term, Skeleton)]:
+class Region:
     """A jaxpr held as terms: the count of its leaves (the inputs and constants first, then the outputs of the
     equations outside the language), those equations in program order (`opaque`), each output's term (None
     for a literal output, kept in `literal_outputs`), the parameters terms refer to by index (`params`: a
@@ -398,12 +316,12 @@ class Region[Node: (Term, Skeleton)]:
     operand's, a quotient's)."""
 
     leaves: int
-    opaque: list[Opaque[Node]]
-    outputs: list[Node | None]
+    opaque: list[Opaque]
+    outputs: list[Term | None]
     literal_outputs: list
     params: list[tuple[jcore.Primitive, Mapping]]
     literals: list
-    shapes: list[tuple[Node, tuple[int, ...]]]
+    shapes: list[tuple[Term, tuple[int, ...]]]
     depth: int
     equations: int
     stock: Mapping[str, int]
@@ -414,7 +332,7 @@ class Region[Node: (Term, Skeleton)]:
     source's)."""
     literal_keys: frozenset[Hashable] = frozenset()
     """Each literal's term's key (`literals`' terms)."""
-    indexed: dict[Hashable, int] = dataclasses.field(default_factory=dict)
+    indexed: dict[tuple, int] = dataclasses.field(default_factory=dict)
     """Each interned entry of `params` by what makes two entries one (`interned`)."""
     held: dict[jcore.Var, Magnitude | None] = dataclasses.field(default_factory=dict)
     """Each value's magnitude (`magnitudes`') by the jaxpr's variable that names it: what a window cut from
@@ -430,7 +348,7 @@ class Region[Node: (Term, Skeleton)]:
     """Keys of terms proven nonnegative numbers (`Apart.number` and `Apart.sign > 0`)."""
     unplaced_full_fp32: frozenset[Hashable] = frozenset()
     """Keys of full-fp32 dots traced without explicit or manual placement."""
-    exact_roundtrips: tuple[tuple[Node, Node], ...] = ()
+    exact_roundtrips: tuple[tuple[Term, Term], ...] = ()
     """Proven widening round trips and their original values, at the actual cast sites."""
     extents: dict[Hashable, tuple[int, ...]] = dataclasses.field(init=False)
 
@@ -439,45 +357,45 @@ class Region[Node: (Term, Skeleton)]:
         for term, extent in self.shapes:
             self.extents.setdefault(key(term), extent)
 
-    def interned(self, primitive: jcore.Primitive, values: Mapping, product: Product | None = None) -> int:
+    @property
+    def layouts(self) -> dict[int, tuple]:
+        """Operand layouts that distinguish otherwise identical parameter slots."""
+        return {index: key[-1] for key, index in self.indexed.items()}
+
+    def interned(self, primitive: jcore.Primitive, values: Mapping, product: Product | None = None, *,
+                 layout: tuple = ()) -> int:
         """The index of `primitive` at `values` in the region's table (`params`), added where it holds none
         (`_interned`): a rule set's own parameters (a transposed product's plain one) by the rule the
         region's equations were interned by."""
-        return _interned(self.params, self.products, self.indexed, primitive, values, product)
+        return _interned(self.params, self.products, self.indexed, primitive, values, product, layout=layout)
 
     @functools.cached_property
-    def made_by(self) -> dict[int, Opaque[Node]]:
+    def made_by(self) -> dict[int, Opaque]:
         """Each leaf an equation outside the language makes (`opaque`), by its index, that equation."""
         return {leaf: opaque for opaque in self.opaque for leaf in opaque.outputs}
 
-    def shape(self, term: Node) -> tuple[int, ...]:
+    def shape(self, term: Term) -> tuple[int, ...]:
         """`term`'s shape as its equation states it, a term of the region's: the one lookup of the shapes its
         terms carry (`shapes`, `extents` by `key`)."""
         return self.extents[key(term)]
 
-    def shaped(self, term: Node, extent: tuple[int, ...]) -> None:
+    def shaped(self, term: Term, extent: tuple[int, ...]) -> None:
         """`term`, a term a derivation adds (a literal of its own), held at `extent`."""
         self.shapes.append((term, extent))
         self.extents.setdefault(key(term), extent)
 
-    def roots(self) -> list[Node]:
+    def roots(self) -> list[Term]:
         """The terms extraction chooses forms for: each output and each input of an equation outside the
         language, once each, in program order."""
-        seen: dict[Hashable, Node] = {}
+        seen: dict[Hashable, Term] = {}
         for term in [*(term for opaque in self.opaque for term in opaque.inputs), *self.outputs]:
             if term is not None:
                 seen.setdefault(key(term), term)
         return list(seen.values())
 
 
-def key(term: BaseExpr | Skeleton) -> Hashable:
-    """`term` as a dictionary's key: its declaration, which egglog builds it from, equal wherever two terms
-    are (its text is black's formatting of it, about a millisecond a term: a third of a gemma3n training
-    step's pass); a skeleton itself, one object for its form (`Skeleton`)."""
-    if isinstance(term, Skeleton):
-        return term
-    if not isinstance(term, BaseExpr):
-        raise TypeError(f"{term!r} is no egglog term")
+def key(term: BaseExpr) -> Hashable:
+    """Use the typed declaration as the term's key without formatting the expression."""
     return expr_parts(term)
 
 
@@ -536,19 +454,32 @@ class Product(NamedTuple):
     made: np.dtype
 
 
-def _interned(params: list, products: dict[int, Product], indexed: dict[Hashable, int],
-              primitive: jcore.Primitive, values: Mapping, product: Product | None = None) -> int:
+def _interned(params: list, products: dict[int, Product], indexed: dict[tuple, int],
+              primitive: jcore.Primitive, values: Mapping, product: Product | None = None, *,
+              layout: tuple = ()) -> int:
     """The index of `primitive` at `values` in a region's table `params`, added where it holds none: two
     entries are one where their primitive and parameters are (`parameters_key`) and, of a product, its
     dtypes too (`Product`), kept in `products` (`Region.products`). The one interning of a region's
-    parameters, while it is built (`_region`) and after (`Region.interned`)."""
-    entry = (*parameters_key(primitive, values), product)
+    parameters, while it is built (`materialized`) and after (`Region.interned`)."""
+    # The walk attaches axis movements to the parameter slot. Identical primitive
+    # arguments can move an axis differently at different operand ranks.
+    entry = (*parameters_key(primitive, values), product, layout)
     if entry not in indexed:
         indexed[entry] = len(params)
         params.append((primitive, dict(values)))
         if product is not None:
             products[indexed[entry]] = product
     return indexed[entry]
+
+
+def inserted_axis(params: Mapping) -> int | None:
+    """The one axis a broadcast inserts without permuting the others."""
+    rank = len(params["shape"])
+    axes = tuple(params["broadcast_dimensions"])
+    if len(axes) != rank - 1:
+        return None
+    missing = next((axis for axis in range(rank) if axis not in axes), None)
+    return missing if axes == tuple(i for i in range(rank) if i != missing) else None
 
 
 def parameters_key(primitive: jcore.Primitive, values: Mapping) -> tuple[jcore.Primitive, Hashable]:
@@ -1312,29 +1243,41 @@ type Ranges = Mapping[int, float | tuple[float, float] | Proven] | None
 program around the input proves of it (`Proven`)."""
 
 
-@overload
-def region(closed: jcore.Jaxpr, ranges: Ranges = None) -> Region[Term]:
-    ...
+class Analysis(NamedTuple):
+    """An equation walk before any egglog terms are needed."""
+
+    closed: jcore.Jaxpr
+    equations: list[tuple[jcore.JaxprEqn, Operation | None]]
+    held: dict[jcore.Var, Magnitude | None]
+    apart: dict[jcore.Var, Apart]
+
+    def output_bounds(self) -> list[Magnitude | None]:
+        return [None if isinstance(var, jcore.Literal) else self.held[var] for var in self.closed.outvars]
+
+    def depth(self) -> int:
+        depths: dict[jcore.Var, int] = {}
+        for eqn, op in self.equations:
+            if op is not None:
+                depths[eqn.outvars[0]] = 1 + max((depths.get(v, 0) for v in eqn.invars
+                                                   if isinstance(v, jcore.Var)), default=0)
+        return max(depths.values(), default=0)
 
 
-@overload
-def region(closed: jcore.Jaxpr, ranges: Ranges = None, *,
-           forms: type[Skeleton]) -> Region[Skeleton]:
-    ...
+def analyze(closed: jcore.Jaxpr, ranges: Ranges = None) -> Analysis:
+    """Prove the facts used by a rewrite. Its input slots precede its internal equation slots."""
+    given = ranges or {}
+    init = {var: input_proof(given.get(index), var.aval.dtype)
+            for index, var in enumerate(closed.invars) if isinstance(var.aval, ShapedArray)}
+    constants = dict(zip(closed.constvars, closed.consts, strict=True))
+    equations: list = []
+    held, apart = _proven_walk(closed.jaxpr, consts=constants, targets=None, deep=False, init=init,
+                               equations=equations, declared=given)
+    return Analysis(closed, equations, held, apart)
 
 
-def region(closed: jcore.Jaxpr, ranges: Ranges = None, *,
-           forms: type[Term] | type[Skeleton] = Term) -> Region:
-    """`closed`'s equations as terms: each of the language a constructor over its inputs' terms, each other
-    one (a protected span's marked call among them) a leaf for each output, after its inputs' terms, each of
-    `forms` (egglog's `Term`, or a window's structure alone, `Skeleton`). Each term's
-    magnitude (`Magnitude`) from its constants', its operands' declared `ranges` (by input index, the
-    constants apart: a bound on its magnitude, or an interval `(low, high)`, whose `high` at most 0 bounds its
-    exponential by 2, one power past the reals' 1 for a native exponential; an input with none is
-    unbounded) and its equations'."""
-    if forms is Skeleton:
-        return _region(closed, ranges, Skeleton)
-    return _region(closed, ranges, Term)
+def region(closed: jcore.Jaxpr, ranges: Ranges = None) -> Region:
+    """A program's terms, carrying its declared and inferred ranges."""
+    return materialized(analyze(closed, ranges))
 
 
 def _merge_proven(out_var: jcore.Var, bound: Magnitude | None, proved: Apart,
@@ -1361,126 +1304,69 @@ def _merge_proven(out_var: jcore.Var, bound: Magnitude | None, proved: Apart,
     return (best if merged.finite else None), merged
 
 
-def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
-                                    forms: type[Node]) -> Region[Node]:
-    """`region`'s terms, each of `forms`."""
+def materialized(proof: Analysis) -> Region:
+    """Write an analyzed program into egglog's language once a rule can use it."""
+    closed = proof.closed
     jaxpr = closed.jaxpr
     params: list[tuple[jcore.Primitive, Mapping]] = []
-    indexed: dict[Hashable, int] = {}
+    indexed: dict[tuple, int] = {}
     literals: list = []
-    shapes: list[tuple[Node, tuple[int, ...]]] = []
-    depths: dict[jcore.Var, int] = {}
-
+    shapes: list[tuple[Term, tuple[int, ...]]] = []
     products: dict[int, Product] = {}
-
     param = functools.partial(_interned, params, products, indexed)
-
-    env: dict[jcore.Var, Node] = {}
+    env: dict[jcore.Var, Term] = {}
     dtypes: dict[Hashable, np.dtype] = {}
     magnitudes: dict[Hashable, Magnitude | None] = {}
+    literal = _literals(literals, shapes, dtypes, magnitudes)
+    opaque: list[Opaque] = []
+    full_fp32_sites: dict[Hashable, bool] = {}
     leaves = 0
-    declared = dict(ranges or {})
-    given = [*(_magnitude(value) for value in closed.consts),
-             *(_declared(declared.get(index)) for index in range(len(jaxpr.invars)))]
-    # What each value holds beside its magnitude (`Apart`): a floor away from zero and its sign, a
-    # constant's and a declared interval's own, each equation's by its operands' (`_apart`). A quotient's
-    # bound, a root's and a logarithm's read the floor; an exponential of a value at most 0 its sign.
-    apart: dict[jcore.Var, Apart] = {
-        var: _held_apart(held, var.aval.dtype) for var, held in zip(
-            [*jaxpr.constvars, *jaxpr.invars],
-            [*map(_constant_apart, closed.consts),
-             *(_declared_apart(declared.get(index)) for index in range(len(jaxpr.invars)))], strict=True)
-        if isinstance(var.aval, ShapedArray)}
-    for var, magnitude in zip([*jaxpr.constvars, *jaxpr.invars], given, strict=True):
-        env[var] = forms.leaf(leaves)
-        shapes.append((env[var], programs.shape_of(var)))
-        _typed(dtypes, magnitudes, env[var], var, magnitude)
-        leaves += 1
 
-    literal = _literals(forms, literals, shapes, dtypes, magnitudes)
-
-    def read(atom) -> Node:
+    def read(atom) -> Term:
         return literal(atom) if isinstance(atom, jcore.Literal) else env[atom]
 
-    def magnitude_of(atom) -> Magnitude | None:
-        return _magnitude(atom.val) if isinstance(atom, jcore.Literal) else magnitudes[key(env[atom])]
+    def assign(var, term):
+        env[var] = term
+        shapes.append((term, programs.shape_of(var)))
+        _typed(dtypes, magnitudes, term, var, proof.held[var])
 
-    apart_of = functools.partial(_apart_of, apart=apart)
+    def leaf(var) -> int:
+        nonlocal leaves
+        index = leaves
+        leaves += 1
+        assign(var, Term.leaf(index))
+        return index
 
-    # Each value a broadcast made, by its source and the axes it laid the source's along, so a broadcast of
-    # one is read as one broadcast of the source (exact: a layout alone), whose axes a hoist reads.
-    laid: dict[jcore.Var, tuple[jcore.Var, tuple[int, ...]]] = {}
-    full_fp32_sites: dict[Hashable, bool] = {}
-    softmax = _SoftmaxTrack()
-    opaque: list[Opaque] = []
-    n_invars = len(jaxpr.invars)
+    def sources(atoms) -> tuple[list[Term | None], list[jax.typing.ArrayLike | None]]:
+        return ([None if isinstance(atom, jcore.Literal) else env[atom] for atom in atoms],
+                [atom.val if isinstance(atom, jcore.Literal) else None for atom in atoms])
 
-    for eq_idx, equation in enumerate(jaxpr.eqns):
-        operation = _in_language(equation)
-        composed, facts = _propagate_facts(equation, operation, laid, magnitude_of, apart_of)
-        if composed is not None and facts is not None:
-            origin, params_ = composed
-            out = equation.outvars[0]
-            env[out] = read(origin).shaped("broadcast_in_dim", param(equation.primitive, params_))
-            shapes.append((env[out], programs.shape_of(out)))
-            bound, proved = softmax.step(equation, *facts, apart_of)
-            bound, apart[out] = _merge_proven(out, bound, proved, declared.get(n_invars + eq_idx))
-            _typed(dtypes, magnitudes, env[out], out, bound)
-            depths[out] = depths.get(origin, 0) + 1
+    for var in (*jaxpr.constvars, *jaxpr.invars):
+        leaf(var)
+    for equation, operation in proof.equations:
+        if operation is None:
+            opaque.append(Opaque(equation, *sources(equation.invars), [leaf(v) for v in equation.outvars]))
             continue
-        if operation is not None and facts is not None:
-            term = _term(equation, operation, read, param)
-            out = equation.outvars[0]
-            env[out] = term
-            shapes.append((term, programs.shape_of(out)))
-            bound, proved = softmax.step(equation, *facts, apart_of)
-            bound, apart[out] = _merge_proven(out, bound, proved, declared.get(n_invars + eq_idx))
-            _typed(dtypes, magnitudes, term, out, bound)
-            if (equation.primitive is jax.lax.dot_general_p
-                    and equation.params.get("precision") == jax.lax.DotAlgorithmPreset.F32_F32_F32):
-                named = key(term)
-                # If equal terms come from more than one mesh scope, every source must admit the move.
-                full_fp32_sites[named] = full_fp32_sites.get(named, True) and unplaced_equation(equation)
-            depths[out] = 1 + max((depths.get(atom, 0) for atom in equation.invars
-                                   if not isinstance(atom, jcore.Literal)), default=0)
-            continue
-        is_stop = equation.primitive is jax.lax.stop_gradient_p and len(equation.outvars) == 1
-        outputs = []
-        for var in equation.outvars:
-            env[var] = forms.leaf(leaves)
-            shapes.append((env[var], programs.shape_of(var)))
-            if is_stop:
-                src = equation.invars[0]
-                apart[var] = apart_of(src)
-                if isinstance(src, jcore.Var):
-                    softmax.passthrough(src, var)
-                _typed(dtypes, magnitudes, env[var], var, magnitude_of(src))
-            else:
-                # An equation outside the language bounds nothing.
-                _typed(dtypes, magnitudes, env[var], var, None)
-            outputs.append(leaves)
-            leaves += 1
-        opaque.append(Opaque(equation, [None if isinstance(atom, jcore.Literal) else env[atom]
-                                        for atom in equation.invars],
-                             [atom.val if isinstance(atom, jcore.Literal) else None
-                              for atom in equation.invars], outputs))
-    outputs = [None if isinstance(atom, jcore.Literal) else env[atom] for atom in jaxpr.outvars]
-    literal_outputs = [atom.val if isinstance(atom, jcore.Literal) else None for atom in jaxpr.outvars]
+        term = _term(equation, operation, read, param)
+        assign(equation.outvars[0], term)
+        if (equation.primitive is jax.lax.dot_general_p
+                and equation.params.get("precision") == jax.lax.DotAlgorithmPreset.F32_F32_F32):
+            # Every occurrence of a shared term has to admit this move.
+            named = key(term)
+            full_fp32_sites[named] = full_fp32_sites.get(named, True) and unplaced_equation(equation)
+    outputs, literal_outputs = sources(jaxpr.outvars)
     stock = {name: param(primitive, values) for name, (primitive, values) in stocked().items()}
+    apart = {var: proof.apart.get(var, NOWHERE) for var in env}
+    positive = {key(env[var]) for var, fact in apart.items() if fact.number and fact.sign > 0}
+    positive.update(key(Term.literal(index)) for index, value in enumerate(literals)
+                    if (fact := _constant_apart(value)).number and fact.sign > 0)
+    floors = {key(env[var]): fact for var, fact in apart.items() if fact.number and fact.floor is not None}
+    unplaced = frozenset(named for named, allowed in full_fp32_sites.items() if allowed)
     return Region(leaves, opaque, outputs, literal_outputs, params, literals, shapes,
-                  max(depths.values(), default=0), len(jaxpr.eqns), stock, dtypes, magnitudes, products,
-                  frozenset(key(forms.literal(index)) for index in range(len(literals))), indexed,
-                  {var: magnitudes.get(key(node)) for var, node in env.items()},
-                  {var: apart.get(var, NOWHERE) for var in env},
-                  {key(node): held for var, node in env.items()
-                   if (held := apart.get(var, NOWHERE)).number and held.floor is not None},
-                  frozenset({
-                      *(key(node) for var, node in env.items()
-                        if (held := apart.get(var, NOWHERE)).number and held.sign > 0),
-                      *(key(forms.literal(index)) for index, value in enumerate(literals)
-                        if (held := _constant_apart(value)).number and held.sign > 0),
-                  }), frozenset(named for named, allowed in full_fp32_sites.items() if allowed),
-                  _cast_identities(closed, env, read) if forms is Term else ())
+                  proof.depth(), len(proof.equations), stock, dtypes, magnitudes, products,
+                  frozenset(key(Term.literal(i)) for i in range(len(literals))), indexed,
+                  {var: magnitudes[key(node)] for var, node in env.items()}, apart,
+                  floors, frozenset(positive), unplaced, _cast_identities(closed, env, read))
 
 
 def equation_configs(ctx: jax_core.JaxprEqnContext) -> Mapping[str, object]:
@@ -1536,8 +1422,8 @@ def cast_roundtrip_source(
             else None)
 
 
-def _cast_identities[Node: (Term, Skeleton)](closed: jcore.Jaxpr, env: Mapping[jcore.Var, Node],
-                                            read: Callable) -> tuple[tuple[Node, Node], ...]:
+def _cast_identities(closed: jcore.Jaxpr, env: Mapping[jcore.Var, Term],
+                     read: Callable) -> tuple[tuple[Term, Term], ...]:
     """Prove bit identity without assuming the enclosing program's inputs are finite reals."""
     casts = {}
     pairs = []
@@ -1676,30 +1562,12 @@ def _composed_broadcast(
     return None
 
 
-def _propagate_facts(
-    equation: jcore.JaxprEqn,
-    operation: Operation | None,
-    laid: dict[jcore.Var, tuple[jcore.Var, tuple[int, ...]]],
-    magnitude_of: Callable[..., Magnitude | None],
-    apart_of: Callable[..., Apart],
-) -> tuple[tuple[jcore.Var, dict] | None, tuple[Magnitude | None, Apart] | None]:
-    """The single shared fact-transfer step for `_region` and `proven`: composed broadcasts keep their
-    origin's magnitude and `Apart`, other in-language equations propagate via `_prove_equation`, and opaque
-    equations return `(None, None)`."""
-    composed = _composed_broadcast(equation, laid)
-    if composed is not None:
-        origin, _ = composed
-        return composed, (magnitude_of(origin), apart_of(origin))
-    if operation is not None:
-        return None, _prove_equation(equation, operation.symbol, magnitude_of, apart_of)
-    return None, None
-
-
 def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None,
                  targets: Sequence[jcore.Var] | None, deep: bool,
                  init: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
                  track: _NormTrack | None = None,
-                 softmax: _SoftmaxTrack | None = None,
+                 softmax: _SoftmaxTrack | None = None, equations: list | None = None,
+                 declared: Ranges = None,
                  depth: int = 0) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
     """Core walker for `proven`, shared between plain in-language proofs (`deep=False`) and deep slice
     proofs (`deep=True`, peeling calls, `concatenate`/`slice`/`stop_gradient`, NaN guards, and L2 norms)."""
@@ -1711,7 +1579,7 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
             continue
         if init is not None and var in init:
             held[var], apart[var] = init[var]
-        elif consts is not None and var in consts and _host_array(consts[var]) is not None:
+        elif consts is not None and var in consts:
             held[var] = _magnitude(consts[var])
             apart[var] = (_held_apart(_constant_apart(consts[var]), var.aval.dtype)
                           if isinstance(var.aval, ShapedArray) else NOWHERE)
@@ -1730,18 +1598,29 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
     made_eq: dict[jcore.Var, jcore.JaxprEqn] = {}
     norm_track = _NormTrack() if (deep and track is None) else track
     softmax_track = _SoftmaxTrack() if softmax is None else softmax
-    for equation in jaxpr.eqns:
+    for index, equation in enumerate(jaxpr.eqns):
         if needed is not None and not any(var in needed for var in equation.outvars):
             continue
         if deep and len(equation.outvars) == 1:
             made_eq[equation.outvars[0]] = equation
-        _, facts = _propagate_facts(equation, _in_language(equation), laid, magnitude_of, apart_of)
-        if facts is not None:
+        operation = _in_language(equation)
+        composed = _composed_broadcast(equation, laid)
+        if composed is not None:
+            operation = OPERATIONS[equation.primitive]
+        if equations is not None:
+            written = (equation if composed is None else
+                       equation.replace(invars=[composed[0]], params=composed[1]))
+            equations.append((written, operation))
+        if operation is not None:
             out = equation.outvars[0]
+            facts = (_prove_equation(equation, operation.symbol, magnitude_of, apart_of)
+                     if composed is None else (magnitude_of(composed[0]), apart_of(composed[0])))
             bound, proved = softmax_track.step(equation, *facts, apart_of)
             if deep and norm_track is not None:
                 bound, proved = _deep_refine(equation, bound, proved, made_eq, magnitude_of, apart_of,
                                              norm_track)
+            if declared:
+                bound, proved = _merge_proven(out, bound, proved, declared.get(len(jaxpr.invars) + index))
             held[out], apart[out] = bound, proved
             continue
         if equation.primitive is jax.lax.stop_gradient_p and len(equation.outvars) == 1:
@@ -1780,7 +1659,7 @@ def proven(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None = No
            deep: bool = False, given: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
            ) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
     """What `jaxpr` proves of each variable (`held` magnitudes and `apart`), without building terms or
-    interning parameters (`dew.algebra.program._held`), sharing `_propagate_facts` with `_region` so both
+    interning parameters (`dew.algebra.program._held`), sharing `_proven_walk` with `region` so both
     produce identical facts when `deep=False`. With `deep=True` and optional `consts`/`targets`, walks only
     the dependency slice of `targets` without touching tracers or device arrays, peeling called bodies and
     tracking `concatenate`, slicing, NaN guards, and unit-norm denominators."""
@@ -2105,7 +1984,7 @@ def contraction_slack(precision, left, right) -> int | None:
     return None
 
 
-def _typed(dtypes: dict, magnitudes: dict, term: Term | Skeleton, atom, magnitude: Magnitude | None) -> None:
+def _typed(dtypes: dict, magnitudes: dict, term: Term, atom, magnitude: Magnitude | None) -> None:
     """`term`'s dtype (`atom`'s) and its magnitude, the first where one term names two values."""
     named = key(term)
     if isinstance(atom.aval, ShapedArray):
@@ -2180,18 +2059,18 @@ def _held(value: np.ndarray | complex) -> np.ndarray | complex:
     return np.array(value) if isinstance(value, np.ndarray) else value
 
 
-def _literals[Node: (Term, Skeleton)](forms: type[Node], literals: list, shapes: list, dtypes: dict,
-                                      magnitudes: dict) -> Callable[[jcore.Literal], Node]:
+def _literals(literals: list, shapes: list, dtypes: dict, magnitudes: dict
+              ) -> Callable[[jcore.Literal], Term]:
     """A region's reader of its literals into `literals`: each once by its value as the program holds it
     (`literal_key`), so equal constants are one term."""
     index: dict[Hashable, int] = {}
 
-    def literal(atom: jcore.Literal) -> Node:
+    def literal(atom: jcore.Literal) -> Term:
         named = literal_key(atom)
         if named not in index:
             index[named] = len(literals)
             literals.append(_held(atom.val))
-        term = forms.literal(index[named])
+        term = Term.literal(index[named])
         shapes.append((term, programs.shape_of(atom)))
         _typed(dtypes, magnitudes, term, atom, _magnitude(atom.val))
         return term
@@ -2242,8 +2121,7 @@ def held_bits(value) -> tuple[Hashable, np.ndarray]:
     return str(array.dtype), array
 
 
-def _term[Node: (Term, Skeleton)](equation: jcore.JaxprEqn, operation: Operation,
-                                   read: Callable[..., Node], param: Callable) -> Node:
+def _term(equation: jcore.JaxprEqn, operation: Operation, read: Callable[..., Term], param: Callable) -> Term:
     """An admitted equation over its inputs' terms, written with its operation's constructor."""
     primitive = equation.primitive
     written = WRITTEN[operation.kind]
@@ -2257,7 +2135,8 @@ def _term[Node: (Term, Skeleton)](equation: jcore.JaxprEqn, operation: Operation
         return write(param(primitive, equation.params))
     if operation.kind == "reduction":
         axes = Vec[i64](*(i64(int(axis)) for axis in equation.params["axes"]))  # the reduced axes
-        return write(operation.monoid, axes, param(primitive, equation.params))
+        rank = len(programs.shape_of(equation.invars[0]))
+        return write(operation.monoid, axes, param(primitive, equation.params, layout=(rank,)))
     if operation.kind == "product":
         given = dict(equation.params)
         dtypes = {var.aval.dtype for var in equation.invars if isinstance(var.aval, ShapedArray)}
@@ -2267,7 +2146,12 @@ def _term[Node: (Term, Skeleton)](equation: jcore.JaxprEqn, operation: Operation
         operands = tuple(np.dtype(var.aval.dtype) if isinstance(var.aval, ShapedArray) else None
                          for var in equation.invars)
         (traced,) = (var.aval for var in equation.outvars if isinstance(var.aval, ShapedArray))
-        return write(others[0], param(primitive, given, Product(operands, np.dtype(traced.dtype))))
+        ranks = tuple(len(programs.shape_of(atom)) for atom in equation.invars)
+        product = Product(operands, np.dtype(traced.dtype))
+        return write(others[0], param(primitive, given, product, layout=ranks))
+    if primitive in (jax.lax.reshape_p, jax.lax.squeeze_p):
+        shape = programs.shape_of(equation.invars[0])
+        return write(operation.symbol, param(primitive, equation.params, layout=shape))
     return write(operation.symbol, *others, param(primitive, equation.params))
 
 

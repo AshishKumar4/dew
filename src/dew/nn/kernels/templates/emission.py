@@ -35,6 +35,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew import _records
 from dew.nn import derivative_kinds, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, launches, multiprocessor, targets
@@ -55,6 +56,7 @@ from dew.nn.kernels.templates.cost import (
     by_buffer,
     issued as issue_slots,
     most,
+    nvfp4_product,
     rates as unit_rates,
     repeated,
     stored,
@@ -185,10 +187,20 @@ class _Shared:
     threads: int = resources.THREADS
     """The threads a role's body runs over (`_Counting.threads`): a warpgroup's, or a Pallas Triton program's
     warps' (`triton_warps`), which a value's registers a thread spread over (`liveness.words`)."""
-    expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
+    expansions: dict[jax_core.JaxprEqn, tuple | None] = dataclasses.field(default_factory=dict)
+    prices: dict[jax_core.JaxprEqn, Work] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
     numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
+
+    def price(self, equation: jax_core.JaxprEqn) -> Work:
+        """A scan's trips, conditional paths and roles share the equation and its arithmetic.
+        Layout-dependent exchange, issued work and hoisting still belong to the individual visit."""
+        if (work := self.prices.get(equation)) is None:
+            work = self.prices[equation] = operation_work(
+                equation.primitive, [v.aval for v in equation.invars], [v.aval for v in equation.outvars],
+                equation.params, generation.gpu_target(), forms=self.forms)
+        return work
 
 
 class _Numbering:
@@ -200,6 +212,7 @@ class _Numbering:
     def __init__(self) -> None:
         self.ids: dict[Hashable, int] = {}
         self.constants: set[int] = set()
+        self.parameters: dict[jax_core.JaxprEqn, Hashable] = {}
 
     def of(self, key: Hashable, *, constant: bool) -> int:
         """`key`'s number, a new one the first time it is asked for."""
@@ -226,8 +239,9 @@ class _Numbering:
         from dew.algebra import terms
 
         constant = bool(given) and all(number in self.constants for number in given)
-        return self.of((equation.primitive, terms.parameter_key(dict(equation.params)), tuple(given)),
-                       constant=constant)
+        if equation not in self.parameters:
+            self.parameters[equation] = terms.parameter_key(dict(equation.params))
+        return self.of((equation.primitive, self.parameters[equation], tuple(given)), constant=constant)
 
 
 _ISSUED = object()
@@ -438,6 +452,17 @@ def _product(equation) -> Work:
     a `tcgen05.mma`'s, one thread's."""
     m, n, k = _shape(equation)
     dtype = _left_dtype(equation)
+    if dtype == jnp.float4_e2m1fn and equation.primitive is gpu.tcgen05_mma_p:
+        params = equation.params
+        # tcgen05.mma.kind::mxf4nvf4.block_scale.block16 takes two E2M1 operands
+        # and E4M3 scales. Mixed MX, sparse and decoded products issue other instructions.
+        b = equation.invars[2].aval
+        start = 4 + int(params["arrive"])
+        if (params["scaled"] and not params["sparse"] and b.dtype == dtype
+                and all(v.aval.dtype == jnp.float8_e4m3fn for v in equation.invars[start:start + 2])):
+            target = generation.gpu_target()
+            if target.tensor_rate("nvfp4") is not None:
+                return nvfp4_product(m * n, k, wide=target.tensor_rate("nvfp4_k96") is not None)
     work = _tensor(dtype, 2 * m * n * k)
     if equation.primitive is not gpu.wgmma_ref_p:
         return work
@@ -462,7 +487,7 @@ def _columns(equation) -> float:
     """A product's columns as a waited one's latency counts them (`cost.Chain.columns`): its `n` columns, each
     a step of 128 bytes of its depth (a 16-bit operand 64 deep)."""
     _, n, k = _shape(equation)
-    return n * k * jnp.dtype(_left_dtype(equation)).itemsize / 128
+    return n * stored_bytes((k,), _left_dtype(equation)) / 128
 
 
 def _shape(equation) -> tuple[int, int, int]:
@@ -1035,9 +1060,7 @@ class _Counting:
                                       equation.primitive, generation.lowering_capability())
             if reduced is not None:
                 return reduced
-        return operation_work(equation.primitive, [variable.aval for variable in equation.invars],
-                              [variable.aval for variable in equation.outvars], equation.params,
-                              generation.gpu_target(), forms=self.shared.forms)
+        return self.shared.price(equation)
 
     def moved(self, equation, values: list, live: collections.Counter) -> list | None:
         """A read or write of a ref in device memory (`emitted`'s `device`) counted as the bytes it moves,
@@ -1073,9 +1096,7 @@ class _Counting:
         if (primitive in programs.SCALAR_FOLDED and values and (operands := programs.admitted(
                 values, [atom.aval.dtype for atom in equation.invars])) is not None):
             if primitive is lax.convert_element_type_p:
-                self.add(operation_work(primitive, [atom.aval for atom in equation.invars],
-                                        [atom.aval for atom in equation.outvars], params,
-                                        generation.gpu_target(), forms=self.shared.forms))
+                self.add(self.shared.price(equation))
             return _folded(equation, operands)
         if (placed := _placed(primitive, values)) is not None:
             return [placed]
@@ -1105,9 +1126,7 @@ class _Counting:
             numbering = self.shared.numbering
             number = numbering.operation(equation, given)
             if primitive in _ARITHMETIC and number not in numbering.constants:
-                self.hoist(operation_work(primitive, [variable.aval for variable in equation.invars],
-                                          [variable.aval for variable in equation.outvars], params,
-                                          generation.gpu_target(), forms=self.shared.forms), number)
+                self.hoist(self.shared.price(equation), number)
             return unknown
         if primitive in _ARITHMETIC:
             self.add(self.computed(equation))
@@ -1569,9 +1588,9 @@ class _Counting:
         visit one, so its equations' sites (`hoist`) are one across them. The equation is held beside it, so
         its identity names it for the count's length."""
         expansions = self.shared.expansions
-        if id(equation) not in expansions:
-            expansions[id(equation)] = (equation, _expanded(equation))
-        return expansions[id(equation)][1]
+        if equation not in expansions:
+            expansions[equation] = _expanded(equation)
+        return expansions[equation]
 
     def owned(self, jaxpr: jax_core.Jaxpr, allocated: int) -> tuple[list, dict]:
         """A body's inputs it holds itself (`run`'s): the refs its scope allocates (its last `allocated`
@@ -2047,8 +2066,14 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated | None, counting: Callable | N
         if equation.primitive not in programs.NATIVE_KERNELS:
             return None
         if stated is not None:
-            launched = _LAUNCHED[_body(equation)] = _counted_once(equation, stated)
-            equation = equation.replace(params={**equation.params, "cost_estimate": _estimate(launched.work)})
+            # Pallas shares the traced body across grids, warp counts and walks. Attach the
+            # count to this call's own Jaxpr, sharing its equations, never to the template.
+            template = _body(equation)
+            body = template.with_consts(template.consts)
+            launched = _LAUNCHED[body] = _counted_once(equation, stated)
+            owned = {"jaxprs": (body,)} if equation.primitive is mpmd.mpmd_map_p else {"jaxpr": body}
+            equation = equation.replace(params={**equation.params, **owned,
+                                                "cost_estimate": _estimate(launched.work)})
         if counting is not None:
             counting(launched_of(equation))
         return equation
@@ -2077,11 +2102,10 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
         found = counting.result()
         return _launched(kernel, stated, forms, buffers) if found is None else found
     settled: Launched | None = None
-    token = _COUNTING_HERE.set(True)
     try:
-        return (settled := _kept(kernel, stated, key, forms, buffers))
+        with _records.scoped(_COUNTING_HERE, value=True):
+            return (settled := _kept(kernel, stated, key, forms, buffers))
     finally:
-        _COUNTING_HERE.reset(token)
         with _COUNTING:
             del _IN_FLIGHT[key]
             if settled is not None:
@@ -2299,7 +2323,8 @@ def _estimate(work: Work) -> pl.CostEstimate:
     FLOPs), its exponentials and the bytes it states, each the nearest whole count (a share's work at a
     fraction of its steps no binary fraction states, `Stated.issued`, sits a hair under its whole:
     truncated, a unit short)."""
-    return pl.CostEstimate(flops=round(work.flops + work.tf32_flops + work.fp8_flops),
+    return pl.CostEstimate(flops=round(work.flops + work.tf32_flops + work.fp8_flops
+                                       + work.nvfp4_flops + work.nvfp4_k96_flops),
                            transcendentals=round(work.exponentials), bytes_accessed=round(work.device_bytes))
 
 
@@ -2367,11 +2392,8 @@ def live_points(kernel) -> tuple[tuple[liveness.Point, ...], ...]:
     at no steps with them asked for (`_Counting.rose`); a body run more than once (a loop's counted trips,
     each warp of a warp-specialized body, each arm of a branch) its points each time. A role's most words
     of any point are its `Launched.live`."""
-    token = _LIVE_POINTS.set(True)
-    try:
+    with _records.scoped(_LIVE_POINTS, value=True):
         return tuple(role.points for role in emitted_of(kernel, Stated(steps=0)).roles)
-    finally:
-        _LIVE_POINTS.reset(token)
 
 
 def launched_of(kernel) -> Launched:
@@ -2425,9 +2447,8 @@ def held_of(kernel, target: targets.GpuTarget) -> int | None:
     threads = (mesh.num_threads or 1) * resources.THREADS
     floor = resident_of(kernel)
     with generation.as_target(target):
-        held = resources.facts()
-        registers = held.registers // (resources.thread_share(threads, floor) * threads)
-        return max(floor, min(registers, held.resident_blocks, held.resident_threads // threads))
+        registers = resources.thread_share(threads, floor)
+    return max(floor, resources.thread_programs(target, threads, registers))
 
 
 def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
@@ -2435,16 +2456,9 @@ def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
     program: within its resident blocks and threads, and its register file at the registers its count
     finds a thread holding at once (`Launched.live`, in the allocator's steps), a floor on its compile's:
     Triton's compile chooses its registers, which no parameter states."""
-    threads = warps * inline_work.WARP
     launched = _LAUNCHED.get(_body(kernel))
     live = max(launched.live, default=0) if launched is not None else 0
-    with generation.as_target(target):
-        held = resources.facts()
-        fitting = min(held.resident_blocks, held.resident_threads // threads)
-        if not live:
-            return max(1, fitting)
-        registers = -(-live // held.register_step) * held.register_step
-        return max(1, min(fitting, held.registers // (registers * threads)))
+    return max(1, resources.thread_programs(target, warps * target.multiprocessor.warp_threads, live))
 
 
 def resident_at(kernel, planned: int, target: targets.GpuTarget) -> int:
