@@ -192,7 +192,7 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     the projection it is made from shrinks."""
     from dew.nn.protocols import RUNG_SCOPE
     from dew.training.live_buffers import Fused
-    from dew.training.memory import Held, LiveProfile
+    from dew.training.memory import Held, LiveProfile, MemoryMiss
     from dew.training.planning import Rung, priced
 
     model = lm().objective.model
@@ -219,6 +219,12 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     # scale it, whole where they do not.
     assert priced(keeping, start, profile(scaled=True), 0, None, ratio=2) == 2500 - 1700
     assert priced(keeping, start, profile(scaled=False), 0, None, ratio=2) == 2500 - 1900
+    # A later fixed peak limits the relief the forecast can claim, even at a finer split.
+    projection, backward = profile(scaled=True).held
+    later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
+    measured = LiveProfile((projection, backward, later))
+    miss = MemoryMiss(1, 1000, 450, 1, measured)
+    assert miss.room_at(2) == miss.room_at(4) == -50
 
 
 def one_device(trainer):
@@ -717,17 +723,19 @@ def test_a_resumed_kept_save_list_restores_itself_and_climbs_from_its_base():
         assert decoder_recompute.restored(decoder, unknown).remat is None, unknown
 
 
-def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(monkeypatch):
-    """With room for the step at two microbatches and not at one, the plan
-    reads the batch in microbatches under no recomputation, and the run
-    trains as the whole batch does: the update pools the same rows, `step`
-    counts steps and `microstep` microbatches."""
-    whole, halves = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=2))
+def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(monkeypatch, caplog):
+    """Log each admission as it happens and train the same update at the reduced memory limit."""
+    free(monkeypatch, LIMIT)
+    baseline = lm(split=1)
+    unsplit = trained(baseline)
+    whole = LIMIT - baseline.plan["probes"][0]["headroom"]
+    halves = needs(monkeypatch, lm(split=2))
     assert halves < whole, (halves, whole)
-    unsplit = trained(lm(split=1))
     free(monkeypatch, (whole + halves) // 2)
     trainer = lm()
-    state = trained(trainer)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="dew.training.planning"):
+        state = trained(trainer)
     split = trainer.plan["split"]
     assert split > 1 and trainer.objective.model.remat is None
     # Whatever it compiled whole did not fit, and the split it trains at did.
@@ -738,6 +746,16 @@ def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(
     for planned_leaf, whole_leaf in zip(jax.tree.leaves(state.variables), jax.tree.leaves(unsplit.variables),
                                         strict=True):
         np.testing.assert_allclose(np.asarray(planned_leaf), np.asarray(whole_leaf), rtol=1e-4, atol=1e-5)
+    records = [record for record in caplog.records if record.msg is SEARCHED]
+    said = [record.args for record in records]
+    assert [(split, verdict.kind) for _, split, _, _, verdict in said] == [
+        (probe["split"], "fits" if probe["fits"] else "short") for probe in probes]
+    # A miss is a warning, so a run logging at its default level says why each compile it paid was refused.
+    assert [record.levelno for record in records] == [
+        logging.INFO if probe["fits"] else logging.WARNING for probe in probes]
+    for *_, verdict in said:
+        if verdict.kind == "short":
+            assert verdict.headroom < 0 and verdict.temp is not None and verdict.admitted is not None
 
 
 def test_a_split_whose_arguments_alone_miss_is_compiled_at_no_rung_again(monkeypatch):
@@ -811,29 +829,6 @@ def test_a_search_before_placing_rules_out_nothing_by_room_its_devices_hold_now(
         assert not refused.alone, refused.alone
         probes = [probe.record() for probe in refused.probes]
     assert len({json.dumps(probe["remat"], default=str) for probe in probes}) > 1, probes
-
-
-def test_each_candidate_the_search_refuses_is_logged_with_why_as_it_is_refused(monkeypatch, caplog):
-    """The search logs each compile's verdict as it reaches it (`SEARCHED`, `Probe`): the whole batch that
-    misses is short, with its headroom, XLA's temporaries and the terms its fit check admitted by, as a
-    warning; the split that fits says so, as information; one line a compile, in the order of the probes the
-    plan keeps (a search stopped before its end said nothing of the rungs it had refused, 2026-12-03)."""
-    whole, halves = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=2))
-    free(monkeypatch, (whole + halves) // 2)
-    trainer = lm()
-    with caplog.at_level(logging.INFO, logger="dew.training.planning"):
-        trained(trainer, steps=0)
-    records = [record for record in caplog.records if record.msg is SEARCHED]
-    said = [record.args for record in records]
-    probes = trainer.plan["probes"]
-    assert [(split, verdict.kind) for _, split, _, _, verdict in said] == [
-        (probe["split"], "fits" if probe["fits"] else "short") for probe in probes]
-    # A miss is a warning, so a run logging at its default level says why each compile it paid was refused.
-    assert [record.levelno for record in records] == [
-        logging.INFO if probe["fits"] else logging.WARNING for probe in probes]
-    for *_, verdict in said:
-        if verdict.kind == "short":
-            assert verdict.headroom < 0 and verdict.temp is not None and verdict.admitted is not None
 
 
 def a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_them():

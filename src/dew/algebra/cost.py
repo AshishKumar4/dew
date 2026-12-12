@@ -15,8 +15,9 @@ from typing import Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import DagCostModel, EGraph
+from egglog import BaseExpr, DagCostModel, EGraph, String, Vec
 
+from dew.algebra import _bind
 from dew.algebra.extract import Level
 from dew.algebra.rules import BOUND_AS, CONTRACTED, dtype as dtype_fact, param_dtype, shape
 from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, integers, key, text
@@ -45,7 +46,7 @@ def shape_of(graph: EGraph, term, held: dict | None = None) -> tuple[int, ...] |
     named = key(term)
     if held is not None and named in held:
         return held[named]
-    known = graph.lookup_function_value(shape(term))
+    known = graph.lookup_function_value(_bind.call(shape, term, of=Vec))
     found = None if known is None else integers(known)
     if held is not None:
         held[named] = found
@@ -57,7 +58,7 @@ def _dtype_fact(graph: EGraph, fact, target, tag: str, held: dict | None) -> np.
     named = (tag, key(target))
     if held is not None and named in held:
         return held[named]
-    known = graph.lookup_function_value(fact(target))
+    known = graph.lookup_function_value(_bind.call(fact, target, of=String))
     found = None if known is None else jnp.dtype(text(known))
     if held is not None:
         held[named] = found
@@ -80,7 +81,7 @@ def fact_holds(graph: EGraph, fact, operand, tag: str, held: dict) -> bool:
     """Whether table-backed `fact(operand)` holds in `graph`, cached in `held` under `tag`."""
     named = (tag, key(operand))
     if named not in held:
-        held[named] = graph.lookup_function_value(fact(operand)) is not None
+        held[named] = graph.lookup_function_value(_bind.call(fact, operand, of=BaseExpr)) is not None
     return held[named]
 
 

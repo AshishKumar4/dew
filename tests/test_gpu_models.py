@@ -53,9 +53,14 @@ MODEL_PARTS = {
              rollout.a_push_whose_replica_refuses_its_join_aborts_its_group_rather_than_waiting,
              at_run="a real NCCL group on the GPU, which a prepare's compile-only device opens none of, and "
                     "no check-1 site (row 11788)"),
-        Cell("the paged decode kernel decodes on par with the gathered attention, a softcapped model too",
+        Cell("a softcapped model decodes a paged cache on par with its compact cache",
              when(bf16_dot_runs(), BF16_PRODUCTS,
-                  kv_cache.the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention))],
+                  kv_cache.a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache))],
+    **{f"paged decode width {width} softcap {cap}": lambda flags, width=width, cap=cap: [
+        Cell(f"paged decode width {width} softcap {cap}",
+             when(bf16_dot_runs(), BF16_PRODUCTS, functools.partial(
+                 kv_cache.the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention, width, cap)))]
+       for width in (64, 256) for cap in (None, 0.5)},
 }
 """The model flow's parts (`in_parts`), each its own task, given the process's deterministic-ops flags: a
 prepare's compile of the flow whole set a train's wall (row 15254)."""
@@ -63,13 +68,7 @@ prepare's compile of the flow whole set a train's wall (row 15254)."""
 
 @in_parts(MODEL_PARTS)
 def test_the_models_run_their_gpu_kernels(part, without_deterministic_ops):
-    """The model cells above whose properties hold under the suite's XLA flags (`gpu_flow.run_cells`), each
-    one's failure kept and all raised together, Dew's own kernels taking their default schedules
-    (`without_deterministic_ops`): XLA parsed the process's flags at its first compile, so taking the flag
-    out of the environment moves Dew's trace-time choice of a fused kernel's schedule, the joint head's flash
-    among them, and none of XLA's own (row 5491). The packed decisions, the NCCL push and the paged decode,
-    a part each (`MODEL_PARTS`); the host-precision cells are their own test, each its own task (row 12439:
-    together, a prepare's compiles took 687 s of a train's 667 s bound)."""
+    """Prepare each paged head width and cap separately, retaining windowed and full reads."""
     run_cells(MODEL_PARTS[part](without_deterministic_ops))
 
 

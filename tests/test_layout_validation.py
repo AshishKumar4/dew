@@ -133,15 +133,18 @@ def test_a_fit_whose_whole_state_overflows_its_devices_is_refused_before_it_init
     its steps keep (the accumulator its window pools beside the parameters, optimizer state and EMA):
     on devices that hold the state alone but not the whole, it is refused before the objective's
     initializer runs, not after the base is placed."""
+    from dew.training.ahead import stand_in_gpus
+
     mesh, layout, accumulation = CASES["fsdp_tensor_accumulating"]
     whole = max(fine_tune(mesh(), layout, accumulation).validate(step_batch()).device_bytes.values())
     model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
     run = Trainer(Watched(model, SEQ_LEN, ema_decay=0.999), optax.adam(1e-3), key=jax.random.key(0),
-                  mesh=holding(mesh(), whole - 1), advanced=TrainerAdvanced(layout=layout),
+                  mesh=mesh(), advanced=TrainerAdvanced(layout=layout),
                   accumulation=accumulation,
                   split=1)
     INITIALIZED.clear()
-    with pytest.raises(LayoutRefused):
+    # The callback observing execution needs a live backend, even when fit only lowers the initializer.
+    with stand_in_gpus(jax.devices(), memory_limited_to(whole - 1)), pytest.raises(LayoutRefused):
         run.fit(Loader(train=lambda partition: repeated_token_batch(VOCAB, BATCH, SEQ_LEN + 1), val=None,
                        records=None, batch=BATCH), steps=2 * accumulation)
     jax.effects_barrier()

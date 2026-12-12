@@ -230,7 +230,7 @@ DRAWS = dict(np.load(FIXTURES / "flow" / "draws.npz"))
     ("sd3", Flow(shift=3.0)),
     ("flux", Flow(shift=1.0, density="uniform")),
 ], ids=["sd3", "flux"])
-def test_a_flow_preset_reproduces_a_diffusers_scripts_default_draw_and_weighting(family, preset, pipelines):
+def test_a_flow_preset_reproduces_a_diffusers_scripts_default_draw_and_weighting(family, preset, tmp_path):
     """tools/flow_draw_reference.py runs Diffusers 0.34.0's SD3 and Flux
     DreamBooth scripts' own draw-to-weighting statements, at their own
     defaults and over the published scheduler files, on this preset's
@@ -243,16 +243,24 @@ def test_a_flow_preset_reproduces_a_diffusers_scripts_default_draw_and_weighting
     from diffusers import FlowMatchEulerDiscreteScheduler
 
     schedule = preset().schedule
-    # Drawn on the CPU the fixture's draws were made on: a GPU's normal draws and exponentials differ
-    # from a CPU's in their last bits, and the script's table index is a function of the draw's bits.
+    count = DRAWS[f"{family}/times"].size
     with jax.default_device(jax.devices("cpu")[0]):
-        times = np.asarray(schedule.sample_t(jax.random.key(int(DRAWS["key"])),
-                                             DRAWS[f"{family}/times"].size))
-    np.testing.assert_array_equal(times, DRAWS[f"{family}/times"])
+        key = jax.random.key(int(DRAWS["key"]))
+        times = np.asarray(schedule.sample_t(key, count))
+        if family == "sd3":
+            # The script draws a standard normal and applies its logit-normal density. CPU targets
+            # can round exp differently; compare the same coordinates on this target, bit for bit.
+            defaults = json.loads(DRAWS[f"{family}/arguments"].tobytes())
+            normal = jax.random.normal(key, (count,), dtype=jnp.float32)
+            logits = defaults["logit_mean"] + defaults["logit_std"] * normal
+            expected = np.asarray(1 / (1 + jnp.exp(-logits)))
+        else:
+            expected = DRAWS[f"{family}/times"]
+    np.testing.assert_array_equal(times, expected)
     indices = np.floor((np.float32(1) - times) * np.float32(1000)).astype(np.int64)
     np.testing.assert_array_equal(indices, DRAWS[f"{family}/indices"])
-    config = json.loads((pipelines / family / "pipeline" / "scheduler" / "scheduler_config.json").read_text())
-    table = FlowMatchEulerDiscreteScheduler.from_config(config).sigmas.numpy()
+    extract_fixture(FIXTURES / f"{family}_source.tar.xz", tmp_path, "pipeline/scheduler")
+    table = FlowMatchEulerDiscreteScheduler.from_pretrained(tmp_path / "pipeline/scheduler").sigmas.numpy()
     np.testing.assert_array_equal(table[indices], DRAWS[f"{family}/sigmas"])
 
     wide = times.astype(np.float64)

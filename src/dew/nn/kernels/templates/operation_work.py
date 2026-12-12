@@ -146,8 +146,9 @@ to slow paths or call a division's, which a static count misstates: one exponent
 
 
 ELEMENTWISE = (OPERATIONS | SPECIAL_FUNCTIONS
-               | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p})
-"""All elementwise prices, including changes to a value's format with or without a change of dtype."""
+               | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p, lax.erfc_p})
+"""Elementwise work, including exact GELU's erfc. Its unmeasured form counts as unpriced
+per output element so a hook cannot claim a saving from it."""
 
 
 FREE = frozenset({
@@ -160,6 +161,7 @@ FREE = frozenset({
     gpu.store_p, state.swap_p, gpu.async_load_tmem_p, gpu.async_store_tmem_p, state.get_p,
     pallas.program_id_p, tpu.dma_wait_p, gpu.wait_gmem_to_smem_p, pjit.reshard_p, lax.gather_p,
     lax.dynamic_slice_p, lax.dynamic_update_slice_p, lax.concatenate_p, lax.pad_p, lax.rev_p, lax.split_p,
+    lax.copy_p,
     lax.stack_p, lax.tile_p, lax.unstack_p, gpu.commit_group_p, ad_util.stop_gradient_p, jax_core.pvary_p,
     jax_core.reduced_vary_cast_p, pallas.get_global_p, gpu.async_prefetch_p})
 """What moves no data between memories and computes nothing a unit's rate prices: synchronization, layouts,

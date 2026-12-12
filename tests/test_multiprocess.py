@@ -416,77 +416,40 @@ def zoned(mode, out, *, process_id: int, **flags):
     return spawn(mode, out, process_id=process_id, environment=environment, **flags)
 
 
-@pytest.fixture(scope="module")
-def two_processes(tmp_path_factory):
-    """The topology two real processes on one 4x2 mesh report, each its clock in its own zone."""
-    return run_pool("topology", tmp_path_factory.mktemp("topology"), 2, fsdp_size=2, start=zoned)
-
-
-# --------------------------------------------------------------------------
-# The mesh across processes
-# --------------------------------------------------------------------------
-
-@pytest.mark.distributed
-def test_the_mesh_covers_every_process_in_the_pool(two_processes):
-    """A mesh that stopped at the local devices would train two models: MeshSpec.build takes jax.devices(),
-    every device of every process in a pool, which no simulated single-process run tells apart. Each process
-    names the run by process 0's clock (`run_timestamp`), in step though one names its own cache
-    (`persist_compilations`, row 15372), and checks a grid laid across the pool whole and one it holds alone
-    with none entering (`solvers.common.holds`)."""
-    refused = "sigma=0 target has no finite update: the grid ends at sigma 0"
-    first, second = two_processes
-    assert first["own_clock"] != second["own_clock"]
-    assert first["run_timestamp"] == second["run_timestamp"]
-    # Their caches named apart, neither reads one, nor votes on a read the other never asks (16011's review).
-    assert [report["cached"] for report in two_processes] == [False, False], two_processes
-    for index, report in enumerate(two_processes):
-        assert report["process_index"] == index
-        assert report["process_count"] == 2
-        assert report["device_count"] == MESH_DEVICES
-        assert report["local_device_count"] == MESH_DEVICES // 2
+def assert_topology(reports):
+    """Every rank sees all devices and agrees on admission despite its local clock and cache."""
+    processes = len(reports)
+    for index, report in enumerate(reports):
+        assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
+        assert report["fits"] == [True, False, True] and report["refusals"] == 1
+        assert report["process_index"] == index and report["process_count"] == processes
+        assert report["device_count"] == report["mesh_devices"] == MESH_DEVICES
+        assert report["local_device_count"] == MESH_DEVICES // processes
         assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,
                                         "tensor": 1, "sequence": 1, "stage": 1}
-        assert report["mesh_devices"] == MESH_DEVICES
-        assert report["mesh_process_indices"] == [0, 1]
-        assert report["grid_refusals"] == {"alone": refused if index == 0 else None, "laid": refused}
+        assert report["mesh_process_indices"] == list(range(processes))
 
 
 @pytest.mark.distributed
 def test_four_processes_build_the_same_mesh_as_two(tmp_path):
-    """Two devices per process, four processes, one mesh over all eight."""
-    reports = run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned)
-    for index, report in enumerate(reports):
-        assert not report["cached"] and report["run_timestamp"] == reports[0]["run_timestamp"]
-        assert report["fits"] == [True, False, True] and report["refusals"] == 1
-        assert report["process_index"] == index
-        assert report["local_device_count"] == MESH_DEVICES // 4
-        assert report["mesh_shape"] == {"diloco": 1, "data": MESH_DEVICES // 2, "expert": 1, "fsdp": 2,
-                                        "tensor": 1, "sequence": 1, "stage": 1}
-        assert report["mesh_process_indices"] == [0, 1, 2, 3]
+    assert_topology(run_pool("topology", tmp_path, 4, fsdp_size=2, start=zoned))
 
 
 @pytest.mark.distributed
-def test_the_global_batch_is_the_union_of_the_process_slices(two_processes):
-    """Each process hands shard_batch its own rows and gets the whole batch.
-
-    The rows a process can address have to be the ones it contributed, and the
-    two sets have to cover the global batch exactly once. A process that
-    assembled the wrong slice would train on duplicated data and never say so.
-    """
-    slices = [report["local_rows"] for report in two_processes]
-    for report in two_processes:
+def test_the_mesh_covers_every_process_in_the_pool(tmp_path):
+    """Check both rank agreement and the addressable portion of the global batch."""
+    reports = run_pool("topology", tmp_path, 2, fsdp_size=2, start=zoned)
+    assert_topology(reports)
+    assert reports[0]["own_clock"] != reports[1]["own_clock"]
+    refused = "sigma=0 target has no finite update: the grid ends at sigma 0"
+    rows = worker.BATCH // 2
+    for index, report in enumerate(reports):
+        assert report["grid_refusals"] == {"alone": refused if index == 0 else None, "laid": refused}
         assert report["batch_shape"] == [worker.BATCH, worker.RES, worker.RES, 3]
         assert report["addressable_shards"] == MESH_DEVICES // 2
-        # Its placement owns its buffer, no view of the reader's.
         assert not report["aliases_reader"] and report["preserved_rows"] == report["local_rows"]
-    assert not set(slices[0]) & set(slices[1]), "both processes hold the same rows"
-    assert sorted(slices[0] + slices[1]) == list(range(worker.BATCH))
-    assert slices[0] == list(range(worker.BATCH // 2)), "process 0 did not get its own rows"
+        assert report["local_rows"] == list(range(index * rows, (index + 1) * rows))
 
-
-# --------------------------------------------------------------------------
-# The data pipeline across processes
-# --------------------------------------------------------------------------
 
 @pytest.mark.distributed
 def test_processes_read_disjoint_shards_that_cover_the_corpus(tmp_path):
@@ -854,30 +817,13 @@ def test_a_pools_observer_holds_every_processs_parameters_whole_at_each_observed
 
 @pytest.mark.distributed
 def test_a_pool_resumes_every_process_at_its_own_position(tmp_path, pool_checkpoint):
-    """A checkpoint hands each process back the position that process wrote.
-
-    The steps-mode checkpoint tests above never call fit, so they save no
-    position and this could not show up there: a checkpoint holding one
-    position, which orbax writes from process 0, hands process 0's shard to
-    process 1, and grain refuses a sampler whose shard_index is not its own.
-    Process 1 died at load and process 0 followed in its next collective.
-    With one row per process the resumed pool has to land where a pool
-    nobody stopped lands, at the same final position with the same
-    parameters.
-    """
-    shared = {"fsdp_size": 2, "steps": 2 * POOL_STEPS, "records": RECORDS}
-    resumed, whole = run_pools(
-        ("fit", tmp_path / "resumed", 2, {"name": "pool", "run_dir": pool_checkpoint["checkpoints"].parent,
-                                          **shared}),
-        ("fit", tmp_path / "whole", 2, {"name": "whole", "run_dir": tmp_path / "whole-run", **shared}))
+    """Each process resumes at its own Grain position and reaches the uninterrupted parameters."""
+    flags = {"name": "pool", "fsdp_size": 2, "steps": 2 * POOL_STEPS, "records": RECORDS}
+    resumed = compare_resumed_pool(tmp_path, pool_checkpoint["checkpoints"].parent, 2, flags,
+                                   check=assert_identical_parameters)
     for index, report in enumerate(resumed):
-        assert report["restored_step"] == POOL_STEPS
         assert report["restored_dataset_state"] == pool_checkpoint["reports"][index]["dataset_state"]
         assert shard_of(report["restored_dataset_state"]) == index
-        assert report["step"] == 2 * POOL_STEPS
-        assert report["dataset_state"] == whole[index]["dataset_state"]
-        assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
-                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
 
 
 @pytest.fixture(scope="module")
@@ -926,6 +872,7 @@ def compare_resumed_pool(tmp_path, saved, processes, flags, *, global_cursor=Fal
         assert report["dataset_state"] == whole[index]["dataset_state"]
         check(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
               dumped_params(tmp_path / "whole" / f"process{index}.json"))
+    return resumed
 
 
 @pytest.mark.distributed
@@ -940,18 +887,9 @@ def test_a_pool_that_mounts_its_records_at_different_paths_resumes_where_it_stop
     written.write_text("".join(json.dumps({"id": index}) + "\n" for index in range(RECORDS)))
     shutil.copy2(written, mounts / "process1" / "records.jsonl")
 
-    def flags(run_dir: Path, steps: int) -> dict:
-        return {"name": "mounted", "mounts": str(mounts), "fsdp_size": 1, "records": RECORDS,
-                "run_dir": run_dir, "steps": steps}
-
-    run_pool("fit", tmp_path / "saved", 2, **flags(tmp_path / "run", POOL_STEPS))
-    resumed, _ = run_pools(("fit", tmp_path / "resumed", 2, flags(tmp_path / "run", 2 * POOL_STEPS)),
-                           ("fit", tmp_path / "whole", 2, flags(tmp_path / "whole-run", 2 * POOL_STEPS)))
-    for index, report in enumerate(resumed):
-        assert report["restored_step"] == POOL_STEPS
-        assert report["step"] == 2 * POOL_STEPS
-        assert_same_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
-                               dumped_params(tmp_path / "whole" / f"process{index}.json"))
+    flags = {"name": "mounted", "mounts": str(mounts), "fsdp_size": 1, "records": RECORDS}
+    run_pool("fit", tmp_path / "saved", 2, run_dir=tmp_path / "run", steps=POOL_STEPS, **flags)
+    compare_resumed_pool(tmp_path, tmp_path / "run", 2, {**flags, "steps": 2 * POOL_STEPS})
 
 
 def served(request) -> None:

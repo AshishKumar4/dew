@@ -74,7 +74,7 @@ def stated_operation(equation) -> Callable | None:
 class Ordered(Protected):
     """A protected span whose value is its operands as they are and whose derivative orders their cotangents
     alone (`dew.nn.derivatives.formed_together`): a reader of a program follows a value through it as
-    through a call of the identity (`dew.nn.derivatives.forms_together`). Compared and hashed by its own key,
+    through a call of the identity (`dew.nn.derivatives.formed_outputs`). Compared and hashed by its own key,
     apart from every protected span compared by `Protected.key` (and from `dew.algebra.forms.WalkLaw`, which
     compares by its own fields, its class among them), so no trace of one stands for the other."""
 
