@@ -1112,10 +1112,13 @@ class OuterProgram:
                     try:
                         answer = pending.result()
                     except _Resettled:
-                        executable = context.run(self.resolved, *args, **kwargs)[0]
+                        answer = None
+                    if joined is not None:
+                        executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
+                    elif answer is not None:
+                        executable = answer.executable
                     else:
-                        executable = (answer.executable if joined is None else
-                                      context.run(self._joined, shapes, answer, joined, args, kwargs))
+                        executable = context.run(self.resolved, *args, **kwargs)[0]
                     return CompiledCall(executable, (dynamic, named), values)
 
                 requested.append(resolved)
@@ -1123,13 +1126,18 @@ class OuterProgram:
         key, dynamic, named = self.key_of(args, kwargs)
         return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
 
-    def _joined(self, shapes: _Shapes, answer: _Kept, joined: _Trace, args: tuple, kwargs: dict):
+    def _joined(self, shapes: _Shapes, answer: _Kept | None, joined: _Trace, args: tuple, kwargs: dict):
         """A foreign owner may have staged several variants in one slot. Use the one matching the
         joining trace, or compile that trace itself. A fresh trace could read different facts."""
-        _, _, reads = joined
+        from dew.nn.kernels.templates import report
+
+        _, refused, reads = joined
+        if refused != report.refusal_snapshot() and not _facts.still(_facts.of(report.refusals_of, reads)):
+            return self.resolved(*args, **kwargs)[0]
         for kept in (answer, *self._kept.get(shapes, ())):
-            if kept.reads.keys() == reads.keys() and all(kept.reads[key][1] == value
-                                                        for key, (_, value) in reads.items()):
+            if kept is None or kept.reads.keys() != reads.keys():
+                continue
+            if all(kept.reads[key][1] == value for key, (_, value) in reads.items()):
                 return kept.executable
         return self._compiled_digested(args, kwargs, joined)[0]
 
