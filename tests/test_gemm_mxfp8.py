@@ -9,7 +9,7 @@ from reference_error import assert_as_exact, with_gradients
 
 import dew
 from dew.nn.kernels import formats, gemm, generation, projections, selection
-from dew.nn.numerics import MXFP8, NVFP4, projection_role
+from dew.nn.numerics import DTYPE_PRESETS, MXFP8, NVFP4, LowPrecision, Numerics, projection_role
 
 
 def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
@@ -30,16 +30,20 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
                 # product over the tokens, at a cell no receipt timed.
                 assert taken == [(expected, None)] * 2 + [("xla", None)], (preset, rows, taken)
         # A gated MLP's chain at a measured cell, whose up epilogue no receipt names: its three products on
-        # their measured routes and its hidden activation quantized by the measured launch, as apart.
+        # their measured routes, as apart; MXFP8's hidden activation quantized by the measured launch.
         shapes = ((24576, 2560), (2560, 9216), (2560, 9216), (9216, 2560))
-        with generation.run_precision(MXFP8), generation.routes() as routes:
-            jax.eval_shape(lambda x, gate, up, down: projections.recipe_chain(
-                x, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=x.dtype, gate=gate),
-                *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
-        assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
-        # Each of its five quantizations (the rows, three matrices and the hidden activation) the launch's.
-        quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
-        assert len(quantized) >= 5 and set(quantized) == {"pallas"}, routes
+        delayed = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                           low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
+        for preset, choice, scales in ((MXFP8, generation.Choice.MXFP8, None),
+                                       (delayed, generation.Choice.NVFP4_BLOCK, (jnp.float32(1.0),) * 2)):
+            with generation.run_precision(preset), generation.routes() as routes:
+                jax.eval_shape(lambda x, gate, up, down, scales=scales: projections.recipe_chain(
+                    x, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=x.dtype, gate=gate,
+                    tensor_scales=scales), *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+            assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 3, (choice, routes)
+            # MXFP8's five quantizations (the rows, three matrices and the hidden activation) the launch's.
+            quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
+            assert scales or (len(quantized) >= 5 and set(quantized) == {"pallas"}), routes
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])

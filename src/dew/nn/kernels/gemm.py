@@ -42,7 +42,7 @@ import functools
 import types
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -1476,21 +1476,39 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     return summed.astype(out_dtype)
 
 
-def mxfp8_finishes(lhs: MxFp8, matrices: MxFp8, *, epilogue: Hook, out_dtypes: tuple,
-                   out_forms: tuple | None = None, dense: bool = False) -> bool:
-    """Whether `mxfp8_finished` of these arguments runs its epilogue in the template: the call names it
-    (`generation.chosen(mxfp8='mosaic')`), or a receipt names the epilogue's cell at the run's generation
-    (`MXFP8.declared`). Elsewhere XLA's product and the epilogue after it run, a route no receipt timed, which
-    a caller with the product's measured route apart takes instead (`projections._mx_chain_value`)."""
+class _Finishing(NamedTuple):
+    """A block-scaled call's epilogue as its launch takes it (`_block_scaled`'s `epilogue`, `sides` and
+    `side_axes`): `mxfp8_finished`'s hook as it is, `nvfp4_block_finished`'s scaling its sums first."""
+
+    epilogue: Callable
+    sides: tuple
+    side_axes: tuple
+
+
+def _mx_finishing(epilogue: Hook) -> _Finishing:
+    """`mxfp8_finished`'s epilogue: its finish and side tiles (`sides.finished`) as the hook states them."""
+    finish, tiles = hook_sides.finished(epilogue)
+    return _Finishing(finish, tiles, (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles))
+
+
+def finishes(op: selection.Op, lhs, matrices, *, epilogue: Hook, out_dtypes: tuple,
+             out_forms: tuple | None = None, dense: bool = False, epilogue_scalars: tuple = ()) -> bool:
+    """Whether a block-scaled call's epilogue runs in the template (`mxfp8_finished`'s where `op` is `MXFP8`,
+    `nvfp4_block_finished`'s where `NVFP4_BLOCK_OP`, of these arguments): the call names it
+    (`generation.chosen(<choice>='mosaic')`), or a receipt names the epilogue's cell at the run's generation
+    (`op.declared`). Elsewhere XLA's product and the epilogue after it run, a route no receipt timed, which a
+    caller with the product's measured route apart takes instead (`projections._mx_chain_value`,
+    `_nvfp4_chain_value`)."""
     from .templates.gemm import quantized
 
-    if generation.kernel_named(MXFP8.choice) == 'mosaic':
+    if generation.kernel_named(op.choice) == 'mosaic':
         return True
-    finish, tiles = hook_sides.finished(epilogue)
+    finishing = (_mx_finishing(epilogue) if op is MXFP8
+                 else _nvfp4_finishing(lhs, matrices, epilogue, epilogue_scalars))
     dtypes = tuple(jnp.dtype(dtype) for dtype in out_dtypes)
-    cell = _epilogue_cell(MXFP8, lhs, matrices, dense=dense, epilogue=finish, sides=tiles, dtypes=dtypes,
-                          out_forms=quantized.forms_of(out_forms, dtypes) or None)
-    return cell is not None and (generation.device_generation(), cell) in MXFP8.declared
+    cell = _epilogue_cell(op, lhs, matrices, dense=dense, epilogue=finishing.epilogue, sides=finishing.sides,
+                          dtypes=dtypes, out_forms=quantized.forms_of(out_forms, dtypes) or None)
+    return cell is not None and (generation.device_generation(), cell) in op.declared
 
 
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
@@ -1500,10 +1518,10 @@ def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epil
     `out_forms` states, as `blockwise_fp8_finished`'s: the template's epilogue on Blackwell's block-scaled
     tensor cores, XLA's the same function of its sums (a next product's rows quantized from them,
     `quantized.QuantizedRows`), its side tiles (`sides.finished`) taken after the sums. `dense` and
-    `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s."""
-    finish, tiles = hook_sides.finished(epilogue)
-    return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finish, sides=tiles,
-                         side_axes=(hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles),
+    `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s. Whether the template takes it: `finishes`."""
+    finishing = _mx_finishing(epilogue)
+    return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finishing.epilogue,
+                         sides=finishing.sides, side_axes=finishing.side_axes,
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
                          dense=dense, decoded=decoded)
 
@@ -1677,6 +1695,20 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     register a thread where a thread holds a row, tcgen05's, where a vector over the columns held a chunk's
     64 and spilled). `dense`: its one group covers every row, which a
     transposed form's stores need (`quantized.forms_refusal`)."""
+    finishing = _nvfp4_finishing(lhs, matrices, epilogue, epilogue_scalars)
+    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu,
+                         epilogue=finishing.epilogue, decoded=jnp.bfloat16, sides=finishing.sides,
+                         side_axes=finishing.side_axes,
+                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
+                         dense=dense)
+
+
+def _nvfp4_finishing(lhs: NvFp4Block, matrices: NvFp4Block, epilogue: Hook, epilogue_scalars: tuple
+                     ) -> _Finishing:
+    """`nvfp4_block_finished`'s epilogue: its sums scaled by both operands' tensor scales before `epilogue`
+    reads them, each scale a row vector side after the hook's side tiles (its scalars' after them)."""
+    from .templates.gemm.quantized import QuantizedRows
+
     finish, tiles = hook_sides.finished(epilogue)
     vectors = tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scalar), lhs.codes.shape[:1])
                     for scalar in (lhs.scale, matrices.scale, *epilogue_scalars))
@@ -1686,17 +1718,12 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
                                           for vector in sides[len(tiles):]]
         return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
 
-    from .templates.gemm.quantized import QuantizedRows
     # A codec's own rows read out as it states them; any other finish scaled entrywise, column-local where
     # it is (a tcgen05 hook's chunks, `ColumnLocal`).
     emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles)) if isinstance(finish, QuantizedRows)
             else ColumnLocal(scaled) if column_local(finish) else scaled)
-    side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
-    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
-                         decoded=jnp.bfloat16,
-                         sides=(*tiles, *vectors), side_axes=side_axes,
-                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
-                         dense=dense)
+    return _Finishing(emit, (*tiles, *vectors),
+                      (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors))
 
 
 _CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
