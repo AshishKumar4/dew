@@ -158,23 +158,21 @@ def held_lm_trainer(container=dict, advanced=None, **settings):
                    **settings), objective, weights
 
 
-def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
-    """A FrozenDict of variables, Flax's own container, trains, saves and
-    resumes as the same tree of dicts does, to the same numbers, and a
-    supplied state holding one fits: the trainer holds every tree as dicts."""
-    from flax.core import FrozenDict
-
+def trained_lm(container, directory, steps):
+    trainer, _, _ = held_lm_trainer(container, checkpoints=Checkpoints(str(directory)))
     batch = {"text": jnp.tile(jnp.arange(1, 6, dtype=jnp.int32)[None], (jax.device_count(), 1))}
+    state = trainer.place()[0]
+    step = trainer.compile(state, batch)
+    for _ in range(steps):
+        state, *_ = step(state, batch)
+    trainer.checkpoints.save(int(state.step), state)
+    trainer.checkpoints.wait()
+    return state
 
-    def trained(container, directory, steps):
-        trainer, _, _ = held_lm_trainer(container, checkpoints=Checkpoints(str(directory)))
-        state, _, _ = trainer.place()
-        step = trainer.compile(state, batch)
-        for _ in range(steps):
-            state, *_ = step(state, batch)
-        trainer.checkpoints.save(int(state.step), state)
-        trainer.checkpoints.wait()
-        return trainer, state
+
+def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
+    """Frozen and plain variables have the same placement and resumed training trajectory."""
+    batch = {"text": jnp.tile(jnp.arange(1, 6, dtype=jnp.int32)[None], (jax.device_count(), 1))}
 
     # A resumed source supplies only the shapes of its stored weights during validation.
     def source(weights):
@@ -183,10 +181,10 @@ def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
     shaped, _, _ = held_lm_trainer(lambda weights: jax.eval_shape(source, weights))
     concrete, _, _ = held_lm_trainer(source)
     assert shaped.validate(batch).device_bytes == concrete.validate(batch).device_bytes
-    _, frozen = trained(FrozenDict, tmp_path / "frozen", 2)
+    frozen = trained_lm(frozen_dict, tmp_path / "frozen", 2)
     assert type(frozen.variables) is dict and type(frozen.variables["params"]) is dict
-    _, resumed = trained(FrozenDict, tmp_path / "frozen", 2)
-    _, plain = trained(dict, tmp_path / "plain", 4)
+    resumed = trained_lm(frozen_dict, tmp_path / "frozen", 2)
+    plain = trained_lm(dict, tmp_path / "plain", 4)
     assert int(resumed.step) == 4
     for got, want in zip(jax.tree.leaves((resumed.variables, resumed.opt_state)),
                          jax.tree.leaves((plain.variables, plain.opt_state)), strict=True):
@@ -194,25 +192,14 @@ def test_native_frozen_variables_train_save_and_resume_as_plain_ones(tmp_path):
     regression = make_trainer(objective=Regression())
     supplied = regression.initial_state()
     assert int(regression.fit(dataset(), steps=1, state=supplied.replace(
-        variables=FrozenDict(supplied.variables))).step) == 1
+        variables=frozen_dict(supplied.variables))).step) == 1
 
 
 def test_a_runs_checkpoint_opens_with_orbax_alone(tmp_path):
-    """A step is Orbax PyTree items, its model and the rest of its state: Orbax's own manager reads the
-    state's fields by name, the PRNG key as its key data, which the implementation the step records
-    (`custom["keys"]`) wraps back into the run's key, and an EMA leaf the metadata lists as byte
-    planes decodes to the run's average bit for bit, as the checkpoint guide says."""
+    """Restore both items with plain Orbax and decode the typed key and EMA bit for bit."""
     import orbax.checkpoint as ocp
 
-    trainer, _, _ = held_lm_trainer(checkpoints=Checkpoints(str(tmp_path)))
-    state, _, _ = trainer.place()
-    batch = {"text": jnp.tile(jnp.arange(1, 6, dtype=jnp.int32)[None], (jax.device_count(), 1))}
-    step = trainer.compile(state, batch)
-    for _ in range(2):
-        state, *_ = step(state, batch)
-    trainer.checkpoints.save(int(state.step), state)
-    trainer.checkpoints.wait()
-
+    state = trained_lm(dict, tmp_path, 2)
     items = ("model", "resume")
     manager = ocp.CheckpointManager(str(tmp_path), item_handlers={
         name: ocp.PyTreeCheckpointHandler() for name in items})

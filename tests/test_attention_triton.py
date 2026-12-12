@@ -131,6 +131,8 @@ def _score_program(names: tuple):
 def score_hooks(names: tuple, queries: int, keys: int, value_width: int = 32, *, rows: int = ROWS,
                 heads: int = 4):
     def draw(seed: int):
+        if not names:
+            return (), None
         streams = jax.random.split(jax.random.fold_in(jax.random.key(77), seed), 6)
         params = []
         if "alibi" in names:
@@ -630,30 +632,27 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     fwd = attention_triton.TritonForward(score_kinds=score_kinds)
     bwd = attention_triton.TritonBackward(score_kinds=score_kinds)
     forward, backward = (tokamax.BoundArguments(op, arrays) for op in (fwd, bwd))
-    legal = [tile for tile in STAGED_TILES if fwd.takes(forward, tile, target)
-             and (not step or bwd.takes(backward, joint(tile), target))]
-    configs = legal or [attention_triton.Tiles(32, 32, 8, 2)]
+    def takes(tile):
+        return fwd.takes(forward, tile, target) and (not step or bwd.takes(backward, joint(tile), target))
+
+    configs = [tile for tile in STAGED_TILES if takes(tile)]
+    if not configs:
+        wide = attention_triton.Tiles(32, 32, 8, 2)
+        assert takes(wide), (generation_name, dtype, width, hooks, step)
+        configs.append(wide)
     spans = template.spans(512, 512, 1, causal=True)
     params, initial = jax.eval_shape(lambda: draw(0))
 
-    def hooked(p, init):
-        return template.Hooks(score=Hook(score_mod, tuple(map(Side, p, kinds))), initial=init)
-
     def call(q, k, v, p, init, dout=None):
-        h = hooked(p, init)
+        h = template.Hooks(score=Hook(score_mod, tuple(map(Side, p, kinds))), initial=init)
+        train = _pinned_step(spans, h, pins=False, natural=natural)
         outputs = []
         with report.certifying(None):
             for cfg in configs:
                 with tuning.pinned({attention_triton.TritonForward: cfg,
                                     attention_triton.TritonBackward: joint(cfg)}):
-                    if dout is None:
-                        outputs.append(attention_triton.forward(q, k, v, spans, h, natural=natural))
-                    else:
-                        out, *kept = attention_triton.forward(q, k, v, spans, h, residuals=True,
-                                                              natural=natural)
-                        g = attention_triton.backward(q, k, v, spans, h, dout, residuals=tuple(kept),
-                                                      natural=natural)
-                        outputs.append((out, g.query, g.key, g.value))
+                    outputs.append(attention_triton.forward(q, k, v, spans, h, natural=natural)
+                                   if dout is None else train(q, k, v, dout))
         return tuple(outputs)
 
     operands = (shape, shape, shape, params, initial, *((shape,) if step else ()))
@@ -667,17 +666,28 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     assert "error" not in record and "shared" not in record, record
     staged: dict[tuple[str, object], tuple[int, attention_triton.Staging]] = {}
     for binary in record["binaries"]:
-        if binary["launch"] is None or binary["shared"] is None:
-            continue
-        kernel, launch = binary["kernel"], report.traced(binary["launch"])
+        kernel = binary["kernel"]
+        assert binary["launch"] is not None and binary["shared"] is not None, binary
+        launch = report.traced(binary["launch"])
+        assert launch is not None, binary
         if kernel.startswith("attention_forward"):
             op = attention_triton.TritonForward(score_kinds=score_kinds, scaled=kernel.endswith("_scaled"))
             staging = op.staging(tokamax.BoundArguments(op, arrays), launch.config, target)
         else:
-            counted = (attention_triton._dq_staging if kernel == "attention_dq"
-                       else attention_triton._dkv_staging)
+            counted = {"attention_dq": attention_triton._dq_staging,
+                       "attention_dkv": attention_triton._dkv_staging}[kernel]
             staging = counted(backward, launch.config, target, score_kinds)
         staged[(kernel, launch.config)] = (binary["shared"], staging)
+    walks = ("attention_forward",) if natural else ("attention_forward", "attention_forward_natural")
+    required = {(kernel, cfg) for cfg in configs for kernel in walks}
+    if step:
+        required.update((k, joint(cfg)) for cfg in configs for k in ("attention_dq", "attention_dkv"))
+    if algebra.headroom(dtype):
+        # A scaled launch can retile if the pin does not fit its additional registers.
+        scaled = {cfg for kernel, cfg in staged if kernel == "attention_forward_scaled"}
+        assert scaled, staged
+        required.update((kernel + "_scaled", cfg) for cfg in scaled for kernel in walks)
+    assert required <= staged.keys(), required - staged.keys()
     return staged
 
 
@@ -689,17 +699,16 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
 def test_a_triton_launchs_shared_memory_is_what_triton_allocates(names):
     """Triton staging model matches or upper-bounds Triton's actual compiled shared-memory bytes."""
     earlier: dict = {}
+    mismatches = []
     for name in names:
         gen, dtype, width, hooks, folded = STAGED_CALLS[name]
         for step in ((False, True) if folded else (True,)):
             staged = _staged_launches(gen, dtype, width, hooks, step=step, natural=not folded,
                                       earlier=earlier)
-            assert staged
             for (kernel, cfg), (launched, staging) in staged.items():
-                if staging.whole:
-                    assert staging.bytes >= launched, (name, kernel, cfg, staging, launched)
-                else:
-                    assert staging.bytes == launched, (name, kernel, cfg, staging, launched)
+                if staging.bytes < launched or (not staging.whole and staging.bytes != launched):
+                    mismatches.append((name, step, kernel, cfg, staging, launched))
+    assert not mismatches, "\n".join(map(str, mismatches))
 
 
 def _pinned_step(spans, hooks=None, score=None, *, natural: bool = False, pins: bool = True):

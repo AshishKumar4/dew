@@ -667,6 +667,10 @@ NUMERICS = _context(None)
 (`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
 run's numerics, its outputs' dtype and its ops' forms, traces again under another's."""
 
+TARGETED_DIVISION = _context(default_value=False)
+"""Only a trace compiled through `compiling.targeted` can rely on the CUDA divider rounding to nearest.
+Separate its nested jits from those reached by a plain JAX call."""
+
 PROJECTION_ROLE = _context(None)
 """The role of the projections a trace is in (`dew.nn.numerics.projection_role`), None outside any, keyed on
 as `NUMERICS` is: the run's low-precision recipe reads it as a projection traces (`recipe_role`), so a

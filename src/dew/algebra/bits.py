@@ -22,6 +22,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew import _cache
+from dew.nn.division import divided_exactly
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, e2m1_quotient, fp8_codes, largest_peak
 from dew.nn.float_bits import narrowed_float32, quiet_nan, raised_exactly, raw_fields, widened_exactly
 from dew.nn.kernels.templates.cost import Work
@@ -1043,7 +1045,13 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     quotient = _quotient_at(blocks.dtype)
     tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), quotient) if tensor is None
               else nvfp4_given_scale(tensor))
-    over = quotient(blocks, tensor)
+    if _cache.TARGETED_DIVISION.value and blocks.dtype == jnp.float32:
+        # Only the per-element quotient has a dynamic divisor. Keep the scalar
+        # scale calculation exact even if XLA rewrites division by a constant.
+        over = jax.lax.platform_dependent(blocks, jax.lax.optimization_barrier(tensor),
+                                          cuda=divided_exactly, default=quotient)
+    else:
+        over = quotient(blocks, tensor)
     # Keep subnormal maxima on flushing backends. A finite value yielding NaN does
     # not set a block peak (zero over zero beside a nonzero value, for example).
     word = jnp.uint32

@@ -37,6 +37,16 @@ PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAM
                              DISPATCHED_MICROBATCHES))
 
 
+def step_header(path: epath.Path):
+    """Read a step without opening its array stores. A missing step differs from a damaged one."""
+    if not (path / "_CHECKPOINT_METADATA").exists():
+        return None
+    try:
+        return ocp.metadata.get_step_metadata(path)
+    except ValueError as error:
+        raise ValueError(f"{path}'s step metadata does not read") from error
+
+
 @dataclasses.dataclass(frozen=True)
 class Selected:
     """The step and tier a resume chose, including a fresh start when neither tier has a step."""
@@ -71,12 +81,7 @@ class Selected:
                 raise ValueError(f"local checkpoint {step} is no longer available in {checkpoints.directory}")
 
         def metadata(step: int = step) -> Selected:
-            # Read only the header. Array metadata is opened once when placing the state.
-            path = (epath.Path(checkpoints.local_path) / str(step) if local == step
-                    else epath.Path(checkpoints.path(step)))
-            if not (path / "_CHECKPOINT_METADATA").exists():
-                raise ValueError(f"checkpoint {step} in {checkpoints.directory} is no longer available")
-            header = ocp.metadata.get_step_metadata(path)
+            header = checkpoints._header(step, local=local == step)
             custom = header.custom_metadata or {}
             identity = custom.get("save")
             stamp = header.commit_timestamp_nsecs if identity is None else None

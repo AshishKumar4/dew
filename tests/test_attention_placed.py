@@ -310,7 +310,9 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
 def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(without_deterministic_ops):
     """Fused shared-keys `tcgen05.chunks` backward at width 256 with sigmoid gate `output_mod`, GQA shared
     KV rows, and packed document resets crossing tile and consumer boundaries holds Check 1."""
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from test_attention_mosaic import _drawn, gated_step
+
+    from dew.nn.kernels.templates.hooks import Side
     from dew.nn.mixers.attention import gated as gate_fn
 
     del without_deterministic_ops
@@ -320,12 +322,7 @@ def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(
                                           shared_keys=True)
     target = generation.gpu_target("sm103")
 
-    def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 5)
-        shapes = ((1, 192, 4, 256), (1, 192, 2, 256), (1, 192, 2, 256),
-                  (1, 192, 4, 256), (1, 192, 4, 256))
-        return tuple(jax.random.normal(stream, shape, jnp.float32).astype(jnp.bfloat16)
-                     for stream, shape in zip(streams, shapes, strict=True))
+    draw = _drawn((1, 192, 4, 2), jnp.bfloat16, width=256, gate=True)
 
     def apply_gate(out, gate):
         return template.output_hooked_rows(
@@ -346,16 +343,7 @@ def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(
                 residuals=template.OutputResiduals(raw, peak, total), accurate=False, interpret=True)
             return gated, grads.query, grads.key, grads.value, dgate
 
-    def reference(query, key, value, gate, dout):
-        def fn(q, k, v, g):
-            hooks = template.Hooks(output=Hook(lambda o, s: gate_fn(o, s, "sigmoid"),
-                                               (Side(g, template.Kind.OUTPUT),)))
-            return template.reference(q, k, v, spans, hooks)
-
-        out, pull = jax.vjp(fn, query, key, value, gate)
-        return out, *pull(dout)
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+    assert_as_exact(jax.jit(ours), jax.jit(gated_step(template.reference, spans)), draw,
                     "tcgen05.chunks shared-keys d256 gated packed GQA backward", seeds=SEEDS)
 
 

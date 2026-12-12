@@ -299,3 +299,6 @@ def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
         promoted = _dense_case("sm90", forward, matrix, rows, stored=jnp.float32, precision=highest)
         assert (_route(plain), _route(promoted)) == ("xla", "mosaic"), matrix
         assert promoted.kind.promoted and promoted.cell not in grouped_matmul.DECLARED, promoted.cell
+    # A B300's fp32 product of one group XLA's, of eight the template's (`grouped_matmul.FP32_ALONE`).
+    assert [_route(_dense_case("sm103", forward, (2560, 9216), 12288, jnp.float32, stored=jnp.float32,
+                               groups=groups)) for groups in (1, 8)] == ["xla", "mosaic"]

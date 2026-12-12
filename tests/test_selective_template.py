@@ -1011,10 +1011,12 @@ def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_
     assert backward['spilled'] == 0, backward
 
 
-MAMBA_STEP_TEMPORARIES = 18
+MAMBA_STEP_TEMPORARIES = 19
 """Mamba-2.8B's mixer training step's planned temporaries on an A100 at eight rows of 2048 tokens
 (`test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100`), in bf16 `[B, S, D]` tensors: its step
-formed in fp32 before the scan planned past it (row 15339)."""
+formed in fp32 before the scan planned 20.25 of them, three past its formed in the walks' 17.25 (row
+15339). XLA's planner in JAX 0.12.2.post17 holds 18.01 for that same program, its instructions alike: a
+tensor of the planner's own drift beside it, the fp32 step's three past it."""
 
 
 @COMPILES_ON_CPU

@@ -1151,25 +1151,18 @@ class _Bound:
         self._bind(kernels)
         return kernels
 
-    def _bind(self, kernels: Mapping[str, tuple[str | None, assembled.Binary]]) -> None:
-        _read_printed(self.fresh, {name: module for name, (module, _) in kernels.items()
-                                   if module is not None})
+    def _bind(self, kernels: Mapping[str, tuple[str | None, assembled.Binary]]) -> dict[str, str]:
+        modules = {name: module for name, (module, binary) in kernels.items()
+                   if module is not None and binary.kind == "mosaic_gpu" and binary.blocked is None}
+        _read_printed(self.fresh, modules)
         self.fresh = []
-
-
+        return modules
 
 
 @dataclasses.dataclass(eq=False)
 class _Rebuilt(_Bound):
-    """Kernels as JAX's CUDA `build` assembles them for `generation`: a run's judge (`report.judging`, its
-    certifications apart from every other run's by its identity, and `mosaic_kernels`, its program's), each
-    Mosaic GPU kernel of the PTX printed of its module that build's binary (`_assembly`), its launch's own
-    facts (its name, launch, caller and shared bytes) its compile's: its verdict (`assembled.Binary.refused`),
-    its SASS, register raises and decreases that build's. A kernel of no PTX printed here (its module
-    compiled before the gate's) is left as compiled and named (`unjudged`): its case runs again in a process
-    of its own (`_undumped`); one whose PTX that build's ptxas rejects is named with its report's tail
-    (`rejected`), a failure of the case, never a retry; a Triton kernel, no PTX of which Mosaic printed, is
-    that build's assembly of none and is named (`unqualified`)."""
+    """Judge each Mosaic module with this build's assembler. A shared-memory refusal has no
+    binary to rebuild. Distinguish missing PTX, rejected assembly and unqualified Triton entries."""
 
     build: str
     generation: str
@@ -1179,13 +1172,14 @@ class _Rebuilt(_Bound):
 
     def __call__(self, kernels: dict[str, tuple[str | None, assembled.Binary]]
                  ) -> dict[str, tuple[str | None, assembled.Binary]]:
-        self._bind(kernels)
-        binaries = _assemblies((module for module, binary in kernels.values() if binary.kind == "mosaic_gpu"),
-                               self.generation, self.build)
+        modules = self._bind(kernels)
+        binaries = _assemblies(modules.values(), self.generation, self.build)
         return {name: (module, self._assembled(binaries.get(module) if module else None, binary))
                 for name, (module, binary) in kernels.items()}
 
     def _assembled(self, made: "Assembly | None", binary: assembled.Binary) -> assembled.Binary:
+        if binary.blocked is not None:
+            return binary
         name = binary.entry
         if binary.kind != "mosaic_gpu":
             # A Triton kernel: no print of its PTX is read, its compiling build's verdict alone.

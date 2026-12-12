@@ -28,7 +28,7 @@ from dew._records import JSON, listed, record, text
 from dew.batch import FROZEN
 from dew.distributed.batches import placed_abstract, prefetched_bytes
 from dew.distributed.host import companion_mesh
-from dew.distributed.placement import Layout, placed_bytes
+from dew.distributed.placement import Layout, device_bytes
 from dew.mesh import LayoutRefused
 from dew.nn.kernels.generation import gpu_target
 from dew.nn.protocols import ComputesIn, computes_in
@@ -177,8 +177,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
             steps.append(execution.compiled_whole(arguments[0], batch, arguments[1]))
     (compiled, (primal, frozen, rest, _, here)), *sampled_steps = steps
     devices = local_devices(mesh)
-    built = max(placed_bytes((primal, frozen, rest, here), device=device, memory="device")
-                for device in devices)
+    built = max(device_bytes((primal, frozen, rest, here), devices, memory="device").values())
     prefetched = prefetched_bytes(whole_batch, jax.tree.map(lambda leaf: leaf.sharding, whole_batch),
                                   trainer._shape.prefetch)
     # A process whose compile XLA refused for memory (None) takes part in the agreement as one that does
@@ -192,7 +191,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     if not fits or compiled is None:
         return False, headroom, None
     # The parameters the step trains, the vjp's primal, moved there and back each attempt.
-    parameters = max(placed_bytes(primal, device=device) for device in devices)
+    parameters = max(device_bytes(primal, devices).values())
     # Read once an attempt, beside them, and differentiated by nothing: the averaged weights the step reads
     # (an EMA reference, `Step.ema`), and the banks of every frozen tree the host keeps, its frozen
     # parameters' (a LoRA base, the run's frozen collection) and its frozen roots' (`frozen_trees`: a
@@ -201,8 +200,9 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     # The run's own frozen collection is among the primal's frozen leaves (`frozen`), the snapshot's
     # parameters holding it; its nested roots' trees are the snapshot's other collections' (`rest`).
     banked = [frozen, *(tree for path, tree, _ in frozen_trees(rest, execution.sites) if path != (FROZEN,))]
-    averaged = max(placed_bytes(here.ema, device=device)
-                   + placed_bytes(banked, device=device, memory="pinned_host") for device in devices)
+    ema = device_bytes(here.ema, devices)
+    banks = device_bytes(banked, devices, memory="pinned_host")
+    averaged = max(ema[device] + banks[device] for device in devices)
     try:
         flops = step_flops(compiled)
         price = streamed_price(None if flops is None else split * flops, gpu_target(), dtype,
@@ -218,10 +218,11 @@ def host_updated(start: Start, companion: Mesh) -> int:
     the averaged weights, read and written, and the gradient's, read, `start` laid out streamed."""
     abstract = start.abstract
     weights, held = abstract.variables["params"], start.shardings.variables["params"]
-    return sum(placed_bytes((weights, abstract.opt_state, abstract.ema),
-                            (held, start.shardings.opt_state, start.shardings.ema), device=device)
-               + placed_bytes(weights, held, device=device)
-               for device in local_devices(companion))
+    devices = local_devices(companion)
+    params = device_bytes(weights, devices, held)
+    other = device_bytes((abstract.opt_state, abstract.ema), devices,
+                         (start.shardings.opt_state, start.shardings.ema))
+    return sum(2 * params[device] + other[device] for device in devices)
 
 
 def chosen(held: bool, fits: bool, device: StepPrice | None, stream: StepPrice | None) -> bool:

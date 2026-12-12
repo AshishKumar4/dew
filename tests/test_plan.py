@@ -74,12 +74,7 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
-    """A walk of a save-list place over its splits (`FitSearch.kept_walk`): its first compile is the place
-    as given; past its miss at one microbatch, the compile at two keeps beside the place's saves what that
-    miss reads room for at two (`MemoryMiss.room_at`, the step's rows halved), chosen before that compile,
-    which fits: two compiles, the last its keeps', none after the fit (row 15751: a walk settled with room
-    to spare and kept nothing); where that kept program misses, the bare place at that split; and a run's
-    own remat, which it compiles at alone, as it stands at every split, nothing kept beside it."""
+    """Choose residuals before compiling the finer split, retrying without them only on a miss."""
     from types import SimpleNamespace
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
@@ -147,12 +142,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
 
 
 def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_missed():
-    """A search (`FitSearch.admitted`) whose step fits at four microbatches alone, and there only keeping
-    beside a save-list place's saves what its miss at one reads room for (`kept_walk`), each compile's
-    verdict stated and every choice the search's own: its climb walks that place, missing whole, fitting at
-    four kept, its descent's probe at two (no room left there to keep) asking the bare place and missing;
-    the plan admitted is the four the walk found, at the kept place it fitted at, the objective left there
-    (row 15914: the walk left the bare place installed, and the plan was read there)."""
+    """A coarser miss must leave the chosen four-way split and its saved residual installed."""
     from dew.nn.residuals import Residual
     from dew.training import keeping
     from dew.training.memory import MemoryMiss
@@ -329,10 +319,8 @@ def free_until_placed(monkeypatch, room, limit=LIMIT):
 
 
 def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(monkeypatch):
-    """A search made off the loop for the step a compile plans next (a later phase's,
-    `dew.training.ahead.LaterPlans`) is handed to the compile (`StepCompiler.settle_with`): a compile whose
-    plan is refused releases it with no winner (its every program dropped), never leaving it held with the
-    run's executables and their admission (review of row 12131's P0: a boundary's refusal leaked it)."""
+    """A failed handoff releases its search, including a sampled program whose earlier fit no longer holds."""
+    from dew.training import Inspection
 
     trainer = lm()
     state, _, _ = trainer.place()
@@ -342,6 +330,30 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
     with pytest.raises(PlanRefused):
         trainer.compile(state, BATCH)
     assert released == [None], released
+
+    free(monkeypatch, LIMIT)
+    observed = TrainerAdvanced(inspection=Inspection(paths=("*",), histogram=True))
+    trainer = one_device(Trainer(lm().objective, optax.sgd(.01), key=0, remat="none", split=1,
+                                 advanced=observed))
+    state = trainer.place()[0]
+    trainer.compile(state, BATCH)
+    plan = trainer._compiled.planned
+    sampled = plan.sampled.executable
+    table = trainer._compiler._executables
+    sample_key = next(key for key in table if table[key] is sampled)
+    # The ordinary program can age out before the later inspection program.
+    table.pop(next(key for key in table if table[key] is plan.executable), None)
+    step, watched = (step_fits(program, trainer.device_mesh, plan.candidate.held)[1]
+                     for program in (plan.executable, sampled))
+    assert watched < step
+    free(monkeypatch, LIMIT - watched - 1)
+    try:
+        trainer.compile(state, BATCH)
+    except PlanRefused as refused:
+        assert not refused.probes[0].fits
+    else:
+        assert not trainer.plan["probes"][0]["fits"]
+    assert sample_key not in table
 
 
 def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplaced_search_refused(monkeypatch,
@@ -399,13 +411,7 @@ def needs(monkeypatch, trainer, run=None):
 
 
 def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it_refuses(monkeypatch):
-    """A fresh fit plans its step before placing its state (`Trainer._planned_unplaced`), its search
-    keeping the programs it compiled; where the devices, once the state is placed, hold no plan and the
-    placed search refuses, every program the provisional search kept is dropped with it, none outliving the
-    refused compile (review of row 12131's P0: the plan taken out of the compiler before the placed search
-    leaked its programs where that search raised). The run states its split and its remat, so the placed
-    search refuses past its head's rungs alone (row 14114: the whole ladder at every split, 48 compiles,
-    took 148 s)."""
+    """A failed placed search releases the preliminary executables and their lowerings."""
     from affine_run import Replaying
 
     from dew.data.dataset import Loader
@@ -1478,24 +1484,42 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     free(monkeypatch, (missing + fewest) // 2)
     cold_run, warm = lm(width=width), lm(width=width)
-    with Compiles("step") as compiles:
+    with Compiles("step") as compiles, Compiles("committing") as commits:
         trained(cold_run, steps=0)
     probes = cold_run.plan["probes"]
     assert cold_run.plan["split"] == between[1], probes
     assert any(probe["split"] == between[0] and not probe["fits"] for probe in probes), probes
     asked = [probe["split"] for probe in probes]
     assert len(set(asked)) == len(asked) <= ROWS and compiles.count <= len(asked), (compiles.count, probes)
-    # A warm process: the cold one's record, none of its executables, which no trainer holds past itself.
+    forecast = probes[0]["work"]["forecast"]
+    assert forecast["split"] == asked[1]
+    predicted = forecast["scaled"] - forecast["scaled"] // asked[1]
+    assert forecast["headroom"] == probes[0]["headroom"] + predicted * forecast["factor"]
+    assert forecast["fits"] == (forecast["headroom"] >= 0)
+    for role, observer in (("step", compiles), ("commit", commits)):
+        rows = [probe["work"]["backend"].get(role, {}) for probe in probes]
+        assert sum(row.get("built", 0) + row.get("hits", 0) for row in rows) == observer.count
+        assert sum(row.get("seconds", 0) for row in rows) == sum(observer.seconds)
+    for probe in probes:
+        roles = probe["work"]["backend"].values()
+        assert sum(row["hits"] for row in roles) == probe["work"]["cache_hits"]
+        assert sum(row["misses"] for row in roles) == probe["work"]["cache_misses"]
     with Compiles("step") as compiles:
         trained(warm, steps=0)
     assert compiles.count == 1 and warm.plan["split"] == between[1]
     if between == (1, 2):
+        from dew.telemetry.compiles import Costs
+
         free(monkeypatch, LIMIT)
         # Replan on the same placed batch without the disk record. Only this trainer knows the split.
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "empty"))
         cold_run._planned_afresh()
-        trained(cold_run, steps=0)
+        state = cold_run.place()[0]
+        with Costs() as reuse:
+            cold_run.compile(state, BATCH)
         assert cold_run.plan["probes"][0]["split"] == between[1]
+        assert not reuse.built and not reuse.hits, reuse.totals
+        assert not cold_run.plan["probes"][0]["work"]["backend"]
         with chosen(narrow_copies="off"):
             cold_run._planned_afresh()
             trained(cold_run, steps=1)

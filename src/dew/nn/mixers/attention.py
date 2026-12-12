@@ -47,7 +47,7 @@ from dew.nn.attention_terms import (
 )
 from dew.nn.blocks import normal_kernel
 from dew.nn.cross_attention import sow_context_logits, with_context_logits
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, intercepting, observed
 from dew.nn.dex import DEX_COLLECTION, DexStart, LayerDex, annealed, differential
 from dew.nn.documents import CrossDocuments
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
@@ -1243,8 +1243,6 @@ class CausalSelfAttention(nn.Module):
         A cached call keeps the indexer's raw keys and their rotary places at its keys' slots."""
         B, S = x.shape[:2]
         query, raw = self.indexer(x)
-        cos, sin = self._rotary_angles(rotary_positions, query)
-        query = rotate(query, cos, sin)
         # A token's rotary place, or under M-RoPE its place on each axis `[B, S, 3]`.
         rotary = jnp.asarray(rotary_positions, jnp.int32)
         rotary = jnp.broadcast_to(rotary, (B, S, *rotary.shape[2:]) if rotary.ndim == 3 else (B, S))
@@ -1263,6 +1261,18 @@ class CausalSelfAttention(nn.Module):
             kept(held[INDEX_PLACES], held[INDEX_PLACES].value.at[rows, slots].set(placed, mode='drop'),
                  INDEX_PLACES)
             keys, key_places = held[INDEX_KEYS].value, held[INDEX_PLACES].value
+        # Every complete block consumes a disjoint set of slots, and QSA always
+        # keeps the tail. A decode query sees the cache's extent, not its own.
+        assert self.qsa is not None
+        all_visible = keys.shape[1] // self.qsa.indexer_compress_ratio <= self.qsa.blocks
+        if all_visible and not (observed(self.indexer.k_layernorm) or intercepting(self.indexer)
+                                or intercepting(self.indexer.k_layernorm)):
+            if self.is_initializing():
+                self.indexer.pooled(keys[:, :1])
+            return masking
+
+        cos, sin = self._rotary_angles(rotary_positions, query)
+        query = rotate(query, cos, sin)
         groups = masking.groups
         visible = dense_visibility(masking.mask, masking.documents, masking.causal, masking.window,
                                    masking.valid, masking.runs, places, masking.key_places, S, keys.shape[1],
@@ -1275,8 +1285,9 @@ class CausalSelfAttention(nn.Module):
             cos, sin = self._rotary_angles(jnp.take_along_axis(key_places, at, axis=1), blocks)
             return rotate(blocks, cos, sin)
 
-        assert self.qsa is not None
         selected = qsa_selection(self.qsa, query, keys, visible, turn, self.indexer)
+        if all_visible:
+            return masking
         kernel = self._mask_kernel(masking.query, masking.key, decode)
         return masking._replace(mask=selected[:, None], causal=False, window=None, documents=None,
                                 max_segments=None, valid=None, runs=None, groups=_Groups(), cursor=None,
