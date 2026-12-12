@@ -16,7 +16,6 @@ from pathlib import Path
 import jax
 import pytest
 
-
 IMAGE_SIZE = 8
 
 
