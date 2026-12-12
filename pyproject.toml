@@ -22,8 +22,10 @@ dependencies = [
     # arrives through a bump the suite checks, as jax does below. Dew's build
     # of 0.12.10 (Dew's package index), whose nnx tells a pytree node by JAX's
     # public tree API where 0.12.10 read JAX's private registry, which JAX
-    # 0.12.2.post18 no longer holds.
-    "flax>=0.12.10.post1,<0.13",
+    # 0.12.2.post18 no longer holds; so do 0.12.11 and 0.12.12, which outrank
+    # the build, so <0.12.11 (an install at the newest took PyPI's 0.12.12,
+    # whose flax.nnx raises ImportError on Dew's JAX).
+    "flax>=0.12.10.post1,<0.12.11",
     # Dew's JAX build: 0.12.2 with the fixes no release has yet (constraints.txt
     # names them), which only Dew's package index serves, pypi.dewml.dev. A
     # release sorts below the build named here, so an install from PyPI alone
