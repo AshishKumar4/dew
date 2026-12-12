@@ -106,7 +106,7 @@ from dew.training.planning import (
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
 from dew.training.rungs import keep_rung, plan_flops, recorded_rung, search_policy
-from dew.training.transaction import Transaction, outcome_of
+from dew.training.transaction import outcome_of
 from dew.training.whole_step import whole_step_program
 
 if TYPE_CHECKING:
@@ -1735,10 +1735,8 @@ class StepCompiler[L, E]:
             # Its step's body, and where the run inspects, a sampled step's (`Trainer.inspection`): the
             # one whose commit summarizes what it inspects, its forward differentiating the watched
             # outputs' probes beside its parameters (`HostExecution`), as a device run's sampled step.
-            bodies = {sampled: Transaction(
-                self.objective, settings.optimizer, window, shapes, split=split, record=settings.record,
-                examples=stepping.shape.examples, skip=settings.skip_nonfinite,
-                inspection=settings.inspection if sampled else None).step(
+            bodies = {
+                sampled: stepping.transaction(shapes, split, sampled=sampled).step(
                     realize=execution.realize, host=True, frozen=frozen)
                 for sampled in ((False, True) if settings.inspection is not None else (False,))}
         # A state of shapes alone (a build host's, warming the shared cache: `dew.training.ahead

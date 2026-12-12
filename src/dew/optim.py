@@ -1392,21 +1392,11 @@ def _floor(rates: Rates) -> jax.typing.ArrayLike:
     return jnp.where(peak == 0, 0.0, end / jnp.where(peak == 0, 1, peak))
 
 
-@dataclasses.dataclass(frozen=True)
-class Cosine(Peaked):
-    """A linear warmup from `init_value` to `peak_value`, then a cosine decay to `end_value` at
-    step `decay_steps`, or at the run's end when that is None.
-
-    It is `optax.warmup_cosine_decay_schedule`.
-    `warmup_steps` must be smaller than the decay horizon in schedule steps.
-    """
+class _WarmDecay(Peaked):
+    """Schedules with an update or percentage warmup and a fixed or run-relative decay horizon."""
 
     warmup_steps: int | str
-    """Its warmup in its own steps, or a share of the run such as `5%` (`ScheduleBase._warmup`): stated,
-    as `optax.warmup_cosine_decay_schedule` takes it, which has no default either."""
-    end_value: float = dataclasses.field(default=0.0, metadata={'rate': True})
-    init_value: float = dataclasses.field(default=0.0, metadata={'rate': True})
-    decay_steps: int | None = None
+    decay_steps: int | None
 
     def warmup(self, steps: int | None) -> int:
         return self._warmup(self.warmup_steps, steps, self.decay_steps)
@@ -1420,6 +1410,23 @@ class Cosine(Peaked):
     def marks(self) -> dict[str, int]:
         warmup = self.warmup_steps
         return {"warmup": warmup * self.every} if isinstance(warmup, int) and warmup else {}
+
+
+@dataclasses.dataclass(frozen=True)
+class Cosine(_WarmDecay):
+    """A linear warmup from `init_value` to `peak_value`, then a cosine decay to `end_value` at
+    step `decay_steps`, or at the run's end when that is None.
+
+    It is `optax.warmup_cosine_decay_schedule`.
+    `warmup_steps` must be smaller than the decay horizon in schedule steps.
+    """
+
+    warmup_steps: int | str
+    """Its warmup in its own steps, or a share of the run such as `5%` (`ScheduleBase._warmup`): stated,
+    as `optax.warmup_cosine_decay_schedule` takes it, which has no default either."""
+    end_value: float = dataclasses.field(default=0.0, metadata={'rate': True})
+    init_value: float = dataclasses.field(default=0.0, metadata={'rate': True})
+    decay_steps: int | None = None
 
     def progressed(self, rates: Rates, progress: jax.Array, updates: jax.Array,
                    marks: Mapping[str, jax.Array]) -> jax.Array:
@@ -1548,7 +1555,7 @@ class Power(Peaked):
 
 
 @dataclasses.dataclass(frozen=True)
-class Linear(Peaked):
+class Linear(_WarmDecay):
     """lm-engine's linear schedule (`linear_schedule`), with a warmup, a constant rate and a linear decay.
 
     The rate warms up from zero to `peak_value`, stays constant until
@@ -1562,19 +1569,11 @@ class Linear(Peaked):
     decay_steps: int | None = None
     end_value: float = dataclasses.field(default=0.0, metadata={'rate': True})
 
-    def warmup(self, steps: int | None) -> int:
-        return self._warmup(self.warmup_steps, steps, self.decay_steps)
-
-    def run_relative(self) -> bool:
-        return self.decay_steps is None
-
-    def written_warmup(self) -> int | str | float | None:
-        return self.warmup_steps
-
     def marks(self) -> dict[str, int]:
-        warmup, start = self.warmup_steps, self.decay_start
-        return {**({"warmup": warmup * self.every} if isinstance(warmup, int) and warmup else {}),
-                **({"decay_start": start * self.every} if start is not None else {})}
+        marks = super().marks()
+        if self.decay_start is not None:
+            marks["decay_start"] = self.decay_start * self.every
+        return marks
 
     def progressed(self, rates: Rates, progress: jax.Array, updates: jax.Array,
                    marks: Mapping[str, jax.Array]) -> jax.Array:

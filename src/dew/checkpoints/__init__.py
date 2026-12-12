@@ -147,6 +147,7 @@ from dew.checkpoints._step_records import (
     counted_processes,
     gather_positions,
     read_position,
+    saved_under,
     step_header,
     step_record,
 )
@@ -1128,13 +1129,13 @@ class Checkpoints:
         process holds it.
 
         It is None when the step's objective declares no inference record."""
-        return json_value(self._custom_of(self.pinned(step)).get('artifact'), 'artifact')
+        return saved_under(self, self.pinned(step), "artifact")
 
     def training(self, step: int) -> JSON:
         """What the objective's loss computed at `step` (`Objective.training_record`), which a resume holds
         the run to (`dew.training.startup.computation_differs`); None for a step saved outside `fit` or before
         Dew recorded it."""
-        return json_value(self._custom_of(step).get('training'), 'training')
+        return saved_under(self, step, "training")
 
     def control(self, step: int) -> dict:
         """The run's control `step` resumes with: its save's, or that save's published with its late scores,
@@ -1870,7 +1871,7 @@ class Checkpoints:
 
     def _rung(self, step: int) -> JSON:
         """The rung the step trained on, or None for a state saved outside `fit`."""
-        return json_value(self._custom_of(step).get('rung'), 'rung')
+        return saved_under(self, step, "rung")
 
     def _boxed(self, step: int | str | None = None) -> dict[tuple[str, ...], LogicalAxes]:
         """The axes the model at `step` boxed on its own parameters, as `save`
