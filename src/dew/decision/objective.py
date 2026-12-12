@@ -640,19 +640,19 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         inputs = self._laid_out(batch)
         counted = loop_passes_given(batch)
         refinement = self.refinement if step.training else None
+        weights = variables
         if refinement is not None:
             refinement.check_count(batch)
-            variables = query_weights(self.model.backbone, variables, inputs.tokens.shape,
-                                      component="backbone")
+            weights = query_weights(self.model.backbone, variables, inputs.tokens.shape, component="backbone")
         passes, gates, ran, sown = self._pass_logits(
-            variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
+            weights, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
             progress=self.progress(step), loop_passes=counted,
             opened=step.sown(*((REFINEMENT,) if refinement is not None else ())))
         # Each earlier pass weighed where it ran, where the call gives its count.
         charged = [self._charge(logits, inputs, batch) for logits in passes]
         loss, aux = self._charged(charged, inputs, batch, gates, () if counted is None else ran)
         if refinement is not None:
-            loss, aux = self._refined(variables, inputs, sown, batch, step, loss, aux, charged)
+            loss, aux = self._refined(weights, inputs, sown, batch, step, loss, aux, charged)
         term = self.input_terms(variables, inputs, batch, step) if self.input_lm else None
         loss = self._with_input_term(loss, term)
         if term is not None:
@@ -662,11 +662,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
 
     def _refined(self, variables: Variables, inputs: DecisionInputs, sown: Variables, batch: Batch,
                  step: Step, loss: Ratio | Weighted, aux: Aux, charged) -> tuple[Ratio | Weighted, Aux]:
-        """`loss` with the refinement term joined to its label loss (`dew.objectives.refinement`), each row's
-        term weighed by its scored questions, and its own report beside the metrics: the rows'
-        question-weighted mean term. A window's rows are its documents, each by its id
-        (`DOCUMENTS_FIELD`, numbered as its pack numbers them, `numbered`), a window of one row its own.
-        Rows asking their questions over one shared state are refused: their reading continues one copy."""
+        """Charge each document's field query at its own scored-question mass."""
         term = self.refinement
         assert term is not None
         if inputs.documents is not None:
