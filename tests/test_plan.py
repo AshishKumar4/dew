@@ -350,7 +350,9 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
     plan = trainer._compiled.planned
     sampled = plan.sampled.executable
     table = trainer._compiler._executables
-    assert any(table[key] is sampled for key in table)
+    sample_key = next(key for key in table if table[key] is sampled)
+    # The ordinary program can age out before the later inspection program.
+    table.pop(next(key for key in table if table[key] is plan.executable), None)
     step, watched = (step_fits(program, trainer.device_mesh, plan.candidate.held)[1]
                      for program in (plan.executable, sampled))
     assert watched < step
@@ -361,7 +363,7 @@ def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(mo
         assert not refused.probes[0].fits
     else:
         assert not trainer.plan["probes"][0]["fits"]
-    assert all(table[key] is not sampled for key in table)
+    assert sample_key not in table
 
 
 def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplaced_search_refused(monkeypatch,
