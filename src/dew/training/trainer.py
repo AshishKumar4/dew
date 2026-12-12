@@ -1303,23 +1303,21 @@ class Trainer(Generic[Loss, Effects]):
     def _fit(self, dataset: Dataset | Loader | Handed, *, state: TrainState | None = None,
              resume: Resume = "auto", admitted: Resumed | None = None, **asked: Unpack[FitArguments]
              ) -> TrainState:
-        """`fit`, continuing where a configured run admitted its resume (`admitted`: the step it chose, its
-        numerics compared and its data's position read before it replaced its record, `RunConfig.train`,
-        row 13708), which its start then neither chooses nor reads again; as `resume` says where None."""
-        # The main thread's waits on the data's workers take a signal however it lands (`signal_wake`), from
-        # the plan's first read of the data on. A fatal signal's stacks go to the run's directory, where it
-        # keeps one, for the fit's whole length, its teardown's included (`faults.recording`).
+        """Continue at the step and cursor admitted by `RunConfig.train`, or admit them once here."""
+        startup = Startup()
         directory = None if self.checkpoints is None else self.checkpoints.directory
         ready_process()
         with (faults.recording(directory), signal_wake(),
               selecting(self.checkpoints if state is None else None) as scope):
+            # The compiled data binds the task widths used by checkpoint admission.
+            plan = self._fit_plan(dataset, startup=startup, **asked)
             if state is None and admitted is None:
-                admitted = Resumed(resumed_step(self, resume))
-                if admitted.step is not None:
-                    admit_checkpoint(self, admitted.step)
-                    admitted = Resumed(admitted.step, *cursor(self, admitted.step))
-            plan = self._fit_plan(dataset, **asked)
-            run = FitRun(plan.startup.began, plan.startup)
+                with startup.phase("resume", "reading the checkpoint", when=self.checkpoints is not None):
+                    admitted = Resumed(resumed_step(self, resume))
+                    if admitted.step is not None:
+                        admit_checkpoint(self, admitted.step)
+                        admitted = Resumed(admitted.step, *cursor(self, admitted.step))
+            run = FitRun(startup.began, startup)
             run.resumed = admitted
             # Each fit plans its step as the trainer's first did, at the split it was given, so a refit's
             # first step is keyed as that fit's was and reads the step it traced (row 6022); a state that
@@ -1366,6 +1364,7 @@ class Trainer(Generic[Loss, Effects]):
         self,
         dataset: Dataset | Loader | Handed,
         *,
+        startup: Startup | None = None,
         steps: int | None = None,
         epochs: int | None = None,
         tokens: int | None = None,
@@ -1387,11 +1386,8 @@ class Trainer(Generic[Loss, Effects]):
         device_prefetch: int = PREFETCH_DEPTH,
         cooldowns: Cooldowns | None = None,
     ) -> FitPlan:
-        """What `fit` over these arguments (`FitArguments`) runs, before it places anything: its data compiled
-        and read (`run_data`, `_reading`), its optimizer built for its updates (`_horizon`), and its
-        cadences, scores and policies (`FitPlan`). Its defaults are `fit`'s, stated here alone, which a run
-        compiled ahead plans its evaluations by too (`dew.training.ahead.fit_plan`)."""
-        startup = Startup()
+        """Prepare data, update schedule and score policies before placement. An ahead build starts here."""
+        startup = Startup() if startup is None else startup
         with startup.phase("target", "verifying the saved target", when=self._ahead_handed is not None):
             self._handed_ahead()
         loader, held, tokens, steps, examples, self.accumulation = run_data(
