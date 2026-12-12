@@ -261,11 +261,11 @@ def slurm_node_gpus() -> int | None:
 
 STACKS_SIGNAL = signal.SIGUSR2
 """The signal on which a rank `dew launch` started writes every thread's Python stack to its standard error
-(`dew.training.faults.answers_stacks`), as its launcher asks when the pool may be stuck
+(`dew._faults.answers_stacks`), as its launcher asks when the pool may be stuck
 (`dew._cli.launch.StackWatch`)."""
 
 ANSWERS = "dew: stacks on request, pid"
-"""What a rank of `dew launch` says once it answers for its stacks (`dew.training.faults.answers_stacks`), its
+"""What a rank of `dew launch` says once it answers for its stacks (`dew._faults.answers_stacks`), its
 pid and its reader's after it, which its launcher asks for them (`dew._cli.launch.StackWatch`)."""
 
 

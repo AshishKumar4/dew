@@ -310,8 +310,14 @@ class DepthAttention(nn.Module):
 
     @nn.nowrap
     def depth_parameter_flops(self, lengths, num_sources: int) -> float:
-        """The score and, for an adapted read, both projections in each row."""
-        return projection_flops(lengths, self.emb_features, num_sources + 2 * self.rows * self.adapter_rank)
+        """The score and, for an adapted read, both projections in each row (`read_columns`)."""
+        return projection_flops(lengths, self.emb_features, self.read_columns(num_sources))
+
+    @nn.nowrap
+    def read_columns(self, num_sources: int) -> int:
+        """The columns a token's read contracts its width with: a score a source and, adapted, each row's
+        two projections of `adapter_rank`."""
+        return num_sources + 2 * self.rows * self.adapter_rank
 
     def read_parameters(self) -> tuple[jax.Array, ...]:
         """Keep these small tables whole before contracting with row-sharded token weights.

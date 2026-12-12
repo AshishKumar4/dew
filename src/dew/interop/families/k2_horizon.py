@@ -19,7 +19,15 @@ from collections.abc import Mapping
 
 from dew import _records
 from dew.interop.config_records import native_fields
-from dew.interop.decoder_config import DecoderSpelling, decoder_layout, expect, inert, remote_code
+from dew.interop.decoder_config import (
+    DecoderSpelling,
+    decoder_layout,
+    expect,
+    inert,
+    remote_code,
+    sparse_step,
+    sparse_step_layers,
+)
 from dew.interop.decoder_parts import DECODER_ROUTES, DecoderFamily, DecoderFields, in_layer, refuse
 from dew.interop.layouts import ConfigLayout, ConfigPart, Table
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -53,9 +61,6 @@ def _route(hf_config: Mapping[str, object], used: set[str], record: DecoderField
     experts = _records.integer(hf_config.get('num_experts', 128), 'num_experts')
     if not experts:
         return record
-    layers = _records.integer(record['num_layers'], 'num_layers')
-    dense = set(_records.integers(hf_config.get('mlp_only_layers', []), 'mlp_only_layers'))
-    step = _records.integer(hf_config.get('decoder_sparse_step', 1), 'decoder_sparse_step')
     score = _records.text(hf_config.get('router_score_func', 'sigmoid'), 'router_score_func')
     if score not in ('sigmoid', 'softmax'):
         refuse(f'router_score_func {score!r}', 'the release scores its routers by a sigmoid or a softmax')
@@ -64,7 +69,7 @@ def _route(hf_config: Mapping[str, object], used: set[str], record: DecoderField
     width = _records.integer(hf_config['moe_intermediate_size'], 'moe_intermediate_size')
     record['mixture'] = native_fields(Mixture)(
         experts=experts, top_k=_records.integer(hf_config['num_experts_per_tok'], 'num_experts_per_tok'),
-        layers=tuple(index for index in range(layers) if index not in dense and (index + 1) % step == 0),
+        layers=sparse_step_layers(hf_config, used, record),
         score_function=score, norm_topk_prob=bool(hf_config.get('norm_topk_prob', False)), scaling=scaling,
         bias=bias, expert_features=width,
         shared_features=width * _records.integer(hf_config.get('num_shared_experts', 0),
@@ -84,13 +89,11 @@ def _routed(model: CausalTransformer) -> Mapping[str, object]:
     written: dict[str, object] = {'num_experts': 0, 'mova_num_experts': 0}
     if mixture is not None:
         width = mixture.expert_features or model.hidden_features
-        sparse = set(model.sparse_layers)
         written.update(
             num_experts=mixture.experts, num_experts_per_tok=mixture.top_k, moe_intermediate_size=width,
             num_shared_experts=mixture.shared_features // width, norm_topk_prob=mixture.norm_topk_prob,
             router_score_func=mixture.score_function, router_scaling_factor=mixture.scaling,
-            moe_gate_bias=mixture.bias, decoder_sparse_step=1,
-            mlp_only_layers=[index for index in range(model.num_layers) if index not in sparse])
+            moe_gate_bias=mixture.bias, **sparse_step(model))
     if values is not None:
         written.update(mova_num_experts=values.experts, mova_num_experts_per_tok=values.top_k)
     return written

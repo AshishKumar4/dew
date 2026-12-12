@@ -568,19 +568,6 @@ def assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path, 
         assert held == sorted(drawn), f"{fits}: the map tasks held {held}, not every arm"
 
 
-def assert_fits_on_the_layout(case, steps, layout, placed: bool, tmp_path):
-    """One arm's `fit` of a cell of `test_architecture_trains_on_every_layout_as_on_one_device` against its
-    drawn steps on the cell's own batch (`assert_fits_as_drawn`), as the cell checks it beside its draws:
-    the layout's where `placed`, else one device's."""
-    trainer, encoder, initial = case_setup(case, tmp_path)
-    width = residual_width(initial.variables, trainer.objective.parameter_axes) if case.is_lm else 0
-    mesh, devices = (LAYOUTS[layout], None) if placed else (MeshSpec(), 1)
-    ours = drawn_steps(case, tmp_path, mesh, devices, initial, steps)(next(batches(case, encoder)()),
-                                                                        np.arange(width))
-    assert_fits_as_drawn(case, tmp_path, mesh, devices, jax.tree.map(jnp.copy, initial), steps, ours,
-                         placed=placed)
-
-
 def assert_fits_as_drawn(case, tmp_path, mesh: MeshSpec, devices, state, steps: int, ours, *, placed: bool):
     """`fit`'s own `steps` steps of `case` on `mesh` from `state`, on the cell's own batch in its own order,
     leave the variables, momentum and EMA the drawn steps leave on it (`ours`), bit for bit: what check 1

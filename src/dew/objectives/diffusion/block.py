@@ -158,6 +158,12 @@ def _row_losses(losses: jax.Array, mask: jax.Array, batch: Batch) -> Ratio:
     return Objective.row_mean(total / jnp.maximum(mass, 1), batch)
 
 
+def _block_trainable(model: nn.Module) -> bool:
+    """Whether `model` denoises canvases against a clean prefix's cache (`BlockDenoiser`) with the layer
+    scalars a block fine-tune trains (`LayerScalars`), whatever its class: what a block fine-tune reads."""
+    return isinstance(model, BlockDenoiser) and isinstance(model, LayerScalars)
+
+
 class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
     """Fine-tunes DiffusionGemma on clean ``text`` rows split into a prompt and canvases.
 
@@ -208,7 +214,7 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
                  eos_token_ids: Sequence[int] | Omitted = OMITTED):
         self.eos_token_ids = ended(model, eos_token_ids)
         model = self.bind_model(model, variables=variables, processor=processor)
-        if not (isinstance(model, BlockDenoiser) and isinstance(model, LayerScalars)):
+        if not _block_trainable(model):
             raise Lacks("canvas",
                         f"block diffusion encodes a clean prefix into a model's cache and denoises canvases "
                         f"against it, with the layer scalars the published SFT trains, as DiffusionGemma "

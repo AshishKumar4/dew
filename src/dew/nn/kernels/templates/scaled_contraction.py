@@ -45,7 +45,7 @@ from jax.interpreters import ad, batching, mlir
 from dew.algebra import scaled, windows
 from dew.nn.float_bits import binade_of
 from dew.nn.kernels.templates.axes import laid
-from dew.nn.precision import at_least_fp32, exact_float32, power2, two_sum
+from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, power2, two_sum
 from dew.nn.sharding import varied_alike
 
 Factor = tuple[int, int]
@@ -55,8 +55,8 @@ product is raised by (`2^e`), no value of its own: a divisor carried apart from 
 Term = tuple[int, tuple[tuple[Factor, ...], ...]]
 """A term's sign and its groups, each a product of its factors."""
 
-PRECISION = exact_float32(None)
-"""The einsums' in float32: fp32 products at fp32 (`exact_float32`), as the reference's own contractions."""
+PRECISION = EXACT_FLOAT32
+"""The einsums' in float32: fp32 products at fp32 (`EXACT_FLOAT32`), as the reference's own contractions."""
 
 LEAST = jnp.iinfo(jnp.int32).min // 4
 """An exponent beneath every float's: a zero part's in the plain landing's join (`_sum`)."""

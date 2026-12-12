@@ -18,9 +18,7 @@ from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
 GPU pool in one piece for a step's temporaries, and
 `--xla_gpu_enable_command_buffer=+WHILE` runs a while loop's trips as a CUDA
 graph's, with no host read of its predicate between them. If you set any of them
-yourself in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
-round to the nearest float asks it in its own program
-(`dew.nn.division.divided_exactly`), the one program compiled so.
+yourself in XLA_FLAGS, your value is kept.
 
 `import dew` also has XLA's GPU client run each call from a thread of its own
 (`PJRT_GPU_ENABLE_ASYNC_DISPATCH=1`, `dew._devices.dispatch_asynchronously`), so
@@ -53,7 +51,7 @@ other JAX call, so before any thread starts or any trace imports tokamax.
 hardware. Dew's log handler, and the refusal of a machine with an NVIDIA GPU
 whose JAX opened on the CPU, come with the process's setup: `prepare_process`,
 or the first `Trainer.fit` of a program that never called it
-(`dew.training.runtime.ready_process`).
+(`dew._process.ready_process`).
 
 `import dew` leaves absl's flags as the program has them: Grain reads its own
 whether or not they are parsed, in a loader's process and in its workers'.

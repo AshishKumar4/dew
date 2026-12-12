@@ -32,7 +32,7 @@ from jax.typing import DTypeLike
 
 from dew.nn.activations import silu
 from dew.nn.conv import convolution
-from dew.nn.precision import at_least_fp32, compensated_sum, divided, float32_matmul
+from dew.nn.precision import at_least_fp32, compensated_sum, float32_matmul, fp32_sum
 
 MP_KERNEL = "mp_kernel"
 """The parameter name of a magnitude-preserving weight. Forced weight
@@ -44,17 +44,14 @@ def normalize(x: jax.Array, axes: Sequence[int] | None = None, eps: float = 1e-4
     """Return `x` scaled to unit root-mean-square magnitude over `axes`.
 
     `axes` defaults to all but the last, which normalizes each output channel
-    of a kernel, or each feature vector. `compensated` sums the squares with
-    `compensated_sum`, as every kernel's normalization does (`drawn_kernel`,
-    `MPConv`, `forced_weight_normalization`): over a kernel's fan-in a plain
-    float32 sum left the kernels EDM2 trains 1.5 times as far from float64 as
-    EDM2's own (tests/test_edm2.py).
+    of a kernel, or each feature vector, its sum of squares in at least
+    float32 (`fp32_sum`); `compensated` sums them rounded once
+    (`compensated_sum`), as a kernel's draw does (`drawn_kernel`).
     """
     axes = tuple(range(x.ndim - 1)) if axes is None else tuple(axes)
     count = math.prod(x.shape[axis] for axis in axes)
     squares = jnp.square(x.astype(at_least_fp32(x.dtype)))
-    total = (jnp.expand_dims(compensated_sum(squares, axes), axes) if compensated
-             else jnp.sum(squares, axis=axes, keepdims=True))
+    total = jnp.expand_dims((compensated_sum if compensated else fp32_sum)(squares, axes), axes)
     return x / (eps + jnp.sqrt(total) / math.sqrt(count)).astype(x.dtype)
 
 
@@ -72,9 +69,7 @@ def mp_silu(x: jax.Array) -> jax.Array:
 
     This is Eq. 81 of the EDM2 paper.
     """
-    # IEEE division, as EDM2's PyTorch divides: XLA takes a division by a constant as a product with
-    # its rounded reciprocal.
-    return divided(silu(x), 0.596)
+    return silu(x) / 0.596
 
 
 def mp_sum(a: jax.Array, b: jax.Array, t: float = 0.5) -> jax.Array:
@@ -82,9 +77,7 @@ def mp_sum(a: jax.Array, b: jax.Array, t: float = 0.5) -> jax.Array:
 
     This is Eq. 88 of the EDM2 paper.
     """
-    # IEEE division, as EDM2's PyTorch divides: XLA takes a division by a constant as a product with
-    # its rounded reciprocal.
-    return divided(a + t * (b - a), math.sqrt((1 - t) ** 2 + t ** 2))
+    return (a + t * (b - a)) / math.sqrt((1 - t) ** 2 + t ** 2)
 
 
 def mp_cat(a: jax.Array, b: jax.Array, t: float = 0.5) -> jax.Array:
@@ -155,7 +148,7 @@ class MPConv(nn.Module):
         (a model's output head's `output_dtype`), `x`'s where None."""
         shape = (*self.kernel_size, x.shape[-1], self.features)
         weight = self.param(MP_KERNEL, lambda key: drawn_kernel(key, shape))
-        weight = normalize(weight.astype(at_least_fp32(x.dtype)), compensated=True)
+        weight = normalize(weight.astype(at_least_fp32(x.dtype)))
         weight = weight * (gain / math.sqrt(math.prod(shape[:-1])))
         weight = weight.astype(x.dtype)
         if not self.kernel_size:
@@ -195,7 +188,7 @@ def forced_weight_normalization() -> optax.GradientTransformation:
             last = path[-1]
             if not (isinstance(last, jax.tree_util.DictKey) and last.key == MP_KERNEL):
                 return change
-            return (normalize(value + change, compensated=True) - value).astype(change.dtype)
+            return (normalize(value + change) - value).astype(change.dtype)
 
         return jax.tree_util.tree_map_with_path(project, updates, params), state
 

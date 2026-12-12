@@ -139,14 +139,6 @@ def test_the_published_autoencoder_matches_the_source(monkeypatch):
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = held
 
 
-@pytest.fixture(scope="module")
-@attending("xla")
-def klein(source):
-    from dew.interop.pretrained import Pretrained
-
-    return Pretrained.load(str(source / "pipeline"), dtype="float32")
-
-
 WORDS = ("a", "red", "green", "blue", "cat", "bird", "on", "mat", "tiny", "photo", "of", "tree")
 """The words a drawn prompt is made of."""
 

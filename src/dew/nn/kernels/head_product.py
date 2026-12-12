@@ -123,13 +123,14 @@ has met yet; else XLA's widened fp32 product."""
 def routed(subscripts: str, states: jax.Array, table: jax.Array, asked) -> jax.Array:
     """`precision.head_product`'s fp32 branch: `states` (fp32 or wider) times `table` under `subscripts` at
     `asked` (`precision.exact_float32`'s), through its selector (`HEAD`) where IEEE fp32 is asked over a
-    table stored as bf16: the launch (`product`) where it takes it, else XLA's product, which widens the
-    whole table first."""
-    from dew.nn.precision import EXACT_FLOAT32, float32_einsum
+    table stored as bf16, by its level or its name as JAX's config holds it ('highest'): the launch
+    (`product`) where it takes it, else XLA's product, which widens the whole table first."""
+    from dew.nn.precision import float32_einsum
+    from dew.nn.precision_values import precision_names
 
     reference = functools.partial(float32_einsum, subscripts, precision=asked,
                                   preferred_element_type=states.dtype)
-    if (asked == EXACT_FLOAT32 and jnp.dtype(table.dtype) == jnp.bfloat16
+    if (precision_names(asked) == {'HIGHEST'} and jnp.dtype(table.dtype) == jnp.bfloat16
             and selection.select(HEAD, case_of(states, table, subscripts)).kernel == 'pallas'):
         return product(states, table, subscripts=subscripts, reference=reference)
     return reference(states, table)

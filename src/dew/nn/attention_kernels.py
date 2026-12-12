@@ -149,7 +149,6 @@ class AttentionCase:
             self.mask or self.bias or self.lengths or self.starts)
 
     quantized: str | None = None
-    range_safe: bool = False
     separable_bias: bool = False
     query_sinks: bool = False
 
@@ -202,9 +201,6 @@ _HEAD_SINKS = _Need('query_sinks', lambda case: not case.query_sinks,
 _FAST = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT)
 _FAST_HANDOFF = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT,
                       kind='handoff')
-_RANGE_SAFE = _Need('range_safe', lambda case: not case.range_safe,
-                    "its raw products formed whole can overflow a logit its scale keeps finite "
-                    "(`AttentionCase.range_safe`)", row=INHERENT, kind='handoff')
 
 FLASH_SUPPORTS = (
     _FAST,
@@ -575,16 +571,15 @@ FLASH_BACKWARD = (
           "not keep", row=INHERENT),
 )
 
-FLASH = Kernel[AttentionCase]('flash', (_RANGE_SAFE, *FLASH_SUPPORTS, *FLASH_BACKWARD), reverse_only=True)
-CUDNN_NEEDS = (_RANGE_SAFE, _FAST, *CUDNN_SUPPORTS)
+FLASH = Kernel[AttentionCase]('flash', (*FLASH_SUPPORTS, *FLASH_BACKWARD), reverse_only=True)
+CUDNN_NEEDS = (_FAST, *CUDNN_SUPPORTS)
 CUDNN = Kernel[AttentionCase]('cudnn', CUDNN_NEEDS, reverse_only=True)
-XLA = Kernel[AttentionCase]('xla', (_RANGE_SAFE, _FAST_HANDOFF, *XLA_SUPPORTS), generic=True)
-INFERENCE = Kernel[AttentionCase]('inference', (_RANGE_SAFE, _FAST, *TEMPLATE_SUPPORTS, _Need(
+XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True)
+INFERENCE = Kernel[AttentionCase]('inference', (_FAST, *TEMPLATE_SUPPORTS, _Need(
     'spans_only', lambda case: not case.spans_only,
     "the call's visibility is spans alone, which a differentiated call's xla attention would build "
     "densely: the template takes it", row=INHERENT), _FITS))
-FLASH_INFERENCE = Kernel[AttentionCase]('flash_inference', (_RANGE_SAFE, *FLASH_SUPPORTS,
-                                                             *TEMPLATE_SUPPORTS))
+FLASH_INFERENCE = Kernel[AttentionCase]('flash_inference', (*FLASH_SUPPORTS, *TEMPLATE_SUPPORTS))
 CUDNN_INFERENCE = Kernel[AttentionCase]('cudnn_inference', (*CUDNN_NEEDS, *TEMPLATE_SUPPORTS))
 
 
@@ -729,9 +724,9 @@ def unlowered(kernel: str) -> str | None:
 
 ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
     FLASH,
-    Kernel[AttentionCase]('triton', (_RANGE_SAFE, *TRITON_SUPPORTS), reverse_only=True),
+    Kernel[AttentionCase]('triton', TRITON_SUPPORTS, reverse_only=True),
     CUDNN,
-    Kernel[AttentionCase]('tpu', (_RANGE_SAFE, *TPU_SUPPORTS), reverse_only=True),
+    Kernel[AttentionCase]('tpu', TPU_SUPPORTS, reverse_only=True),
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True),
     Kernel[AttentionCase]('template', TEMPLATE_SUPPORTS),

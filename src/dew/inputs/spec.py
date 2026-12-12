@@ -31,7 +31,7 @@ from dew import _records, registry
 from dew.batch import Batch, Variables
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
 from dew.nn.inputs import ModelInputs, media_slots
-from dew.nn.precision import at_least_fp32, divided
+from dew.nn.precision import at_least_fp32
 from dew.nn.text_checkpoints import DEFAULT_MODEL
 from dew.registry import DtypeName
 
@@ -50,7 +50,7 @@ def unit_range(pixels: jax.typing.ArrayLike) -> jax.Array:
     """
     pixels = jnp.asarray(pixels)
     # IEEE division: XLA takes a division by a constant as a product with its rounded reciprocal.
-    return divided(pixels.astype(at_least_fp32(pixels.dtype)) - 127.5, 127.5)
+    return (pixels.astype(at_least_fp32(pixels.dtype)) - 127.5) / 127.5
 
 
 class OutsideTable(ValueError):

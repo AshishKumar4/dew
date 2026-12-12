@@ -59,13 +59,7 @@ from dew.nn.kv_cache import (
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.attention import call_visibility, dense_visibility, group_fields
 from dew.nn.norms import LayerNorm, RMSNorm
-from dew.nn.precision import (
-    at_least_fp32,
-    compensated_add,
-    compensated_sum,
-    float32_dot_general,
-    float32_einsum,
-)
+from dew.nn.precision import at_least_fp32, float32_dot_general, float32_einsum, fp32_sum
 
 # dsa_kpool reads INDEXER and the expanded cache below. Reading the registry
 # contracts from base avoids importing the kind hub back during this module's
@@ -150,28 +144,24 @@ INDEXER_EPS = 1e-8
 logarithms of the KL."""
 
 
-def indexer_log_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
-    """The log of the indexer's teacher's unnormalized mass per key, `[B, S, T]` at least fp32 (float64 for
-    float64 inputs): the main attention's softmaxes over the keys `keep` allows, summed over its heads,
-    detached as the references detach it (arXiv 2512.02556 eq. 3; MSA's, arXiv 2606.13392 eq. 9); -inf at a
-    key `keep` hides, and over a row that allows none each head's softmax uniform over every key, as the
-    references' masked softmax gives it. `query` `[B, S, H, D]` and `key` `[B, T, H, D]` are the main
-    heads, `scale` the kernel's logit scale. Each head's softmax is its logits less their log-sum-exp over
-    the allowed keys alone, a hidden key no logit at all: given the least finite logit, it tied an allowed
-    key at it and took its share (logits of the least finite twice and of 0 and -128 over one hidden key
-    summed to 0.8 and 0.2 where they are 0.75 and 0.25, train 1345's F1). The heads' masses are summed in
-    one pass, each head's logits and log-softmax formed once (where a pass for the keys' largest took them
-    twice, audit 2026-11-27 K04, row 13996), at each key's running largest log-mass, its sums taken to a
-    raised one, one head at a time to keep the footprint at `[B, S, T]`, compensated (`compensated_add`:
-    plain sums biased the KL upward, 1.67 times MaxText's error from float64), so a key whose every head
-    weighs it below fp32's least normal keeps its mass in its logarithm (a mass of e^-110 rounded to 0
-    before its product with a student's gap of 2^126, 1.44e-10, train 1345's F2). It sums in `dtype` where
-    given (at least fp32), its operands' otherwise. Each head's logits are `scores(q, k, allowed)`
-    `[B, S, T]` of its query and keys as given (`allowed` the keys each row weighs, `[B, S, T]`, so a
-    teacher anchoring its logits reads none it hides), where the attention it trains toward forms its own
+def indexer_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
+    """The indexer's teacher's unnormalized mass per key, `[B, S, T]` at least fp32 (float64 for float64
+    inputs): the main attention's softmaxes over the keys `keep` allows, summed over its heads,
+    detached as the references detach it (arXiv 2512.02556 eq. 3; MSA's, arXiv 2606.13392 eq. 9); 0 at a key
+    `keep` hides, and over a row that allows none each head's softmax uniform over every key, as the
+    references' masked softmax gives it. `query` `[B, S, H, D]` and `key` `[B, T, H, D]` are the main heads,
+    `scale` the kernel's logit scale. Each head's softmax is its logits less their log-sum-exp over the
+    allowed keys alone, a hidden key no logit at all: given the least finite logit, it tied an allowed key at
+    it and took its share (logits of the least finite twice and of 0 and -128 over one hidden key summed to
+    0.8 and 0.2 where they are 0.75 and 0.25, train 1345's F1). The heads' softmaxes are summed as MaxText
+    sums them, each head's logits and log-softmax formed once (where a pass for the keys' largest took them
+    twice, audit 2026-11-27 K04, row 13996), one head at a time to keep the footprint at `[B, S, T]`. It sums
+    in `dtype` where given (at least fp32), its operands' otherwise. Each head's logits are `scores(q, k,
+    allowed)` `[B, S, T]` of its query and keys as given (`allowed` the keys each row weighs, `[B, S, T]`, so
+    a teacher anchoring its logits reads none it hides), where the attention it trains toward forms its own
     otherwise than MaxText's (MSA's: `block_sparse.msa_scores`, the route's own); else MaxText's, the query
-    widened and scaled first, at `precision` (the layer's: under an ambient fp16 preset a layer's fp32
-    logits 4096 and 4097 became 4096 and 4096 in the teacher, row 13706)."""
+    widened and scaled first, at `precision` (the layer's: under an ambient fp16 preset a layer's fp32 logits
+    4096 and 4097 became 4096 and 4096 in the teacher, row 13706)."""
     wide = at_least_fp32(jnp.result_type(query, key) if dtype is None else dtype)
     batch, length, total = query.shape[0], query.shape[1], key.shape[1]
     keep = jnp.broadcast_to(keep, (batch, length, total))
@@ -194,32 +184,19 @@ def indexer_log_target(query, key, keep, scale: float, *, dtype=None, precision=
         return logits - peak - spread
 
     def head(summed, projections):
-        # One pass a head: its masses' exponentials at each key's running largest log-mass `M`, the sums
-        # taken to a raised `M` by `e^(M_old - M)`, each term `e^(m - M)` at most 1, so a key whose every head
-        # weighs it below fp32's least normal keeps its mass, and a finite log-mass however far below 0
-        # (`-fp32.max` beside 0) its own.
-        high, low, largest = summed
-        mass = masses(*projections)
-        raised = jnp.maximum(largest, mass)
-        held = jnp.where(jnp.isfinite(raised), raised, 0)
-        kept = jnp.exp(jnp.where(jnp.isfinite(largest), largest - held, -jnp.inf))
-        return (*compensated_add((high * kept, low * kept), (jnp.exp(mass - held), jnp.zeros_like(mass))),
-                raised), None
+        # A head's softmax over the allowed keys, each mass at most 1, added to the heads' before it.
+        return summed + jnp.exp(masses(*projections)), None
 
-    zeros = jnp.zeros((batch, length, total), wide)
-    (high, low, largest), _ = jax.lax.scan(head, (zeros, zeros, jnp.full_like(zeros, -jnp.inf)),
-                                           (query, key))
-    held = jnp.where(jnp.isfinite(largest), largest, 0)
+    summed, _ = jax.lax.scan(head, jnp.zeros((batch, length, total), wide), (query, key))
     # An allowed key's mass however its heads' logits gave it, a NaN's too (an invalid logit surfaces, never
     # read as a hidden key's none).
-    return jnp.where(allowed, held + jnp.log(high + low), -jnp.inf)
+    return jnp.where(allowed, summed, 0)
 
 
-def indexer_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
-    """The indexer's teacher's unnormalized mass per key, `[B, S, T]` (`indexer_log_target`'s, taken out of
-    its logarithm): 0 at a key `keep` hides."""
-    return jnp.exp(indexer_log_target(query, key, keep, scale, dtype=dtype, precision=precision,
-                                      scores=scores))
+def indexer_log_target(query, key, keep, scale: float, *, dtype=None, precision=None, scores=None):
+    """The logarithm of the indexer's teacher's mass per key (`indexer_target`), -inf at a key `keep` hides:
+    what MSA's teacher normalizes in log space (`block_sparse.msa_query_kls`)."""
+    return jnp.log(indexer_target(query, key, keep, scale, dtype=dtype, precision=precision, scores=scores))
 
 
 def indexer_kl(scores, query, key, keep, scale: float):
@@ -239,14 +216,14 @@ def indexer_kl(scores, query, key, keep, scale: float):
     wide = at_least_fp32(jnp.result_type(scores, query, key))
     summed = indexer_target(query, key, keep, scale, dtype=wide)
     keep = jnp.broadcast_to(keep, summed.shape)
-    target = summed / (compensated_sum(summed, (summed.ndim - 1,))[..., None] + INDEXER_EPS)
+    target = summed / (fp32_sum(summed, (summed.ndim - 1,))[..., None] + INDEXER_EPS)
     # The indexer's softmax over the allowed keys alone, a hidden key no score at all (the least finite score
     # tied an allowed key's there and took its share, train 1345's F1); a row that allows none uniform over
     # every key, as the teacher's (`indexer_log_target`) and the reference's.
     seen = jnp.any(keep, axis=-1, keepdims=True)
     indexer = jax.nn.softmax(jnp.where(seen, jnp.where(keep, scores.astype(wide), -jnp.inf), 0), axis=-1)
     divergence = target * (jnp.log(target + INDEXER_EPS) - jnp.log(indexer + INDEXER_EPS))
-    return compensated_sum(divergence, (divergence.ndim - 1,))
+    return fp32_sum(divergence, (divergence.ndim - 1,))
 
 
 def _rotate(interleave: bool, part, freqs_cos, freqs_sin):

@@ -22,7 +22,7 @@ from . import activations
 from .conv import Conv
 from .flops import projection_flops
 from .norms import GroupNorm, RMSNorm
-from .precision import EXACT_FLOAT32, at_least_fp32, float32_dot_general, float32_einsum
+from .precision import at_least_fp32, exact_float32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
 from .sharding import LogicalAxes, constrain, constrained, explicit_spec, manual_map, rows_taken, whole_spec
 
@@ -495,7 +495,7 @@ def torch_bicubic_resize(x, height: int, width: int, *, antialias: bool = False)
     dtype = np.dtype(at_least_fp32(x.dtype))
     rows = _torch_bicubic_weights(x.shape[1], height, antialias, dtype)
     columns = _torch_bicubic_weights(x.shape[2], width, antialias, dtype)
-    return float32_einsum("oh,bhwc,pw->bopc", rows, x, columns, precision=EXACT_FLOAT32)
+    return float32_einsum("oh,bhwc,pw->bopc", rows, x, columns, precision=exact_float32(None))
 
 
 class Upsample(nn.Module):
