@@ -164,7 +164,7 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
     import huggingface_hub.constants as hub
     from etils import epath
 
-    from dew.data.text import HFTokenizer, held_copy, load_tokenizer
+    from dew.data.text import HFTokenizer, held_copy, load_tokenizer, tokenizer_for
     from dew.decision.layout import SegmentLayout, Specials
     from dew.decision.objective import tokenizer_of
     from dew.decision.task import DecideSettings, _held_processor
@@ -235,8 +235,19 @@ def test_a_source_prefers_its_portable_tokenizer_and_scopes_trust_to_the_reader(
         return reader.encode("hello")
 
     assert encoded() == [13] and not trusts_source(copied)
+    text = changed / "model"
+    hashed = source_files(SourceReference(str(text), remote_code=True))
+    _hold(run, lambda: epath.Path(text), hashed)
+    pinned = tokenizer_for(custom.name, held=run, files=hashed, subfolder=custom.subfolder)
+    monkeypatch.chdir(tmp_path)
+    Path(repo).mkdir(parents=True)
+    with pytest.raises(ValueError):
+        pinned.encode("hello")
+    with pytest.raises(ValueError):
+        encoded()
     trust_sources((run,))
     assert encoded() == [17] and not trusts_source(copied)
+    assert pinned.encode("hello") == [17]
 
     def recorded(tokenizer):
         run = RunProcessor(tokenizer)
@@ -259,7 +270,7 @@ with pytest.raises(ValueError):
 trust_sources((sys.argv[2],))
 assert opened(custom) == [13] and opened(portable) == expected
 """
-    subprocess.run([sys.executable, "-c", restore, manifest, repo, json.dumps(expected)], check=True,
+    subprocess.run([sys.executable, "-c", restore, manifest, repo, json.dumps(expected)], check=True, cwd=other,
                    env={**os.environ, "HF_HUB_CACHE": str(other), "HF_HUB_OFFLINE": "1"})
 
 
