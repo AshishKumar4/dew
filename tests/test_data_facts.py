@@ -58,6 +58,55 @@ def test_an_exact_data_resume_reconstructs_the_saved_dtype():
         changed.set_state(saved)
 
 
+@dataclasses.dataclass(frozen=True)
+class CastFactory:
+    setting: CastField
+
+    def __call__(self, facts):
+        return self.setting
+
+
+def test_a_saved_configured_mixture_and_published_generation_restore_under_the_same_dtype(tmp_path, monkeypatch):
+    import jax.numpy as jnp
+    import numpy as np
+    import pytest
+
+    from dew.data import plan
+    from dew.data.cache import Cache
+    from dew.data.compile import publish
+
+    left, right = (Memory({"x": np.arange(i, i + 8)}, identity=str(i)) for i in (0, 100))
+    loading = Loading(workers=0)
+
+    def opened(dtype):
+        members = [source.map(Configured(CastFactory(CastField(dtype)), needs=(), one_to_one=True)).repeat()
+                   for source in (left, right)]
+        return compile(mix(members, seed=1).batch(2), read="streamed", loading=loading,
+                       resume="exact").train(DataPartition())
+
+    def prefix(dtype):
+        return left.map(CastField(dtype), identity="cast-field@1")
+
+    # Drive the actual previous writer: scalar classes followed the ordinary class-description branch.
+    with monkeypatch.context() as old:
+        old.setattr(plan, "_dtype_class", lambda name: None)
+        with contextlib.closing(opened(jnp.bfloat16)) as source:
+            next(source)
+            cursor, expected = source.get_state(), next(source)["x"]
+        generation = publish(prefix(jnp.bfloat16), Cache(str(tmp_path / "cast")), read="memory", loading=loading)
+    for dtype in (jnp.bfloat16, np.dtype("bfloat16")):
+        with contextlib.closing(opened(dtype)) as restored:
+            restored.set_state(cursor)
+            np.testing.assert_array_equal(next(restored)["x"], expected)
+        data = compile(prefix(dtype).cache(generation).batch(2), read="indexed", loading=loading)
+        with contextlib.closing(data.train(DataPartition())) as cached:
+            np.testing.assert_array_equal(next(cached)["x"], [0, 1])
+    with contextlib.closing(opened(jnp.float32)) as changed, pytest.raises(plan.PlanChanged):
+        changed.set_state(cursor)
+    with pytest.raises(ValueError):
+        compile(prefix(jnp.float32).cache(generation).batch(2), read="indexed", loading=loading)
+
+
 class SchemaCounted(Files):
     """A file store that records reads of its Arrow schema."""
 
