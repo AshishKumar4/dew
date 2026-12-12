@@ -200,12 +200,19 @@ def across(x: jax.Array, like: jax.Array) -> jax.Array:
     return jax.lax.broadcast_in_dim(x, like.shape, tuple(range(like.ndim - x.ndim, like.ndim)))
 
 
+class RunStream(NamedTuple):
+    """Read each interval on demand when the list is wider than the working tile."""
+
+    length: int
+    read: Callable[[jax.Array], tuple[jax.Array, jax.Array]]
+
+
 class Coords(NamedTuple):
     """Per-tile coordinates, optional span intervals, document IDs, and dropout draw."""
 
     q_pos: jax.Array
     k_pos: jax.Array
-    spans: tuple[tuple[jax.Array, jax.Array], ...] | None = None
+    spans: tuple[tuple[jax.Array, jax.Array], ...] | RunStream | None = None
     ids: tuple[jax.Array, jax.Array] | None = None
     drop: Draw | None = None
     keys_first: bool = False
@@ -235,9 +242,11 @@ class Coords(NamedTuple):
         return layout.transposed(score_mod) if self.keys_first and score_mod is not None else score_mod
 
 
-def intervals(start: jax.Array, end: jax.Array) -> tuple[tuple[jax.Array, jax.Array], ...]:
+def intervals(start: jax.Array, end: jax.Array) -> tuple[tuple[jax.Array, jax.Array], ...] | RunStream:
     if start.ndim == 1:
         return ((start, end),)
+    if start.shape[-1] > start.shape[0]:
+        return RunStream(start.shape[-1], lambda i: (start[:, i], end[:, i]))
     return tuple((start[:, run], end[:, run]) for run in range(start.shape[-1]))
 
 
@@ -347,8 +356,7 @@ def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
     if not spec.reaches:
         return finished(spec, carry)
     state = carry if isinstance(carry, Partial) else carry[0]
-    rows = reached(state.m, unseen=spec.form == "spans") >= FOLD_REACH
-    natural = unfolded(spec)
+    rows, natural = rewalks(spec, state.m)
 
     def rewalked():
         def row_of(folded, rewalk):
@@ -558,18 +566,14 @@ def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[int |
 
 
 def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, Forward]:
-    """The rows a plain launch's fold guard walks again (`walked_launches`), from its rows' running `maxima`
-    at their query `rows` (the last axis' own where None: a whole call's), and the form they walk in
-    (`rewalked_form`): those of the call's queries whose maximum passes `FOLD_REACH` (`reached`: a row that
-    reads nothing, as a slice's of no keys). A query past a full or causal call's own (`padded_queries`, a
-    padded tile's) walks nothing again: it sees no key, which `reached` reads, where every row sees one, as a
-    row whose products all passed fp32 below zero, which would otherwise trigger an unnecessary natural
-    rewalk on padded trailing tiles. A launch's programs state them so of their own rows."""
+    """Select rows past the fold guard, ignoring padded queries even when an empty row
+    otherwise signals overflow below the fp32 range.
+    """
     walked = reached(maxima, unseen=spec.form == "spans") >= FOLD_REACH
     if spec.queries is not None:
         rows = jax.lax.broadcasted_iota(jnp.int32, maxima.shape, maxima.ndim - 1) if rows is None else rows
         walked = walked & (rows < spec.queries)
-    return walked, rewalked_form(spec)
+    return walked, unfolded(spec)
 
 
 def padded_queries(spec: Forward) -> int | None:
@@ -578,11 +582,6 @@ def padded_queries(spec: Forward) -> int | None:
     'spans' call, whose rows read their spans, a padded one none, which `reached` reads, or a call of no
     padding."""
     return None if spec.form == "spans" else spec.queries
-
-
-def rewalked_form(spec: Forward) -> Forward:
-    """The form a plain launch's fold guard walks its rows again in (`rewalks`): the natural form."""
-    return unfolded(spec)
 
 
 def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
@@ -598,16 +597,15 @@ def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *,
     via `once`."""
     held = None if into is None else jax.tree.map(jax.new_ref, into)
     plain = launch(spec, None) if held is None else launch(spec, None, into=held, active=active)
-    outputs = plain[0]
+    outputs, maxima, flags = plain
     if not spec.reaches:
         return outputs if held is None else jax.tree.map(jax.freeze, held)
     if in_place:
-        live, form = (plain[2], rewalked_form(spec)) if plain[1] is None else rewalks(spec, plain[1])
+        live, form = (flags, unfolded(spec)) if maxima is None else rewalks(spec, maxima)
         target = jax.tree.map(jax.new_ref, outputs) if held is None else held
         launch(form, live, into=target, **({} if held is None else {"active": active}))
         return jax.tree.map(jax.freeze, target)
     assert held is None, "a device-active in-place launch that reaches must rewalk in place"
-    maxima = plain[1]
     assert maxima is not None, "a launch states its rows' rewalk flags in a masked walk alone"
     live, natural = rewalks(spec, maxima)
     return once(jnp.any(live), lambda folded: select(live, launch(natural, None)[0], folded), outputs)
@@ -820,9 +818,17 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
     if coords.spans is not None:
         ids = None if coords.ids is None else (coords.queries(coords.ids[0], like),
                                                coords.keys(coords.ids[1], like))
-        runs = [within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
-                for start, end in coords.spans]  # counted, not or-ed: one select an entry
-        visible = runs[0] if len(runs) == 1 else jnp.asarray(sum(r.astype(jnp.int32) for r in runs)) > 0
+        def matches(bounds):
+            start, end = bounds
+            return within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
+
+        if isinstance(coords.spans, RunStream):
+            count, read = coords.spans
+            visible = jax.lax.fori_loop(1, count, lambda i, seen: seen | matches(read(i)),
+                                        matches(read(jnp.int32(0))))
+        else:
+            runs = [matches(bounds) for bounds in coords.spans]
+            visible = runs[0] if len(runs) == 1 else jnp.asarray(sum(r.astype(jnp.int32) for r in runs)) > 0
     elif spec.form == "causal":
         visible = _keys_before(coords, coords.q_pos + 1)
     if spec.form != "spans" and (spec.keys % coords.key_count(like) or spec.walked_keys is not None):

@@ -16,7 +16,6 @@ from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
-    attention_gradient as gradient,
     attention_program as program,
     axes,
     band,
@@ -43,19 +42,14 @@ from dew.nn.kernels.templates.attention import (
     blocked,
     by_power,
     interpreted_dot,
-    kept_dtype,
     kernel_dot,
     kernel_rows,
     key_tiles,
-    kinds_of,
-    launch_arguments,
-    launch_cotangent,
     padded_call,
     prescaled,
     prologues_taken,
     scored,
     shared_place,
-    walked_initial,
     within,
 )
 from dew.nn.kernels.templates.attention_launch import AttentionLaunch
@@ -389,12 +383,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
             return tuple(out), maxima, None
 
         if spec.reaches:
-            def select(mask: jax.Array, natural: tuple, folded: tuple) -> tuple:
-                return (algebra.select_row(mask, natural[0], folded[0], (0, 2, 1)),
-                        *(algebra.select_row(mask, n, f, (0, 1, 2))
-                          for n, f in zip(natural[1:], folded[1:], strict=True)))
-
-            out = algebra.walked_launches(spec, launched, select=select)
+            out = algebra.walked_launches(spec, launched, select=program.select_forward)
         else:
             out = launch(functools.partial(kernel, spec=spec, maxima=False), in_specs=in_specs,
                          out_specs=out_specs, out_shape=out_shape, name=named(spec))(*arrays)
@@ -608,17 +597,10 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     """Build `(TritonForward, padded_args, queries)` for `bind_forward`."""
     hooks = Hooks() if hooks is None else hooks
     call = padded_call(query, key, value, spans, hooks, BLOCK)
-    m0, total0, acc0 = program.padded_initial(call, hooks.initial) or (None, None, None)
-    op = TritonForward(score_mod=hooks.score.fn, output_mod=hooks.output.fn,
-                       score_kinds=kinds_of(hooks.score.sides),
-                       output_kinds=kinds_of(hooks.output.sides),
-                       score_dtypes=tuple(kept_dtype(param.value.dtype) for param in hooks.score.sides),
-                       output_dtypes=tuple(kept_dtype(param.value.dtype) for param in hooks.output.sides),
-                       output_width=call.value.shape[-1],
-                       scale=query.shape[3] ** -0.5 if scale is None else scale, form=spans.form,
-                       keys=spans.keys, natural=natural,
-                       largest=algebra.largest_of(value.dtype, hooks), excluded=spans.excluded,
-                       out_dtype=None if out_dtype is None else jnp.dtype(out_dtype).name)
+    m0, total0, acc0 = call.initial(hooks.initial, algebra.LEAST) or (None, None, None)
+    op = TritonForward(**program.forward_options(query, spans, hooks, scale, natural, out_dtype,
+                                                  call.value.shape[-1]),
+                       largest=algebra.largest_of(value.dtype, hooks))
     return op, (call.query, call.key, call.value, call.start, call.end, call.query_ids, call.key_ids,
                 call.score_params, call.output_params, m0, total0, acc0), call.queries
 
@@ -647,9 +629,6 @@ def _dq_kernel(bounds_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: tu
     split_refs = [refs.pop(0) for _ in range(4 if split else 0)]
     offset_ref = refs.pop(0) if offset else None
     score_refs = [refs.pop(0) for _ in score_kinds]
-    (dq_ref, delta_ref, anchor_ref, peak_out_ref, total_out_ref, mass_ref, lost_ref, index_out_ref,
-     *outputs) = refs
-    grad_refs = {place: outputs.pop(0) for place, kind in enumerate(score_kinds) if kind in DQ_GRADS}
     block_q = query_ref.shape[0]
     head = pl.program_id(2)
     q_pos = pl.program_id(0) * block_q + jnp.arange(block_q)[:, None]
@@ -659,17 +638,14 @@ def _dq_kernel(bounds_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: tu
     query_ids = [ref[...] for ref in id_refs[:1]]
 
     def formed(index, *, slopes: bool = False):
-        # A key tile's positions, mask, keys and values, and its logits as the forward formed them, with
-        # their hook's slopes where asked (`attention_program.dq_program`).
         keys = pl.ds(index * block_k, block_k)
         k_pos = index * block_k + jnp.arange(block_k)[None, :]
         seen = _seen(k_pos, intervals, (query_ids[0][:, None], id_refs[1][keys][None, :]) if ids else None)
-        params = _tile_params(score_refs, score_kinds, head, keys)
-        key = key_ref[keys, :]
-        logits, slope = gradient.tile_logits(score_mod, kernel_dot(query, key.T, interpret), seen, q_pos,
-                                            k_pos, params, scale=scale if how.factor is None else 1.0,
-                                            slopes=slopes)
-        return k_pos, seen, key, value_ref[keys, :], logits, slope
+        return program.scored_keys(
+            query, key_ref[keys, :], value_ref[keys, :], q_pos, k_pos, seen,
+            _tile_params(score_refs, score_kinds, head, keys), dot=functools.partial(kernel_dot,
+                                                                                     interpret=interpret),
+            scale=scale if how.factor is None else 1.0, score_mod=score_mod, slopes=slopes)
 
     # The forward's split sums and denominator, where it gives them (`gradient.split_delta`).
     sums = tuple(ref[...] for ref in split_refs) if split else None
@@ -682,21 +658,8 @@ def _dq_kernel(bounds_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: tu
         dot=functools.partial(_issued, interpret=interpret),
         row_products=functools.partial(kernel_rows, interpret=interpret), keys=key_ref.shape[0],
         value_width=value_ref.shape[-1])
-    dq, delta, anchor, peak, total, mass, lost, key_index, grads = found
-    index_out_ref[...] = key_index
-    dq_ref[...] = dq
-    delta_ref[...] = delta
-    lost_ref[...] = lost
-    anchor_ref[...] = anchor
-    peak_out_ref[...] = peak
-    total_out_ref[...] = total
-    # The keys' share of the weights, which tells a query that read only its initial state.
-    mass_ref[...] = mass
-    for place, (grad, kind) in enumerate(zip(grads, score_kinds, strict=True)):
-        if kind == Kind.HEAD:
-            grad_refs[place][...] = jnp.broadcast_to(jnp.sum(grad), grad_refs[place].shape)
-        elif kind == Kind.QUERY:
-            grad_refs[place][...] = grad
+    for ref, part in zip(refs, (*found[:8], *found.written(score_kinds)), strict=True):
+        ref[...] = part
 
 
 def _dkv_kernel(ranges_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: tuple[Kind, ...], score_mod,
@@ -707,10 +670,8 @@ def _dkv_kernel(ranges_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: t
     query_ref, key_ref, value_ref, dout_ref, peak_ref, total_ref, anchor_ref, delta_ref, index_ref = (
         refs.pop(0) for _ in range(9))
     score_refs = [refs.pop(0) for _ in score_kinds]
-    # A tile parameter's gradient enters as its zeros, aliased to its output (`_dkv_launch`).
-    for _ in (kind for kind in score_kinds if kind in TILED):
-        refs.pop(0)
-    dk_ref, dv_ref, *outputs = refs
+    # A tile parameter's gradient aliases a zero-filled input.
+    dk_ref, dv_ref, *outputs = refs[sum(kind in TILED for kind in score_kinds):]
     grad_refs = {place: outputs.pop(0) for place, kind in enumerate(score_kinds) if kind in DKV_GRADS}
     block_k = key_ref.shape[0]
     head = pl.program_id(2)
@@ -728,46 +689,34 @@ def _dkv_kernel(ranges_ref, start_ref, end_ref, *refs, ids: bool, score_kinds: t
         seen = _seen(k_pos, _intervals(start_ref, end_ref, rows),
                      (id_refs[0][rows][:, None], key_ids[0][None, :]) if ids else None)
         params = _tile_params(score_refs, score_kinds, head, keys, rows=rows, pairs=pairs)
-        # The logits from the queries taken by the power; dK at the call's whole scale against the call's
-        # own queries (`attention_program.dkv_sums`'s `grad_scale`).
-        products = kernel_dot(by_power(query, prescale), key.T, interpret)
-        logits, slopes = gradient.tile_logits(score_mod, products, seen, q_pos, k_pos, params,
-                                             scale=scale if how.factor is None else 1.0, slopes=True)
-        return program.query_tiles(logits, slopes, seen, query, dout,
-                                   (peak_ref[rows], total_ref[rows], anchor_ref[rows], delta_ref[rows]),
-                                   k_pos == index_ref[rows][:, None])
+        stats = peak_ref[rows], total_ref[rows], anchor_ref[rows], delta_ref[rows]
+        return program.scored_query(
+            query, dout, key, q_pos, k_pos, seen, params, stats, index_ref[rows], score_mod=score_mod,
+            dot=functools.partial(kernel_dot, interpret=interpret), prescale=prescale,
+            scale=scale if how.factor is None else 1.0)
 
-    def pulled(index, grads, pieces):
-        # A query tile's hook pieces (`gradient.pulled`): a tile parameter's entries written at its rows,
-        # a key parameter's summed.
+    def write(index, place, unused, piece):
         rows = pl.ds(index * block_q, block_q)
-        for place, (kind, piece) in enumerate(zip(score_kinds, pieces, strict=True)):
-            if kind == Kind.TILE:
-                grad_refs[place][rows, :] = piece
-            elif kind is Kind.BAND:
-                # At the keys' column of the rows' band, where the tile lies within it; past it the band
-                # holds no entry to write.
-                origins = score_refs[pairs[place]]
-                column, inside = band.band_column(origins[rows.start], keys.start, block_k,
-                                                  grad_refs[place].shape[-1])
+        ref = grad_refs[place]
+        if score_kinds[place] is Kind.TILE:
+            ref[rows, :] = piece
+        else:
+            origins = score_refs[pairs[place]]
+            column, inside = band.band_column(origins[rows.start], keys.start, block_k, ref.shape[-1])
 
-                @pl.when(inside)
-                def _(place=place, piece=piece, column=column):
-                    grad_refs[place][rows, pl.ds(column, block_k)] = piece
-        return tuple(grad + piece if kind == Kind.KEY else grad
-                     for grad, kind, piece in zip(grads, score_kinds, pieces, strict=True))
+            @pl.when(inside)
+            def store():
+                ref[rows, pl.ds(column, block_k)] = piece
 
-    sums = tuple(jnp.zeros((block_k,), jnp.float32) if kind == Kind.KEY else jnp.zeros((), jnp.float32)
-                 for kind in score_kinds)
-    dk, dv, grads = program.dkv_sums(formed, key, value, ranges_ref[0], ranges_ref[1], pulled, sums,
-                                     hooked=score_mod is not None, dropped=False, grad_scale=grad_scale,
-                                     how=how, accurate=accurate, score_kinds=score_kinds,
-                                     dot=functools.partial(_issued, interpret=interpret, accurate=accurate))
+    dk, dv, grads = program.dkv_sums(
+        formed, key, value, ranges_ref[0], ranges_ref[1], write, None,
+        hooked=score_mod is not None, dropped=False, grad_scale=grad_scale, how=how, accurate=accurate,
+        score_kinds=score_kinds, dot=functools.partial(_issued, interpret=interpret, accurate=accurate))
     dk_ref[...] = dk
     dv_ref[...] = dv
-    for place, (grad, kind) in enumerate(zip(grads, score_kinds, strict=True)):
-        if kind == Kind.KEY:
-            grad_refs[place][...] = grad
+    for ref, grad in zip(grad_refs.values(), grads, strict=True):
+        if grad is not None:
+            ref[...] = grad
 
 
 def _spans_specs(per_rows, whole, ids: bool, runs: int | None = None) -> list:
@@ -809,7 +758,7 @@ class BackwardTiles:
 @dataclasses.dataclass(frozen=True)
 class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
     """The template's backward over padded operands (`backward` pads them), one tuning decision for its
-    two launches: the dQ launch (`_dq_launch`), then the dK/dV launch (`_dkv_launch`) under its softmax.
+    two launches, dQ then dK/dV using the same softmax statistics.
     Returns the dQ launch's outputs, then the dK/dV launch's."""
 
     HOOKS = ("score_mod",)
@@ -828,27 +777,14 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, peak, total,
              initial_term, maximum, key_index, anchor_value, shift, others, own, others_total, forward_total,
              offset, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
-        shared = {"score_mod": self.score_mod, "score_kinds": self.score_kinds, "scale": self.scale,
-                  "prescale": self.prescale, "grad_scale": self.scale * self.prescale, "how": self.how,
-                  "block_q": config.block_q,
-                  "block_k": config.block_k,
-                  "accurate": self.accurate, "interpret": interpret}
-        spans = start, end, query_ids, key_ids, score_params
-        # The spans' block map at the tiles, one for both launches: the dQ launch's key blocks a query
-        # block, the dK/dV launch's query blocks a key block.
-        shared["blocks"] = block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1]), config.block_q,
-                                     config.block_k)
-        sums = (others, own, others_total, forward_total) if self.split else None
-        return program.two_pass_backward(
-            lambda queried, off: _dq_launch(
-                query, key, value, queried, peak, total, initial_term, maximum, key_index, anchor_value,
-                shift, sums, *spans, warps=config.dq_warps, stages=config.dq_stages, offset=off, **shared),
-            lambda m, tot, anc, dlt, ch: _dkv_launch(
-                query, key, value, dout, m, tot, anc, dlt, ch, *spans, warps=config.dkv_warps,
-                stages=config.dkv_stages, **shared),
-            dout, value, offset, scale=self.scale * self.prescale, accurate=self.accurate,
-            keys_dtype=key.dtype, score_kinds=self.score_kinds, per_head=Kind.HEAD in self.score_kinds), None
-
+        return program.backward_program(
+            query, key, value, dout, start, end, query_ids, key_ids, score_params, peak, total,
+            initial_term, maximum, key_index, anchor_value, shift, others, own, others_total, forward_total,
+            offset, block_q=config.block_q, block_k=config.block_k, score_mod=self.score_mod,
+            score_kinds=self.score_kinds, scale=self.scale, prescale=self.prescale, how=self.how,
+            accurate=self.accurate, keep_sums=self.split,
+            dq=functools.partial(_backward_launch, config=config, dq=True, interpret=interpret),
+            dkv=functools.partial(_backward_launch, config=config, dq=False, interpret=interpret)), None
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
         """Its tiles from the facts (`_derived`): the dK/dV launch's keys held, the queries both launches
@@ -859,10 +795,9 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:
-        """The shared memory Triton gives a program of either launch, the larger, as its compiles allocate
-        it (`_dq_staging`, `_dkv_staging`)."""
-        return max(_dq_staging(ba, config, target, self.score_kinds).bytes,
-                   _dkv_staging(ba, config, target, self.score_kinds).bytes)
+        """Peak shared memory of the two independently scheduled launches."""
+        return max(_backward_staging(ba, config, target, self.score_kinds, dq=dq).bytes
+                   for dq in (True, False))
 
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles) -> int:
         """The larger of the two launches' live fp32 words a thread across the walk: gradient accumulators,
@@ -888,60 +823,43 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
         return _eligible(ba, target)
 
 
-def _dq_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
-                score_kinds: tuple[Kind, ...]) -> Staging:
-    """Modelled Triton dQ shared memory (`whole=True` on fp16, `tcgen05`, or key/tile score params)."""
+def _backward_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
+                      score_kinds: tuple[Kind, ...], *, dq: bool) -> Staging:
+    """Both walks stream the other operand and keep their own rows resident."""
     query, value = ba.arguments["query"], ba.arguments["value"]
-    size = jnp.dtype(query.dtype).itemsize
     width, value_width = query.shape[-1], value.shape[-1]
-    rows, keys, stages = config.block_q, config.block_k, config.dq_stages
-    staged = _Staged.of(target, query.dtype, rows)
-    elements = (staged.buffers(stages) * keys * (width + value_width) + rows * (width + value_width))
-    if staged.fp32 or (not staged.warpgroup and rows < value_width):
-        elements += rows * keys
-    if staged.fp32 and blocked(width) and blocked(keys):
-        # The key tile staged again for dQ's product, its blocks along the keys where the logits' product took
-        # them along the width (`kernel_dot`).
-        elements += keys * width
-    fp16 = jnp.dtype(query.dtype) == jnp.dtype(jnp.float16)
-    if fp16:
-        elements += rows * keys
-    if staged.tensor_memory:
-        elements += keys * width + rows * keys
-    extra = staged.barrier_bytes(3) + sum(
-        _param_staged(kind, rows, keys, stages, tensor_memory=staged.tensor_memory) for kind in score_kinds)
-    whole = fp16 or staged.tensor_memory or any(kind in (Kind.KEY, *TILED) for kind in score_kinds)
-    return Staging(elements * size + extra, whole)
-
-
-def _dkv_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
-                 score_kinds: tuple[Kind, ...]) -> Staging:
-    """Modelled Triton dK/dV shared memory (`whole=True` when allocator liveness overlap gives a bound)."""
-    query, value = ba.arguments["query"], ba.arguments["value"]
-    size = jnp.dtype(query.dtype).itemsize
-    width, value_width = query.shape[-1], value.shape[-1]
-    rows, keys, stages = config.block_q, config.block_k, config.dkv_stages
-    staged = _Staged.of(target, query.dtype, keys)
-    # The spans' start and end, the forward's peak, total, anchor, delta and key index, a query's ids and
-    # each per-query score parameter.
-    words = 7 + (ba.arguments.get("query_ids") is not None) + sum(kind is Kind.QUERY for kind in score_kinds)
-    streamed = staged.buffers(stages) * rows * (width + value_width)
-    elements = streamed + keys * (width + value_width) + rows * keys
-    extra = 4 * words * (stages - 1) * rows
-    issuers = target.architecture.issuers
-    whole = jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or staged.warpgroup or "wgmma" in issuers
-    if whole:
-        # The walk's widest tile between its products, its query rows by its keys or its widths, fp32 (an
-        # fp16 call's four score tiles and two of it), and a query row's word a buffered stage.
-        widest = rows * max(width, value_width, keys)
-        fp16 = jnp.dtype(query.dtype) == jnp.dtype(jnp.float16)
-        extra += 4 * ((4 * rows * keys + 2 * widest) if fp16 else widest) + 4 * 2 * (stages - 1) * rows
-    # A head's parameter staged where a product of its query rows issues on tcgen05.
+    rows, keys = config.block_q, config.block_k
+    held, step, stages = (rows, keys, config.dq_stages) if dq else (keys, rows, config.dkv_stages)
+    staged = _Staged.of(target, query.dtype, held)
+    elements = (held + staged.buffers(stages) * step) * (width + value_width)
+    fp16 = jnp.dtype(query.dtype) == jnp.float16
+    tiled = rows * keys
+    if dq:
+        if staged.fp32 or (not staged.warpgroup and rows < value_width):
+            elements += tiled
+        if staged.fp32 and blocked(width) and blocked(keys):
+            elements += keys * width  # Restaged along the keys for the dQ product.
+        if fp16:
+            elements += tiled
+        if staged.tensor_memory:
+            elements += keys * width + tiled
+        whole = fp16 or staged.tensor_memory
+        extra = staged.barrier_bytes(3)
+    else:
+        elements += tiled
+        # Two interval bounds, five softmax rows, optional ids and per-query score parameters.
+        words = 7 + (ba.arguments.get("query_ids") is not None) + score_kinds.count(Kind.QUERY)
+        extra = 4 * words * (stages - 1) * rows
+        whole = (jnp.dtype(query.dtype) != jnp.bfloat16 or staged.warpgroup
+                 or "wgmma" in target.architecture.issuers)
+        if whole:
+            widest = rows * max(width, value_width, keys)
+            extra += 4 * ((4 * tiled + 2 * widest) if fp16 else widest) + 8 * (stages - 1) * rows
     queried = _Staged.of(target, query.dtype, rows).tensor_memory
-    extra += sum(_param_staged(kind, rows, keys, stages, tensor_memory=queried, summed=True)
+    extra += sum(_param_staged(kind, rows, keys, stages, tensor_memory=queried, summed=not dq)
                  for kind in score_kinds)
-    whole |= any(kind in (Kind.KEY, *TILED) for kind in score_kinds)
-    return Staging(elements * size + extra, whole)
+    return Staging(elements * jnp.dtype(query.dtype).itemsize + extra,
+                   whole or any(kind in (Kind.KEY, *TILED) for kind in score_kinds))
 
 
 def _per_row(query: jax.Array, param: jax.Array) -> outputs.Output:
@@ -958,138 +876,96 @@ def _geometry(query, key, value):
     return batch, queries, heads, width, keys, value_width, heads // kv_heads
 
 
-def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
-               sums, start, end, query_ids, key_ids, score_params, *, blocks, score_mod,
-               score_kinds: tuple[Kind, ...], scale: float, prescale: float, grad_scale: float,
-               how: algebra.Recompute, block_q: int, block_k: int, warps: int, stages: int, accurate: bool,
-               interpret: bool, offset: jax.Array | None = None) -> tuple[jax.Array, ...]:
-    """Launch the Triton dQ kernel across `(q_blocks, batch, heads)`."""
+def _backward_launch(query, key, value, dout, *statistics, spans, score_params, blocks, score_kinds,
+                     block_q: int, block_k: int, config: BackwardTiles, dq: bool, interpret: bool,
+                     offset=None, **options):
+    """Tile one axis and expose the full other axis to the resident program."""
     from jax.experimental.pallas import triton as plgpu
 
     batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
-    bounds = jnp.stack([blocks.lo, blocks.hi], axis=-1).astype(jnp.int32)
+    start, end, query_ids, key_ids = spans
     ids = query_ids is not None
-    per_query = pl.BlockSpec((None, block_q), lambda i, b, h: (b, i))
-    per_head = pl.BlockSpec((None, None, block_q), lambda i, b, h: (b, h, i))
-    q_value_spec = _tensor_spec(block_q, value_width)
-    in_specs = [pl.BlockSpec((None, None, 2), lambda i, b, h: (b, i, 0)),
-                *_spans_specs(per_query, pl.BlockSpec((None, keys), lambda i, b, h: (b, 0)), ids,
-                              start.shape[2] if start.ndim == 3 else None),
-                _tensor_spec(block_q, width), _tensor_spec(keys, width, fixed=True, group=group),
-                _tensor_spec(keys, value_width, fixed=True, group=group), q_value_spec,
-                per_head, per_head, per_head, per_head, per_head, q_value_spec, per_head]
-    arrays = [bounds, start, end, *([query_ids, key_ids] if ids else []), query, key, value, dout, peak,
-              total, initial_term, maximum, key_index, anchor_value, shift]
-    if sums is not None:
-        in_specs += [pl.BlockSpec((None, None, block_q, value_width), lambda i, b, h: (b, h, i, 0)),
-                     per_head, per_head, per_head]
-        arrays += list(sums)
-    if offset is not None:
-        in_specs.append(per_head)
-        arrays.append(offset)
-    for param, kind in zip(score_params, score_kinds, strict=True):
-        in_specs.append(_param_spec(kind, param, block_q, keys))
-        arrays.append(param)
+    q, k = (block_q, keys) if dq else (queries, block_k)
+    bounds = (blocks.lo, blocks.hi) if dq else (blocks.q_lo, blocks.q_hi)
+    q_span = pl.BlockSpec((None, q), lambda i, b, h: (b, i if dq else 0))
+    k_span = pl.BlockSpec((None, k), lambda i, b, h: (b, 0 if dq else i))
+    per_head = pl.BlockSpec((None, None, q), lambda i, b, h: (b, h, i if dq else 0))
+    q_value = _tensor_spec(q, value_width, fixed=not dq)
+    inputs = [pl.BlockSpec((None, None, 2), lambda i, b, h: (b, i, 0)),
+              *_spans_specs(q_span, k_span, ids, start.shape[2] if start.ndim == 3 else None),
+              _tensor_spec(q, width, fixed=not dq), _tensor_spec(k, width, fixed=dq, group=group),
+              _tensor_spec(k, value_width, fixed=dq, group=group), q_value, *[per_head] * 5]
+    arrays = [jnp.stack(bounds, axis=-1).astype(jnp.int32), start, end,
+              *([query_ids, key_ids] if ids else []), query, key, value, dout]
     rows, positions, heads_of, depth = (outputs.axis(query, index) for index in range(4))
-    out_shape = [outputs.output(jnp.float32, rows, positions, heads_of, depth),
-                 *[outputs.output(jnp.float32, rows, heads_of, positions)] * 6,
-                 outputs.output(jnp.int32, rows, heads_of, positions)]
-    out_specs = [_tensor_spec(block_q, width), *[per_head] * 7]
-    for param, kind in zip(score_params, score_kinds, strict=True):
-        match kind:
-            case Kind.HEAD:
-                out_shape.append(outputs.output(jnp.float32, positions // block_q, rows, heads_of, 1))
-                out_specs.append(pl.BlockSpec((None, None, None, 1), lambda i, b, h: (i, b, h, 0)))
-            case Kind.QUERY:
-                out_shape.append(_per_row(query, param))
-                out_specs.append(per_head)
-    kernel = functools.partial(_dq_kernel, ids=ids, score_kinds=score_kinds,
-                               score_mod=score_mod, scale=scale, prescale=prescale, grad_scale=grad_scale,
-                               how=how, block_k=block_k, split=sums is not None, accurate=accurate,
-                               interpret=interpret, offset=offset is not None)
-    return tuple(launches.pallas_call(
-        kernel, grid=(queries // block_q, batch, heads), in_specs=in_specs, out_specs=out_specs,
-        out_shape=out_shape, interpret=interpret, name="attention_dq",
-        compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages),
-    )(*arrays))
-
-
-def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, start, end, query_ids,
-                key_ids, score_params, *, blocks, score_mod, score_kinds: tuple[Kind, ...], scale: float,
-                prescale: float, grad_scale: float, how: algebra.Recompute, block_q: int, block_k: int,
-                warps: int, stages: int, accurate: bool, interpret: bool) -> tuple[jax.Array, ...]:
-    """Launch the Triton dK/dV kernel across `(k_blocks, batch, heads)`."""
-    from jax.experimental.pallas import triton as plgpu
-
-    batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
-    ranges = jnp.stack([blocks.q_lo, blocks.q_hi], axis=-1).astype(jnp.int32)
-    ids = query_ids is not None
-    whole_queries = pl.BlockSpec((None, queries), lambda j, b, h: (b, 0))
-    whole_head = pl.BlockSpec((None, None, queries), lambda j, b, h: (b, h, 0))
-    in_specs = [pl.BlockSpec((None, None, 2), lambda j, b, h: (b, j, 0)),
-                *_spans_specs(whole_queries, pl.BlockSpec((None, block_k), lambda j, b, h: (b, j)), ids,
-                              start.shape[2] if start.ndim == 3 else None),
-                _tensor_spec(queries, width, fixed=True), _tensor_spec(block_k, width, group=group),
-                _tensor_spec(block_k, value_width, group=group),
-                _tensor_spec(queries, value_width, fixed=True), *[whole_head] * 5]
-    arrays = [ranges, start, end, *([query_ids, key_ids] if ids else []), query, key, value, dout, peak,
-              total, anchor, delta, key_index]
-    for param, kind in zip(score_params, score_kinds, strict=True):
-        in_specs.append(_param_spec(kind, param, queries, block_k, walked="keys"))
-        arrays.append(param)
-    rows, heads_of, padded = outputs.axis(query, 0), outputs.axis(query, 2), outputs.axis(key, 1)
-    out_shape = [outputs.output(jnp.float32, rows, padded, heads_of, outputs.axis(query, 3)),
-                 outputs.output(jnp.float32, rows, padded, heads_of, outputs.axis(value, 3))]
-    out_specs = [_tensor_spec(block_k, width), _tensor_spec(block_k, value_width)]
     aliases = {}
+    if dq:
+        *stats, sums = statistics
+        arrays.extend(stats)
+        inputs.extend((q_value, per_head))
+        if sums is not None:
+            inputs.extend((pl.BlockSpec((None, None, q, value_width), lambda i, b, h: (b, h, i, 0)),
+                           per_head, per_head, per_head))
+            arrays.extend(sums)
+        if offset is not None:
+            inputs.append(per_head)
+            arrays.append(offset)
+        shapes = [outputs.output(jnp.float32, rows, positions, heads_of, depth),
+                  *[outputs.output(jnp.float32, rows, heads_of, positions)] * 6,
+                  outputs.output(jnp.int32, rows, heads_of, positions)]
+        specs = [_tensor_spec(q, width), *[per_head] * 7]
+        options.update(block_k=block_k, split=sums is not None, offset=offset is not None)
+        count, warps, stages = queries // q, config.dq_warps, config.dq_stages
+    else:
+        arrays.extend(statistics)
+        shapes = [outputs.output(jnp.float32, rows, outputs.axis(key, 1), heads_of, outputs.axis(x, 3))
+                  for x in (query, value)]
+        specs = [_tensor_spec(k, width), _tensor_spec(k, value_width)]
+        options.update(block_q=block_q)
+        count, warps, stages = keys // k, config.dkv_warps, config.dkv_stages
+    arrays.extend(score_params)
+    inputs.extend(_param_spec(kind, param, q, k, walked="queries" if dq else "keys")
+                  for param, kind in zip(score_params, score_kinds, strict=True))
     for param, kind in zip(score_params, score_kinds, strict=True):
-        if kind == Kind.KEY:
-            out_shape.append(_per_row(query, param))
-            out_specs.append(pl.BlockSpec((None, None, block_k), lambda j, b, h: (b, h, j)))
-        elif kind in TILED:
-            spec = (pl.BlockSpec((None, None, queries, block_k), lambda j, b, h: (b, h, 0, j))
-                    if kind is Kind.TILE
-                    else pl.BlockSpec((None, None, queries, param.shape[-1]), lambda j, b, h: (b, h, 0, 0)))
-            aliases[len(arrays)] = len(out_shape)
-            in_specs.append(spec)
-            arrays.append(launches.filled((query.shape[0], query.shape[2], *param.shape[2:]), jnp.float32,
-                                          query, dout))
-            out_shape.append(_per_row(query, param))
-            out_specs.append(spec)
-    kernel = functools.partial(_dkv_kernel, ids=ids, score_kinds=score_kinds,
-                               score_mod=score_mod, scale=scale, prescale=prescale, grad_scale=grad_scale,
-                               how=how, block_q=block_q, accurate=accurate, interpret=interpret)
+        if kind not in (DQ_GRADS if dq else DKV_GRADS):
+            continue
+        if kind is Kind.HEAD:
+            shapes.append(outputs.output(jnp.float32, positions // q, rows, heads_of, 1))
+            specs.append(pl.BlockSpec((None, None, None, 1), lambda i, b, h: (i, b, h, 0)))
+            continue
+        shapes.append(_per_row(query, param))
+        if kind in TILED:
+            # Each key program writes only the query rows it reaches.
+            spec = (pl.BlockSpec((None, None, q, k), lambda i, b, h: (b, h, 0, i)) if kind is Kind.TILE
+                    else pl.BlockSpec((None, None, q, param.shape[-1]), lambda i, b, h: (b, h, 0, 0)))
+            aliases[len(arrays)] = len(specs)
+            inputs.append(spec)
+            arrays.append(launches.filled((batch, heads, *param.shape[2:]), jnp.float32, query, dout))
+        else:
+            spec = per_head if dq else pl.BlockSpec((None, None, k), lambda i, b, h: (b, h, i))
+        specs.append(spec)
+    kernel = functools.partial(_dq_kernel if dq else _dkv_kernel, ids=ids, score_kinds=score_kinds,
+                               interpret=interpret, **options)
     return tuple(launches.pallas_call(
-        kernel, grid=(keys // block_k, batch, heads), in_specs=in_specs, out_specs=out_specs,
-        out_shape=out_shape, input_output_aliases=aliases, interpret=interpret,
-        name="attention_dkv",
-        compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages),
-    )(*arrays))
+        kernel, grid=(count, batch, heads), in_specs=inputs, out_specs=specs, out_shape=shapes,
+        input_output_aliases=aliases, interpret=interpret, name="attention_dq" if dq else "attention_dkv",
+        compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages))(*arrays))
 
 
-def _backward_op(*, score_mod, score_kinds: tuple[Kind, ...], score_dtypes: tuple[str, ...], scale: float,
-                 prescale: float, split: bool, natural: bool, accurate: bool,
-                 initial: bool) -> TritonBackward:
-    """Build a `TritonBackward` matching a forward of `(scale, score_mod, natural, initial, prescale)`."""
-    how = program.recompute_for(scale, score_mod, natural=natural, initial=initial, prescale=prescale)
-    return TritonBackward(score_mod=score_mod, score_kinds=score_kinds, scale=scale,
-                          score_dtypes=score_dtypes, split=split, how=how, accurate=accurate,
-                          prescale=prescale)
-
-
-def backward_unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
-                      hooks: Hooks | None, dout: jax.Array, *, residuals: tuple, scale: float | None = None,
-                      natural: bool = NATURAL, accurate: bool = ACCURATE, certified: bool = False
-                      ) -> Refusal | None:
-    """Refusal reason if no backward config fits (and certifies when `certified=True`), else None."""
-    hooks = Hooks() if hooks is None else hooks
-    walked_initial(hooks.initial)
-    dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
-    call = padded_call(query, key, value, spans, hooks, BLOCK)
-    arrays, params, _ = launch_arguments(query, key, value, call, hooks, dout, residuals, scale=scale)
-    op = _backward_op(**params, split=True, natural=natural, accurate=accurate,
-                      initial=hooks.initial is not None)
-    return _holding(op, op.bind(*arrays, interpret=False), "backward", certified=certified)
+def bind_backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate,
+                  rounded, interpret, offset, split=True):
+    """Bind exactly the launch whose fit the route checks, including optional row offsets."""
+    arrays, params, finish = program.bind_backward(
+        functools.partial(forward, scale=scale, residuals=Kept.SPLIT, natural=natural, interpret=interpret),
+        query, key, value, spans, hooks, dout, residuals, block=BLOCK, scale=scale, rounded=rounded,
+        offset=offset)
+    how = program.recompute_for(params["scale"], params["score_mod"], natural=natural,
+                                initial=hooks is not None and hooks.initial is not None,
+                                prescale=params["prescale"])
+    split = split or algebra.headroom(value.dtype) or not spans.excluded
+    op = TritonBackward(**params, split=split, how=how, accurate=accurate)
+    bound = op.bind(*arrays, interpret=interpret)
+    return functools.partial(_holding, op, bound, "backward"), lambda: finish(op.run_bound(bound))
 
 
 def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,
@@ -1100,16 +976,7 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     """Run backward attention on the Pallas-Triton mainloop (`TritonBackward`)."""
     if reason := refused(spans, hooks):
         raise NotImplementedError(reason)
-    initial = hooks is not None and hooks.initial is not None
-    # Scaled-walk values and unexcluded massless rows read D from the forward split sums.
-    split = split or algebra.headroom(value.dtype) or not spans.excluded
-
-    def launch(*arrays, **params):
-        return _backward_op(**params, split=split, natural=natural, accurate=accurate,
-                            initial=initial)(*arrays, interpret=interpret)
-
-    return program.backward_call(
-        lambda q, k, v, sp, h: forward(q, k, v, sp, h, scale=scale, residuals=Kept.SPLIT, natural=natural,
-                                       interpret=interpret),
-        launch, query, key, value, spans, hooks, dout, residuals, block=BLOCK, scale=scale, rounded=rounded,
-        offset=offset)
+    _, run = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, split=split,
+                           scale=scale, natural=natural, accurate=accurate, interpret=interpret,
+                           rounded=rounded, offset=offset)
+    return run()

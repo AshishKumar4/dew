@@ -226,8 +226,9 @@ def _zero_glue_trace_evidence(traced):
         and assembled.kernel_of(eq.params["meshes"][0].kernel_name)[0].startswith("attention_forward")
         and isinstance(eq.invars[0].aval, ShapedArray)]
     merge_s_shapes = [
-        tuple(eq.invars[1].aval.shape) for eq in eqns
-        if eq.primitive is merged.merged_padded_p and isinstance(eq.invars[1].aval, ShapedArray)]
+        (tuple(eq.invars[0].aval.shape), tuple(eq.invars[1].aval.shape)) for eq in eqns
+        if eq.primitive is merged.merged_padded_p and isinstance(eq.invars[0].aval, ShapedArray)
+        and isinstance(eq.invars[1].aval, ShapedArray)]
     pads = [tuple(eq.outvars[0].aval.shape) for eq in eqns
             if eq.primitive is jax.lax.pad_p and isinstance(eq.outvars[0].aval, ShapedArray)
             and eq.outvars[0].aval.dtype == jnp.bfloat16]
@@ -302,7 +303,11 @@ def test_decode_and_inference_variants_compile_spill_free(generation_name):
     for run in runs([by_name["packed"]]):
         split_q_shapes, merge_s_shapes, pads, stat_transposes = run["trace_evidence"]
         assert split_q_shapes and all(shape == (8, 8, 4, 128) for shape in split_q_shapes)
-        assert merge_s_shapes and all(shape[:3] == (8, 2, 8) for shape in merge_s_shapes)
+        assert merge_s_shapes
+        for values, stats in merge_s_shapes:
+            assert stats[:3] == (8, 2, 8) and values[:2] == (8, stats[3])
+            if generation_name == "sm80":
+                assert values[2:] == (4, 8, 128), values
         assert not pads and not stat_transposes
 
 

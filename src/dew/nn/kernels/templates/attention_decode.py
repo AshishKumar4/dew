@@ -231,13 +231,12 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
                    bound: Callable, single_launch: tuple, finished: tuple[Hook, int] | None
                    ) -> tuple[int, attention_mosaic.Tiles] | None:
     """Rank 1 and `counts` slices with their streaming key tiles by walk and merge cost."""
-    merge_cache: dict[tuple[int, int, int], float] = {}
+    merge_cache: dict[tuple, float] = {}
 
     def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float:
         launch = merge_launch_for(query, value, spans, hooks, tile, slices, staged=staged, scale=scale,
                                   target=target, finished=finished)
-        # All other MergeLaunch fields are loop-invariant across `(slices, tile)`.
-        key_m = (slices, launch.padded.shape[2], launch.padded.shape[4])
+        key_m = (launch.padded.shape, launch.stacked.shape)
         if key_m not in merge_cache:
             seconds = merged.priced_launch(launch, target)
             merge_cache[key_m] = 0.0 if seconds is None else seconds
@@ -300,20 +299,22 @@ def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config:
                      slices: int, *, staged, scale: float | None, target: targets.GpuTarget,
                      finished: tuple[Hook, int] | None) -> merged.MergeLaunch:
     """Price the merge at the same padded extents and output hook as its walk."""
+    spec = merge_spec(query, spans, hooks, scale=scale)
     batch, queries, heads = query.shape[:3]
     if slices == 1:
         rows, width = queries, value.shape[-1]
+        value_rows = rows
     else:
         # As the launch pads its call (`padded_call`: its queries at its consumers' tiles) and its columns
         # (`attention_mosaic._width`: `head_width`'s, then its family's column unit at the dtype it stages,
         # `_columns`; an fp32 step's bf16 parts pad 32 columns to 64).
         rows = axes.whole(max(queries, 1), config.query_multiple)
         family = attention_mosaic.bundle_of(config, staged, target=target)
+        value_rows = config.split_value_rows(family, spec, queries) or rows
         width = attention_mosaic._width(value.shape[-1], family, staged)
-    padded = jax.ShapeDtypeStruct((batch, slices, rows, heads, width), jnp.float32)
+    padded = jax.ShapeDtypeStruct((batch, slices, value_rows, heads, width), jnp.float32)
     stacked = jax.ShapeDtypeStruct((batch, 2, heads, slices, rows), jnp.float32)
     output, out_heads = (NO_HOOK, None) if finished is None else finished
-    spec = merge_spec(query, spans, hooks, scale=scale)
     return merged.merge_launch(spec, padded, stacked, queries=queries, width=value.shape[-1],
                                initial=None if hooks is None else hooks.initial,
                                out_dtype=None if finished is None else query.dtype, out_heads=out_heads,

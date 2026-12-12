@@ -81,8 +81,10 @@ def within(keys: jax.Array, start: jax.Array, end: jax.Array,
            ids: tuple[jax.Array, jax.Array] | None = None) -> jax.Array:
     """Visibility predicate for `keys` against `[start, end)` (or multi-run union) and document `ids`."""
     if start.ndim > keys.ndim:
-        held = [(keys >= start[..., run]) & (keys < end[..., run]) for run in range(start.shape[-1])]
-        seen = functools.reduce(operator.or_, held)
+        def sees(i):
+            return (keys >= start[..., i]) & (keys < end[..., i])
+
+        seen = jax.lax.fori_loop(1, start.shape[-1], lambda i, mask: mask | sees(i), sees(0))
     else:
         seen = (keys >= start) & (keys < end)
     return seen if ids is None else seen & (ids[0] == ids[1])
@@ -575,19 +577,14 @@ def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:
         first = jnp.full((2 * leaves,), big, jnp.int32)
         last = jnp.zeros((2 * leaves,), jnp.int32)
         left, right = lo + leaves, jnp.where(hi > lo, hi, lo) + leaves
-        # Node 0 is no node of the tree: an update a range does not make lands there, never read.
+        # Both ends at this level are independent. Send absent updates to node 0,
+        # which is outside every root-to-leaf path.
         for _ in range(levels):
-            taken = (left < right) & (left % 2 == 1)
-            node = jnp.where(taken, left, 0)
-            first, last = first.at[node].min(jnp.where(taken, block, big)), last.at[node].max(
-                jnp.where(taken, block + 1, 0))
-            left = jnp.where(taken, left + 1, left)
-            taken = (left < right) & (right % 2 == 1)
-            right = jnp.where(taken, right - 1, right)
-            node = jnp.where(taken, right, 0)
-            first, last = first.at[node].min(jnp.where(taken, block, big)), last.at[node].max(
-                jnp.where(taken, block + 1, 0))
-            left, right = left // 2, right // 2
+            active = left < right
+            nodes = jnp.stack((jnp.where(active & (left % 2 != 0), left, 0),
+                               jnp.where(active & (right % 2 != 0), right - 1, 0)))
+            first, last = first.at[nodes].min(block), last.at[nodes].max(block + 1)
+            left, right = (left + 1) // 2, right // 2
         above = (jnp.arange(key_blocks, dtype=jnp.int32)[:, None] + leaves) >> jnp.arange(levels)[None, :]
         q_hi = jnp.max(last[above], axis=-1)
         return jnp.where(q_hi > 0, jnp.min(first[above], axis=-1), 0), q_hi
@@ -1427,52 +1424,39 @@ def blocked(depth: int) -> bool:
     return depth % FP32_BLOCK == 0 and blocks >= 2 and not blocks & (blocks - 1)
 
 
-def _compensated_blocks(lefts: list[jax.Array], rights: list[jax.Array],
-                        reduce_block: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
+def _product(a, b, *, interpret: bool, rows: bool):
+    """The dot and its paired row reduction share the declared precision and the depth split."""
+    rhs = b.ndim - 1 if rows else 0
+    if interpret:
+        from dew.nn.kernels.templates import product
+        from dew.nn.precision import products_dtype
+
+        batch = tuple(range(a.ndim - 1)) if rows else ()
+        declared = product.declared(products_dtype(a, b), None, outputs=(jnp.float32,))
+        return product.interpreted(declared, a, b, (((a.ndim - 1,), (rhs,)), (batch, batch)))
+    from dew.algebra.error import triton_dot
     from dew.nn.precision import issued_total
 
-    return issued_total(reduce_block(left, right) for left, right in zip(lefts, rights, strict=True))
+    def dot(x, y):
+        return jnp.sum(x * y, axis=-1) if rows else triton_dot(x, y, ieee=True)
 
-
-def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
-    """Triton fp32-accumulated `a @ b` with `FP32_BLOCK`-blocked TwoSum compensation for fp32 operands."""
-    if interpret:
-        return interpreted_dot(a, b)
-    from dew.algebra.error import triton_dot
-
-    dot = functools.partial(triton_dot, ieee=True)
     if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
         return dot(a, b)
     blocks = a.shape[-1] // FP32_BLOCK
-    return _compensated_blocks(jnp.split(a, blocks, axis=-1), jnp.split(b, blocks, axis=0), dot)
+    return issued_total(dot(x, y) for x, y in zip(jnp.split(a, blocks, axis=-1),
+                                                  jnp.split(b, blocks, axis=rhs), strict=True))
+
+
+def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
+    return _product(a, b, interpret=interpret, rows=False)
 
 
 def kernel_rows(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
-    """Row dot product `a · b` matching `kernel_dot`'s `FP32_BLOCK` TwoSum blocking on fp32."""
-    if interpret:
-        return interpreted_rows(a, b)
-    if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
-        return jnp.sum(a * b, axis=-1)
-    blocks = a.shape[-1] // FP32_BLOCK
-    return _compensated_blocks(jnp.split(a, blocks, axis=-1), jnp.split(b, blocks, axis=-1),
-                               lambda x, y: jnp.sum(x * y, axis=-1))
+    return _product(a, b, interpret=interpret, rows=True)
 
 
-def interpreted_dot(a: jax.Array, b: jax.Array) -> jax.Array:
-    from dew.nn.kernels.templates import product
-    from dew.nn.precision import products_dtype
-
-    declared = product.declared(products_dtype(a, b), None, outputs=(jnp.float32,))
-    return product.interpreted(declared, a, b, (((a.ndim - 1,), (0,)), ((), ())))
-
-
-def interpreted_rows(a: jax.Array, b: jax.Array) -> jax.Array:
-    from dew.nn.kernels.templates import product
-    from dew.nn.precision import products_dtype
-
-    declared = product.declared(products_dtype(a, b), None, outputs=(jnp.float32,))
-    batch = tuple(range(a.ndim - 1))
-    return product.interpreted(declared, a, b, (((a.ndim - 1,), (b.ndim - 1,)), (batch, batch)))
+interpreted_dot = functools.partial(kernel_dot, interpret=True)
+interpreted_rows = functools.partial(kernel_rows, interpret=True)
 
 
 def power_of_two(width: int) -> int:
@@ -1536,6 +1520,15 @@ class PaddedCall:
             return self.key.shape[1]
         return self.table.shape[1] * self.page
 
+    def initial(self, start: Initial | None, fill: float) -> tuple | None:
+        """Pad the resumed state to the query and value tiles of this walk."""
+        if (state := walked_initial(start)) is None:
+            return None
+        return self.rows(state.m, fill), self.rows(state.total), self.values(state.acc)
+
+    def values(self, array: jax.Array) -> jax.Array:
+        return jnp.pad(self.rows(array), ((0, 0),) * 3 + ((0, self.value.shape[-1] - array.shape[-1]),))
+
     def rows(self, array: jax.Array, fill: float = 0.0) -> jax.Array:
         pad = [(0, 0), (0, 0), (0, self.query.shape[1] - array.shape[2]), *[(0, 0)] * (array.ndim - 3)]
         return jnp.pad(array, pad, constant_values=fill)
@@ -1563,38 +1556,35 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
             raise ValueError(f"a paged call's pages of {key.shape[2]} keys pad to no whole {block}-key block")
         table = jnp.pad(table, ((0, 0), (0, whole(keys, block) // key.shape[2] - table.shape[1])))
 
-    def pad(array, rows, columns):
-        if rows == array.shape[1] and columns == array.shape[3]:
+    def pad(array: jax.Array, count: int, columns: int | None = None) -> jax.Array:
+        extra = count - array.shape[1]
+        width = 0 if columns is None else columns - array.shape[-1]
+        if not (extra or width):
             return array
-        return jnp.pad(array, ((0, 0), (0, rows - array.shape[1]), (0, 0), (0, columns - array.shape[3])))
+        dims = [(0, 0)] * array.ndim
+        dims[1] = (0, extra)
+        if width:
+            dims[-1] = (0, width)
+        return jnp.pad(array, dims)
 
-    def pad_rows(array: jax.Array, rows: int) -> jax.Array:
-        if rows == array.shape[1]:
-            return array
-        return jnp.pad(array, ((0, 0), (0, rows - array.shape[1]), *((0, 0),) * (array.ndim - 2)))
-
-    def pad_ids(array: jax.Array | None, rows: int) -> jax.Array | None:
-        return None if array is None else pad_rows(array, rows)
-
-    def pool(array: jax.Array, columns: int) -> jax.Array:
+    def operand(array, columns):
+        if table is None:
+            return pad(array, padded_k, columns)
         flat = array.reshape(array.shape[0], -1, array.shape[-1])
-        return flat if columns == flat.shape[-1] else jnp.pad(flat, ((0, 0), (0, 0),
-                                                                     (0, columns - flat.shape[-1])))
+        return pad(flat, flat.shape[1], columns)
 
-    if table is not None:
-        padded_key, padded_value = pool(key, padded_d), pool(value, padded_dv)
-    else:
-        padded_key, padded_value = pad(key, padded_k, padded_d), pad(value, padded_k, padded_dv)
+    padded_key, padded_value = operand(key, padded_d), operand(value, padded_dv)
     # Intervals each of several queries' (a decode step's packed positions) stay a position each where the
     # caller's programs read them by position (`by_position`: the Mosaic forward's); an interval a query
     # elsewhere.
     if not by_position:
         spans = spans.per_query()
     start, end = ((spans.start, spans.end) if spans.per_span > 1
-                  else (pad_rows(spans.start, padded_q), pad_rows(spans.end, padded_q)))
+                  else (pad(spans.start, padded_q), pad(spans.end, padded_q)))
     padded_query = pad(query, padded_q, padded_d) if pad_query else query
     return PaddedCall(padded_query, padded_key, padded_value, start, end,
-                   pad_ids(spans.query_ids, padded_q), pad_ids(spans.key_ids, padded_k),
+                   None if spans.query_ids is None else pad(spans.query_ids, padded_q),
+                   None if spans.key_ids is None else pad(spans.key_ids, padded_k),
                    tuple(pad_score(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),
@@ -1743,8 +1733,7 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
     else:
         maxima, totals, anchors, split = residuals
         key_index = call.rows(anchors.astype(jnp.int32))
-        widened = ((0, 0),) * 3 + ((0, call.value.shape[-1] - value_width),)
-        others = jnp.pad(call.rows(split.others.astype(jnp.float32)), widened)
+        others = call.values(split.others.astype(jnp.float32))
         own, others_total = call.rows(split.own), call.rows(split.others_total)
         shift = call.rows(split.shift.astype(jnp.float32))
         # The anchor key's value row for each query, `[B, Qp, H, Dvp]`, a key head's for its query heads;
@@ -1942,8 +1931,8 @@ def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.A
         acc=((cotangent * inverse[..., None]) * factor[..., None]).astype(state.acc.dtype))
 
 
-def _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare,
-                        compact: bool = False, offset: jax.Array | None = None):
+def gradient_operands(query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare=padded_call,
+                      compact: bool = False, offset: jax.Array | None = None):
     """Prepare backward operands once. Both the query-only and full result restore the same
     per-head powers, query scale, dtype and unpadded boundaries."""
     hooks = Hooks() if hooks is None else hooks
@@ -1963,7 +1952,7 @@ def _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals
     offset = None if offset is None else shifted(offset.astype(jnp.float32), -shift[..., None])
     arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout, residuals,
                                                            scale=scale, output_shift=shift, offset=offset)
-    return launch(*arrays, **params), shift, hooks, params["score_kinds"], starts, cotangent
+    return arrays, params, (shift, hooks, starts, cotangent)
 
 
 def _shifted_heads(shift, *arrays):
@@ -1976,10 +1965,11 @@ def _shifted_heads(shift, *arrays):
 
 def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare,
                    compact: bool = False, offset: jax.Array | None = None):
-    out, shift, *_ = _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals,
-                                        block=block, scale=scale, prepare=prepare, compact=compact,
-                                        offset=offset)
-    return _shifted_heads(shift, out[0])[0][:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
+    arrays, params, (shift, *_) = gradient_operands(
+        query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,
+        compact=compact, offset=offset)
+    dq = launch(*arrays, **params)[0]
+    return _shifted_heads(shift, dq)[0][:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
 
 
 @overload
@@ -2008,9 +1998,17 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               offset: jax.Array | None = None) -> Gradients | tuple[Gradients, BackwardRows]:
     """Run backward mainloop `launch`, restore per-head shifts, reduce score-hook and initial gradients,
     and slice outputs back to unpadded shapes."""
-    outputs, shift, hooks, kinds, starts, cotangent = _launched_gradients(
-        launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,
+    arrays, params, held = gradient_operands(
+        query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,
         compact=compact, offset=offset)
+    found, rows = restored_gradients(launch(*arrays, **params), query, key, value, held, rounded=rounded,
+                                     certify=certify)
+    return found if rows is None else (found, rows)
+
+
+def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certify: bool = False):
+    """Restore the gradients from a launch prepared by `gradient_operands`."""
+    shift, hooks, starts, cotangent = held
     state = hooks.initial
     batch, queries, heads, width = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
@@ -2018,7 +2016,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     # A certify form's launch returns last the D `split_delta` took (`BackwardRows.prior`).
     outputs, prior = (outputs[:-1], outputs[-1]) if certify else (outputs, None)
     dq, *softmax, chosen = outputs[:8]
-    split = 8 + sum(kind in DQ_GRADS for kind in kinds)
+    split = 8 + sum(kind in DQ_GRADS for kind in kinds_of(hooks.score.sides))
     dq_grads = iter(outputs[8:split])
     dk, dv, *key_grads = outputs[split:]
     delta, anchor, peak, total, mass, lost = (array[:, :, :queries] for array in softmax)
@@ -2065,4 +2063,4 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
                       tuple(grad.astype(param.value.dtype) for grad, param in zip(grads, hooks.score.sides,
                                                                                   strict=True)),
                       initial)
-    return found if rows is None else (found, rows)
+    return found, rows

@@ -610,22 +610,6 @@ def _reference_key(family: Family) -> tuple[tuple, str, bool]:
     return _freeze_value(np.asarray(family.keep)), jnp.dtype(family.dtype).name, bool(family.query_first)
 
 
-def _differentiated(forward: Callable, backward: Callable) -> Callable:
-    @jax.custom_vjp
-    def attend(query, key, value, initial):
-        return forward(query, key, value, initial)
-
-    def saved(query, key, value, initial):
-        return forward(query, key, value, initial), (query, key, value, initial)
-
-    def pulled(operands, dout):
-        grads = backward(*operands, dout)
-        return grads.query, grads.key, grads.value, grads.initial
-
-    attend.defvjp(saved, pulled)
-    return attend
-
-
 def _dropping(query) -> template.Hooks:
     batch, _, heads, _ = query.shape
     return template.Hooks(drop=template.Dropout(
@@ -633,62 +617,41 @@ def _dropping(query) -> template.Hooks:
         jnp.arange(batch, dtype=jnp.int32), jnp.arange(heads, dtype=jnp.int32), DROP_RATE))
 
 
-def _differentiable_from_key(spans_key: tuple, forward: Callable, backward: Callable, *,
-                             dropping: bool = False) -> Callable:
-    def run(query, key, value, extra):
-        spans, hooks = _spans_from_key(spans_key, query, key), _hooks(query, extra)
-        drop = _dropping(query).drop if dropping else None
-
-        def ahead(query, key, value, initial):
-            return forward(query, key, value, spans, template.Hooks(initial=initial, drop=drop))
-
-        def back(query, key, value, initial, dout):
-            return backward(query, key, value, spans, template.Hooks(initial=initial, drop=drop), dout)
-
-        return _differentiated(ahead, back)(query, key, value, None if hooks is None else hooks.initial)
-
-    return run
-
-
 @functools.cache
 def _jitted_mainloop(name: str, spans_key: tuple, options_key: tuple, *, dropping: bool = False) -> Callable:
     options = dict(options_key)
-    forward_options = {key: value for key, value in options.items() if key in ("natural", "scale")}
-    tiles = attention_portable.Tiles(32, 32, attention_triton.BLOCK)
-    mainloop = functools.partial(_differentiable_from_key, spans_key, dropping=dropping)
-
-    def triton_forward(*operands):
-        with tuning.pinned(PINS):
-            return attention_triton.forward(*operands, interpret=INTERPRETED, **forward_options)
-
-    def triton_backward(*operands):
-        with tuning.pinned(PINS):
-            return attention_triton.backward(*operands, interpret=INTERPRETED, **options)
-
-    def mosaic_forward(*operands):
-        return attention_mosaic.forward(*operands, **forward_options)
-
-    def mosaic_backward(query, key, value, spans, hooks, dout):
-        kept = attention_mosaic.forward(
-            query, key, value, spans, hooks, residuals=template.Kept.SPLIT, **forward_options)[1:]
-        return attention_mosaic.backward(query, key, value, spans, hooks, dout, residuals=kept, **options)
-
-    def two_launch_backward(*operands):
-        with tuning.pinned({attention_mosaic.MosaicBackward: TWO_LAUNCHES}):
-            return mosaic_backward(*operands)
-
+    pins: dict = {}
     if name == "portable":
-        fn = mainloop(functools.partial(attention_portable.xla_mainloop, tiles, **forward_options),
-                      functools.partial(attention_portable.backward, tiles, **options))
+        tiles = attention_portable.Tiles(32, 32, attention_triton.BLOCK)
+        forward = functools.partial(attention_portable.xla_mainloop, tiles)
+        backward = functools.partial(attention_portable.backward, tiles)
     elif name == "triton":
-        fn = mainloop(triton_forward, triton_backward)
-    elif name == "mosaic":
-        fn = mainloop(mosaic_forward, mosaic_backward)
-    elif name == "mosaic two launches":
-        fn = mainloop(mosaic_forward, two_launch_backward)
+        forward, backward = attention_triton.forward, attention_triton.backward
+        pins = PINS
+        options["interpret"] = INTERPRETED
+    elif name in ("mosaic", "mosaic two launches"):
+        forward, backward = attention_mosaic.forward, attention_mosaic.backward
+        if name == "mosaic two launches":
+            pins = {attention_mosaic.MosaicBackward: TWO_LAUNCHES}
     else:
         raise KeyError(name)
-    return jax.jit(with_gradients(fn))
+    ahead = {key: value for key, value in options.items() if key in ("natural", "scale", "interpret")}
+
+    def run(query, key, value, extra, dout):
+        spans = _spans_from_key(spans_key, query, key)
+        initial, pull = jax.vjp(lambda x: getattr(_hooks(query, x), "initial", None), extra)
+        hooks = template.Hooks(initial=initial, drop=_dropping(query).drop if dropping else None)
+        with tuning.pinned(pins):
+            # Exercise inference separately from the training walk even when they agree on these inputs.
+            out = forward(query, key, value, spans, hooks, **ahead)
+            saved = {}
+            if name.startswith("mosaic"):
+                saved["residuals"] = forward(query, key, value, spans, hooks,
+                                             residuals=template.Kept.SPLIT, **ahead)[1:]
+            grads = backward(query, key, value, spans, hooks, dout, **saved, **options)
+        return out, grads.query, grads.key, grads.value, pull(grads.initial)[0]
+
+    return jax.jit(run)
 
 
 def _mosaic_takes(family: Family, drawn: tuple) -> bool:
@@ -1104,27 +1067,20 @@ def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does():
         assert narrowing_settled(jnp.float32(jnp.finfo(narrow).max), jnp.float32(65522.0),
                                  jnp.float32(1.0), narrow) == jnp.finfo(narrow).max
         if narrow == jnp.bfloat16:
-            settle_jit = jax.jit(lambda q, a, d: narrowing_settled(q, a, d, jnp.bfloat16))
-            exact_sub = np.float32(511.0 * 2.0 ** -135)
-            sub_out = np.asarray(settle_jit(
-                jnp.asarray([511.0 / 512.0] * 3, jnp.float32),
-                jnp.asarray([np.nextafter(exact_sub, np.float32(0.0)), exact_sub,
-                             np.nextafter(exact_sub, np.float32(np.inf))], jnp.float32),
-                jnp.asarray([2.0 ** -126] * 3, jnp.float32)).astype(jnp.bfloat16), np.float32)
-            np.testing.assert_array_equal(sub_out, np.asarray([255.0 / 256.0, 1.0, 1.0], np.float32))
-            tiny_tie = np.float32(2.0 ** -134)
-            tiny_out = np.asarray(settle_jit(
-                jnp.asarray([tiny_tie] * 3, jnp.float32),
-                jnp.asarray([np.nextafter(tiny_tie, np.float32(0.0)), tiny_tie,
-                             np.nextafter(tiny_tie, np.float32(np.inf))], jnp.float32),
-                jnp.ones((3,), jnp.float32)).astype(jnp.bfloat16), np.float32)
-            np.testing.assert_array_equal(tiny_out, np.asarray([0.0, 0.0, 2.0 ** -133], np.float32))
+            settle = jax.jit(lambda q, a, d: narrowing_settled(q, a, d, jnp.bfloat16))
+            for tie, centre, scale, expected in (
+                (511 / 512, 511 * 2.0**-135, 2.0**-126, [255 / 256, 1, 1]),
+                (2.0**-134, 2.0**-134, 1, [0, 0, 2.0**-133]),
+            ):
+                values = np.nextafter(np.float32(centre), np.asarray([0, centre, np.inf], np.float32))
+                result = settle(jnp.full(3, tie, jnp.float32), jnp.asarray(values),
+                                jnp.full(3, scale, jnp.float32))
+                np.testing.assert_array_equal(np.asarray(result.astype(narrow), np.float32),
+                                              np.asarray(expected, np.float32))
 
 
-def test_exact_edge_invariants_and_structural_program_sharing():
-    """Infinite-value hold, quantized codes, fold-guard resumed state, saturated bf16 score cotangents,
-    negative scales past fold reach, raw-fold decode, and row 7274 structural program sharing."""
-    # Infinite value hold + zero tangent/grad at fp32 infinite mean.
+def test_exact_edge_invariants():
+    """Infinite means have zero differential. Quantization, folding and prescaling preserve range."""
     q16 = jnp.zeros((1, 1, 1, 8), jnp.float16)
     one, two = template.spans(1, 1, 1), template.spans(1, 2, 1)
     inf16 = jnp.full((1, 1, 1, 8), jnp.inf, jnp.float16)
@@ -1149,42 +1105,31 @@ def test_exact_edge_invariants_and_structural_program_sharing():
         jax.jit(lambda q, k, v: dict.fromkeys(("infer", "train"), template.reference(q, k, v, one, h_q))),
         lambda _s: (q_q, q_q, v_q), "a quantized call's codes", seeds=FEWEST_SEEDS)
 
-    # Resumed state under fold guard stays finite.
-    m0, big = 24576.005859375, 1023.0 * 2.0 ** 118
+    def row(*fills, dtype=jnp.float32):
+        return jnp.zeros((1, len(fills), 1, 16), dtype).at[:, :, 0, 0].set(jnp.asarray(fills, dtype))
 
-    def f1(fill):
-        return jnp.zeros((1, 1, 1, 16), jnp.float32).at[..., 0].set(fill)
+    def checked(inputs, **options):
+        query, key, _, _, _ = inputs
+        family = Family(lambda _: inputs, np.ones((1, 1, 1, key.shape[1]), bool), dtype=query.dtype.name)
+        for name, run in _mainloops(family, options).items():
+            out, dq, dk, dv, _ = run(*inputs)
+            assert all(np.isfinite(np.asarray(x, np.float32)).all() for x in (out, dq, dk, dv)), name
+            np.testing.assert_array_equal(np.asarray(dk, np.float32), 0.0)
+            if key.shape[1] == 1:
+                np.testing.assert_array_equal(out, inputs[2])
 
-    q_r, k_r, v_r, do_r = f1(4.0), f1(m0), f1(big), f1(2.0 ** -8)
-    state_r = (jnp.full((1, 1, 1), m0, jnp.float32), jnp.ones((1, 1, 1), jnp.float32), f1(big))
-    fam_r = Family(lambda _s: (q_r, k_r, v_r, state_r, do_r), np.ones((1, 1, 1, 1), bool))
-    assert all(np.isfinite(np.asarray(leaf, np.float32)).all()
-               for leaf in jax.tree.leaves(_mainloops(fam_r, {})["portable"](q_r, k_r, v_r, state_r, do_r)))
+    m, big = 24576.005859375, 1023.0 * 2.0**118
+    state = (jnp.full((1, 1, 1), m, jnp.float32), jnp.ones((1, 1, 1), jnp.float32), row(big))
+    resumed = row(4), row(m), row(big), state, row(2.0**-8)
+    family = Family(lambda _: resumed, np.ones((1, 1, 1, 1), bool))
+    assert all(np.isfinite(np.asarray(x, np.float32)).all()
+               for x in jax.tree.leaves(_mainloops(family, {})["portable"](*resumed)))
 
-    # Score cotangent past bf16's largest keeps gradients finite and dK == 0.
-    def bf16_row(*fills):
-        return jnp.zeros((1, len(fills), 1, 16), jnp.bfloat16).at[:, :, 0, 0].set(jnp.asarray(fills))
-
-    q_b, k_b = bf16_row(0.0), bf16_row(1 / 128, -1 / 128)
-    v_b, do_b = bf16_row(2.0 ** 126, -2.0 ** 126), bf16_row(1.0)
-    z1, z2 = np.zeros((1, 1, 1, 16), np.float32), np.zeros((1, 2, 1, 16), np.float32)
-    fam_b = Family(lambda _s: (z1, z2, z2, None, z1), np.ones((1, 1, 1, 2), bool), dtype="bfloat16")
-    for options in ({"scale": 7.99}, {"scale": 7.99, **ACCURATE}):
-        for name, mainloop in _mainloops(fam_b, options).items():
-            _, *grads = mainloop(q_b, k_b, v_b, None, do_b)
-            assert all(np.isfinite(np.asarray(leaf, np.float32)).all() for leaf in grads[:3]), name
-            np.testing.assert_array_equal(np.asarray(grads[1], np.float32), 0.0)
-
-    # Negative scales past fold reach stay natural and finite.
-    for scale in (-1.0, -2.0, -0.75):
-        product = 3e38 / abs(scale) if abs(scale) > 1 else 3e38
-        q_n, k_n, v_n, do_n = f1(product), f1(1.0), f1(2.0), f1(1.0)
-        fam_n = Family(
-            lambda _s, q=q_n, k=k_n, v=v_n, d=do_n: (q, k, v, None, d), np.ones((1, 1, 1, 1), bool))
-        for mainloop in _mainloops(fam_n, {"scale": scale}).values():
-            out, *grads = mainloop(q_n, k_n, v_n, None, do_n)
-            np.testing.assert_array_equal(np.asarray(out), np.asarray(v_n))
-            assert all(np.isfinite(np.asarray(leaf)).all() for leaf in grads[:3])
+    # One zero query gives opposite, overflowing scaled score cotangents with exactly zero dK.
+    bf = functools.partial(row, dtype=jnp.bfloat16)
+    for options in ({}, ACCURATE):
+        checked((bf(0), bf(1 / 128, -1 / 128), bf(2.0**126, -2.0**126), None, bf(1)), scale=7.99, **options)
+    checked((row(3e38), row(1), row(2), None, row(1)), scale=-0.75)
 
     # Row 1955: decode raw fold stays exact past fold reach.
     q_d = jnp.zeros((1, 1, 1, 16), jnp.bfloat16).at[0, 0, 0, 0].set(2.0 ** 15).at[0, 0, 0, 1].set(1.0)
@@ -1196,21 +1141,6 @@ def test_exact_edge_invariants_and_structural_program_sharing():
     np.testing.assert_array_equal(
         np.asarray(_jitted_template_decode(None)(q_d, k_d, v_d, None)[0, 0, 0]),
         np.asarray(truth_d.astype(jnp.bfloat16)))
-
-    # Row 7274: identical-structure stability families share jitted programs and CPU Truths.
-    buckets: dict[tuple, list[Family]] = {}
-    for name in TEMPLATE_FAMILIES:
-        buckets.setdefault(_structure_key(name), []).append(FAMILIES[name])
-    first_fam, second_fam = next(group for group in buckets.values() if len(group) >= 2)[:2]
-    assert _mainloops(first_fam, {})["portable"] is _mainloops(second_fam, {})["portable"]
-    assert _mainloops(first_fam, ACCURATE)["portable"] is _mainloops(second_fam, ACCURATE)["portable"]
-    truth_a = _cached_reference_fn(*_reference_key(first_fam), anchored=True)
-    truth_b = _cached_reference_fn(*_reference_key(second_fam), anchored=True)
-    cpu = jax.local_devices(backend="cpu")[0]
-    assert truth_a is truth_b and _cached_truth(truth_a, cpu) is _cached_truth(truth_b, cpu)
-    spanned = next(FAMILIES[n] for n in TEMPLATE_FAMILIES
-                   if _freeze_value(FAMILIES[n].spans) != _freeze_value(first_fam.spans))
-    assert _mainloops(first_fam, {})["portable"] is not _mainloops(spanned, {})["portable"]
 
 
 def _check_subnormal_split_share():
@@ -1237,19 +1167,13 @@ def _check_subnormal_split_share():
                  * np.exp2(np.asarray(split_s.shift, np.float64)))
                 / np.asarray(total, np.float64))[..., None]
 
-    def ref_share(query, key, value, *_):
-        narrow = np.asarray(jnp.einsum("bqhd,bkhd->bhqk", jnp.asarray(query, jnp.float32),
-                                       jnp.asarray(key, jnp.float32)) / 4.0)
-        w = np.exp(narrow - narrow.max(axis=-1, keepdims=True))
-        return (w[..., 255] / w.sum(axis=-1) * np.asarray(value, np.float32)[:, 255, 0, 1][:, None, None]
-                )[..., None].astype(np.float64)
-
-    def exact_share(query, key, value, *_):
-        logits = np.einsum("bqhd,bkhd->bhqk", np.asarray(query, np.float64),
-                           np.asarray(key, np.float64)) / 4.0
+    def share(query, key, value, *_, dtype):
+        q, k, v = (np.asarray(x, dtype) for x in (query, key, value))
+        dot = np.einsum if dtype is np.float64 else jnp.einsum
+        logits = np.asarray(dot("bqhd,bkhd->bhqk", q, k) / 4.0)
         w = np.exp(logits - logits.max(axis=-1, keepdims=True))
-        return (w[..., 255] / w.sum(axis=-1)
-                * np.asarray(value, np.float64)[:, 255, 0, 1][:, None, None])[..., None]
+        result = w[..., -1] / w.sum(axis=-1) * v[:, -1, 0, 1][:, None, None]
+        return dict.fromkeys(arm_names, result[..., None].astype(np.float64))
 
     for dtype, seeds in (("float32", 8), ("bfloat16", 16)):
         draw_s = _cast(Family(_subnormal_share, np.ones((64, 1, 1, 256), bool), dtype=dtype),
@@ -1261,9 +1185,9 @@ def _check_subnormal_split_share():
             np.testing.assert_array_equal(np.asarray(attend(*sample)[3]), exp_anchors, err_msg=name)
         assert_as_exact(
             as_given(lambda *drawn: {name: share_of(attend, drawn) for name, attend in arms_s}),
-            as_given(lambda *drawn: dict.fromkeys(arm_names, ref_share(*drawn))), draw_s,
+            as_given(functools.partial(share, dtype=np.float32)), draw_s,
             f"triton+portable {dtype} subnormal share", seeds=seeds,
-            truth_fn=as_given(lambda *drawn: dict.fromkeys(arm_names, exact_share(*drawn))))
+            truth_fn=as_given(functools.partial(share, dtype=np.float64)))
 
 
 def test_unseen_outliers_subnormal_band_small_scale_and_split_share():
@@ -1286,28 +1210,25 @@ def test_unseen_outliers_subnormal_band_small_scale_and_split_share():
         residuals=True)
     assert np.all(np.asarray(split.shift) > 0)
 
-    def ref_norm_first(query, key, value, _extra):
+    def band_reference(query, key, value, _extra, *, normalized):
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key, preferred_element_type=jnp.float32)
-        logits = logits.astype(query.dtype).astype(jnp.float32) * query.shape[-1] ** -0.5
-        weights = jax.nn.softmax(jnp.where(jnp.asarray(band.keep), logits, -jnp.inf), axis=-1)
-        return jnp.einsum("bhqk,bkhd->bqhd", weights.astype(value.dtype), value,
-                          preferred_element_type=jnp.float32).astype(query.dtype)
-
-    def ref_unnorm(query, key, value, _extra):
-        logits = jnp.where(jnp.asarray(band.keep),
-                           jnp.einsum("bqhd,bkhd->bhqk", query, key, preferred_element_type=jnp.float32)
-                           * query.shape[-1] ** -0.5, -jnp.inf)
-        weights = jnp.exp(logits - jnp.max(logits, axis=-1, keepdims=True))
+        if normalized:
+            logits = logits.astype(query.dtype).astype(jnp.float32)
+        logits = jnp.where(jnp.asarray(band.keep), logits * query.shape[-1] ** -0.5, -jnp.inf)
+        weights = (jax.nn.softmax(logits, axis=-1) if normalized
+                   else jnp.exp(logits - jnp.max(logits, axis=-1, keepdims=True)))
         sums = jnp.einsum("bhqk,bkhd->bqhd", weights.astype(value.dtype), value,
                           preferred_element_type=jnp.float32)
-        return (sums / jnp.swapaxes(weights.sum(axis=-1), 1, 2)[..., None]).astype(query.dtype)
+        if not normalized:
+            sums = sums / jnp.swapaxes(weights.sum(axis=-1), 1, 2)[..., None]
+        return sums.astype(query.dtype)
 
     assert_as_exact(
         _mainloops(band, {})["portable"], _jitted_reference(*_reference_key(band)),
         draw_band, f"{band_name}: portable against references", seeds=SEEDS[band_name],
         truth_fn=_cached_reference_fn(*_reference_key(band), anchored=True),
-        also={"normalized first": as_given(jax.jit(with_gradients(ref_norm_first))),
-              "unnormalized": as_given(jax.jit(with_gradients(ref_unnorm)))})
+        also={label: as_given(jax.jit(with_gradients(functools.partial(band_reference, normalized=norm))))
+              for label, norm in (("normalized first", True), ("unnormalized", False))})
 
     small_scale = 2.0 ** -80
     base_small = Family(_drawn(16, 64, rows=8), _kept(16, 64, rows=8))

@@ -165,17 +165,13 @@ def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
                                shared_limit=target.shared_limit, measured=measured)
 
 
-def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held: int, walked: int,
-                                             tiles: Callable[[int, int, int, bool], Config],
-                                             fits: Callable[[Config], bool], *,
-                                             overlapped: bool, walks: Callable = extents,
-                                             rows: int | None = None,
-                                             least_walked: Callable[[int], int] = lambda rows: 1,
-                                             least_held: Callable[..., int] = query_rows,
-                                             choose: Callable[[list[Config]], Config] | None = None
-                                             ) -> Config | None:
-    """Derive a legal tile config over multi-consumer, single-consumer (including 2x height), and fewer-row
-    tiers, ranking candidates within each tier by `choose` when supplied."""
+def _candidates[Config: (Tiles, BackwardTiles)](
+    family: mosaic.Family, dtype, held: int, walked: int, tiles: Callable[[int, int, int, bool], Config],
+    fits: Callable[[Config], bool], *, overlapped: bool, walks: Callable = extents, rows: int | None = None,
+    least_walked: Callable[[int], int] = lambda rows: 1, least_held: Callable[..., int] = query_rows,
+    priced: bool = False,
+) -> list[Config]:
+    """The first viable tier. Without pricing, stop as soon as a tile fits."""
     unit = least_held(family, dtype, held) if rows is None else rows
     stages_list = stagings(family)
     most = (min(most_consumers(family, tiles(unit, family.rows, 1, stages_list[0])),
@@ -192,7 +188,7 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
     def counts(rows: int) -> range:
         return range(max(1, min(most, -(-held // rows))), 0, -1)
 
-    def first(groups: Iterable[tuple[int, Iterable[int]]]) -> Config | None:
+    def first(groups: Iterable[tuple[int, Iterable[int]]]) -> list[Config]:
         picked: list[Config] = []
         for grp_rows, tried in groups:
             walked_sizes = walks(family, dtype, max(walked, least_walked(grp_rows)))
@@ -203,23 +199,20 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
                     # count's (a 192-row tile of 3 consumers over a 256-row shard pads it by half, where
                     # 2 consumers' 128 pad none): the call's padding is a copy and its last tile wasted.
                     continue
-                # Each walked tile that fits, at its first staging, priced against the rest where `choose`
-                # prices: a larger tile is not faster for every call shape.
+                # Price each walked extent at the first staging that fits.
                 for extent in walked_sizes:
                     for narrow in stages_list:
                         config = tiles(grp_rows, extent, consumers, narrow)
                         if fits(config):
-                            if choose is None:
-                                return config
+                            if not priced:
+                                return [config]
                             picked.append(config)
                             break
-        if not picked:
-            return None
-        return picked[0] if len(picked) == 1 or choose is None else choose(picked)
+        return picked
 
     # The unit at the counts above one first (FlashAttention 3's consumers); then one consumer's heights:
     # twice the unit where `wide` and the held rows take it, padding them by no more than an eighth beyond
-    # the unit's, then the unit (priced together by `choose` so smaller tiles can win when cheaper); then, for
+    # the unit's, then the unit (priced together so smaller tiles can win when cheaper); then, for
     # a call of fewer rows than a role's, fewer of them a tile at every count, its issuer's rows at least,
     # where no tile of them all holds.
     top = (held if rows is None and not family.budgets_registers
@@ -234,11 +227,11 @@ def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held:
     # Families whose collective multi-consumer pipeline is optional (`shared_consumers > consumers`, e.g.
     # cp.async's 2-consumer shared K/V walk) price shared and single-consumer candidates in the same tier.
     if family.shared_consumers > family.consumers and above:
-        top_tiers = ((*single, (unit, above)),) if choose is not None else (single, ((unit, above),))
+        top_tiers = ((*single, (unit, above)),) if priced else (single, ((unit, above),))
     else:
         top_tiers = (((unit, above),), single)
     tiers = (*top_tiers, *(((r, counts(r)),) for r in fewer))
-    return next((config for config in (first(tier) for tier in tiers) if config is not None), None)
+    return next(filter(bool, map(first, tiers)), [])
 
 
 def _role_rows(family: mosaic.Family, dtype, held: int) -> int:
@@ -400,6 +393,7 @@ def forward_price_work(
     and emits the kernel body once."""
     from dew.nn.kernels.options import abstract_signature
 
+    config = config.scheduled()
     sig = abstract_signature(operands)
     contexts = derivation_contexts()
     work_key = (hookless, sig, residuals, config, target, contexts)
@@ -470,10 +464,9 @@ def derive_backward_rows(family: mosaic.Family, dtype, keys: int, queries: int,
                          overlapped: bool = False) -> BackwardTiles | None:
     """Derive a backward tile config on `family`, trying the role's rows then each `fewer_rows` step."""
     for rows in (None, *fewer_rows(family)):
-        if config := _derived(family, dtype, keys, queries, make, fits,
-                              overlapped=overlapped, rows=rows, walks=_query_walk(rows),
-                              least_held=_role_rows):
-            return config
+        if found := _candidates(family, dtype, keys, queries, make, fits, overlapped=overlapped,
+                                rows=rows, walks=_query_walk(rows), least_held=_role_rows):
+            return found[0]
     return None
 
 

@@ -36,6 +36,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     query_swizzle,
     scopes_products,
     split_queries,
+    streamed_runs,
     tile_lifetimes,
     tile_values,
     value_columns,
@@ -96,8 +97,9 @@ def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
 
 
 def _runs_bounds(family: mosaic.Family, block_q: int, runs: int) -> int:
-    """Held per-query span bound registers (`2 * runs` int32 rows)."""
-    return 2 * runs * family.row_registers(block_q, jnp.int32)
+    """Streamed lists keep only the current interval's two vectors live."""
+    held = 1 if streamed_runs(family, runs) else runs
+    return 2 * held * family.row_registers(block_q, jnp.int32)
 
 
 def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, value_width: int, dtype, *,
@@ -133,10 +135,11 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     block_q, block_k = tiles.block_q, tiles.block_k
     logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
     bits = (block_q, block_k, jnp.int32)
-    # seen() adds the runs' predicates as int32 whenever it takes their union.
-    span_mask = [(block_q, block_k, jnp.int8)] if runs else []
+    # The unrolled union counts predicates. A streamed union carries just its boolean mask.
+    predicate = (block_q, block_k, jnp.int8)
+    span_mask = [predicate] if runs else []
     if runs > 1:
-        span_mask.append(bits)
+        span_mask.append(predicate if streamed_runs(family, runs) else bits)
     if family.places_on_role:
         ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
         read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))

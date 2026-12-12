@@ -658,11 +658,11 @@ def _prologue_and_ultra_rows() -> list[Row]:
                 (q16_256, k4_256, k4_256))), _spill_free_binaries
 
         found.append(Row("sm103", f"d256-{form_name}", ultra_derived))
-    for tag, consumers, cols in (("c1-whole-rc2", 1, None), ("c2-cols32-rc2", 2, 32)):
+    for consumers, cols, rewalk in ((1, None, 1), (1, None, 2), (2, 32, 2)):
         cfg = attention_mosaic.Tiles(128, 64, 2, consumers, family="tcgen05.rows", columns=cols,
                                      relaunch_family="tcgen05.chunks", relaunch_q=64, relaunch_k=64,
-                                     relaunch_consumers=2, relaunch_columns=128, mode=(False, False))
-        found.append(_row("sm103", f"pin-causal-{tag}", lambda cfg=cfg: (
+                                     relaunch_consumers=rewalk, relaunch_columns=128, mode=(False, False))
+        found.append(_row("sm103", f"pin-causal-c{consumers}-rc{rewalk}", lambda cfg=cfg: (
             lambda q, k, v: _pinned_fwd(cfg, q, k, v, sp4k, template.Kept.NONE),
             (q16_256, k4_256, k4_256)), _spill_free_binaries))
 

@@ -270,6 +270,17 @@ def test_split_forward_pricing_traces_once():
         qa, ka = _sd(1, 64, 4, 128), _sd(1, 1024, 2, 128)
         check_split("sm80-split", lambda s: _bound_forward(
             qa, ka, template.spans(64, 1024, 1, causal=False), natural=False, splits=s), sm80)
+        # Removing a softcap to price the walk must not shrink its physical output tile.
+        from dew.nn.kernels.templates.hooks import Hook
+
+        capped = template.Hooks(score=Hook(template.Capped(30.0)))
+        op, ba = attention_decode._stream_op(qd, kd, kd, template.spans(4, 2048, 1), capped,
+                                              scale=None, table=None, sources=None, partial=True, splits=2)
+        tile = op.derived(ba, sm80)
+        assert tile is not None
+        priced = forward_price_work(*op._price_inputs(ba), tile, sm80)
+        actual = _trace_forward_direct(op, ba, tuning.shapes(ba.args), template.Kept.OUTPUT, tile, sm80)
+        assert actual and priced and actual[0][0].device_bytes == priced[0][0].device_bytes
     with generation.assumed("sm100"):
         sm100 = generation.gpu_target()
         qb, kb = jnp.zeros((1, 64, 64, 128), jnp.bfloat16), _sd(1, 2048, 8, 128)

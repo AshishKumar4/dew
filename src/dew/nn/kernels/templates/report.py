@@ -1698,6 +1698,9 @@ def is_certification(called: str) -> bool:
     return re.fullmatch(r"certified_\w+_l[0-9a-f]{10}_c[0-9a-f]{10}(?:_reverse)?", called) is not None
 
 
+_ASSEMBLING = _cache.untraced(contextvars.ContextVar("assembling_mosaic", default=False))
+
+
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | None, bool]:
     """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
     standalone trace share the same IR key even when their enclosing programs differ."""
@@ -1711,8 +1714,26 @@ def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | 
     modules = kernel_modules(calls)
     triton = {call.name for call in calls if call.kind == "triton"}
     judged = _cache.KERNEL_JUDGED.value
-    with contextlib.nullcontext() if judged is None else judged[1].compiling():
-        return _launch_binaries(lowered, modules, triton), key, False
+    def assemble():
+        with contextlib.nullcontext() if judged is None else judged[1].compiling():
+            return _launch_binaries(lowered, modules, triton), key, False
+
+    # Different shape keys can lower to the very same Mosaic modules. Share only
+    # their assembly, leaving each caller to publish and reconcile its own verdict.
+    # A judge owns its dumps. Nested compiles cannot wait on their own worker.
+    if key is None or not modules or triton or judged is not None or _ASSEMBLING.get():
+        return assemble()
+    devices = compiling.devices_of(lowered)
+    if devices is None:
+        return assemble()
+    slot = ("mosaic assembly", device, tuple(devices), key)
+    pending, owner = lowerings.reserved(slot)
+    if owner:
+        with _records.scoped(_ASSEMBLING, value=True):
+            lowerings.finished(slot, pending, assemble)
+        lowerings.withdrawn(slot, pending.future)
+    kernels, _, _ = pending.future.result()
+    return dict(kernels), key, False
 
 
 def awaiting() -> tuple | None:

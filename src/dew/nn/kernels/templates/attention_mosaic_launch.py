@@ -153,7 +153,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                            None if walks is None else walks.blocks, sources, block, into, kept=keeping,
                            status=status, active=active),
                      hooks=jax.tree.map(lambda array: jax.ShapeDtypeStruct(array.shape, array.dtype), hooks),
-                     spec=spec, tiles=tiles, family=family, training=training, interpret=interpret,
+                     spec=spec, tiles=tiles.scheduled(), family=family,
+                     training=training, interpret=interpret,
                      peaks=peaks, out_dtype=None if out_dtype is None else jnp.dtype(out_dtype),
                      counted=counted, finishes=finishes,
                      name=name if splits == 1 else f"{name}_split", splits=splits,
@@ -352,7 +353,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
 @tuning.lowered_once(("hooks", "spec", "tiles", "family", "training", "interpret", "peaks", "out_dtype",
                       "counted", "finishes", "name", "splits", "page", "column_width", "shared_by",
                       "certified", "flags", "walk_rows", "parts", "registers", "value_columns", "decides",
-                      "tmem_columns", "products", "total_value_width", "query_trig"))
+                      "tmem_columns", "products", "total_value_width", "query_trig"), at="tiles")
 def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra.Forward, tiles: Tiles,
               family: mosaic.Family, training: bool, interpret: bool,
               peaks: bool, out_dtype, counted: bool, finishes: bool, name: str, splits: int = 1,
@@ -404,7 +405,9 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                               parts=parts, splits=splits, peaks=peaks, training=training,
                               finishes=finishes, certified=steps if certified else 0, flags=flags,
                               in_place=read.into is not None, heads_first=heads_first,
-                              heads_flat=heads_flat, queries_padded=queries, query_heads_first=short_query)
+                              heads_flat=heads_flat, queries_padded=queries, query_heads_first=short_query,
+                              value_rows=(tiles.split_value_rows(family, spec, spec.queries)
+                                          if splits > 1 and queries == block_q else None))
     # The query loads' and turns' barriers last, a decided walk's verdicts and their barrier after them.
     verdicts = len(family.decided_scratch(tiles.consumers)) if decides else 0
     layout = fwd._Layout(treedef.num_leaves, treedef.unflatten, len(out_type), len(scoped) - 2 - verdicts,

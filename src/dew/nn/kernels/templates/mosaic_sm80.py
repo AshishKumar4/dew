@@ -1673,7 +1673,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 part.write(smem)
             else:
                 self.stage_output(part, smem)
-            rows = smem.shape[0]
+            # A short split-decode tile stages the whole accumulator but only the
+            # live query rows belong to this view. Use its extent for the copy ladder.
+            rows = min(view.shape[0], smem.shape[0])
             # A landing wider than its output rounds each row block as it copies it (`swizzling.narrowed`).
             wider = jnp.dtype(smem.dtype).itemsize > jnp.dtype(view.dtype).itemsize
             stores.store_rows(smem, view, 0, 0, jnp.int32(rows), 0, rows,
