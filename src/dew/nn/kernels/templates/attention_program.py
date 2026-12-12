@@ -163,8 +163,9 @@ def bind_backward(forward: Callable, query, key, value, spans, hooks, dout, resi
         residuals = forward(query, key, value, spans, plain)[1:]
     arrays, params, held = gradient_operands(query, key, value, spans, hooks, dout, residuals,
                                              block=block, scale=scale, offset=offset)
+
     def finish(outputs):
-        return restored_gradients(outputs, query, key, value, held, rounded=rounded)
+        return restored_gradients(outputs, query, key, value, held, rounded=rounded)[0]
 
     return arrays, params, finish
 

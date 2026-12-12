@@ -1073,7 +1073,8 @@ def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does():
                 (2.0**-134, 2.0**-134, 1, [0, 0, 2.0**-133]),
             ):
                 values = np.nextafter(np.float32(centre), np.asarray([0, centre, np.inf], np.float32))
-                result = settle(jnp.full(3, tie, jnp.float32), jnp.asarray(values), jnp.full(3, scale, jnp.float32))
+                result = settle(jnp.full(3, tie, jnp.float32), jnp.asarray(values),
+                                jnp.full(3, scale, jnp.float32))
                 np.testing.assert_array_equal(np.asarray(result.astype(narrow), np.float32),
                                               np.asarray(expected, np.float32))
 

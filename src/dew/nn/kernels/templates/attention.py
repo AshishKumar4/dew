@@ -1554,9 +1554,7 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
             raise ValueError(f"a paged call's pages of {key.shape[2]} keys pad to no whole {block}-key block")
         table = jnp.pad(table, ((0, 0), (0, whole(keys, block) // key.shape[2] - table.shape[1])))
 
-    def pad(array, count, columns=None):
-        if array is None:
-            return None
+    def pad(array: jax.Array, count: int, columns: int | None = None) -> jax.Array:
         extra = count - array.shape[1]
         width = 0 if columns is None else columns - array.shape[-1]
         if not (extra or width):
@@ -1583,7 +1581,8 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                   else (pad(spans.start, padded_q), pad(spans.end, padded_q)))
     padded_query = pad(query, padded_q, padded_d) if pad_query else query
     return PaddedCall(padded_query, padded_key, padded_value, start, end,
-                   pad(spans.query_ids, padded_q), pad(spans.key_ids, padded_k),
+                   None if spans.query_ids is None else pad(spans.query_ids, padded_q),
+                   None if spans.key_ids is None else pad(spans.key_ids, padded_k),
                    tuple(pad_score(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),
@@ -2000,8 +1999,9 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     arrays, params, held = gradient_operands(
         query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare,
         compact=compact, offset=offset)
-    return restored_gradients(launch(*arrays, **params), query, key, value, held, rounded=rounded,
-                              certify=certify)
+    found, rows = restored_gradients(launch(*arrays, **params), query, key, value, held, rounded=rounded,
+                                     certify=certify)
+    return found if rows is None else (found, rows)
 
 
 def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certify: bool = False):
@@ -2061,4 +2061,4 @@ def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certi
                       tuple(grad.astype(param.value.dtype) for grad, param in zip(grads, hooks.score.sides,
                                                                                   strict=True)),
                       initial)
-    return found if rows is None else (found, rows)
+    return found, rows

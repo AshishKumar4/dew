@@ -1729,7 +1729,7 @@ def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | 
     slot = ("mosaic assembly", device, tuple(devices), key)
     pending, owner = lowerings.reserved(slot)
     if owner:
-        with _records.scoped(_ASSEMBLING, True):
+        with _records.scoped(_ASSEMBLING, value=True):
             lowerings.finished(slot, pending, assemble)
         lowerings.withdrawn(slot, pending.future)
     kernels, _, _ = pending.future.result()

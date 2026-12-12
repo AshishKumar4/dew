@@ -895,8 +895,8 @@ def _backward_launch(query, key, value, dout, *statistics, spans, score_params, 
               *_spans_specs(q_span, k_span, ids, start.shape[2] if start.ndim == 3 else None),
               _tensor_spec(q, width, fixed=not dq), _tensor_spec(k, width, fixed=dq, group=group),
               _tensor_spec(k, value_width, fixed=dq, group=group), q_value, *[per_head] * 5]
-    arrays = [jnp.stack(bounds, axis=-1).astype(jnp.int32), start, end, *([query_ids, key_ids] if ids else []),
-              query, key, value, dout]
+    arrays = [jnp.stack(bounds, axis=-1).astype(jnp.int32), start, end,
+              *([query_ids, key_ids] if ids else []), query, key, value, dout]
     rows, positions, heads_of, depth = (outputs.axis(query, index) for index in range(4))
     aliases = {}
     if dq:

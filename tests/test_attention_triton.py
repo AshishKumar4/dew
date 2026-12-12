@@ -533,7 +533,8 @@ def test_triton_subnormal_and_cancelling_dv_contracts():
         _check_dv(draw, f"cancelling cotangents {jnp.dtype(dtype).name}", cancellation=True)
 
     zeros = np.zeros((1, 2, 1, 1), np.float16)
-    _check_dv(lambda _: (zeros, zeros, zeros, np.asarray([65504.0, 2.0**-24], np.float16).reshape(zeros.shape)),
+    mixed = np.asarray([65504.0, 2.0**-24], np.float16).reshape(zeros.shape)
+    _check_dv(lambda _: (zeros, zeros, zeros, mixed),
               "small fp16 cotangent beside large", chunk=1)
     one = np.ones((1, 1, 1, 1), np.float32)
     initial = (one[..., 0] * 87, one[..., 0] * 2.0**25, one * 0)

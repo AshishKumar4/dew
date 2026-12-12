@@ -269,7 +269,8 @@ def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.Ke
                                     natural=natural, interpret=interpret)
         outputs = []
         for where, entries in grouped.items():
-            stated = contextlib.nullcontext() if precision is None else jax.default_matmul_precision(precision)
+            stated = (contextlib.nullcontext() if precision is None
+                      else jax.default_matmul_precision(precision))
             with _device_at(interpret, where), stated:
                 if backward:
                     with _pinned(entries[0][1]):

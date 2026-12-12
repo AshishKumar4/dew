@@ -35,7 +35,6 @@ from dew.nn.kernels.templates.attention import (
     Kept,
     KeySpans,
     Kind,
-    PaddedCall,
     Split,
     anchor_multipliers,
     by_power,
@@ -553,12 +552,13 @@ def _plain_launches(run, family, q, k, v, hooks, hooked, form, at, at_spans, fla
                     products=block_products, table=paged, sources=sources, out_dtype=plan.out_dtype,
                     walks=flags, shared_by=len(blocks), column_width=values.shape[-1]
                     if into is not None and first is not None else None, flags=stated and len(blocks) == 1,
-                    status=status_ref, active=active, total_value_width=v.shape[-1], into=into, keeping=keeping)
+                    status=status_ref, active=active, total_value_width=v.shape[-1], into=into,
+                    keeping=keeping)
                 for (first, values, held), block_products in zip(blocks, planned, strict=True)]
     if into is not None:
         if flags is not None or status_ref is None:
             return (), None, flags
-        status, result = jax.freeze(status_ref), ()
+        status, written = jax.freeze(status_ref), ()
     else:
         status, out, *finished = launched[0]
         if len(launched) > 1:
@@ -567,11 +567,11 @@ def _plain_launches(run, family, q, k, v, hooks, hooked, form, at, at_spans, fla
             if split:
                 joined = _output_hooked(joined, hooks, hooked).astype(out_dtype or q.dtype)
             out = head_layout(family, joined)
-        result = (out, *finished)
+        written = (out, *finished)
     if stated and len(blocks) == 1:
-        return result, None, _Flags.stated(status, at.block_q)
+        return written, None, _Flags.stated(status, at.block_q)
     maxima = status[:, 0]
-    return result, maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
+    return written, maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
 
 
 class SplitOutput(NamedTuple):

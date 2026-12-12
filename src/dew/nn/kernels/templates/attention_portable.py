@@ -401,7 +401,8 @@ def _launch(query, key, value, dout, start, end, query_ids, key_ids, score_param
     return attention_program.backward_program(
         query, key, value, dout, *spans, score_params, peak, total, initial_term, maximum, key_index,
         anchor_value, shift, others, own, others_total, forward_total, offset, **shared,
-        dq=functools.partial(_dq_launch, split=split, drop=drop), dkv=functools.partial(_dkv_launch, drop=drop),
+        dq=functools.partial(_dq_launch, split=split, drop=drop),
+        dkv=functools.partial(_dkv_launch, drop=drop),
         keep_sums=True, reach=1.0 if drop is None else drop.reach)
 
 
@@ -421,5 +422,6 @@ def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, 
                                accurate=accurate, initial=initial, drop=None if hooks is None else hooks.drop)
     arrays, params, finish = attention_program.bind_backward(
         functools.partial(xla_mainloop, config, scale=scale, residuals=True, natural=natural),
-        query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale, rounded=rounded, offset=offset)
+        query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale, rounded=rounded,
+        offset=offset)
     return finish(launch(*arrays, **params))

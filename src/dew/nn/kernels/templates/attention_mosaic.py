@@ -716,7 +716,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return page is None or all(_pages_hold(page, tile, family) for tile in tiles)
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
-        """Derive forward tiles from hardware and call facts (`_candidates`): pick the first family in `layouts`
+        """Derive forward tiles from call and device facts. Pick the first family in `layouts`
         order (placed roles first, then ranked by row fill) whose config and natural rewalk (`_relaunched`)
         are both legal as launched (`_launchable`), so compile refusals step past the exact launch config."""
         return self._tiles(ba, target)
@@ -2176,7 +2176,8 @@ def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     walked_initial(hooks.initial)
     op = (CertifiedBackward if certify else MosaicBackward)(
         **score_options(query, spans, hooks, scale, natural), score_reduces=hook_reduces(hooks),
-        accurate=accurate, rounded=rounded, score_reads=score_places(hooks), score_slopes=varying_slopes(hooks))
+        accurate=accurate, rounded=rounded, score_reads=score_places(hooks),
+        score_slopes=varying_slopes(hooks))
     return op, (query, key, value, dout, spans.start, spans.end, spans.query_ids, spans.key_ids,
                 tuple(param.value for param in hooks.score.sides), hooks.initial, residuals, hooks.drop,
                 offset)
