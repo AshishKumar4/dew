@@ -58,26 +58,26 @@ def _unrolled(steps: int) -> int:
     return next(unrolled for unrolled in (UNROLLED, 4, 2, 1) if steps % unrolled == 0)
 
 
-def backward_unrolled(lanes_: int, count: int, family: mosaic.Family, *, normed: bool = False) -> int:
+def backward_unrolled(lanes_: int, count: int, family: mosaic.Family, *, registers: int,
+                      normed: bool = False) -> int | None:
     """The tokens a backward walk's turn reads at once (`_backward_walk`): `UNROLLED`'s widest power of two
-    whose turn's live values a thread holds within its registers (`resources.live_registers`, a thread's
+    whose turn's live values a thread holds within `registers` (`resources.live_registers`, a thread's
     `lanes_ // THREADS` channels a value): the turn's tokens' inputs and output gradients, two a token; the
     walk's carry, its window's `count - 1` inputs and later tokens' `count - 1` gradients, its compensated
     tap and bias sums (two each of `count + 1`) and its `count` taps; and a token's gradient's own values in
     flight (the pre-activation, the activation and its gate, the gradient, its input's gradient and a window
     product), and a `normed` piece's head's two sums a token (`_norm_sums`). Capped at eight channel-tokens a
     thread, two 16-bit channels a thread walked four tokens a turn, slower on a GH200 and an A100 than the
-    eight they hold."""
+    eight they hold. None where a turn of one token passes them: the conv's taps more than its walk carries
+    (`short_conv.CONV`'s 'taps')."""
     from dew.nn.kernels.templates import resources
 
     value = (1, lanes_, jnp.float32)
     walk = 2 * (count - 1) + 2 * (count + 1) + count
     flight = 6 + 2 * normed
-    budget = resources.facts().thread_registers
-    for unrolled in (UNROLLED, 4, 2):
-        if resources.live_registers(family, [value] * (2 * unrolled + walk), [value] * flight) <= budget:
-            return unrolled
-    return 1
+    return next((unrolled for unrolled in (UNROLLED, 4, 2, 1)
+                 if resources.live_registers(family, [value] * (2 * unrolled + walk), [value] * flight)
+                 <= registers), None)
 
 
 def lanes(parts, dtype) -> int:
@@ -482,10 +482,14 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
     """`backward`'s launch, each program walking `tokens` of its row a stage at a time, its stages' tiles
     `staging` (`_staging`), its walk emitted once. Lowered once a configuration (`tuning.lowered_once`), as
     a model's layers' identical convs share it."""
+    from dew.nn.kernels.templates import resources
+
     rows, length, channels = x.shape
     count, lanes_ = taps.shape[1], lanes(parts, x.dtype)
     normed = any(head is not None for _, head in parts)
-    unrolled = backward_unrolled(lanes_, count, family, normed=normed)
+    unrolled = backward_unrolled(lanes_, count, family, registers=resources.facts().thread_registers,
+                                 normed=normed)
+    assert unrolled is not None, f"{count} taps: the selector's 'taps' admits a walk a thread holds"
     blocks = pl.cdiv(length, tokens)
     operands = [x, taps, bias, valid, documents]
 
