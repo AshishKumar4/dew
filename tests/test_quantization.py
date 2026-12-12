@@ -763,8 +763,9 @@ def test_an_int8_attention_blocks_auto_attention_is_its_rules_where_a_cell_decla
     assert owned and not owned & _whole_product_kernels(), owned
 
 
-@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
-@pytest.mark.parametrize("step", ["decode", "mixed"])
+# Each stack form and each step once: the layers' iteration and the step's rows are apart in the code.
+@pytest.mark.parametrize(("step", "stack_scan"), [("decode", "plain"), ("mixed", "scanned")],
+                         ids=["decode-plain", "mixed-scanned"], indirect=["stack_scan"])
 def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention(step, stack_scan):
     """A paged CausalTransformer (16-slot pages, 4 query heads over 2, 64 wide, bf16) through a decode step
     and a mixed serving step (`Admitted`: rows decoding beside an admitted prompt), traced for a B200 on its

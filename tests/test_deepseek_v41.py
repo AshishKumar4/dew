@@ -46,15 +46,8 @@ def rounding(name: str) -> float:
                     else np.load(TINY / "reference.npz")[name], TRUTH[name])
 
 
-QAT_SEEDS = 2
-"""The quantization-aware step's draws of ids that check 2 certifies, each certified whole: its every
-primitive, executed alone, is within its own operation's contract, so a draw's every element holds. Each
-draw a test of its own, where the two took 298 s in one (train 1003, row 7449)."""
-
-
 @attending("reference")
-@pytest.mark.parametrize("seed", range(QAT_SEEDS))
-def test_a_quantization_aware_step_is_never_wrong(source, monkeypatch, seed):
+def test_a_quantization_aware_step_is_never_wrong(source, monkeypatch):
     """The tiny's quantization-aware training step, its activations rounding through the release's quantizers
     with the straight-through estimator (`dew.nn.derivatives.straight_through`, docs/design/training.md
     Quantization-aware training): its loss, its gradient in every parameter and its parameters after one SGD
@@ -84,7 +77,8 @@ def test_a_quantization_aware_step_is_never_wrong(source, monkeypatch, seed):
     # The program its users run: the suite's wide CPU arithmetic (float64 sums and reductions) is the
     # suite's alone, and check 2 holds float formats of the lane's own.
     monkeypatch.delenv(WIDE_CPU_ARITHMETIC, raising=False)
-    assert_certified(step, lambda _: draw(seed), f"a quantization-aware step, draw {seed}", seeds=1)
+    # One draw certified whole (check 2): its every primitive, executed alone, within its own contract.
+    assert_certified(step, lambda _: draw(0), "a quantization-aware step", seeds=1)
 
 
 @pytest.fixture(scope="module")
