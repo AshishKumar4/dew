@@ -6,6 +6,7 @@ run when a cached copy of the hub is reachable, matching the repo's policy
 that no test needs the network.
 """
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -19,7 +20,7 @@ import numpy as np
 import pytest
 from token_support import write_token_corpus
 
-from dew.data import ByteTokenizer, Loading, presets
+from dew.data import ByteTokenizer, Loading, Memory, presets
 from dew.data.compile import compile, held
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Dataset
@@ -177,6 +178,22 @@ def test_packed_rows_fill_windows_with_whole_documents(tmp_path):
         [False, False, False, False, True, False, False, False, False],
         [False, False, False, False, False, False, True, False, False]])
     assert laid.starts.dtype == np.bool_
+
+    # A different physical token dtype in a later bin cannot change its vocabulary ids, including
+    # the first id read after resuming inside the set. The last document shares the first bin.
+    docs = Memory([{"text": np.array([1, 2], np.uint16)},
+                   {"text": np.arange(100000, 100003, dtype=np.int32)},
+                   {"text": np.array([120000], np.int32)}])
+    for policy in ("first-fit", "best-fit"):
+        loader = compile(docs.pack(3, bins=2, policy=policy).batch(1), read="memory", loading=LOADING)
+        with contextlib.ExitStack() as stack:
+            original, resumed = [stack.enter_context(contextlib.closing(loader.train(DataPartition())))
+                                 for _ in range(2)]
+            first = next(original)["text"].tolist()
+            resumed.set_state(original.get_state())
+            second = next(original)["text"].tolist()
+            assert second == [[100000, 100001, 100002]] == next(resumed)["text"].tolist()
+            assert first == [[1, 2, 120000]]
 
 
 # ---------------------------------------------------------------------------------
