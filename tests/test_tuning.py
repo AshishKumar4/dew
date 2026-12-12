@@ -209,7 +209,38 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert repeatable != stored
 
 
-def test_a_step_settles_each_distinct_launch_once():
+def test_a_nested_keyword_call_keeps_its_span_across_unrelated_refusals():
+    """The enclosing span holds the wrapped function and its statics, never a caller's arrays."""
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import bound_span
+
+    plus = bound_span(Protected(), jax.lax.add)
+    outer = bound_span(Protected(), plus)
+
+    def traced():
+        closed = jax.make_jaxpr(lambda x: outer(x, y=x))(jnp.ones(3))
+        span, = closed.jaxpr.eqns
+        return span.params["call_jaxpr"]
+
+    def adjusted(x):
+        return x + len(report.refused_launches())
+
+    registry = bound_span(Protected(), adjusted)
+
+    def whole():
+        x = jnp.ones(3)
+        closed = jax.make_jaxpr(lambda value: registry(value))(x)
+        return jax.core.eval_jaxpr(closed.jaxpr, closed.consts, x)[0]
+
+    with report.refusals():
+        first, before = traced(), whole()
+        assert traced() is first
+        report.refuse([("unrelated", 1, {"another"})])
+        assert traced() is first
+        assert jnp.array_equal(whole(), before + 1)
+
+
+def test_a_step_settles_each_distinct_launch_once(monkeypatch):
     """A second layer with the same signatures must add calls without adding tuning work."""
     def layers(x, branch, scale, gate, up):
         return loss(x, branch, scale, gate, up) + loss(2 * x, branch, scale, gate, up)
@@ -222,7 +253,24 @@ def test_a_step_settles_each_distinct_launch_once():
     def signatures(calls):
         return [(type(call.op), call.keyed.autotuning_cache_key) for call in calls]
 
-    one, two = observed(loss), observed(layers)
+    traces, forward = [], norm_swiglu.RmsForward._fwd
+
+    @functools.wraps(forward)
+    def counted(*args, **kwargs):
+        traces.append(None)
+        return forward(*args, **kwargs)
+
+    monkeypatch.setattr(norm_swiglu.RmsForward, "_fwd", counted)
+    with report.refusals(), generation.assumed("sm80"):
+        one = observed(loss)
+        traced = len(traces)
+        report.refuse([("unrelated", 1, {"another"})])
+        two = observed(layers)
+        assert len(traces) == traced
+        norm, = [call for call in one if isinstance(call.op, norm_swiglu.RmsForward)]
+        report.refuse_launch(norm.op, norm.arguments, norm.config, {"rms_norm_forward"})
+        changed, = [call for call in observed(loss) if isinstance(call.op, norm_swiglu.RmsForward)]
+        assert changed.config != norm.config and len(traces) > traced
     expected = signatures(one)
     assert expected and len(set(expected)) == len(expected)
     assert len(two) > len(one)
