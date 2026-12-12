@@ -17,7 +17,6 @@ SCHEMAS_READ: list[str] = []
 """Each store whose files' schema a `SchemaCounted` read, by its URL."""
 
 
-class SchemaCounted(Files):
 @dataclasses.dataclass(frozen=True)
 class CastField:
     dtype: object
@@ -50,6 +49,7 @@ def test_an_exact_data_resume_reconstructs_the_saved_dtype():
 
 
 class SchemaCounted(Files):
+    """A file store that records reads of its Arrow schema."""
 
     @property
     def arrow(self):
