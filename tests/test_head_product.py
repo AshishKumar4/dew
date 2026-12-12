@@ -60,26 +60,27 @@ def _launched_kernels(states, table, chosen: str | None, asked=None, *, fn=None,
 
 def test_the_heads_fp32_branch_launches_only_where_chosen_over_a_bf16_table():
     """An fp32 head over a table stored as bf16 lowers to the head's Triton launch where `head` is chosen
-    'pallas' at IEEE fp32 (asked, as the accurate forms ask it; the fast forms' default asks TF32,
-    `precision.exact_float32`); at the default choice, at the fast forms' default, under an explicitly
-    requested algorithm, over an fp32 table, or with states whose depth is not the table's (a contraction
-    XLA's einsum broadcasts), the head keeps XLA's product, as it does for a training step's thousands of
-    states the launch is named for (`head_product.HEAD` hands them to XLA)."""
-    ieee = precision.EXACT_FLOAT32
+    'pallas' at IEEE fp32, asked by the call or configured (the suite's 'highest', `ACCURATE`'s); at the
+    default choice, at the fast forms' default precision (`precision.exact_float32`'s TF32), under an
+    explicitly requested algorithm, over an fp32 table, or with states whose depth is not the table's (a
+    contraction XLA's einsum broadcasts), the head keeps XLA's product, as it does for a training step's
+    thousands of states the launch is named for (`head_product.HEAD` hands them to XLA)."""
     states = jax.ShapeDtypeStruct((1, DEPTH), jnp.float32)
     table = jax.ShapeDtypeStruct((VOCAB, DEPTH), jnp.bfloat16)
-    assert _launched_kernels(states, table, "pallas", ieee) == ["triton"]
-    assert "triton" not in _launched_kernels(states, table, None, ieee)
-    assert "triton" not in _launched_kernels(states, table, "pallas")
+    assert _launched_kernels(states, table, "pallas") == ["triton"]
+    assert _launched_kernels(states, table, "pallas", precision.EXACT_FLOAT32) == ["triton"]
+    assert "triton" not in _launched_kernels(states, table, None)
+    with jax.default_matmul_precision("default"):
+        assert "triton" not in _launched_kernels(states, table, "pallas")
     tf32 = jax.lax.DotAlgorithmPreset.TF32_TF32_F32
     assert "triton" not in _launched_kernels(states, table, "pallas", tf32)
     assert "triton" not in _launched_kernels(states, jax.ShapeDtypeStruct((VOCAB, DEPTH), jnp.float32),
-                                             "pallas", ieee)
-    assert "triton" not in _launched_kernels(jax.ShapeDtypeStruct((1, 1), jnp.float32), table, "pallas", ieee)
+                                             "pallas")
+    assert "triton" not in _launched_kernels(jax.ShapeDtypeStruct((1, 1), jnp.float32), table, "pallas")
     training = jax.ShapeDtypeStruct((8192, DEPTH), jnp.float32)
-    assert "triton" not in _launched_kernels(training, table, "pallas", ieee)
+    assert "triton" not in _launched_kernels(training, table, "pallas")
     # A B8 head whole blocks of its own program alone (64 words 32 deep), not of a dotted one's.
     small = (jax.ShapeDtypeStruct((8, 32), jnp.float32), jax.ShapeDtypeStruct((64, 32), jnp.bfloat16))
-    assert _launched_kernels(*small, "pallas", ieee) == ["triton"]
+    assert _launched_kernels(*small, "pallas") == ["triton"]
 
 
