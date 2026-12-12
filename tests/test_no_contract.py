@@ -115,16 +115,15 @@ def a_marked_multiply_add_rounds_each_step():
     np.testing.assert_array_equal(found.view(np.uint32), stepped.view(np.uint32))
 
 
-def test_a_compiled_tpu_kernels_error_free_transforms_hold_their_operands_behind_a_barrier():
-    """`two_sum` and `two_product` in a compiled Pallas TPU kernel's body, traced for an assumed v5p, hold
-    their operands behind an optimization barrier, as every other kernel body's do, and the launch lowers on
-    any host to a Mosaic kernel: the fork's Mosaic lowering takes the barrier from post111 (its operands as
-    they are, Mosaic keeping a multiply and an add apart), where the body read them unbarriered before it did
-    (row 7954)."""
+def test_a_compiled_tpu_kernels_error_free_transforms_lower_to_a_mosaic_kernel():
+    """`two_sum` and `two_product` in a compiled Pallas TPU kernel's body, traced for an assumed v5p, lower on
+    any host to a Mosaic kernel: their operands read as they are, as Mosaic fences no value (JAX
+    0.12.2.post18 refuses a barrier on one). That their results are exact, Mosaic keeping each multiply and
+    add apart, is no lowering's to show: a TPU's run of the compensated shapes in a compiled Pallas TPU
+    body (row 7954) is."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
-    from reference_error import equations
 
     from dew.nn.kernels import launches
     from dew.nn.kernels.generation import assumed
@@ -147,4 +146,3 @@ def test_a_compiled_tpu_kernels_error_free_transforms_hold_their_operands_behind
         traced = jax.jit(call).trace(tile, tile)
         lowered = traced.lower(lowering_platforms=("tpu",))
     assert any(found.target == "tpu_custom_call" for found in custom_calls(lowered))
-    assert any(equation.primitive is jax.lax.optimization_barrier_p for equation in equations(traced.jaxpr))

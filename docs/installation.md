@@ -101,7 +101,7 @@ A run applies it too: on a machine with an NVIDIA GPU, `prepare_process`, or the
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.2.post18,<0.12.3`.
+Dew requires `jax>=0.12.2.post19,<0.12.3`.
 <!-- END JAX requirement -->
 
 It is upstream JAX's 0.12.2, which no JAX release has yet, with fixes no release has either, built from [AshishKumar4/jax](https://github.com/AshishKumar4/jax) and served by Dew's package index, the one every install above names, which serves Dew's JAX build, dewml's releases and the forks Dew carries, Qwix's build among them (the `quantization` extra). The CUDA plugins the `cuda12` and `cuda13` extras install (`jax-cuda12-plugin`, `jax-cuda13-plugin`) and their PJRT plugins (`jax-cuda12-pjrt`, `jax-cuda13-pjrt`, where Mosaic GPU compiles a kernel's PTX) are Dew's builds of its native code, carrying the Mosaic GPU fixes below that live in them, and the index serves them too.
@@ -112,7 +112,7 @@ Dew's CUDA and PJRT plugins are post18's on x86_64 and aarch64 (a GH200's Grace)
 
 Each GPU lock (`locks/cuda12.txt`, `locks/cuda13.txt`) carries each machine's pins under its markers, so a GH200 installs the same file. Every other package comes from PyPI.
 
-The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2, its XLA 2c6e89b287) and 26 commits over it (0.12.2.post18), one a family of fixes, oldest first:
+The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2, its XLA 2c6e89b287) and 29 commits over it (0.12.2.post19), one a family of fixes, oldest first:
 
 - Pallas Triton, which upstream deleted, carried while Dew's kernels use it.
 - XLA: optimizer, precision and numerical correctness (an operation labeled `xla_no_contract` rounds on its own; a strength-reduced dot multiplies in its accumulator's type).
@@ -125,8 +125,9 @@ The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2, its XL
 - Mosaic GPU and Pallas: deterministic emission, compiled facts, and the Mosaic GPU lowering cache.
 - A nested checkpoint forwards a residual that is its own known operand; a GPU executable's thunks are read one at a time; a Mosaic GPU lowering is asked of the process's provider, its kernels cached by target; a multi-process program's processes agree whether to read it from the persistent cache; a product whose shared operands hold K in swizzle atoms steps K by its instructions; a flattened cache key reads its arguments' strong leaves.
 - 0.12.2.post18's own: Mosaic GPU's assembler failures as statuses and its toolkit chosen by the plugin, with native kernel records and explicit lowering inputs; XLA's fixes for this release; one canonicalization of the cache-read vote, which every host follows; a staged `custom_jvp`'s synthetic outputs refused as shared under `vmap`; a checkpoint name on the edge that makes its value; Pallas's interpreter keying thread-map bodies by the compiler's identity; Pallas Triton as an explicit backend with a real barrier; `jax.extend`'s jit options, per-platform no-contract attribute and GPU facts for a GPU XLA's table names no version of; and the release's cohort bounds read from the build.
+- 0.12.2.post19's own, Python alone over post18's native release: a staged `custom_vjp` whose forward states another residual tree at another pattern of perturbed inputs differentiates there again; a Mosaic GPU partial predicate reduction across warps lowers again.
 
-Each family's commit on the fork's release branch (`release/0.12.2.post18`) states its fixes and why Dew needs them. A fix goes from the build once a JAX release has it, and Dew then returns to that release.
+Each family's commit on the fork's release branch (`release/0.12.2.post19`) states its fixes and why Dew needs them. A fix goes from the build once a JAX release has it, and Dew then returns to that release.
 
 ## Optional extras
 
