@@ -263,6 +263,8 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
         family = bundles.of(name, jnp.bfloat16)
         _, staged, staging, resident = conv._planned(x, jnp.bfloat16, 4, conv.lanes(pieces, jnp.bfloat16),
                                                      family, facts, normed=True)
+        # Both copy asynchronously: the plan stages at its residency.
+        assert staging is not None, (name, staged, resident)
         (record,) = compile_mosaic_kernels([case(name)], name)
         assert not mosaic_failures([record]), mosaic_failures([record])
         (kernel,) = [k for k in record["kernels"] if "short_conv_backward" in k["kernel"]]
