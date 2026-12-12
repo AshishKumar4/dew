@@ -56,6 +56,26 @@ _EXPORTS = {
 
 __getattr__, __dir__ = _lookup(__name__, _EXPORTS)
 
-__all__ = ["SATURATION", "AlgebraReport", "Derived", "Reduction", "Refused", "Rewrite", "Saturation", "Scan",
-           "cost", "derive", "engine", "error", "forms", "passes", "program", "rewritten",
-           "rewritten_program", "rules", "scan", "terms", "walks"]
+__all__ = [
+    "SATURATION",
+    "AlgebraReport",
+    "Derived",
+    "Reduction",
+    "Refused",
+    "Rewrite",
+    "Saturation",
+    "Scan",
+    "cost",
+    "derive",
+    "engine",
+    "error",
+    "forms",
+    "passes",
+    "program",
+    "rewritten",
+    "rewritten_program",
+    "rules",
+    "scan",
+    "terms",
+    "walks",
+]
