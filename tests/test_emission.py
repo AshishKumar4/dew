@@ -223,7 +223,8 @@ def _known(predicate) -> list[bool | None]:
         return [role.fixed.exponentials > 0 for role in _emitted(_predicate_row(predicate, taken=taken),
                                                                  _ROW).roles]
 
-    return [None if held and other else held for held, other in zip(priced(True), priced(False), strict=True)]
+    return [None if held and other else held
+            for held, other in zip(priced(taken=True), priced(taken=False), strict=True)]
 
 
 @pytest.mark.gpu(reason="runs each predicate on the warpgroups of this GPU")

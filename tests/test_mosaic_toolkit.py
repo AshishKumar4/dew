@@ -439,7 +439,7 @@ def test_products_issue_in_place_into_a_carried_accumulator():
     def body(x, w, out):
         def scoped(slot, weight):
             weight[...] = w[...]
-            issue = operands.Issuer(_Call(family, False), {"left": [(slot,)]})
+            issue = operands.Issuer(_Call(family, interpret=False), {"left": [(slot,)]})
             left, right = x[...], operands.Parts((weight,), w.dtype)
             cached = "left", left, right
             first = issue.summed([cached])
@@ -447,7 +447,7 @@ def test_products_issue_in_place_into_a_carried_accumulator():
         swizzling.run_scoped(scoped, tile, tile, collective_axes="wg")
 
     with generation.assumed("sm90"):
-        launch = _one_program(family, "cached", body, spec.update(dtype=jnp.float32), False)
+        launch = _one_program(family, "cached", body, spec.update(dtype=jnp.float32), interpret=False)
         program = jax.make_jaxpr(launch)(spec, spec)
     events = list(equations(program.jaxpr))
     _, use, after = [i for i, eq in enumerate(events) if eq.primitive in (gpu.wgmma_ref_p, gpu.wgmma_p)]

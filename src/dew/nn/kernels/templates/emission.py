@@ -579,12 +579,15 @@ def _smem_to_tmem_bytes(equation) -> int:
     return stored_bytes(shaped.shape, shaped.dtype)
 
 
+_EMPTY = Work()
+
+
 @dataclasses.dataclass
 class _Loop:
     """A loop being counted (`_Counting.loop`): its body's work a trip, and the walk steps a trip runs (its
     marks, `derivative_kinds.WalkStep`, along the branches its warpgroup takes)."""
 
-    work: Work = Work()
+    work: Work = _EMPTY
     marks: float = 0
     tiles: float = 0
     streams: float = 0
@@ -699,7 +702,7 @@ class _Counting:
         # Whether its target's assembler fuses a multiply into the add that alone reads it (`fused`): a
         # CUDA multiprocessor's ptxas; a TPU's VPU runs them as two operations.
         self.fuses = shared.target.architecture.multiprocessor is not None
-        self.fixed = self.tiled = self.streamed = Work()
+        self.fixed = self.tiled = self.streamed = _EMPTY
         self.walks: list[Work] = []
         self.ordered = True
         # The steps a program walks each walk where the count proves them (`_proven`), else None.
@@ -1513,7 +1516,8 @@ class _Counting:
                     for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
-            counted = _Counting({**self.places, name: warp}, self.shared, self.scope, in_loop=bool(self.loops),
+            counted = _Counting({**self.places, name: warp}, self.shared, self.scope,
+                                in_loop=bool(self.loops),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
                                 guaranteed=self.guaranteed, issuing=self.issuing, around=self.around,
@@ -1675,7 +1679,8 @@ class _Counting:
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
             # An arm of a share's issue holds whether it issues (the idle arm first).
-            trial = _Counting(self.places, self.shared, self.scope, in_loop=bool(self.loops), lanes=self.lanes,
+            trial = _Counting(self.places, self.shared, self.scope,
+                              in_loop=bool(self.loops), lanes=self.lanes,
                               hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
                               issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around,
                               around_held=self.around_held, leaving=self.leaving,

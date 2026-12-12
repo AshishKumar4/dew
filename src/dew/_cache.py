@@ -343,14 +343,14 @@ def keep_lowerings(path: str | None = None) -> None:
     if path is None:
         named = jax.config.jax_compilation_cache_dir
         if (not named or not jax.config.jax_enable_compilation_cache
-                or _LOWERING_DIRECTORY == os.path.join(_sidecar_place(named), 'pallas')):
+                or os.path.join(_sidecar_place(named), 'pallas') == _LOWERING_DIRECTORY):
             return
         path = _sidecars(named)
         if path is None:
             return
     directory = os.path.join(path, 'pallas')
     with _LOWERING_LOCK:
-        if _LOWERING_DIRECTORY != directory:
+        if directory != _LOWERING_DIRECTORY:
             _LOWERING_DIRECTORY = directory
             if _LOWERING_STORE is not None:
                 _LOWERING_STORE(directory)

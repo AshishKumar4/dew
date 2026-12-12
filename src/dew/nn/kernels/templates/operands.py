@@ -205,54 +205,60 @@ class Issuer:
         entries = self._entries(products)
         first = next(entries)
 
-        def scaling(entry):
-            if isinstance(entry, product.Blocks):
+        def scaled(entry: tuple | product.Blocks) -> tuple | None:
+            if isinstance(entry, product.Blocks) or not isinstance(entry[1], product.Scaled):
                 return None
-            return entry[1] if isinstance(entry[1], product.Scaled) else None
+            return entry
 
-        if scaling(first) is not None:
+        if scaled(first) is not None:
             # A part formed in another product's accumulator scope would escape its trace.
             entries = iter(tuple(entries))
         if shape is None:
             lhs, rhs = (first.left(0), first.right(0)) if isinstance(first, product.Blocks) else first[1:]
             shape = (lhs.shape[0], rhs.shape[1])
+        family = self.call.family
 
         def unscaled():
             nonlocal first
-            while first is not None and scaling(first) is None:
+            while first is not None and scaled(first) is None:
                 yield first
                 first = next(entries, None)
 
-        family = self.call.family
-        total = None if into is None else self._issue(unscaled(), into, retired=retired)
+        def group(entry: tuple | product.Blocks) -> jax.Array:
+            nonlocal first
+            if (single := scaled(entry)) is None:
+                return family.summed(shape, functools.partial(self._issue, unscaled(), retired=retired))
+            name, factor, right = single
+            term = ((name, factor.value, right),)
+            partial = family.summed(shape, functools.partial(self._issue, term, retired=retired))
+            if self.restored is None:
+                raise ValueError("a scaled operand's product needs the algebra's restore (`restored`)")
+            first = next(entries, None)
+            return self.restored(partial, factor.exponent)
+
+        total = group(first) if into is None else self._issue(unscaled(), into, retired=retired)
         while first is not None:
-            scaled = scaling(first)
-            group = unscaled() if scaled is None else ((first[0], scaled.value, first[2]),)
-            partial = family.summed(shape, functools.partial(self._issue, group, retired=retired))
-            if scaled is not None:
-                if self.restored is None:
-                    raise ValueError("a scaled operand's product needs the algebra's restore (`restored`)")
-                partial = self.restored(partial, scaled.exponent)
-                first = next(entries, None)
-            if into is not None:
-                total = family.added_into(total, partial, self.call.interpret)
-            else:
-                total = partial if total is None else total + partial
+            partial = group(first)
+            total = (total + partial if into is None else
+                     family.added_into(total, partial, self.call.interpret))
         return total
 
     def summed_together(self, groups: list) -> tuple[Callable[[], jax.Array], ...]:
         """Issue independent in-memory groups together. A group staging operands retires before
         the next one can overwrite them. Scaled, register and looped groups run at their reads."""
         entries = [list(self._entries(group)) for group in groups]
+        shapes, staged = [], False
         for found in entries:
-            for entry in found:
+            for at, entry in enumerate(found):
                 if (isinstance(entry, product.Blocks) or isinstance(entry[1], product.Scaled)
-                        or isinstance(self.buffers.get(entry[0]), int) and not _in_memory(entry[1])):
+                        or (isinstance(self.buffers.get(entry[0]), int) and not _in_memory(entry[1]))):
                     return tuple(functools.partial(self.summed, group) for group in entries)
-        staged = not all(_in_memory(lhs) and _in_memory(rhs) for found in entries for _, lhs, rhs in found)
-        shapes = tuple((found[0][1].shape[0], found[0][2].shape[1]) for found in entries)
-        return self.call.family.summed_together(
-            shapes, tuple(functools.partial(self._issue, found) for found in entries), apart=staged)
+                _, lhs, rhs = entry
+                if at == 0:
+                    shapes.append((lhs.shape[0], rhs.shape[1]))
+                staged |= not (_in_memory(lhs) and _in_memory(rhs))
+        issues = tuple(functools.partial(self._issue, found) for found in entries)
+        return self.call.family.summed_together(tuple(shapes), issues, apart=staged)
 
     def _entries(self, products: Iterable):
         """`products` as `summed` issues them: a `product.Blocks` it loops over as it is, more than one block

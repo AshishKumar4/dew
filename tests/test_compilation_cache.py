@@ -94,8 +94,7 @@ from dew.training.runtime import ready_process
 served = []
 monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
                                    if "/dew/mosaic_gpu/lowerings/" in event else None)
-if sys.argv[2] == "runtime":
-    ready_process()
+ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
 with generation.chosen(grouped_matmul="mosaic"), generation.assumed("sm90"), \\
@@ -117,12 +116,11 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     under both serves neither; a torn entry reads as none, replaced, never removed."""
     from process_support import fresh
 
-    def lowered(precisions: str, cache: str = "theirs", mode: str = "runtime") -> list[dict]:
-        return fresh(LOWERED, precisions, mode, cache_dir=tmp_path / cache, platforms="cpu",
+    def lowered(precisions: str, cache: str = "theirs") -> list[dict]:
+        return fresh(LOWERED, precisions, cache_dir=tmp_path / cache, platforms="cpu",
                      variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
 
-    # A standalone compile-only prepare runs before any training runtime has started.
-    first = lowered("default,default", mode="prepare")
+    first = lowered("default,default")
     second = lowered("default,default")
     assert first[0].get("miss") and not first[0].get("hit")
     assert first[1].get("hit") and not first[1].get("miss")
