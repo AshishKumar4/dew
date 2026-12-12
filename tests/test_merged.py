@@ -292,20 +292,10 @@ def test_a_padded_merge_compiles_as_one_launch(name):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("where", [*sorted(merged.MOSAIC_SLOWER), "sm90-mosaic"])
 def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
-    """Rows 9795, 12398, 12480: the generations where Mosaic GPU's merge measured slower
-    (`merged.MOSAIC_SLOWER`, an A100's, a GH200's and an RTX PRO 6000's) merge on Pallas Triton's launch,
-    as their compiled executables carry it: a plain merge, a finished one with a resumed state (`Initial`),
-    each unhooked with a held config's pin moving none, and a hooked one (a sigmoid output hook). Mosaic
-    serves there a merge named Mosaic, hooked or not (`generation.chosen(merge=...)`), as its executable
-    carries its kernel; Pallas Triton lowers no Mosaic GPU primitive rule's `platform_index`. A merge named
-    Mosaic as it traces lowers on it past the block that names it. Each generation's Triton compiles, and
-    the Hopper's hooked and named Mosaic ones run as separate cases (`where`)."""
+    """Compile plain, resumed and hooked merges on the measured Triton routes and forced Mosaic
+    past the choice's scope (rows 9795, 12398, 12480). Check the backend's own executable evidence."""
     from fla_gdn_support import KernelCase
-    from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_lowering
-    from jax.extend import core as jcore
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels import launches
 
     spec = algebra.finished_form(algebra.Forward(form="full", ids=False, keys=16, scale=1.0))
     padded = jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32)
@@ -326,9 +316,6 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
         return merged.merged_finished(spec, p, s, queries=2, width=16, out_dtype=jnp.bfloat16, out_heads=2,
                                       output=Hook(jax.nn.sigmoid))
 
-    launches._register_mosaic_gpu_lowerings()
-    assert jcore.primitives.platform_index_p not in mosaic_lowering.mosaic_lowering_rules[
-        plgpu_core.WGxWG_SEMANTICS]
     if where in merged.MOSAIC_SLOWER:
         with generation.assumed(where):
             with tuning.pinned({merged.MergedPadded: merged.MergeConfig(16)}):
@@ -336,6 +323,7 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
                     KernelCase("plain", lambda: (plain, (padded, stacked))),
                     KernelCase("resumed", lambda: (resumed, (*small, init_m, init_m, init_acc)))], where)
             records += compile_kernels([KernelCase("hooked", lambda: (hooked, small))], where)
+        assert len(records) == 3
         for record in records:
             assert "error" not in record and sorted(record["thunks"]) == ["merged_padded"], record
         return
@@ -353,6 +341,7 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
             KernelCase("hooked", lambda: (named_hooked, small)),
             KernelCase("named", lambda: (named, (padded, stacked))),
         ], "sm90")
+    assert len(records) == 2
     for record in records:
         assert not mosaic_failures([record]), record
         assert [kernel["kernel"] for kernel in record["kernels"]] == ["merged_padded"], record

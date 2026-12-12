@@ -2,8 +2,9 @@
 target: elementwise operations, reductions, special functions in their form, conversions, products per mode
 (`templates.product_modes`), correctly rounded division in its software form (`SOFTWARE_DIVISION`), for kernel
 bodies' equations (`templates.emission.emitted`) and algebra terms (`dew.algebra.cost`). A leaf: nothing reads
-a device, trace or kernel dispatch, so a derivation's code digest (`dew._code`) holds this rule alone."""
+a device or kernel dispatch, so a derivation's code digest (`dew._code`) holds this rule alone."""
 
+import functools
 import math
 from collections.abc import Mapping, Sequence
 
@@ -144,6 +145,11 @@ sqrt and an rsqrt a MUFU.RSQ beside two FMULs and an FSETP. A tanh, a logistic, 
 to slow paths or call a division's, which a static count misstates: one exponential an element."""
 
 
+ELEMENTWISE = (OPERATIONS | SPECIAL_FUNCTIONS
+               | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p})
+"""All elementwise prices, including changes to a value's format with or without a change of dtype."""
+
+
 FREE = frozenset({
     lax.axis_index_p, gpu.barrier_arrive_p, gpu.barrier_wait_p, lax.bitcast_convert_type_p,
     lax.broadcast_in_dim_p, gpu.commit_smem_p, gpu.commit_tmem_p, gpu.griddepcontrol_launch_dependents_p,
@@ -197,6 +203,44 @@ def _operated(primitive, inputs: Sequence, outputs: Sequence) -> Work:
     return Work(integer_operations=count)
 
 
+def reduced_precision(x, *, exponent_bits: int, mantissa_bits: int):
+    """GPU kernel form of lax.reduce_precision, following XLA's mhlo::reducePrecision. Keep the
+    original NaN word, which a narrowing cast can change. Round first, so a carry into the
+    exponent can reach the smallest normal or overflow the requested format."""
+    fmt = jnp.finfo(x.dtype)
+    dropped = fmt.nmant - mantissa_bits
+    if dropped <= 0 and exponent_bits >= fmt.nexp:
+        return x
+    word = np.dtype(f"uint{fmt.bits}").type
+    sign = 1 << (fmt.bits - 1)
+    infinity = word(((1 << fmt.nexp) - 1) << fmt.nmant)
+    original = bits = lax.bitcast_convert_type(x, word)
+    if dropped > 0:
+        # Add just under half a unit, including the tie only when the retained bit is odd.
+        odd = lax.bitwise_and(lax.shift_right_logical(bits, word(dropped)), word(1))
+        bias = lax.add(odd, word((1 << (dropped - 1)) - 1))
+        bits = lax.bitwise_and(lax.add(bits, bias), ~word((1 << dropped) - 1))
+    if exponent_bits < fmt.nexp:
+        center = (1 << (fmt.nexp - 1)) - 1
+        span = (1 << (exponent_bits - 1)) - 1
+        exponent = lax.bitwise_and(bits, infinity)
+        zero = lax.bitwise_and(bits, word(sign))
+        bits = lax.select(lax.gt(exponent, word((center + span) << fmt.nmant)),
+                          lax.bitwise_or(zero, infinity), bits)
+        bits = lax.select(lax.le(exponent, word((center - span) << fmt.nmant)), zero, bits)
+    nan = lax.gt(lax.bitwise_and(original, word(sign - 1)), infinity)
+    return lax.bitcast_convert_type(lax.select(nan, original, bits), x.dtype)
+
+
+@functools.cache
+def _rounding(dtype, exponent_bits: int, mantissa_bits: int) -> Work:
+    """One element's integer work from the lowering itself. Only the two bitcasts are free."""
+    rounded = functools.partial(reduced_precision, exponent_bits=exponent_bits, mantissa_bits=mantissa_bits)
+    body = jax.make_jaxpr(rounded)(jax.ShapeDtypeStruct((), dtype)).jaxpr
+    return sum((_operated(eqn.primitive, [atom.aval for atom in eqn.invars], [v.aval for v in eqn.outvars])
+                for eqn in body.eqns if eqn.primitive not in FREE), Work())
+
+
 def operation_work(primitive, inputs: Sequence, outputs: Sequence, params: Mapping,
                    target: targets.GpuTarget, *, forms: Mapping | None = None,
                    fp32: bool | None = None) -> Work:
@@ -215,6 +259,8 @@ def operation_work(primitive, inputs: Sequence, outputs: Sequence, params: Mappi
     multiplies, a negative one beside the division of one by them. A kernel's fp32 erf and atan2 issue the
     polynomials its forms state (`POLYNOMIAL_FORMS`); another's erf one operation and atan2 unpriced. Whether
     an operation is fp32 its results' dtypes say, or `fp32` where a caller states it."""
+    if primitive is lax.reduce_precision_p:
+        return repeated(_rounding(inputs[0].dtype, **params), elements_of(outputs[0]))
     if primitive is correctly_rounded_divide_p:
         if (native := (forms or {}).get(primitive)) is not None:
             return repeated(native, sum(elements_of(aval) for aval in outputs))
