@@ -1278,7 +1278,7 @@ class _Identity:
         return isinstance(other, _Identity) and other.held is self.held
 
 
-def opaque(key, *, resolve: Callable[[object], Hashable] | None = None) -> Hashable:
+def opaque(key, *, resolve: Callable[..., Hashable] | None = None) -> Hashable:
     """Replace identity-only parameters with their type names for a portable description.
     A consumer with a narrower vocabulary can also supply their values by `resolve`, including
     those of nested programs. It must decline values it cannot identify."""

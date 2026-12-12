@@ -534,11 +534,11 @@ def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
         (mesh,), (body,) = params["meshes"], params["jaxprs"]
         params["meshes"] = (dataclasses.replace(mesh, kernel_name=final),)
         params["jaxprs"] = (emission.renamed_body(body, final),)
-        info = eqn.source_info
+        source = eqn.source_info
         scopes = tuple(scope._replace(name=final) if scope.name == name else scope
-                       for scope in info.name_stack.stack)
-        return eqn.replace(params=params, source_info=info.replace(
-            name_stack=dataclasses.replace(info.name_stack, stack=scopes)))
+                       for scope in source.name_stack.stack)
+        return eqn.replace(params=params, source_info=source.replace(
+            name_stack=dataclasses.replace(source.name_stack, stack=scopes)))
 
     return _rewritten(jaxpr, kernel)
 

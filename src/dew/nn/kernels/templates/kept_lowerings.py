@@ -49,7 +49,8 @@ def _operand(value) -> Hashable:
                        gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
         return ()
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
-        return structural(value.input)
+        # The owning equation records the operand positions below in canonical order.
+        return ()
     if type(value) in (state.AbstractRef, gpu.WGMMAAbstractAccumulatorRef, gpu.AbstractTMEMRef):
         placement = (value.layout, value.collective) if isinstance(value, gpu.AbstractTMEMRef) else ()
         return structural((value.inner_aval, value.memory_space, value.kind, placement))
@@ -57,9 +58,9 @@ def _operand(value) -> Hashable:
         node = value.node_data()
         if node is None:
             return ()
-        kind, data = node
+        kind, metadata = node
         if kind.__module__.partition(".")[0] in ("builtins", "jax", "dew"):
-            return (kind.__module__, kind.__qualname__, structural(data),
+            return (kind.__module__, kind.__qualname__, structural(metadata),
                     tuple(_operand(child) for child in value.children()))
     raise TypeError(f"no persistent kernel representation for {type(value)}")
 
@@ -81,6 +82,7 @@ def hooked_program(body) -> tuple[str, bool]:
 
 def _hook_key(body) -> tuple[Hashable, bool]:
     from jax._src.pallas.mosaic_gpu import primitives
+    from jax._src.state import types as state
 
     from dew import _code
     from dew.algebra import terms
@@ -88,19 +90,27 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     from dew.nn.kernels import tuning
 
     key = terms.parameter_key(body)
-    for eqn in programs.equations(body):
+    accesses = []
+    for position, eqn in enumerate(programs.equations(body)):
         if eqn.primitive in programs.HOST_CALLS:
             return terms.opaque(key), False
+        if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
+            # JAX stores a ref effect's input as a Var, even though the primitive states an
+            # operand number. Recover the number before sorting the unordered effect set.
+            slots = {id(var): at for at, var in enumerate(eqn.invars)}
+            if any(id(eff.input) not in slots for eff in refs):
+                return terms.opaque(key), False
+            accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
         if eqn.primitive is primitives.inline_mgpu_p:
             # This callable runs during lowering, after the body was keyed. Only a declared
             # immutable inline form with all its inputs stated can be replayed from the cache.
             fn = eqn.params["mgpu_fn"]
-            if not (_code.stated_class(type(fn)) and dataclasses.is_dataclass(fn)
-                    and type(fn).__dataclass_params__.frozen and _code.states_its_code([fn])
-                    and tuning.holdable(fn)):
+            params = vars(type(fn)).get("__dataclass_params__")
+            if not (params is not None and params.frozen and _code.provenance([fn])
+                    and _code.states_its_code([fn]) and tuning.holdable(fn)):
                 return terms.opaque(key), False
     try:
-        return terms.opaque(key, resolve=_operand), True
+        return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
     except TypeError as unknown:
         _log.debug("A hook's kernel is local: %s", unknown)
         return terms.opaque(key), False
