@@ -580,10 +580,13 @@ class Unplaced(NamedTuple):
         """Its search's probes (`dew.training.planning.Probe.record`) and the index of its own: the last that
         fit at its split and rung (a walk past it may have missed after, a descent's split before it)."""
         probes = listed(record(self.compiled.plan, "plan")["probes"], "probes", read=record, what="probes")
-        rung = json.dumps(self.planned.rung, sort_keys=True)
+        rung = self.planned.rung
+        # The record omits false gathering flags. A probe with an extra true flag is a different
+        # rung too, even when the selected plan omits it.
+        fields = rung.keys() | {"loop_gathered", "gathered"}
         own = max(index for index, probe in enumerate(probes)
                   if probe["fits"] is True and probe["split"] == self.planned.split
-                  and json.dumps({name: probe[name] for name in self.planned.rung}, sort_keys=True) == rung)
+                  and all(probe.get(name) == rung.get(name) for name in fields))
         return probes, own
 
 
@@ -1143,19 +1146,9 @@ class StepCompiler[L, E]:
 
     def planned_unplaced(self, stepping: Stepping, state: TrainState, batch: Batch,
                          unplaced: int | Restoring, placed: Variables) -> Hashable:
-        """A fresh run's first step planned and compiled over `state`, its shapes, before the `unplaced`
-        bytes a device holds of it are placed, so the step compiles while the run's start builds the state
-        (`Trainer._opened`), not after it: each candidate is judged on the devices' free bytes in all beside
-        the state's (`FitSearch.unplaced`), and the run's first compile over `batch` judges the one taken
-        against their allocators once the state is on them, its buffers built (`compile`, `Building.fits`),
-        its executable the
-        one the run steps: the process searches its step once, and compiles its plan once. Where the plan
-        does not fit the placed devices, or none fitted before the state was placed, that compile plans once
-        the state is placed, from the plan's rung and split (`_plans`), not from the ladder's foot, its
-        search finding the executables this one compiled, which the process holds
-        (`FitSearch.executables`). What it searched over (`planned_over`), its plan held or none
-        found, which the fit searching it keeps (`FitRun.searched`): no fit searches it twice before placing
-        its state."""
+        """Plan the first step against abstract state and return the signature the fit searched.
+        Once placed, the allocator may reject the provisional choice. Resume the search at its rung
+        and split and reuse the executables this search already compiled."""
         batch = self.counted(batch)
         signature = planned_over(batch, stepping.shape)
         # Each search's outcome alone is kept, an earlier fit's refusal dropped with it (row 11712's review).
