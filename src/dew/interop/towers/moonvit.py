@@ -1,19 +1,15 @@
 """MoonViT's vision tower and projector as a release stores them: their tensors' names and their
 config's fields, both ways (`dew.interop.towers.common`), for the models `dew.nn.vision.moonvit` computes."""
 
-from collections.abc import Callable, Mapping
-
-import numpy as np
+from collections.abc import Mapping
 
 from dew import _records
 from dew.interop.layouts import Route, Table
-from dew.interop.unread import Stored
-from dew.interop.weights import Tree, insert
 from dew.nn.vision.moonvit import MoonViT, MoonViTProjector, MoonViTProjectorV2
 from dew.registry import Record
 
 from .common import ProjectorLayout, TowerBase, TowerLayout, _vision_section, tensor_routes
-from .vit import PATCH_CONVOLUTION, translate_vit_weights
+from .vit import PATCH_CONVOLUTION
 
 _POSITIONS = "patch_embed.pos_emb.weight"
 """The learned position table, `[height, width, features]` as the release stores it."""
@@ -45,34 +41,18 @@ _MOONVIT_ROUTES = Table(
         (*path, "kernel" if tensor == "weight" else "bias")))
       for name, path in _BLOCK_MLP.items() for tensor in ("weight", "bias")))
 """A MoonViT trunk's tensor names past `vision_tower.`, both ways; the patch convolution and the position
-table read and write folded (`_read_moonvit`, `_folded`)."""
+table fold into matrices on read and recover their stored shapes on export."""
 
 
-def _folded(tower: TowerBase) -> Mapping[str, tuple[int, ...]]:
-    """The patch convolution `[width, 3, patch, patch]` and the position table `[height, width, features]`
-    as the release stores them."""
+def _patch(tower: TowerBase) -> tuple[int, ...]:
+    assert isinstance(tower, MoonViT)
+    return tower.vt_hidden_size, 3, tower.patch_size, tower.patch_size
+
+
+def _positions(tower: TowerBase) -> tuple[int, ...]:
     assert isinstance(tower, MoonViT)
     side = tower.init_pos_emb_height
-    return {PATCH_CONVOLUTION: (tower.vt_hidden_size, 3, tower.patch_size, tower.patch_size),
-            _POSITIONS: (side, side, tower.vt_hidden_size)}
-
-
-def _read_moonvit(tensors: Mapping[str, Stored], path_of: Callable[[str], tuple[str, ...] | None],
-                  param_dtype: str) -> tuple[Tree[Stored], tuple]:
-    """The trunk's variables and their layouts (`translate_vit_weights`), the position table held as
-    the rows `VisionTransformer` reads, row by row of the release's square."""
-    from dew.interop.streaming import WeightLayout
-    from dew.interop.unread import held
-    from dew.interop.weights import checkpoint_array
-
-    variables, layouts = translate_vit_weights({name: tensor for name, tensor in tensors.items()
-                                                if name != _POSITIONS}, path_of, param_dtype)
-    if _POSITIONS in tensors:
-        table = checkpoint_array(tensors[_POSITIONS], param_dtype)
-        rows = held(np.reshape(table, (-1, table.shape[-1])))
-        insert(variables, ("params", "position_table", "embedding"), rows, _POSITIONS)
-        layouts += (WeightLayout(_POSITIONS, (("params", "position_table", "embedding"),), table.shape),)
-    return variables, layouts
+    return side, side, tower.vt_hidden_size
 
 
 _SPELLINGS = {"vt_hidden_size": "hidden_size", "vt_intermediate_size": "intermediate_size",
@@ -164,7 +144,8 @@ def translate_moonvit_projector_config(hf_config: Mapping[str, object], text_wid
         **after}}
 
 
-MOONVIT = TowerLayout("vision_tower.", _MOONVIT_ROUTES, read=_read_moonvit, shapes=_folded)
+MOONVIT = TowerLayout("vision_tower.", _MOONVIT_ROUTES,
+                       shapes={PATCH_CONVOLUTION: _patch, _POSITIONS: _positions})
 
 
 MOONVIT_PROJECTOR = ProjectorLayout("mm_projector.", {
