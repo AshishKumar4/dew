@@ -70,6 +70,16 @@ def test_batch_keeps_ragged_object_columns_for_host_steps_and_resumes(read, pres
             np.testing.assert_array_equal(restored[name], values)
 
 
+def test_standalone_validation_uses_the_declared_read_unless_overridden():
+    from dew.data.compile import validation
+
+    chain = Memory([{"id": index} for index in range(4)]).shuffle(0).read("streamed")
+    with pytest.raises(ValueError):
+        validation(chain, batch=4, read=None, loading=READ)
+    with contextlib.closing(validation(chain, batch=4, read="memory", loading=READ)(DataPartition())) as stream:
+        assert sorted(next(stream)["id"].tolist()) == list(range(4))
+
+
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])
 def test_validation_shares_and_padding_preserve_whole_object_records(read):
     """Finite shares pad the final batch without cutting into its object records."""
