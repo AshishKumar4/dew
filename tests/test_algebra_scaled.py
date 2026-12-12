@@ -1,5 +1,7 @@
 """The convex mean's second derivatives and float64 cancellation, jitted and op by op (§6.12)."""
 
+import re
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -85,3 +87,30 @@ def test_a_float64_merge_keeps_what_float64_holds(way):
         outputs = np.asarray([[2.0 ** 900], [-(2.0 ** 900)], [2.0 ** -900]])
         merged = _ways(_merge, "a float64 merge")[way](outputs, np.ones(3), np.zeros(3))
         assert np.asarray(merged).tolist() == [2.0 ** -900 / 3]
+
+
+@pytest.mark.parametrize("staged", ["merged state", "merged output"])
+def test_a_merges_program_is_one_under_either_forms(staged):
+    """A merge's quotient (a merged state's one operation, a merged output's ratio) divides by the backend's
+    own division under either forms, its exact residual carrying the rounding (`windows._quotient`): the
+    program it traces and lowers under the accurate forms is the one it traces and lowers under the fast
+    ones, so no forms a later lowering runs in can change it."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import Numerics
+
+    def merge(outputs, totals, anchors):
+        if staged == "merged state":
+            return means.merged_state(outputs, totals, anchors, windows.Units(), 0)
+        return means.merged_output(outputs, totals, anchors, windows.Units(), 0)
+
+    shapes = (jax.ShapeDtypeStruct((3, 4), jnp.float32), jax.ShapeDtypeStruct((3,), jnp.float32),
+              jax.ShapeDtypeStruct((3,), jnp.float32))
+
+    def program() -> str:
+        # Its private functions' numbers are the lowering's count, not the program's.
+        return re.sub(r"(@[A-Za-z_][\w.]*?)_\d+\b", r"\1", jax.jit(merge).trace(*shapes).lower().as_text())
+
+    fast = program()
+    with run_precision(Numerics(forms="accurate")):
+        accurate = program()
+    assert accurate == fast

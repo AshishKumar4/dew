@@ -23,12 +23,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _cache
+from dew.algebra import scaled
 from dew.nn.division import divided_exactly
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, e2m1_quotient, fp8_codes, largest_peak
 from dew.nn.float_bits import narrowed_float32, quiet_nan, raised_exactly, raw_fields, widened_exactly
 from dew.nn.kernels.templates.cost import Work
 from dew.nn.kernels.templates.product import NVFP4
-from dew.nn.precision import correctly_rounded_divide
 
 WORD = 32
 """A register's bits: every value a form computes is one 32-bit register."""
@@ -995,10 +995,11 @@ def nvfp4_quantized(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
 
 def nvfp4_tensor_scale(largest: jax.Array, quotient=None) -> jax.Array:
     """NVFP4's tensor scale of a tensor whose largest magnitude is `largest` (`nvfp4_coded`'s rule): it over
-    6 * 448, at least fp32's least normal, 1 where it is zero, each quotient IEEE fp32 division's
-    (`correctly_rounded_divide`) or `quotient`'s. A delayed-scaling recipe's scale of the largest magnitude
-    its amax history holds (`dew.nn.kernels.projections.delayed_tensor_scale`, row 12721)."""
-    quotient = correctly_rounded_divide if quotient is None else quotient
+    6 * 448, at least fp32's least normal, 1 where it is zero, each quotient the run's numerics' division
+    (`scaled.divided`: IEEE fp32 division's under the accurate forms) or `quotient`'s. A delayed-scaling
+    recipe's scale of the largest magnitude its amax history holds
+    (`dew.nn.kernels.projections.delayed_tensor_scale`, row 12721)."""
+    quotient = scaled.divided if quotient is None else quotient
     least_normal = np.float32(np.finfo(np.float32).tiny)
     over = quotient(largest, np.float32(E2M1_MAX * E4M3_MAX))
     held, _, _, _ = raw_fields(largest)
@@ -1017,13 +1018,14 @@ def nvfp4_given_scale(tensor) -> jax.Array:
 
 
 def _quotient_at(dtype):
-    """`nvfp4_coded`'s division of values of `dtype` to fp32: IEEE fp32 division's
-    (`correctly_rounded_divide`); at a float64 truth's width, the float32 values' float64 quotient rounded
-    once to fp32, each operand widened and the quotient narrowed on their bits (`widened_exactly`,
-    `narrowed_float32`: a subnormal kept, which a flushing convert drops; row 14083), the same value
-    (a quotient of 24-bit operands rounded to 53 bits, then to 24, rounds as once: 53 >= 2 x 24 + 2)."""
+    """`nvfp4_coded`'s division of values of `dtype` to fp32: the run's numerics' division (`scaled.divided`:
+    the backend's own by default, IEEE fp32 division's under the accurate forms); at a float64 truth's width,
+    the float32 values' float64 quotient rounded once to fp32, each operand widened and the quotient narrowed
+    on their bits (`widened_exactly`, `narrowed_float32`: a subnormal kept, which a flushing convert drops;
+    row 14083), the same value (a quotient of 24-bit operands rounded to 53 bits, then to 24, rounds as
+    once: 53 >= 2 x 24 + 2)."""
     if dtype == jnp.float32:
-        return correctly_rounded_divide
+        return scaled.divided
 
     def quotient(numerator, denominator):
         # The float32 operand widened from its bits, which a flushing convert would zero (a subnormal scale).

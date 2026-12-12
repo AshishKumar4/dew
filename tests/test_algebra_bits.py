@@ -170,13 +170,18 @@ def _quantized_values() -> np.ndarray:
 
 @pytest.mark.parametrize("tile", [_spread_tile, _quantized_values], ids=["spread", "quantized values"])
 def test_an_nvfp4_quantized_tile_takes_each_blocks_least_scale_and_decodes_to_its_rounding(tile):
-    """An NVFP4-quantized tile takes its tensor scale and each block's least e4m3 scale, and decodes to each
-    value's e2m1 rounding exactly, every quotient IEEE division's (rows 4050, 5456)."""
+    """An NVFP4-quantized tile under the accurate forms takes its tensor scale and each block's least e4m3
+    scale, and decodes to each value's e2m1 rounding exactly, every quotient IEEE division's (rows 4050,
+    5456); the default forms divide as the backend does."""
+    from dew.nn.kernels.generation import run_precision
+    from dew.nn.numerics import Numerics
+
     x = tile()
 
     def quantized(x):
-        words, scales, tensor = bits.nvfp4_quantized(x)
-        return scales, tensor, bits.nvfp4_decoded(words, scales)
+        with run_precision(Numerics(forms="accurate")):
+            words, scales, tensor = bits.nvfp4_quantized(x)
+            return scales, tensor, bits.nvfp4_decoded(words, scales)
 
     # Every way run before any is judged (`ran_here`).
     found = [run(x) for run in ran_here(quantized, f"a tile quantized to NVFP4, {tile.__name__}")]

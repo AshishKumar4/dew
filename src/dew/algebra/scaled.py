@@ -335,14 +335,18 @@ def mul(a: Scaled, b: Scaled) -> Scaled:
     return normalized(a.significand * b.significand, a.exponent + b.exponent, a.reach + b.reach + 2)
 
 
-def div(a: Scaled, b: Scaled) -> Scaled:
-    """`a / b` for `b` nonzero: the significands' correctly rounded quotient (within (1/2, 2)), the
-    exponents' difference. A divisor in [1, 2) has a normal reciprocal, so no compiler's rewrite of the
-    division flushes it. Correctly rounded in float32 (`precision.correctly_rounded_divide`); a float64 run
-    of the form (a truth's) divides as XLA does, within two of its roundings."""
-    quotient = (correctly_rounded_divide(a.significand, b.significand) if a.significand.dtype == jnp.float32
-                else a.significand / b.significand)
-    return normalized(quotient, a.exponent - b.exponent, a.reach + b.reach + 2)
+def divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike) -> jax.Array:
+    """`numerator / denominator` as the run's numerics divide (`generation.numerics`, read where the quotient
+    is traced): a float32 quotient correctly rounded on every backend under the accurate forms
+    (`precision.correctly_rounded_divide`), else the backend's own division (XLA:GPU's `div.full`, up to 2
+    ulps off): fast by default, accurate one option away. A quantizer's division (`bits.nvfp4_blocks`'s);
+    traced code alone, never a primitive's lowering, which runs in whatever context lowers it."""
+    from dew.nn.kernels.generation import numerics
+
+    numerator, denominator = jnp.asarray(numerator), jnp.asarray(denominator)
+    if numerics().forms == "accurate" and jnp.result_type(numerator, denominator) == jnp.float32:
+        return correctly_rounded_divide(numerator, denominator)
+    return numerator / denominator
 
 
 def neg(a: Scaled) -> Scaled:
