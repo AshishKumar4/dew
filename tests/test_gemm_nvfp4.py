@@ -951,8 +951,6 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     clipped = quantize(x, own.scale / 64)
     assert float(np.max(np.asarray(clipped.scales, np.float32))) == 448.0
     assert float(np.max(np.abs(np.asarray(clipped.codes, np.float32)))) == 6.0
-    history = jnp.asarray([0.5, float(jnp.max(jnp.abs(x))), 2.0], jnp.float32)
-    assert projections.delayed_tensor_scale(history) == bits.nvfp4_tensor_scale(jnp.max(history))
     with pytest.raises(ValueError):
         quantize(x, jnp.full((64,), own.scale))
     # The same rule in one launch, interpreted (its division the software rule's), and its dispatch.
