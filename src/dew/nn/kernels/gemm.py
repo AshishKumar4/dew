@@ -1503,12 +1503,14 @@ def finishes(op: selection.Op, lhs, matrices, *, epilogue: Hook, out_dtypes: tup
 
     if generation.kernel_named(op.choice) == 'mosaic':
         return True
+    if not _epilogue_declared(op, lhs, matrices, None, dense):
+        return False
     finishing = (_mx_finishing(epilogue) if op is MXFP8
                  else _nvfp4_finishing(lhs, matrices, epilogue, epilogue_scalars))
     dtypes = tuple(jnp.dtype(dtype) for dtype in out_dtypes)
-    cell = _epilogue_cell(op, lhs, matrices, dense=dense, epilogue=finishing.epilogue, sides=finishing.sides,
-                          dtypes=dtypes, out_forms=quantized.forms_of(out_forms, dtypes) or None)
-    return cell is not None and (generation.device_generation(), cell) in op.declared
+    cell = block_scaled_cell(lhs, matrices, dense=dense, epilogue=finishing.epilogue, sides=finishing.sides,
+                             dtypes=dtypes, out_forms=quantized.forms_of(out_forms, dtypes) or None)
+    return (generation.device_generation(), cell) in op.declared
 
 
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
@@ -1601,9 +1603,11 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
     # Its cell its extents and walk (`selection.Op`'s lookup); with an epilogue, its program's digest too,
     # read only where its generation declares an epilogue's cell of those extents: no other call traces it.
-    cell = (_block_shape(lhs, matrices, gather, dense) if epilogue is None else
-            _epilogue_cell(op, lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
-                           dtypes=dtypes, out_forms=out_forms))
+    cell = _block_shape(lhs, matrices, gather, dense)
+    if epilogue is not None:
+        cell = (block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
+                                  dtypes=dtypes, out_forms=out_forms)
+                if _epilogue_declared(op, lhs, matrices, gather, dense) else None)
     case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
     if selection.select(op, case).kernel != 'mosaic':
         # XLA's product as the selector chose it: a protected span the algebra pass keeps whole, which would
@@ -1613,17 +1617,13 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
 
 
-def _epilogue_cell(op: selection.Op, lhs, matrices, *, gather=None, dense: bool, epilogue: Callable,
-                   sides: tuple, dtypes: tuple, out_forms: tuple | None) -> BlockScaled | None:
-    """A block-scaled call's cell with its epilogue (`block_scaled_cell`), read only where the run's
-    generation declares an epilogue's cell of its extents and walk (`op.declared`): no other call traces its
-    program. None elsewhere, no receipt's cell."""
+def _epilogue_declared(op: selection.Op, lhs, matrices, gather, dense: bool) -> bool:
+    """Whether the run's generation declares an epilogue's cell of a block-scaled call's extents and walk
+    (`op.declared`): only then is its epilogue formed and traced into a cell (`block_scaled_cell`), no other
+    call's."""
     scope, plain = generation.device_generation(), _block_shape(lhs, matrices, gather, dense)
-    if not any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == plain
-               for where, kind in op.declared):
-        return None
-    return block_scaled_cell(lhs, matrices, gather=gather, dense=dense, epilogue=epilogue, sides=sides,
-                             dtypes=dtypes, out_forms=out_forms)
+    return any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == plain
+               for where, kind in op.declared)
 
 
 def block_scaled_cell(lhs, matrices, *, gather=None, dense: bool = False, epilogue: Callable | None = None,
