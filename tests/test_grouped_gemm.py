@@ -242,7 +242,7 @@ def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
         return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), precision=algorithm,
                                    preferred_element_type=out_dtype)
 
-    # On this CPU whatever the lane's default device: a GPU's dot has the float16 accumulator XLA:CPU lacks.
+    # On this CPU whatever the lane's default device.
     with on_the_host():
         x, w = jnp.asarray([[2048.0] + [1.0] * 6 + [-2048.0]], jnp.float16), jnp.ones((8, 1), jnp.float16)
         outcomes = []
