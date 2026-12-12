@@ -117,38 +117,36 @@ def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
 
     def plan(objective, batches):
         """The inputs and output positions actually judged, independent of the drawn weights."""
-        reads, picks = [], {}
+        seen, reads = set(), []
         for batch in batches:
             options, owners = np.asarray(batch["options"]), np.asarray(batch["question_rows"])
             contexts = np.asarray(batch.get("context_segments", np.zeros((len(owners), 0), np.int32)))
             context = np.asarray(batch.get("context", contexts))
-            added = len(picks)
+            picks = {}
             for window, segments in enumerate(np.asarray(batch["segments"])):
                 for row in range(1, int(segments.max()) + 1):
                     own = np.asarray(batch["tokens"])[window][segments == row]
                     note = context[window][contexts[window] == row]
                     key = f"{own.tobytes().hex()}:{note.tobytes().hex()}"
-                    if key not in picks:
+                    if key not in seen:
+                        seen.add(key)
                         mask = (owners[window] == row)[:, None] & options[window]
-                        indices = np.flatnonzero(mask).astype(np.int32)
-                        picks[key] = len(reads), window * options[window].size + indices
-            if len(picks) > added:
+                        picks[key] = window * options[window].size + np.flatnonzero(mask)
+            if picks:
                 inputs = laid_out(batch, objective.bounds.segments, attention=objective.layout.attention,
                                   spans_in_context=objective.spans_in_context)
-                reads.append(inputs)
-        return jax.tree.map(lambda *parts: jnp.stack(parts), *reads), picks
+                reads.append((inputs, picks))
+        return reads
 
-    def arm(model, layout):
-        inputs, picks = layout
-
-        @without_ynn
-        def read(variables, batches):
-            # Each original window keeps its own attention and reduction geometry; only host
-            # dispatch and the transfer of each row's selected scores are shared across the draw.
-            logits = jax.lax.map(lambda batch: model.logits(variables, batch).ravel(), batches)
-            return {key: logits[window, indices] for key, (window, indices) in picks.items()}
-
-        return as_given(lambda variables: read(variables, inputs))
+    def arm(model, reads):
+        forward = without_ynn(model.logits)
+        @as_given
+        def score(variables):
+            # Submit every window to the one compiled forward before waiting for any of its scores.
+            scores = jax.device_get(tuple(forward(variables, inputs) for inputs, _ in reads))
+            return {key: logits.ravel()[indices] for logits, (_, picks) in zip(scores, reads, strict=True)
+                    for key, indices in picks.items()}
+        return score
 
     # Draw every parameter (init with a held checkpoint would give one draw at every seed).
     initialized = jax.jit(lambda key: opened(unboxed(packed.init(key, variables={}))))
