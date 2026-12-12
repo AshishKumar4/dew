@@ -177,7 +177,7 @@ class UniPC:
         dtype = at_least_fp32(x.dtype)
         return UniPCState(jnp.zeros((self.order, *x.shape), x.dtype), x, jnp.zeros((), jnp.int32),
                           jnp.zeros((), jnp.int32), jnp.asarray(times.shape[0] - 1, jnp.int32),
-                          jnp.asarray(times, jnp.float32), jnp.asarray(_split(corrector, dtype)),
+                          jnp.asarray(times), jnp.asarray(_split(corrector, dtype)),
                           jnp.asarray(_split(predictor, dtype)))
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
