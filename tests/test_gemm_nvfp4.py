@@ -1007,17 +1007,19 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
         # tensor scale of three, whose exact quotients are the codes' midpoints, it moves some code from
         # the accurate forms' bytes, which `div.rn.f32`'s rounding holds.
         # Each block's peak 6v (its first column, a zero tie's), so its scale is v and its ties' quotients
-        # over it the codes' midpoints; every value exact tripled (at most nine significant bits).
+        # over it the codes' midpoints: each value times a tensor scale of 0.1 rounded, whose IEEE quotient
+        # rounds back to it from an inexact one, which a fast division's error moves to either side.
         peaked = table[:, None] * np.r_[ties, -ties]
         peaked[:, 0] = 6 * table
-        midpoints = jnp.asarray(peaked * 3)
-        launched = (nvfp4_quantize.launch(midpoints, np.float32(3), transpose=False, interpret=False,
-                                          over=over) for over in (None, lambda b, t: b / t))
-        fast, explicit = (formats.NvFp4Block.packed(*each, np.float32(3)) for each in launched)
+        tenth = np.float32(0.1)
+        midpoints = jnp.asarray(peaked * tenth)
+        launched = (nvfp4_quantize.launch(midpoints, tenth, transpose=False, interpret=False, over=over)
+                    for over in (None, lambda b, t: b / t))
+        fast, explicit = (formats.NvFp4Block.packed(*each, tenth) for each in launched)
         for a, b in ((fast.codes, explicit.codes), (fast.scales, explicit.scales)):
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
         with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
-            want = formats.NvFp4Block.quantized(midpoints, np.float32(3))
+            want = formats.NvFp4Block.quantized(midpoints, tenth)
         tie = np.r_[ties, -ties] != 0
         assert not np.array_equal(*(np.asarray(each.decoded())[:, tie] for each in (fast, want)))
         # Elsewhere the fast bytes are the accurate ones: on drawn rows, every block scale whose peak quotient
