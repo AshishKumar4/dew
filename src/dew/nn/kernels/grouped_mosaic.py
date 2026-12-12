@@ -17,8 +17,7 @@ import jax.numpy as jnp
 from dew.nn.kernels.templates import axes
 
 from . import generation, targets
-from .grouped_launch import INTERPRETED, _GroupedLaunch, walked_rows
-from .grouped_triton import _gradient_sides, _product_sides
+from .grouped_launch import INTERPRETED, _gradient_sides, _GroupedLaunch, _product_sides, walked_rows
 from .templates import copies
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -1176,8 +1175,9 @@ depth]` derived 384 x 32 x 32 at three stages, behind the other layout's 128 x 3
 
 @dataclasses.dataclass(frozen=True)
 class MosaicGmm(_Mosaic):
-    """`Gmm` through the template's mainloop (`mosaic_gpu.gmm`) on a GPU family's bundle or a TPU core's,
-    exact sums too: an FP8 product's running sum promoted into fp32 every step (`product_modes.eight`)."""
+    """A grouped product (`grouped_matmul.gmm_call`'s) through the template's mainloop (`mosaic_gpu.gmm`)
+    on a GPU family's bundle or a TPU core's, exact sums too: an FP8 product's running sum promoted into fp32
+    every step (`product_modes.eight`)."""
 
     STORES_FORMS: ClassVar[bool] = True
     HANDED_EPILOGUE: ClassVar[bool] = True
@@ -1855,7 +1855,8 @@ class MosaicGmm(_Mosaic):
 
 @dataclasses.dataclass(frozen=True)
 class MosaicTgmm(_Mosaic):
-    """`Tgmm` through the template's mainloop (`mosaic_tgmm.tgmm`) on a GPU family's bundle or a TPU core's:
+    """A kernel gradient (`grouped_matmul.tgmm_call`'s) through the template's mainloop
+    (`mosaic_tgmm.tgmm`) on a GPU family's bundle or a TPU core's:
     `block_m` x `block_n` tiles of each group's gradient, its rows `block_k` at a time."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')

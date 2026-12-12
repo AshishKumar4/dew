@@ -574,25 +574,6 @@ def test_a_balanced_tails_partials_are_an_output_its_launch_writes_whole():
     assert not unwritten(found), unwritten(found)
 
 
-def a_dense_products_exact_sums_survive_one_row_tile():
-    """Named Triton launch (a dense cell runs XLA's dot unnamed), one group of the ragged kernel's
-    (`grouped_triton.Gmm._fwd`): per-step IEEE adds, not a tensor core's truncating sums."""
-    draw = _dense_draw(64, 4096, 128)
-
-    def dew(x, w):
-        return gemm.gemm(x, w, None, out_dtype=jnp.float32, precision="highest")
-
-    def xla(x, w):
-        return jnp.dot(x, w, precision="highest", preferred_element_type=jnp.float32)
-
-    def truth(x, w):
-        return jnp.dot(x.astype(jnp.float64), w.astype(jnp.float64))
-
-    with generation.chosen(grouped_matmul="triton"):
-        assert_as_exact(jax.jit(dew), jax.jit(xla), draw, "dense exact sums, one row tile", seeds=SEEDS,
-                        truth_fn=truth)
-
-
 def silu_residual(prod, b, r, dtype=jnp.bfloat16):
     return (jax.nn.silu(prod * 2) + _wide(r)).astype(dtype)
 

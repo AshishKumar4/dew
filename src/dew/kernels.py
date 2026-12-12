@@ -50,7 +50,7 @@ class Kernels:
     gated_mlp: Literal['apart', 'fused', 'wide'] | None = None
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
-    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'triton', 'xla'] | None = None
+    grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'xla'] | None = None
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None

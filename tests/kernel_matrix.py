@@ -60,7 +60,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "gemm": {
         "generation": ("sm90", "sm80", "v5e"),
-        "kernel": ("mosaic", "triton", "cutlass"),
+        "kernel": ("mosaic", "cutlass"),
         "form": ("dense", "grouped"),
         "matrix": ("n-major", "k-major"),
         "hook": ("plain", "bias", "row-scale", "paired"),
@@ -238,7 +238,7 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
         (5404, ("sm80", "dense", "gqa-16-8", "softcap", "float32", "128", "template")),
     ),
     "gemm": (
-        (5406, ("sm80", "triton", "grouped", "n-major", "row-scale", "float16")),
+        (5406, ("sm80", "mosaic", "grouped", "n-major", "row-scale", "float16")),
     ),
     "fused_gemm": (
         (5416, ("sm90", "both", "silu-residual", "bfloat16")),
