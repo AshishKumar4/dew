@@ -160,6 +160,7 @@ class ResumeRead:
 
 
 _READING = untraced(contextvars.ContextVar[ResumeRead | None]("reading_resume", default=None))
+SOURCE_SHAPES = untraced(contextvars.ContextVar("source_shapes", default=False))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -479,7 +480,7 @@ class TrainerConfig:
         objective hold one copy. A source the run trains stays on the host, as its start copies the
         arrays it trains, and so does one whose state lives on the host (`Layout.host` holds the
         variables) or keeps its frozen tree whole (`frozen_whole`), which its start places itself."""
-        if self.resumes():
+        if SOURCE_SHAPES.get() or self.resumes():
             return {"weights": False}
         layout = Layout() if self.layout is None else self.layout
         if not frozen or "variables" in layout.host or layout.frozen_whole:
