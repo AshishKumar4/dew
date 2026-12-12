@@ -19,7 +19,7 @@ from etils import epath
 
 from dew import _position
 from dew._coordination import agreed, agreed_same, from_every_process, pool_size
-from dew._records import JSON, json_value
+from dew._records import JSON, json_value, record
 from dew.mesh import LogicalAxes
 
 if TYPE_CHECKING:
@@ -50,7 +50,6 @@ class Selected:
     def of(cls, checkpoints: Checkpoints, prepared: Selected | None = None) -> Selected:
         """Choose a resume at build time. On reopen read the same step and tier from storage before
         touching the run record or the data, even if a newer step exists beside it."""
-        from dew.checkpoints import _step_custom
         from dew.checkpoints._payloads import RESUME
 
         alone = pool_size() == 1
@@ -72,28 +71,35 @@ class Selected:
                 raise ValueError(f"local checkpoint {step} is no longer available in {checkpoints.directory}")
 
         def metadata(step: int = step) -> Selected:
-            custom = (checkpoints._step_metadata(step, local=True).custom_metadata
-                      if local == step else _step_custom(checkpoints.path(step)))
-            if custom is None:
+            # Read only the header. Array metadata is opened once when placing the state.
+            path = (epath.Path(checkpoints.local_path) / str(step) if local == step
+                    else epath.Path(checkpoints.path(step)))
+            if not (path / "_CHECKPOINT_METADATA").exists():
                 raise ValueError(f"checkpoint {step} in {checkpoints.directory} is no longer available")
+            header = ocp.metadata.get_step_metadata(path)
+            custom = header.custom_metadata or {}
             identity = custom.get("save")
-            changed = prepared is not None and prepared.custom.get("save") != identity
-            # Before save IDs, each local writer committed separately. Each surviving holder must
-            # still have its own commit. A missing rank takes only a surviving holder's shards.
-            stamp = None
-            if identity is None and not checkpoints._lost(step):
-                path = (epath.Path(checkpoints.local_path) / str(step) if step == local
-                        else epath.Path(checkpoints.path(step)))
-                stamp = ocp.metadata.get_step_metadata(path).commit_timestamp_nsecs
-                if prepared is not None and (stamp is None or stamp != prepared.legacy_commit):
-                    changed = True
-            if changed:
+            stamp = header.commit_timestamp_nsecs if identity is None else None
+            if prepared is not None and (prepared.custom.get("save") != identity or (
+                    identity is None and (stamp is None or stamp != prepared.legacy_commit))):
                 raise ValueError(f"checkpoint {step} in {checkpoints.directory} was replaced during resume")
             return cls(step, local, custom, stamp)
 
-        selected = metadata() if alone else agreed("resume metadata", metadata)
-        if not alone:
-            agreed_same("checkpoint generation", lambda: selected.custom.get("save"))
+        if alone:
+            return metadata()
+        selected = agreed("resume metadata", lambda: None if checkpoints._lost(step) else metadata())
+        recovery = checkpoints._recovery
+        if recovery is not None and recovery[0] == step:
+            # Only holders have a legacy commit timestamp. Lost replicas read a holder's record.
+            def held() -> JSON:
+                assert selected is not None
+                return json_value(selected.custom, "local checkpoint")
+
+            custom = checkpoints._from_holder(recovery[1], held)
+            if selected is None:
+                selected = cls(step, local, record(custom, "local checkpoint"))
+        assert selected is not None
+        agreed_same("checkpoint generation", lambda: selected.custom.get("save"))
         return selected
 
 
@@ -173,23 +179,15 @@ def _row(table: dict, index: int) -> bytes:
 
 
 def read_position(table: dict, where: str, share: DataPartition) -> bytes:
-    """Read the position the reader of `share` resumes from, out of a saved table.
-
-    A global position is a record count over an order that is the same at
-    any partition, so every row is a valid position for every reader;
-    `dew._position` declares that property and `read_position` relies on it.
-    Its rows agree where they name one place (`dew._position.place`): the
-    bytes of processes that mounted the data at different paths differ in
-    the paths alone.
-    A share's own offset resumes only readers of that same share, whichever
-    processes they are, and any other reader is refused with the shares named.
-    """
+    """Translate a global cursor by record count, ignoring mount paths. A share-local cursor
+    belongs only to readers of that same share. In both cases replicas must agree."""
     written = len(table['lengths'])
     # Row order, not set order: bytes hash differently per interpreter, and
     # which of the refusals below a broken checkpoint gets is a diagnostic.
     rows = [_row(table, index) for index in range(written)]
     if _position.translates(rows[0]):
-        if any(_position.place(row) != _position.place(rows[0]) for row in rows[1:]):
+        first = _position.place(rows[0])
+        if any(_position.place(row) != first for row in rows[1:]):
             raise ValueError(
                 f"The checkpoint at {where} holds a global data position that "
                 f"differs between the {counted_processes(written)} that wrote it. A global "

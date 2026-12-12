@@ -88,7 +88,7 @@ from dew._records import JSON, duration, json_value, record, share, text
 from dew.batch import PARAMETER_ROOTS, Variables, under_roots
 from dew.checkpoints import _host
 from dew.checkpoints._integrity import _digest
-from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid
+from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -1227,17 +1227,20 @@ class Checkpoints:
         if held is not None and held[:2] == (local, step):
             return held[2]
         metadata: _StepFacts
-        recovery = self._recovery
-        if local and recovery is not None and recovery[0] == step:
+        recovery = self._recovery if local else None
+        if recovery is not None and recovery[0] == step:
+            own = agreed("local step metadata", lambda: None if self._lost(step)
+                         else _facts(self._open_local().metadata(step)))
+
             def read() -> JSON:
-                own = _facts(self._open_local().metadata(step))
+                assert own is not None
                 return {"custom": own.custom_metadata, "tree": _tree_record(_item_metadata(own))}
 
             recorded = record(self._from_holder(recovery[1], read), "recovered step")
             metadata = (_StepFacts(dict(record(recorded["custom"], "custom metadata")),
                                    record(_from_tree_record(json_value(recorded["tree"], "tree")),
                                           "item metadata"))
-                        if self._lost(step) else _facts(self._open_local().metadata(step)))
+                        if own is None else own)
         elif local:
             metadata = _facts(self._open_local().metadata(step))
         else:
@@ -1297,7 +1300,7 @@ class Checkpoints:
         newest = max(step for step in steps if step is not None)
         holders = frozenset(index for index, step in enumerate(steps) if step == newest)
         recorded = self._from_holder(holders, lambda: _grids_recorded(
-            self._open_local().metadata(newest).custom_metadata or {}))
+            ocp.metadata.get_step_metadata(epath.Path(self.local_path) / str(newest)).custom_metadata or {}))
         grids = tuple(from_record(Grid, grid) for grid in recorded) if isinstance(recorded, list) else None
         if grids is None or not _covered(grids, holders):
             return None
@@ -1433,27 +1436,28 @@ class Checkpoints:
         until the write lands: 12 bytes a parameter for fp32 Adam moments and EMA, 84 GB at 7B parameters, on
         hosts that keep the state there because device memory is short.
         """
-        mapping = isinstance(state, Mapping)
-        if mapping and (saved is not None or share is not None or weights_only or _laid != NOT_LAID
-                        or artifact is not None or rollout is not None or tokenizer is not None):
-            raise ValueError("a mapping is saved as it is: it takes no data position, share, weights-only "
-                             "split, rung, artifact, training record or rollout, which a train state's save "
-                             "records")
-        if not mapping:
-            # No tier writes a non-finite state, before any write or retention (`refuse_non_finite`): the
-            # state checked whole, then the part its checkpoint holds staged (`_Laid.held`).
-            refuse_non_finite(state, step, lambda: self.latest)
+        if isinstance(state, Mapping):
+            if (saved is not None or share is not None or weights_only or _laid != NOT_LAID
+                    or artifact is not None or rollout is not None or tokenizer is not None):
+                raise ValueError("a mapping is saved as it is: it takes no data position, share, "
+                                 "weights-only split, rung, artifact, training record or rollout, "
+                                 "which a train state's save records")
+            snapshot = _Snapshot(_stored(dict(state)))
+        else:
+            snapshot = self._stage_item(step, state, saved, share, rollout, _laid, weights_only=weights_only)
         persistent = self._open()
         self._project()
-        if mapping:
-            profiles, state_tree, frozen, deltas = None, _stored(dict(state)), {}, {}
+        if isinstance(state, Mapping):
+            profiles, state_tree, frozen, deltas = None, snapshot.tree, {}, {}
             payloads = {ONE_ITEM: state_tree}
         else:
             self._identify_run()
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
-            profiles, state_tree, frozen, deltas, payloads = self._state_items(state, saved, share, rollout,
-                                                                               weights_only, _laid)
+            profiles = None if weights_only else _profiles_at(snapshot.tree)
+            held, frozen = self._frozen(snapshot.tree, _laid.held_apart)
+            state_tree, deltas = _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded
+            payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
         profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
                                                           'at': _named(profiles[0])}
         self._metadata = None
@@ -1467,7 +1471,8 @@ class Checkpoints:
                                 state_tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": mapping, "save": identity}
+                  "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
+                  "save": identity}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = (copy.deepcopy(custom),
@@ -1783,21 +1788,6 @@ class Checkpoints:
             total = jax.tree.map(lambda leaf: np.mean(leaf, axis=0), total)
         return jax.tree.map(lambda leaf, dtype: leaf.astype(dtype), total, dtypes)
 
-    def _state_items(self, state: TrainState, saved: bytes | None, share: DataPartition | None,
-                     rollout: Mapping[str, object] | None, weights_only: bool, laid: _Laid) -> tuple:
-        """`state`'s items as `save` writes them, the part its checkpoint holds staged as `laid` lays it out
-        (`_Laid.held`): its profiles where it records them, its tree less its frozen trees and its EMA as
-        deltas (`_with_ema_deltas`), those frozen trees, the deltas and the payloads its items make
-        (`_in_payloads`), its model alone where `weights_only`."""
-        if weights_only and rollout is not None:
-            raise ValueError("a weights-only snapshot resumes nothing, so it holds no rollout's state")
-        state_tree = self._stage_item(state, saved, share, rollout, laid, weights_only=weights_only)
-        profiles = None if weights_only else _profiles_at(state_tree)
-        state_tree, frozen = self._frozen(state_tree, laid.held_apart)
-        state_tree, deltas = _with_ema_deltas(state_tree)
-        return profiles, state_tree, frozen, deltas, _in_payloads(state_tree, None if profiles is None
-                                                                  else profiles[0])
-
     def save_local(
         self,
         step: int,
@@ -1818,11 +1808,10 @@ class Checkpoints:
         memory is written before this returns. The placement is saved with the state, which a pool's resume is
         held to (`_check_placement`). A non-finite state is refused before the previous local step is touched
         (`refuse_non_finite`): a local copy is the one a restarted node reads first."""
-        refuse_non_finite(state, step, lambda: self.latest)
-        state_tree = self._stage_item(state, saved, share, rollout, _laid)
-        written = placement(state_tree)
-        grids = Grid.each({name: leaf for name, leaf in state_tree.items() if name != 'position'})
-        coded, deltas = _with_ema_deltas(state_tree)
+        snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
+        written = placement(snapshot.tree)
+        grids = Grid.each({name: leaf for name, leaf in snapshot.tree.items() if name != 'position'})
+        coded, deltas = snapshot.encoded
         state_tree = dict(coded)
         if saved is not None:
             state_tree['position'] = jax.tree.map(
@@ -1851,29 +1840,28 @@ class Checkpoints:
             )
         _landed_in_place(local, state_tree)
 
-    def _stage_item(self, state: TrainState, saved: bytes | None, share: DataPartition | None,
-                    rollout: Mapping[str, object] | None, laid: _Laid, *,
-                    weights_only: bool = False) -> dict[str, StateLeaf]:
-        """`state` as a persistent and a local save stage it: the part its checkpoint holds, as `laid` lays
-        it out (`_Laid.held`), one item (`_item`), a weights-only snapshot's with no data position."""
-        return self._item(laid.held(state, weights_only=weights_only), None if weights_only else saved, share,
-                          rollout, weights_only=weights_only)
-
-    @staticmethod
-    def _item(state: TrainState, saved: bytes | None, share: DataPartition | None,
-              rollout: Mapping[str, object] | None = None, *,
-              weights_only: bool = False) -> dict[str, StateLeaf]:
+    def _stage_item(self, step: int, state: TrainState, saved: bytes | None, share: DataPartition | None,
+                    rollout: Mapping[str, object] | None, laid: _Laid, *, weights_only: bool = False
+                    ) -> _Snapshot:
+        """Validate before retention changes, then stage only the fields being saved."""
         from dew.state import held_fields
+
+        if laid.snapshot is not None:
+            return laid.snapshot
+        if weights_only and rollout is not None:
+            raise ValueError("a weights-only snapshot resumes nothing, so it holds no rollout's state")
+        refuse_non_finite(state, step, lambda: self.latest)
+        state = laid.held(state, weights_only=weights_only)
         state_tree = {name: _stored(getattr(state, name)) for name in held_fields(weights_only=weights_only)}
         if rollout is not None:
             state_tree['rollout'] = _stored(dict(rollout))
-        if saved is not None:
+        if saved is not None and not weights_only:
             if share is None:
                 raise ValueError(
                     "a data position is where one share of the data stopped; save it "
                     "with the share its stream read (share=DataPartition(...))")
             state_tree['position'] = gather_positions(saved, share)
-        return state_tree
+        return _Snapshot(state_tree)
 
     def environment(self, step: int) -> Mapping[str, object] | None:
         """The code and machine that wrote `step`'s data position (`dew.data.plan.running_environment`), or

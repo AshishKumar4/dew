@@ -285,7 +285,7 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
         step = checkpoints.resumed(resume)
         # The steps held listed only where an "auto" run starts afresh beside them.
         held = max(checkpoints.committed(), default=None) if step is None and resume == "auto" else None
-        if held is not None and computation_differs(trainer, checkpoints, held):
+        if held is not None and computation_differs(trainer, checkpoints, held, checkpoints.training(held)):
             raise ValueError(f"resume='auto' starts a run afresh here, and {checkpoints.directory} holds "
                              f"another run's model at step {held}, which no run resumes; give the new run a "
                              "directory of its own")
@@ -295,37 +295,20 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
 
 
 def computation_differs[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", checkpoints: "Checkpoints",
-                                         step: int, *, numerics: bool = True) -> list[str]:
-    """Where the computation `checkpoints`' `step` trained and `trainer`'s differ: their inference records
-    (`differing_records`) and what their steps compute beside the model (`training_differs` of its
-    `PhasePasses.training_record`, a pass count's sampled law among it, row 10783), the numerics its programs
-    ran under among it, unless `numerics` is False (its run admitted them already,
-    `refuse_other_computation`)."""
+                                        step: int, training: JSON) -> list[str]:
+    """Compare the admitted record with the objective at the restored rung."""
     return (differing_records(checkpoints.artifact(step), trainer._artifact(), None, None)
-            + training_differs(checkpoints.training(step),
-                               trainer.phase_passes.training_record(trainer.objective), numerics=numerics))
+            + training_differs(training, trainer.phase_passes.training_record(trainer.objective)))
 
 
-def training_differs(training: JSON, now: dict[str, JSON], *, numerics: bool = True) -> list[str]:
-    """Where a checkpoint's training record `training` and a run's `now` differ
-    (`PhasePasses.training_record`, or its passes alone, `passes_record`, which a run states as it is built,
-    before its start is laid out):
-    each field both state, the passes over the phases its run trained alone, each law or count it binds that
-    `now` drops, and the numerics its programs ran under unless `numerics` is False."""
+def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
+    """Changes to the computation, including passes of trained phases and effective numerics."""
     from dew.training.phase_passes import trained_counts
 
     match training:
         case dict():
-            # A law or a phase's passes the checkpoint records binds a run that states none: a fixed-pass
-            # resume would stop drawing, an unphased or a sampled one run other passes in the phase it lands
-            # in (row 14126; a checkpoint that records none, an older one's, or the passes of no phase, one
-            # of no step's, any run resumes).
             dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
                        if training.get(field) and field not in now]
-            # The passes of the phases its run trained alone, those the checkpoint records
-            # (`PhasePasses.trained`): a resume may append phases, or change one its run has not trained, as
-            # its data's position allows; one that changes or drops a phase its run trained computes another
-            # step.
             match training.get("phase_passes"), now.get("phase_passes"):
                 case list() as saved_counts, list() as counts:
                     now = {**now, "phase_passes": trained_counts(saved_counts, counts)}
@@ -336,25 +319,16 @@ def training_differs(training: JSON, now: dict[str, JSON], *, numerics: bool = T
         case _:
             dropped, saved = [], training
     return (differing_records(None, None, saved, now) + dropped
-            + (numerics_differs(training) if numerics else []))
+            + numerics_differs(training))
 
 
 def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]",
-                                               checkpoints: "Checkpoints", step: int, *,
-                                               training: JSON | None = None,
-                                               numerics_admitted: bool = False) -> None:
-    """Refuse `trainer`'s resume of `checkpoints`' `step` where they compute otherwise
-    (`computation_differs`), read under the numerics its steps trace under (`under_numerics`): the
-    trainer's own admission. A configured run takes the part its step's training record `training` states
-    of what a run states as it is built, its numerics and its passes (`training_differs` of its
-    `PhasePasses.passes_record`), before it replaces its record (`RunConfig.train`, row 13708), so a
-    refused change of a trained phase's passes replaces nothing, the rest once its start is laid
-    out as the checkpoint's, its numerics then not compared again (`numerics_admitted`)."""
+                                               checkpoints: "Checkpoints", step: int, training: JSON) -> None:
+    """Check identity before any data or run metadata is changed, with the live precision settings."""
     from dew.training.distributed import under_numerics
 
     with under_numerics(trainer.numerics):
-        differs = (training_differs(training, trainer.phase_passes.passes_record()) if training is not None
-                   else computation_differs(trainer, checkpoints, step, numerics=not numerics_admitted))
+        differs = computation_differs(trainer, checkpoints, step, training)
     if differs:
         raise ValueError(f"the checkpoint at step {step} in {checkpoints.directory} trained another "
                          f"computation ({', '.join(differs)}); resume it with the objective, its settings "

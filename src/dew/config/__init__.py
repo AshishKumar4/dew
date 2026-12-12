@@ -1828,7 +1828,7 @@ class RunConfig:
         def check_resumed() -> tuple[int | None, Mapping[str, object] | None, JSON]:
             from dew.training.distributed import under_numerics
             from dew.training.restoring import admit_checkpoint
-            from dew.training.startup import refuse_other_computation, resumed_step
+            from dew.training.startup import resumed_step
 
             # Its checkpoint chosen, and a weights-only directory's guard taken (`resumed_step`), under the
             # numerics its steps trace under, as `fit` takes them.
@@ -1850,9 +1850,7 @@ class RunConfig:
             # then its trainer's own), before the record is replaced: a refusal leaves the run's record as it
             # was (row 13708).
             with self.traced():
-                if training is not None:
-                    refuse_other_computation(built, checkpoints, step, training=training)
-                admit_checkpoint(built, step, numerics_admitted=training is not None)
+                admit_checkpoint(built, step, training)
             return step, record, training
 
         # The record of the run this one resumes, as each rank read it once the pool agreed it.

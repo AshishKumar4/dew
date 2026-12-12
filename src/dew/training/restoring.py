@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
+from dew._records import JSON
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import DataPartition
 from dew.data.plan import PlanChanged, environment_changes
@@ -24,15 +25,17 @@ if TYPE_CHECKING:
     from dew.training.trainer import Trainer
 
 
-def admit_checkpoint[L, E](trainer: Trainer[L, E], resume: int, *,
-                           numerics_admitted: bool = False) -> None:
+def admit_checkpoint[L, E](trainer: Trainer[L, E], resume: int, training: JSON = None) -> JSON:
     """Install the saved rung before comparing the computation and tracing the step."""
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
     trainer._compiler.resume_rung(checkpoints._rung(resume))
-    refuse_other_computation(trainer, checkpoints, resume, numerics_admitted=numerics_admitted)
+    if training is None:
+        training = checkpoints.training(resume)
+    refuse_other_computation(trainer, checkpoints, resume, training)
     if (wrote := checkpoints.environment(resume)) is not None:
         environment_changes(wrote)
+    return training
 
 
 def cursor[L, E](trainer: Trainer[L, E], step: int) -> tuple[bytes | None, tuple[str, ...]]:

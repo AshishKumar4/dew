@@ -144,7 +144,7 @@ from dew.training._fit import (
     waited_read,
 )
 from dew.training._windows import Windowing, empty_window
-from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_local_checkpoint
+from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held, planned_over
@@ -935,8 +935,7 @@ class Trainer(Generic[Loss, Effects]):
                 self.objective, abstract.variables,
                 lambda rows, path: jax.ShapeDtypeStruct((len(rows), *rows[0].shape), rows[0].dtype)))
         if positioned:
-            admit_checkpoint(self, resume)
-            self.phase_passes.resumed(checkpoints.training(resume))
+            self.phase_passes.resumed(admit_checkpoint(self, resume))
         state, position = (start.restoring.result() if start.restoring is not None else
                            array_read(self, start, abstract, positioned=positioned)())
         refuse_lost_waiting(state, checkpoints, resume)
@@ -1316,8 +1315,8 @@ class Trainer(Generic[Loss, Effects]):
             if state is None and admitted is None:
                 admitted = Resumed(resumed_step(self, resume))
                 if admitted.step is not None:
-                    admit_checkpoint(self, admitted.step)
-                    admitted = Resumed(admitted.step, *cursor(self, admitted.step))
+                    training = admit_checkpoint(self, admitted.step)
+                    admitted = Resumed(admitted.step, *cursor(self, admitted.step), training=training)
             plan = self._fit_plan(dataset, **asked)
             run = FitRun(plan.startup.began, plan.startup)
             run.resumed = admitted
@@ -1635,8 +1634,7 @@ class Trainer(Generic[Loss, Effects]):
                                            committed_tokens(run.stop_control),
                                            exact=self.data_resume == "exact")
                 run.resumed = resumed
-            self.phase_passes.resumed(resumed.training if resumed.training is not None
-                                      else checkpoints.training(step))
+            self.phase_passes.resumed(resumed.training)
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
         if resume == "require" and (checkpoints is None or initial is not None):
@@ -2244,25 +2242,26 @@ class Trainer(Generic[Loss, Effects]):
                 # The plateau's step is the run's last, which `_wind_down` scores whole and saves (`final`).
                 return
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
-        if (checkpoints is not None and interval.last_saved != current
-                and (run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)):
+        if checkpoints is None:
+            return
+        local = run.local_due and run.last_local_saved != current
+        persistent = interval.last_saved != current and (
+            run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
+        if not persistent and scores and run.saved is not None and run.saved[0] == current:
+            checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
+                               run.stop_control)
+        if persistent or local:
             read_taken(self, run)
-            # A save of weights alone is no step to resume from, so not the run's last (`FitRun.ends_here`).
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,
+                local=local, persistent=persistent,
                 provisional=not final and plan.evaluates,
-                weights_only=not run.checkpoint_due and not run.stopped and not full
+                weights_only=persistent and not run.checkpoint_due and not run.stopped and not full
                 and not (final and plan.checkpoint_final) and bool(winners)
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
+        if persistent:
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
-        elif scores and checkpoints is not None and run.saved is not None and run.saved[0] == current:
-            checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
-                               run.stop_control)
-        if run.local_due and checkpoints is not None and run.last_local_saved != current:
-            read_taken(self, run)
-            run.other += saved_local_checkpoint(self, checkpoints, current, state, position, interval, run)
-            run.last_local_saved = current
 
     def _wind_down(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                    shardings: Placement[TrainState], position, profiler: Profiler | None) -> TrainState:
