@@ -126,10 +126,9 @@ def test_the_router_matrix_holds_on_this_gpu(part):
 
     # New cells go last (`parted`: a cell's part is its place's).
     run_cells(parted([*cells_of(kernel_matrix.check("router")),
-                      *(Cell(f"the fused router holds every order: {edge}",
-                             functools.partial(contracts_gemm.test_the_fused_router_holds_every_order, edge),
-                             at_run=CONTRACT_AT_RUN)
-                        for edge in contracts_gemm.EDGES)], part, ROUTER_PARTS))
+                      Cell("the fused router holds every order",
+                           contracts_gemm.test_the_fused_router_holds_every_order, at_run=CONTRACT_AT_RUN)],
+                     part, ROUTER_PARTS))
 
 
 CONTRACT_AT_RUN = ("a derivative contract runs its programs at every order and holds them to each other, no "

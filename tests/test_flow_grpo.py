@@ -316,13 +316,9 @@ def test_multihost_flow_rollout_reassembles_owned_groups(tmp_path):
                               coordinator if processes > 1 else "unused", str(out)], 1,
                              environment={"JAX_ENABLE_X64": "0"})
 
-    # The pool of two and the one process run at once, each its own coordinator (row 12299: one after the
-    # other took twice as long). Cold, the three compile every program they run beside each other on one
-    # host's cores, each its own training step, rollout and evaluation (the pool's two ranks one program,
-    # each before either has written it), with real XLA passes: their bound is the three cold compiles',
-    # not a warm run's.
+    # Compare two real ranks with a concurrent single-process reference over the same rows.
     reports, [baseline] = run_pools(("flow", tmp_path / "pool", 2, {}), ("flow", tmp_path / "single", 1, {}),
-                                    timeout=300, start=started)
+                                    timeout=120, start=started)
     # Where run_pool has each rank write its report, its parameters beside it.
     outputs = [tmp_path / "pool" / f"process{rank}.json" for rank in range(2)]
     baseline_path = tmp_path / "single" / "process0.json"

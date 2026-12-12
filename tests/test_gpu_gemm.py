@@ -493,14 +493,11 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                functools.partial(gemm_tcgen05.a_pairs_partial_extents_hold_check_1_on_blackwell, rows, depth,
                                  width, transposed), "sm100", native={"launch": "tcgen05 pair partial"})
           for rows, depth, width, transposed in gemm_tcgen05.PARTIALS),
-        *(Cell(f"the NVFP4 product's packed kernel holds every order: {name} {edge}",
-               functools.partial(contracts_gemm.test_an_nvfp4_products_kernels_hold_every_order, edge,
-                                 "packed"), name,
-               fault=("the NVFP4 packed decode compiled (its traced form, row 3733)"
-                      if edge == next(iter(contracts_gemm.EDGES))
-                      else None),
+        *(Cell(f"the NVFP4 product's packed kernel holds every order: {name}",
+               functools.partial(contracts_gemm.test_an_nvfp4_products_kernels_hold_every_order, "packed"),
+               name, fault="the NVFP4 packed decode compiled (its traced form, row 3733)",
                native={"launch": "nvfp4 packed"})
-          for name in ("sm90", "sm80") for edge in contracts_gemm.EDGES),
+          for name in ("sm90", "sm80")),
         *_syrk_and_tail_cells(),
         *(Cell(f"the warpgroup scan walks the recurrence: {positions} positions"
                f"{' reversed' if reverse else ''}{' exclusive' if exclusive else ''}",

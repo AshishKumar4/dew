@@ -32,29 +32,17 @@ class _Triton(_GroupedLaunch[Tile]):
         halved columns first then rows, whose fp32 accumulator (two with exact sums) its threads hold
         (`legal`); the first contraction step the launch takes (`steps`) at which a block holds three stages,
         two loading ahead of the one consumed, else two; and the most stages that step's block holds
-        (`staged_bytes`). A dense call takes the first such tile dividing its depth and width where one
-        does: the kernel pads to one that does not. On an A100 a product's tile is 128 x 256 a step of 64
-        at four stages: at that step three stages ran faster than two, forward and input gradient,
-        over grouped and dense rows, where the ranked set's 128-deep step held two."""
+        (`staged_bytes`). On an A100 a product's tile is 128 x 256 a step of 64 at four stages: at that
+        step three stages ran faster than two, forward and input gradient, over grouped and dense rows,
+        where the ranked set's 128-deep step held two."""
         rows, columns = 128, 256
         shapes = [(rows, columns)]
         while rows > 16 or columns > 16:
             rows, columns = (rows, columns // 2) if columns > rows else (rows // 2, columns)
             shapes.append((rows, columns))
-        extents = self._dense_extents(ba) if ba.arguments.get('dense') else None
-        found = None
-        for output in shapes:
-            for floor in (3, 2):
-                for step in self.steps(ba):
-                    tile = next((tile for stages in range(MOST_STAGES, floor - 1, -1)
-                                 if self.takes(ba, tile := self.tile(output, step, stages), target)), None)
-                    if tile is None:
-                        continue
-                    if extents is None or (extents[0] % self.contraction(tile) == 0
-                                           and extents[1] % output[1] == 0):
-                        return tile
-                    found = found or tile
-        return found
+        return next((tile for output in shapes for floor in (3, 2) for step in self.steps(ba)
+                     for stages in range(MOST_STAGES, floor - 1, -1)
+                     if self.takes(ba, tile := self.tile(output, step, stages), target)), None)
 
     def legal(self, ba, config: Tile, target) -> bool:
         """`Template.legal`, its accumulator (two with exact sums) in its threads' registers, an exactly
@@ -91,11 +79,6 @@ class _Triton(_GroupedLaunch[Tile]):
     def tile(output: tuple[int, int], step: int, stages: int) -> Tile:
         """The tile of an `output` (rows, columns) tile, a contraction `step` deep, at `stages`, eight
         warps."""
-
-    @staticmethod
-    @abc.abstractmethod
-    def _dense_extents(ba) -> tuple[int, int]:
-        """The depth and width a dense call's tiles divide."""
 
     @staticmethod
     @abc.abstractmethod
@@ -175,14 +158,9 @@ class Gmm(_Triton):
         return _product_sides(ba)
 
     @staticmethod
-    def _dense_extents(ba) -> tuple[int, int]:
-        """The depth and width of a dense call's product, which `block_k` and `block_n` tile."""
-        kernel = ba.arguments['kernel']
-        return (kernel.shape[2], kernel.shape[1]) if ba.arguments['trans_rhs'] else kernel.shape[1:]
-
-    @staticmethod
     def _contracted(ba) -> int | None:
-        return Gmm._dense_extents(ba)[0]
+        # Every tile's depth: its matrix's.
+        return ba.arguments['kernel'].shape[2 if ba.arguments['trans_rhs'] else 1]
 
     @staticmethod
     def steps(ba) -> tuple[int, ...]:
@@ -221,21 +199,10 @@ class Gmm(_Triton):
              hooks: Hooks = NO_HOOKS, exact_sums: bool = False,
              dense: bool = False, config: Tile, return_residuals: bool = False):
         # A second matrix, joined rows, tables, matrices side by side, chained products: Mosaic GPU's
-        # (`tables`).
-        del paired, gather, scatter, joined, beside, chained
+        # (`tables`). A dense call's one group of every row is the ragged kernel's (its `sizes`).
+        del paired, gather, scatter, joined, beside, chained, dense
         # Imported at first use: the kernels need jax's Pallas Triton backend,
         # which jax 0.11.2 deprecates, and importing a model must not load it.
-        if dense:
-            # One group of every row: the plain tiled kernel, which finds no group and masks no row.
-            from .templates.gemm import triton_dense
-
-            options = hooks.kernel_options()
-            outs = triton_dense.gmm(tokens, kernel[0], tile=config, transpose_rhs=trans_rhs,
-                                    out_dtypes=tuple(jnp.dtype(d) for d in (options.pop('out_dtypes')
-                                                                            or (out_dtype,))),
-                                    interpret=interpret, prologue_operands=prologue_operands,
-                                    epilogue_operands=epilogue_operands, exact_sums=exact_sums, **options)
-            return (outs if hooks.out_dtypes else outs[0]), None
         from . import ragged_dot
 
         return ragged_dot.gmm(tokens, kernel, sizes, block_m=config.block_m, block_k=config.block_k,
@@ -255,11 +222,6 @@ class Tgmm(_Triton):
 
     def output_sides(self, ba) -> tuple[int, int]:
         return _gradient_sides(ba)
-
-    @staticmethod
-    def _dense_extents(ba) -> tuple[int, int]:
-        """The depth and width of a dense call's gradient, which `block_k` and `block_n` tile."""
-        return ba.arguments['tokens'].shape[1], ba.arguments['cotangent'].shape[1]
 
     @staticmethod
     def loaded(tile: Tile) -> int:
@@ -293,15 +255,8 @@ class Tgmm(_Triton):
              prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
              out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: Tile, return_residuals: bool = False):
-        del gather, beside  # table rows and cotangents side by side are Mosaic GPU's alone
-        if dense:
-            # One group of every row: the plain tiled kernel (`Gmm._fwd`).
-            from .templates.gemm import triton_dense
-
-            return triton_dense.tgmm(tokens, cotangent, tile=config, out_dtype=jnp.dtype(out_dtype),
-                                     interpret=interpret, prologue=hooks.before(),
-                                     prologue_operands=prologue_operands, prologue_axes=hooks.prologue_axes,
-                                     exact_sums=exact_sums)[None], None
+        # Table rows and cotangents side by side are Mosaic GPU's alone; a dense call one group (`Gmm._fwd`).
+        del gather, beside, dense
         from . import ragged_dot
 
         return ragged_dot.tgmm(tokens, cotangent, sizes, block_m=config.block_m, block_k=config.block_k,
