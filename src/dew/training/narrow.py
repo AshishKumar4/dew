@@ -84,7 +84,8 @@ theirs."""
 
 def _uses(body: core.Jaxpr) -> dict:
     """Each sole operand use by variable, or None if returned or read more than once."""
-    uses = {value: None for value in body.outvars if isinstance(value, core.Var)}
+    uses: dict[core.Var, tuple[core.JaxprEqn, int] | None] = {
+        value: None for value in body.outvars if isinstance(value, core.Var)}
     for equation in body.eqns:
         for index, value in enumerate(equation.invars):
             if isinstance(value, core.Var):

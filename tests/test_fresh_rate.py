@@ -8,7 +8,9 @@ import jax
 import optax
 import pytest
 from model_support import attending
-from test_optim import assert_updates_as
+from optim_support import drawn_tree
+from reference_error import assert_as_exact
+from torch_layout import node
 
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.cross_attention import CrossAttention, crossing
@@ -54,8 +56,23 @@ def test_a_trainer_given_a_config_steps_its_objectives_fresh_modules_at_their_gr
     fresh = next(path for path, label in labels.items() if label == "fresh" and crossing(path))
     base = next(path for path, label in labels.items() if label == "base")
     multiplier = MULTIPLIER if named else FRESH_LEARNING_RATE / RATE
-    for path, rate in ((fresh, RATE * multiplier), (base, RATE)):
-        assert_updates_as(trainer.optimizer, optax.adam(rate), params, [path], "/".join(path))
+
+    def compared(path, rate):
+        reference = optax.adam(rate)
+
+        def grouped(values, gradients):
+            changed, _ = trainer.optimizer.update(gradients, trainer.optimizer.init(values), values)
+            return [node(changed, path)]
+
+        def alone(values, gradients):
+            variable = node(values, path)
+            return [reference.update(node(gradients, path), reference.init(variable), variable)[0]]
+
+        assert_as_exact(grouped, alone, lambda seed: drawn_tree(params, seed), "/".join(path),
+                        seeds=8, truth_fn=alone)
+
+    compared(fresh, RATE * multiplier)
+    compared(base, RATE)
 
 
 def groups(root, name: str) -> tuple[ParamGroup, ...]:

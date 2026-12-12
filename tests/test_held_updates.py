@@ -41,16 +41,17 @@ class Drawing(TokenRegression):
         return loss, Aux({**aux.metrics, "draw": drawn})
 
 
-def logged(tracker, name):
-    return [row[name] for _, row in tracker.scalars if name in row]
-
-
 @pytest.fixture(scope="module")
 def accumulated():
     tracker = RecordingTracker()
     state = make_trainer(objective=Drawing(), tracker=tracker, accumulation=2).fit(
         dataset(), tokens=30, log_every=1)
-    return int(state.step), int(state.updates), logged(tracker, "train/committed_tokens")
+    return clocks(state, tracker)
+
+
+def clocks(state, tracker):
+    return int(state.step), int(state.updates), [row["train/committed_tokens"] for _, row in tracker.scalars
+                                                 if "train/committed_tokens" in row]
 
 
 @pytest.mark.parametrize("held", ["multi_steps", "chained", "named", "injected", "apply_every"])
@@ -63,9 +64,9 @@ def test_an_optimizer_that_holds_updates_back_counts_its_clocks_by_the_updates_i
     initial = trainer.initial_state()
     before = jax.device_get((initial.variables, initial.ema))
     state = trainer.fit(dataset(), tokens=30, log_every=1, observe=snapshots)
-    clocks = int(state.step), int(state.updates), logged(tracker, "train/committed_tokens")
-    assert clocks == accumulated == (4, 2, [0, 24, 0, 56])
-    assert len(set(logged(tracker, "train/draw"))) == len(snapshots.values) == 4
+    assert clocks(state, tracker) == accumulated == (4, 2, [0, 24, 0, 56])
+    draws = {row["train/draw"] for _, row in tracker.scalars if "train/draw" in row}
+    assert len(draws) == len(snapshots.values) == 4
     for step, (params, ema, count) in snapshots.values:
         after = params, ema
         for old, new in zip(before, after, strict=True):

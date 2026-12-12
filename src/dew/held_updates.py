@@ -73,7 +73,7 @@ def holds_back(opt_state: optax.OptState) -> bool:
 def update_status(before: optax.OptState, after: optax.OptState) -> tuple[jax.Array, jax.Array]:
     """Read both clocks in one walk. An optimizer can take an input without applying an update,
     or skip it entirely. Only applied updates advance the model and its averages."""
-    applied = taken = jnp.asarray(True)
+    applied = taken = jnp.ones((), jnp.bool_)
     table = _holds()
     for previous, current in zip(_outermost(before), _outermost(after), strict=True):
         rule = table[type(current)]

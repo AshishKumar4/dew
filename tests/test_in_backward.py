@@ -659,8 +659,8 @@ def compared_steps(build, initial, data, draw, label, *, seeds, updates, dtype=N
             return jax.device_get({"params": saved.variables["params"], "opt_state": moments})
         return run
 
-    assert_as_exact(stepped(True), dew_path(stepped(False)), draw, label, seeds=seeds,
-                    truth_fn=stepped(False, exact=True))
+    assert_as_exact(stepped(scan=True), dew_path(stepped(scan=False)), draw, label, seeds=seeds,
+                    truth_fn=stepped(scan=False, exact=True))
 
 
 def test_an_accumulating_scanned_step_that_watches_its_layers_logs_what_they_made():

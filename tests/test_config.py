@@ -1,6 +1,5 @@
 """RunConfig: the typed record of a run, its round trip, and what it builds."""
 
-import dataclasses
 import functools
 import json
 from pathlib import Path
