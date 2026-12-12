@@ -23,7 +23,7 @@ import types
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack
 
 import jax
 import numpy as np
@@ -777,8 +777,9 @@ def _ordinary(leaves, mutation):
 
 def compiled_output_shapes(step: jax.stages.Compiled):
     """Preserve layout and weak typing for consumers of a step, including after Ref discharge."""
-    # A trainer compiles on a JAX mesh. Compiled.out_info reads these avals but drops weak_type.
-    executable = cast(pxla.MeshExecutable, step._executable)
+    executable = step._executable
+    if not isinstance(executable, pxla.MeshExecutable):
+        raise ValueError("an ahead step needs a JAX mesh executable to determine its result types")
     avals = executable.out_avals
     if executable._mut is not None:
         avals = _ordinary(avals, executable._mut)
