@@ -785,8 +785,11 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _price_inputs(self, ba: tokamax.BoundArguments):
         """Price the walk without hook code or hook operands, keeping the launch signature."""
+        # A score modifier disables the raw split store. Removing its arithmetic for
+        # pricing must leave the proxy's output pitch intact.
         op = self._hookless(output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(),
-                            query_widths=(), query_trig=())
+                            query_widths=(), query_trig=(), subtracted=self.subtracted and (
+                                self.splits == 1 or self.score_mod is None))
         plain = tokamax.BoundArguments(op, {**ba.arguments, "score_params": (), "output_params": (),
                                             "query_params": ()})
         return op, ba, tuning.shapes(plain.args), ba.arguments["residuals"]
@@ -801,7 +804,7 @@ class MosaicForward(_Mainloop[Tiles]):
         multiprocessor = target.architecture.multiprocessor
         if issued and (multiprocessor is None or multiprocessor.issue_interval is None):
             return None
-        proxy = config.scheduled()
+        proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
         if not (found := forward_price_work(*self._price_inputs(ba), proxy, target)):
             return None
         # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`, and
@@ -1498,6 +1501,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     rounded: bool = True
     score_slopes: tuple[int, int] = (0, 0)
     score_reads: tuple[bool, bool] = (False, False)
+
+    def emitted(self, config: Hashable, kernel: str) -> Hashable:
+        """Two separate walks carry their own schedule in the compiled kernel name."""
+        if isinstance(config, BackwardTiles) and not config.fused:
+            if kernel.startswith(DQ_KERNEL):
+                return config.dq
+            if kernel.startswith("attention_dkv"):
+                return config.dkv
+        return config
 
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
              drop=None, offset=None, *, interpret: bool, config: BackwardTiles,

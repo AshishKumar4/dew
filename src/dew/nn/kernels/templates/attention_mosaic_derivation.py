@@ -393,6 +393,7 @@ def forward_price_work(
     and emits the kernel body once."""
     from dew.nn.kernels.options import abstract_signature
 
+    config = config.scheduled()
     sig = abstract_signature(operands)
     contexts = derivation_contexts()
     work_key = (hookless, sig, residuals, config, target, contexts)

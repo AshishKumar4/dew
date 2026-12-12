@@ -353,7 +353,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
 @tuning.lowered_once(("hooks", "spec", "tiles", "family", "training", "interpret", "peaks", "out_dtype",
                       "counted", "finishes", "name", "splits", "page", "column_width", "shared_by",
                       "certified", "flags", "walk_rows", "parts", "registers", "value_columns", "decides",
-                      "tmem_columns", "products", "total_value_width", "query_trig"))
+                      "tmem_columns", "products", "total_value_width", "query_trig"), at="tiles")
 def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra.Forward, tiles: Tiles,
               family: mosaic.Family, training: bool, interpret: bool,
               peaks: bool, out_dtype, counted: bool, finishes: bool, name: str, splits: int = 1,
