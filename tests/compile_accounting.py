@@ -114,10 +114,11 @@ class MissKeys(logging.Filter):
 
 
 def stored() -> dict[str, int]:
-    """This process's stored-derivation lookups by outcome (the template registry's `stored`); none where it
-    never imported the registry, which is not initialized here just to report zero lookups."""
-    report = sys.modules.get("dew.nn.kernels.templates.report")
-    return dict(report.stored()) if report is not None else {}
+    """This process's stored-derivation lookups by outcome, every scope's (`dew.algebra.records.stored`'s
+    `process`: a `refusals` scope's own view keeps its lookups from the registry's); none where it never
+    imported the algebra's records, which are not initialized here just to report zero lookups."""
+    records = sys.modules.get("dew.algebra.records")
+    return dict(records.stored(process=True)) if records is not None else {}
 
 
 class CompileAccounting:
@@ -216,7 +217,7 @@ class CompileAccounting:
         # The exact extractions' solves by their verdicts' outcome (`dew.algebra.records.verdicts`): a warm
         # store's reuse apart from a cold solve, a refused verdict's and an unkeyable one's.
         algebra_records = sys.modules.get("dew.algebra.records")
-        verdicts = algebra_records.verdicts() if algebra_records is not None else {}
+        verdicts = algebra_records.verdicts(process=True) if algebra_records is not None else {}
         held, solved, refused, unkeyable = (verdicts.get(outcome, 0)
                                             for outcome in ("held", "solved", "refused", "unkeyable"))
         result.update(oracle_held=held, oracle_solved=solved, oracle_refused=refused,
