@@ -130,7 +130,8 @@ def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
                     key = f"{own.tobytes().hex()}:{note.tobytes().hex()}"
                     if key not in picks:
                         mask = (owners[window] == row)[:, None] & options[window]
-                        picks[key] = len(reads), window * options[window].size + np.flatnonzero(mask)
+                        indices = np.flatnonzero(mask).astype(np.int32)
+                        picks[key] = len(reads), window * options[window].size + indices
             if len(picks) > added:
                 inputs = laid_out(batch, objective.bounds.segments, attention=objective.layout.attention,
                                   spans_in_context=objective.spans_in_context)

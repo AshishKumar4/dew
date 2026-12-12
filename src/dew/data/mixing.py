@@ -1034,19 +1034,19 @@ def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Seq
               ) -> dict[str, dict[str, Left]]:
     """Continue each shared member in every saved copy of its mix, and return its starting frontier.
     Copies under a packer or shuffle replay the same node; node order is the saved reader order."""
-    def fields(section: JSON, name: str) -> dict[str, JSON]:
-        if not isinstance(section, dict):
-            raise ValueError(f"{name} must be a record of named fields")
-        return section
-
-    groups: dict[str, list[dict[str, JSON]]] = {}
+    type Members = dict[str, JSON]
+    groups: dict[str, list[tuple[Members, Members, Members]]] = {}
     pending = [state]
     while pending:
         match pending.pop():
             case dict() as mix:
                 if STAMPING in mix and "parents" in mix:
-                    stamp = fields(mix[STAMPING], "a mix's draws")
-                    groups.setdefault(text(stamp["node"], "a mix's node"), []).append(mix)
+                    match mix[STAMPING], mix["parents"]:
+                        case ({"node": str(node), "pulled": dict() as pulled, "skips": dict() as skips},
+                              dict() as parents):
+                            groups.setdefault(node, []).append((parents, pulled, skips))
+                        case _:
+                            raise ValueError("a stamped mix needs its node, member positions, pulls and skips")
                 pending.extend(reversed(mix.values()))
             case list() as children:
                 pending.extend(reversed(children))
@@ -1058,33 +1058,36 @@ def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Seq
                              "that share a corpus in the same loading workers")
     reads = {}
     for index, (node, copies) in enumerate(groups.items()):
-        for mix in copies:
-            stamp = fields(mix[STAMPING], "a mix's draws")
-            parents = fields(mix["parents"], "a mix's corpora")
-            pulled, skips = fields(stamp["pulled"], "a mix's pulls"), fields(stamp["skips"], "a mix's skips")
+        for parents, pulled, skips in copies:
             if continuing:
                 for member, held in continuing.items():
                     where = held[index]
                     parents[member] = uncounted(where.position)
                     pulled[member], skips[member] = where.low, list(where.past)
             if node not in reads:
-                reads[node] = {member: Left(parents[member],
+                reads[node] = {member: Left(json_value(parents[member], "a member's initial frontier"),
                                             integer(pulled[member], "a member's pulls"),
-                                            tuple(integers(skips.get(member, []), "a member's skipped pulls")))
+                                            tuple(integers(skips.get(member, []), "skipped pulls")))
                                for member in members}
             if not continuing:
                 break
     return reads
 
 
-def unmirrored(position: object) -> JSON:
+def unmirrored(position: Mapping[str, object]) -> dict[str, JSON]:
     """Snapshot a member's position as JSON, omitting process-local mirror counters in the same traversal."""
-    if isinstance(position, Mapping):
-        return {text(key, "data position record key"): unmirrored(part)
-                for key, part in without_mirrors(position).items()}
-    if isinstance(position, (tuple, list)):
-        return [unmirrored(part) for part in position]
-    return json_value(position, "a corpus's position")
+    def values(parts: Iterable[object]) -> Iterator[JSON]:
+        for part in parts:
+            if isinstance(part, Mapping):
+                yield unmirrored(part)
+            elif isinstance(part, (list, tuple)):
+                yield list(values(part))
+            else:
+                yield json_value(part, "a corpus's position")
+
+    held = without_mirrors(position)
+    return {text(key, "data position record key"): value for key, value in zip(held, values(held.values()),
+                                                                               strict=True)}
 
 
 def uncounted(position: JSON) -> JSON:
@@ -1228,18 +1231,25 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object]) -> Mappi
     now, open or not, whose counters, every one its stages keep, it takes on as it opens again."""
     if _UNOPENED in start:
         return {_UNOPENED: current.get("parent", current.get(_UNOPENED))}
-    return {key: (value if key not in current else current[key] if key == COUNTER else
-                  _rewound_part(value, current[key])) for key, value in start.items()}
+    shared = [key for key in start if key in current and key != COUNTER]
+    kept = dict(start)
+    kept.update(zip(shared, _rewound_parts((start[key], current[key]) for key in shared), strict=True))
+    if COUNTER in start and COUNTER in current:
+        kept[COUNTER] = current[COUNTER]
+    return kept
 
 
-def _rewound_part(start: object, current: object) -> object:
-    if isinstance(start, Mapping) and isinstance(current, Mapping):
-        return rewound(start, current)
-    if isinstance(start, (list, tuple)) and isinstance(current, (list, tuple)) and len(start) == len(current):
-        parts = [_rewound_part(value, now) for value, now in zip(start, current, strict=True)]
-        return (parts if isinstance(start, list) else start._make(parts) if isinstance(start, _NamedTuple)
-                else tuple(parts))
-    return start
+def _rewound_parts(pairs: Iterable[tuple[object, object]]) -> Iterator[object]:
+    """Walk each saved part beside its live counterpart, keeping the iterator's own container type."""
+    for value, now in pairs:
+        if isinstance(value, Mapping) and isinstance(now, Mapping):
+            yield rewound(value, now)
+        elif isinstance(value, (list, tuple)) and isinstance(now, (list, tuple)) and len(value) == len(now):
+            parts = list(_rewound_parts(zip(value, now, strict=True)))
+            yield (parts if isinstance(value, list) else value._make(parts) if isinstance(value, _NamedTuple)
+                   else tuple(parts))
+        else:
+            yield value
 
 
 def state_counts(state: Mapping[str, object]) -> dict[str, CorpusCounts]:

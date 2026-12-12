@@ -478,7 +478,7 @@ def carried_mirrors(state: Mapping[str, object] | Sequence[object] | None) -> di
     """Each loading worker's mirror counters a reader's position carries (`MIRRORED`, `MIRRORS`), by the
     worker's process, each its latest: cumulative, so a worker's counters count once."""
     found: dict[str, dict[str, float]] = {}
-    def visit(part: object) -> None:
+    def visit(part: Mapping[str, object] | Sequence[object]) -> None:
         if isinstance(part, Mapping):
             node = part.get(MIRRORED)
             if isinstance(node, Mapping) and isinstance(node.get("process"), str):
@@ -495,7 +495,8 @@ def carried_mirrors(state: Mapping[str, object] | Sequence[object] | None) -> di
             if isinstance(child, (Mapping, list, tuple)):
                 visit(child)
 
-    visit(state)
+    if state is not None:
+        visit(state)
     return found
 
 

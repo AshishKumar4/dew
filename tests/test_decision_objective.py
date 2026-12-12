@@ -4,7 +4,6 @@ import itertools
 from dataclasses import replace
 from pathlib import Path
 
-import jax
 import numpy as np
 import optax
 import pytest

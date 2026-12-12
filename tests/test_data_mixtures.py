@@ -1295,7 +1295,8 @@ def token_trainer(directory: Path, tracker: RecordingTracker | None = None,
 def token_phases_of_records(end=None, first_end=50):
     first, second = (Pipeline(Memory(Indexed(tag, 64))).shuffle(seed).repeat()
                      for tag, seed in ((1, 0), (2, 1)))
-    return phases(Phase(first, Tokens(first_end)), Phase(second, None if end is None else Tokens(end))).batch(8)
+    until = Tokens(end) if end is not None else None
+    return phases(Phase(first, Tokens(first_end)), Phase(second, until)).batch(8)
 
 
 def test_a_cooldown_branch_ends_a_schedules_stage_where_a_run_decayed_there_does(tmp_path):

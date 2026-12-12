@@ -10,6 +10,7 @@ arithmetic on the values the run produced, bit for bit where they are one comput
 import jax
 import jax.numpy as jnp
 import numpy as np
+
 from dew.diffusion import FlowMatchingScheduler, FlowMatchPredictionTransform, Process
 from dew.inputs import CharTable, Condition, Field, InputSpec
 from dew.objectives.rl.nft import DiffusionNFTObjective, NFTRollout

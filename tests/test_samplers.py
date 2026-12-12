@@ -523,7 +523,8 @@ def flaxdiff_walk(solver, x_T, times):
     """All native intervals on the published solver's seeded grid, without a closing denoise."""
     process, _ = karras_process()
     return sample(StandIn(process), x_T, solver=solver, key=0, times=jnp.asarray(times, x_T.dtype),
-                  initial=flaxdiff_start(solver, x_T), final_denoise=False, record=lambda x, state, clean: x)[1]
+                  initial=flaxdiff_start(solver, x_T), final_denoise=False,
+                  record=lambda x, state, clean: x)[1]
 
 
 def flaxdiff_walked(solver):
