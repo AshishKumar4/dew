@@ -74,6 +74,7 @@ def test_batch_keeps_ragged_object_columns_for_host_steps_and_resumes(read, pres
 def test_provider_rows_keep_their_identity_and_every_named_column(library):
     if library == "torch":
         import torch
+
         from dew.data import from_torch
 
         dataset = torch.utils.data.TensorDataset(torch.tensor([1, 2]), torch.tensor([10, 20]))
@@ -83,6 +84,7 @@ def test_provider_rows_keep_their_identity_and_every_named_column(library):
             from_torch(dataset, fields=("x", "x"), identity="pairs").records("memory")
     else:
         from datasets import IterableDataset
+
         from dew.data import from_hf
 
         dataset = IterableDataset.from_generator(lambda: iter([{"x": 1}, {"x": 2}]))
@@ -99,7 +101,8 @@ def test_standalone_validation_uses_the_declared_read_unless_overridden():
     chain = Memory([{"id": index} for index in range(4)]).shuffle(0).read("streamed")
     with pytest.raises(ValueError):
         validation(chain, batch=4, read=None, loading=READ)
-    with contextlib.closing(validation(chain, batch=4, read="memory", loading=READ)(DataPartition())) as stream:
+    read = validation(chain, batch=4, read="memory", loading=READ)
+    with contextlib.closing(read(DataPartition())) as stream:
         assert sorted(next(stream)["id"].tolist()) == list(range(4))
 
 

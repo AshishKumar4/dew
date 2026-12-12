@@ -1182,7 +1182,8 @@ class Decide(SavedRunTask, InItsForm):
         if held is not None and any(len(row.context or ()) > held for row in self._probe):
             return ()
         length = max(len(row.tokens) for row in self._probe)
-        return tuple(self._planned(self._probe, shape) for shape in self.pass_shapes if shape.length >= length)
+        return tuple(self._planned(self._probe, shape) for shape in self.pass_shapes
+                     if shape.length >= length)
 
     def compile_passes(self, variables: Variables | None,
                        passes: Sequence[PlannedPass[Encoded] | Sequence[Encoded]], *,

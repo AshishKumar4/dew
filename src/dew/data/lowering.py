@@ -54,7 +54,6 @@ from dew.data.analysis import (
     _member_keys,
     _name,
     _steps,
-    _until,
     _volatile,
     _written,
     groups_held,
@@ -2229,7 +2228,7 @@ class _Build:
         batch_stage = pipeline.fixed_batch
         size = batch_stage.size if canonical else partition.rows(batch_stage.size)
         drop = batch_stage.drop_remainder if self.training else False
-        batched_at, after = pipeline.batch_at, pipeline.after_batch
+        after = pipeline.after_batch
         if not isinstance(rows, pygrain.MapDataset):
             stream = _as_iter(rows, self.loading).batch(
                 size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn)

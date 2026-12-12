@@ -82,7 +82,13 @@ from dew.data.pipeline import (
     with_children,
 )
 from dew.data.plan import (
-    Manifest, StepIdentity, _changed, _semantic, identified, rule_in_force, streams_parquet,
+    Manifest,
+    StepIdentity,
+    _changed,
+    _semantic,
+    identified,
+    rule_in_force,
+    streams_parquet,
 )
 from dew.data.sources.base import (
     READS,
@@ -424,8 +430,8 @@ def _unsupported(pipelines: Sequence[Pipeline], read: Read) -> list[Source]:
     if len(sources) < 2:
         return [source for source in sources if not source.supports(read)]
     with ThreadPoolExecutor(max_workers=min(8, len(sources))) as readers:
-        return [source for source, ok in zip(sources, readers.map(lambda store: store.supports(read), sources),
-                                               strict=True) if not ok]
+        supported = readers.map(lambda source: source.supports(read), sources)
+        return [source for source, ok in zip(sources, supported, strict=True) if not ok]
 
 
 def _at(stages: Sequence[Stage], kinds: type | tuple[type, ...]) -> int | None:

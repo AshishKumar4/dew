@@ -1450,7 +1450,8 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tup
     if build.lowering.rooted:
         places = _repeated(places, None, _name(pipeline), build.loading)
     stage = pipeline.fixed_batch
-    batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), pipeline.after_batch)
+    batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(),
+                           pipeline.after_batch)
 
     def record(index: int) -> tuple[tuple[int, ...], int]:
         held = batches[index // stage.size]
@@ -2295,8 +2296,9 @@ def held(dataset: Dataset, *, objective: ObjectiveData | None = None, batch: int
     filled out with copies its `VALID_ROWS` marks, where a training read would drop them. `measured`
     is the chain as its run's widths measured it (`_held_measure`), which it reads as it stands."""
     chain = dataset._chain()
-    return validation(chain, batch=batch, objective=objective, read=None, loading=chain._loading or _DEFAULT_LOADING,
-                      provision=True, seed=seed, widths=widths, measured=measured)
+    return validation(chain, batch=batch, objective=objective, read=None,
+                      loading=chain._loading or _DEFAULT_LOADING, provision=True, seed=seed, widths=widths,
+                      measured=measured)
 
 
 def _held_batched(chain: Pipeline, batch: int | None, *, unbatched: bool = False) -> Pipeline:
@@ -2314,8 +2316,8 @@ def _held_batched(chain: Pipeline, batch: int | None, *, unbatched: bool = False
     if not stage.drop_remainder:
         return chain
     at = chain.batch_at
-    return dataclasses.replace(chain, stages=(*chain.stages[:at], dataclasses.replace(stage, drop_remainder=False),
-                                               *chain.stages[at + 1:]))
+    held = dataclasses.replace(stage, drop_remainder=False)
+    return dataclasses.replace(chain, stages=(*chain.stages[:at], held, *chain.stages[at + 1:]))
 
 
 def held_read(chain: Pipeline, read: Read | None = None, *, provision: bool = True) -> Read:

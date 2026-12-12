@@ -609,8 +609,9 @@ def test_phases_switch_the_mixture_at_a_step(packed_pair):
         assert packed_rows(restored, 2) == whole[5:7]
     with positioned(scheduled_packed((first, 1000), (both, 500), (second, None)).train, state=ended) as later:
         assert packed_rows(later, 2) == whole[3:5]
-    with positioned(scheduled_packed((first, 5000), (both, None)).train) as changed, pytest.raises(ValueError):
-        changed.set_state(ended)
+    changed = scheduled_packed((first, 5000), (both, None)).train
+    with positioned(changed) as changed_stream, pytest.raises(ValueError):
+        changed_stream.set_state(ended)
 
 
 def test_a_member_shuffled_for_its_read_continues_its_order_into_the_next_phase():

@@ -5,14 +5,14 @@ import contextlib
 import itertools
 from collections.abc import Callable
 
-from dew.data.dataset import DataPartition
+from dew.data.dataset import DataPartition, Loader
 
 Batches = list[list[int]]
 
 @contextlib.contextmanager
-def positioned(build, partition=DataPartition(), *, state=None):
+def positioned(build, partition=None, *, state=None):
     """Own one share's read, optionally restoring its position before yielding it."""
-    with contextlib.closing(build(partition)) as stream:
+    with contextlib.closing(build(DataPartition() if partition is None else partition)) as stream:
         if state is not None:
             stream.set_state(state)
         yield stream
@@ -33,7 +33,7 @@ def resumed_pass(loader, steps, stops, batch_value):
     return all_steps
 
 
-def resumed_as_read(open_loader: Callable[[], object], steps: int, saved: bytes,
+def resumed_as_read(open_loader: Callable[[], Loader], steps: int, saved: bytes,
                     ids: Callable[[dict], list[int]], batches: int) -> tuple[Batches, Batches]:
     """The `batches` (each its `ids`) a read of `open_loader`'s loader stopped after `steps` reads next, and
     those a read of it restored to the position `saved` reads next."""

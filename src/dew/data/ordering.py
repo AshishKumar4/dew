@@ -412,6 +412,6 @@ class Skipping(IndexedRows[Batch]):
         end = self._start + len(self._rows)
         return len(self._rows) - (self._skipped.below(end) - self._skipped.below(self._start))
 
-    def record(self, index: int) -> Batch:
+    def record(self, index: int) -> Batch | None:
         # The place before which `index + 1` places from `start` are not skipped is the one past it.
         return self._rows[self._skipped.free(self._start, index + 1) - 1 - self._start]

@@ -20,7 +20,6 @@ from typing import (
     Literal,
     Protocol,
     TypeGuard,
-    cast,
     overload,
     runtime_checkable,
 )
@@ -1876,19 +1875,25 @@ class Pipeline(Dataset):
     plan's identity holds them."""
 
     @functools.cached_property
+    def _batching(self) -> tuple[int, BatchStage | TokenBudget | None]:
+        return next(((at, s) for at, s in enumerate(self.stages) if isinstance(s, (BatchStage, TokenBudget))),
+                    (len(self.stages), None))
+
+    @property
     def batch_at(self) -> int:
-        """The first batch or token budget, or the end of this chain's record stages."""
-        return next((at for at, stage in enumerate(self.stages) if isinstance(stage, (BatchStage, TokenBudget))),
-                    len(self.stages))
+        return self._batching[0]
 
     @property
     def batching(self) -> BatchStage | TokenBudget | None:
-        return cast(BatchStage | TokenBudget, self.stages[self.batch_at]) if self.batched else None
+        return self._batching[1]
 
     @property
     def fixed_batch(self) -> BatchStage:
         """The batch of a prepared, batched chain, after token budgets have been resolved."""
-        return cast(BatchStage, self.stages[self.batch_at])
+        stage = self.batching
+        if not isinstance(stage, BatchStage):
+            raise ValueError("this read needs a resolved batch of rows")
+        return stage
 
     @functools.cached_property
     def after_batch(self) -> tuple[int, ...]:
