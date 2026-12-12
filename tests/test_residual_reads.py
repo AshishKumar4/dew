@@ -1,8 +1,4 @@
-"""Residual-read loops (`pass_rules.ResidualReads`): a loop's later evaluations read the sub-blocks' own
-writes by pass or by time, walked by one of five samplers (`pass_rules.evaluation_plan`,
-`pass_rules.walk`), in a decoder, a DiT and a conditional U-Net's spatial attention blocks, each run by
-the loops' one driver (`looping.run_loop`), its walk's ends sown for an objective (`REFINEMENT`) and its
-field queried there (`refined`)."""
+"""Residual reads across decoder, diffusion and spatial transformer loops."""
 
 import dataclasses
 
@@ -23,7 +19,16 @@ from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.inputs import DenoisingCondition
-from dew.nn.pass_rules import PassReads, ResidualReads, TimeReads, evaluation_plan, knot_weights, walk
+from dew.nn.pass_rules import (
+    MemoryBank,
+    PassReads,
+    ResidualReads,
+    TimedStep,
+    TimeReads,
+    evaluation_plan,
+    knot_weights,
+    walk,
+)
 from dew.nn.protocols import REFINEMENT
 from dew.registry import from_record, to_record
 
@@ -39,12 +44,11 @@ def ids(rows: int = 2, length: int = 12, seed: int = 0) -> jax.Array:
     return jax.random.randint(jax.random.key(seed), (rows, length), 0, VOCAB)
 
 
-READS = ("loop_read_", "loop_shift")
+READS = ("loop_read_", "loop_shift", "loop_step_gate", "loop_memory")
 """The names a loop's residual reads are stored under, wherever the looped stack lies."""
 
 
 def moved_reads(variables, seed: int):
-    """`variables` with every residual read's parameters, wherever they lie, drawn off zero."""
     def drawn(tree, key):
         return jax.tree.map(lambda leaf: 0.5 * jax.random.normal(key, leaf.shape, leaf.dtype), tree)
 
@@ -58,7 +62,6 @@ def moved_reads(variables, seed: int):
 
 
 def without_reads(variables):
-    """`variables` without its loop's reads, wherever they lie: the parameters the unlooped model holds."""
     def kept(tree):
         return ({name: kept(value) for name, value in tree.items() if not name.startswith(READS)}
                 if isinstance(tree, dict) else tree)
@@ -66,10 +69,6 @@ def without_reads(variables):
 
 
 def test_each_sampler_walks_the_flow_by_its_own_rule():
-    """Walked on the flow `z' = G(z, τ) - X = τ - z` from the first pass's offsets `X` (`walk`), on values
-    every step holds exactly: Euler's two steps land at `z_1 = X + ½ (0 - X)`, `z_2 = z_1 + ½ (½ - z_1)`;
-    Heun's one step at `X + ½ (v_1 + v_2)`, its second stage read at `X + v_1` and τ = 1; the rising
-    sampler reads its estimates on the chord from `X`, at the times its plan states."""
     first = np.array([0.0, 1.0])
     asked = []
 
@@ -94,9 +93,6 @@ def test_each_sampler_walks_the_flow_by_its_own_rule():
 
 
 def test_a_host_walk_computes_in_its_offsets_own_float64():
-    """A walk over the host's float64 offsets (`walk`) computes in NumPy's float64, as a JAX walk computes in
-    its offsets' dtype: a value float32 cannot hold (`1 + 2**-40`) reaches the field and the walk's end
-    unrounded, an Euler step's arithmetic carried out in it (row 16020)."""
     first = np.array([1.0 + 2.0**-40, -3.0])
     asked = []
 
@@ -112,11 +108,6 @@ def test_a_host_walk_computes_in_its_offsets_own_float64():
 
 
 def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
-    """A loop of residual reads refuses an implicit step, a shared cache, more passes than its reads by pass
-    hold, a sampler other than `fixed` without reads by time, an even count under Heun, and sub-blocks that
-    do not cut its block evenly; a forward's refined query (`loop_refining`) of reads by pass, which answer
-    none, or of a call that opens no `REFINEMENT` to sow it in; a U-Net's loop across the channels its
-    middle stage's first residual block changes."""
     by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
     for steps, rule, fields in ((3, by_pass, {"implicit": True}), (3, by_pass, {"shared_cache": True}),
                                 (4, by_pass, {}), (3, by_pass, {"sampler": "rising"}),
@@ -135,16 +126,51 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
 
 
 def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
-    """At one pass a residual-read loop computes what its decoder computes without the loop, bit for bit,
-    with its reads drawn (every one its loop reads at any other count, `draw_reads`) and with them moved:
-    its first pass is the decoder's own forward, none of its reads read."""
-    looped = decoder(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3), previous_weight=0.5)))
-    tokens = ids()
+    from dew.nn.sharding import boxed, boxed_axes
+    from dew.optim import muon_weight_dimension_numbers
+
+    rule = ResidualReads(1, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
+                         adapter_rank=4, memory_lanes=2, step_gate=True)
+    loop = Loop(1, step_norm=False, rule=rule, sampler="spread", horizon=5)
+    looped, tokens = decoder(from_record(Loop, to_record(loop, Loop))), ids(length=4)
     variables = looped.init(jax.random.key(0), tokens)
-    assert {"loop_read_0", "loop_read_1"} <= set(variables["params"])
     plain = decoder(None).apply(without_reads(variables), tokens)
     np.testing.assert_array_equal(looped.apply(variables, tokens), plain)
-    np.testing.assert_array_equal(looped.apply(moved_reads(variables, 1), tokens), plain)
+    moved = moved_reads(variables, 1)
+    np.testing.assert_array_equal(looped.apply(moved, tokens), plain)
+    with boxed(boxed_axes(variables["params"])):
+        axes = muon_weight_dimension_numbers(nn.unbox(variables["params"]))
+    for side in ("adapter_a", "adapter_b"):
+        spec = axes["loop_read_0"][side]
+        assert spec.reduction_axis == (1,) and spec.output_axis == (2,)
+    assert not jax.tree.leaves((axes["loop_step_gate"], axes["loop_memory"]))
+
+    many = looped.with_passes(5).clone(dtype=jnp.bfloat16, residual_in_fp32=False)
+
+    @jax.jit
+    def counted(variables, tokens, count):
+        return many.apply(variables, tokens, loop_passes=count, mutable=[REFINEMENT])[1][REFINEMENT]
+
+    with jax.enable_x64(new_val=True):
+        initial, middle, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 5))
+    np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
+    assert "estimates" not in end
+    np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
+    np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
+    start = MemoryBank(end["mid"][0], end["lanes_mid"][0])
+
+    def query(step):
+        updated = many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
+        assert isinstance(updated, MemoryBank)
+        return updated
+
+    step = jnp.zeros(tokens.shape).at[1].set(1.0)
+    split = query(step)
+    for row in (0, 1):
+        same = query(jnp.full(tokens.shape, float(row)))
+        np.testing.assert_array_equal(split.point[:, row], same.point[:, row])
+        np.testing.assert_array_equal(split.lanes[:, row], same.lanes[:, row])
+    assert not np.array_equal(query(0.0).point, query(1.0).point)
 
 
 SPREAD_SEEDS = 8
@@ -153,14 +179,6 @@ SPREAD_SEEDS = 8
 
 @pytest.mark.parametrize("moved", [False, True], ids=["reads at zero", "reads moved"])
 def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
-    """A two-pass walk by time sows its ends (`REFINEMENT`): the block's input, the first pass's and the last
-    estimate's sub-block offsets in float32, the estimate its last evaluation read (`before`, the first
-    pass's) and every later pass's (`estimates`). Its second evaluation, at τ = 0 from the first pass's
-    offsets, is `refined`'s there, bit for bit (every sampler's second evaluation, a spread walk's rebuilt
-    from its record at one), and each later pass of a spread walk its query at its own time; with its reads
-    at zero, it rewrites the first pass's offsets exactly. Asked the query at a time (`loop_refining`), the
-    forward sows as `estimate` what the walk then `refined` at the point between its ends compute, bit for
-    bit, and so is its gradient."""
     looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
@@ -218,14 +236,11 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
         params, forward=forward)))(variables["params"]) for forward in (True, False)))
 
 
-
 DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 
 
 def _numpy_departure(values, at, queries, bias, starts, dtype):
-    """The anchored departure written apart in NumPy, in `dtype`: `Σ ((ω + β) alpha - ω) v`, alpha the
-    sources' count times their softmax of `q · RMSNorm(v) / √d`."""
     values = [np.asarray(value, dtype) for value in values]
     query = np.asarray(at, dtype) @ np.asarray(queries, dtype)
     keys = [value / np.sqrt(np.mean(value * value, axis=-1, keepdims=True) + dtype(1e-6)) for value in values]
@@ -240,8 +255,11 @@ def _numpy_departure(values, at, queries, bias, starts, dtype):
 
 
 def test_an_anchored_departure_reads_its_formula():
-    """A residual read's departure (`anchored_departure`) over drawn sources, times and parameters is on par
-    with its formula written apart in NumPy (check 1), the truth that formula in float64."""
+    # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.
+    a, b = jnp.eye(2)[..., None], jnp.eye(2)[:, None]
+    adapted = anchored_departure((jnp.ones((1, 2)),), (1.0,), jnp.array([0.25, 0.75]),
+                                 jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b, norm_eps=0.0)
+    np.testing.assert_array_equal(adapted, [[0.25, 0.75]])
     starts = (1.0, 0.5, 0.5, 1.0)
 
     def draw(seed):
@@ -264,9 +282,6 @@ DECODE_SEEDS = 8
 
 
 def test_a_residual_read_loops_cached_decode_is_its_prefills():
-    """A three-pass residual-read loop by pass, its reads moved, decoded a token at a time after a prompt of
-    eight, is on par with its whole forward over each prefix (check 1): each evaluation keeps a cache of its
-    own (`PassView`), so its decode reads what its prefill wrote."""
     looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), previous_weight=0.5)))
     drawn = model_draw(looped, (2, 12), VOCAB)
     prompt = 8
@@ -303,10 +318,6 @@ def _middle(loop: Loop | None, depths: tuple[int, int] = (32, 32)) -> Unet:
 
 @pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
 def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its_walk(looped):
-    """A DiT whose blocks, or a U-Net whose shape-stable middle stage, loop by residual reads computes at one
-    pass what the model computes unlooped, bit for bit, its reads moved; at two passes its second evaluation,
-    at τ = 0 from the first pass's offsets under the noise time's conditioning, is what `refined` evaluates
-    there, the noise time apart from the loop's."""
     images, noise = jax.random.normal(jax.random.key(1), (2, 8, 8, 4)), jnp.array([0.3, 0.7])
     once = looped(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     variables = moved_reads(once.init(jax.random.key(0), images, noise), 3)
@@ -325,12 +336,6 @@ def _unet(loop: Loop | None) -> UNet2DCondition:
 
 
 def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_reads_each_sites_walk():
-    """A U-Net level whose spatial attention blocks loop their transformers by residual reads computes at one
-    pass what the unlooped U-Net computes, bit for bit, its transformers stored as they are; at two passes
-    each looped block sows its walk's ends under its own path (`refined_sites`), and the model's `refined`
-    evaluates each block's second evaluation there from its own variables, the noise time apart, calling its
-    transformers at exactly the paths the forward calls them at under the block's site (`module.path`), which
-    an interception of the model's calls dispatches by (an adapter's factors, a quantization's scales)."""
     images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     once = _unet(Loop(1, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
@@ -367,9 +372,6 @@ def test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_r
 
 
 def test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query():
-    """Only a loop of residual reads by time answers a refined query (`pass_rules.answers_refined`): a U-Net
-    whose spatial attention blocks loop by pass runs its forward, sows no walk's ends for an objective to
-    query (`REFINEMENT`) and lists no refined site, whose queries its count and `refined` read (row 16023)."""
     images, noise = jax.random.normal(jax.random.key(1), (1, 8, 8, 4)), jnp.array([0.4])
     condition = DenoisingCondition(context=jax.random.normal(jax.random.key(2), (1, 3, 16)))
     by_pass = _unet(Loop(2, step_norm=False, rule=ResidualReads(1, PassReads(2))))

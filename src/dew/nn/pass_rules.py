@@ -30,6 +30,7 @@ import numpy as np
 from flax import linen as nn
 
 from .._records import ADDED
+from .activations import logistic
 from .norms import unweighted_rmsnorm
 from .precision import at_least_fp32
 from .sharding import constrained
@@ -257,7 +258,7 @@ def _gate(entered, delta, weights, wi, ws, bias, eps):
         return jnp.sum(_normalized(x, eps) * jnp.einsum('...r,rd->...d', weights, query), axis=-1)
 
     logits = (score(entered, wi) + score(delta, ws)) * (entered.shape[-1] ** -0.5)
-    return jax.nn.sigmoid(logits + jnp.einsum('...r,r->...', weights, bias))[..., None]
+    return logistic(logits + jnp.einsum('...r,r->...', weights, bias))[..., None].astype(delta.dtype)
 
 
 class CrossPassMemory(nn.Module):
@@ -308,7 +309,7 @@ def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     from .hyper_connections import sinkhorn
 
     unit = _normalized(lanes, eps)
-    rate = jax.nn.sigmoid(_memory_logits(unit, weights, qb, bb))
+    rate = logistic(_memory_logits(unit, weights, qb, bb))
     logits = (jnp.einsum('h...d,hjd->...hj', unit, qm) * unit.shape[-1] ** -0.5
               + jnp.einsum('...r,rhj->...hj', weights, bm))
     mixing = sinkhorn(jax.nn.softmax(logits) + 1e-6, iters=iterations, eps=1e-6)
@@ -508,7 +509,7 @@ def _namespace(*values):
 
 
 def walk(plan: tuple[Evaluation, ...], first, evaluate: Callable, *, start: int = 0, walked=None,
-         rows: Steps | None = None):
+         rows: Steps | None = None, observe: Callable | None = None):
     """Walk `plan` (`evaluation_plan`) from the first pass's offsets `first`, each evaluation from `start`
     traced alone, from the walk `(latest, slope)` so far (`walked`; `first` twice where None, a walk's
     start): each reads its point (`walked_point`) through `evaluate(index, evaluation, point)`, which
@@ -521,6 +522,8 @@ def walk(plan: tuple[Evaluation, ...], first, evaluate: Callable, *, start: int 
         row = jax.tree.map(lambda column, index=index: column[index], steps)
         offsets = evaluate(index, evaluation, walked_point(row, first, latest, slope))
         latest, slope = walked_moved(row, first, latest, slope, offsets)
+        if observe is not None:
+            observe(latest, index + 1)
     return latest
 
 
