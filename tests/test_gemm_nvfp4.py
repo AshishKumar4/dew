@@ -739,21 +739,24 @@ def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_s
 
 
 
+def _small_integer_projection(seed: int, depth: int = 512) -> tuple:
+    """An NVFP4 matrix `[depth, 128]` whose values are its codes, those values in float64 (`packed_values`),
+    rows and their output's cotangent: small integers each, every product and sum of them exact."""
+    rng = np.random.default_rng(seed)
+    codes = jnp.asarray(rng.integers(-2, 3, (depth, 128)), jnp.float32)
+    matrix = formats.NvFp4.of(codes, jnp.ones((depth // 16, 128), jnp.float8_e4m3fn), jnp.float32(2.0 ** -8))
+    rows = rng.integers(-3, 4, (8, depth)).astype(np.float32)
+    cotangent = rng.integers(-3, 4, (8, 128)).astype(np.float32)
+    return matrix, np.asarray(packed_values(matrix), np.float64), rows, cotangent
+
+
 @pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4)],
                          ids=["whole groups a device", "groups cut by the devices"])
 @pytest.mark.mesh(devices=4)
 def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_mesh(depth, devices):
     """`gemm.nvfp4_product` and `formats.NvFp4.decoded` under a depth split of whole groups a device
     and of half a group: the unsplit matrix's results (row 14097)."""
-    from dew.nn.kernels.templates import product
-
-    rng = np.random.default_rng(14097)
-    codes = jnp.asarray(rng.integers(-2, 3, (depth, 128)), jnp.float32)
-    blocks = depth // product.NVFP4.depth
-    matrix = formats.NvFp4.of(codes, jnp.ones((blocks, 128), jnp.float8_e4m3fn), jnp.float32(2.0 ** -8))
-    values = np.asarray(packed_values(matrix), np.float64)
-    rows = rng.integers(-3, 4, (8, depth)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (8, 128)).astype(np.float32)
+    matrix, values, rows, cotangent = _small_integer_projection(14097, depth)
     mesh = jax.make_mesh((devices,), ("tensor",), axis_types=(AxisType.Explicit,),
                          devices=jax.devices()[:devices])
 
@@ -774,17 +777,6 @@ def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_me
     np.testing.assert_array_equal(np.asarray(found, np.float64), values)
     np.testing.assert_array_equal(np.asarray(out, np.float64), rows.astype(np.float64) @ values)
     np.testing.assert_array_equal(np.asarray(grad, np.float64), cotangent.astype(np.float64) @ values.T)
-
-
-def _small_integer_projection(seed: int) -> tuple:
-    """An NVFP4 matrix whose values are its codes, those values in float64 (`packed_values`), rows and
-    their output's cotangent: small integers each, every product and sum of them exact."""
-    rng = np.random.default_rng(seed)
-    codes = jnp.asarray(rng.integers(-2, 3, (512, 128)), jnp.float32)
-    matrix = formats.NvFp4.of(codes, jnp.ones((32, 128), jnp.float8_e4m3fn), jnp.float32(2.0 ** -8))
-    rows = rng.integers(-3, 4, (8, 512)).astype(np.float32)
-    cotangent = rng.integers(-3, 4, (8, 128)).astype(np.float32)
-    return matrix, np.asarray(packed_values(matrix), np.float64), rows, cotangent
 
 
 @pytest.mark.parametrize("split", ["columns", "bank columns", "bank experts"])
