@@ -1557,6 +1557,7 @@ def _compile_phases(
     ordered = _order_keys(source, lambda chain: held_records(chain, _build(chain, read, loading, batch=1,
                                                                              training=True)))
 
+    @compiling
     def staged_at(index: int, consumed: Mapping[str, _Trained], members: Mapping[str, str] | None = None
                   ) -> _Staged:
         """Phase `index`, each corpus it reads continued past what the phases before it trained of it
