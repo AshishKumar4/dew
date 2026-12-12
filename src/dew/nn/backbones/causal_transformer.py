@@ -118,7 +118,7 @@ from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention
 from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_collections, split_stages
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
-from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, scan_groups
+from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
 from .looping import (
     gathered_reads,
     gathered_span,
@@ -663,18 +663,7 @@ class CausalTransformer(LinearProducts):
                                            if field.name not in resolved})
 
     def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
-        """Where this decoder's layer stack is stored in `store`, the variables its banks are drawn
-        from: scanned runs, or one layer per bank.
-
-        `groups` already records which of the two it is. A scanned stack
-        declares its runs and a plain loop declares one-layer runs, and
-        `run_stack` fetches a one-layer run the same way it fetches a longer
-        one. A run ends where the store's rows differ (`StackView.layer_structures`:
-        layers a checkpoint quantizes differently, or adapts in part), so an
-        unbound decoder plans its runs from the store's shapes as a decoder
-        bound to them reads them. `scanned` records whether those fetches are
-        sequenced, which a host layout requires.
-        """
+        """The actual bank runs, split by layer spec, storage shape and adapter targets."""
         return (DecoderBank((), self._planned_view(store), scanned=decoder_stages.scanned()),)
 
     def stored_view(self, store: Variables) -> StackView:
@@ -852,9 +841,8 @@ class CausalTransformer(LinearProducts):
                                for index, key in enumerate(zip(specs, structures, strict=True)))
         self.block = block
         self.layers = [block(index, f'layers_{index}') for index in range(self.num_layers)]
-        self.groups = (tuple((first + start, count) for first, end in self.loop_spans()
-                             for start, count in scan_groups(self.scan_keys[first:end], self.bank_layers))
-                       if decoder_stages.scanned() else tuple((index, 1) for index in range(self.num_layers)))
+        self.groups = (StackView.planned(self.scan_keys, self.loop_spans(), limit=self.bank_layers).groups
+                       if decoder_stages.scanned() else StackView.plain(0, self.num_layers).groups)
         self.mtp = decoder_predictions.depths(self, types, kinds, mixer_spec, gated_mlp, routed, wiring)
         if self.dspark is not None:
             assert routed is not None
@@ -1041,7 +1029,7 @@ class CausalTransformer(LinearProducts):
 
     def scanned_like(self, index: int, key: Hashable) -> Hashable:
         """What layer `index`, of spec and stored structure `key`, runs and draws as under a scan (its entry
-        of `scan_keys`), so like layers run as one scanned run (`groups`, `run_period`). A method interceptor
+        of `scan_keys`), so like layers run as one scanned run (`groups`, `scan_plan`). A method interceptor
         that gives a layer parameters of its own (an adapter's factors and scales, `dew.lora`) keys it apart
         where they differ, so a run of layers adapted alike stacks one factor pair, and a layer adapted
         otherwise runs a run of its own."""
@@ -1634,21 +1622,15 @@ class CausalTransformer(LinearProducts):
         return x if self.attention_residuals is None else x[:, :, -1]
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
-        """Where the run a pipeline over `stages` (or one stage's scan) stacks is stored in `store`, the
-        variables a stage-local state is made from (`decoder_stages.stage_view`): on one stage each run its
-        scan reads, a looped stack's each part's apart (`loop_spans`), a block whose training passes read
-        it gathered by layer marked so (`DecoderBank.gathered`, `Loop.gathered`), which a decode reads
-        stacked; none for a looped stack over a pipeline, which runs it whole, nor on one stage where no
-        scan stacks a run (a stack that does not scan, or whose runs are one layer each)."""
+        """Locate the stage-local rows. A plain call may open a state written by a scan.
+        Read it using the stored grouping, then put every updated row back where it came from."""
         if self.loop is not None and stages > 1:
             return ()
-        # A one-stage state another run stacked, which this stack does not scan, holds the runs this stack
-        # scanning would (its periods among them): read as that stack's, it goes back onto its layers.
         held = 'stages' in dict(dict(store).get('params', {}))
         scans = decoder_stages.scanned() or (stages == 1 and held)
         with generation.chosen(layer_scan="scanned" if scans else "plain"):
             view = self._view_of(store, lambda module: decoder_stages.stage_view(module, stages))
-        if stages == 1 and not (scans and any(count > 1 for _, count in view.groups)):
+        if stages == 1 and not (scans and view.repeats):
             return ()
         frozen = (stages == 1 and not view.holds(dict(store).get('params', {}))
                   and any(isinstance(tree, Mapping) and view.holds(tree)
@@ -1658,35 +1640,28 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def loop_spans(self) -> tuple[tuple[int, int], ...]:
-        """The layer ranges this decoder runs separately (`run_loop`), in order: the whole stack without a
-        loop, or its prelude, its block (each message block apart under `Loop.messages`) and its coda: no
-        scanned run crosses from one into the next (`groups`, `decoder_stages.one_stage_runs`)."""
+        """No scan crosses a loop, a message boundary or an individual residual read."""
         if self.loop is None:
             return ((0, self.num_layers),)
-        spans, following = [], 0
-        reads = residual_reads(self.loop)
-        for first, end in self.loop.schedule(self.num_layers):
-            # A residual-read loop's later evaluations run its block a layer at a time (`looping._evaluated`).
-            block = (self.loop.messages.blocks(first, end) if self.loop.messages is not None
-                     else tuple((layer, layer + 1) for layer in range(first, end)) if reads is not None
-                     else ((first, end),) if end > first else ())
-            spans += [*(((following, first),) if following < first else ()), *block]
-            following = end
-        return (*spans, *(((following, self.num_layers),) if following < self.num_layers else ()))
+        spans = []
+        previous = 0
+        for start, end in self.loop.schedule(self.num_layers):
+            if previous < start:
+                spans.append((previous, start))
+            if self.loop.messages is not None:
+                spans.extend(self.loop.messages.blocks(start, end))
+            elif residual_reads(self.loop) is not None:
+                spans.extend((i, i + 1) for i in range(start, end))
+            elif start < end:
+                spans.append((start, end))
+            previous = end
+        if previous < self.num_layers:
+            spans.append((previous, self.num_layers))
+        return tuple(spans)
 
     def banked_collections(self, span: tuple[int, int] | None = None) -> tuple[str, ...]:
-        """Return the collections whose layer subtrees the store holds as banks.
-
-        A store built per layer holds `layers_0`, and a store built bank by bank
-        holds each multi-layer run under the run's name, such as `layers_0_15`.
-        A run of one layer looks the same either way. A collection that holds a
-        run's bank beside its layers, with different leaves in each (a host
-        layout's frozen leaves), is not banked, because its rows still stack
-        (`StackView.stack`). A bank and a row that hold the same leaf raise
-        `ValueError`, and so do some banks without the others when there are
-        no rows. Where `span` aligns with `groups`, checks only the runs covering
-        that span (a looped pass's view hides the other spans' caches).
-        """
+        """Read aligned banks wholly within the span. A partial bank requires the full layout
+        check. Sparse collections sharing a bank and individual rows are checked for overlap."""
         groups = self.groups
         if span is not None:
             first, end = span
@@ -1697,23 +1672,9 @@ class CausalTransformer(LinearProducts):
 
     def residual_dtype(self, x, *, train: bool, decode: bool, per_layer_input,
                        attention_metadata=None, first: int = 0, kv_store=None) -> jnp.dtype:
-        """Return the dtype the residual stream settles in: `x`'s promoted with layer `first`'s output.
-
-        A scan carries one dtype through, and each pipeline stage takes the
-        dtype the stage before returns. Under a bf16 policy the dense
-        feed-forward returns fp32, so the loops use fp32 from the start. Layer
-        `first` (the span's first layer, whose cache a loop's `PassView` exposes
-        where earlier layers' are hidden) runs abstractly in its own scope (a
-        placeholder 'params' key, which flax draws any other stream from), with
-        the collections the call opened open and no other, so it takes the
-        call's own path: opened beyond them, an attention sowing its QK-Clip
-        maxima decided a kernel for a mask the call never builds (a cache made
-        under a chosen template refused, row 4101). Its routes are no route the
-        call takes (`generation.routes`, alone). It reads a copy of the
-        publications the span enters with (`kv_store`), so a span opening on
-        a layer that reads its provider's reads them. A banked store answers
-        from its bank's first row without fetching it.
-        """
+        """Promote a scan's carry once, based on an abstract call to its first layer. Keep the
+        same mutable collections and use a private copy of incoming KV publications. A bank
+        answers from its shape without fetching a weight."""
         layer = self.layers[first]
         streams = x.streams if isinstance(x, Carried) else x
         assert self.scope is not None, "a bound decoder's stack"
@@ -1731,46 +1692,31 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def layer_shapes(self, layers: Sequence[int] | None = None) -> tuple[dict, ...]:
-        """Return stored layers `layers`' variables as shape/dtype structs, by default each run's first
-        (`groups`): what a decode cache's holders bind a run's layer to (`decoder_cache.trunk_cache`) and a
-        span's first layer runs over abstractly (`residual_dtype`).
-
-        In each collection, skipping captured intermediates (outputs a layer never reads, which may hold
-        non-array returns, row 11882), a layer's own entry joined with its row of each run that holds it,
-        the row's axes dropped: a bank's (a store banked by run, a bank beside its layers' rows, at a
-        collection's top alone), a stage-local store's, a pipeline's or one stage's, or a run as one stage's
-        scan reads it (`stage_sites`: a decode cache opened so, a periodic run's at the layer's position),
-        each found through the view that holds it (`StackView.run_at`); a streamed bank's from its reader.
-        The views are planned once for every layer asked (row 14302), and nothing is read, fetched or
-        sliced."""
+        """Read metadata for the requested layers or each run's first. Combine stored, staged,
+        banked and streamed rows without copying buffers."""
         groups = self.groups
         layers = tuple(start for start, _ in groups) if layers is None else tuple(layers)
         banks = StackView(groups)
-        names = banks.bank_names()
-        streamed = self.variables.get('streaming', {})
-        readers = [streamed.get(names[next(run for run, (start, count) in enumerate(groups)
-                                         if start <= index < start + count)], {}).get('bank')
-                   for index in layers]
+        streamed = self.variables.get("streaming", {})
+        if streamed:
+            by_layer = [streamed.get(name, {}).get("bank") for name, (_, count) in
+                        zip(banks.bank_names(), groups, strict=True) for _ in range(count)]
+            readers = [by_layer[index] for index in layers]
+        else:
+            readers = [None] * len(layers)
         views = () if all(reader is not None for reader in readers) else tuple(
             site.view for site in self.stage_sites(self.variables, stage_count(self.variables)))
-        # The decoder's banks are its runs' names at the top of a collection alone: under `stages` a
-        # pipeline's runs are named within their stage, and only the stage views read them.
-        collections = {collection: (tree, {key: node for key, node in tree.items() if key != 'stages'})
-                       for collection, tree in self.variables.items() if collection != _INTERMEDIATES}
-
-        def row_shapes(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...]):
-            node = functools.reduce(lambda node, key: node[key], keys, tree)
-            return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[len(rows):], leaf.dtype), node)
+        # A pipeline names runs within its stages. A bank instead uses a top-level run name.
+        collections = {name: tree for name, tree in self.variables.items() if name != _INTERMEDIATES}
 
         def shapes(index: int) -> dict:
-            layer, variables = f'layers_{index}', {}
-            for collection, (tree, top) in collections.items():
-                found = (banks.run_at(top, layer), *(view.run_at(tree, layer) for view in views))
-                places = [*([((layer,), ())] if layer in tree else []),
-                          *dict.fromkeys(place for place in found if place is not None)]
-                if places:
-                    variables[collection] = functools.reduce(
-                        merge, [row_shapes(tree, keys, rows) for keys, rows in places])
+            variables = {}
+            for collection, tree in collections.items():
+                places = banks.locations(tree, f'layers_{index}', *views, banked=True)
+                found = [jax.tree.map(lambda leaf, n=len(rows): jax.ShapeDtypeStruct(
+                    leaf.shape[n:], leaf.dtype), subtree) for _, rows, subtree in places]
+                if found:
+                    variables[collection] = functools.reduce(merge, found)
             return variables
 
         return tuple(reader.shapes() if reader is not None else shapes(index)

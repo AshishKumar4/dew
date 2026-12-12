@@ -279,12 +279,9 @@ class PassStack:
                 # The scan's carry, which each pass replaces with the step's entering cache.
                 out[collection] = tree
             elif self._per_pass(collection):
-                passes = [view.inside({collection: tree})[collection] for view in self.views]
-                named = [{name: value for name, value in entries.items() if group_layers(name) is not None}
-                         for entries in passes]
-                out[collection] = named[0] if not self.stacked else {
-                    name: jax.tree.map(lambda *leaves: jnp.stack(leaves),
-                                       *(entries[name] for entries in named)) for name in named[0]}
+                named = [view.layers(tree) for view in self.views]
+                out[collection] = (jax.tree.map(lambda *rows: jnp.stack(rows), *named)
+                                   if self.stacked else named[0])
             else:
                 # Each pass sows afresh; `outside` appends its sows to the step's.
                 out[collection] = {}
@@ -295,16 +292,16 @@ class PassStack:
         for collection, tree in variables.items():
             if self.shared and collection == 'cache':
                 continue
+            kept = out.setdefault(collection, {})
+            separate = [name for name in tree if group_layers(name)] if self._per_pass(collection) else []
             for index, view in enumerate(self.views):
-                entries = dict(tree) if not self.stacked else {
-                    name: jax.tree.map(lambda leaf, index=index: leaf[index], value)
-                    for name, value in tree.items()}
-                if self._per_pass(collection):
-                    out.setdefault(collection, {}).update(
-                        {view.stored(name): value
-                         for name, value in entries.items() if group_layers(name) is not None})
-                    entries = {name: value for name, value in entries.items() if group_layers(name) is None}
-                out[collection] = sows_appended(out.get(collection, {}), entries)
+                entries = (jax.tree.map(lambda leaf, index=index: leaf[index], dict(tree))
+                           if self.stacked else dict(tree))
+                for name in separate:
+                    kept[view.stored(name)] = entries.pop(name)
+                if entries:
+                    kept = sows_appended(kept, entries)
+            out[collection] = kept
         return out
 
 
@@ -318,9 +315,8 @@ class ExitingPass:
     block: PassView
     coda: PassView
 
-    def inside(self, variables: Mapping[str, Mapping]) -> dict:
-        block, coda = self.block.inside(variables), self.coda.inside(variables)
-        return {collection: {**coda[collection], **block[collection]} for collection in block}
+    def layers(self, tree: Mapping) -> dict:
+        return {**self.coda.layers(tree), **self.block.layers(tree)}
 
     def stored(self, name: str) -> str:
         """The name the step's entry `name` is stored by: its block's or its coda's, by its layer."""
