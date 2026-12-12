@@ -178,7 +178,20 @@ def _residuals(shape) -> tuple:
 
 
 def _abstract_residuals(shape) -> tuple:
-    return jax.tree.map(lambda array: jax.ShapeDtypeStruct(array.shape, array.dtype), _residuals(shape))
+    return jax.eval_shape(lambda: _residuals(shape))
+
+
+def _sd(*shape: int, dtype=jnp.bfloat16) -> jax.ShapeDtypeStruct:
+    return jax.ShapeDtypeStruct(shape, dtype)
+
+
+def _bound_backward(q, k, spans, saved=None, *, hooks=None, natural=attention_mosaic.NATURAL,
+                    accurate: bool = False, scale=None):
+    if saved is None:
+        saved = _abstract_residuals(q.shape)
+    op, args = attention_mosaic._backward_call(q, k, k, spans, hooks, q, saved, scale=scale,
+                                               natural=natural, accurate=accurate)
+    return op, op.bind(*args, interpret=False)
 
 
 def _check_forward_each(call: str, dtype, shape,

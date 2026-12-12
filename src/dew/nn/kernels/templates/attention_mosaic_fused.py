@@ -372,35 +372,6 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     return scoped, family.streams(blocks, stages, consumers, swizzles=swizzles, joined=tuple(blocks)), after
 
 
-def dq_and_dkv(walk: _Backward, accumulators: tuple, weights_ref, cotangents_ref,
-               q_rhs, k_rhs, do_rhs, *, looped: bool = False, dq_lhs=None) -> tuple[jax.Array, tuple]:
-    """Issue dQ, dV, and dK for a bf16/fp32 backward query tile: on overlapping shared-memory issuers
-    (wgmma), issue dV and dK inside dQ's product scope and read dQ with their two groups in flight
-    (`Issuer.product_with`) so dQ/dV/dK issue back-to-back with no wait bubble and `add_dq` overlaps dV/dK.
-    dQ's left operand `dq_lhs`, every consumer's score cotangents where a fused program's
-    consumers share its dQ (`DqShare.tile`), else the cotangents dK's reads."""
-    family, tiles = walk.program.family, walk.program.tiles
-    dk_acc, dv_acc = accumulators
-    dq_lhs = cotangents_ref if dq_lhs is None else dq_lhs
-    shape = (tiles.block_q, k_rhs.shape[-1])
-    issue = family.looped_products if looped else family.products
-    if family.products_overlap and not family.operands_in_registers and not walk.interpret:
-        def issue_dkv():
-            issue(dv_acc, weights_ref.transpose((1, 0)), do_rhs)
-            issue(dk_acc, cotangents_ref.transpose((1, 0)), q_rhs)
-
-        _, dq = family.product_with(dq_lhs, k_rhs, shape, issue_dkv)
-    else:
-        dq = (None if family.operands_in_registers
-              else family.product(dq_lhs, k_rhs, shape))
-        dv_acc = issue(dv_acc, weights_ref.transpose((1, 0)), do_rhs)
-        dk_acc = issue(dk_acc, cotangents_ref.transpose((1, 0)), q_rhs)
-        if dq is None:
-            dq = (family.looped_product(dq_lhs, k_rhs, shape) if looped
-                  else family.product(dq_lhs, k_rhs, shape))
-    return dq, (dk_acc, dv_acc)
-
-
 def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShare, coords_of, whole, add_dq,
                 dq_chunk: int, release_names: tuple[str, ...], index, slots, carry, accumulators, *,
                 masked: bool | None = None):
@@ -434,7 +405,7 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
     narrowed, part = _tile_scores(walk, (q_slot, do_slot), resident, rows_of(slots, q_first), coords,
                                   whole(index), shape, masked=masked)
     share.claim()
-    # Stage P and dS under one proxy fence so narrowed and part free before products (`dq_and_dkv`).
+    # Stage P and dS under one proxy fence so narrowed and part free before their products.
     with family.staged_together():
         family.staged(narrowed, staged.at[0])
         family.staged(part, cotangents)
@@ -446,28 +417,49 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
 
 def staged_products(walk: _Backward, accumulators: tuple, staged: tuple, operands: tuple, dq: tuple, add_dq,
                     q_first, slots, release_names: tuple[str, ...], *, looped: bool,
-                    whole: pl.Slice | None = None) -> tuple:
-    """Issue dV, dK, and dQ from staged weights/cotangents, stripping dQ or overlapping via `dq_and_dkv`."""
+                    whole: pl.Slice | None = None, overlap_douts: bool = False) -> tuple:
+    """Issue a fused tile's three products and add dQ as soon as its columns are ready."""
     family = walk.program.family
-    weights, cotangents = staged
+    weights, cotangents = (ref.transpose((1, 0)) for ref in staged)
     q_slot, do_slot = (operand if whole is None else operand.at[:, whole] for operand in operands)
-    dq_lhs, keys, columns, dq_chunk = dq
-    dk_acc, dv_acc = accumulators
-    if dq_chunk < columns or release_names:
-        dv_acc = family.looped_products(dv_acc, weights.transpose((1, 0)), do_slot)
-        dk_acc = family.looped_products(dk_acc, cotangents.transpose((1, 0)), q_slot)
-        for name in release_names:
-            slots.release(name)
-        add_dq_strips(
-            keys, columns, dq_chunk,
-            lambda rhs, cols: family.looped_product(dq_lhs, rhs, (walk.program.tiles.block_q, cols)),
-            add_dq, q_first, whole=whole)
-        return dk_acc, dv_acc
-    dq_tile, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), weights, cotangents, q_slot,
-                                       keys if whole is None else keys.at[:, whole], do_slot, looped=looped,
-                                       dq_lhs=dq_lhs)
-    add_dq(q_first, dq_tile)
-    return accumulators
+    dq_lhs, keys, columns, chunk = dq
+    dk, dv = accumulators
+    strips = chunk < columns or bool(release_names)
+    issue = family.looped_products if looped or strips else family.products
+    if not strips and family.products_overlap and not family.operands_in_registers and not walk.interpret:
+        # A one-slot dO ring must release its slot once dV finishes. Start dV before dQ
+        # so waiting for all but the newest group releases dO while dQ still runs.
+        if overlap_douts:
+            issue(dv, weights, do_slot)
+
+        def issue_dkv():
+            if overlap_douts:
+                family.settled(1)
+                slots.release("douts")
+            else:
+                issue(dv, weights, do_slot)
+            issue(dk, cotangents, q_slot)
+
+        rhs = keys if whole is None else keys.at[:, whole]
+        _, tile = family.product_with(dq_lhs, rhs, (walk.program.tiles.block_q, columns), issue_dkv)
+        add_dq(q_first, tile)
+        return accumulators
+
+    # On tcgen05, dK and dV stay in tensor memory. Issue them before the fresh dQ
+    # product so its commit and wait cover all three before dQ leaves tensor memory.
+    dv = issue(dv, weights, do_slot)
+    if overlap_douts and not strips:
+        slots.release("douts")
+    dk = issue(dk, cotangents, q_slot)
+    for name in release_names:
+        slots.release(name)
+    # Once dK and dV release their slots, a shared-keys strip can load all its
+    # fragments together without also holding the two other products' operands.
+    product = family.looped_product if looped or (chunk == columns and strips) else family.product
+    add_dq_strips(keys, columns, chunk, lambda rhs, cols: product(
+        dq_lhs, rhs, (walk.program.tiles.block_q, cols)), add_dq, q_first, whole=whole)
+    return dk, dv
+
 
 def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, release_names: tuple[str, ...],
                   slots, carry, accumulators, q_first, operands: tuple[jax.Array, jax.Array]):
@@ -639,12 +631,12 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after))
-    launch, dq_shape = _fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
+    launch, dq_shape = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
                                      grid_names=grid_names, grouped=grouped, typed=plan.typed,
                                      shared=plan.shared)
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
     operands = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
-    dq, dk, dv = _fused_called(launch, operands, (shapes, groups), copies=consumers if walk.interpret else 1,
+    dq, dk, dv = fused_called(launch, operands, (shapes, groups), copies=consumers if walk.interpret else 1,
                                grouped=grouped, dq_shape=dq_shape)
     return (head_unlayout(family, dq, heads), head_unlayout(family, dk, kv_heads),
             head_unlayout(family, dv, kv_heads))
@@ -666,10 +658,10 @@ class _Held(NamedTuple):
         return mosaic.Exchange(*self.exchanged) if self.exchanged else None
 
 
-def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
-                  grid: tuple[int, int, int], grid_names: tuple[str, str, str],
-                  grouped: bool, typed: bool, shared: bool) -> tuple[Callable, tuple]:
-    """Build `_fused_launch`'s kernel and return `(launch, dq_shape)`."""
+def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
+                 grid: tuple[int, int, int], grid_names: tuple[str, str, str],
+                 grouped: bool, typed: bool, shared: bool, tmem: int = 0) -> tuple[Callable, tuple]:
+    """Build the fused or shared-keys kernel and its dQ shape."""
     query, key, value = operands
     batch, queries, heads, width = query.shape
     program, consumers = walk.program, walk.consumers
@@ -683,16 +675,18 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
         return outputs.output(dtype, *((b, h, s) if head_first(family, dtype, width) else (b, s, h)), width)
 
     out_type = () if grouped else (grad_out(key), grad_out(value))
-    dq_shape = (*head_slice(family, batch, heads, queries, jnp.float32), width)
+    coop = program.tiles.shared_keys
+    dq_shape = query.shape if coop else (*head_slice(family, batch, heads, queries, jnp.float32), width)
+    tile_walk = TileWalk((queries, keys_padded), (block_q, block_k), keyed=True,
+                         holders=1 if coop else consumers, sharing=consumers if coop else 1,
+                         common=not coop and (family.walks_streamed or shared))
     launch = family.kernel(
-        entry, out_type=out_type, grid=grid,
+        entry, out_type=out_type, grid=grid, tmem=tmem,
         grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
-        approx_math=walk.approx_math, name="attention_dkv_fused", reducing_warpgroups=reduced,
-        reduces=fused_reduces(family, reduced), registers=resources.Counted(walk.registers(dq=False)),
-        # (`modelled`): dQ's, dK's, dV's and dP's.
-        cost=stated(walk.spec, batch, heads,
-                    tile_walk=TileWalk((queries, keys_padded), (block_q, block_k), consumers, keyed=True,
-                                       common=family.walks_streamed or shared),
+        approx_math=walk.approx_math, name="attention_dkv_shared" if coop else "attention_dkv_fused",
+        reducing_warpgroups=reduced, registers=resources.Counted(walk.registers(dq=False)),
+        reduces=(coop and not family.operands_in_registers) or fused_reduces(family, reduced),
+        cost=stated(walk.spec, batch, heads, tile_walk=tile_walk,
                     alike=alike_places(family, consumers, asymmetric=shared or grouped)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,
                              2 * width + 2 * value.shape[-1]))
@@ -782,15 +776,16 @@ def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q
                                                  columns=columns))
 
 
-def _fused_called(launch: Callable, operands: tuple, grads: tuple, *, copies: int, grouped: bool,
-                  dq_shape: tuple[int, int, int, int]) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Invoke fused `launch` with zeroed `dq` (and stacked `dkv` when GQA-grouped to avoid XLA aliasing)."""
-    dq = jax.new_ref(launches.filled((copies, *dq_shape), jnp.float32, *operands[:4]))
-    if not grouped:
+def fused_called(launch: Callable, operands: tuple, grads: tuple, *, copies: int | None, grouped: bool,
+                 dq_shape: tuple) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Allocate each launch's own zeros. Consumers writing disjoint dQ columns need no copy axis."""
+    shape = dq_shape if copies is None else (copies, *dq_shape)
+    dq = jax.new_ref(launches.filled(shape, jnp.float32, *operands[:4]))
+    if grouped:
+        shapes, groups = grads
+        dkv = stacked.zeros(shapes, groups, *operands[:4])
+        launch(*operands, dq, *dkv)
+        dk, dv = stacked.read(dkv, groups)
+    else:
         dk, dv = launch(*operands, dq)
-        return stacked.added(dq), dk, dv
-    shapes, groups = grads
-    dkv = stacked.zeros(shapes, groups, *operands[:4])
-    launch(*operands, dq, *dkv)
-    dk, dv = stacked.read(dkv, groups)
-    return stacked.added(dq), dk, dv
+    return jax.freeze(dq) if copies is None else stacked.added(dq), dk, dv

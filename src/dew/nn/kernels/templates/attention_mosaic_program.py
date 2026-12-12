@@ -21,6 +21,7 @@ from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 
 from dew import _cache
+from dew.nn import programs
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
@@ -41,6 +42,8 @@ from dew.nn.kernels.templates import (
     swizzling,
 )
 from dew.nn.kernels.templates.attention import (
+    DKV_GRADS,
+    DQ_GRADS,
     TILED,
     WIDEST_POWER,
     Draw,
@@ -756,22 +759,15 @@ def _live_inputs(jaxpr: jax_core.Jaxpr, live_outputs: list[bool]) -> list[bool]:
     return [var in live for var in jaxpr.invars]
 
 
-def varying_slopes(hooks: Hooks | None, graded: tuple[Kind, ...]) -> int:
-    """The tiles a backward launch's score-hook pullback forms that vary with its inputs
-    (`attention_gradient.scored`): its output and its slope along each input it differentiates (the logits
-    and each floating parameter in `graded`, `DQ_GRADS` or `DKV_GRADS`), excluding constant slopes (a hook
-    linear in an input has constant slope 1 and holds no register tile); traced, never run, on a tile, with
-    inputs reaching a `jax.custom_vjp` counted as varying. None without a hook."""
-    if hooks is None or not callable(hooks.score.fn):
-        return 0
-    params = param_types(hooks.score.sides)
-    return _varying_slopes(hooks.score.fn, params, graded)
+def varying_slopes(hooks: Hooks) -> tuple[int, int]:
+    """Number of varying score and slope tiles held by the query and key gradient walks."""
+    if not callable(hooks.score.fn):
+        return 0, 0
+    return _varying_slopes(hooks.score.fn, param_types(hooks.score.sides))
 
 
 @functools.lru_cache(maxsize=256)
-def _varying_slopes(score_mod, params: tuple, graded: tuple[Kind, ...]) -> int:
-    """`varying_slopes` of `score_mod` under parameters of `params`' kinds and dtypes in a launch forming
-    the gradients of the kinds `graded`."""
+def _varying_slopes(score_mod, params: tuple) -> tuple[int, int]:
     tile = (TILE_SIDES[0], TILE_SIDES[0])
     positions, logits = jax.ShapeDtypeStruct(tile, jnp.int32), jax.ShapeDtypeStruct(tile, jnp.float32)
     values = [_entries(kind, dtype, tile) for kind, dtype in params]
@@ -785,14 +781,20 @@ def _varying_slopes(score_mod, params: tuple, graded: tuple[Kind, ...]) -> int:
             return score_mod(taken[0], q_pos, k_pos, *taken[1:])
         return jax.jvp(along, (inputs[place],), (jnp.ones_like(inputs[place]),))[1]
 
-    count = int(_varies(score_mod, logits, positions, positions, *values))
-    traced = jax.make_jaxpr(score_mod)(logits, positions, positions, *values).jaxpr
-    formed = [index for index in floating_params(values) if params[index][0] in graded]
-    for place in (0, *(1 + index for index in formed)):
-        # A `jax.custom_vjp` the input reaches takes no forward derivative: that slope is counted untraced.
-        reached = _tangent_reach(traced, {traced.invars[0 if place == 0 else place + 2]})[0]
-        count += reached or _varies(functools.partial(slope, place), logits, positions, positions, *values)
-    return count
+    inputs = logits, positions, positions, *values
+    traced = jax.make_jaxpr(score_mod)(*inputs).jaxpr
+
+    def varies(place: int) -> bool:
+        # A custom VJP has no forward derivative. Budget the slope if an input reaches it.
+        if _tangent_reach(traced, {traced.invars[0 if place == 0 else place + 2]})[0]:
+            return True
+        tangent = jax.make_jaxpr(functools.partial(slope, place))(*inputs).jaxpr
+        return any(programs.reached(tangent, len(tangent.invars)))
+
+    common = int(any(programs.reached(traced, len(traced.invars)))) + varies(0)
+    kinds = [params[i][0] for i in floating_params(values)
+             if params[i][0] in (*DQ_GRADS, *DKV_GRADS) and varies(i + 1)]
+    return common + sum(k in DQ_GRADS for k in kinds), common + sum(k in DKV_GRADS for k in kinds)
 
 
 def _tangent_reach(jaxpr: jax_core.Jaxpr, starts: set) -> tuple[bool, set]:
@@ -824,16 +826,6 @@ def _tangent_reach(jaxpr: jax_core.Jaxpr, starts: set) -> tuple[bool, set]:
             return True, set()
         reached.update(equation.outvars)
     return False, {var for var in jaxpr.outvars if not isinstance(var, jax_core.Literal) and var in reached}
-
-
-def _varies(function: Callable, *arguments: jax.ShapeDtypeStruct) -> bool:
-    """Whether `function`'s output, traced at `arguments`, depends on any of them."""
-    jaxpr = jax.make_jaxpr(function)(*arguments).jaxpr
-    varying = set(jaxpr.invars)
-    for eqn in jaxpr.eqns:
-        if any(not isinstance(var, jax_core.Literal) and var in varying for var in eqn.invars):
-            varying.update(eqn.outvars)
-    return any(not isinstance(var, jax_core.Literal) and var in varying for var in jaxpr.outvars)
 
 
 def transposable(hooks: Hooks) -> bool:

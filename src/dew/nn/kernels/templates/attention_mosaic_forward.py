@@ -1300,8 +1300,13 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         def walked(streams, lo, hi, counted):
             if not training:
                 run = whole_run if (segmented and not program.ahead and certified is None) else None
-                return inference(_consumer_walk(program, family, streams, walking, (lo, hi), counted, run,
-                                                interpret=interpret))
+                consume = _consumer_walk(program, family, streams, walking, (lo, hi), counted, run,
+                                         interpret=interpret)
+                if deferring and spans is not None:
+                    # An empty walk owns no last value slot to drain. The surrounding
+                    # walk_own still returns the slots that only the other consumer reads.
+                    return jax.lax.cond(lo < hi, lambda: inference(consume), lambda: (start, None))
+                return inference(consume)
             assert anchors is not None
             known = algebra.Argmax(family.rows_of(anchors[0].at[state_rows]),
                                    family.rows_of(anchors[1].at[state_rows]))

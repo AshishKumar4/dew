@@ -152,7 +152,7 @@ def _sliced_step(query, key, value, lengths, *, slices: int):
                 rows, key, value, row_spans, template.Hooks(), scale=None, natural=False,
                 residuals=Kept.OUTPUT, interpret=True, out_dtype=jnp.float32, masked=True, splits=slices,
                 subtracted=True)
-            spec = attention_decode._spec(rows, row_spans, template.Hooks(), scale=None)
+            spec = attention_decode.merge_spec(rows, row_spans, None, scale=None)
             if slices == 1:
                 merged_rows = walked[0]
             else:

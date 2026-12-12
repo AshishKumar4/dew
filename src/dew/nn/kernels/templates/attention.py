@@ -1728,8 +1728,9 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
         starts = state.m.astype(jnp.float32), total0, jnp.sum(mean0 * cotangent, axis=-1)
     padded_dout = jnp.pad(dout, ((0, 0), (0, call.query.shape[1] - queries), (0, 0),
                                  (0, call.value.shape[-1] - value_width)))
-    operands = (call.query, call.key, call.value, padded_dout)
-    rows = (call.start, call.end, call.query_ids, call.key_ids, call.score_params)
+    # Keep span operands before the optional saved tensors so tuning always fills the same intervals.
+    operands = (call.query, call.key, call.value, padded_dout, call.start, call.end, call.query_ids,
+                call.key_ids, call.score_params, *(call.rows(start) for start in starts))
     kinds = kinds_of(hooks.score.sides)
     dtypes = tuple(kept_dtype(param.value.dtype) for param in hooks.score.sides)
     offset_rows = None if offset is None else call.rows(offset.astype(jnp.float32))
@@ -1737,8 +1738,8 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
         assert output_shift is not None
         maximum = call.rows(residuals.peak.astype(jnp.float32))
         forward_total = call.rows(residuals.total.astype(jnp.float32))
-        arrays = (*operands, *(call.rows(start) for start in starts), maximum, None, None, output_shift,
-                  residuals.out, None, None, forward_total, offset_rows, *rows)
+        arrays = (*operands, maximum, None, None, output_shift, residuals.out, None, None, forward_total,
+                  offset_rows)
     else:
         maxima, totals, anchors, split = residuals
         key_index = call.rows(anchors.astype(jnp.int32))
@@ -1753,8 +1754,8 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
                                            axis=1)
         anchor_value = jnp.where(places >= 0, anchor_value, 0)
         maximum = call.rows(maxima.astype(jnp.float32))
-        arrays = (*operands, *(call.rows(start) for start in starts), maximum, key_index, anchor_value,
-                  shift, others, own, others_total, call.rows(totals.astype(jnp.float32)), offset_rows, *rows)
+        arrays = (*operands, maximum, key_index, anchor_value, shift, others, own, others_total,
+                  call.rows(totals.astype(jnp.float32)), offset_rows)
     params = {"score_mod": hooks.score.fn, "score_kinds": kinds, "score_dtypes": dtypes, "scale": scale,
               "prescale": power}
     return arrays, params, (starts, cotangent)

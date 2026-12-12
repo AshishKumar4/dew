@@ -40,6 +40,11 @@ def step_keys(dtype, width: int) -> int:
     return max(BLOCK, KEY_STEP_BYTES // (width * jnp.dtype(dtype).itemsize))
 
 
+def step_pages(pool: jax.Array) -> int:
+    """Number of pages read together from the key and value pools."""
+    return max(1, step_keys(pool.dtype, pool.shape[-1]) // pool.shape[2])
+
+
 @dataclasses.dataclass(frozen=True)
 class Split:
     """Decode launch split count across a row's key steps."""
@@ -108,10 +113,6 @@ def _spans(lengths: jax.Array, starts: jax.Array | None) -> jax.Array:
     return jnp.stack([starts, lengths], axis=1)
 
 
-def _empty(query: jax.Array, value: jax.Array) -> jax.Array:
-    return jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype)
-
-
 def _row_sinks(sinks: jax.Array, kv_heads: int) -> jax.Array:
     rows = sinks.astype(jnp.float32).reshape(kv_heads, -1)
     return jnp.pad(rows, ((0, 0), (0, QUERIES - rows.shape[1])), constant_values=-jnp.inf)
@@ -131,11 +132,11 @@ def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array,
                  sinks: jax.Array | None = None, interpret: bool = False) -> jax.Array:
     """Single-query paged decode attention `[rows, heads, D]` over `[kv_heads, pages, page_size, D]` pools."""
     if table.shape[1] == 0:
-        return _empty(query, value_pages)
+        return jnp.zeros((*query.shape[:-1], value_pages.shape[-1]), query.dtype)
     rows, heads, width = query.shape
-    kv_heads, _, page_size, _ = key_pages.shape
+    kv_heads = key_pages.shape[0]
     # The table padded to whole steps of pages (`step_keys`), each read where its padding names page 0.
-    group, pages = heads // kv_heads, max(step_keys(value_pages.dtype, width) // page_size, 1)
+    group, pages = heads // kv_heads, step_pages(value_pages)
     grouped = jnp.pad(query.reshape(rows, kv_heads, group, width),
                       ((0, 0), (0, 0), (0, QUERIES - group), (0, 0)))
     table = jnp.pad(table, ((0, 0), (0, -table.shape[1] % pages)))

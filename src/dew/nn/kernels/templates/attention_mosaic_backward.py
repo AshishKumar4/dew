@@ -105,9 +105,9 @@ def _backward_delta(query, dout, peak0, total0, maximum, key_index, anchor_value
     return anchor, delta, chosen, state_total
 
 
-def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maximum, key_index, anchor_value,
-                     shift, others, own, others_total, forward_total, offset, start, end, query_ids,
-                     key_ids, score_params, *, score_mod, score_kinds, score_dtypes, scale: float,
+def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, score_params, peak0, total0,
+                     initial_term, maximum, key_index, anchor_value, shift, others, own, others_total,
+                     forward_total, offset, *, score_mod, score_kinds, score_dtypes, scale: float,
                      prescale: float, spec: algebra.Forward, accurate: bool, tiles: BackwardTiles,
                      family: mosaic.Family, interpret: bool, drop: Dropout | None = None,
                      rounded: bool = True, registered: BackwardRegisters | None = None,

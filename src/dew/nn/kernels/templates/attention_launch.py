@@ -58,7 +58,6 @@ class AttentionLaunch(tuning.KernelOp):
     """Shared `tuning.KernelOp` base keying hooks via `hook_program` and filling full spans in `operands`."""
 
     DIFFERENTIATED: ClassVar[bool] = False
-    SPANS: ClassVar[int] = 3
     score_kinds: tuple[Kind, ...] = ()
     score_dtypes: tuple[str, ...] = ()
     output_kinds: tuple[Kind, ...] = ()
@@ -80,7 +79,7 @@ class AttentionLaunch(tuning.KernelOp):
                             differentiated=self.DIFFERENTIATED)
 
     def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
-        return spanned(specs, super().operands(specs, seed), self.SPANS)
+        return spanned(specs, super().operands(specs, seed), 4 if self.DIFFERENTIATED else 3)
 
 
 def spanned(specs: list[jax.ShapeDtypeStruct], arrays: list[jax.Array], first: int) -> list[jax.Array]:

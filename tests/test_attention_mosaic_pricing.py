@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from kernel_compile import lowered_for
-from test_attention_mosaic import WGMMA, _pinned, _residuals
+from test_attention_mosaic import WGMMA, _abstract_residuals, _bound_backward, _pinned, _sd
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
@@ -18,20 +18,9 @@ from dew.nn.kernels.templates import attention as template, attention_mosaic
 pytestmark = pytest.mark.kernel
 
 
-def _sd(*shape: int, dtype=jnp.bfloat16) -> jax.ShapeDtypeStruct:
-    return jax.ShapeDtypeStruct(shape, dtype)
-
-
 def _bound_forward(q, k, spans, *, kept=template.Kept.NONE, natural=attention_mosaic.NATURAL, **kw):
     op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=natural, **kw)
     return op, op.bind(*args, residuals=kept, interpret=False)
-
-
-def _bound_backward(q, k, spans, saved=None, *, natural=attention_mosaic.NATURAL, accurate: bool = False):
-    saved = jax.eval_shape(lambda: _residuals(q.shape)) if saved is None else saved
-    op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=saved, scale=None,
-                                               natural=natural, accurate=accurate)
-    return op, op.bind(*args, interpret=False)
 
 
 @INTERPRETS
@@ -490,7 +479,7 @@ def test_tpu_attention_derives_large_tiles_and_gqa_backward():
         kh_h = template.Hooks(score=Hook(lambda s, _q, _k, b: s + b,
                                          (Side(_sd(1, 4, 256, dtype=jnp.float32), template.Kind.KEY),)))
         kh_op, kh_args = attention_mosaic._backward_call(
-            wq, wk, wk, sp256, kh_h, wq, jax.eval_shape(lambda: _residuals(wq.shape)),
+            wq, wk, wk, sp256, kh_h, wq, _abstract_residuals(wq.shape),
             scale=None, natural=False, accurate=False)
         kh_bwd = kh_op.derived(kh_op.bind(*kh_args, interpret=False), v5e)
         assert kh_bwd is not None

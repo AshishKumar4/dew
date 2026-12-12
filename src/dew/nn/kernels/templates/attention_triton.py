@@ -338,12 +338,12 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         if self.form == "spans":
             # Only spans read their bounds, which the block map gives each query block.
             blocks = block_map(KeySpans(start, end, query_ids, key_ids, keys), block_q, block_k)
-            bounds = jnp.stack([blocks.lo, blocks.hi, blocks.full_lo, blocks.full_hi],
-                               axis=-1).astype(jnp.int32)
-            bounded = per_query if start.ndim == 2 else _run_spec(per_query, start.shape[2])
-            in_specs += [pl.BlockSpec((None, None, 4), lambda i, b, h: (b, i, 0)), bounded, bounded]
-            arrays += [bounds, start, end]
-        if ids:
+            bounds = jnp.stack([blocks.lo, blocks.hi], axis=-1).astype(jnp.int32)
+            runs = start.shape[2] if start.ndim == 3 else None
+            in_specs += [pl.BlockSpec((None, None, 2), lambda i, b, h: (b, i, 0)),
+                         *_spans_specs(per_query, whole_keys, ids, runs)]
+            arrays += [bounds, start, end, *([query_ids, key_ids] if ids else [])]
+        elif ids:
             in_specs += [per_query, whole_keys]
             arrays += [query_ids, key_ids]
         in_specs += [_tensor_spec(block_q, width), _tensor_spec(keys, width, fixed=True, group=group),
@@ -527,23 +527,22 @@ def _derived[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundAr
     programs on fp32 FMA launches, falling back from 4 to 8 warps)."""
     fp32 = _Staged.of(target, ba.arguments["query"].dtype, held).fp32
     for warps in (WARPS, 2 * WARPS):
-        legal = [config for rows in (extent for extent in EXTENTS if held % extent == 0)
-                 for config in (tiles(rows, walk, warps) for walk in EXTENTS if walked % walk == 0)
-                 if launch.takes(ba, config, target)]
-        if legal:
-            return (next((c for c in legal if _resident(launch, ba, c, target) >= 2), legal[0])
-                    if fp32 else legal[0])
+        legal = (config for rows in EXTENTS if held % rows == 0
+                 for walk in EXTENTS if walked % walk == 0
+                 if launch.takes(ba, config := tiles(rows, walk, warps), target))
+        if (first := next(legal, None)) is not None:
+            if not fp32 or _resident(launch, ba, first, target) >= 2:
+                return first
+            return next((c for c in legal if _resident(launch, ba, c, target) >= 2), first)
     return None
 
 
 def _resident[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundArguments, config: T,
                                         target: targets.GpuTarget) -> int:
     """Resident programs per SM at `config` under register and shared-memory budgets."""
-    held = target.multiprocessor
-    step = held.register_step
     warps = config.warps if isinstance(config, Tiles) else max(config.dq_warps, config.dkv_warps)
-    allocated = axes.whole(launch.registers(ba, config) or step, step) * warps * held.warp_threads
-    most = min(held.registers // allocated, held.resident_blocks)
+    threads = warps * target.multiprocessor.warp_threads
+    most = resources.thread_programs(target, threads, launch.registers(ba, config) or 0)
     return resources.shared_programs(most, launch.staged_bytes(ba, config, target),
                                      targets.shared_budget(target))
 
@@ -808,9 +807,6 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
 
     HOOKS = ("score_mod",)
     DIFFERENTIATED = True
-    SPANS = 15
-    """Its arrays' spans after the queries, keys, values, the output's cotangent and the forward's eleven
-    residual and state arrays (`_fwd`)."""
     name = "triton"
     config_cls = BackwardTiles
     score_mod: Callable | None = None
@@ -822,9 +818,9 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
     accurate: bool = ACCURATE
     prescale: float = 1.0
 
-    def _fwd(self, query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value,
-             shift, others, own, others_total, forward_total, offset, start, end, query_ids, key_ids,
-             score_params, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
+    def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, peak, total,
+             initial_term, maximum, key_index, anchor_value, shift, others, own, others_total, forward_total,
+             offset, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
         shared = {"score_mod": self.score_mod, "score_kinds": self.score_kinds, "scale": self.scale,
                   "prescale": self.prescale, "grad_scale": self.scale * self.prescale, "how": self.how,
                   "block_q": config.block_q,

@@ -85,11 +85,18 @@ def test_a_packed_forwards_tile_walking_no_key_is_zero_interpreted():
     ids = jnp.concatenate([jnp.repeat(jnp.arange(1, 3, dtype=jnp.int32), 96),
                            jnp.zeros(padded, jnp.int32)])[None]
     spans = template.spans(tokens, tokens, ROWS, causal=True, segment_ids=ids)
-    tiles = attention_mosaic.Tiles(64, 64, 3, 2, family=WGMMA)
-    with _device(interpret=True), _pinned(tiles):
-        out = np.asarray(attention_mosaic.forward(
-            *drawing(tokens, 128)(0), spans, interpret=True), np.float32)
-    assert np.isfinite(out).all() and not out[:, tokens - padded:].any()
+    tiles = attention_mosaic.Tiles(64, 64, 3, 2, family=WGMMA, ahead=True)
+    draw = drawing(tokens, 128)
+
+    def packed(q, k, v):
+        with _device(interpret=True), _pinned(tiles):
+            return attention_mosaic.forward(q, k, v, spans, interpret=True)
+
+    def held(out, _inputs):
+        assert np.isfinite(out).all() and not np.asarray(out)[..., tokens - padded:, :, :].any()
+
+    assert_as_exact(jax.jit(packed), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
+                    draw, "packed deferred PV", seeds=SEEDS, held=held)
 
 
 @COMPILES_ON_CPU

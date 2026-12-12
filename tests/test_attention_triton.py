@@ -39,10 +39,6 @@ from dew.parity import FEWEST_SEEDS
 ON_GPU = not interprets()
 SEEDS = 8
 ALL_HOOKS_SEEDS = 32
-IRREGULAR = {
-    "full-irregular": {"shape": (257, 385)},
-    "causal-irregular": {"causal": True, "shape": (257, 385)},
-}
 PINNED = (
     attention_triton.Tiles(32, 32, 4, 2),
     attention_triton.Tiles(64, 32, 4, 2),
@@ -52,13 +48,7 @@ HOOKS = {
     "none": (), "softcap": ("softcap",), "sinks": ("sinks",), "alibi": ("alibi",), "gate": ("gate",),
     "all": ("alibi", "gate", "sinks", "softcap"),
 }
-FORMS = (
-    "full", "causal", "causal-window", "two-sided-window", "causal-chunk", "documents",
-    "causal-documents-window", "cross-causal", "cross-causal-lengths-starts", "lengths-starts",
-)
-BACKWARD_FORMS = ("full", "causal-window", "documents", "cross-causal-lengths-starts", "two-sided-window")
 TEMPLATE_FORMS = {"default": {}, "accurate": {"natural": True, "accurate": True}}
-DTYPE_IDS = [jnp.dtype(dtype).name for dtype in attention_triton.DTYPES]
 SCORE_HOOKS = {
     "none": (), "softcap": ("softcap",), "sinks": ("sinks",), "alibi": ("alibi",),
     "temperature": ("temperature",), "key-bias": ("key",), "tile-bias": ("tile",),
@@ -240,57 +230,33 @@ def gradient_terms(spans: template.KeySpans | Callable[[], template.KeySpans],
     return terms
 
 
-def check_each(case: dict, names: tuple[str, ...], dtype, configs, *, residuals: bool = False,
-               width: int = 32, value_width: int = 32, natural: bool | tuple[bool, ...] = template.NATURAL,
-               mainloop: str | tuple[str, ...] = "triton"):
+def _check_residuals(case, names, dtype, config, naturals=(template.NATURAL,)):
     queries, keys = geometry(case)
-    gate = gate_of(queries, value_width) if "gate" in names else None
-    naturals = natural if isinstance(natural, tuple) else (natural,)
-    mainloops = mainloop if isinstance(mainloop, tuple) else (mainloop,)
-    arms = [(config, nat, ml) for config in configs for nat in naturals for ml in mainloops]
-    multi = len(naturals) > 1 or len(mainloops) > 1
-    arm_keys = [f"{config}-natural={nat}-{ml}" if multi else str(config) for config, nat, ml in arms]
-    power, scale = template.prescale(dtype, width, width ** -0.5)
-
-    def at(config, nat: bool, ml: str, query, key, value, spans, hooks, spec):
-        if ml == "portable":
-            tiles = attention_portable.Tiles(config.block_q, config.block_k, attention_triton.BLOCK)
-            out = attention_portable.xla_mainloop(
-                tiles, query, key, value, spans, hooks, residuals=residuals, natural=nat)
-        else:
-            with tuning.pinned({attention_triton.TritonForward: config}):
-                out = attention_triton.forward(
-                    query, key, value, spans, hooks, residuals=residuals, natural=nat, interpret=not ON_GPU)
-        if not residuals:
-            return out
-        return out[0], spec.naturalized(out[1]) if spec.raw else out[1], out[2]
+    gate = gate_of(queries, 32) if "gate" in names else None
+    power, scale = template.prescale(dtype, 32, 32 ** -0.5)
 
     def setup():
-        return (template.spans(queries, keys, ROWS, **arguments(case)),
-                hooks_for(names, queries, value_width, gate))
+        return template.spans(queries, keys, ROWS, **arguments(case)), hooks_for(names, queries, 32, gate)
 
-    def ours(query, key, value):
+    def ours(q, k, v):
         spans, hooks = setup()
-        specs = {nat: algebra.Forward(spans.form, keys, ids=spans.query_ids is not None, scale=scale,
-                                      score_mod=hooks.score.fn, natural=nat,
-                                      initial=hooks.initial is not None, prescale=power)
-                 for nat in naturals}
-        return {key_name: at(config, nat, ml, query, key, value, spans, hooks, specs[nat])
-                for key_name, (config, nat, ml) in zip(arm_keys, arms, strict=True)}
+        found = {}
+        with tuning.pinned({attention_triton.TritonForward: config}):
+            for natural in naturals:
+                out, peak, total, *_ = attention_triton.forward(
+                    q, k, v, spans, hooks, residuals=True, natural=natural, interpret=not ON_GPU)
+                spec = algebra.Forward(spans.form, keys, ids=spans.query_ids is not None, scale=scale,
+                                       score_mod=hooks.score.fn, natural=natural,
+                                       initial=hooks.initial is not None, prescale=power)
+                found[natural] = (out, spec.naturalized(peak) if spec.raw else peak, total)
+        return found
 
-    def xla(query, key, value):
-        spans, hooks = setup()
-        return dict.fromkeys(arm_keys, template.reference(query, key, value, spans, hooks,
-                                                          residuals=residuals))
+    def reference(q, k, v):
+        return dict.fromkeys(naturals, template.reference(q, k, v, *setup(), residuals=True))
 
-    assert_as_exact(
-        jax.jit(ours), jax.jit(xla), drawing(queries, keys, dtype, width, value_width),
-        f"{mainloop} forward {case} {sorted(names)} {jnp.dtype(dtype).name} {list(configs)}",
-        seeds=ALL_HOOKS_SEEDS if names == HOOKS["all"] else SEEDS)
-
-
-def check(case: dict, names: tuple[str, ...], dtype, config: attention_triton.Tiles, **options):
-    check_each(case, names, dtype, (config,), **options)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), drawing(queries, keys, dtype),
+                    f"Triton forward {case} {names} {dtype} {config}",
+                    seeds=ALL_HOOKS_SEEDS if names == HOOKS["all"] else SEEDS)
 
 
 def check_backward_each(case: dict, names: tuple, dtype, configs, *, width: int = 32, value_width: int = 32,
@@ -388,24 +354,16 @@ def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **o
     check_backward_each(case, names, dtype, ((config, dkv_config),), **options)
 
 
-_CALL_MECHANISMS = (
-    ("full", PINNED[:1], (PINNED[0],), TEMPLATE_FORMS, None),
-    ("causal", PINNED, ((PINNED[0], None),), TEMPLATE_FORMS, None),
-    ("causal-window", PINNED[:1], ((PINNED[0], attention_triton.Tiles(32, 32, 8, 3)),), TEMPLATE_FORMS, None),
-    ("two-sided-window", PINNED[:1], ((PINNED[0], None),), TEMPLATE_FORMS, None),
-    ("documents", PINNED[:1], ((PINNED[0], None),), TEMPLATE_FORMS, None),
-    ("cross-causal-lengths-starts", PINNED[:1], ((PINNED[0], None),), TEMPLATE_FORMS, None),
-    ("block-causal", PINNED[:1], ((PINNED[0], None),), None, None),
-    ("valid", PINNED[:1], ((PINNED[0], None),), None, None),
-)
-
-
-@pytest.mark.parametrize("batch", [_CALL_MECHANISMS[:4], _CALL_MECHANISMS[4:]], ids=["core-a", "core-b"])
+@pytest.mark.parametrize("batch", [
+    ("full", "causal", "causal-window", "two-sided-window"),
+    ("documents", "cross-causal-lengths-starts", "block-causal", "valid"),
+], ids=["core-a", "core-b"])
 def test_triton_forward_and_backward_call_forms(batch):
-    """Unified forward+backward Triton Check 1 across every distinct span/mask mechanism and tile config."""
-    for name, fwd_cfgs, bwd_pairs, form_map, _ in batch:
-        pairs = ((PINNED[0], None),) if not isinstance(bwd_pairs[0], tuple) else bwd_pairs
-        check_backward_each(CASES[name], (), jnp.float32, pairs, forms=form_map, forward_configs=fwd_cfgs)
+    for name in batch:
+        dkv = attention_triton.Tiles(32, 32, 8, 3) if name == "causal-window" else None
+        check_backward_each(CASES[name], (), jnp.float32, ((PINNED[0], dkv),),
+                            forms=None if name in ("block-causal", "valid") else TEMPLATE_FORMS,
+                            forward_configs=PINNED if name == "causal" else PINNED[:1])
 
 
 def test_triton_and_portable_runs_and_head_widths():
@@ -432,10 +390,9 @@ def test_triton_hooks_forward_and_backward(batch):
     every distinct score hook kind in both default and accurate forms."""
     if batch[0][0] == "softcap-sinks-alibi":
         for dtype in attention_triton.DTYPES:
-            check_each(CASES["causal-documents-window"], HOOKS["all"], dtype, (PINNED[1],),
-                       residuals=True, natural=(False, True))
-        check_each(CASES["causal-documents-window"], HOOKS["gate"], jnp.bfloat16, (PINNED[1],),
-                   residuals=True, natural=(False, True))
+            _check_residuals(CASES["causal-documents-window"], HOOKS["all"], dtype, PINNED[1], (False, True))
+        _check_residuals(CASES["causal-documents-window"], HOOKS["gate"], jnp.bfloat16, PINNED[1],
+                         (False, True))
     for hook_name, dtype in batch:
         check_backward_each(CASES["causal-documents-window"], SCORE_HOOKS[hook_name], dtype,
                             ((PINNED[0], None),), forms=TEMPLATE_FORMS)
@@ -444,8 +401,8 @@ def test_triton_hooks_forward_and_backward(batch):
 def test_triton_irregular_tiles_and_padding_hooks():
     """Irregular multi-tile walk (97x129), padding/sink zeros, x64 wide ALiBi parameter, int32 key parameter,
     output-hook width keying, resumed-no-key backward, and row 8842 scaled walk beside a NaN head."""
-    irreg = {**IRREGULAR["causal-irregular"], "shape": (97, 129)}
-    check(irreg, HOOKS["all"], jnp.float32, PINNED[0], residuals=True)
+    irreg = {"causal": True, "shape": (97, 129)}
+    _check_residuals(irreg, HOOKS["all"], jnp.float32, PINNED[0])
     check_backward(irreg, SCORE_HOOKS["softcap-sinks-alibi"], jnp.float32, PINNED[0])
     check_backward({"causal": True, "starts": True}, SCORE_HOOKS["resumed"], jnp.float32, PINNED[0])
 
@@ -681,24 +638,8 @@ STAGED_TILES = (
 )
 
 
-def _staged_setup(generation_name: str, dtype, width: int, hooks: tuple, config: attention_triton.Tiles,
-                  *, step: bool):
-    score_mod, kinds, draw = score_hooks(hooks, 512, 512, width, rows=1, heads=4)
-    shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
-    backward = joint(config)
-    score_kinds = tuple(kinds)
-    target = targets.TARGETS[generation_name]
-    arrays = {"query": shape, "value": shape, "query_ids": None,
-              "residuals": template.Kept.SPLIT if step else template.Kept.NONE}
-    launches = [(attention_triton.TritonForward(score_kinds=score_kinds), config)]
-    if step:
-        launches.append((attention_triton.TritonBackward(score_kinds=score_kinds), backward))
-    return score_mod, kinds, draw, shape, backward, score_kinds, target, arrays, launches
-
-
-def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple,
-                     configs: tuple[attention_triton.Tiles, ...], *, step: bool,
-                     natural: bool = False, earlier: dict | None = None
+def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, step: bool,
+                     natural: bool, earlier: dict
                      ) -> dict[tuple[str, object], tuple[int, attention_triton.Staging]]:
     import tempfile
 
@@ -708,49 +649,48 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple,
 
     from dew.nn.kernels.templates import report
 
-    score_mod, kinds, draw, shape, _, score_kinds, target, arrays, _ = _staged_setup(
-        generation_name, dtype, width, hooks, configs[0], step=step)
-    pairs = [(cfg, _staged_setup(generation_name, dtype, width, hooks, cfg, step=step)[4]) for cfg in configs]
+    score_mod, kinds, draw = score_hooks(hooks, 512, 512, width, rows=1, heads=4)
+    shape = jax.ShapeDtypeStruct((1, 512, 4, width), dtype)
+    score_kinds = tuple(kinds)
+    target = targets.TARGETS[generation_name]
+    arrays = {"query": shape, "value": shape, "query_ids": None,
+              "residuals": template.Kept.SPLIT if step else template.Kept.NONE}
+    fwd = attention_triton.TritonForward(score_kinds=score_kinds)
+    bwd = attention_triton.TritonBackward(score_kinds=score_kinds)
+    forward, backward = (tokamax.BoundArguments(op, arrays) for op in (fwd, bwd))
+    legal = [tile for tile in STAGED_TILES if fwd.takes(forward, tile, target)
+             and (not step or bwd.takes(backward, joint(tile), target))]
+    configs = legal or [attention_triton.Tiles(32, 32, 8, 2)]
     spans = template.spans(512, 512, 1, causal=True)
     params, initial = jax.eval_shape(lambda: draw(0))
 
     def hooked(p, init):
         return template.Hooks(score=Hook(score_mod, tuple(map(Side, p, kinds))), initial=init)
 
-    if step:
-        def call(q, k, v, dout, p, init):
-            h = hooked(p, init)
-            outputs = []
-            with report.certifying(None):
-                for cfg, bwd in pairs:
-                    with tuning.pinned({attention_triton.TritonForward: cfg,
-                                        attention_triton.TritonBackward: bwd}):
-                        out, *kept = attention_triton.forward(
-                            q, k, v, spans, h, residuals=True, natural=natural)
+    def call(q, k, v, p, init, dout=None):
+        h = hooked(p, init)
+        outputs = []
+        with report.certifying(None):
+            for cfg in configs:
+                with tuning.pinned({attention_triton.TritonForward: cfg,
+                                    attention_triton.TritonBackward: joint(cfg)}):
+                    if dout is None:
+                        outputs.append(attention_triton.forward(q, k, v, spans, h, natural=natural))
+                    else:
+                        out, *kept = attention_triton.forward(q, k, v, spans, h, residuals=True,
+                                                              natural=natural)
                         g = attention_triton.backward(q, k, v, spans, h, dout, residuals=tuple(kept),
                                                       natural=natural)
-                    outputs.append((out, g.query, g.key, g.value))
-            return tuple(outputs)
+                        outputs.append((out, g.query, g.key, g.value))
+        return tuple(outputs)
 
-        operands = (shape,) * 4 + (params, initial)
-    else:
-        def call(q, k, v, p, init):
-            h = hooked(p, init)
-            outputs = []
-            with report.certifying(None):
-                for cfg, bwd in pairs:
-                    with tuning.pinned({attention_triton.TritonForward: cfg,
-                                        attention_triton.TritonBackward: bwd}):
-                        outputs.append(attention_triton.forward(q, k, v, spans, h, natural=natural))
-            return tuple(outputs)
-
-        operands = (shape,) * 3 + (params, initial)
+    operands = (shape, shape, shape, params, initial, *((shape,) if step else ()))
 
     record: dict = {}
     with tempfile.TemporaryDirectory(prefix="dew-staged-") as directory:
         _compiled(KernelCase("staged", lambda: (call, operands)), generation_name, record, directory,
                   earlier=earlier, decoded=False)
-    if earlier is not None and "lowered" in record and "error" not in record:
+    if "lowered" in record and "error" not in record:
         earlier.setdefault(record["lowered"], record)
     assert "error" not in record and "shared" not in record, record
     staged: dict[tuple[str, object], tuple[int, attention_triton.Staging]] = {}
@@ -762,10 +702,9 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple,
             op = attention_triton.TritonForward(score_kinds=score_kinds, scaled=kernel.endswith("_scaled"))
             staging = op.staging(tokamax.BoundArguments(op, arrays), launch.config, target)
         else:
-            op = attention_triton.TritonBackward(score_kinds=score_kinds)
             counted = (attention_triton._dq_staging if kernel == "attention_dq"
                        else attention_triton._dkv_staging)
-            staging = counted(tokamax.BoundArguments(op, arrays), launch.config, target, score_kinds)
+            staging = counted(backward, launch.config, target, score_kinds)
         staged[(kernel, launch.config)] = (binary["shared"], staging)
     return staged
 
@@ -777,22 +716,12 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple,
 ], ids=["sm80", "sm90-sm120"])
 def test_a_triton_launchs_shared_memory_is_what_triton_allocates(names):
     """Triton staging model matches or upper-bounds Triton's actual compiled shared-memory bytes."""
-    import tokamax
-
     earlier: dict = {}
     for name in names:
         gen, dtype, width, hooks, folded = STAGED_CALLS[name]
-        steps = (False, True) if folded else (True,)
-        for step in steps:
-            legal = []
-            for tile in STAGED_TILES:
-                _, _, _, _, _, _, tgt, arrs, launches = _staged_setup(
-                    gen, dtype, width, hooks, tile, step=step)
-                if all(op.takes(tokamax.BoundArguments(op, arrs), tiles, tgt) for op, tiles in launches):
-                    legal.append(tile)
-            legal = tuple(legal) or (attention_triton.Tiles(32, 32, 8, 2),)
-            staged = _staged_launches(gen, dtype, width, hooks, legal, step=step,
-                                      natural=not folded, earlier=earlier)
+        for step in ((False, True) if folded else (True,)):
+            staged = _staged_launches(gen, dtype, width, hooks, step=step, natural=not folded,
+                                      earlier=earlier)
             assert staged
             for (kernel, cfg), (launched, staging) in staged.items():
                 if staging.whole:
@@ -1001,6 +930,20 @@ def test_triton_scaled_op_isolation_and_register_model():
         assert not fop.proposes(fba, spilling, sm90) and fop.proposes(fba, fitting, sm90)
 
     bwd = attention_triton.TritonBackward()
+    # Timing a backward with a statistics cotangent must still visit every key.
+    split = template.output_split(q)
+    rows = split.own
+    saved = (rows, rows + 1, jnp.zeros_like(rows, dtype=jnp.int32), split)
+    padded = template.padded_call(q, q, q, spans, template.Hooks(), attention_triton.BLOCK)
+    arrays, _, _ = template.launch_arguments(q, q, q, padded, template.Hooks(), q, saved,
+                                              scale=None, offset=rows)
+    bound = bwd.bind(*arrays, interpret=False)
+    _, specs = bwd.lowering(bound, joint(PINNED[0]))
+    _, fill = programs.holes((bound.args, bound.kwargs), lambda leaf: isinstance(leaf, jax.Array))
+    timed, kwargs = fill(bwd.operands(list(specs), seed=0))
+    run = bwd.bind(*timed, **kwargs).arguments
+    assert jnp.all(run["start"] == 0) and jnp.all(run["end"] == q.shape[1])
+
     for dtype, width, spilling, fitting in (
             (jnp.float32, 128, attention_triton.BackwardTiles(32, 32, 4, 2, 4, 2),
              attention_triton.BackwardTiles(32, 16, 4, 2, 4, 2)),

@@ -22,7 +22,7 @@ from kernel_compile import (
     runs,
     spills,
 )
-from test_attention_mosaic import _pinned, _residuals
+from test_attention_mosaic import _abstract_residuals, _bound_backward, _pinned, _residuals, _sd
 from test_attention_template import CASES, ROWS, arguments, geometry as core_geometry
 from test_attention_triton import SCORE_HOOKS, score_hooks
 
@@ -99,10 +99,6 @@ BACKWARD_GATE = [case for case in (
 ) if _takes(case[0], case[2], case[3])]
 
 
-def _sd(*shape: int, dtype=jnp.bfloat16) -> jax.ShapeDtypeStruct:
-    return jax.ShapeDtypeStruct(shape, dtype)
-
-
 def _gated_hooks(hooks: str, queries: int, width: int):
     if hooks == "none":
         return None
@@ -123,10 +119,7 @@ def _gated_backward(generation_name: str, width: int, accurate: bool, hooks: str
     query, key = jnp.zeros((1, queries, 4, width), dtype), jnp.zeros((1, queries, 2, width), dtype)
     hooked = _gated_hooks(hooks, queries, width)
     with generation.assumed(generation_name):
-        op, args = attention_mosaic._backward_call(query, key, key, spans, hooked, query,
-                                                   _residuals(query.shape), accurate=accurate, scale=None,
-                                                   natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, interpret=False)
+        op, ba = _bound_backward(query, key, spans, _residuals(query.shape), hooks=hooked, accurate=accurate)
         return op, ba, op.derived(ba, generation.gpu_target())
 
 
@@ -164,10 +157,6 @@ def _training_attention(spans) -> Callable:
                                          accurate=False)
 
     return step
-
-
-def _shapes(query) -> tuple:
-    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), _residuals(query.shape))
 
 
 def _fast_backward_case(name: str, q, k, spans, shapes, config=None) -> KernelCase:
@@ -231,7 +220,8 @@ def _spill_free(record: dict) -> None:
     assert not failed, "\n".join(failed)
 
 
-def _spill_free_binaries(record: dict, *, carries: str | None = None, primary: str | None = None) -> None:
+def _spill_free_binaries(record: dict, *, carries: str | None = None, primary: str | None = None,
+                         certified: str | None = None) -> None:
     _spill_free(record)
     for run in runs([record]):
         binaries = run.get("binaries", ())
@@ -239,6 +229,10 @@ def _spill_free_binaries(record: dict, *, carries: str | None = None, primary: s
         names = [entry["kernel"] for entry in binaries]
         assert carries is None or carries in names, (run["build"], names)
         assert primary is None or names.count(primary) == 1, (run["build"], names)
+        if certified:
+            checks = [c for c in run.get("certifications", ()) if c["op"] == certified]
+            assert checks and all(not spill and not refused for check in checks
+                                  for _, spill, refused in check["kernels"].values()), checks
 
 
 def _row(generation_name: str, label: str, call: Callable[[], tuple[Callable, tuple]],
@@ -317,11 +311,9 @@ def _backward_rows() -> list[Row]:
         def build(gen=gen, width=width, accurate=accurate, hooks=hooks):
             target = generation.gpu_target()
             q, k = _sd(1, queries, 4, width), _sd(1, queries, 2, width)
-            shapes = _shapes(q)
+            shapes = _abstract_residuals(q.shape)
             hooked = _gated_hooks(hooks, queries, width)
-            op, args = attention_mosaic._backward_call(q, k, k, spans, hooked, q, shapes, accurate=accurate,
-                                                       scale=None, natural=attention_mosaic.NATURAL)
-            ba = op.bind(*args, interpret=False)
+            op, ba = _bound_backward(q, k, spans, shapes, hooks=hooked, accurate=accurate)
             label = f"{width}-{'acc' if accurate else 'fast'}-{hooks}"
             if op._has_config(ba, target):
                 if gen == "sm120" and not accurate and hooks == "none" and width in (128, 256):
@@ -567,6 +559,11 @@ def _wide_rows() -> list[Row]:
     return found
 
 
+_CAUSAL_12K = template.spans(12288, 12288, 1, causal=True)
+_PACKED_12K = template.spans(12288, 12288, 1, causal=True,
+                             segment_ids=jnp.asarray(np.repeat([[1, 2]], 6144, axis=1), jnp.int32))
+
+
 def _schedule_rows() -> list[Row]:
     from dew.nn.mixers.attention import gated as gate
 
@@ -617,15 +614,12 @@ def _schedule_rows() -> list[Row]:
 
         found.append(Row("sm90", f"deferring-{label}", defer))
 
-    sp12k = template.spans(12288, 12288, 1, causal=True)
-    docs12k = jnp.concatenate([jnp.ones((1, 6144), jnp.int32), jnp.full((1, 6144), 2, jnp.int32)], axis=1)
-    sp12k_packed = template.spans(12288, 12288, 1, causal=True, segment_ids=docs12k)
     qg, kg = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
     for gen in ("sm100", "sm103"):
         for kept in (template.Kept.NONE, template.Kept.OUTPUT):
             def gated_b200(gen=gen, kept=kept):
                 target = generation.gpu_target()
-                sp = sp12k_packed if gen == "sm103" and kept is template.Kept.OUTPUT else sp12k
+                sp = _PACKED_12K if gen == "sm103" and kept is template.Kept.OUTPUT else _CAUSAL_12K
 
                 def build_hooks(side):
                     return template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
@@ -642,12 +636,8 @@ def _schedule_rows() -> list[Row]:
                 assert None not in regs and regs[1] > regs[0]
                 _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
 
-                def judge(record: dict) -> None:
-                    _spill_free_binaries(record, primary="attention_forward")
-                    for run in runs([record]):
-                        fwds = [c for c in run.get("certifications", ()) if c["op"] == "MosaicForward"]
-                        assert fwds and not [k for c in fwds for k in c["kernels"].values()
-                                             if k[1] or k[2]], fwds
+                judge = functools.partial(_spill_free_binaries, primary="attention_forward",
+                                          certified="MosaicForward")
 
                 return (KernelCase(f"d256-gated-{kept.name.lower()}", lambda: (
                     lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp, build_hooks(s),
@@ -665,7 +655,6 @@ def _prologue_and_ultra_rows() -> list[Row]:
 
     found: list[Row] = []
     sp4k = template.spans(4096, 4096, 1, causal=True)
-    sp12k = template.spans(12288, 12288, 1, causal=True)
     q16_256, k4_256 = _sd(1, 4096, 16, 256), _sd(1, 4096, 4, 256)
     docs = jnp.concatenate([jnp.ones((1, 2048), jnp.int32), jnp.full((1, 2048), 2, jnp.int32)], axis=1)
     forms = {"causal": sp4k, "spans": template.spans(4096, 4096, 1, causal=True, segment_ids=docs)}
@@ -711,7 +700,7 @@ def _prologue_and_ultra_rows() -> list[Row]:
         for name, kept in (("rotated", template.Kept.SPLIT), ("weighed", template.Kept.NONE)):
             fn = PROLOGUES[name]
             found.append(_row(gen, f"pro-b200-{name}-{kept.name.lower()}", lambda fn=fn, kept=kept: (
-                lambda q, k, v, qw, kw: attention_mosaic.forward(q, k, v, sp12k, hooks(qw, kw, 256, fn),
+                lambda q, k, v, qw, kw: attention_mosaic.forward(q, k, v, _CAUSAL_12K, hooks(qw, kw, 256, fn),
                                                                  residuals=kept), (qg, kg, kg, w256, w256))))
     short = template.spans(2, 2, 1, causal=True)
     for width in (32, 64):
@@ -761,20 +750,12 @@ def _runs_and_walked_rows() -> list[Row]:
                                                         implementation="template"),
         (q_runs, q_runs, q_runs, _sd(2, 2048, 3, 2, dtype=jnp.int32))), certs_unspilled, ops="without"))
 
-    sp12k = template.spans(12288, 12288, 1, causal=True)
-    docs12k = jnp.concatenate([jnp.ones((1, 6144), jnp.int32), jnp.full((1, 6144), 2, jnp.int32)], axis=1)
-    sp12k_packed = template.spans(12288, 12288, 1, causal=True, segment_ids=docs12k)
-    for gen, width, sp in (("sm100", 128, sp12k), ("sm100", 256, sp12k), ("sm103", 256, sp12k_packed)):
+    for gen, width, sp in (("sm100", 128, _CAUSAL_12K), ("sm100", 256, _CAUSAL_12K),
+                           ("sm103", 256, _PACKED_12K)):
         def walked_4b(width=width, sp=sp):
             target = generation.gpu_target()
             qw, kw = _sd(1, 12288, 16, width), _sd(1, 12288, 4, width)
-            _, *saved = jax.eval_shape(
-                lambda q, k, v: attention_mosaic.forward(q, k, v, sp, None,
-                                                         residuals=template.Kept.SPLIT), qw, kw, kw)
-            op, args = attention_mosaic._backward_call(qw, kw, kw, sp, None, qw, tuple(saved), scale=None,
-                                                       natural=attention_mosaic.NATURAL,
-                                                       accurate=attention_mosaic.ACCURATE)
-            ba = op.bind(*args, interpret=False)
+            op, ba = _bound_backward(qw, kw, sp, accurate=attention_mosaic.ACCURATE)
             cfg = op.derived(ba, target)
             assert cfg is not None and op.eligible(ba, target)
             if width == 256:
@@ -790,16 +771,13 @@ def _runs_and_walked_rows() -> list[Row]:
                 assert cfg.fused and cfg.columns == 1 and cfg.dkv.columns == 1
 
             def judge(record: dict) -> None:
-                _spill_free_binaries(record)
+                _spill_free_binaries(record, certified="MosaicBackward" if width == 256 else None)
                 if width == 256:
                     for run in runs([record]):
                         names = [entry["kernel"] for entry in run.get("binaries", ())]
                         assert names.count("attention_dq") == 1, (run["build"], names)
                         assert not any(n.startswith("attention_dq_columns") for n in names), names
                         assert {"attention_dkv_columns0", "attention_dkv_columns1"} <= set(names), names
-                        bwds = [c for c in run.get("certifications", ()) if c["op"] == "MosaicBackward"]
-                        assert bwds and not [k for c in bwds for k in c["kernels"].values()
-                                             if k[1] or k[2]], bwds
 
             def pinned(q, k, v, do):
                 return _pinned_step(cfg, q, k, v, do, sp)
@@ -815,23 +793,12 @@ def _runs_and_walked_rows() -> list[Row]:
 def _gated_coop_rows() -> list[Row]:
     from dew.nn.mixers.attention import gated as gate
 
-    docs12k = jnp.concatenate([jnp.ones((1, 6144), jnp.int32), jnp.full((1, 6144), 2, jnp.int32)], axis=1)
-    sp12k_packed = template.spans(12288, 12288, 1, causal=True, segment_ids=docs12k)
-
     def gated_coop_256():
         target = generation.gpu_target()
         qw, kw = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
-        fwd = jax.eval_shape(
-            lambda q, k, v: attention_mosaic.forward(q, k, v, sp12k_packed, None,
-                                                     residuals=template.Kept.OUTPUT,
-                                                     out_dtype=jnp.float32), qw, kw, kw)
-        assert not isinstance(fwd, attention_mosaic.SplitOutput)
-        raw, peak, total, *_ = fwd
-        saved = template.OutputResiduals(raw, peak, total)
-        op, args = attention_mosaic._backward_call(qw, kw, kw, sp12k_packed, None, qw, saved, scale=None,
-                                                   natural=attention_mosaic.NATURAL,
-                                                   accurate=attention_mosaic.ACCURATE)
-        ba = op.bind(*args, interpret=False)
+        stats = _sd(1, 16, 12288, dtype=jnp.float32)
+        saved = template.OutputResiduals(_sd(*qw.shape, dtype=jnp.float32), stats, stats)
+        op, ba = _bound_backward(qw, kw, _PACKED_12K, saved)
         coop = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family="tcgen05.chunks",
                                               shared_keys=True)
         assert op.legal(ba, coop, target) and op.takes(ba, coop, target)
@@ -850,16 +817,14 @@ def _gated_coop_rows() -> list[Row]:
         for bad in (dataclasses.replace(coop, block_q=128), dataclasses.replace(coop, block_k=128),
                     dataclasses.replace(coop, shared_keys=False), dataclasses.replace(coop, columns=2)):
             assert not op.legal(ba, bad, target), bad
-        tiny_op, tiny_args = attention_mosaic._backward_call(
-            qw, kw, kw, sp12k_packed, None, qw, saved, scale=2.0 ** -12,
-            natural=attention_mosaic.NATURAL, accurate=attention_mosaic.ACCURATE)
-        assert not tiny_op.legal(tiny_op.bind(*tiny_args, interpret=False), coop, target)
+        tiny_op, tiny_ba = _bound_backward(qw, kw, _PACKED_12K, saved, scale=2.0 ** -12)
+        assert not tiny_op.legal(tiny_ba, coop, target)
 
         def step(q, k, v, g, do):
             def fn(q_, k_, v_, g_):
                 hooks = template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
                                                    (Side(g_, template.Kind.OUTPUT),)))
-                return attention_route.attend(q_, k_, v_, sp12k_packed, hooks)
+                return attention_route.attend(q_, k_, v_, _PACKED_12K, hooks)
 
             with tuning.pinned({attention_mosaic.MosaicBackward: coop}):
                 out, pullback = jax.vjp(fn, q, k, v, g)
@@ -886,7 +851,7 @@ def _edge_rows() -> list[Row]:
     def ringed_coop():
         from dew.nn import programs
 
-        case = _fast_backward_case("d256-coop", q_d, k_d, sp4k, _shapes(q_d))
+        case = _fast_backward_case("d256-coop", q_d, k_d, sp4k, _abstract_residuals(q_d.shape))
         fn, operands = case.call()
         staged = {(tuple(inner.shape), inner.dtype)
                   for eq in programs.equations(jax.make_jaxpr(fn)(*operands).jaxpr)
@@ -908,7 +873,7 @@ def _edge_rows() -> list[Row]:
     sp1k = template.spans(1024, 1024, 1, causal=True)
     q1k, k1k = _sd(1, 1024, 16, 256), _sd(1, 1024, 4, 256)
     found.append(Row("sm80", "causal-64x64s1", lambda: (
-        _fast_backward_case("causal-64x64s1", q1k, k1k, sp1k, _shapes(q1k),
+        _fast_backward_case("causal-64x64s1", q1k, k1k, sp1k, _abstract_residuals(q1k.shape),
                             attention_mosaic.BackwardTiles(64, 64, 1, 2, fused=True, shared_keys=True,
                                                            family="mma.sync")),
         functools.partial(_spill_free_binaries, carries="attention_dkv_shared"))))
@@ -1110,7 +1075,7 @@ def test_derivation_invariants_and_step_live_tiles():
 
     h100 = generation.gpu_target("sm90")
     q64, k64 = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
-    saved64 = _shapes(q64)
+    saved64 = _abstract_residuals(q64.shape)
     sp4 = template.spans(4096, 4096, 1, causal=True)
     derived_by_amb = []
     for amb in ("sm80", "sm90"):

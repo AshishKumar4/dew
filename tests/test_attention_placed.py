@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
-from test_attention_mosaic import CALLS, SEEDS, _check_spans, _pinned
+from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _pinned, _sd
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
@@ -296,16 +296,10 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
     """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
     holds Check 1."""
     spans = template.spans(256, 256, 1, **CALLS["causal"])
-    q = jax.ShapeDtypeStruct((1, 256, 2, 256), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((1, 256, 1, 256), jnp.bfloat16)
     target = generation.gpu_target("sm100")
     with generation.assumed(target):
-        _, *saved = jax.eval_shape(
-            lambda a, b, c: attention_mosaic.forward(a, b, c, spans, None, residuals=template.Kept.SPLIT),
-            q, k, k)
-        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, tuple(saved), scale=None,
-                                                   natural=attention_mosaic.NATURAL, accurate=False)
-        derived = op.derived(op.bind(*args, interpret=False), target)
+        op, ba = _bound_backward(_sd(1, 256, 2, 256), _sd(1, 256, 1, 256), spans)
+        derived = op.derived(ba, target)
     assert (derived is not None and derived.family == "tcgen05.queries" and derived.columns == 1
             and derived.dkv.family == "tcgen05.keys" and derived.dkv.columns == 2)
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,

@@ -127,43 +127,32 @@ def plain_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], alg
         algebra.compensated(spec, start), most))
 
 
-def training_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
-                  rows: Callable[[jax.Array], jax.Array], start: algebra.Partial, dropping: bool = False, *,
-                  most: int | None = None) -> algebra.Carry:
-    """Walk key tiles `lo..hi` carrying anchor keys and split sums via `algebra.training_step`."""
-    nothing = jnp.zeros(start.total.shape, jnp.float32)
-    state, arg, own, others_total = algebra.tiles_walked(
-        lo, hi, lambda index, carry: algebra.training_step(spec, carry, keys_at(index), rows)[0],
-        (algebra.compensated(spec, start), algebra.no_argmax(start.total.shape[0], dropping), nothing,
-         nothing), most)
-    return algebra.settled(state), arg, own, others_total
-
-
-def anchored_walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
-                  start: algebra.Partial, *, most: int | None = None) -> algebra.Carry:
-    """Two-pass quantized walk: argmax pass over logits followed by `algebra.anchored_step`."""
-
-    def peaked(index, arg):
-        keys = keys_at(index)
-        return algebra.argmax(arg, keys.logits, keys.coords.k_pos)
-
-    arg = algebra.tiles_walked(lo, hi, peaked, algebra.no_argmax(start.total.shape[0]), most)
-    state, arg, own, others_total = algebra.tiles_walked(
-        lo, hi, lambda index, carry: algebra.anchored_step(spec, carry, keys_at(index)),
-        algebra.anchored(spec, start, arg), most)
-    return algebra.settled(state), arg, own, others_total
-
-
 def walk(spec: algebra.Forward, lo, hi, keys_at: Callable[[jax.Array], algebra.Keys],
          rows: Callable[[jax.Array], jax.Array], resumed: tuple[jax.Array, jax.Array, jax.Array] | None,
          block_q: int, width: int, *, training: bool, dropping: bool = False, most: int | None = None):
-    """Dispatch forward key-tile walk (`anchored_walk`, `training_walk`, or `plain_walk`)."""
+    """Walk key tiles, finding the anchor before the sum when weights round at each row's maximum."""
     start = algebra.started(spec, resumed, block_q, width)
-    if training and spec.rounds is not None:
-        return anchored_walk(spec, lo, hi, keys_at, start, most=most)
-    if training:
-        return training_walk(spec, lo, hi, keys_at, rows, start, dropping=dropping, most=most)
-    return plain_walk(spec, lo, hi, keys_at, start, most=most)
+    if not training:
+        return plain_walk(spec, lo, hi, keys_at, start, most=most)
+    if spec.rounds is None:
+        zero = jnp.zeros_like(start.total)
+        initial = (algebra.compensated(spec, start), algebra.no_argmax(block_q, dropping), zero, zero)
+
+        def step(index, carry):
+            return algebra.training_step(spec, carry, keys_at(index), rows)[0]
+    else:
+        def peaked(index, arg):
+            keys = keys_at(index)
+            return algebra.argmax(arg, keys.logits, keys.coords.k_pos)
+
+        arg = algebra.tiles_walked(lo, hi, peaked, algebra.no_argmax(block_q), most)
+        initial = algebra.anchored(spec, start, arg)
+
+        def step(index, carry):
+            return algebra.anchored_step(spec, carry, keys_at(index))
+
+    state, arg, own, others_total = algebra.tiles_walked(lo, hi, step, initial, most)
+    return algebra.settled(state), arg, own, others_total
 
 
 def finished(spec: algebra.Forward, walked, rows: Callable[[jax.Array], jax.Array],
@@ -219,15 +208,10 @@ def dq_sums(formed: Callable, q: jax.Array, do: jax.Array, m: jax.Array, anchor:
 
     def tiles_at(index):
         k_pos, seen, k_tile, v_tile, logits, slopes = formed(index)
-        tiles = {"logits": logits, "q": call_q, "k": k_tile, "values": v_tile, "dout": do, "peak": m,
-                 "total": total, "anchor": anchor, "delta": delta, "seen": seen}
-        if slopes is not None:
-            tiles["slope"] = slopes[0]
-        if keep is not None:
-            tiles["keep"] = keep(k_pos)
-        # Each row's anchor key's own term exactly 0 in either form (`derived_backward`'s `anchored`).
-        tiles["at_anchor"] = k_pos == chosen[:, None]
-        return tiles, slopes, seen
+        tiles, slopes, seen = query_tiles(
+            logits, slopes, seen, call_q, do, (m, total, anchor, delta),
+            k_pos == chosen[:, None], None if keep is None else keep(k_pos))
+        return {**tiles, "k": k_tile, "values": v_tile}, slopes, seen
 
     def step(index, carry):
         state, sums = carry
@@ -349,37 +333,6 @@ def dq_program(rows: DqRows, lo, hi, formed: Callable, *, score_mod, score_kinds
     return DqFound(dq, delta, anchor, maximum, total, mass, lost, chosen, grads)
 
 
-def _rows_walk(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, extra, step_with: Callable, *,
-               hooked: bool, dropped: bool, grad_scale: float, how: algebra.Recompute, accurate: bool,
-               most: int | None):
-    """Shared `rows`-walked `derived_backward` loop for `fused_sums` and `dkv_sums`."""
-    forms = derived_backward(grad_scale, "rows", hooked, dropped, how, accurate, anchored=True,
-                             normalized_values=v_tile.dtype == jnp.bfloat16)
-
-    def tiles_of(index):
-        tiles, slopes, seen = formed(index)
-        return {**tiles, "k": k_tile, "values": v_tile}, slopes, seen
-
-    shapes = {name: (value.shape, value.dtype) for name, value in tiles_of(lo)[0].items()}
-    sums, carried = algebra.tiles_walked(
-        lo, hi, lambda index, carry: step_with(forms, index, *tiles_of(index), *carry),
-        (forms.init(shapes), extra), most)
-    dk, dv = forms.finish(sums, shapes=shapes)[1:3]
-    return dk, dv, carried
-
-
-def fused_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, dq: jax.Array,
-               add_dq: Callable, *, hooked: bool, grad_scale: float, how: algebra.Recompute,
-               dot: Callable[[jax.Array, jax.Array], jax.Array], most: int | None = None):
-    """Single-pass fused backward sums over query tiles `lo..hi`, accumulating dQ via `add_dq`."""
-    def step(forms, index, tiles, _slopes, _seen, sums, dq_acc):
-        sums, (tile,) = forms.step(sums, tiles, product=dot, outputs=(0,))
-        return sums, add_dq(index, dq_acc, tile)
-
-    return _rows_walk(formed, k_tile, v_tile, lo, hi, dq, step, hooked=hooked, dropped=False,
-                      grad_scale=grad_scale, how=how, accurate=False, most=most)
-
-
 def query_tiles(logits: jax.Array, slopes, seen: jax.Array, q: jax.Array, do: jax.Array, rows: tuple,
                 at_anchor: jax.Array, keep: jax.Array | None = None) -> tuple[dict, tuple | None, jax.Array]:
     """Pack a query tile's operands for `derived_backward` rows walks."""
@@ -393,16 +346,30 @@ def query_tiles(logits: jax.Array, slopes, seen: jax.Array, q: jax.Array, do: ja
     return tiles, slopes, seen
 
 
-def dkv_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, pulled: Callable, hooks, *,
+def dkv_sums(formed: Callable, k_tile: jax.Array, v_tile: jax.Array, lo, hi, pulled: Callable, initial, *,
              hooked: bool, dropped: bool, grad_scale: float, how: algebra.Recompute, accurate: bool,
              score_kinds: tuple[Kind, ...], dot: Callable[[jax.Array, jax.Array], jax.Array],
-             most: int | None = None):
-    """Walk query tiles `lo..hi` via `derived_backward` accumulating dK, dV, and pulled hook gradients."""
-    def step(forms, index, tiles, slopes, seen, sums, held):
+             most: int | None = None, fused: bool = False):
+    """Walk query tiles and accumulate dK/dV. A fused walk also adds dQ at each query tile."""
+    forms = derived_backward(grad_scale, "rows", hooked, dropped, how, accurate, anchored=True,
+                             normalized_values=v_tile.dtype == jnp.bfloat16)
+
+    def tiles_of(index):
+        tiles, slopes, seen = formed(index)
+        return {**tiles, "k": k_tile, "values": v_tile}, slopes, seen
+
+    def step(index, carry):
+        sums, held = carry
+        tiles, slopes, seen = tiles_of(index)
+        if fused:
+            sums, (dq,) = forms.step(sums, tiles, product=dot, outputs=(0,))
+            return sums, pulled(index, held, dq)
         if slopes is None:
             return forms.step(sums, tiles, product=dot), held
         sums, (cotangents,) = forms.step(sums, tiles, product=dot, outputs=(4,))
         return sums, pulled(index, held, gradient.pulled(cotangents, slopes, seen, score_kinds)[1])
 
-    return _rows_walk(formed, k_tile, v_tile, lo, hi, hooks, step, hooked=hooked, dropped=dropped,
-                      grad_scale=grad_scale, how=how, accurate=accurate, most=most)
+    shapes = {name: (value.shape, value.dtype) for name, value in tiles_of(lo)[0].items()}
+    sums, carried = algebra.tiles_walked(lo, hi, step, (forms.init(shapes), initial), most)
+    dk, dv = forms.finish(sums, shapes=shapes)[1:3]
+    return dk, dv, carried

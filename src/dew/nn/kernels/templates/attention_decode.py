@@ -310,8 +310,11 @@ def merge_branch(slices: int, *, finished: bool, deferred: bool) -> str:
 
 def merge_spec(query, spans: KeySpans, hooks: Hooks | None, *, scale: float | None) -> algebra.Forward:
     """Finished stateless walk spec shared by merge planning and launch."""
-    stateless = Hooks() if hooks is None else dataclasses.replace(hooks, initial=None, output=NO_HOOK)
-    return _spec(query, spans, stateless, scale=scale)
+    spec, _ = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
+                          width=query.shape[3], scale=scale, natural=False,
+                          score_mod=None if hooks is None else hooks.score.fn, subtracted=True,
+                          initial=False, excluded=spans.excluded)
+    return algebra.finished_form(spec)
 
 
 def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
@@ -366,14 +369,6 @@ def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: targets.Gp
         return config
     found = op._certified(ba, first, offered=lambda: op.streaming(ba, config, target), decided=config)
     return found if isinstance(found, attention_mosaic.Tiles) else None
-
-
-def _spec(query: jax.Array, spans: KeySpans, hooks: Hooks, *, scale: float | None) -> algebra.Forward:
-    """Finished folded-subtracted forward spec for decode merge units."""
-    spec, _ = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
-                          width=query.shape[3], scale=scale, natural=False, score_mod=hooks.score.fn,
-                          subtracted=True, initial=hooks.initial is not None, excluded=spans.excluded)
-    return algebra.finished_form(spec)
 
 
 def _defers_merge(initial: Initial | None, output_hook: Hook, group: int) -> bool:
@@ -461,8 +456,7 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         chosen, at = WALKS[walk], work[walk]
         # Its finish the merge's past the walk (`planned`'s deferral: a hook the packed rows cannot read, or a
         # resumed state's output, `Initial.normalized`).
-        defer_merge = (initial is not None and initial.normalized) or (
-            hooks.output.fn is not None and whole.output.fn is None)
+        defer_merge = _defers_merge(initial, hooks.output, heads // rows.shape[2])
         # The merge its plan priced (`merge_branch`, `merge_launch_for`).
         branch = merge_branch(at.slices, finished=finished, deferred=defer_merge)
         if branch == "none":

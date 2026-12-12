@@ -30,8 +30,6 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.attention import (
     ACCURATE,
-    DKV_GRADS,
-    DQ_GRADS,
     NATURAL,
     TILED,
     BackwardRows,
@@ -622,10 +620,9 @@ class MosaicForward(_Mainloop[Tiles]):
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
     def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: targets.GpuTarget) -> Tiles:
-        """Enable deferred PV (`ahead=True`) on non-spanned register walks when the carried weights fit."""
+        """Enable deferred PV when the ring holds two slots and the carried weights fit."""
         if (config.ahead is not None or config.natural_form or scopes_products(family)
-                or ba.arguments.get("drop") is not None or self.form == "spans"
-                or self.reads_key_slot(family)):
+                or ba.arguments.get("drop") is not None or self.reads_key_slot(family)):
             return config
         if ring_stages(family, config, self.keys) < 2:
             # A deferring walk holds two ring slots (the previous step's values beside the next step's keys):
@@ -680,11 +677,7 @@ class MosaicForward(_Mainloop[Tiles]):
         # because `staged_bytes` calls `_products` -> `product_scratch`, which requires `ahead=True`.
         if family.places_on_role and not self._ahead(ba, config, target):
             return False
-        # A deferring register walk issues its last step's product from the drain unguarded, which on a
-        # zero-step spanned tile would read an unloaded value slot; a borrowed-key walk reads its value slice
-        # from the key slot within the same step (`rings.Slots`).
-        if config.ahead is True and not scopes_products(family) and self.form == "spans":
-            return False
+        # A borrowed-key walk releases its key slot in the same step as its value read.
         if self.reads_key_slot(family) and self._ahead(ba, config, target):
             return False
         if not super().legal(ba, config, target):
@@ -1551,7 +1544,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
     HOOKS = ("score_mod",)
     DIFFERENTIATED = True
-    SPANS = 4
     config_cls = BackwardTiles
     WALKED = "block_q"
     accurate: bool = ACCURATE
@@ -1695,7 +1687,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if dq_scoped or dkv_scoped:
             q_head = ba.arguments["query"].shape[-1]
             width = _width(q_head, dq_family, dtype)
-            products = coop_products(dq_family, config, width, dtype)
+            products = coop_products(dq_family, config, width)
             if (not (dq_scoped and dkv_scoped and config.shared_keys and queries_first
                      and not self.query_only and config.columns == 1 and dtype == jnp.dtype(jnp.bfloat16)
                      and config.block_q == dq_family.rows and config.block_k == dq_family.rows)
@@ -1903,7 +1895,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         dtype = ba.arguments["query"].dtype
         family = bundle_of(config, dtype, target=target)
         width = _width(ba.arguments["query"].shape[-1], family, dtype)
-        return family.product_columns(coop_products(family, config, width, dtype))
+        return family.product_columns(coop_products(family, config, width))
 
     def _launch_models(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                        ) -> tuple[tuple[BackwardTiles, int, resources.RegisterModel], ...]:
@@ -1951,7 +1943,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     return streamed_statistics(family, at, padded_width, query.dtype, stages,
                                                reduced=reduced, allocations_of=_coop_allocations,
                                                anchored=anchored, target=target,
-                                               products=coop_products(family, at, padded_width, query.dtype))
+                                               products=coop_products(family, at, padded_width))
                 return fused_staging(family, at, padded_width, query.dtype, stages, head=query.shape[3],
                                      reduced=reduced, grouped=grouped, rounded=self.rounded,
                                      anchored=anchored, target=target,
@@ -2117,7 +2109,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 scope = launch_scope(
                     layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
                     reduces=reduces, values=values, held_values=held_values,
-                    products=coop_products(layout, tiles, width, dtype) if tiles.shared_keys else None)
+                    products=coop_products(layout, tiles, width) if tiles.shared_keys else None)
                 if siblings:
                     scope = dataclasses.replace(scope, program=(),
                                                 walks=((scope.program, *scope.walks), *siblings))
@@ -2259,7 +2251,7 @@ def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
                         score_reduces=hook_reduces(hooks), form=spans.form, keys=spans.keys,
                         scale=logit_scale(query.shape[3], scale), natural=natural,
                         accurate=accurate, rounded=rounded, score_reads=score_places(hooks),
-                        score_slopes=(varying_slopes(hooks, DQ_GRADS), varying_slopes(hooks, DKV_GRADS)))
+                        score_slopes=varying_slopes(hooks))
     return op, (query, key, value, dout, spans.start, spans.end, spans.query_ids, spans.key_ids,
                 tuple(param.value for param in hooks.score.sides), hooks.initial, residuals, hooks.drop,
                 offset)
