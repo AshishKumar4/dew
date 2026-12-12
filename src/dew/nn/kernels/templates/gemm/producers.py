@@ -35,10 +35,14 @@ def started(op, ba, config: tiling.Tiles, target=None) -> tiling.Tiles:
     left its consumers too few registers, which spilled, and certified only after several compiles."""
     target = op.launch_target() if target is None else target
     with generation.as_target(target):
-        top = _top(op, ba, config, target)
+        # Its ladder's top read last: a derivation weighs each candidate's start (a 4B step's analyses read
+        # it 28,000 times), most of them a warpgroup MMA's, whose consumers hold registers.
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        if (top is None or config.producers.of(op.KERNEL) is not None
+        if (config.producers.of(op.KERNEL) is not None
                 or not family.tensor_columns(pricing.tile_columns(config, family), 1)):
+            return config
+        top = _top(op, ba, config, target)
+        if top is None:
             return config
         stated, fits = _stated(op, ba, config, top, target)
         if not fits:

@@ -8,7 +8,7 @@ import mx_matrix
 from blockwise_matrix import step_operands
 from reference_error import assert_as_exact, with_gradients
 
-from dew.nn.kernels import generation, projections
+from dew.nn.kernels import formats, gemm, generation, projections, selection
 
 SEEDS = 8
 
@@ -31,7 +31,6 @@ def test_an_mxfp8_projections_training_step_is_on_par():
 def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
     """`gemm._block_scaled_op` (`MXFP8`'s and `NVFP4_BLOCK_OP`'s), receipts in `grouped_cells.MX_CELLS`.
     XLA's product otherwise: a gather's rows, a dense walk or a finishing epilogue is another launch."""
-    from dew.nn.kernels import gemm, selection
     from dew.nn.kernels.grouped_cells import BlockScaled
     from dew.nn.kernels.templates.gemm import tiling
 
@@ -51,8 +50,6 @@ def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
 def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
     """`gemm.block_scaled_cell` (row 16025): two functions of one program one cell; a constant's values,
     a nested one's too, and a side's extents in its program; an epilogue closing over a tracer none."""
-    from dew.nn.kernels import formats, gemm
-
     lhs = formats.NvFp4Block.quantized(jnp.ones((128, 256), jnp.float32))
     matrices = formats.NvFp4Block.quantized(jnp.ones((1, 128, 256), jnp.float32))
 

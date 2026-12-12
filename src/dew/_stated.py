@@ -473,11 +473,7 @@ def _outer_program(value, at: str, again: Callable[..., JSON]) -> JSON | None:
 
 
 def _jitted(value, at: str, again: Callable[..., JSON]) -> JSON:
-    """A function `jax.jit` wraps by what it wraps (`__wrapped__`, stated as any function is: a user's own by
-    its code and reads) and every option its wrapping records (`PjitInfo`: static and donated arguments,
-    shardings and layouts, their trees, `keep_unused`, `inline`, a backend or device, compiler options),
-    each stated as its value is: two wrappings of one function under other options trace other
-    programs."""
+    """Identify the function and the semantic options JAX used when wrapping it."""
     options = {name: _jit_option(option, f"{at} (jit option {name})", again)
                for name, option in sorted(_jit_options(value).items())}
     return ["jit", again(value.__wrapped__, at=at), options]
@@ -502,9 +498,10 @@ def _jit_options(value) -> dict:
         options = value._jit_info._asdict()
         del options["fun_sourceinfo"], options["fun_signature"]
     else:
-        options = read(value)
+        # Convert JAX's public option trees to the format an existing cursor already records.
+        options = dict(read(value))
         given = options["in_shardings"]
-        options["user_specified_in_shardings"] = given is not None and given is not UNSPECIFIED
+        options["user_specified_in_shardings"] = not isinstance(given, (type(None), type(UNSPECIFIED)))
         options["compiler_options_kvs"] = tuple(options.pop("compiler_options").items())
         for name in ("in_shardings", "out_shardings", "in_layouts", "out_layouts"):
             leaves, tree = jax.tree.flatten(options.pop(name), is_leaf=lambda leaf: leaf is None)

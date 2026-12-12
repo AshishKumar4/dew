@@ -28,7 +28,7 @@ from dew.nn.kernels import (
     targets,
     tuning,
 )
-from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tiling
+from dew.nn.kernels.templates.gemm import allocations, mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.moe import expert_projection
 
@@ -555,8 +555,6 @@ def test_a_tile_of_192_columns_stages_every_column_it_writes():
     128) stages its matrix's columns in parts (`allocations.parts_staged`: 128 and 32), a product and an
     accumulator a part, bitwise the plain product and lowered for a GH200; and a 160-wide pin of a GH200's
     2560-wide forward completes to the staging its parts take, legal."""
-    from dew.nn.kernels.templates.gemm import allocations, pricing
-
     sizes = SIZES["ragged"]
     x, w, _, group = operands(sizes, jnp.bfloat16)
     wide = np.tile(w, (1, 1, 2))[..., :192]
@@ -790,8 +788,6 @@ def test_an_amperes_transposed_walk_prefetches_where_its_panels_hold_in_l2():
     """`CpAsync` only where operand panels take at most half an L2 partition (`pricing.prefetch_held`):
     an A100's input gradients ran faster to 10,240 deep, slower from 24,576, its kernel gradients
     faster at 8192 rows (row 14427); forward prefetch registers at 32-deep steps (row 5271)."""
-    from dew.nn.kernels.templates.gemm import pricing
-
     launch, gradient = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     one = jax.ShapeDtypeStruct((1,), jnp.int32)
