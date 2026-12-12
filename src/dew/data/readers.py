@@ -93,16 +93,13 @@ class _Host(_CheckpointableMapping):
         return self._global.order
 
 
-class _CanonicalPass:
+class _CanonicalPass(Iterator[Batch]):
     def __init__(self, reader: Reader, partition: DataPartition, batch: int):
         import jax
 
         self._partition = partition
         self._batch = batch
         self._source = reader(DataPartition()) if jax.process_index() == 0 else None
-
-    def __iter__(self) -> Iterator[Batch]:
-        return self
 
     def __next__(self) -> Batch:
         import jax
@@ -212,7 +209,7 @@ class _PublishedCounts:
 
 
 
-class _PerShare(Forwarding):
+class _PerShare(Forwarding, Iterator[Batch]):
     """Lazy Grain reader with owner-published positions and counters."""
 
     @property
@@ -288,9 +285,6 @@ class _PerShare(Forwarding):
             if self._saved is not None:
                 self._read.set_state(self._saved)
         return self._read
-
-    def __iter__(self) -> Iterator[Batch]:
-        return self
 
     def __next__(self) -> Batch:
         reader = self._reader()
@@ -458,16 +452,13 @@ def statistics_of(sources: Sequence[_Statistics]) -> Mapping[str, float]:
     return {**data_metrics([*corpora.values(), *read.values()]), **totals}
 
 
-class Replayed:
+class Replayed(Iterator[Batch]):
     """A Grain iterator whose first element was read already (`dew.data.handed.native_loader`'s probe of the
     batch): it gives that element first, then reads on, its position the one before it until it is given."""
 
     def __init__(self, source: pygrain.DatasetIterator, first: Batch, before):
         # The element and the position before it, let go once given: the stream holds no batch past it.
         self._source, self._held = source, (first, before)
-
-    def __iter__(self):
-        return self
 
     def __next__(self) -> Batch:
         if self._held is not None:

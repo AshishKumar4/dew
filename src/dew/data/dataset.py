@@ -988,7 +988,7 @@ def batch_digest(batch: Batch) -> str:
     return content_fingerprint(batch, opaque=True).hex()
 
 
-class Replayed(Forwarding):
+class Replayed(Forwarding, Iterator[Batch]):
     """The batches of a stream declared to read the same batches each time
     `reopen()` opens it, positioned by how many it has read and a digest of
     the last.
@@ -1004,9 +1004,6 @@ class Replayed(Forwarding):
         self._reopen = reopen
         self._source: Iterator[Batch] | None = iter(reopen()) if source is None else source
         self._read, self._last = 0, None
-
-    def __iter__(self):
-        return self
 
     def __next__(self) -> Batch:
         if self._source is None:

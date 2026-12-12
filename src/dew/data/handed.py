@@ -20,7 +20,7 @@ type Handed = pygrain.MapDataset | pygrain.IterDataset | Mapping[str, np.ndarray
 elements, or arrays whole."""
 
 
-class _Whole:
+class _Whole(Iterator[Batch]):
     """The same batch every step, the arrays a run was handed whole; its position the steps read. It
     never runs out (`Identified.ends`), and names what it reads as a stream Dew names no further does:
     by its type (`stream_identity`)."""
@@ -32,9 +32,6 @@ class _Whole:
 
     def identity(self) -> str:
         return type(self).__name__
-
-    def __iter__(self):
-        return self
 
     def __next__(self) -> Batch:
         self.read += 1
@@ -53,7 +50,7 @@ def _held(batch: Batch, partition: DataPartition, width: int) -> Batch:
     return partition.filled(batch, -(-width // shards) * partition.row_multiple)
 
 
-class _Shared(Forwarding):
+class _Shared(Forwarding, Iterator[Batch]):
     """Read a native stream's share. A held pass remembers its widest batch, including across restore;
     training keeps the provider's position unchanged."""
 
@@ -65,9 +62,6 @@ class _Shared(Forwarding):
     @property
     def ends(self) -> Ends:
         return "never" if self._endless else super().ends
-
-    def __iter__(self):
-        return self
 
     def __next__(self) -> Batch:
         batch = next(self._source)
