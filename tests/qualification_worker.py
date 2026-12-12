@@ -140,6 +140,7 @@ def run(directory: Path, mode: str) -> None:
                                              optax.adamw(0.003, weight_decay=0.01)), key=jax.random.key(11),
                       accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True), checkpoints=checkpoints,
                       tracker=Interrupting(out / "metrics"))
+
     def fit():
         return trainer.fit(data, steps=STEPS, log_every=1, checkpoint_every=CHECKPOINT_STEP)
 

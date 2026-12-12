@@ -996,7 +996,7 @@ def batch_statistics_shapes[LossT, EffectsT](
         split: int) -> tuple[jax.ShapeDtypeStruct, ...] | None:
     """The shapes of `objective.batch_statistics` for a step read in `split` microbatches; None where
     `split` is 1 or the objective states none."""
-    if split <= 1:
+    if split <= 1 or type(objective).batch_statistics is Objective.batch_statistics:
         return None
     variables = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), state.variables)
 

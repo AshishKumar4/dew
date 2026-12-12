@@ -32,12 +32,10 @@ from __future__ import annotations
 
 import collections
 import dataclasses
-import functools
 import hashlib
 import itertools
 import json
 import logging
-import operator
 import os
 import threading
 import time
@@ -180,12 +178,14 @@ class Needs:
 
         for groups, table in ((added.groups, self.collective), (added.exchanges, self.exchanged)):
             for group in groups:
+                size = _at(table, len(group))
                 for gpu in group:
-                    charge(gpu, _at(table, len(group)))
+                    charge(gpu, size)
         for clique, pairs in added.permutes.items():
             if clique not in made.permutes:
+                size = _at(self.permuted, len(clique))
                 for gpu in clique:
-                    charge(gpu, _at(self.permuted, len(clique)))
+                    charge(gpu, size)
             for source, target in pairs:
                 at_source, at_target, beside = self.connections.get((source, target), (0, 0, 0))
                 charge(source, at_source)
@@ -430,17 +430,20 @@ class Resident:
             self.settled.discard(key)
             self.watched.discard(key)
 
-    def ahead(self, gpus: tuple[int, ...], key: int | None) -> tuple[Collectives, dict[int, int]]:
-        """What every other program admitted on `gpus` that has not run makes as it first runs, which no
-        reading of free memory counts yet: their communicators together, and on each GPU their loads, with
-        the program `key` names's own where it has not run (none of a program of no identity); each load the
-        most a first run took there (`cost`), `PROGRAM_FLOOR` before any."""
-        others = [pending for held, pending in self.pending.items()
-                  if held != key and set(pending.gpus) & set(gpus)]
-        made = functools.reduce(operator.or_, (pending.made for pending in others), Collectives())
+    def ahead(self, gpus: tuple[int, ...], key: int | None
+              ) -> tuple[Collectives, dict[int, int], Collectives]:
+        """Count pending loads on these GPUs, separating their groups from the process-wide reserve."""
+        waiting, every = Collectives(), self.held
+        loads = dict.fromkeys(gpus, 0)
+        for held, pending in self.pending.items():
+            every |= pending.made
+            if held != key and (shared := loads.keys() & pending.gpus):
+                waiting |= pending.made
+                for gpu in shared:
+                    loads[gpu] += 1
         own = key is not None and key not in self.settled
-        return made, {gpu: (own + sum(gpu in pending.gpus for pending in others))
-                      * self.cost.get(gpu, PROGRAM_FLOOR) for gpu in gpus}
+        charges = {gpu: (own + n) * self.cost.get(gpu, PROGRAM_FLOOR) for gpu, n in loads.items()}
+        return waiting, charges, every
 
     def joined(self, sizing: Sizing, assignment: tuple[int, ...], processes: int,
                before: Free, after: Free) -> Sizing:
@@ -496,9 +499,7 @@ class Resident:
         with self.lock:
             self._forget_released()
             gpus = () if loaded is None else loaded.gpus
-            waiting, loads = self.ahead(gpus, None if loaded is None else loaded.key)
-            every = functools.reduce(operator.or_, (pending.made for pending in self.pending.values()),
-                                     self.held)
+            waiting, loads, every = self.ahead(gpus, None if loaded is None else loaded.key)
             needed = needs.needed(every | made, room, runtime=True)
             # Its communicators and those of every program not yet run on its GPUs that no program that ran
             # made, each counted once, beside their loads: on its own GPUs, which it alone loads on.
@@ -523,10 +524,10 @@ class Resident:
             if loaded is None:
                 # A program of no identity, which no run of it is taken by, is held as made.
                 self.held = self.held | made
-            elif loaded.key not in self.settled:
+            elif loaded.key not in self.settled and loaded.key not in self.pending:
                 own = needs.needed(made, room, runtime=False, made=self.held)
-                self.pending.setdefault(loaded.key, Pending(loaded.gpus, made, {
-                    gpu: own.get(gpu, 0) for gpu in loaded.gpus}))
+                self.pending[loaded.key] = Pending(loaded.gpus, made, {
+                    gpu: own.get(gpu, 0) for gpu in loaded.gpus})
 
 
 @dataclasses.dataclass(frozen=True)

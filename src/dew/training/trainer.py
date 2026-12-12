@@ -97,12 +97,11 @@ from dew.optim_schedules import (
     scaled_rates,
     schedule_states,
     settable_rates,
-    with_horizons,
     with_rates,
 )
 from dew.registry import Unrecordable
 from dew.scores import Summary
-from dew.state import MODEL_STATE, Accumulation, TrainState, apart, drawn_in, occupied, together
+from dew.state import MODEL_STATE, TrainState, apart, drawn_in, occupied, together
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
@@ -143,13 +142,12 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
-from dew.training._windows import Windowing, empty_window
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held, planned_over
 from dew.training.cooldown import Cooldowns, Pending, check_branches, decay, resolved, schedule_ended
-from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set, windowed
+from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
 from dew.training.distributed import (
     HELD_APART,
@@ -674,12 +672,10 @@ class Trainer(Generic[Loss, Effects]):
         bound, device = functools.partial, compiler.phase_passes.device
         return Stepping(self._settings(objective), bound(self._step_key, objective, compiler), self.shardings,
                         bound(self._loss_shape, objective=objective, device=device), self._staging,
-                        bound(empty_window, self._windowing(device), objective=objective), device,
+                        compiler.phase_passes.sampled is not None, device,
                         bound(self._step_body, objective=objective),
                         bound(fetched_state, layout=self.layout), self._traced_on, self._shape,
-                        self._validation, self._builds_window,
-                        bound(self._window_of, objective=objective, device=device),
-                        bound(self._commit_body, objective=objective))
+                        self._validation, bound(self._commit_body, objective=objective))
 
     @functools.cached_property
     def _staging(self) -> StageLocal:
@@ -900,7 +896,7 @@ class Trainer(Generic[Loss, Effects]):
     def _configured(self, state: TrainState) -> TrainState:
         """`state` with the operands its optimizer holds of each param group this run configures, set
         together: its rates (`OptimConfig.rates`, `with_rates`), its bounds (`OptimConfig.bounds`,
-        `with_bounds`) and its scheduled solvers' step horizons (`OptimConfig.horizons`, `with_horizons`),
+        `with_bounds`) and its scheduled solvers' step horizons (`OptimConfig.horizons`),
         which its step reads as operands: its step and its start are one program at any length of run, a
         rehearsal's or a restart's served from the persistent cache, and a resumed or supplied state trains at
         the rate and within the bounds this run states, not the ones it held. Set on the state a run places,
@@ -914,8 +910,8 @@ class Trainer(Generic[Loss, Effects]):
         schedules = {group: rate for group, (rate, _) in config.grouped_rates().items()
                      if isinstance(rate, ScheduleBase)}
         rates, bounds = config.rates(), config.bounds()
-        return rates_set(state, lambda held: with_horizons(with_bounds(with_rates(held, rates), bounds),
-                                                           horizons, schedules, steps))
+        return rates_set(state, lambda held: with_bounds(with_rates(held, rates, horizons, schedules, steps),
+                                                         bounds))
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -995,45 +991,14 @@ class Trainer(Generic[Loss, Effects]):
 
     def _loss_shape(self, state: TrainState, batch: Batch, window: int, split: int = 1, *,
                     objective: Objective[Loss, Effects], device: tuple[DeviceStep, ...]):
-        """The loss's program (`dew.training.transaction.traced_loss`, which narrow copies read) and its
-        shapes, drawn (`generation.drawing`): every selector its generic program, so no launch is derived,
-        traced or certified here that the step's own trace makes again, the parameters read as a templated
-        trace reads them (tests/test_narrow.py; row 11803: the loss's trace was a third of an every-template
-        ahead compile's main thread, its compile 264 s to 112 s drawn, FS-11803-LOSSDRAWN), over the batch
-        its `device` steps make."""
+        """Trace the model inputs once for both the loss and its window. Drawing uses generic kernels."""
         from dew.nn.kernels.generation import drawing
 
         loss, (variables, *rest) = traced_loss(objective, state, window, split)
         with drawing():
-            return jax.make_jaxpr(loss, return_shape=True)(variables, model_shapes(device, batch), *rest)
-
-    def _builds_window(self, state: TrainState, candidate: Candidate, window: int) -> bool:
-        """Whether a step of `window` microbatches over `state` builds its window first (`_window_of`): a
-        state that holds none, or one whose window replays other shapes, as a ramp's stage's or a phase's
-        of other device steps does, each beginning where an update does, or sums its gradient laid out
-        otherwise (`Accumulation.sums`: an earlier Dew's, holding no looped block's copies)."""
-        held, laid = state.window, candidate.prepared.window
-        return window > 1 and self.step is None and (held is None or not held.replays(laid)
-                                                     or not held.sums(laid))
-
-    def _windowing(self, device: tuple[DeviceStep, ...]) -> Windowing:
-        """What its runs' empty windows are built by (`empty_window`), the records its `device` steps make."""
-        return Windowing(self.step is not None, functools.partial(model_shapes, device), self.shardings,
-                         self.phase_passes.sampled is not None)
-
-    def _window_of(self, state: TrainState, candidate: Candidate, window: int,
-                   donor: Accumulation | None = None, *, objective: Objective[Loss, Effects] | None = None,
-                   device: tuple[DeviceStep, ...] | None = None) -> TrainState:
-        """`state` with the accumulation `window` microbatches of `candidate`'s pool in, empty, on its shards
-        (`windowed`), built over `donor`, the empty window it replaces, where given: what a run's first step
-        of a window builds, and a run compiled ahead compiles (`dew.training.ahead.started`), its records
-        those its `device` steps make, the step being compiled's where not given (`PhasePasses.device`)."""
-        return windowed(lambda state, rows, *, shape_only: empty_window(
-            self._windowing(self.phase_passes.device if device is None else device), state, rows,
-            candidate.shapes, window=window,
-            split=window // self.accumulation, shape_only=shape_only, donor=donor,
-            objective=self.objective if objective is None else objective), state, candidate.micro,
-            self.shardings)
+            records = model_shapes(device, batch)
+            program, shapes = jax.make_jaxpr(loss, return_shape=True)(variables, records, *rest)
+        return program, shapes, records
 
     @contextlib.contextmanager
     def _traced_on(self, mesh: Mesh | AbstractMesh,

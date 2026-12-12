@@ -1077,7 +1077,8 @@ def replicated_checkpoint(tmp_path_factory):
     from dew._position import REPLICATED
 
     directory = tmp_path_factory.mktemp("replicated-checkpoint")
-    reports = run_pool("fit", directory / "out", 2, run_dir=directory / "run", **replicated_flags(POOL_STEPS))
+    reports = run_pool("fit", directory / "out", 2, run_dir=directory / "run",
+                       **replicated_flags(POOL_STEPS))
     positions = {report["dataset_state"] for report in reports}
     assert len(positions) == 1, "the processes saved different elastic positions"
     assert REPLICATED in json.loads(positions.pop())

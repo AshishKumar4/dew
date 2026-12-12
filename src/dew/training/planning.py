@@ -36,7 +36,7 @@ from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.host import snapshot
-from dew.distributed.placement import Layout, MeshSpec, Placement, explicit_axes, placed_bytes
+from dew.distributed.placement import Layout, MeshSpec, Placement, device_bytes, explicit_axes, placed_bytes
 from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import OuterProgram, compiler_options, program_key, running, shapes_of
@@ -51,7 +51,7 @@ from dew.nn.protocols import (
 )
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
-from dew.state import TrainState, WindowCount, apart, local_count, together
+from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window, local_count, together
 from dew.telemetry.compiles import Costs
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.profile import Profiler, active_profile
@@ -173,6 +173,11 @@ class Candidate:
     """Trace supplying named residuals for the forecast."""
     share: float = 1.0
     """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
+
+    def new_window(self, state: TrainState) -> Accumulation | None:
+        """Only a fresh or empty, incompatible window needs the planned allocation."""
+        pending = self.prepared.window
+        return pending if pending is not None and not kept_window(state.window, pending, read=True) else None
 
     @property
     def lowered(self) -> jax.stages.Lowered:
@@ -1202,8 +1207,9 @@ class FitSearch[LossT, EffectsT]:
         if planned is not None:
             winner = planned.candidate.lowered
             stepped.add(self.compiled_key(winner, planned.options))
-            if planned.sampled is not None and planned.sampled.lowered is not None:
-                stepped.add(self.compiled_key(planned.sampled.lowered, planned.options))
+            for companion in (planned.sampled, planned.commit):
+                if companion is not None and companion.lowered is not None:
+                    stepped.add(self.compiled_key(companion.lowered, planned.options))
         for key in self.holding - stepped:
             self.executables.pop(key, None)
         self.holding &= stepped
@@ -1386,14 +1392,10 @@ class FitSearch[LossT, EffectsT]:
         if ahead is not None:
             executable, self.ahead = admitted_or_missed(lambda: ahead.taken(candidate.lowered, options),
                                                         self.refusals), None
-        elif candidate.sampled is None and kept is not None:
+        elif kept is not None:
             executable, taken = kept, True
         else:
-            # A run that inspects compiles its sampled step beside the step, at once
-            # (`compiling.attempts`), its compile kept only where the step fits, as the step's own is kept
-            # first: until the search has missed once, past which most of its compiles miss and the
-            # sampled step is lowered and compiled for a step that fits alone (below), where each missed
-            # rung lowered, traced and compiled it for nothing (rows 8411, 10960).
+            # Start the sampled compile alongside the first step. After a miss, admit the step first.
             missed = any(not probe.fits for probe in self.probes)
             early = None if candidate.sampled is None or missed else candidate.sampled()
             firsts = compiling.attempts([(candidate.lowered, options)]
@@ -1409,12 +1411,7 @@ class FitSearch[LossT, EffectsT]:
             candidate.lowered, options)
         if (relowered is not None and executable is not None and (fit or self.provisional)
                 and not limit_exited(executable)):
-            # Under the program it compiled: the relowered one past a spill, which a plan after it lowers
-            # directly, the spill's refusal held for the process. One that misses on the devices the step
-            # runs on is no step's, its device code held for nothing; one XLA stopped at its limit runs
-            # nowhere, a provisional search's miss sized alone.
-            self.executables.hold(key, executable, code_bytes(executable))
-            self.holding.add(key)
+            self._retain(key, executable)
         elif kept is not None and executable is kept and not fit and not self.provisional:
             self.executables.pop(key, None)
         self.sampled = None
@@ -1429,34 +1426,18 @@ class FitSearch[LossT, EffectsT]:
                     lambda: sampled_ahead.taken(sampled, jax.devices(), options), self.refusals)
                 self.sampled = None if loaded is None else Companion(sampled, loaded)
             else:
-                # The one compiled beside the step's, but where the step was lowered afresh past a spill,
-                # which its sampled step is then too, as one lowered after the step's compile would be.
                 beside = early if relowered is not None and relowered.last is None else None
-                lowered = [candidate.sampled() if beside is None else beside]
-
-                def resampled() -> jax.stages.Lowered:
-                    """The sampled step lowered afresh, its launches derived past a spilled one's
-                    config."""
-                    again = self.relowering(split).sampled
-                    assert again is not None
-                    lowered.append(again())
-                    return lowered[-1]
-                compiled = compiled_if_it_fits(lowered[0], options, self.refusals, relower=resampled,
+                self.sampled = self._companion(split, candidate.sampled() if beside is None else beside,
+                                               options, sampled=True,
                                                first=None if beside is None else firsts[1])
-                self.sampled = (None if compiled is None
-                                else Companion(lowered[-1], compiled))
             # Admitted by the plan whichever compiled it, ahead or here (training.md: the sampled step is
             # admitted by the same memory plan).
             judged = None if self.sampled is None else self.sampled.executable
             fit, headroom, admitted = self.fitting(judged, candidate, options)
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
-            # The commit of the window its microbatches pool apart, compiled under the step's options and
-            # admitted by the same memory plan: the run holds it beside the step and calls it once a step,
-            # over the step's state, its window full and its optimizer's temporaries its own.
-            committing = candidate.commit()
-            compiled = compiled_if_it_fits(committing, options, self.refusals,
-                                           relower=functools.partial(self._recommitted, split))
+            self.commit = self._companion(split, candidate.commit(), options)
+            compiled = None if self.commit is None else self.commit.executable
             committed, commit_room, _ = self.fitting(compiled, candidate, options)
             if compiled is None or not committed:
                 # Where its commit apart does not fit beside the state as the devices hold it now, the
@@ -1467,7 +1448,6 @@ class FitSearch[LossT, EffectsT]:
                 retry = self.measured(split, self.lowering(split))
                 retried = dataclasses.replace(retry[3], compile_seconds=time.perf_counter() - began)
                 return *retry[:3], retried, retry[4]
-            self.commit = Companion(committing, compiled)
         seconds = time.perf_counter() - began
         # Its memory the executable's whose fit it states, the sampled step's where it stood for the step: one
         # measurement its refusal, its diagnostics and its splits' forecast all read.
@@ -1477,11 +1457,31 @@ class FitSearch[LossT, EffectsT]:
                                     admitted=admitted, commit=commit_room)
         return options, candidate, executable, probe, judged
 
-    def _recommitted(self, split: int) -> jax.stages.Lowered:
-        """The commit lowered afresh past a kernel that spilled (`Relowered`), its step's beside it."""
-        again = self.relowering(split).commit
-        assert again is not None
-        return again()
+    def _retain(self, key: ExecutableKey, executable: jax.stages.Compiled) -> None:
+        self.executables.hold(key, executable, code_bytes(executable))
+        self.holding.add(key)
+
+    def _companion(self, split: int, lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
+                   *, sampled: bool = False, first: compiling.Attempt | None = None) -> Companion | None:
+        """Reuse an inspected step or commit under the same bound as its step. Admission still runs."""
+        kept = None if first is not None else self.executables.get(self.compiled_key(lowered, options))
+        if all(self.gather(kept is not None)) and kept is not None:
+            return Companion(lowered, kept)
+
+        def again():
+            nonlocal lowered
+            step = self.relowering(split)
+            lower = step.sampled if sampled else step.commit
+            assert lower is not None
+            lowered = lower()
+            return lowered
+
+        compiled = compiled_if_it_fits(lowered, options, self.refusals, relower=again, first=first)
+        if compiled is None:
+            return None
+        if not limit_exited(compiled):
+            self._retain(self.compiled_key(lowered, options), compiled)
+        return Companion(lowered, compiled)
 
     def fits_here(self, split: int) -> bool:
         if self.ruled_out(split):
@@ -1560,8 +1560,8 @@ class FitSearch[LossT, EffectsT]:
                   if (limit := device_memory(device).get("bytes_limit")) is not None]
         if devices and len(limits) == len(devices):
             state = apart(dataclasses.replace(candidate.prepared, compute=None))
-            over = max(placed_bytes(state, device=device, memory="device") - limit
-                       for device, limit in limits)
+            sizes = device_bytes(state, devices, memory="device")
+            over = max(sizes[device] - limit for device, limit in limits)
         read = [value for value in self.gather(over) if value is not None]
         if read and max(read) > 0:
             self.alone[split] = max(read)

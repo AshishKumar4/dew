@@ -279,7 +279,7 @@ class Evaluation:
         pooled = (MeshSpec().build() if mesh is None else mesh) if jax.process_count() > 1 else None
         if pooled is not None and not key.committed:
             # On every device of the pass's mesh, as a run's state holds its key: the programs a pool compiles
-            # alike over its folds (`_compiled_alike`) are then those it runs, where an uncommitted key's fold
+            # alike over its folds (`_compile_scores`) are then those it runs, where an uncommitted key's fold
             # compiles placed and runs unplaced. Its words placed from the host, as JAX
             # places no device array on devices of other processes.
             words = jax.device_put(np.asarray(jax.random.key_data(key)), NamedSharding(pooled, P()))
@@ -575,9 +575,12 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                 signature = batch_signature(device)
                 if scored == 1 or signature not in compiled:
                     compiled.add(signature)
-                    _compiled_alike(objective, variables, device, context, scored, mesh, split=split,
-                                    loss=loss, evaluate=evaluating, score_key=score_key, first=first)
-                    first = device if not scored else None
+                    # Retain the first report's shapes just until we have an actual second batch.
+                    prepare = functools.partial(_compile_scores, objective, variables, (device,), context,
+                                                mesh, loss, evaluating, score_key, prior=first, start=scored)
+                    built = _admitting(mesh, f"{split} evaluation's programs compiled at batch {scored}",
+                                       prepare)
+                    first = built if not scored else None
             if evaluating or loss:
                 # The objective scores under the mesh, as the step trains
                 # under it: the model's placements and its sequence and stage
@@ -750,41 +753,34 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         _close_source(iterator)
 
 
-def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate, key, *, reduce=True):
-    """Build one report for each shape, including addition and reduction of per-pass statistics."""
-    totals, passes = _LossSums(), []
+def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate, key, *,
+                    prior=None, start=0):
+    """Extend the shape-only warm pass, including the sum only when a second batch exists."""
+    totals, passes = (_LossSums(), []) if prior is None else prior
     with jax.set_mesh(mesh):
-        for index, batch in enumerate(batches):
+        for index, batch in enumerate(batches, start=start):
             _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
                           score_key=key, loss_sums=totals, passes=passes)
-        if reduce:
+        if start < WARM_BATCHES:
             for sums in (totals, *(held for _, held in passes)):
                 sums.reduction(objective, mesh)
+    return totals, passes
 
 
-def _admitting(mesh: Mesh, phase: str, prepare: Callable[[], None]) -> None:
+def _admitting[T](mesh: Mesh, phase: str, prepare: Callable[[], T]) -> T:
     """Share any compilation or admission failure before running a collective."""
     from dew.communicators import admit_pool_program
 
     def admit():
         with collecting() as programs:
-            prepare()
+            result = prepare()
         if jax.process_count() > 1:
             for executable in programs.live.values():
                 admit_pool_program(executable, mesh)
 
-    agreed(phase, admit)
+        return result
 
-
-def _compiled_alike(objective: Objective[Loss, Effects], variables: Variables, batch: Batch, context: Step,
-                    index: int, mesh: Mesh, *, split: str, loss: bool, evaluate: bool, score_key: jax.Array,
-                    first: Batch | None) -> None:
-    """Compile a sum only when the second batch exists, even when its signature repeats."""
-    def prepare():
-        prefix = [batch] if first is None else [first, batch]
-        _compile_scores(objective, variables, prefix, context, mesh, loss, evaluate, score_key,
-                        reduce=index < WARM_BATCHES)
-    _admitting(mesh, f"{split} evaluation's programs compiled at batch {index}", prepare)
+    return agreed(phase, admit)
 
 
 def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
@@ -872,7 +868,7 @@ def _scored_batch(objective: Objective[Loss, Effects], variables: Variables, bat
     """What the objective produces of one placed batch, its scoring dispatched under one agreement
     (`_dispatched`), with its loss statistics added to `loss_sums` and each of its passes' to that pass's
     (`passes`, grown to as many as its report holds): `_score_split`'s batch before its metrics merge it,
-    and a pool's compiled alike before it runs (`_compiled_alike`)."""
+    and a pool's compiled alike before it runs (`_compile_scores`)."""
     statistics, produced = agreed(f"scoring batch {index}", lambda: _dispatched(
         objective, variables, batch, context, index, loss=loss, evaluate=evaluate, score_key=score_key))
     loss_sums.add(statistics)
@@ -1148,7 +1144,7 @@ class Evaluator[L, E]:
             if not scored:
                 _context(state.key, 0, schedule, schedule, averaged)
             for (name, suite, loss), kept in itertools.product(scored, kinds):
-                if batches is not None and name not in batches:
+                if (batches is not None and name not in batches) or (both and kept and suite.metrics):
                     continue
                 warmed_ahead(self.objective, state.variables, suite.data,
                              self.mesh, key=state.key, schedule=schedule, averaged=averaged,
