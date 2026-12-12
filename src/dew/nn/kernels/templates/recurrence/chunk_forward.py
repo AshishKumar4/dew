@@ -392,13 +392,15 @@ class _Run:
 
 
 def _scalar_prefix(g, decays, taken, chunks, chunk, heads):
-    """Lay both compensated scalar prefix words out for each head's walkers."""
+    """Lay both compensated scalar prefix words out for each head's walkers, `[heads, chunks * chunk]` each:
+    a token's decays laid a head's chunks a row before the prefix's reduce-window (`algebra.prefix`), which
+    then writes both words in the walkers' layout, where transposing its two outputs after it took launches
+    of XLA's own."""
     if g.ndim == 1:
         count = jnp.minimum(jnp.arange(1, chunk + 1), taken[:, None]).astype(g.dtype)
-        halves = algebra.constant_prefix(g, count)
-    else:
-        halves = algebra.prefix(decays.reshape(chunks, chunk, -1))
-    return tuple(x.reshape(chunks * chunk, heads).T for x in halves)
+        return tuple(x.reshape(chunks * chunk, heads).T for x in algebra.constant_prefix(g, count))
+    by_head = decays.reshape(chunks, chunk, heads).transpose(2, 0, 1)[..., None]
+    return tuple(x.reshape(heads, chunks * chunk) for x in algebra.prefix(by_head))
 
 
 def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool, delta: bool,
