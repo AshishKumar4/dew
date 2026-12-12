@@ -602,10 +602,10 @@ def test_a_ternary_weight_product_holds_every_order():
     x_f32 = x.astype(jnp.float32)
     peak = jnp.max(jnp.abs(x_f32), axis=-1)
     safe_peak = jnp.where(peak > 0, peak, jnp.float32(1.0))
-    x_int = jnp.clip(jnp.round(prec.divided(x_f32, safe_peak[:, None]) * jnp.float32(127.0)),
+    x_int = jnp.clip(jnp.round(prec.correctly_rounded_divide(x_f32, safe_peak[:, None]) * jnp.float32(127.0)),
                      -128.0, 127.0).astype(jnp.bfloat16)
     dot_int = jax.lax.dot(x_int, w_bf16, preferred_element_type=jnp.float32)
-    prod_int = prec.divided(dot_int, jnp.float32(127.0))
+    prod_int = prec.correctly_rounded_divide(dot_int, jnp.float32(127.0))
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
     x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
@@ -1077,7 +1077,7 @@ def test_a_routers_differentiation_report_holds_every_order():
 
 
 def test_an_expert_softmax_holds_every_order():
-    """`moe.expert_softmax`, a custom derivative: its value summed once and divided as IEEE divides,
+    """`moe.expert_softmax`, a custom derivative: each exponential over their sum (`precision.fp32_sum`),
     its tangent a softmax's (`categorical.softmax_tangent`)."""
     from dew.nn import moe
 

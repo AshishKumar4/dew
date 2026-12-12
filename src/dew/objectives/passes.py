@@ -129,7 +129,7 @@ def exiting[M](model: M) -> M:
     what a loss that scores each pass's exit runs. The model as it stands where its loop already exits
     every pass (`Loop.exiting`: an exit gate)."""
     assert isinstance(model, Looped) and isinstance(model, Looping) and model.loop is not None
-    if model.loop.exiting:
+    if model.loop.exiting_passes == model.loop.steps - 1:
         return model
     passing = model.with_passes(exits=True)
     assert passing is not None, "a model whose loop exits no pass is refused first (`PassWeights.of_model`)"

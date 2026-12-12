@@ -59,8 +59,8 @@ def apg_holds_its_projection():
     edges = {name: (*(np.asarray([value], np.float32) for value in (conditional, unconditional)), scale,
                     threshold)
              for name, (conditional, unconditional, scale, threshold) in APG_CASES.items()}
-    # Dew's own program, whose compile takes the divisions it asks to round to nearest
-    # (`divided_exactly`), as a guided walk's does.
+    # Dew's own program, its quotients correctly rounded (`precision.correctly_rounded_divide`), as a guided
+    # walk's are.
     found = {name: np.asarray(ahead_arm(owned_program(functools.partial(_apg_guided, scale=scale,
                                                                         threshold=threshold)),
                                         f"APG at {name}")(conditional, unconditional))

@@ -9,7 +9,7 @@ from flax import struct
 from jax import lax
 
 from dew.diffusion.schedules.discrete import DiscreteNoiseScheduler
-from dew.nn.precision import divided, scaled
+from dew.nn.precision import scaled
 from dew.nn.programs import on_host
 
 from .common import Stateless, _check_endpoint_domain, _push, _unit_noise, holds
@@ -189,7 +189,7 @@ class PNDM:
             if k == 2:
                 combined = (3 * e0 - e1) / 2
             elif k == 3:
-                combined = divided(23 * e0 - 16 * e1 + 5 * e2, 12)
+                combined = (23 * e0 - 16 * e1 + 5 * e2) / 12
             else:
                 combined = scaled(55 * e0 - 59 * e1 + 37 * e2 - 9 * e3, 1 / 24)
             return _pndm_step(x, combined, rates_t, rates_step)

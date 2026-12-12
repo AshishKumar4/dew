@@ -1,9 +1,10 @@
 """Dew: an NVFP4 operand quantized in one launch (`launch`) at a supplied tensor scale (a delayed recipe's):
 each 16 values' E4M3 scale and their E2M1 codes, two a byte, the blocks along the source's last axis or, for a
 product that contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows
-with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile, whose division is the run's
-(`precision.divided`: the kernel's own fast fp32 division by default, `div.rn.f32` in the accurate forms) and
-whose E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is XLA's whole-tensor reduction
+with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile, whose division is
+`bits.nvfp4_quotient`'s (the kernel's own fast fp32 division by default, PTX's `div.rn.f32` under the
+accurate forms), and whose
+E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is XLA's whole-tensor reduction
 first, so its quantization stays XLA's (`formats.NvFp4Block.quantized`). Its selector (`QUANTIZE`) takes the
 launch where a receipt measured it (`RECEIVED`, none yet) or a call names it, else XLA's arithmetic."""
 
@@ -15,7 +16,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 from dew.algebra import bits
-from dew.nn import precision
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.generation import Choice
@@ -57,7 +57,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
     `[..., depth, rows / 16]`; interpreted by Pallas where `interpret`. `over`, the per-element quotient
-    (`bits.nvfp4_blocks`' hook): the run's (`precision.divided`) where None, or a check's own. `live`, an
+    (`bits.nvfp4_blocks`' hook): the run's (`bits.nvfp4_quotient`) where None, or a check's own. `live`, an
     int32 scalar: each matrix's rows (the last axis but one) from it on read as zeros, every row read where
     None."""
     depth = x.shape[-1]
@@ -74,7 +74,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     codes, scales = launches.pallas_call(
         lambda x_ref, tensor_ref, live_ref, codes_ref, scales_ref: _quantize(
             x_ref, tensor_ref, live_ref, codes_ref, scales_ref, transpose=transpose, rows=rows, period=period,
-            tile=tile, over=over or precision.divided),
+            tile=tile, over=over or bits.nvfp4_quotient(jnp.float32)),
         out_shape=(jax.ShapeDtypeStruct(codes_shape, jnp.uint8),
                    jax.ShapeDtypeStruct(scales_shape, jnp.uint8)),
         grid=(pl.cdiv(groups * rows, tile[0]), pl.cdiv(depth, tile[1])),

@@ -43,7 +43,7 @@ from dew.algebra.forms import Refused
 from dew.nn import float_bits
 from dew.nn.derivatives import contracted
 from dew.nn.float_bits import exact_power2
-from dew.nn.precision import correctly_rounded_divide, power2, two_product, two_sum
+from dew.nn.precision import power2, two_product, two_sum
 from dew.nn.programs import register_entrywise
 from dew.nn.sharding import varied_alike, varying as sharding_varying  # the union; `varying` types by it
 
@@ -333,20 +333,6 @@ def one_like(x: jax.Array) -> Scaled:
 def mul(a: Scaled, b: Scaled) -> Scaled:
     """`a * b`: the significands' product (within [1, 4)), the exponents' sum."""
     return normalized(a.significand * b.significand, a.exponent + b.exponent, a.reach + b.reach + 2)
-
-
-def divided(numerator: jax.typing.ArrayLike, denominator: jax.typing.ArrayLike) -> jax.Array:
-    """`numerator / denominator` as the run's numerics divide (`generation.numerics`, read where the quotient
-    is traced): a float32 quotient correctly rounded on every backend under the accurate forms
-    (`precision.correctly_rounded_divide`), else the backend's own division (XLA:GPU's `div.full`, up to 2
-    ulps off): fast by default, accurate one option away. A quantizer's division (`bits.nvfp4_blocks`'s);
-    traced code alone, never a primitive's lowering, which runs in whatever context lowers it."""
-    from dew.nn.kernels.generation import numerics
-
-    numerator, denominator = jnp.asarray(numerator), jnp.asarray(denominator)
-    if numerics().forms == "accurate" and jnp.result_type(numerator, denominator) == jnp.float32:
-        return correctly_rounded_divide(numerator, denominator)
-    return numerator / denominator
 
 
 def neg(a: Scaled) -> Scaled:

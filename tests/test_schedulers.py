@@ -63,9 +63,9 @@ def min_snr_weights_are_the_authors(case: str, table: str):
     (tools/weighting_reference.py): Dew's weight (`MinSNR` through `Process`) on par with the authors' own
     `training_losses` in fp32 from their float64 run (check 1, over the seeds the recording declares). On
     a zero-terminal table the last step has zero SNR, which the authors weight as one. A GPU numerics cell
-    (tests/test_gpu_numerics.py): its SNR and weight are divisions the program asks the GPU to round to
-    nearest (`divided_exactly`), the witness of row 15448's process flag's removal, where with the GPU's
-    own fp32 division the weights stood several times the authors' distance from float64. The weight is
+    (tests/test_gpu_numerics.py): its SNR and weight are correctly rounded divisions
+    (`precision.correctly_rounded_divide`), where with the GPU's own fp32 division the weights stood several
+    times the authors' distance from float64 (row 15448). The weight is
     Dew's own program over the steps as a runtime operand, so its divisions run on the device, compiled
     as a training step's are."""
     transform, mean, weighting = MIN_SNR_CASES[case]

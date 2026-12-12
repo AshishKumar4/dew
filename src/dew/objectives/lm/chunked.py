@@ -66,9 +66,9 @@ from dew.nn.precision import (
     bf16_held_product,
     bf16_product,
     capped_logits,
-    compensated_sum,
     exact_float32,
     float32_einsum,
+    fp32_sum,
     head_product,
     paired_sum,
     rounded_operand,
@@ -541,7 +541,7 @@ def _capped(raw, cap, columns: _Columns, temperature: float):
     """A tile's logits from its fp32 head product `raw`, through the per-column terms, the softcap and
     the temperature (`capped_logits`), and the pullback `_head_backward` takes their cotangent through:
     the one head calculus the bounded, whole and fused heads share, each a schedule over it. The cap's
-    gradient sums the logits' shares of it, rounded once (`compensated_sum`), in the cap's own shape: the
+    gradient sums the logits' shares of it, rounded once (`fp32_sum`), in the cap's own shape: the
     plain reduction its transpose is rounds as it goes, and over a whole head's logits sat 1.58 times
     as far from float64 as the tiled head's sums of its tiles' on a CPU without YNNPACK's fusions."""
     if cap is None:
@@ -557,7 +557,7 @@ def _capped(raw, cap, columns: _Columns, temperature: float):
 
     def pulled(cotangent):
         d_raw, d_caps, d_terms = pullback(cotangent)
-        d_cap = compensated_sum(d_caps, axes).reshape(shape)
+        d_cap = fp32_sum(d_caps, axes).reshape(shape)
         return d_raw, d_cap.astype(jnp.asarray(cap).dtype), d_terms
 
     return logits, pulled

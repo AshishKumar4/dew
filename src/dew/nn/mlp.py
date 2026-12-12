@@ -40,7 +40,7 @@ from .joined import joined_dense, joins, plain_denses, projections_of
 from .kernels.generation import Choice
 from .kernels.projections import recipe_chain
 from .ngpt import NGPT, normed_hidden
-from .precision import at_least_fp32, compensated_sum, float32_dot_general, scaled, sqrt_or_zero
+from .precision import at_least_fp32, float32_dot_general, fp32_sum, scaled, sqrt_or_zero
 from .protocols import ProjectionGroup
 from .sharding import MLP_HIDDEN, LogicalAxes, constrain
 
@@ -81,12 +81,9 @@ def gaussian_cutoff(x, sparsity: float):
     # whose fp32 argument rounds to an end takes an infinite cutoff, as the reference's gate does.
     quantile = wide(scipy.special.erfinv(float(argument)))
     multiplier = jnp.asarray(quantile * wide(math.sqrt(2)), x.dtype)
-    # The mean and the deviation's mean square each summed rounded once (`compensated_sum`): a gate value
-    # near the cutoff keeps only its distance above it, which a cutoff off by an ulp or two moves by its
-    # whole size.
     def mean_of(values):
         """`values`' mean over the row, summed in at least fp32 and divided there, as `jnp.mean` does."""
-        total = compensated_sum(values.astype(wide), (values.ndim - 1,))[..., None]
+        total = fp32_sum(values.astype(wide), (values.ndim - 1,))[..., None]
         return (total / values.shape[-1]).astype(x.dtype)
 
     mean = mean_of(x)

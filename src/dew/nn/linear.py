@@ -62,7 +62,7 @@ from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.selection import Kernel, Op, Requirement, select
 from .norms import gated_rms_normalized
-from .precision import L2NORM_EPS, at_least_fp32, compensated_sum, float32_dot_general
+from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general, fp32_sum
 from .precision_values import asks_default_precision
 from .sharding import (
     HEADS,
@@ -803,12 +803,12 @@ def _shard_bias_forward(bias):
 
 
 def _shard_bias_backward(_, cotangent):
-    """A replicated weight's cotangent summed over the sequence shards accurately: the shards' partial
-    sums gathered and added by `compensated_sum` in one rounding, the total given on the first shard and
-    zero on the others, so the boundary's sum (`manual_map`'s transpose of a weight every shard reads)
-    adds only zeros to it. Its partials stay the shard's own reductions, XLA's at the shard's shape."""
+    """A replicated weight's cotangent summed over the sequence shards: the shards' partial sums gathered
+    and added (`fp32_sum`), the total given on the first shard and zero on the others, so the boundary's
+    sum (`manual_map`'s transpose of a weight every shard reads) adds only zeros to it. Its partials stay the
+    shard's own reductions, XLA's at the shard's shape."""
     partials = jax.lax.all_gather(cotangent, SEQUENCE_AXIS)
-    total = compensated_sum(partials, (0,))
+    total = fp32_sum(partials, (0,))
     return (jnp.where(jax.lax.axis_index(SEQUENCE_AXIS) == 0, total, jnp.zeros_like(total)),)
 
 
