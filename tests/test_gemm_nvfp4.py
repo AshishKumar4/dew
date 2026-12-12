@@ -971,12 +971,14 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
 
 
 def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
-    """`nvfp4_quantize.launch` against `NvFp4Block.quantized`'s XLA bytes, in both orientations, at a
-    supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and its neighbours,
-    both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in subnormal words 1 to
-    3. Compiled (a GPU tier cell), the launch dividing by `/`, an approximate division, moves some bytes:
-    `div.rn.f32`'s rounding is what holds them."""
+    """`nvfp4_quantize.launch` in the accurate forms against `NvFp4Block.quantized`'s XLA bytes, in both
+    orientations, at a supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and
+    its neighbours, both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in
+    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' division, an approximate one, moves
+    some bytes on rows at the codes' midpoints times three over a tensor scale of three, whose exact
+    quotients are the midpoints: `div.rn.f32`'s rounding is what holds them."""
     from dew.nn.kernels import nvfp4_quantize
+    from dew.nn.numerics import ACCURATE
 
     table = np.arange(1, 127, dtype=np.uint8).view(jnp.float8_e4m3fn).astype(np.float32)
     limits = np.stack([np.nextafter(6 * table, 0), 6 * table, np.nextafter(6 * table, np.inf)])
@@ -993,17 +995,18 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
     x = jnp.asarray(np.concatenate([blocks, np.zeros((-len(blocks) % 16, 16), np.float32)]))
     for scale in (np.float32(1), np.float32(3), np.float32(2.0 ** -130)):
         for source, transpose in ((x, False), (x.T, True)):
-            with generation.chosen(nvfp4_quantize="xla"):
-                want = formats.NvFp4Block.quantized(source, scale, transpose=transpose)
-            codes, scales = nvfp4_quantize.launch(source, scale, transpose=transpose, interpret=interpret)
+            with generation.run_precision(ACCURATE):
+                with generation.chosen(nvfp4_quantize="xla"):
+                    want = formats.NvFp4Block.quantized(source, scale, transpose=transpose)
+                codes, scales = nvfp4_quantize.launch(source, scale, transpose=transpose, interpret=interpret)
             got = formats.NvFp4Block.packed(codes, scales, scale)
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
     if not interpret:
-        moved = nvfp4_quantize.launch(x, np.float32(3), transpose=False, interpret=False,
-                                      over=lambda b, t: b / t)
-        with generation.chosen(nvfp4_quantize="xla"):
-            want = formats.NvFp4Block.quantized(x, np.float32(3))
+        tripled = x * 3  # each tie exact (seven significant bits), its quotient the tie itself
+        moved = nvfp4_quantize.launch(tripled, np.float32(3), transpose=False, interpret=False)
+        with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
+            want = formats.NvFp4Block.quantized(tripled, np.float32(3))
         held = formats.NvFp4Block.packed(*moved, np.float32(3))
         assert not np.array_equal(np.asarray(held.codes).view(np.uint8),
                                   np.asarray(want.codes).view(np.uint8))

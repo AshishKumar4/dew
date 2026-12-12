@@ -1,12 +1,12 @@
 """Dew: an NVFP4 operand quantized in one launch (`launch`) at a supplied tensor scale (a delayed recipe's):
 each 16 values' E4M3 scale and their E2M1 codes, two a byte, the blocks along the source's last axis or, for a
 product that contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows
-with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile, whose division is
-`precision.correctly_rounded_divide`'s (PTX's `div.rn.f32` in a Pallas Triton kernel, whose own fp32 division
-is approximate) and whose E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is
-XLA's whole-tensor reduction first, so its quantization stays XLA's (`formats.NvFp4Block.quantized`). Its
-selector (`QUANTIZE`) takes the launch where a receipt measured it (`RECEIVED`, none yet) or a call names it,
-else XLA's arithmetic."""
+with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile, whose division is the
+kernel's own fast fp32 division in the run's fast forms and `precision.correctly_rounded_divide`'s (PTX's
+`div.rn.f32`) in its accurate ones (`Numerics.forms`: fast by default, accurate one option away), and whose
+E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is XLA's whole-tensor reduction
+first, so its quantization stays XLA's (`formats.NvFp4Block.quantized`). Its selector (`QUANTIZE`) takes the
+launch where a receipt measured it (`RECEIVED`, none yet) or a call names it, else XLA's arithmetic."""
 
 import math
 
@@ -50,12 +50,12 @@ def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool
 
 
 def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,
-           warps: int = WARPS, over=correctly_rounded_divide) -> tuple[jax.Array, jax.Array]:
+           warps: int = WARPS, over=None) -> tuple[jax.Array, jax.Array]:
     """The launch over `x` (`[..., rows, depth]`) at the fp32 scalar `tensor`, `tile` and `warps`: codes two
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
     `[..., depth, rows / 16]`; interpreted by Pallas where `interpret`. `over`, the per-element quotient
-    (`bits.nvfp4_blocks`' hook): IEEE division's, or a check's mutation of it."""
+    (`bits.nvfp4_blocks`' hook): `quotient`'s where None, or a check's own."""
     depth = x.shape[-1]
     if transpose:
         groups, rows = math.prod(x.shape[:-2]), x.shape[-2]
@@ -67,7 +67,8 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
         laid = x.shape
     codes, scales = launches.pallas_call(
         lambda x_ref, tensor_ref, codes_ref, scales_ref: _quantize(
-            x_ref, tensor_ref, codes_ref, scales_ref, transpose=transpose, rows=rows, tile=tile, over=over),
+            x_ref, tensor_ref, codes_ref, scales_ref, transpose=transpose, rows=rows, tile=tile,
+            over=over or quotient()),
         out_shape=(jax.ShapeDtypeStruct(codes_shape, jnp.uint8),
                    jax.ShapeDtypeStruct(scales_shape, jnp.uint8)),
         grid=(pl.cdiv(groups * rows, tile[0]), pl.cdiv(depth, tile[1])),
@@ -76,6 +77,15 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     stored = jax.lax.bitcast_convert_type(scales, NVFP4.scale)
     return (codes.reshape(*laid[:-1], laid[-1] // 2),
             stored.reshape(*laid[:-1], laid[-1] // NVFP4.depth))
+
+
+def quotient():
+    """The launch's per-element quotient in the run's forms (`Numerics.forms`): the kernel's own fast fp32
+    division in the fast forms, IEEE division's rounded to nearest (`precision.correctly_rounded_divide`,
+    `div.rn.f32` in a Triton kernel) in the accurate ones."""
+    if generation.numerics().forms == "accurate":
+        return correctly_rounded_divide
+    return lambda blocks, tensor: blocks / tensor
 
 
 def _e4m3(ratio: jax.Array) -> jax.Array:
