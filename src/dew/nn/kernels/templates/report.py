@@ -68,7 +68,6 @@ def shared_asked(error: BaseException) -> int | None:
 
 
 _log = logging.getLogger("dew.kernels")
-_cache.lowering_store(kept_lowerings.install)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -609,6 +608,9 @@ def kernel_identity(name: str) -> str | None:
         return None
     traced, provenance = stated
     return hashlib.sha256(json.dumps([traced, provenance_code(__name__, provenance)]).encode()).hexdigest()
+
+
+_cache.lowering_store(functools.partial(kept_lowerings.install, identity=kernel_identity))
 
 
 

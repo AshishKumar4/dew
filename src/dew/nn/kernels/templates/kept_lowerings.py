@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import weakref
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 
 import jax
 from jax.core import ShapedArray
@@ -24,11 +24,11 @@ _LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
 """The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
 
 
-def install(directory: str) -> None:
+def install(directory: str, *, identity: Callable[[str], str | None]) -> None:
     """Give JAX the provider for this process's current cache directory."""
     from jax._src.pallas.mosaic_gpu import lowering_provider
 
-    lowering_provider.set_provider(MosaicLowerings(directory))
+    lowering_provider.set_provider(MosaicLowerings(directory, identity))
 
 
 def _operand(value) -> Hashable:
@@ -145,11 +145,12 @@ class MosaicLowerings:
     and the lowering then made is published over whatever holds its name by then (`_files.write_atomically`),
     never removed, so a reader repairing it never removes another's repair."""
 
-    def __init__(self, directory: str) -> None:
+    def __init__(self, directory: str, identity: Callable[[str], str | None]) -> None:
         self.directory = directory
+        self.identity = identity
 
     def lookup(self, request) -> bytes | None:
-        if (key := lowering_key(request)) is None:
+        if (key := lowering_key(request, self.identity(request.name))) is None:
             jax.monitoring.record_event(_LOWERING_EVENTS + "unkeyed")
             return None
         try:
@@ -165,7 +166,7 @@ class MosaicLowerings:
         return None
 
     def store(self, request, artifact: bytes) -> None:
-        if (key := lowering_key(request)) is None:
+        if (key := lowering_key(request, self.identity(request.name))) is None:
             return
         path = self._path(key)
         try:
@@ -179,7 +180,7 @@ class MosaicLowerings:
         return os.path.join(self.directory, key[:2], key)
 
 
-def lowering_key(request) -> str | None:
+def lowering_key(request, identity: str | None) -> str | None:
     """The full key of the Mosaic GPU lowering `request` asks for (`MosaicLowerings`): its kernel's identity
     (`report.kernel_identity`: the launch that named it, all its body is traced from and Dew's code it
     runs), what the lowering is given (each field of the request but its body, which the identity holds: its
@@ -188,9 +189,7 @@ def lowering_key(request) -> str | None:
     topology and NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None
     where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
     given of no exact form (`_typed`)."""
-    from dew.nn.kernels.templates import report
-
-    identity, installed = report.kernel_identity(request.name), _builds.installation()
+    installed = _builds.installation()
     if identity is None or installed is None:
         return None
     try:

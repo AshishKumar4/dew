@@ -1060,7 +1060,7 @@ class TwoKernels(grouped_matmul.MosaicGmm):
 
 @COMPILE_ONLY
 @lowers("sm90")
-def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_path, monkeypatch):
+def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_path):
     """A launch of two kernels its template names alike (the grouped forward and its re-launch over half its
     rows, both `dew_gmm`, as a training call's keys-alone re-forming beside its weighted launch were both
     `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
@@ -1075,14 +1075,15 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
 
     written = []
 
-    class Kept(MosaicLowerings):
+    class Capture:
+        def lookup(self, request):
+            return None
+
         def store(self, request, artifact):
             written.append((request, artifact))
-
-    cache = Kept(str(tmp_path))
     devices, lowered = _paired_step(TwoKernels())
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-        previous = lowering_provider.set_provider(cache)
+        previous = lowering_provider.set_provider(Capture())
         try:
             with report.certifying(devices.devices.flat[0]):
                 program = lowered()
@@ -1102,8 +1103,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
     changed = first.update(layout=Layout(tuple(reversed(range(first.ndim)))))
     # TwoKernels is defined outside Dew. Fix its code identity for the isolated store,
     # leaving the actual program's types, device facts and artifact unchanged.
-    monkeypatch.setattr(report, "kernel_identity", lambda name: name)
-    stored = MosaicLowerings(str(tmp_path))
+    stored = MosaicLowerings(str(tmp_path), identity=str)
     stored.store(request, artifact)
     assert stored.lookup(request) == artifact
     assert stored.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None

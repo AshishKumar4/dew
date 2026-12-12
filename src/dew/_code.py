@@ -512,7 +512,7 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
     else:
         modules, sites = closure(*roots)
     sorted_modules = sorted(modules)
-    entries: dict[str, JSON] = {module: list(_WALK.module_entry(module))
+    entries: dict[str, JSON] = {module: [[*part] for part in _WALK.module_entry(module)]
                                 for module in sorted_modules}
     record: dict[str, JSON] = {"roots": [*roots], "policy": _policy(),
                                "modules": [*sorted_modules], "sites": [*sites],

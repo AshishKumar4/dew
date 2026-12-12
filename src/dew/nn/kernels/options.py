@@ -602,7 +602,7 @@ class _Lowering:
 
     program: OuterProgram
     key: tuple[Hashable, tuple]
-    pending: Future[_Kept]
+    pending: Future[_Kept | None]
     lowered: jax.stages.Lowered
     args: tuple
     kwargs: dict
@@ -772,11 +772,6 @@ class _Shapes:
     collected: bool = False
 
 
-class _Resettled(Exception):
-    """A compile reserved under one key kept under another (`OuterProgram._settle`): the key of the refusals
-    its kept program traced under, which its waiters, joined on the reservation's, look past."""
-
-
 class _Accepted(NamedTuple):
     fresh: jax.stages.Wrapped | None
     refused: tuple
@@ -881,7 +876,7 @@ class OuterProgram:
         # Every compile, in flight or settled, by its call's key and the refusals it began under
         # (`_reserved`), its future answering with what it kept (`_Kept`), the least recently used first and
         # at most `CACHED` (`_bounded`).
-        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Future[_Kept]] = (
+        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Future[_Kept | None]] = (
             collections.OrderedDict())
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
@@ -1079,10 +1074,7 @@ class OuterProgram:
                 context.run(_REQUESTED.set, None)
 
                 def resolved():
-                    try:
-                        answer = pending.result()
-                    except _Resettled:
-                        answer = None
+                    answer = pending.result()
                     if joined is not None:
                         executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
                     elif answer is not None:
@@ -1195,7 +1187,7 @@ class OuterProgram:
         with _ran(self, executable, args, kwargs):
             return communicators.called(executable, lambda: executable(*dynamic, **named))
 
-    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept], bool]:
+    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation."""
         while True:
             with self._compiling:
@@ -1208,7 +1200,7 @@ class OuterProgram:
                     return pending, True
                 self._compiles.move_to_end(key)
             if (not pending.done() or pending.exception() is not None
-                    or _current(pending.result().checked, key[1])):
+                    or ((answer := pending.result()) is not None and _current(answer.checked, key[1]))):
                 return pending, False
             with self._compiling:
                 if self._compiles.get(key) is pending:
@@ -1230,13 +1222,10 @@ class OuterProgram:
                     self._released(reserved, pending, error)
                     raise
                 return self._settle(reserved, pending, executable, settled, args, kwargs, digest)
-            try:
-                kept = pending.result()
-            except _Resettled:
+            if (kept := pending.result()) is None:
                 refusals = report.refusal_snapshot()
-            else:
-                if _current(kept.checked, refusals):
-                    return kept
+            elif _current(kept.checked, refusals):
+                return kept
 
     def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered, *, targeted: bool = True
                        ) -> tuple[jax.stages.Lowered, tuple, Facts]:
@@ -1293,7 +1282,7 @@ class OuterProgram:
                 # A foreign owner may be waiting on our batch. Infer outputs without waiting.
                 if pending.done() and pending.exception() is None:
                     kept = pending.result()
-                    if _current(kept.checked, key[1]):
+                    if kept is not None and _current(kept.checked, key[1]):
                         _facts.replay(kept.reads)
                         return kept.outputs, pending, None
                 joined = self._snapshot_trace(args, kwargs)
@@ -1309,7 +1298,7 @@ class OuterProgram:
         variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, ahead=ahead))
         return outputs, pending, None
 
-    def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
+    def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept | None],
                 executable: jax.stages.Compiled, settled: _Accepted,
                 args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
         """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
@@ -1329,19 +1318,15 @@ class OuterProgram:
                 del self._compiles[reserved]
                 owns = accepted not in self._compiles
                 if owns:
-                    answered: Future[_Kept] = Future()
+                    answered: Future[_Kept | None] = Future()
                     answered.set_result(kept)
                     self._compiles[accepted] = answered
             if owns:
                 self._kept_under(key, kept)
                 self._bounded()
-        # Its waiters, joined on its reservation, once it is kept where it is: given it where it is kept
-        # under its refusals, else sent to look up or compile under their own (`_Resettled`), so none is
-        # given a program traced past refusals its scope holds none of.
-        if accepted == reserved:
-            pending.set_result(kept)
-        else:
-            pending.set_exception(_Resettled(accepted))
+        # A moved reservation completed normally, but only matches the new key. Wake
+        # its waiters with a miss so each looks up the snapshot in its own scope.
+        pending.set_result(kept if accepted == reserved else None)
         return kept
 
     def keeps(self) -> bool:
@@ -1379,7 +1364,8 @@ class OuterProgram:
                 if kept.executable is executable:
                     kept.executable = replacement
 
-    def _released(self, key: tuple[Hashable, tuple], pending: Future[_Kept], failure: BaseException) -> None:
+    def _released(self, key: tuple[Hashable, tuple], pending: Future[_Kept | None],
+                  failure: BaseException) -> None:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none."""
         with self._compiling:

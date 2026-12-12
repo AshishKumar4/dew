@@ -908,7 +908,7 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, r
                 return cross
             return jax.tree.map(jnp.add, cross, in_operand(side, fixed, y, held(dx, x)))
 
-        return linear_map(lambda residual, x: product(*residual, x), pulled,
+        return linear_map(lambda residual, x: product(residual[0], residual[1], x), pulled,
                           (still, other), operand, residual_tangent=tangent)
 
     return in_operand(0, jax.tree.map(jax.lax.stop_gradient, residuals), second, first)

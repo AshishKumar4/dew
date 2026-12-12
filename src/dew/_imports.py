@@ -665,7 +665,9 @@ class _Imports:
                     alias_count = len(aliases)
                     names = _SCAN_NAMES.union(aliases, importers)
                     pattern = re.compile(b"|".join(re.escape(name.encode()) for name in names))
-                if (not getattr(node, "decorator_list", None) and pattern is not None and source is not None
+                decorated = (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                             and node.decorator_list)
+                if (not decorated and pattern is not None and source is not None
                         and not pattern.search(source, offsets[node.lineno - 1], offsets[node.end_lineno])):
                     continue
             if isinstance(node, ast.Assign):
