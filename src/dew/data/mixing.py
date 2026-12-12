@@ -39,7 +39,7 @@ from dew.data.pipeline import (
 )
 from dew.data.shared import SharedMapping
 from dew.data.sources.base import asked
-from dew.data.storage import without_mirrors
+from dew.data.storage import Held, without_mirrors
 
 _log = logging.getLogger(__name__)
 
@@ -1034,8 +1034,7 @@ def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Seq
               ) -> dict[str, dict[str, Left]]:
     """Continue each shared member in every saved copy of its mix, and return its starting frontier.
     Copies under a packer or shuffle replay the same node; node order is the saved reader order."""
-    type Members = dict[str, JSON]
-    groups: dict[str, list[tuple[Members, Members, Members]]] = {}
+    groups: dict[str, list[tuple[dict[str, JSON], dict[str, JSON], dict[str, JSON]]]] = {}
     pending = [state]
     while pending:
         match pending.pop():
@@ -1046,7 +1045,7 @@ def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Seq
                               dict() as parents):
                             groups.setdefault(node, []).append((parents, pulled, skips))
                         case _:
-                            raise ValueError("a stamped mix needs its node, member positions, pulls and skips")
+                            raise ValueError("a stamped mix needs a node, member positions, pulls and skips")
                 pending.extend(reversed(mix.values()))
             case list() as children:
                 pending.extend(reversed(children))
@@ -1054,7 +1053,7 @@ def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Seq
     for member, positions in continuing.items():
         if len(positions) != len(groups):
             raise ValueError(f"this phase reads its shared corpora in {len(groups)} mix reads and the phase "
-                             f"that left corpus {members[member]} read it in {len(positions)}: read the phases "
+                             f"that left {members[member]} read it in {len(positions)}: read the phases "
                              "that share a corpus in the same loading workers")
     reads = {}
     for index, (node, copies) in enumerate(groups.items()):
@@ -1074,20 +1073,14 @@ def mix_reads(state: JSON, members: Mapping[str, str], carried: Mapping[str, Seq
     return reads
 
 
-def unmirrored(position: Mapping[str, object]) -> dict[str, JSON]:
+def unmirrored(position: Held) -> JSON:
     """Snapshot a member's position as JSON, omitting process-local mirror counters in the same traversal."""
-    def values(parts: Iterable[object]) -> Iterator[JSON]:
-        for part in parts:
-            if isinstance(part, Mapping):
-                yield unmirrored(part)
-            elif isinstance(part, (list, tuple)):
-                yield list(values(part))
-            else:
-                yield json_value(part, "a corpus's position")
-
-    held = without_mirrors(position)
-    return {text(key, "data position record key"): value for key, value in zip(held, values(held.values()),
-                                                                               strict=True)}
+    if isinstance(position, Mapping):
+        return {text(key, "data position record key"): unmirrored(part)
+                for key, part in without_mirrors(position).items()}
+    if isinstance(position, (tuple, list)):
+        return [unmirrored(part) for part in position]
+    return json_value(position, "a corpus's position")
 
 
 def uncounted(position: JSON) -> JSON:
@@ -1114,7 +1107,7 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
         super().__init__()
         self._source, self._key, self._stamping = parent, key, stamping
         self._opened: pygrain.DatasetIterator[Batch] | None = None
-        self._cached: Mapping[str, object] | None = None
+        self._cached: Mapping[str, Held] | None = None
         self._counted: Mapping[str, object] | None = None
 
     def _open(self) -> pygrain.DatasetIterator[Batch]:
@@ -1132,14 +1125,15 @@ class _MixRead(pygrain.DatasetIterator[Batch]):
     def __next__(self) -> Batch:
         if self._stamping is None:
             return self._read()
-        return self._stamping.read(self._key, self._read, lambda: unmirrored(self.get_state()))
+        return self._stamping.read(self._key, self._read, lambda: {"parent": unmirrored(self._position())})
+
+    def _position(self) -> Mapping[str, Held]:
+        if self._cached is None:
+            self._cached = self._open().get_state()
+        return self._cached
 
     def get_state(self) -> Mapping[str, object]:
-        if self._opened is None:
-            return {_UNOPENED: self._counted}
-        if self._cached is None:
-            self._cached = self._opened.get_state()
-        return {"parent": self._cached}
+        return {_UNOPENED: self._counted} if self._opened is None else {"parent": self._position()}
 
     def set_state(self, state: Mapping[str, object]) -> None:
         if _UNOPENED in state:
@@ -1231,25 +1225,29 @@ def rewound(start: Mapping[str, object], current: Mapping[str, object]) -> Mappi
     now, open or not, whose counters, every one its stages keep, it takes on as it opens again."""
     if _UNOPENED in start:
         return {_UNOPENED: current.get("parent", current.get(_UNOPENED))}
-    shared = [key for key in start if key in current and key != COUNTER]
-    kept = dict(start)
-    kept.update(zip(shared, _rewound_parts((start[key], current[key]) for key in shared), strict=True))
+    shared = [key for key in start if key in current]
+    parts = _rewound_parts([start[key] for key in shared], [current[key] for key in shared])
+    kept = {**start, **dict(zip(shared, parts, strict=True))}
     if COUNTER in start and COUNTER in current:
         kept[COUNTER] = current[COUNTER]
     return kept
 
 
-def _rewound_parts(pairs: Iterable[tuple[object, object]]) -> Iterator[object]:
-    """Walk each saved part beside its live counterpart, keeping the iterator's own container type."""
-    for value, now in pairs:
+def _rewound_parts(start: Sequence[object], current: Sequence[object]) -> Sequence[object]:
+    """Each part of a position rewound against its place in `current` (`rewound`): the mappings and
+    the lists and tuples of one length are walked, rebuilt as what they were, and anything else
+    is the iterator's own and kept."""
+    parts: list[object] = []
+    for value, now in zip(start, current, strict=True):
         if isinstance(value, Mapping) and isinstance(now, Mapping):
-            yield rewound(value, now)
+            parts.append(rewound(value, now))
         elif isinstance(value, (list, tuple)) and isinstance(now, (list, tuple)) and len(value) == len(now):
-            parts = list(_rewound_parts(zip(value, now, strict=True)))
-            yield (parts if isinstance(value, list) else value._make(parts) if isinstance(value, _NamedTuple)
-                   else tuple(parts))
+            inner = _rewound_parts(value, now)
+            parts.append(list(inner) if isinstance(value, list)
+                         else value._make(inner) if isinstance(value, _NamedTuple) else tuple(inner))
         else:
-            yield value
+            parts.append(value)
+    return parts
 
 
 def state_counts(state: Mapping[str, object]) -> dict[str, CorpusCounts]:
