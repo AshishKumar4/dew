@@ -27,7 +27,6 @@ from dew.nn.kernels.templates.attention import (
     KeySpans,
     OutputResiduals,
     Split,
-    floating_params,
     on_gpu,
     output_hooked_rows,
     output_residuals_split,
@@ -386,11 +385,15 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
     # here, in XLA, beside their neighbours, at those operands.
     if not isinstance(grads, Gradients):
         raise TypeError("a full attention pullback must return its parameter gradients")
-    dquery, query_params = _pulled(narrow_query, hooks.query.fn, hooks.query.sides, grads.query)
-    dkey, key_params = _pulled(narrow_key, hooks.key.fn, hooks.key.sides, grads.key)
+    dquery, q_hook = _pulled(narrow_query, hooks.query, grads.query)
+    dkey, k_hook = _pulled(narrow_key, hooks.key, grads.key)
+    sides = tuple(Side(grad if jnp.issubdtype(side.value.dtype, jnp.inexact)
+                       else zero_from_primal(side.value), side.axes)
+                  for side, grad in zip(hooks.score.sides, grads.score_params, strict=True))
     inputs, hooked = with_gradients_formed(
         (dquery.astype(query.dtype), dkey.astype(key.dtype), grads.value.astype(value.dtype)),
-        _hooks_cotangent(hooks, grads, query_params, key_params))
+        Hooks(query=q_hook, key=k_hook, score=Hook(hooks.score.fn, sides), initial=grads.initial,
+              output=zero_from_primal(hooks.output), drop=zero_from_primal(hooks.drop), rounds=hooks.rounds))
     leaves = jax.tree.leaves((*inputs, zero_from_primal(spans), hooked))
     return tuple(leaves[index] for index in live)
 
@@ -401,15 +404,26 @@ def _by_range(backward: Callable, dout: jax.Array, dtype):
     lift = jnp.maximum(_lift(dout, dtype), 0)
     scaled = shifted(dout, -lift)
     held = jnp.abs(scaled) >= jnp.finfo(dtype).smallest_normal
-    grads = _raised(backward(jnp.where(held, scaled, 0)), lift)
+    first = backward(jnp.where(held, scaled, 0))
+    flushed = jnp.where(held, 0, dout)
+    active = jnp.any(flushed != 0)
 
     def rest():
-        flushed = jnp.where(held, 0, dout)
-        lifted = _lift(flushed, dtype)
-        tail = _raised(backward(shifted(flushed, -lifted)), lifted)
-        return jax.tree.map(jnp.add, grads, tail)
+        power = _lift(flushed, dtype)
+        return backward(shifted(flushed, -power)), power
 
-    return jax.lax.cond(jnp.any(~held & (dout != 0)), rest, lambda: grads)
+    # Keep each launch's own dtypes across the branch. Carrying the wide first
+    # gradients through it holds a second full tree until the merge.
+    extra, power = jax.lax.cond(active, rest, lambda: jax.tree.map(jnp.zeros_like, (first, lift)))
+
+    def combine(main, tail):
+        if not jnp.issubdtype(main.dtype, jnp.floating):
+            return main
+        wide = jnp.promote_types(main.dtype, jnp.float32)
+        raised = shifted(main.astype(wide), lift)
+        return jnp.where(active, raised + shifted(tail.astype(wide), power), raised)
+
+    return jax.tree.map(combine, first, extra)
 
 
 def _lift(dout: jax.Array, dtype) -> jax.Array:
@@ -419,34 +433,12 @@ def _lift(dout: jax.Array, dtype) -> jax.Array:
     return jax.lax.stop_gradient(power)
 
 
-def _raised(grads, power: jax.Array):
-    """`grads` widened to at least fp32 and each floating one raised by `power` (`shifted`)."""
-    def raised(grad):
-        if not jnp.issubdtype(grad.dtype, jnp.floating):
-            return grad
-        return shifted(grad.astype(jnp.promote_types(grad.dtype, jnp.float32)), power)
-    return jax.tree.map(raised, grads)
-
-
-def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Array
-            ) -> tuple[jax.Array, tuple]:
-    """Pull `cotangent` back through operand prologue `mod` to `operand` and its floating parameters."""
-    if mod is None:
-        return cotangent, ()
-    floating = floating_params([param.value for param in params])
-
-    def applied(operand, *values):
-        given = [param.value for param in params]
-        for index, value in zip(floating, values, strict=True):
-            given[index] = value
-        return prologued(operand, mod, tuple(map(Side, given, (param.axes for param in params))))
-
-    _, pull = jax.vjp(applied, operand, *(params[index].value for index in floating))
-    found = pull(cotangent.astype(operand.dtype))
-    grads = [jnp.zeros_like(param.value) for param in params]
-    for index, grad in zip(floating, found[1:], strict=True):
-        grads[index] = grad
-    return found[0], tuple(grads)
+def _pulled(operand: jax.Array, hook: Hook, cotangent: jax.Array) -> tuple[jax.Array, Hook]:
+    """Pull back the operand and its hook together, including integer sides' float0 tangents."""
+    if hook.fn is None:
+        return cotangent, NO_HOOK
+    _, pull = jax.vjp(lambda x, h: prologued(x, h.fn, h.sides), operand, hook)
+    return pull(cotangent.astype(operand.dtype))
 
 
 @functools.lru_cache(maxsize=64)
@@ -559,19 +551,3 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
                                          offset=offset, **form)
     portable, plain = _plain()
     return portable.backward(plain, *call, residuals=expanded(), rounded=rounded, offset=offset, **form)
-
-
-def _hooks_cotangent(hooks: Hooks, grads: Gradients, query_params: tuple = (), key_params: tuple = ()
-                     ) -> Hooks:
-    """Pack score, prologue, and initial-state gradients into `hooks`' tree structure."""
-    def given(params: tuple[Side, ...], found) -> tuple[Side, ...]:
-        return tuple(
-            dataclasses.replace(param, value=grad if jnp.issubdtype(param.value.dtype, jnp.inexact)
-                                else zero_from_primal(param.value))
-            for param, grad in zip(params, found, strict=True))
-
-    return Hooks(score=Hook(hooks.score.fn, given(hooks.score.sides, grads.score_params)),
-                 initial=grads.initial, output=zero_from_primal(hooks.output),
-                 drop=zero_from_primal(hooks.drop),
-                 rounds=hooks.rounds, query=Hook(hooks.query.fn, given(hooks.query.sides, query_params)),
-                 key=Hook(hooks.key.fn, given(hooks.key.sides, key_params)))

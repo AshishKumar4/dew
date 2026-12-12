@@ -4,14 +4,12 @@
 
 import dataclasses
 
-from flax import linen as nn
-
-from .common import ProjectorBase, TowerBase, TowerGeometry, head_width
-from .vit import LearnedPositions, MergeProjector, SpecialTokens, VisionTransformer, ViTLayout
+from .common import ProjectorBase, head_width
+from .vit import LearnedPositions, MergeProjector, SpecialTokens, ViTLayout, ViTTower
 
 
 @dataclasses.dataclass(frozen=True)
-class InklingVision(TowerBase):
+class InklingVision(ViTTower):
     """Inkling 2's trunk geometry under its vision_config's names.
 
     Its layout (`ViTLayout`): a bias-free patch map over each patch's channels, its rows and columns; the
@@ -53,13 +51,6 @@ class InklingVision(TowerBase):
             special_tokens=SpecialTokens(cls="first"), rotary="adjacent", rotary_columns_first=True,
             rotary_origin=1, rope_theta=self.rope_theta, pre_norm="layer", outer_norm_eps=self.layer_norm_eps,
             output="patches", branch_scale=self.layer_scale_init_value)
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
-
-    def geometry(self) -> TowerGeometry:
-        return TowerGeometry(patch_size=self.patch_size, block_size=self.spatial_merge_size,
-                             channels=self.in_channels)
 
 
 class InklingProjector(MergeProjector, ProjectorBase):

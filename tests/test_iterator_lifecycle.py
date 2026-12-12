@@ -152,6 +152,44 @@ class ObservedPipelineRead(grain.DatasetIterator):
         super().close()
 
 
+@pytest.mark.parametrize("replay", [True, False])
+def test_a_replay_refuses_a_shorter_provider_and_releases_its_read(replay):
+    from dew.data import from_iter
+
+    original, short, full = Source(end=2), Source(end=1), Source(end=3)
+    providers = iter([original, short, full])
+
+    def restore(source, position):
+        if position > source.end:
+            raise ValueError("saved batch missing")
+        source.position = position
+
+    how = {"replay": True} if replay else {"state": lambda source: source.position, "load_state": restore}
+    manifest = from_iter(lambda: next(providers), **how).manifest()
+    with contextlib.closing(iter(manifest.reader(manifest.shards[0], None))) as stream:
+        next(stream)
+        next(stream)
+        saved = stream.get_state()
+        with pytest.raises(ValueError):
+            stream.set_state(saved)
+        assert original.closed.is_set() and short.closed.is_set()
+        stream.close()
+        stream.set_state(saved)
+        np.testing.assert_array_equal(next(stream)["x"], np.full((jax.device_count(), 3), 3))
+    assert full.closed.is_set()
+
+
+def test_a_native_iterable_with_a_missing_first_batch_closes_its_probe():
+    from dew.data.handed import native_loader
+
+    observed = ObservedRows()
+    missing = grain.MapDataset.source([None]).to_iter_dataset(allow_nones=True)
+    with pytest.raises(ValueError) as _refusal:
+        native_loader(observed.observe(missing))
+    # The traceback retains the probe: finalization cannot have been left to collection.
+    assert observed.opened and observed.closed == observed.opened
+
+
 READ = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1)
 
 

@@ -50,12 +50,6 @@ SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "packed gradie
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada (XP-SIZE, the most
 any of a site's cases asked)."""
 
-UNROLLED_SEEDS = {"two": 8, "four": 512, "recomputed": 512, "attention": 512, "depth residuals": 8,
-                  "scanned layers": 128}
-"""Check 1's declared seeds for each unrolled case, sized by `seeds_for` on armada (XP-SIZE); those of 512
-drawn 128 a map task (`check1_shards`), the scanned layers' 128 drawn 32 a task (237 s whole in train 1156's
-CI, row 10946)."""
-
 MESSAGES = CrossPass(block_size=2, rank=4)
 """Messages over blocks of two layers through a controller of rank 4."""
 
@@ -165,37 +159,39 @@ def _results(forward):
     return jax.jit(run)
 
 
+def _step_draw(looped):
+    return with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + looped.loop.steps)
+
+
+def _unrolled(looped, dtype):
+    return _results(functools.partial(looped.clone(dtype=dtype).apply, method=_messages_by_hand))
+
+
 @attending("reference")
-@pytest.mark.parametrize("case, seeds", [
-    pytest.param(("hybrid", {"steps": 2}), UNROLLED_SEEDS["two"], id="two"),
-    pytest.param(("hybrid", {"steps": 4}), UNROLLED_SEEDS["four"], id="four",
+@pytest.mark.parametrize("case", [
+    pytest.param(("hybrid", {"steps": 2}), id="two",
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=256,
+                                                conditioning_per_task=128)),
+    pytest.param(("hybrid", {"steps": 4}), id="four",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
-    pytest.param(("hybrid", {"steps": 3, "remat": True}), UNROLLED_SEEDS["recomputed"], id="recomputed",
+    pytest.param(("hybrid", {"steps": 3, "remat": True}), id="recomputed",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
-    pytest.param(("attention", {"steps": 3}), UNROLLED_SEEDS["attention"], id="attention",
+    pytest.param(("attention", {"steps": 3}), id="attention",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
-    pytest.param(("depth", {"steps": 3}), UNROLLED_SEEDS["depth residuals"], id="depth residuals"),
-    pytest.param(("scanned", {"steps": 3}), UNROLLED_SEEDS["scanned layers"], id="scanned-layers",
+    pytest.param(("depth", {"steps": 3}), id="depth residuals"),
+    pytest.param(("scanned", {"steps": 3}), id="scanned-layers",
                  marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
-def test_a_loop_passing_messages_computes_its_passes_unrolled(case, seeds, request):
-    """At gates drawn off zero, a loop passing messages computes its passes unrolled pass by pass from the
-    stack's own spans (`_messages_by_hand`): its logits and every parameter's gradient, the prelude's and
-    the merges' among them, on par in float64 (check 1), its later passes traced alone (two), scanned
-    (four), cut where `backprop_steps` says (its bank held from the gradient, the prelude still training
-    through every pass after the cut: `test_a_cut_loops_float64_step_is_its_passes_by_hand`) and recomputed
-    (`remat`)."""
+def test_a_loop_passing_messages_computes_its_passes_unrolled(case, request):
+    """With nonzero gates, compare logits and every gradient to the passes unrolled by hand.
+    The two-pass depth gradients stay undecided after eight draws and their redraws. Against
+    the reference as written, `seeds_for` sizes the weighed check at 256 independent draws."""
     form, loop = case
     looped = decoder(form, **loop)
-    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + loop["steps"])
-
-    def by_hand(dtype):
-        return _results(lambda variables, ids: looped.clone(dtype=dtype).apply(
-            variables, ids, method=_messages_by_hand))
-
     name = f"{form}, {loop}"
     marked = request.node.get_closest_marker("check1_shards")
-    assert_as_exact(_results(looped.apply), by_hand(jnp.float32), draw, name,
-                    seeds=marked_seeds(request) if marked else seeds, truth_fn=by_hand(jnp.float64))
+    assert_as_exact(_results(looped.apply), _unrolled(looped, jnp.float32), _step_draw(looped), name,
+                    seeds=marked_seeds(request) if marked else 8, truth_fn=_unrolled(looped, jnp.float64),
+                    conditioning=marked.kwargs.get("conditioning") if marked else None)
 
 
 CUT = {"steps": 3, "backprop_steps": 1}
@@ -222,7 +218,7 @@ def cut_draw():
     path (`variables/<path>`), its tokens (`ids`) and a cotangent on its logits (`cotangent`), the gates
     drawn off zero as the unrolled cases draw theirs."""
     looped = decoder("hybrid", **CUT)
-    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + CUT["steps"])
+    draw = _step_draw(looped)
 
     def named(seed):
         variables, ids, cotangent = draw(seed)
@@ -288,8 +284,7 @@ def test_a_cut_loops_step_certifies_element_by_element(monkeypatch):
     def step(variables, ids, cotangent):
         return with_gradients(lambda variables: looped.apply(variables, ids))(variables, cotangent)
 
-    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + CUT["steps"])
-    assert_certified(step, draw, "cut loop's step", seeds=CUT_CERTIFIED_SEEDS)
+    assert_certified(step, _step_draw(looped), "cut loop's step", seeds=CUT_CERTIFIED_SEEDS)
 
 
 def cut_part(results):
@@ -306,16 +301,13 @@ def test_a_cut_loops_part_is_on_par_with_its_passes_by_hand():
     hand (`_messages_by_hand`) in float64 (check 1): the part its float32 errors resolve
     (`test_a_cut_loops_float64_step_is_its_passes_by_hand`)."""
     looped = decoder("hybrid", **CUT)
-    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + CUT["steps"])
 
-    def by_hand(dtype):
-        run = _results(lambda variables, ids: looped.clone(dtype=dtype).apply(
-            variables, ids, method=_messages_by_hand))
+    def part(run):
         return lambda *inputs: cut_part(run(*inputs))
 
-    loop = _results(looped.apply)
-    assert_as_exact(lambda *inputs: cut_part(loop(*inputs)), by_hand(jnp.float32), draw,
-                    "hybrid cut, its part", seeds=CUT_PART_SEEDS, truth_fn=by_hand(jnp.float64))
+    assert_as_exact(part(_results(looped.apply)), part(_unrolled(looped, jnp.float32)), _step_draw(looped),
+                    "hybrid cut, its part", seeds=CUT_PART_SEEDS,
+                    truth_fn=part(_unrolled(looped, jnp.float64)))
 
 
 @attending("reference")
@@ -421,12 +413,9 @@ _STEP_DEVICES = 2
 """The compile-only H100s a step-memory cell's rows split over (`_live_past_args`)."""
 
 
-def _live_past_args(steps: int, messages: CrossPass | None, watched: bool = False) -> int:
-    """The live bytes past its arguments of a bf16 decoder's step over an exit-gated loop of `steps` passes
-    (`Loop.messages` `messages`), every block rematerialized (`full`), compiled ahead on `_STEP_DEVICES`
-    compile-only H100s splitting its rows, its loop two layers of a block each; where `watched`, the step
-    watching its MLPs, whose sampled step is the one compiled (a run that inspects samples its watches in a
-    step of its own, compiled ahead beside its step)."""
+def _live_past_args(steps: int, messages: CrossPass | None) -> tuple[int, ...]:
+    """Read the ordinary step and its MLP inspection step from the same compilation.
+    The baseline without messages needs only its ordinary step."""
     from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH, STEP_LAYOUT
     from token_support import token_rows
 
@@ -438,7 +427,7 @@ def _live_past_args(steps: int, messages: CrossPass | None, watched: bool = Fals
     from dew.training.ahead import compile_ahead
     from dew.training.inspection import Inspection
 
-    inspection = Inspection(modules=("*MLP",), every=1) if watched else None
+    inspection = Inspection(modules=("*MLP",), every=1) if messages is not None else None
     model = CausalTransformer(
         vocab_size=512, emb_features=MIXER_WIDTH, num_layers=2, num_heads=8, head_dim=MIXER_HEAD,
         mlp_features=4 * MIXER_WIDTH, max_seq_len=MIXER_LENGTH, dtype="bfloat16",
@@ -450,51 +439,31 @@ def _live_past_args(steps: int, messages: CrossPass | None, watched: bool = Fals
                           compile_only_gpus("sm90", _STEP_DEVICES, 2**36)),
                       advanced=TrainerAdvanced(layout=STEP_LAYOUT, inspection=inspection), split=1)
     ahead = compile_ahead(trainer, token_rows(512, MIXER_ROWS, MIXER_LENGTH + 1))
+    ordinary = ahead.live_bytes - ahead.argument_bytes
     if inspection is None:
-        return ahead.live_bytes - ahead.argument_bytes
-    memory = ahead.sampled.executable.memory
-    return memory.live - memory.argument
+        return (ordinary,)
+    sampled = ahead.sampled.executable.memory
+    return ordinary, sampled.live - sampled.argument
 
 
-@functools.cache
-def _message_free_growth() -> tuple[int, int]:
-    """A message-free loop's live bytes past its arguments at three passes and at seven
-    (`_live_past_args`), compiled once for both step-memory cells, which their mark keeps in one group."""
-    return _live_past_args(3, None), _live_past_args(7, None)
-
-
-@pytest.mark.shared_setup("cross_pass_message_free_growth")
-@pytest.mark.parametrize("watched", [False, True], ids=["unwatched", "watching its MLPs"])
-def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(watched):
-    """A bf16 decoder passing messages over an exit-gated loop (`Loop.messages`, `exit_gate=True`), every
-    block rematerialized (`full`), compiled ahead on two compile-only H100s splitting its rows: its live
-    memory past its arguments exceeds a message-free loop's at seven passes by no more than it does at three
-    (none where it holds less there) plus the added passes' saved banks, rather than holding deferred fp32
-    merge intermediates or un-summed bank cotangents live across its passes (row 11713); so too where the
-    step watches its MLPs. Each a cell of its own (row 11902: their six compiles in one cell took 360 s),
-    the message-free loop's two compiles shared by both (`_message_free_growth`), its loop two layers of a
-    block each, two blocks as four layers of two are, each pass's body half theirs to compile (row 13685:
-    four layers' four compiles took 400 s a cell on armada)."""
+def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes():
+    """Across four extra passes, the excess over a message-free loop may grow by the saved banks
+    and their summed cotangents alone. Hold both the ordinary step and its MLP inspection step
+    to this bound on two compile-only H100s, so a watch cannot defer the merges' gradients."""
     from step_memory import MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH
 
     spec = CrossPass(block_size=1, rank=64)
     # Three passes to seven, each program's later passes under one scan: two passes' one later pass is
     # traced alone, a scan of one being no program of its own (`looping._Passes.fixed`).
-    plain_two, plain_six = _message_free_growth()
-    # Four added passes each hold beyond a message-free loop's its saved bf16 bank [B/fsdp, S, blocks, D]
-    # and that bank's one summed cotangent: two banks a pass.
-    added_banks = 4 * (MIXER_ROWS // _STEP_DEVICES) * MIXER_LENGTH * 2 * MIXER_WIDTH * 2
-    # So too where the step watches its MLPs (row 11820: a watch of other modules leaves the merges to their
-    # own rules), its sampled step the one compiled.
-    msg_two, msg_six = _live_past_args(3, spec, watched), _live_past_args(7, spec, watched)
-    # The seven passes' excess over a message-free loop's, held to the three passes' (none where those hold
-    # less) and the added passes' banks: a three-pass program the compiler lays out tighter than the plain
-    # one lends the seven-pass bound nothing (row 15892).
-    excess_two, excess_six = max(msg_two - plain_two, 0), msg_six - plain_six
-    assert excess_six <= excess_two + 2 * added_banks, (
-        f"cross-pass excess over plain at seven passes {excess_six} B, watching its MLPs {watched}, exceeded "
-        f"its excess at three {excess_two} B + 2 * added_banks {2 * added_banks} B "
-        f"(msg: {msg_two} -> {msg_six}, plain: {plain_two} -> {plain_six})")
+    bank_bytes = (MIXER_ROWS // _STEP_DEVICES) * MIXER_LENGTH * 2 * MIXER_WIDTH * 2
+
+    def excess(steps):
+        plain, = _live_past_args(steps, None)
+        return tuple(memory - plain for memory in _live_past_args(steps, spec))
+
+    # A tighter layout than the baseline at three passes lends the seven-pass bound nothing.
+    for mode, three, seven in zip(("ordinary", "inspected"), excess(3), excess(7), strict=True):
+        assert seven <= max(three, 0) + 4 * 2 * bank_bytes, (mode, three, seven)
 
 
 @attending("reference")

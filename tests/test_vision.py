@@ -12,7 +12,7 @@ from interop_support import torch_arms
 from reference_error import assert_as_exact, assert_moves
 from safetensors.numpy import load_file
 
-from dew.interop.towers import qwen35, tower_variables
+from dew.interop.towers import qwen35, tower_layout
 from dew.registry import towers
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hf" / "qwen35-vision-tiny"
@@ -55,7 +55,9 @@ def test_qwen35_tower_matches_the_reference_implementation():
     config = json.loads((FIXTURE / "config.json").read_text())
     tensors = load_file(str(FIXTURE / "model.safetensors"))
     tower = towers.from_record(qwen35.translate_qwen35_vision_config(config)).build()
-    variables, _ = tower_variables("qwen3_5", tensors, "float32")
+    variables, layouts = tower_layout("qwen3_5").variables(tensors, "float32")
+    for layout in layouts:
+        np.testing.assert_array_equal(layout.export(variables), tensors[layout.name])
     merger = load_file(str(FIXTURE / "projector.safetensors"))
     reference, truth = reference_trunk(config, {**tensors, **merger})
     shape = np.load(FIXTURE / "pixels.npy").shape

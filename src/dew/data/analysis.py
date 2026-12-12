@@ -34,9 +34,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import JSON, json_value, record
-from dew.data.compilation import once
 from dew.data.completion import cuts
-from dew.data.dataset import Records
 from dew.data.pipeline import (
     TOKEN_FIELDS,
     Artifact,
@@ -87,13 +85,13 @@ from dew.data.sources.base import (
     READS,
     SAME_ROWS,
     Read,
-    Selection,
     Source,
     View,
     _consumed,
     asked,
     beneath,
     materialized,
+    memory_records,
 )
 from dew.data.sources.memory import Memory
 from dew.data.sources.provisioning import provisioner
@@ -138,14 +136,6 @@ class Measuring:
     before: tuple[Stage, ...]
 
 
-@once
-def _memory_rows(source: Source) -> Records:
-    """One physical memory read per compilation, with each holdout selected from its parent's rows."""
-    if isinstance(source, View) and isinstance(source, Selection):
-        return source.part(_memory_rows(source.source))
-    return source.records("memory")
-
-
 def _stated(source: Source, read: Read, measuring: Sequence[Measuring] = ()) -> Mapping[str, object] | None:
     """Pin this view's facts after reading its rows; measure transformed prefixes below its holdouts."""
     from dew.data.holdout import SelectedGeneration
@@ -153,12 +143,12 @@ def _stated(source: Source, read: Read, measuring: Sequence[Measuring] = ()) -> 
 
     if read != "memory":
         return source.metadata() if measuring else None
-    _memory_rows(source)  # Some stores infer facts during the read.
+    memory_records(source)  # Some stores infer facts during the read.
     metadata = source.metadata()
     if not measuring:
         return metadata
     store = _store(source)
-    rows = _memory_rows(store.whole if isinstance(store, SelectedGeneration) else store)
+    rows = memory_records(store.whole if isinstance(store, SelectedGeneration) else store)
     return {**metadata, **{need.measure.fact: need.measure(prepared_rows(rows, need.before))
                          for need in measuring}}
 

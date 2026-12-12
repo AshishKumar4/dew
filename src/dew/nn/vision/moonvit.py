@@ -9,12 +9,12 @@ from typing import Literal
 
 from flax import linen as nn
 
-from .common import ProjectorBase, TowerBase, TowerGeometry, head_width
-from .vit import LearnedPositions, MergeProjector, VisionTransformer, ViTLayout
+from .common import ProjectorBase, head_width
+from .vit import LearnedPositions, MergeProjector, ViTLayout, ViTTower
 
 
 @dataclasses.dataclass(frozen=True)
-class MoonViT(TowerBase):
+class MoonViT(ViTTower):
     """MoonViT's geometry under its vision_config's names.
 
     Its layout (`ViTLayout`): a convolution of each raster 14x14 patch, its channels then its pixels
@@ -75,13 +75,6 @@ class MoonViT(TowerBase):
             post_norm="rms" if rms else "layer", outer_norm_eps=eps, attention_bias=self.attn_bias,
             merge_blocks=False,
             frame_positions=self.init_pos_emb_time, pool_frames=True)
-
-    def build(self) -> nn.Module:
-        return VisionTransformer(self.layout())
-
-    def geometry(self) -> TowerGeometry:
-        return TowerGeometry(patch_size=self.patch_size, block_size=self.merge_kernel_size, channels=3,
-                             pools_frames=True)
 
 
 class MoonViTProjector(MergeProjector, ProjectorBase):

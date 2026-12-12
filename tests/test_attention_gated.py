@@ -185,13 +185,15 @@ def test_epilogue_register_liveness(tmp_path, monkeypatch, without_deterministic
     assert ref() is None
 
 
-def test_epilogue_caching_and_sharded_xla_hook():
+def test_epilogue_caching_and_sharded_xla_hook(without_deterministic_ops):
     """Numerics-keyed cache, no tracer leaks, single-trace reuse, and collective-free sharded XLA hook."""
     from jax.sharding import NamedSharding, PartitionSpec
-    from kernel_compile import _device
+    from kernel_compile import _device, lowered_for
     from sharded import collectives
+    from test_attention_mosaic import _sd, gated_step
 
     from dew.nn.kernels.generation import run_precision
+    from dew.nn.kernels.templates import attention_route
     from dew.nn.numerics import ACCURATE
 
     cfg = UNSPLIT["sm90"]
@@ -271,3 +273,15 @@ def test_epilogue_caching_and_sharded_xla_hook():
             assert not collectives(jax.jit(fn).lower(*placed).compile())
     out_v, gate_v = (jax.random.normal(jax.random.key(seed), shape) for seed in (0, 1))
     assert (xla_gated(out_v, gate_v) == out_v * jax.nn.sigmoid(gate_v)).all()
+
+    # A gated pullback should fit two wide Q/K/V trees, the fp32 output and its
+    # cotangent, plus one narrow Q-sized temporary. A branch returning the wide
+    # gradients kept a further 192 MiB live on this packed training call.
+    length = 12288
+    spans = template.spans(length, length, 1, causal=True, block_groups=jnp.arange(length)[None] // 384)
+    q, k = _sd(1, length, 16, 256), _sd(1, length, 4, 256)
+    tile = attention_mosaic.BackwardTiles(64, 64, 1, 2, family="mma.sync", fused=True, shared_keys=True)
+    with _pinned(backward=tile):
+        step = gated_step(attention_route.attend, spans)
+        memory = lowered_for(step, (q, k, k, q, q), "sm80").compile().memory_analysis()
+    assert memory.temp_size_in_bytes <= 4 * (q.size + 2 * k.size) * 2 + 10 * q.size

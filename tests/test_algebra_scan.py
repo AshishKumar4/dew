@@ -318,6 +318,23 @@ def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its
         np.testing.assert_array_equal(np.asarray(got), np.full(got.shape, expected, np.float32))
 
 
+def test_a_reduced_ratios_second_order_counts_each_term_over_the_operands_whole_across():
+    """A reduced ratio's second order summed across an axis one of its terms spans alone counts that term over
+    the operands' whole there, as its value does: `x z + y w` (`x`, `z` of one column, `y`, `w` of three)
+    along `x, y` and then `z, w`, each term one over two states and three columns, twelve."""
+    from dew.algebra import ratios, windows
+
+    form = ratios.Ratio(((1.0, (("v", 0), ("v", 1))), (1.0, (("v", 2), ("v", 3)))), (), 0, reduced=True,
+                        units=windows.Units(), across=(1,), ieee_products=True)
+    narrow, wide = jnp.ones((2, 1), jnp.float32), jnp.ones((2, 3), jnp.float32)
+
+    def along_values(z, w):
+        return jax.jvp(lambda x, y: ratios.ratio([x, z, y, w], form), (narrow, wide), (narrow, wide))[1]
+
+    _, mixed = jax.jvp(along_values, (narrow, wide), (narrow, wide))
+    np.testing.assert_array_equal(np.asarray(mixed), np.full(mixed.shape, 12.0, np.float32))
+
+
 def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read():
     """A derivative independent of a direction has a zero tangent even through a root."""
     from dew.algebra import ratios, windows

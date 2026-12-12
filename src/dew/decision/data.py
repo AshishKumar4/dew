@@ -401,7 +401,7 @@ class _DecisionSource(View[Source]):
         return {**self.source.fingerprint(), **({"descriptor": self.descriptor} if self.descriptor else {})}
 
     def records(self, read: Read):
-        records = self.source.records(read)
+        records = super().records(read)
         if read == "memory" and self.slots is None and not self._facts:
             rows = prepared_rows(records, self.before) if self.before else records
             if self.table is not None:
