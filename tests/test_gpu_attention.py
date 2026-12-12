@@ -16,7 +16,6 @@ import test_attention_route as route
 import test_decode_attention as decode
 import test_kernels as kernels
 import test_local_attention as local
-import test_merged
 from generation_support import here
 from gpu_flow import BF16_PRODUCTS, Cell, cells_of, covering, in_parts, parted, run_cells, when
 from reference_error import assert_as_exact
@@ -308,10 +307,6 @@ def test_the_mosaic_template_holds_on_a_b200(cell):
 @pytest.mark.parametrize("cell", B300_CELLS, ids=lambda cell: cell.label.rsplit(": ", 1)[-1])
 def test_the_mosaic_template_holds_on_a_b300(cell):
     run_cells([cell])
-
-
-def test_a_finished_split_merge_preserves_subnormal_initial_mass_on_this_gpu():
-    test_merged.test_a_finished_split_merge_preserves_subnormal_initial_mass()
 
 
 def test_accurate_mosaic_backward_preserves_subnormal_reciprocal_on_this_gpu():
