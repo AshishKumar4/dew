@@ -72,7 +72,7 @@ from .layer_names import (
     stacked_rows,
     stage_count,
 )
-from .layer_plan import LayerSpec, run_period
+from .layer_plan import LayerSpec, scan_plan
 
 if TYPE_CHECKING:
     from .looping import LoopPiece
@@ -105,9 +105,10 @@ def _apart(held: dict) -> tuple[dict, dict]:
     fusion takes the slice. Fetched, a layer is a copy the iteration before stages: 1.2 GB a layer at
     Qwen3-30B-A3B's experts, half a decode step on an H100, and 0.29 ms a step of its attention's
     projections, norms and router over 8 layers (OM-1342-cache-experts-2f9c0a176)."""
-    flat = flatten_dict(held)
-    hosted = unflatten_dict({path: leaf for path, leaf in flat.items() if on_host(leaf)})
-    in_place = unflatten_dict({path: leaf for path, leaf in flat.items() if not on_host(leaf)})
+    host, device = {}, {}
+    for path, leaf in flatten_dict(held).items():
+        (host if on_host(leaf) else device)[path] = leaf
+    hosted, in_place = unflatten_dict(host), unflatten_dict(device)
     params = in_place.get('params')
     if params is not None and holds_experts(params):
         in_place = {**in_place, **experts_apart({'params': params})}
@@ -706,6 +707,12 @@ class PassView:
         run = group_layers(name)
         return run is None or self.offset <= run.start < self.offset + self.count
 
+    def layers(self, tree: Mapping) -> dict:
+        """A pass's layer entries alone, without holding a second copy of the whole collection."""
+        stop = self.offset + self.count
+        return {self._moved(name, self.first - self.offset): value for name, value in tree.items()
+                if (run := group_layers(name)) is not None and self.offset <= run.start < stop}
+
     def inside(self, variables: Mapping[str, Mapping]) -> dict:
         self.held = {collection: dict(tree) for collection, tree in variables.items()}
         back = self.first - self.offset
@@ -1054,48 +1061,19 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
               groups: Sequence[tuple[int, int]], x, *, train: bool, decode: bool,
               kv_store, per_layer_input, attention_metadata=None, banked: bool = False,
               periods: Sequence[int] = (), prior_bank=None):
-    """Run the layers over `x`, one run at a time as `groups` says.
-
-    A run of one is `layers[first]`; a longer run is one block named for its
-    range under flax's scan, its variables on a leading layer axis the view
-    stacks and unstacks, each iteration reading its slice of the per-layer
-    inputs. A run's layers all share or all own their keys and values: sharing
-    layers read the store their providers filled (a closed-over constant), and
-    owning layers get no store, since a Python dict cannot follow writes from
-    inside the loop and a provider is always a run of one.
-
-    `banked` says the store holds each run's parameters as one array
-    (`dew.inference.banks`). Those runs, and runs the layout left in host
-    memory, are read one layer at a time in `_prefetched_run`: a bank in device
-    memory where it lies (`_apart`), and one in host memory fetched, at most two
-    of a run's layers on the device, staging crossing run boundaries, and no
-    fetch hoisted above the layer before it (it is issued inside that layer's
-    iteration or ordered by the carry). Training uses the native Linen scan
-    instead, with map_variables staging one row under remat, so the backward
-    refetches the pinned bank rather than keeping a device copy. Each fetched
-    layer binds its variables through Linen's `Module.bind`, which keeps the
-    enclosing call's intermediate-capture policy active.
-
-    `periods` is each run's period (`StackView.periods`): a run of a longer
-    one repeats its period's layers under the scan (`_run_module`), which
-    the stack runs over resident weights alone (`CausalTransformer.stack`).
-
-    `prior_bank` is a looped pass's bank of the pass before's block summaries (`dew.nn.cross_pass`), which
-    every layer reads alike; a run read a layer at a time from banks or the host takes none.
-    """
-    if any(period > 1 for period in periods):
-        periodic = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
-                    for (first, count), period in zip(groups, periods, strict=True)]
-        return _scanned_runs(periodic, groups, specs, x, fetching=False, train=train, decode=decode,
-                             kv_store=kv_store, per_layer_input=per_layer_input,
-                             attention_metadata=attention_metadata,
-                             remats=[layers[first].remat for first, _ in groups], prior_bank=prior_bank)
-    runs = [layers[first] if count == 1 else block(first, group_name(first, count))
-            for first, count in groups]
-    streaming = any('streaming' in run.variables for run in runs)
+    """Run resident layers through the same boundary regardless of period. Providers publish
+    into `kv_store` from singleton runs. Training refetches offloaded banks under remat. In
+    inference prefetch at most the next row, crossing a run boundary only on the last row."""
+    runs = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
+            for (first, count), period in zip(groups, periods or (1,) * len(groups), strict=True)]
+    # Periodic bodies are selected only for resident layers. Avoid opening a second
+    # view of every bound variable to decide whether they can stay there.
+    periodic = any(period > 1 for period in periods)
+    streaming = not periodic and any('streaming' in run.variables for run in runs)
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
-    fetching = streaming or banked or any(on_host(run.variables.get('params', {})) for run in runs)
+    fetching = not periodic and (
+        streaming or banked or any(on_host(run.variables.get('params', {})) for run in runs))
     if not fetching or train:
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
@@ -1106,46 +1084,39 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                             "reading its layers one at a time from banks or the host reads none: run the "
                             "loop's layers resident")
 
-    def read_only(run: DecoderBlock) -> list[str]:
-        """List the collections a run reads and does not write.
+    # Split each collection once, before the first prefetch. Reads of the first row and
+    # the remaining rows then agree on which leaves stay on device.
+    def parts(run, count):
+        values = run.variables
+        read, mutable = {}, {}
+        for name, tree in values.items():
+            if name == "streaming":
+                continue
+            if name == "params" or not run.is_mutable_collection(name):
+                read[name] = tree
+            elif name != "cache":
+                mutable[name] = tree
+        banks, in_place = (read, {}) if count == 1 else _apart(read)
+        cache = values.get("cache") if run.is_mutable_collection("cache") else None
+        return run, banks, in_place, values.get("streaming", {}).get("bank"), mutable, cache or None
 
-        These are its parameters, which a forward never writes, and whatever
-        else the caller gave it and left immutable, all of which a bank holds
-        per layer.
-        """
-        return [name for name in run.variables
-                if name != 'streaming' and (name == 'params' or not run.is_mutable_collection(name))]
-
-    def held(run: DecoderBlock) -> dict:
-        """The values the caller holds in the collections it opened, but the
-        cache, which the loop carries apart: the run reads them as it writes
-        them, as a resident run does, one layer's slice at a time."""
-        return {name: tree for name, tree in run.variables.items()
-                if name not in ('params', 'streaming', 'cache') and run.is_mutable_collection(name)}
+    stored = [parts(run, count) for run, (_, count) in zip(runs, groups, strict=True)]
 
     def first_of(index: int, dependency):
-        """Fetch run `index`'s first layer's read-only variables.
-
-        Returns None past the last run: the copy nothing computes with is
-        the one not issued.
-        """
-        if index >= len(runs):
+        if index == len(stored):
             return None
-        reader = runs[index].variables.get('streaming', {}).get('bank')
+        _, banks, _, reader, _, _ = stored[index]
         if reader is not None:
             return reader.fetch(0, dependency)
-        held = {name: runs[index].variables[name] for name in read_only(runs[index])}
-        return fetched(held) if groups[index][1] == 1 else fetched_at(_apart(held)[0], 0)
+        return fetched(banks) if groups[index][1] == 1 else fetched_at(banks, 0)
 
     probed: list[tuple[LayerSpec, list[str]]] = []
     staged = first_of(0, x)
-    for index, (run, (first, count)) in enumerate(zip(runs, groups, strict=True)):
+    for index, (first, count) in enumerate(groups):
+        run, banks, in_place, reader, state, cached = stored[index]
         inputs = None if per_layer_input is None else per_layer_input.span(first, count)
         store = kv_store if count == 1 or specs[first].kv_shared else None
-        state = held(run)
-        cached = (run.variables.get('cache') or None) if run.is_mutable_collection('cache') else None
         first_slice = None if inputs is None else inputs.layer(0)
-        in_place = {} if count == 1 else _apart({name: run.variables[name] for name in read_only(run)})[1]
         opened = _opened(run, specs[first], probed, _with(staged, in_place, 0),
                          state if count == 1 else _layer_slice(state, 0),
                          cached if count == 1 or cached is None else _layer_slice(cached, 0), x,
@@ -1159,11 +1130,9 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
             following = first_of(index + 1, x)
             x, changed = layer(staged, state, cached, x, first_slice)
         else:
-            banks = _apart({name: run.variables[name] for name in read_only(run)})[0]
             x, changed, following = _prefetched_run(
                 banks, staged, state, cached, x, inputs, layer, count,
-                following=functools.partial(first_of, index + 1),
-                reader=run.variables.get('streaming', {}).get('bank'), in_place=in_place,
+                following=functools.partial(first_of, index + 1), reader=reader, in_place=in_place,
                 parents=None if cached is None else regrouped_rows(run.path))
         staged = following
         for collection, tree in changed.items():
@@ -1291,9 +1260,9 @@ def split_stages(specs: Sequence[LayerSpec], stages: int) -> StageSplit:
         count = (layers - outside) // stages
         for suffix in range(outside + 1):
             prefix = outside - suffix
-            # The stages repeat one program where the run's period divides a stage's length.
-            if all(pipelined[prefix:layers - suffix]) and not count % run_period(specs, prefix,
-                                                                                  layers - outside):
+            end = layers - suffix
+            if (all(pipelined[prefix:end])
+                    and specs[prefix:end - count] == specs[prefix + count:end]):
                 return StageSplit(prefix, count, suffix)
     raise LayoutRefused(
         f"no run of {stages} or more of the {layers} layers splits into {stages} stages that repeat "
@@ -1504,9 +1473,25 @@ class StackView:
     and after its stages stay as they are stored."""
     staged: tuple[str, ...] = ()
     periods: tuple[int, ...] = ()
-    """Each run's period (`layer_plan.run_period`), one per group; empty for runs of like layers. A
+    """Each run's period (`layer_plan.scan_plan`), one per group; empty for runs of like layers. A
     periodic run's leaves are stacked per position of its period, `layers_3_10/layers_0` holding
     layers 3, 5, 7 and 9 of a period of two, as its scanned body reads them (`_run_module`)."""
+
+    @classmethod
+    def planned(cls, keys, spans, *, limit=None, periodic=False, base: int = 0):
+        """Keep loop, block and exit boundaries, even when equal specs straddle a boundary."""
+        runs = [run for start, end in spans
+                for run in scan_plan(keys, start, end, limit=limit, periodic=periodic)]
+        return cls(tuple((base + start, count) for (start, count), _ in runs),
+                   periods=tuple(period for _, period in runs))
+
+    @classmethod
+    def plain(cls, first: int, end: int):
+        return cls(tuple((index, 1) for index in range(first, end)))
+
+    @property
+    def repeats(self) -> bool:
+        return any(count > 1 for _, count in self.groups)
 
     @functools.cached_property
     def per_stage(self) -> int:
@@ -1551,65 +1536,49 @@ class StackView:
                                            self.stacked_shape(repeats)))
         return tuple(groups)
 
+    @functools.cached_property
+    def _by_layer(self) -> dict[str, tuple[_Stacked, int]]:
+        """Stored names index the same row order used by the scan and checkpoint writer."""
+        return {name: (group, row) for group in self._groups for row, name in enumerate(group.layers)}
+
+    @functools.cached_property
+    def _by_keys(self) -> dict[tuple[str, ...], _Stacked]:
+        return {group.keys: group for group in self._groups}
+
+    @functools.cached_property
+    def _names(self) -> frozenset[str]:
+        return frozenset(keys[0] for keys in self._by_keys)
 
     def holds(self, tree: Mapping) -> bool:
-        """Whether the tree holds any layer in the view."""
-        staged = tree.get('stages', {})
-        return any(group.keys[0] in staged or any(layer in tree for layer in group.layers)
-                   for group in self._groups)
+        return (any(name in tree.get('stages', {}) for name in self._names)
+                or any(layer in tree for layer in self._by_layer))
 
     def splits(self, tree: Mapping) -> bool:
-        """Whether `tree` holds some of a group's stored layers and not the others (`_groups`), as
-        a collection that keeps part of a stack (layers frozen by index) does."""
+        """A collection can omit a whole bank, but never just a few rows of one."""
         return any(0 < sum(layer in tree for layer in group.layers) < len(group.layers)
                    for group in self._groups)
 
     def run_layers(self, name: str) -> tuple[list[str], int] | None:
-        """The stored layers of the run named `name` inside, in `stage_form`'s order, and how many
-        layers of it each stage runs; None where no run has that name."""
-        return next(((group.layers, len(group.layers) // self.stages) for group in self._groups
-                     if group.keys == (name,)), None)
+        group = self._by_keys.get((name,))
+        return None if group is None else (group.layers, len(group.layers) // self.stages)
 
     def staged_layers(self, keys: Sequence[str]) -> tuple[list[str], int, int] | None:
-        """The stored layers a stage-local leaf stacks, in its rows' order, where `keys` are the names
-        below `stages` on its path: a run's inside name, and on one stage a periodic run's position after
-        it (`_groups`); how many of its leading dimensions stack them (`staged_shape`), and how
-        many of `keys` name the run. None where they name no run."""
-        return next(((group.layers, len(group.staged), len(group.keys)) for group in self._groups
-                     if tuple(keys[:len(group.keys)]) == group.keys), None)
+        """Below stages, one key identifies a run, two a periodic run's position."""
+        group = self._by_keys.get(tuple(keys[:1])) or self._by_keys.get(tuple(keys[:2]))
+        return None if group is None else (group.layers, len(group.staged), len(group.keys))
 
     def formed(self, tree: Mapping) -> bool:
-        """Whether a tree holds this view's run names directly."""
-        groups = self._groups
-        return (any(group.keys[0] in tree for group in groups)
-                and not any(layer in tree for group in groups for layer in group.layers))
+        return any(name in tree for name in self._names) and self._by_layer.keys().isdisjoint(tree)
 
     def staged_keys(self, layer: str) -> tuple[str, ...] | None:
-        """The names below `stages` a stage-local leaf of stored layer `layer` (`layers_5`) lies under: its
-        run's inside name, and on one stage a periodic run's position after it (`staged_layers`' inverse);
-        None for a layer no run stacks."""
-        return next((group.keys for group in self._groups if layer in group.layers), None)
+        row = self._by_layer.get(layer)
+        return None if row is None else row[0].keys
 
     @staticmethod
     def layer_structures(variables: Mapping[str, Mapping], layers: int) -> tuple[tuple, ...]:
-        """What one scanned body has to share beyond its spec, for each of `layers`
-        stored layers: the runs a collection holds as one bank (`layers_3_7`) that
-        hold it, and the structure of its subtree, with each leaf's shape and
-        dtype, in every collection that keeps one per layer (`layers_N`) and in
-        every one that holds its run stacked by stage on one stage (`stage_form`,
-        a store held as its scan reads it, `dew.inference.tasks.resident`), there
-        at its position of the period the store stacked the run by
-        (`layers_0_3/layers_1`), its stacking axes off: as layers a checkpoint
-        quantizes differently, or adapts in part or at their own ranks (a LoRA
-        rank pattern), differ. A stacked run is read in the period it was
-        stacked by, each position apart, however alike its positions have come
-        to be held since (a projection group packed in one position's bank,
-        `projections.packed_owned`). A banked run stays the run its store holds (`bank_sites`),
-        each of its layers read as its first, so rows it holds unlike are
-        refused by name where they stack (`StackView.stack`); a decode cache
-        opened as the scan reads it (`decoder_cache.trunk_cache`) keeps the runs
-        the weights it was opened over planned. A collection no layer is held in
-        adds nothing."""
+        """Group layers only where their variable trees agree after removing leading storage
+        axes. Preserve bank identity and position even if projection packing makes two positions
+        look alike. An already banked collection dictates the grouping of any unstacked rows."""
         staged = {collection: tree['stages'] for collection, tree in variables.items()
                   if isinstance(tree.get('stages'), Mapping) and stage_count(tree) == 1}
         banks: list[tuple[str, ...]] = [()] * layers
@@ -1628,25 +1597,27 @@ class StackView:
             leaves, structure = jax.tree.flatten(tree)
             return structure, tuple((jnp.shape(leaf)[stacked:], jnp.result_type(leaf)) for leaf in leaves)
 
-        own = [[(collection, *held(tree[f'layers_{index}'])) for collection, tree in variables.items()
-                if f'layers_{index}' in tree] for index in range(layers)]
-        for name in {name for runs in staged.values() for name in runs}:
+        own: list[list[tuple]] = [[] for _ in range(layers)]
+        for collection, tree in variables.items():
+            for key, value in tree.items():
+                if (index := layer_index(key)) is not None and index < layers:
+                    own[index].append((collection, *held(value)))
+        for name in sorted({key for runs in staged.values() for key in runs}):
             run = group_layers(name)
             if run is None:
                 continue
             stacked = {collection: runs[name] for collection, runs in staged.items() if name in runs}
             period = _stacked_period(stacked.values())
-            for index in range(run.start, min(run.stop, layers)):
-                offset = f'layers_{(index - run.start) % period}'
-                if period > 1:
-                    # The position it is stored at, which keeps the period the run was stacked by where its
-                    # positions have come to hold alike (a projection group packed in one position's bank).
-                    banks[index] += (f'{name}/{offset}',)
-                for collection, tree in stacked.items():
-                    position = tree if period == 1 else tree.get(offset)
-                    if position is not None:
-                        # The stage's index and the run's layers (a position's repeats) lead (`staged_shape`).
-                        own[index].append((collection, *held(position, 2)))
+            # The stage and layer dimensions are leading axes on every stored position.
+            # A position's structure is shared by all its repeats, so flatten it only once.
+            for position in range(period):
+                offset = f'layers_{position}'
+                entries = [(collection, *held(values, 2)) for collection, tree in stacked.items()
+                           if (values := tree if period == 1 else tree.get(offset)) is not None]
+                for index in range(run.start + position, min(run.stop, layers), period):
+                    if period > 1:
+                        banks[index] += (f'{name}/{offset}',)
+                    own[index].extend(entries)
         layered = [tuple(sorted(entries, key=lambda entry: entry[0])) for entries in own]
         return tuple((bank, layered[first]) for bank, first in zip(banks, read, strict=True))
 
@@ -1669,7 +1640,7 @@ class StackView:
                 # stage's index (`staged_shape`), its run's name beside the layers outside it: read in
                 # place, the index a reshape. A loop's part reads its own runs (`run_loop`); the other
                 # parts' stay as they are held, which `unstack` leaves them.
-                own = {group.keys[0] for group in self._groups}
+                own = self._names
                 held = tree.get('stages', {})
                 runs = {name: with_unstacked_axes(jax.tree.map(_one_stage, run), 1)
                         for name, run in held.items() if name in own}
@@ -1677,9 +1648,9 @@ class StackView:
                 # The layers it keeps on their stored layers beside its runs (a frozen base the objective
                 # joins into its parameters, and packed frozen weights in `QUANTIZATION` such as
                 # `FROZEN_FP8`) are read a row an iteration where they lie (`_rows_read`).
-                outside, rows = self._rowed_runs(collection, {name: value for name, value in tree.items()
-                                                              if name != 'stages'})
-                inside[collection] = {**outside, **runs, **({'stages': kept} if kept else {})}
+                tree.pop('stages', None)
+                rows = self._stacked_runs(collection, tree, None)
+                inside[collection] = {**tree, **runs, **({'stages': kept} if kept else {})}
                 for name, run in rows.items():
                     inside.setdefault(LAYER_ROWS, {}).setdefault(name, {})[collection] = run
                 continue
@@ -1703,7 +1674,7 @@ class StackView:
 
     def unstack(self, variables: Mapping[str, Mapping]) -> dict:
         outside = {}
-        runs = {group.keys[0] for group in self._groups}
+        runs = self._names
         for collection, tree in variables.items():
             if self.stages == 1 and collection in self.staged:
                 held = {name: with_stacked_axes(jax.tree.map(lambda leaf: leaf[None], value), 1)
@@ -1768,7 +1739,7 @@ class StackView:
             tree['stages'] = held
         return tree
 
-    def _stacked_runs[Leaf](self, collection: str, tree: dict, stack: RowStack[Leaf], *,
+    def _stacked_runs[Leaf](self, collection: str, tree: dict, stack: RowStack[Leaf] | None, *,
                             staged: bool = False) -> dict:
         """Stack the same rows for a scan, a stage-local store or a frozen bank."""
         runs: dict = {}
@@ -1776,26 +1747,24 @@ class StackView:
             rows = group.take(collection, tree)
             if rows is None:
                 continue
+            if stack is None:
+                _placed(runs, group.keys, _rowed(rows))
+                continue
             shape = group.staged if staged else group.stacked
             stacked = jax.tree.map(lambda *leaves, shape=shape: stack(list(leaves), shape), *rows)
             _placed(runs, group.keys, with_stacked_axes(stacked, len(shape)))
         return runs
 
-    def _rowed_runs(self, collection: str, tree: Mapping) -> tuple[dict, dict]:
-        """Hold the same groups as a scanned run, leaving their rows separate until fetched."""
-        tree, runs = dict(tree), {}
-        for group in self._groups:
-            rows = group.take(collection, tree)
-            if rows is not None:
-                _placed(runs, group.keys, _rowed(rows))
-        return tree, runs
-
-
     def stored_layer(self, tree: Mapping, layer: int, part: str, prefix: str = 'layers_'):
         """Restore a stored layer from its stage and offset, preserving any unstacked leaves."""
-        return functools.reduce(merge, [jax.tree.map(lambda leaf, rows=rows: functools.reduce(
-            lambda leaf, row: jax.lax.index_in_dim(leaf, row, keepdims=False), rows, leaf), held)
-            for _, rows, held in self._parts(tree, f'{prefix}{layer}', part)])
+        def read(leaf, rows):
+            for row in rows:
+                leaf = jax.lax.index_in_dim(leaf, row, keepdims=False)
+            return leaf
+
+        parts = self._parts(tree, f'{prefix}{layer}', part)
+        return functools.reduce(merge, (jax.tree.map(functools.partial(read, rows=rows), held)
+                                        for _, rows, held in parts))
 
     def with_stored_layer(self, tree: Mapping, layer: int, part: str, value, prefix: str = 'layers_') -> dict:
         """`tree` with stored layer `layer`'s subtree `part` replaced by `value`, each leaf written where
@@ -1810,33 +1779,37 @@ class StackView:
         """Each place `tree` holds some of stored layer `layer`'s `part`, its own entry's first: the keys down
         to the subtree that holds it, the row's indices there (`run_at`; none on its own entry), and `part`'s
         subtree there."""
-        places = [*([((layer,), ())] if layer in tree else []), *filter(None, [self.run_at(tree, layer)])]
-        found = [(keys, rows, node[part]) for keys, rows in places
-                 if part in (node := functools.reduce(lambda node, key: node[key], keys, tree))]
+        found = [(keys, rows, node[part]) for keys, rows, node in self.locations(tree, layer)
+                 if part in node]
         if not found:
             raise ValueError(f"no stored layer holds {layer}'s {part}")
         return found
 
-    def run_at(self, tree: Mapping, layer: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
-        """Where `tree`, a collection's subtree where the stack is stored, holds stored layer `layer`
-        (`layers_5`) in a run: the keys down to the run's subtree and the layer's row's index along each of
-        its leaves' leading axes, None where no run holds it. A run held as the scan reads it (`stack`: a
-        bank, a decode cache opened so) has the layer's row in it, a periodic run's at its position's repeat
-        (`_groups`); a run a stage-local state holds stacked by stage (`stage_form`) has it at its
-        place in the run's stage-major rows over their staged dimensions (`staged_shape`): a pipeline's
-        stage and the layer's place in it, or on one stage the one stage's index before its row. Every form
-        is read off the one enumeration of the view's groups (`_groups`)."""
-        staged = tree.get('stages', {})
-        for group in self._groups:
-            if layer not in group.layers:
-                continue
-            row = group.layers.index(layer)
-            if _holds_keys(staged, group.keys):
-                return ('stages', *group.keys), tuple(int(at) for at in np.unravel_index(row, group.staged))
-            # A pipeline's run lies under `stages` alone, its name within its stage: an entry of that name at
-            # the top is a layer's own (a run of one a stage names it `layers_0`) or another view's run.
-            if self.stages == 1 and _holds_keys(tree, group.keys):
-                return group.keys, (row,)
+    def locations(self, tree: Mapping, layer: str, *others: "StackView", banked: bool = False):
+        """Unique paths holding a layer across a stored tree and any staged views."""
+        if layer in tree:
+            yield (layer,), (), tree[layer]
+        seen = set()
+        for view in (self, *others):
+            held = view.run_at(tree, layer, top_only=banked and self is view)
+            if held is not None and held not in seen:
+                seen.add(held)
+                keys, rows = held
+                yield keys, rows, functools.reduce(lambda node, key: node[key], keys, tree)
+
+    def run_at(self, tree: Mapping, layer: str, *,
+               top_only: bool = False) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
+        """The actual path and row indices of a banked layer. A pipeline's runs are local to
+        the stage, so a matching name outside `stages` cannot be one of those runs."""
+        located = self._by_layer.get(layer)
+        if located is None:
+            return None
+        group, row = located
+        if not top_only and _holds_keys(tree.get('stages', {}), group.keys):
+            at = (row,) if len(group.staged) == 1 else divmod(row, group.staged[-1])
+            return ('stages', *group.keys), at
+        if self.stages == 1 and _holds_keys(tree, group.keys):
+            return group.keys, (row,)
         return None
 
     def scan_form[Row](self, rows: Mapping[str, Row], stack: Callable[[list[Row]], Row]) -> dict:

@@ -1196,12 +1196,14 @@ class ScaledCase:
     whether the launch hands its epilogue off at that tile (`handed`), the product it is (a block-scaled
     one's extents; None for another launch), its `cell` with the device's generation (`selection.Celled`,
     `MX_CELLS`); and whether it is a blockwise product's forward alone (`forward`: no kernel gradient nor
-    epilogue's outputs), the launch timed."""
+    epilogue's outputs), the launch timed; and whether its launch reads its operands whole (`whole`,
+    `launched_whole`), as a launch with no partitioning rule must."""
 
     planned: Callable[[], tiling.Tiles | None]
     product: BlockScaled | None = None
     handed: Callable[[tiling.Tiles | None], bool] = lambda tile: False
     forward: bool = False
+    whole: bool = True
 
     @functools.cached_property
     def tile(self) -> tiling.Tiles | None:
@@ -1216,11 +1218,16 @@ class ScaledCase:
         return generation.device_generation(), self.product
 
 
+_PLACED_WHOLE = selection.Requirement[ScaledCase](
+    'placement', lambda case: case.whole, "a mesh axis splits the scaled product's operands, and the "
+    "launch sees whole arrays", 'ledger 1306')
+"""A scaled launch reads its operands whole (`launched_whole`), as its partitioning rule-less launch does."""
+
 _WHOLE_HOOK = selection.Requirement[ScaledCase]('hook domain', lambda case: not case.hook_handoff,
                                     "the dense epilogue needs rows or columns outside this fragment",
                                     'ledger 15063', kind='handoff')
 
-STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Requirement(
+STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_PLACED_WHOLE, _WHOLE_HOOK, selection.Requirement(
     'planned', lambda case: case.tile is not None, "the template plans no step-scaled tile here: an FP8 "
     "product on warpgroup MMA, its matrix K-major, a step 128 deep, its column scales each a column's or a "
     "multiple of its tile's columns", BLOCKWISE_ROW),))
@@ -1314,7 +1321,8 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(portable(lhs, kernel, sizes, row_scales, column_scales), sides, epilogue, dtypes,
                          out_forms)
 
-    case = _scaled_case(launch, None, lambda: bound, forward=not several)
+    case = _scaled_case(launch, None, lambda: bound, forward=not several,
+                        whole=launched_whole(lhs, kernel, group_sizes, row_scales, column_scales, *sides))
     if selection.select(BLOCKWISE_FP8, case).kernel == 'mosaic':
         assert case.tile is not None, "the selector names the template where it plans a tile"
         return xla_products.dispatched(mosaic, portable_finished, interpret, lhs, kernel, group_sizes,
@@ -1357,7 +1365,8 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
     sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
     case = ScaledCase(lambda: _planned(launch, launch.bind(
         lhs_spec, rhs_spec, sizes_spec, out_dtype='float32', interpret=interpret_on_cpu, exact_sums=True,
-        step_scales=_abstract(row_scales, column_scales))))
+        step_scales=_abstract(row_scales, column_scales))),
+        whole=launched_whole(lhs_t, rhs_t, group_blocks, row_scales, column_scales))
 
     def portable(lhs_t, rhs_t, group_blocks, row_scales, column_scales):
         return _blocks_summed(lhs_t, rhs_t, group_blocks, row_scales, column_scales)
@@ -1382,9 +1391,10 @@ def _abstract(*arrays) -> tuple:
                  for array in arrays)
 
 
-def _scaled_case(launch, product, binding, *, forward: bool = False) -> ScaledCase:
+def _scaled_case(launch, product, binding, *, whole: bool, forward: bool = False) -> ScaledCase:
     """`launch`'s scaled call as its selector reads it (`ScaledCase`), bound by `binding` (None where no
-    launch takes it) and its tile planned only where the selector weighs the template."""
+    launch takes it) and its tile planned only where the selector weighs the template; `whole`, whether the
+    launch reads its operands whole (`launched_whole`)."""
     def handed(tile) -> bool:
         # A scaled launch hands no epilogue off (`HANDED_EPILOGUE`): one no fragment computes runs on XLA's
         # sums (row 15323), as one the launch's fragment cannot span does (row 15063).
@@ -1393,7 +1403,7 @@ def _scaled_case(launch, product, binding, *, forward: bool = False) -> ScaledCa
             tile is None and launch.lacks_hook_span(call, generation.gpu_target())))
 
     return ScaledCase(lambda: None if (call := binding()) is None else _planned(launch, call), product,
-                      handed, forward)
+                      handed, forward, whole)
 
 
 def _planned(launch, bound) -> tiling.Tiles | None:
@@ -1436,10 +1446,11 @@ def _block_scaled_op(choice: generation.Choice, product: str,
     the instruction where planned and named (`generation.chosen(<choice>='mosaic')`) or a receipt timed it
     faster at the product's cell (`cells`: `MX_CELLS`, `NVFP4_BLOCK_CELLS`); else the decoded operands'
     product in XLA. `product` names the format in its refusal."""
-    template = selection.Kernel[ScaledCase]('mosaic', (_WHOLE_HOOK, selection.Requirement[ScaledCase](
+    planned = selection.Requirement[ScaledCase](
         'planned', lambda case: case.tile is not None,
         f"the template plans no block-scaled tile here: {product} on a family whose products take block "
-        "scales (tcgen05's), whole 128s of rows, columns and depth", MXFP8_ROW)))
+        "scales (tcgen05's), whole 128s of rows, columns and depth", MXFP8_ROW)
+    template = selection.Kernel[ScaledCase]('mosaic', (_PLACED_WHOLE, _WHOLE_HOOK, planned))
     return selection.Op(choice, (template, selection.Kernel('xla', (), generic=True)), lambda case: 'xla',
                         declared={cell: (template, receipt) for cell, receipt in cells.items()})
 
@@ -1541,7 +1552,7 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
                                   dtypes=dtypes, out_forms=out_forms)
                 if any(kind.epilogue is not None and where == scope and kind._replace(epilogue=None) == cell
                        for where, kind in op.declared) else None)
-    case = _scaled_case(launch, cell, bound)
+    case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
     if selection.select(op, case).kernel != 'mosaic':
         return portable(*operands)
     assert case.tile is not None, "the selector names the template where it plans a tile"

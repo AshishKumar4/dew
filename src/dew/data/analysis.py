@@ -882,10 +882,12 @@ def rejects(stage: Stage) -> bool:
     return isinstance(stage, (Map, MapWithIndex, RandomMap)) and stage.rejects
 
 
-def _written(source: Source, stages: Sequence[Stage]) -> tuple[Stage, ...]:
+def _written(source: Source | Combined, stages: Sequence[Stage]) -> tuple[Stage, ...]:
     """A corpus's stages as its pipeline wrote them: the ones a memory read
     already ran (`materialized`), then the ones left to lower, without a cache
-    the compiler placed (`written`)."""
+    the compiler placed (`written`). A combined chain's own stages follow its members as written."""
+    if isinstance(source, Combined):
+        return tuple(stages)
     while materialized(source):
         stages = (*source.ran, *stages)
         source = source.source
@@ -1049,7 +1051,7 @@ def _analyzed(
     # source first, as it does without a cache, and the cache holds the rest.
     viewed = cache is not None and any(isinstance(stage, _VIEWS) for stage in stages[:cache])
     eager = 0 if cache is None or viewed else cache + 1
-    ran = () if isinstance(source, Combined) else _written(source, ())
+    ran = _written(source, ())
     while read == "memory" and not nested and eager < len(stages):
         if _drawn_cut(stages, eager) and examples_bound((*ran, *stages[:eager])) is not None:
             # A shuffle draws the windows a layout cuts counted examples across: each share lays its own.
@@ -1180,7 +1182,7 @@ def _order(source: Source | Combined, lowered: Sequence[_Lowering], stages: Sequ
         read_of = {"concat": [child.order for child in lowered], "members": _members(source.pipelines)}
     else:
         read_of = {"source": source.describe()}
-    written = stages if isinstance(source, Combined) else _written(source, stages)
+    written = _written(source, stages)
     kept = (Shuffle, Repeat, Slice, Limit, TokenSplit, Pack, Windows, BatchStage)
     return {**read_of, "stages": [stage for stage in written if isinstance(stage, kept)]}
 
@@ -1272,7 +1274,7 @@ def _checked(
     prefix = list(ancestry)
     # Where a memory read's share lays the examples a bound counts across windows (`_drawn_cut`), it holds
     # them all to draw them in any order (`dew.data.completion.released`).
-    ran = () if isinstance(source, Combined) else _written(source, ())
+    ran = _written(source, ())
     laid = False
     for index, stage in enumerate(pipeline.stages):
         name = _name(pipeline)

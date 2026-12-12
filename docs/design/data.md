@@ -537,6 +537,7 @@ value of a rule differs from this Dew's is refused, the refusal naming the rule 
 | `phases` | `stamped` | `dew.data.dataset.StepPhases.CONTINUES` | How a phase on its own stream continues a corpus an earlier phase shared: from the draws the run trained. Recorded in a read of phases' position. |
 | `batched` | `counted` | `dew.data.pipeline.BatchedGroups.REFUSALS` | How a batched step's group it makes no rows of is treated: refused as an empty expansion and counted where the step stands, its examples carried to the next row. Recorded in the plan of a read through a batched step. |
 | `expanded_draws` | `row-place` | `dew.data.handoff.EXPANDED_DRAWS` | How a random step after an expansion draws in a read in its inputs' order: by the row's place among the rows handed on, as every read keys a draw (Grain's `random_map`), whatever its count of workers. Recorded in the plan of such a read. |
+| `best_fit` | `declared-fields` | `dew.data.pipeline.Pack.RANKING` | A best-fit pack with independent axes scores only the declared fields. Recorded when counting examples or numbering documents adds private fields that older readers included in the score. |
 | `phases` | `drawn` | `dew.data.lowering._Build.DRAWN` | How a phase of one global order continues a corpus an earlier phase read out of order: past the places its order's twin of draws says the run trained. Recorded in the plan of a phase that draws past any. |
 
 A streamed source's shards, the ids it reads in turn, are recorded as a fact of the plan (`{source}/shards`,

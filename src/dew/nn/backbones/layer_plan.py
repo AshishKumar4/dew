@@ -2,7 +2,7 @@
 
 A `LayerKind` names what a layer type builds: its mixer, and the attention
 fields it overrides. A `ResolvedKind` is a kind with the model's fields
-filled in, and a `LayerSpec` is one layer's plan. `scan_groups` finds the
+filled in, and a `LayerSpec` is one layer's plan. `scan_plan` finds the
 runs of consecutive layers whose specs are equal, and `nn.scan` stacks each
 run into one group.
 """
@@ -200,56 +200,31 @@ class LayerSpec:
     the pass before left into its sublayers' inputs, through parameters the layers outside hold none of."""
 
 
-def scan_groups(specs: Sequence[Hashable], bank_layers: int | None = None, *,
-                periodic: bool = False) -> tuple[tuple[int, int], ...]:
-    """The stack as runs of layers, `(first, count)` each, in order.
-
-    Consecutive layers with equal specs form one run, which a scan runs as
-    iterations of one body; a layer with no equal neighbour is a run of one,
-    which stays unrolled. The grouping is read off the specs, never written
-    by hand, so a model's pattern decides what scans. A spec is a layer's
-    `LayerSpec`, or that with what else one body has to share, as the
-    structure of the layer's variables (`CausalTransformer.scan_keys`).
-
-    `periodic` lets a run repeat a period of several layers, which a scan runs
-    as iterations of one body of the period's layers (`run_period` reads the
-    period back): from each layer, the run is the longest stretch some period
-    repeats at least twice, the shortest such period on a tie, so a hybrid's
-    `[linear, linear, linear, full]` x 6 is one run of 24 and like layers stay
-    a run of period one. What no period repeats stays unrolled.
-
-    `bank_layers` caps how many layers one run holds, which is how many a
-    parameter bank stacks: a longer run splits into consecutive runs of at
-    most that many layers. A host-resident bank is built and read one bank
-    at a time, so the cap is what bounds the memory either costs.
-    """
-    if bank_layers is not None and bank_layers < 1:
-        raise ValueError(f"bank_layers counts the layers one run holds, got {bank_layers}")
-    groups: list[tuple[int, int]] = []
-    first = 0
-    while first < len(specs):
-        covered = 1
-        for period in range(1, (len(specs) - first) // 2 + 1 if periodic else 2):
-            body = specs[first:first + period]
-            repeats = 1
-            while (first + (repeats + 1) * period <= len(specs)
-                   and specs[first + repeats * period:first + (repeats + 1) * period] == body):
-                repeats += 1
-            if bank_layers is not None:
-                repeats = min(repeats, bank_layers // period)
-            if (repeats >= 2 or period == 1) and repeats * period > covered:
-                covered = repeats * period
-        groups.append((first, covered))
-        first += covered
-    return tuple(groups)
-
-
-def run_period(specs: Sequence[Hashable], first: int, count: int) -> int:
-    """The shortest period whose repeats are the run of `count` layers from `first`: one for a run
-    of like layers, the period `scan_groups(periodic=True)` found for a periodic one."""
-    run = specs[first:first + count]
-    return next(period for period in range(1, count + 1)
-                if not count % period and all(spec == run[index % period] for index, spec in enumerate(run)))
+def scan_plan(specs: Sequence[Hashable], first: int, end: int, *, limit: int | None = None,
+              periodic: bool = False) -> tuple[tuple[tuple[int, int], int], ...]:
+    """Partition [first, end) into runs and their periods. Prefer the longest run, breaking
+    ties by shortest period. Each bank is capped before searching, including when the
+    remaining span is shorter than the bank. Equal keys mean one layer body can read both."""
+    if limit is not None and limit < 1:
+        raise ValueError(f"bank_layers counts the layers one run holds, got {limit}")
+    runs = []
+    while first < end:
+        available = end - first if limit is None else min(limit, end - first)
+        count = period = 1
+        for width in range(1, available // 2 + 1 if periodic else 2):
+            if count == available:
+                break
+            stop = first + width
+            if specs[first] != specs[stop]:
+                continue
+            body = specs[first:stop]
+            while stop + width <= first + available and specs[stop:stop + width] == body:
+                stop += width
+            if stop - first > max(count, width):
+                count, period = stop - first, width
+        runs.append(((first, count), period))
+        first += count
+    return tuple(runs)
 
 
 __all__ = ["LayerKind", "LayerSpec", "ResolvedKind"]
