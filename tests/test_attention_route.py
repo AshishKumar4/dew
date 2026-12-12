@@ -204,7 +204,9 @@ def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
 
     row, at = packed_row(ids[:, :2], (1, 1))
     assert not ranks(row, coordinates=at)
-    assert not ranks(ids[:, :-1]) and ranks(ids)
+    assert not ranks(ids[:, :-1])
+    with generation.chosen(attention="template"):
+        assert ranks(ids)
 
 
 @pytest.mark.parametrize("batch", [
