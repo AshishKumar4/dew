@@ -85,8 +85,7 @@ def retimed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, place: Pla
     stored = _position.stored(place)
     # The read of most workers, its count and its Python together: this process's (none changed: its one).
     workers, python = max(changed, default=(1, 0.0))
-    if changed:
-        run.partition = dataclasses.replace(partition, step=step)
+    run.partition = dataclasses.replace(partition, step=step) if changed else partition
     trainer._display.note(
         f"The training read reopens at step {run.current} in {workers} workers, as many as keep up with "
         f"its {step * 1e3:.1f} ms step at {python * 1e3:.1f} ms of Python a batch, where it read in one")
