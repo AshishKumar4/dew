@@ -89,7 +89,7 @@ from dew.nn.derivatives import contracted, straight_through, surrogate, with_tan
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, float32_einsum, twice_scaled, uncontracted
+from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row
@@ -936,7 +936,7 @@ def _fp8_rows_exactly(left: jax.Array, rows: jax.Array, row_scales: jax.Array,
     from dew.nn.kernels.xla_products import xla_dot
 
     decoded = rows.astype(dtype) * row_scales.astype(dtype)
-    return xla_dot(left.astype(dtype), decoded.T, precision=EXACT_FLOAT32, preferred_element_type=dtype)
+    return xla_dot(left.astype(dtype), decoded.T, precision=exact_float32(None), preferred_element_type=dtype)
 
 
 def _frozen_fp8_value(x: jax.Array, forward: jax.Array, forward_scale: jax.Array, dgrad: jax.Array,
@@ -1039,7 +1039,7 @@ def fp8_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     RN, and dequantizes by that reciprocal. Both divisions follow the run's
     arithmetic, native by default and correctly rounded with accurate forms.
     """
-    from dew.algebra.scaled import divided
+    from dew.nn.division import divided
 
     qwix = _qwix()
     # A float64 reference still rounds the stored scale and dequantized product to float32.
@@ -1092,7 +1092,7 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     the local scale to the input dtype before global scaling and optionally stores
     the result in E4M3. The order matters at E2M1 midpoints.
     """
-    from dew.algebra.scaled import divided
+    from dew.nn.division import divided
     from dew.nn.precision import rounded_operand
 
     qwix = _qwix()

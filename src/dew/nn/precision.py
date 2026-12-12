@@ -626,11 +626,23 @@ def _series_terms(dtype) -> int:
     return last
 
 
-softplus = contracted("test_softplus_holds_every_order")(tangents.derived(softplus_series, "softplus"))
-"""Dew's one softplus (`softplus_series`, its derivative the engine's, `dew.algebra.tangent_cases`'
-`softplus`), which every softplus of `src/dew`
-calls (tools/lint_slop.py's SLOP030); a kernel's body, which differentiates nothing, calls
-`softplus_series`."""
+def _softplus_value(x) -> jax.Array:
+    """`softplus`'s value under the run's numerics (`generation.numerics`): JAX's own (`jax.nn.softplus`,
+    whose `log1p` is the backend's) in at least float32, rounded once to `x`'s dtype, under the fast forms
+    on a target whose exp and log are accurate (`GpuTarget.accurate_exp`: a GPU's, a CPU's); the series
+    (`softplus_series`) on a TPU, whose `log1p` is not, and under the accurate forms."""
+    from dew.nn.kernels.generation import gpu_target, numerics
+
+    given = jnp.asarray(x)
+    if numerics().forms == "fast" and gpu_target().accurate_exp:
+        return jax.nn.softplus(given.astype(at_least_fp32(given.dtype))).astype(given.dtype)
+    return softplus_series(given)
+
+
+softplus = contracted("test_softplus_holds_every_order")(tangents.derived(_softplus_value, "softplus"))
+"""Dew's one softplus (`_softplus_value`, its derivative the engine's, `dew.algebra.tangent_cases`'
+`softplus`), which every softplus of `src/dew` calls (tools/lint_slop.py's SLOP030); a kernel's body, which
+differentiates nothing and whose Mosaic GPU lowering has no `log1p`, calls `softplus_series`."""
 
 
 def iteration_dtype() -> jnp.dtype:
@@ -1151,20 +1163,20 @@ EXACT_FLOAT32 = jax.lax.Precision.HIGHEST
 
 
 def exact_float32(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLike:
-    """The precision a float32 product whose rounding decides what follows takes, a numerically critical
-    one, a vocabulary head's (the loss's logits), a router's or the state's of Dew's own recurrence math
-    (`recurrence_algebra`'s products, the TPU scan's, `ssd`), each stating its reason where it calls this:
-    the one the call states, else IEEE float32 (`Precision.HIGHEST`), stated over JAX's configured
-    precision, whose default runs TF32 on a GPU and one bf16 pass on a TPU, where the references multiply
-    IEEE float32 (torch's float32 matmul). Every other product follows JAX's configured precision and the
-    run's numerics (`dew.nn.kernels.generation.run_precision`), a port of an upstream's kernels among them
-    and not this rule's: the gated delta rule's and Kimi delta attention's of fla's and the SSD's of
-    mamba_ssm's (`fla_gdn._dot`) multiply an fp32 product as their upstream's Triton dots do at their own
-    default, one TF32, under a run's numerics at the default precision (`Numerics()`), and decline a run
-    whose configured precision is above the default (`ACCURATE`'s 'highest', `recurrence_chunk.
-    _port_precision`), whose call takes the portable math at that precision (TF32 by default,
-    fp32 where accurate)."""
-    return jax.lax.Precision.HIGHEST if precision is None else precision
+    """The precision a float32 product whose rounding decides what follows takes (a vocabulary head's, a
+    router's, a codebook's distances, a rotation of a cache's keys), each stating its reason where it calls
+    this: the one the call states; else, under the run's fast forms at the configured default precision
+    (`rounds_products`), `Precision.HIGH`, TF32 on a GPU at the default's speed (never a SIMT float32
+    GEMM, as IEEE float32 is on an sm100's 12.5%-occupied CUDA cores) and three bf16 passes on a TPU, where
+    its default's one rounds a router's logits past the references' choice; else (the accurate forms, a
+    configured precision above the default) IEEE float32 (`EXACT_FLOAT32`), as the references' torch
+    float32 matmul multiplies. Fast by default, accurate one option away. A product that is a reference or
+    an oracle whatever the run (a kernel's portable math, the algebra's generation) names `EXACT_FLOAT32`
+    itself; a port of an upstream's kernels follows its upstream (`fla_gdn._dot`, `recurrence_chunk.
+    _port_precision`)."""
+    if precision is not None:
+        return precision
+    return jax.lax.Precision.HIGH if rounds_products() else EXACT_FLOAT32
 
 
 def configurable_precision(precision: jax.lax.PrecisionLike) -> bool:
@@ -1604,11 +1616,22 @@ def compensated_difference(later, earlier):
 
 def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
                     residual: jax.Array | None = None) -> jax.Array:
-    """One compensated reduction (`summed_total`), with an optional low word of the same shape and type.
-    The tangent sums both words. Narrow floats add in float32; integers use `jnp.sum`."""
+    """The sum of `values` over `axes`, with an optional low word of the same shape and type, as the run's
+    numerics sum (`generation.numerics`): one compensated reduction rounded once (`summed_total`) under the
+    accurate forms and where a CPU's sums are held to round once (`compensates_loops`, Dew's wide test
+    arithmetic); else the backend's plain reduction, fast by default. The tangent sums both words. Narrow
+    floats add in float32; integers use `jnp.sum`."""
+    from dew.nn.kernels.generation import numerics
+
     if not jnp.issubdtype(values.dtype, jnp.floating):
         value = jnp.sum(values, axes)
         return value if residual is None else value + jnp.sum(residual, axes)
+    if numerics().forms != "accurate" and not compensates_loops():
+        wide = at_least_fp32(values.dtype)
+        value = jnp.sum(values.astype(wide), axes)
+        if residual is not None:
+            value = value + jnp.sum(residual.astype(wide), axes)
+        return value.astype(values.dtype)
     if residual is None:
         return _compensated_alone(tuple(axes), values)
     # The residual in the high word's working dtype, as the sum reads it.
@@ -1716,7 +1739,8 @@ COMPENSATED_COMBINES: dict[Callable, tuple[str, ...]] = {
 
 def compensates_loops() -> bool:
     """Whether a running sum of float32 products carried across a loop keeps what each addition
-    drops (`compensated_add`), so the loop's sum rounds once as one product's does: where a CPU sums
+    drops (`compensated_add`), so the loop's sum rounds once as one product's does, and a compensated sum
+    under the fast forms stays one (`compensated_sum`): where a CPU sums
     each product in float64 (`accumulated`), in a process running Dew's wide CPU arithmetic
     (`WIDE_CPU_ARITHMETIC`). A carry's shape is fixed when its loop traces, so this
     reads the platform a call's code is chosen for (`dew.nn.kernels.generation.backend`), as a CPU's

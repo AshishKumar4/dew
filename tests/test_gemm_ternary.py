@@ -225,7 +225,13 @@ def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
 
 def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
     """BitNet b1.58's per-token int8 activation quantization, a zero row's product zero, and the unquantized
-    straight-through gradient in the rows and the scale, on both routes (row 1464)."""
+    straight-through gradient in the rows and the scale, on both routes (row 1464), under the accurate
+    forms, whose division (`precision.divided`) is IEEE's on the routes and the reference alike."""
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms="accurate")):
+        _bitnet_activations_case()
+
+
+def _bitnet_activations_case():
     rng = np.random.default_rng(1466)
     x_bit = jnp.asarray(rng.standard_normal((32, 256)), jnp.bfloat16).at[0].set(0.0)
     w_bit = formats.TernaryWeights.of(jnp.asarray(rng.standard_normal((256, 64)), jnp.float32))

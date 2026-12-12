@@ -50,7 +50,7 @@ from jax.typing import DTypeLike
 
 from dew.batch import Coordinates
 from dew.nn.inputs import ModelKwarg
-from dew.nn.precision import EXACT_FLOAT32, capped_logits, head_product, scaled_logits
+from dew.nn.precision import capped_logits, exact_float32, head_product, scaled_logits
 
 if TYPE_CHECKING:
     from flax.linen.module import Interceptor
@@ -244,8 +244,9 @@ class OutputTable:
         restricted to them by construction, the same states (the input quantizer's QDQ), product
         (`head_product`) at the table's precision and compute, scale and bias at `ids`
         (`scaled_logits`) and softcap, so a fixed set of a few columns costs no full-vocabulary
-        product. `exact` computes the product in fp32 or wider at fp32 precision, whatever the
-        table's compute, as a readout that reads a label's logit exactly does. (`dew.objectives.lm
+        product. `exact` computes the product in fp32 or wider at the run's precision for a product
+        whose rounding decides what follows (`exact_float32`), whatever the table's compute, as a
+        readout that reads a label's logit does. (`dew.objectives.lm
         .chunked`'s support log probabilities restrict each position to its own ids, another
         contraction.) Static `ids` outside the vocabulary are refused (IndexError); traced ids are
         the caller's to bound."""
@@ -263,7 +264,7 @@ class OutputTable:
             wide = jnp.promote_types(states.dtype, jnp.float32)
             logits = head_product(subscripts, states.astype(wide),
                                   matrix.astype(jnp.promote_types(matrix.dtype, jnp.float32)),
-                                  EXACT_FLOAT32, compute=wide)
+                                  exact_float32(None), compute=wide)
         else:
             logits = head_product(subscripts, states, matrix, self.precision, compute=self.compute)
         scale = None if self.scale is None else jnp.take(self.scale, index)

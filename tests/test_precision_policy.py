@@ -1034,29 +1034,35 @@ def test_quantizer_division_rounds_midpoint_neighbours_as_ieee_division():
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
-def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
-    """The derivatives of a correctly rounded division divide correctly rounded too, as PyTorch's backward
-    divides: a cotangent or a tangent over a constant divisor is its IEEE quotient, where XLA's own division
-    by a constant multiplies by the constant's rounded reciprocal (an ulp off on a third of entries, row
-    5277), and the gradient in the denominator is `-g * ((n / d) / d)`, each quotient rounded once."""
+def test_the_runs_division_is_the_backends_by_default_and_ieee_under_the_accurate_forms():
+    """The run's division (`precision.divided`) is the backend's own under the fast forms, the default: a
+    quotient by a constant `jnp.divide`'s bit for bit under jit, the correctly rounded one paid nowhere.
+    Under the accurate forms it and its derivatives divide correctly rounded, as PyTorch's backward divides:
+    a cotangent or a tangent over a constant divisor is its IEEE quotient, where XLA's own division by a
+    constant multiplies by the constant's rounded reciprocal (an ulp off on a third of entries, row 5277),
+    and the gradient in the denominator is `-g * ((n / d) / d)`, each quotient rounded once."""
     rng = np.random.default_rng(5277)
     numerator, weights = (rng.uniform(-8, 8, (4096,)).astype(np.float32) for _ in range(2))
     denominator = rng.uniform(0.5, 8, (4096,)).astype(np.float32)
     six = np.float32(6)
-    gradient = jax.jit(jax.grad(lambda x: jnp.sum(divided(x, 6.0) * weights)))(numerator)
-    tangent = jax.jit(lambda x, direction: jax.jvp(lambda x: divided(x, 6.0), (x,), (direction,))[1])(
-        numerator, weights)
+    np.testing.assert_array_equal(np.asarray(jax.jit(lambda x: divided(x, 6.0))(numerator)),
+                                  np.asarray(jax.jit(lambda x: x / 6.0)(numerator)))
+    with generation.run_precision(ACCURATE):
+        gradient = jax.jit(jax.grad(lambda x: jnp.sum(divided(x, 6.0) * weights)))(numerator)
+        tangent = jax.jit(lambda x, direction: jax.jvp(lambda x: divided(x, 6.0), (x,), (direction,))[1])(
+            numerator, weights)
+        pulled = jax.jit(jax.grad(lambda d: jnp.sum(divided(numerator, d) * weights)))(denominator)
+        batched = jax.jit(jax.vmap(jax.grad(lambda x, w: jnp.sum(divided(x, 6.0) * w))))(
+            numerator.reshape(64, 64), weights.reshape(64, 64))
+        # A divisor batched beside a numerator that is not: the division broadcasts the one over the other,
+        # and the numerator's gradient is the sum of the cotangent's quotients over the divisors.
+        first, second = denominator[:2]
+        over_both = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(lambda d: divided(x, d))(
+            denominator[:2]))))(six)
     np.testing.assert_array_equal(np.asarray(gradient), weights / six)
     np.testing.assert_array_equal(np.asarray(tangent), weights / six)
-    pulled = jax.jit(jax.grad(lambda d: jnp.sum(divided(numerator, d) * weights)))(denominator)
     np.testing.assert_array_equal(np.asarray(pulled), -(weights * ((numerator / denominator) / denominator)))
-    batched = jax.jit(jax.vmap(jax.grad(lambda x, w: jnp.sum(divided(x, 6.0) * w))))(
-        numerator.reshape(64, 64), weights.reshape(64, 64))
     np.testing.assert_array_equal(np.asarray(batched).reshape(-1), weights / six)
-    # A divisor batched beside a numerator that is not: the division broadcasts the one over the other, and
-    # the numerator's gradient is the sum of the cotangent's quotients over the divisors (two, one rounding).
-    first, second = denominator[:2]
-    over_both = jax.jit(jax.grad(lambda x: jnp.sum(jax.vmap(lambda d: divided(x, d))(denominator[:2]))))(six)
     np.testing.assert_array_equal(np.asarray(over_both), np.float32(1) / first + np.float32(1) / second)
 
 
@@ -1066,33 +1072,6 @@ def test_a_correctly_rounded_division_of_subnormal_operands_is_their_values_quot
     denominator = np.float32([2.0 ** -126, 2.0 ** -149, 2.0 ** -148])
     np.testing.assert_array_equal(np.asarray(jax.jit(correctly_rounded_divide)(numerator, denominator)),
                                   np.float32([2.0 ** -23, 2.0 ** 23, 1.5]))
-
-
-def test_denominator_derivatives_preserve_the_seed_through_overflow_and_underflow():
-    """Exact first derivatives in both modes even when n/d or n/d² would leave float32.
-    Include the largest finite result, a signed zero seed and an indeterminate quotient."""
-    def check(n, d, tangent, cotangent, moved, pulled):
-        def quotient(x):
-            return divided(np.float32(n), x)
-
-        d = np.float32(d)
-        _, forward = jax.jvp(quotient, (d,), (np.float32(tangent),))
-        _, reverse = jax.vjp(quotient, d)
-        actual = np.array([forward, reverse(np.float32(cotangent))[0]])
-        np.testing.assert_array_equal(actual, np.float32([moved, pulled]))
-        return forward
-
-    a = 5 * 2.0 ** -14
-    seed, largest = (1.5 + a) / 4, -np.finfo(np.float32).max
-    check(4 * (1.5 - a), 1.5 * 2.0 ** -64, seed, seed, largest, largest)
-    check(2.0 ** 20, 2.0 ** -60, 2.0 ** -60, 2.0 ** -60, -(2.0 ** 80), -(2.0 ** 80))
-    check(2.0 ** -149, 2.0 ** -140, 2.0 ** -12, 2.0 ** -145, -(2.0 ** 119), -(2.0 ** -14))
-    check(4.0, 2.0 ** -128, 2.0 ** -149, 2.0 ** -149, -(2.0 ** 109), -(2.0 ** 109))
-    check(2.0 ** -100, 2.0 ** 30, 2.0 ** 100, 2.0 ** 100, -(2.0 ** -60), -(2.0 ** -60))
-    check(0.0, 0.0, 1.0, 1.0, np.nan, np.nan)
-    assert not np.signbit(np.asarray(check(1.0, 2.0 ** -100, -0.0, -0.0, 0.0, 0.0)))
-    gradient = jax.grad(lambda d: divided(np.float32([2.0 ** 20, 1]), d)[1])(np.float32([2.0 ** -60, 1]))
-    np.testing.assert_array_equal(gradient, np.float32([0, -1]))
 
 
 def test_two_scales_preserve_normal_results_and_the_chosen_gradient():
@@ -1112,55 +1091,6 @@ def test_two_scales_preserve_normal_results_and_the_chosen_gradient():
     np.testing.assert_array_equal(reverse(jnp.ones_like(value))[0], first * second)
     for grad in reverse(jnp.zeros_like(value)):
         np.testing.assert_array_equal(grad, np.zeros_like(product))
-
-
-def test_a_balanced_denominator_derivative_keeps_its_mixed_derivatives():
-    """The mixed derivative in n of -seed*n/d² stays -seed/d². Keep d and the seed constant
-    so the compiled derivative cannot pick up a 0 * inf tangent from either."""
-    def derivative(d, seed):
-        def tangent(n):
-            return jax.jvp(lambda denominator: divided(n, denominator),
-                           (np.float32(d),), (np.float32(seed),))[1]
-        return tangent
-
-    def moved(tangent, n, direction=1.0):
-        return float(jax.jit(lambda x: jax.jvp(tangent, (x,), (np.float32(direction),))[1])(np.float32(n)))
-
-    for n, d, seed, mixed in ((2.0 ** -100, 2.0 ** 30, 2.0 ** 100, -(2.0 ** 40)),
-                              (2.0 ** -126, 16, 2.0 ** 40, -(2.0 ** 32))):
-        tangent = derivative(d, seed)
-        assert float(jax.jit(tangent)(np.float32(n))) == mixed * n
-        assert moved(tangent, n) == mixed
-        assert float(jax.jit(jax.grad(tangent))(np.float32(n))) == mixed
-
-    tiny = np.float32(2.0 ** -126)
-    tangent = derivative(16, 2.0 ** 40)
-    assert moved(tangent, tiny, 2.0 ** 90) == -(2.0 ** 122)
-    pulled = jax.jit(lambda n: jax.vjp(tangent, n)[1](np.float32(2.0 ** -110))[0])(tiny)
-    assert float(pulled) == -(2.0 ** -78)
-    assert moved(derivative(1, 1), np.inf) == -1
-    zero = jax.jit(lambda: derivative(16, -0.0)(tiny))()
-    assert float(zero) == 0.0 and not np.signbit(np.asarray(zero))
-
-
-def test_a_correctly_rounded_divisions_denominator_derivative_holds_its_second_order_across_the_range():
-    """Check the second derivative when the balanced first derivative is the only finite order."""
-    seed = np.float32(2.0 ** -149)
-
-    def tangent(n, d):
-        return jax.jvp(lambda d: divided(n, d), (d,), (seed,))[1]
-
-    numerator = denominator = np.float32(2.0 ** -128)
-    assert float(jax.jit(tangent)(numerator, denominator)) == -(2.0 ** -21)
-    def along_d(d):
-        return tangent(numerator, d)
-
-    moved = jax.jit(lambda d: jax.jvp(along_d, (d,), (np.float32(1),))[1])(denominator)
-    assert float(moved) == 2.0 ** 108
-    pulled = jax.jit(lambda d, c: jax.vjp(along_d, d)[1](c)[0])(denominator, np.float32(2.0 ** -135))
-    assert float(pulled) == 2.0 ** -27
-    cancelled = jax.jit(lambda n, d: jax.jvp(tangent, (n, d), (np.float32(2), np.float32(1)))[1])(seed, seed)
-    assert float(cancelled) == 0.0
 
 
 @pytest.mark.parametrize("lowered", [0, 3], ids=["plain", "lowered"])
@@ -1191,7 +1121,8 @@ def test_a_correctly_rounded_division_keeps_an_explicit_axis_through_its_gradien
     with jax.set_mesh(mesh):
         rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
         split, weighed = (jax.device_put(value, rows) for value in (numerator, weights))
-        gradient = jax.jit(jax.grad(lambda x, w: jnp.sum(divided(x, 6.0) * w)))(split, weighed)
+        gradient = jax.jit(jax.grad(lambda x, w: jnp.sum(correctly_rounded_divide(x, 6.0) * w)))(
+            split, weighed)
     np.testing.assert_array_equal(np.asarray(gradient), weights / np.float32(6))
     assert gradient.sharding.is_equivalent_to(rows, gradient.ndim)
 
@@ -1400,9 +1331,9 @@ def test_a_weighted_total_rounds_once_and_keeps_excluded_values_out(axis):
 @pytest.mark.parametrize("span", [(-88.0, -20.0), (-20.0, -1e-3), (-1e-3, 1e-3), (1e-3, 20.0), (20.0, 88.0)],
                          ids=str)
 def test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range(name, dtype, span):
-    """`dew.nn.precision.softplus` (its log1p by its own series), `silu` (`x / (1 + e^-x)`, no logistic) and
-    `accurate_exp` as a TPU takes it (`e^x` and `2^x` by its own sum, traced for an assumed v5e), each past
-    the backend's own (row 7062), and their
+    """`dew.nn.precision.softplus` (its log1p by its own series) and `accurate_exp` (`e^x` and `2^x` by its
+    own sum) as a TPU takes them (traced for an assumed v5e), and `silu` (`x / (1 + e^-x)`, no logistic),
+    each past the backend's own (row 7062), and their
     derivatives on par with JAX's from float64 on this backend over each span of their range, large negative
     to large positive and near zero, their input in fp32 and bf16 (check 1)."""
     from contract_support import on_a_tpu
@@ -1413,7 +1344,7 @@ def test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range(name, 
         x = np.random.default_rng(seed).uniform(*span, 4096).astype(np.float32)
         return (jnp.asarray(x, dtype),)
 
-    ours, theirs = {"softplus": (precision.softplus, jax.nn.softplus),
+    ours, theirs = {"softplus": (on_a_tpu(precision.softplus), jax.nn.softplus),
                     "silu": (activations.silu, jax.nn.silu),
                     "exp": (on_a_tpu(precision.accurate_exp), jnp.exp),
                     "exp2": (on_a_tpu(functools.partial(precision.accurate_exp, base2=True)), jnp.exp2)}[name]

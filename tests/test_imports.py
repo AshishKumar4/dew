@@ -94,7 +94,7 @@ FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kern
 FOREIGN |= {"dew.nn.kernels.templates.operation_work": ("dew.nn.kernels.templates.emission",
                                                         "dew.nn.kernels.generation", "dew.nn.division",
                                                         "dew.nn.derivatives", "dew.nn.precision"),
-            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.binades", "dew.nn.derivatives")}
+            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.derivatives")}
 FOREIGN |= {"dew.nn.kernels.templates.cost": ("dew.nn.kernels.generation",
                                               "dew.nn.kernels.templates.resources")}
 # A product's mode (`templates.product_modes`) is priced from the targets' facts and JAX's precision values
