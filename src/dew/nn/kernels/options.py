@@ -31,7 +31,7 @@ from jax._src.array import ArrayImpl
 from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton
 from jax._src.named_sharding import UnspecifiedValue
-from jax.experimental.layout import Format
+from jax.experimental.layout import Format, Layout
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _environment, _facts, _records, _stated, _xla_flags, algebra, communicators
@@ -1097,7 +1097,7 @@ class OuterProgram:
             return shapes_of(_visible_outputs(kept.executable))
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
-            outputs, pending = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
+            outputs, pending, joined = self._together(together, (_Shapes(abstract), refusals), args, kwargs)
             inferred = None if self.arguments.get("out_shardings") is not None else _single_device(
                 (dynamic, named))
             values = shapes_of(outputs, inferred=inferred)
@@ -1108,9 +1108,18 @@ class OuterProgram:
 
                 def resolved():
                     try:
-                        executable = pending.result().executable
+                        answer = pending.result()
                     except _Resettled:
-                        executable = context.run(self.resolved, *args, **kwargs)[0]
+                        answer = None
+                    # A concurrent batch can have reserved a different variant in the same slot.
+                    # Compare recorded answers, not the facts in effect when this batch finishes.
+                    if answer is not None and joined is not None:
+                        observed = answer.reads
+                        if observed.keys() != joined.keys() or any(
+                                observed[key][1] != value for key, (_, value) in joined.items()):
+                            answer = None
+                    executable = (answer.executable if answer is not None
+                                  else context.run(self.resolved, *args, **kwargs)[0])
                     return CompiledCall(executable, (dynamic, named), values)
 
                 requested.append(resolved)
@@ -1292,7 +1301,7 @@ class OuterProgram:
                         self._compiles[key] = pending
             if held is not None:
                 _facts.replay(held.reads)
-                return _visible_outputs(held.lowered), pending
+                return _visible_outputs(held.lowered), pending, None
         else:
             pending, owner = self._reserved(key)
             if not owner:
@@ -1301,8 +1310,9 @@ class OuterProgram:
                     kept = pending.result()
                     if _holds(kept.reads, key[1]):
                         _facts.replay(kept.reads)
-                        return kept.outputs, pending
-                return self.trace(*args, **kwargs).out_info, pending
+                        return kept.outputs, pending, None
+                traced, _, reads = self._snapshot_trace(args, kwargs)
+                return traced.out_info, pending, reads
         try:
             traced, refused, reads = self._snapshot_trace(args, kwargs)
             lowered = traced.lower()
@@ -1312,7 +1322,7 @@ class OuterProgram:
             self._released(key, pending, failure)
             raise
         variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, ahead=ahead))
-        return outputs, pending
+        return outputs, pending, None
 
     def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
                 executable: jax.stages.Compiled, settled: _Accepted,
@@ -1784,7 +1794,14 @@ def _abstract_signature(leaf) -> Hashable:
         return jax.dtypes.float0, np.shape(leaf)
     if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct):
         shaped = shapes_of(leaf)
-        return shaped.shape, shaped.dtype, shaped.weak_type, shaped.sharding, shaped.format.layout
+        layout = shaped.format.layout
+        # XLA reports an untiled layout with an empty tuple. JAX's Layout constructor defaults
+        # to None. Normalize the signature only, preserving the declared layout and packed sizes.
+        if (isinstance(layout, Layout) and layout.tiling == () and not layout.sub_byte_element_size_in_bits
+                and not (jax.dtypes.issubdtype(shaped.dtype, np.integer)
+                         and jax.numpy.iinfo(shaped.dtype).bits < 8)):
+            layout = layout.update(tiling=None)
+        return shaped.shape, shaped.dtype, shaped.weak_type, shaped.sharding, layout
     return type(leaf), np.shape(leaf), np.result_type(leaf)
 
 
