@@ -153,4 +153,5 @@ def tail(train: Pipeline, build: _Build) -> Tail:
     drops them where its order ends and its batch drops it."""
     stage = train.batching
     kept = isinstance(stage, BatchStage) and not stage.drop_remainder
-    return "read" if build.lowering.records_unending or (build.training and build.lowering.rooted) or kept else "dropped"
+    reads_tail = build.lowering.records_unending or (build.training and build.lowering.rooted) or kept
+    return "read" if reads_tail else "dropped"

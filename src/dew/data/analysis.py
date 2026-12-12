@@ -81,7 +81,9 @@ from dew.data.pipeline import (
     runs,
     with_children,
 )
-from dew.data.plan import Manifest, StepIdentity, _changed, _semantic, identified, streams_parquet
+from dew.data.plan import (
+    Manifest, StepIdentity, _changed, _semantic, identified, rule_in_force, streams_parquet,
+)
 from dew.data.sources.base import (
     READS,
     SAME_ROWS,
@@ -993,18 +995,13 @@ def _analyzed(
     pipeline: Pipeline, read: Read, *, validation: bool = False, promotion: bool = False, bound: bool = False,
     sealing: bool = False,
 ) -> _Lowering:
-    return _analyses(pipeline)(read, validation, promotion, bound, sealing)
+    return _lowering(pipeline, read, validation, promotion, bound, sealing, rule_in_force())
 
 
 @once
-def _analyses(pipeline: Pipeline) -> Callable[[Read, bool, bool, bool, bool], _Lowering]:
-    """Only this compilation owns analyses of this specific chain and its role; user stores need not hash."""
-    return functools.cache(functools.partial(_lowering, pipeline))
-
-
 def _lowering(pipeline: Pipeline, read: Read, validation: bool, promotion: bool, bound: bool,
-              sealing: bool) -> _Lowering:
-    """Analyze a scored or training branch. A token split in a training order cut per share is refused
+              sealing: bool, _version: int) -> _Lowering:
+    """Analyze one chain under this plan version. A training token split in a per-share order is refused
     once the steps are bound, since an unbound configured step may still be
     one a memory read runs eagerly; a scored branch reads its whole order in
     one canonical pass, so its split is whole. With `bound`, a cache after

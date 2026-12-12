@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence, Sized
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import jax
-import numpy as np
 
 from dew.batch import Batch
-from dew.data.pipeline import Dataset
 
 from ..dataset import Records, describe
-from .base import Read, ShardManifest, _indexed_manifest
+from .base import Provider, Read, ShardManifest, _indexed_manifest
 
 if TYPE_CHECKING:
     from torch.utils.data import Dataset as TorchDataset
@@ -45,6 +44,8 @@ class TorchRecords:
             )
         self.dataset = dataset
         self.names = None if names is None else tuple(names)
+        if self.names is not None and len(set(self.names)) != len(self.names):
+            raise ValueError(f"fields= must name each sample value distinctly, got {self.names}")
 
     def __repr__(self) -> str:
         return f"TorchRecords({describe(self.dataset)}, names={self.names})"
@@ -76,7 +77,7 @@ class TorchRecords:
 
 
 @dataclass(frozen=True)
-class Torch(Dataset):
+class Torch(Provider):
     """A map-style torch dataset, with explicit content identity for plans and artifacts."""
 
     dataset: TorchDataset
@@ -91,16 +92,20 @@ class Torch(Dataset):
     def label(self) -> str:
         return self.identity or "torch"
 
+    @cached_property
+    def _indexed(self) -> TorchRecords:
+        return TorchRecords(self.dataset, self.fields)
+
     def describe(self) -> str:
-        return f"torch:{self.identity or repr(TorchRecords(self.dataset, self.fields))}:{self.fields}"
+        return f"torch:{self.identity or repr(self._indexed)}:{self.fields}"
 
     def fingerprint(self) -> Mapping[str, object]:
         return {
             "store": "torch",
             "identity_required": True,
             "identity": self.identity,
-            "dataset": repr(TorchRecords(self.dataset, self.fields)),
-            "rows": len(self.records("indexed")),
+            "dataset": repr(self._indexed),
+            "rows": len(self._indexed),
             "fields": self.fields,
         }
 
@@ -108,8 +113,7 @@ class Torch(Dataset):
         return True
 
     def records(self, read: Read) -> Records:
-        indexed = TorchRecords(self.dataset, self.fields)
-        return tuple(indexed[index] for index in range(len(indexed))) if read == "memory" else indexed
+        return self._held_rows(self._indexed, read)
 
     def manifest(self) -> ShardManifest:
         """The map-style records as a stream of consecutive index ranges (`_indexed_manifest`), as a
@@ -117,10 +121,7 @@ class Torch(Dataset):
         return _indexed_manifest(self, self.describe(), 1024)
 
     def metadata(self) -> Mapping[str, object]:
-        return {**(self.known or {}), "rows": len(self.records("indexed"))}
-
-    def lengths(self) -> np.ndarray | None:
-        return None
+        return {**(self.known or {}), "rows": len(self._indexed)}
 
 
 def from_torch(dataset: TorchDataset, fields: tuple[str, ...] | None = None, *,

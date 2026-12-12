@@ -15,13 +15,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from decision_support import decision_rows
+from decision_support import decision_windows
 from flax import linen as nn
 from model_support import attending
 from reference_error import assert_as_exact, widened, with_gradients
 
 from dew.batch import VALID_ROWS, part, thaw
-from dew.data.dataset import DataPartition
 from dew.data.text import ByteTokenizer
 from dew.decision import Choice, DecisionInputs, DecisionObjective, Example, JointSchemaHead, Specials
 from dew.decision.layout import SegmentLayout
@@ -178,6 +177,5 @@ def ragged_batch():
     slots it."""
     examples = ragged()
     objective = ragged_objective(examples)
-    data = decision_rows(examples, len(examples), examples, objective=objective.data())
-    (slotted,) = list(data.val(DataPartition()))
+    (slotted,) = decision_windows(objective, examples, batch=len(examples))
     return objective, {name: value for name, value in slotted.items() if name != VALID_ROWS}

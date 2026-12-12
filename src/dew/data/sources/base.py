@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, Self, TypeGuard, 
 
 from dew._records import JSON, integer, json_value
 from dew.data.compilation import once
+from dew.data.pipeline import Dataset
 from dew.data.text import same_tokenizer
 
 if TYPE_CHECKING:
@@ -341,6 +342,17 @@ class Source(Protocol):
         """Each record's length when the store states it (a producer's index),
         which length grouping ranks by; None when it does not."""
         ...
+
+
+class Provider(Dataset):
+    """An external dataset: record lengths are unknown unless its provider supplies them."""
+
+    def lengths(self) -> None:
+        return None
+
+    @staticmethod
+    def _held_rows(rows: Records, read: Read) -> Records:
+        return tuple(rows[index] for index in range(len(rows))) if read == "memory" else rows
 
 
 _UNNAMED = itertools.count()

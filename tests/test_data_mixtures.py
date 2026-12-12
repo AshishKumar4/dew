@@ -29,7 +29,7 @@ import optax
 import pytest
 from affine_run import FEATURES, Affine
 from recording import RecordingTracker, finite
-from resumed_support import resumed_pass
+from resumed_support import positioned, resumed_pass
 from token_support import write_token_corpus
 
 from dew import _position
@@ -94,9 +94,7 @@ def pooled(build, processes: int, batches: int, state: bytes | None = None,
     a share reads."""
     shards = []
     for index in range(processes):
-        with contextlib.closing(build(DataPartition(index, processes))) as stream:
-            if state is not None:
-                stream.set_state(state)
+        with positioned(build, DataPartition(index, processes), state=state) as stream:
             shards.append(rows(itertools.islice(stream, batches)))
     return [[row for held in zip(*step, strict=True) for row in held] for step in zip(*shards, strict=True)]
 
@@ -572,15 +570,47 @@ def phased_packed(*entries: tuple[str | dict[str, float], int | None]) -> Loader
 
 
 def test_phases_switch_the_mixture_at_a_step(packed_pair):
-    """Rigel's curriculum: three steps of the first corpus alone, then both
-    at equal shares, every step of the second phase half of each."""
+    """One unbroken step-clock order is the reference for both clocks, saved before and after the switch."""
     first, second = packed_pair
     both = {first: 1.0, second: 1.0}
+    steps = phased_packed((first, 3), (both, None)).train
+    tokens = scheduled_packed((first, 1000), (both, None)).train
+    with positioned(steps) as stream:
+        whole = packed_rows(stream, 5)
+        saved = stream.get_state()
+        whole += packed_rows(stream, 3)
+    assert all(corpus_of(row) == 0 for batch in whole[:3] for row in batch)
+    assert all(sum(corpus_of(row) == 1 for row in batch) == 2 for batch in whole[3:7])
+    history = _position.read(saved)
+    assert history.records == 20 and history.completed[0][1] == 12
+    for reader in (steps, phased_packed((first, 3), (both, 9), (second, None)).train):
+        with positioned(reader, state=saved) as restored:
+            assert packed_rows(restored, 3) == whole[5:]
+    for changed in (phased_packed((first, 2), (both, None)), phased_packed((second, 3), (both, None)),
+                    trained(mixed_packed(both))):
+        with positioned(changed.train) as restored, pytest.raises(ValueError):
+            restored.set_state(saved)
 
-    steps = packed_rows(phased_packed((first, 3), (both, None)).train(DataPartition()), 7)
-
-    assert all(corpus_of(row) == 0 for step in steps[:3] for row in step)
-    assert all([corpus_of(row) for row in step].count(1) == 2 for step in steps[3:])
+    with positioned(tokens) as stream:
+        assert packed_rows(stream, 3) == whole[:3]
+        before = stream.get_state()
+        assert all(corpus_of(row) == 0 for batch in packed_rows(stream, 2) for row in batch)
+    with positioned(tokens) as stream:
+        assert isinstance(stream, PhasedStream)
+        ended = stream.ending(before)
+    place = _position.read(ended)
+    assert place.completed[0][1] == 12 and place.tokens == (1000,)
+    for shares in (1, 2):
+        assert pooled(tokens, shares, 4, ended, rows=windows_of) == whole[3:7]
+    with positioned(tokens, state=ended) as restored:
+        assert packed_rows(restored, 2) == whole[3:5]
+        past = restored.get_state()
+    with positioned(tokens, state=past) as restored:
+        assert packed_rows(restored, 2) == whole[5:7]
+    with positioned(scheduled_packed((first, 1000), (both, 500), (second, None)).train, state=ended) as later:
+        assert packed_rows(later, 2) == whole[3:5]
+    with positioned(scheduled_packed((first, 5000), (both, None)).train) as changed, pytest.raises(ValueError):
+        changed.set_state(ended)
 
 
 def test_a_member_shuffled_for_its_read_continues_its_order_into_the_next_phase():
@@ -696,43 +726,15 @@ def test_a_run_of_one_mixture_resumes_into_phases_that_begin_with_it(packed_pair
     passed, is the same run with a switch ahead of it, at any process count."""
     first, second = packed_pair
     both = {first: 1.0, second: 1.0}
-    stopped = trained(ordered(packed(first))).train(DataPartition())
-    packed_rows(stopped, 2)
-    state = stopped.get_state()
+    state = cursor(trained(ordered(packed(first))).train, 2)
     open_stream = phased_packed((first, 4), (both, None)).train
     whole = pooled(open_stream, 1, 7, rows=windows_of)
 
     for processes in (1, 2):
         assert pooled(open_stream, processes, 5, state, rows=windows_of) == whole[2:]
-    with pytest.raises(ValueError):
-        phased_packed((both, 4), (first, None)).train(DataPartition()).set_state(state)
-    with pytest.raises(ValueError):
-        phased_packed((first, 1), (both, None)).train(DataPartition()).set_state(state)
-
-
-def test_a_phased_run_resumes_past_a_switch_and_refuses_a_changed_history(packed_pair):
-    """Two steps into the second phase, the position names the first phase
-    and where it ended. The same list, or one with a phase appended, resumes
-    on the next step; a list that moved the finished boundary or changed the
-    finished mixture, or a run of one order, is refused."""
-    first, second = packed_pair
-    both = {first: 1.0, second: 1.0}
-    stream = phased_packed((first, 3), (both, None)).train(DataPartition())
-    packed_rows(stream, 5)
-    state = stream.get_state()
-    rest = packed_rows(stream, 3)
-
-    saved = json.loads(state)["dew_global_position"]
-    assert saved["records"] == 20 and saved["completed"][0][1] == 12
-    for entries in (((first, 3), (both, None)), ((first, 3), (both, 9), (second, None))):
-        resumed = phased_packed(*entries).train(DataPartition())
-        resumed.set_state(state)
-        assert packed_rows(resumed, 3) == rest
-    for changed in (((first, 2), (both, None)), ((second, 3), (both, None))):
-        with pytest.raises(ValueError):
-            phased_packed(*changed).train(DataPartition()).set_state(state)
-    with pytest.raises(ValueError):
-        trained(mixed_packed(both)).train(DataPartition()).set_state(state)
+    for bad in (phased_packed((both, 4), (first, None)), phased_packed((first, 1), (both, None))):
+        with positioned(bad.train) as restored, pytest.raises(ValueError):
+            restored.set_state(state)
 
 
 def test_phases_are_a_list_of_ends_and_a_ramp_ends_none_on_the_token_clock(packed_pair):
@@ -761,62 +763,6 @@ def token_phases(stages):
     through its own (`Tokens`), the last's None reading on."""
     ends = itertools.accumulate(tokens for _, tokens in stages if tokens is not None)
     return [Phase(data, None if tokens is None else Tokens(next(ends))) for data, tokens in stages]
-
-
-def test_a_schedule_reads_a_stage_until_the_run_ends_it_then_reads_as_its_phases_do(packed_pair):
-    """A stage of a schedule reads on until the run ends it, where its commits reached its tokens
-    (`PhasedStream.ending`). Ended after three steps, it reads what phases switching at that step
-    read, the first stage's corpus continuing in the second where the stage left it, not where the
-    rows read past the end did, on one process or two; its position holds where the stage ended, and a
-    position past that resumes there."""
-    first, second = packed_pair
-    both = {first: 1.0, second: 1.0}
-    whole = pooled(phased_packed((first, 3), (both, None)).train, 1, 7, rows=windows_of)
-    def open_stream(partition: DataPartition) -> PhasedStream:
-        stream = scheduled_packed((first, 1000), (both, None)).train(partition)
-        assert isinstance(stream, PhasedStream)
-        return stream
-
-    stream = open_stream(DataPartition())
-    assert packed_rows(stream, 3) == whole[:3]
-    state = stream.get_state()
-    # Read ahead of the end, as a prefetch worker reads: the first corpus alone, never trained on.
-    assert all(corpus_of(row) == 0 for step in packed_rows(stream, 2) for row in step)
-
-    ended = open_stream(DataPartition()).ending(state)
-    assert _position.read(ended).completed[0][1] == 12
-    for processes in (1, 2):
-        assert pooled(open_stream, processes, 4, ended, rows=windows_of) == whole[3:7]
-    resumed = open_stream(DataPartition())
-    resumed.set_state(ended)
-    packed_rows(resumed, 2)
-    past = resumed.get_state()
-    again = open_stream(DataPartition())
-    again.set_state(past)
-    assert packed_rows(again, 2) == whole[5:7]
-
-
-def test_a_schedules_position_holds_the_tokens_its_finished_stages_ended_at(packed_pair):
-    """A schedule's saved position holds the committed tokens each stage it finished ended at, beside
-    where in its records: the same schedule, or one whose later stages changed, resumes it, reading on
-    alike, and one whose finished stage ends at other tokens is refused, which would have read on in its
-    next stage at once, as though the run had committed the new tokens (row 1871)."""
-    first, second = packed_pair
-    both = {first: 1.0, second: 1.0}
-    stream = scheduled_packed((first, 1000), (both, None)).train(DataPartition())
-    packed_rows(stream, 3)
-    opened = scheduled_packed((first, 1000), (both, None)).train(DataPartition())
-    assert isinstance(opened, PhasedStream)
-    ended = opened.ending(stream.get_state())
-    assert _position.read(ended).tokens == (1000,)
-    read = []
-    for entries in (((first, 1000), (both, None)), ((first, 1000), (both, 500), (second, None))):
-        resumed = scheduled_packed(*entries).train(DataPartition())
-        resumed.set_state(ended)
-        read.append(packed_rows(resumed, 2))
-    assert read[0] == read[1]
-    with pytest.raises(ValueError):
-        scheduled_packed((first, 5000), (both, None)).train(DataPartition()).set_state(ended)
 
 
 def test_a_schedule_counts_the_tokens_of_every_stage_but_its_last(packed_pair):
@@ -973,63 +919,34 @@ def batch_shuffled_data(records: int, batch: int) -> Loader:
 
 @pytest.mark.parametrize("data", [indexed_data, batch_shuffled_data])
 def test_a_ramped_stream_reads_the_flat_streams_records_and_resumes_on_those_it_had_not_read(data):
-    """The ramp cuts the same order into different steps, so the records it hands over are the flat
-    stream's records in the flat stream's order: a stage change neither skips one nor reads one twice.
-    The rolling buffer holds records the run has not trained on, so they are not in the position: a
-    resume reads them, and reads them once, in the batches the order put them in, a shuffle after the
-    batch's too; a restore into a stream that is already reading, as the prefetch worker restores the
-    stream it opened, hands over the records at the saved count and none it had buffered past it."""
-    schedule = Ramp(start=2, increment=1, samples=6)
-    flat = [value for step in taken(data(64, 4).train(DataPartition()), 24) for value in step]
-    stream = ramped(data(64, 4), schedule).train(DataPartition())
-    first = taken(stream, 4)
-    state = stream.get_state()
-    rest = taken(stream, 6)
-    stream.set_state(state)
-    assert taken(stream, 6) == rest
-    ramp = first + rest + taken(stream, 14)
-    # Two steps of two, one of three, then the run's own four.
+    flat = data(64, 4)
+    with positioned(flat.train) as stream:
+        order = list(itertools.chain.from_iterable(taken(stream, 24)))
+    build = ramped(flat, Ramp(start=2, increment=1, samples=6)).train
+    with positioned(build) as stream:
+        first = taken(stream, 4)
+        state = stream.get_state()
+        rest = taken(stream, 6)
+        stream.set_state(state)
+        assert taken(stream, 6) == rest
+        ramp = first + rest + taken(stream, 14)
     assert [len(step) for step in ramp] == [2, 2, 3] + [4] * 21
-    assert [value for step in ramp for value in step] == flat[:sum(len(step) for step in ramp)]
-    resumed = ramped(data(64, 4), schedule).train(DataPartition())
-    resumed.set_state(state)
-    assert json.loads(state)["dew_global_position"]["records"] == 11
-    assert taken(resumed, 6) == rest
+    assert list(itertools.chain.from_iterable(ramp)) == order[:sum(map(len, ramp))]
+    assert _position.read(state).records == 11
+    with positioned(build, state=state) as resumed:
+        assert taken(resumed, 6) == rest
 
-
-@pytest.mark.parametrize("data", [indexed_data, batch_shuffled_data])
-def test_a_ramped_steps_position_counts_every_process(data):
-    """Each process cuts its own share of a stage's batch, and the position
-    is the records all of them handed over: two processes three and four
-    steps into a ramp of two, then four, have read six and eight records,
-    and the pool's steps are the single process's steps with the shares
-    interleaved, resumed inside a batch or after one."""
-    schedule = Ramp(start=2, increment=2, samples=8)
-
-    build = ramped(data(64, 4), schedule).train
-
-    whole = pooled(build, 1, 6)
-    assert [len(step) for step in whole] == [2, 2, 2, 2, 4, 4]
-    assert pooled(build, 2, 6) == whole
-    for steps in (3, 4):
-        state = cursor(build, steps, DataPartition(1, 2))
-        assert json.loads(state)["dew_global_position"]["records"] == 2 * steps
-        assert pooled(build, 2, 6 - steps, state) == whole[steps:]
-
-
-@pytest.mark.parametrize("data", [indexed_data, batch_shuffled_data])
-def test_a_ramped_run_resumed_by_more_processes_inside_a_batch_reads_on_in_order(data):
-    """One process stops a ramp of two, then four, after its first step, two records into a batch
-    of four. Four processes resume it in the four-record stage: the records after the count go to
-    them in turn from the first on, so each takes the place the count leaves it, and the pool's
-    steps are the one process's."""
-    build = ramped(data(64, 4), Ramp(start=2, increment=2, samples=2)).train
-    whole = pooled(build, 1, 5)
-    state = cursor(build, 1)
-    assert [len(step) for step in whole] == [2, 4, 4, 4, 4]
-    assert json.loads(state)["dew_global_position"]["records"] == 2
-    assert pooled(build, 4, 4, state) == whole[1:]
-
+    # The same global order, first resumed on two shares, then inside its first batch on four.
+    for samples, shares, sizes, stops in ((8, 2, [2, 2, 2, 2, 4, 4], (3, 4)), (2, 4, [2, 4, 4, 4, 4], (1,))):
+        build = ramped(flat, Ramp(start=2, increment=2, samples=samples)).train
+        whole = pooled(build, 1, len(sizes))
+        assert list(map(len, whole)) == sizes
+        if shares == 2:
+            assert pooled(build, shares, len(sizes)) == whole
+        for stop in stops:
+            where = cursor(build, stop, DataPartition(1, 2) if shares == 2 else DataPartition())
+            assert _position.read(where).records == 2 * stop
+            assert pooled(build, shares, len(sizes) - stop, where) == whole[stop:]
 
 def test_a_ramp_reads_through_a_captioned_datasets_tokenized_stream():
     """An image or video dataset opens `tokenized` over its global stream, so
@@ -1648,63 +1565,22 @@ def test_a_ramp_stage_due_inside_a_window_that_replays_its_batches_begins_at_the
 
 
 @pytest.mark.mesh
-def test_a_ramp_stage_the_mesh_cannot_hold_is_refused_before_the_run_reads(tmp_path):
-    """Eight devices hold whole rows, so a stage of four records has nowhere
-    to put them; the run says so before it trains rather than an hour in,
-    when the stage arrives."""
-    trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-
-    with pytest.raises(ValueError):
-        trainer.fit(ramped(indexed_data(256, 12), Ramp(start=4, increment=4, samples=16)),
-                    steps=2, log_every=100)
-
-
-@pytest.mark.mesh
-def test_a_ramp_stage_the_pipeline_cannot_cut_into_microbatches_is_refused():
-    """A pipelined step cuts each device's rows into microbatches, which the
-    decoder checks when it traces, so a stage a later compile would refuse
-    is refused before the run reads: two stages beside four row shards and
-    six microbatches hold batches of twenty-four, six rows a device, and
-    stages of eight and sixteen are not ones."""
-    trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), mesh=MeshSpec(stage=2),
-                      microbatches=6, advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-
-    with pytest.raises(ValueError):
-        trainer.fit(ramped(indexed_data(256, 24), Ramp(start=8, increment=8, samples=16)),
-                    steps=2, log_every=100)
-
-
-@pytest.mark.mesh
-def test_a_batch_the_pipeline_cannot_cut_into_microbatches_is_refused_before_it_compiles():
-    """Eight rows over data2 x fsdp2 hold two a device, which four
-    microbatches do not divide: a device that holds none of a microbatch's
-    rows would compute another's again. The run is refused as it starts,
-    before anything compiles, naming a batch and a microbatch count that
-    fit."""
+def test_invalid_ramp_and_fixed_batch_shapes_are_refused_before_training():
     from dew.mesh import LayoutRefused
 
-    trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), mesh=MeshSpec(fsdp=2, stage=2),
-                      microbatches=4, advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-
-    with pytest.raises(LayoutRefused):
-        trainer.fit(indexed_data(256, 8), steps=2, log_every=100)
-    assert trainer.executable is None
-
-
-@pytest.mark.mesh
-def test_a_batch_the_row_shards_cannot_split_is_refused_before_it_is_placed():
-    """Six rows over data 8 leave two devices without a row. The run is
-    refused before a batch is placed or anything compiles, naming the row
-    shards and a batch that splits over them, where placing the batch raised
-    jax's own error about a sharding that does not divide a dimension."""
-    trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-
-    with pytest.raises(ValueError):
-        trainer.fit(indexed_data(256, 6), steps=2, log_every=100)
-    assert trainer.executable is None
-
+    for size, start, mesh, micro, failure in (
+        (12, 4, MeshSpec(), 1, ValueError), (24, 8, MeshSpec(stage=2), 6, ValueError),
+        (8, None, MeshSpec(fsdp=2, stage=2), 4, LayoutRefused), (6, None, MeshSpec(), 1, ValueError),
+    ):
+        trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), mesh=mesh, microbatches=micro,
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+        data = indexed_data(256, size)
+        if start is not None:
+            data = ramped(data, Ramp(start=start, increment=start, samples=16))
+        with pytest.raises(failure):
+            trainer.fit(data, steps=2, log_every=100)
+        if start is None:
+            assert trainer.executable is None
 
 def test_the_log_tick_reports_the_records_a_ramped_interval_read():
     """`samples_per_sec` is the records the interval read over its wall time,

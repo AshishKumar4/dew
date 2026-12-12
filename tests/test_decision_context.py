@@ -2,10 +2,8 @@
 pretrained backbone: trained as an adapter, counted in its training work, and served, each request's
 answer read from its own context."""
 
-import contextlib
 import dataclasses
 import functools
-import itertools
 from pathlib import Path
 
 import jax
@@ -13,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from decision_support import decision_rows
+from decision_support import decision_rows, decision_windows
 from model_support import attending
 from reference_error import as_given, assert_as_exact, widened, without_ynn
 
@@ -80,14 +78,7 @@ def opened(variables, value: float = 1.0):
 def windows_of(objective: DecisionObjective, rows, count: int = 6) -> list[dict]:
     """The first `count` windows `objective`'s data packs of `rows` as its evaluation reads them, in
     order, each window as many rows as its bounds allow."""
-    from dew.data import Memory
-    from dew.data.compile import held
-    from dew.decision import decisions
-
-    chain = Memory([{"example": row} for row in rows]).read("memory").pipe(decisions)
-    read = held(chain.batch(tokens=objective.layout.max_len), objective=objective.data())
-    with contextlib.closing(read(DataPartition())) as stream:
-        return list(itertools.islice(stream, count))
+    return decision_windows(objective, rows, tokens=objective.layout.max_len, count=count)
 
 
 PACKED_CONTEXT_SEEDS = 128

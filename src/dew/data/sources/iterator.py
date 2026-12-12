@@ -8,19 +8,17 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 import grain.python as grain
-import numpy as np
 
 from dew._records import integer
 from dew.batch import Batch
 from dew.data.dataset import Closeable, Records, Replayed, Stoppable
-from dew.data.pipeline import Dataset
 
-from .base import Read, Shard, ShardManifest, source_record, unnamed
+from .base import Provider, Read, Shard, ShardManifest, source_record, unnamed
 from .codec import Value, decode, encode
 
 
 @dataclass(frozen=True, eq=False)
-class Iterated(Dataset):
+class Iterated(Provider):
     """Records from `factory()`, a fresh iterator each call, read as one
     stream. Its position is what `state(iterator)` returns and
     `load_state(iterator, saved)` restores, as WebDataset, torchdata,
@@ -73,9 +71,6 @@ class Iterated(Dataset):
 
     def metadata(self) -> Mapping[str, object]:
         return {}
-
-    def lengths(self) -> np.ndarray | None:
-        return None
 
 
 class _Stream(grain.IterDataset):
