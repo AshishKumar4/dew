@@ -75,7 +75,8 @@ def settings() -> str:
     """The process's settings a compile reads beside its program: its XLA flags, and Mosaic GPU's environment
     but the dumps' (where it prints, not what it compiles)."""
     mosaic = sorted((name, value) for name, value in os.environ.items()
-                    if name.startswith("MOSAIC_GPU_") and not name.startswith("MOSAIC_GPU_DUMP"))
+                    if name.startswith(("MOSAIC_GPU_", "JAX_MOSAIC_GPU_"))
+                    and not name.startswith("MOSAIC_GPU_DUMP"))
     return json.dumps([os.environ.get("XLA_FLAGS", ""), mosaic])
 
 

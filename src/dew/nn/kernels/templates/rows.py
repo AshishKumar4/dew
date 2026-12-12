@@ -357,7 +357,9 @@ class _Reduction:
     def tile(self, sources, scale, saved, row, residue, c):
         start = c * self.columns
         if self.direct:
-            at, mask = (), None
+            # Keep the hook's [1, columns] tile at both boundaries. Reshaping each blocked
+            # input to add a row exhausted Mosaic's layout search on a norm's reverse.
+            at, mask = (pl.ds(row, 1), pl.ds(start, self.columns)), None
             statistic = None if saved is None else saved[row][None]
         else:
             cols = start + jnp.arange(self.columns)
@@ -368,8 +370,11 @@ class _Reduction:
         def read(ref):
             if ref is None:
                 return None
-            value = (self.load(ref, row, start)[None, :] if self.direct else
-                     triton.load(ref.at[at], mask=mask, other=0))
+            if self.direct:
+                layout = gpu.Layout.WG_STRIDED((1, self.columns), vec_size=self.columns // scan.THREADS)
+                value = gpu.load(ref.at[at], layout=layout, optimized=False)
+            else:
+                value = triton.load(ref.at[at], mask=mask, other=0)
             return value.astype(jnp.float32)
 
         weights = None
@@ -404,7 +409,7 @@ class _Reduction:
                 for out, value in zip(destinations, values, strict=True):
                     if out is not None:
                         if self.direct:
-                            self.write(out, row, start, value[0])
+                            gpu.store(out.at[at], value.astype(out.dtype), optimized=False)
                         else:
                             triton.store(out.at[at], value.astype(out.dtype), mask=mask)
                 if saved is None:

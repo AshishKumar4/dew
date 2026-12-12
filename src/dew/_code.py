@@ -7,7 +7,7 @@ reviewed (`REVIEWED`) or resolved by the literal table it selects from (`SELECTE
 any other, or a lazy table no literal states, is keyed by the whole package instead (`whole_digest`),
 logged, so a site added unreviewed costs warm records, never a stale one.
 
-Every read is of one snapshot of the tree a process takes (`_snapshot`: each module's file as it is first
+Every read is of one snapshot of the tree a process takes (`_TREE`: each module's file as it is first
 looked up, its bytes as first read), so a closure and its digest state one revision, the one its imports
 read, and a digest reads, and lists, its closure's files alone: a test of a kernel's records reads
 the files its kernel's code is, not every file of Dew's (2026-11-23: a snapshot that read every file whole
@@ -127,6 +127,7 @@ class _Unreviewed(Exception):
     """A closure holding dynamic import sites not `REVIEWED`, which its message names."""
 
 
+@functools.cache
 def _closure_digest(roots: tuple[str, ...]) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
     each by its path and contents as this process's snapshot of the tree holds them (`_digest`); raising
@@ -141,7 +142,7 @@ def _closure_digest(roots: tuple[str, ...]) -> str:
 @functools.cache
 def code_digest(*roots: str) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
-    each by its path and contents as this process's snapshot of the tree holds them (`_snapshot`), the
+    each by its path and contents as this process's snapshot of the tree holds them (`_TREE`), the
     release's version (`dew._version`) not read: what a record of what those modules computed keys on. The
     whole package's (`whole_digest`) where the closure holds a dynamic import site not `REVIEWED`, which is
     logged (its code could import any module), or where a file the walk reads is gone since the tree was
@@ -176,7 +177,7 @@ def scoped_digest(*roots: str) -> str:
 
 @functools.cache
 def whole_digest() -> str:
-    """The digest of every module of Dew's as this process's snapshot holds them (`_snapshot`), the release's
+    """The digest of every module of Dew's as this process's snapshot holds them (`_TREE`), the release's
     version not read: what a record of code no closure bounds keys on (a launch with a hook,
     `provenance_code`; a rung, a verified mapping, a saved source's export), which reads every file. A
     file gone since the tree was listed is none of it. Every file of the packages is read, a module's whose
@@ -202,25 +203,15 @@ def _untied_digest(why: str) -> str:
 def _digest(modules: Collection[str]) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
     (`_contents`): the files of `modules` alone are read."""
-    files = _snapshot()
     digest = hashlib.sha256()
     for module in sorted(modules):
-        digest.update(f"{files[module]}\0{_contents(module)}\0".encode())
+        digest.update(f"{_TREE[module]}\0{_contents(module)}\0".encode())
     return digest.hexdigest()
 
 
 def _contents(module: str) -> str:
     """The digest of `module`'s contents as this process's snapshot holds them (`_source`)."""
-    return _contents_at(_file(module))
-
-
-def _file(module: str) -> str:
-    """Dew's `module`'s file under `SOURCE` in this process's snapshot of the tree (`_snapshot`); LookupError
-    where it holds none."""
-    found = _snapshot().get(module)
-    if found is None:
-        raise LookupError(f"no module of Dew's is named {module}")
-    return found
+    return _contents_at(_TREE[module])
 
 
 @functools.cache
@@ -389,7 +380,7 @@ def _held(value) -> Sequence[object]:
 
 
 class _Changed(Exception):
-    """A source file the tree's listing named is gone (`_snapshot`)."""
+    """A source file the tree's listing named is gone (`_TREE`)."""
 
 
 class _Untied(Exception):
@@ -476,20 +467,10 @@ def _located(module: str) -> str | None:
     return None
 
 
-_trees: list[_Tree] = []
-_walks: list[Walk] = []
+_TREE = _Tree()
+"""One process-wide snapshot, populated on demand when a module is first looked up."""
 _cross_seeds: dict[tuple[Path, str], dict[str, JSON] | None] = {}
 _making = threading.Lock()
-
-
-def _snapshot() -> _Tree:
-    """Dew's source as this process first finds it: each module's file as first looked up (`_Tree`), and its
-    bytes as first read (`_source`), one tree throughout, however the files change after, made once however
-    many threads ask at once."""
-    with _making:
-        if not _trees:
-            _trees.append(_Tree())
-        return _trees[0]
 
 
 def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ...]]:
@@ -526,19 +507,18 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
     if seed is None:
         seed = _seed_record(directory, prefix, set(candidates))
     if seed is not None:
-        with _walk().seeding(_seed_from(seed)):
+        with _WALK.seeding(_seed_from(seed)):
             modules, sites = closure(*roots)
     else:
         modules, sites = closure(*roots)
-    walk = _walk()
     sorted_modules = sorted(modules)
-    entries: dict[str, JSON] = {module: [[*part] for part in walk.module_entry(module)]
+    entries: dict[str, JSON] = {module: [[*part] for part in _WALK.module_entry(module)]
                                 for module in sorted_modules}
     record: dict[str, JSON] = {"roots": [*roots], "policy": _policy(),
                                "modules": [*sorted_modules], "sites": [*sites],
                                "digests": {module: _contents(module) for module in sorted_modules},
-                               "looked": {name: _snapshot().get(name)
-                                          for name in sorted(walk.footprint(sorted_modules))},
+                               "looked": {name: _TREE.get(name)
+                                          for name in sorted(_WALK.footprint(sorted_modules))},
                                "entries": entries}
     own = hashlib.sha256(json.dumps([record["digests"], record["looked"]], sort_keys=True).encode())
     keep(directory / (f"{named}-{own.hexdigest()[:16]}" if shared else named), record,
@@ -604,7 +584,7 @@ def _seed_from(record: dict[str, JSON]) -> Callable[[str], SeededModule | None]:
     if (record.get("policy") != _policy() or not isinstance(digests, dict)
             or not isinstance(looked_map, dict) or not isinstance(entries, dict)):
         return lambda module: None
-    tree = _snapshot()
+    tree = _TREE
 
     def lookup(module: str) -> SeededModule | None:
         expected = digests.get(module)
@@ -664,7 +644,7 @@ def _sound(found: dict[str, JSON], roots: tuple[str, ...]) -> bool:
     if found.get("roots") != list(roots) or not isinstance(modules, list) or not isinstance(sites, list) \
             or not isinstance(digests, dict) or not isinstance(looked, dict):
         return False
-    tree = _snapshot()
+    tree = _TREE
     if not (all(isinstance(site, str) for site in sites) and set(roots) <= set(modules) == set(digests)
             and all(tree.get(name) == where for name, where in looked.items())
             and all(isinstance(module, str) and tree.get(module) is not None for module in modules)):
@@ -679,31 +659,22 @@ def closure(*roots: str) -> tuple[frozenset[str], tuple[str, ...]]:
     """The modules of Dew's `roots` name and their code can import, and the dynamic import sites among
     them (`dew._imports.Walk.closure` over this process's snapshot of the tree). A root naming no module of
     Dew's is refused."""
-    return _walk().closure(*roots)
-
-
-def _walk() -> Walk:
-    """The walk of this process's snapshot of Dew's source (`_snapshot`), each module read checked against it
-    (`_source`), made once however many threads ask at once: a closure and its footprint read one walk."""
-    tree = _snapshot()
-    with _making:
-        if not _walks:
-            _walks.append(Walk(tree, _source, SELECTED, packages=PACKAGES))
-        return _walks[0]
+    return _WALK.closure(*roots)
 
 
 def _path(module: str) -> Path | None:
-    """The source file of Dew's `module` in this process's snapshot of the tree (`_snapshot`), None where
+    """The source file of Dew's `module` in this process's snapshot of the tree (`_TREE`), None where
     it holds none (a library's, an absent one)."""
-    found = _snapshot().get(module)
+    found = _TREE.get(module)
     return None if found is None else SOURCE / found
 
 
 def _source(module: str) -> bytes:
-    """`module`'s source as this process's snapshot of the tree holds it (`_snapshot`, `_read`)."""
-    return _read(_file(module))
+    """`module`'s source as this process's snapshot of the tree holds it (`_TREE`, `_read`)."""
+    return _read(_TREE[module])
 
 
+_WALK = Walk(_TREE, _source, SELECTED, packages=PACKAGES)
 _reads: dict[str, bytes] = {}
 _reading = threading.Lock()
 

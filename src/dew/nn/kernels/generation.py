@@ -883,53 +883,34 @@ def bilinear_map(apply: Callable, pull_first: Callable, pull_second: Callable, r
     import jax.numpy as jnp
 
     def held(moved, operand):
-        # A leaf no direction reaches (None) a zero of its operand's leaf, so `apply` reads arrays alone; an
-        # absent one (an optional bias's None) absent still.
         return jax.tree.map(lambda leaf, given: given if given is not None or leaf is None
                             else jnp.zeros_like(leaf), operand, moved, is_leaf=lambda leaf: leaf is None)
 
-    def summed(*parts):
-        return functools.reduce(lambda left, right: jax.tree.map(jnp.add, left, right),
-                                [part for part in parts if part is not None])
+    def in_operand(side, still, other, operand):
+        # Always bind one operand as moving. The two transposes and the original
+        # product form one adjoint relation, with their arguments in the same order.
+        pull, opposite = (pull_first, pull_second) if side == 0 else (pull_second, pull_first)
 
-    def crossed_by(this, other):
-        # The residual tangent of `this` (the map in one operand, the other held): the other's own map
-        # where the held one moves, and this map's where its operand does; the held-still residuals' none.
-        def crossed(residual, moved, operand, _, operand_moved):
-            still, held_one = residual
-            moved_one = None if moved is None else moved[1]
-            return summed(other(still, operand, held(moved_one, held_one)), None if operand_moved is None
-                          else this(still, held_one, held(operand_moved, operand)))
+        def product(fixed, y, x):
+            return apply(fixed, x, y) if side == 0 else apply(fixed, y, x)
 
-        return crossed
-
-    def in_first(still, second, first):
         def pulled(residual, cotangent):
-            # The first's cotangent a bilinear map of the second and the cotangent, its transposes the
-            # second's pullback and the map itself (one adjoint relation of the three): every order of a
-            # reverse pass through it the engine's, never a supplied pullback's own derivative.
-            fixed, held_second = residual
-            return bilinear_map(pull_first,
-                                lambda fixed, cotangent, made: pull_second(fixed, made, cotangent),
-                                lambda fixed, second, made: apply(fixed, made, second),
-                                fixed, held_second, cotangent)
+            fixed, y = residual
+            return bilinear_map(pull, lambda fixed, ct, x: opposite(fixed, x, ct),
+                                product, fixed, y, cotangent)
 
-        return linear_map(lambda residual, first: apply(residual[0], first, residual[1]), pulled,
-                          (still, second), first, residual_tangent=crossed_by(in_first, in_second))
+        def tangent(residual, moved, x, _, dx):
+            fixed, y = residual
+            dy = held(moved[1], y)
+            cross = in_operand(1 - side, fixed, x, dy)
+            if dx is None:
+                return cross
+            return jax.tree.map(jnp.add, cross, in_operand(side, fixed, y, held(dx, x)))
 
-    def in_second(still, first, second):
-        def pulled(residual, cotangent):
-            fixed, held_first = residual
-            return bilinear_map(pull_second,
-                                lambda fixed, cotangent, made: pull_first(fixed, made, cotangent),
-                                lambda fixed, first, made: apply(fixed, first, made),
-                                fixed, held_first, cotangent)
+        return linear_map(lambda residual, x: product(residual[0], residual[1], x), pulled,
+                          (still, other), operand, residual_tangent=tangent)
 
-        return linear_map(lambda residual, second: apply(residual[0], residual[1], second), pulled,
-                          (still, first), second,
-                          residual_tangent=crossed_by(in_second, in_first))
-
-    return in_first(jax.tree.map(jax.lax.stop_gradient, residuals), second, first)
+    return in_operand(0, jax.tree.map(jax.lax.stop_gradient, residuals), second, first)
 
 
 def _zero(leaf) -> bool:
@@ -944,6 +925,13 @@ def _all_zero(tangents) -> bool:
     import jax
 
     return all(_zero(leaf) for leaf in jax.tree.leaves(tangents, is_leaf=_zero))
+
+
+def _provided(tangents):
+    """Absent directions are None at pullback and residual-tangent boundaries."""
+    import jax
+
+    return jax.tree.map(lambda leaf: None if _zero(leaf) else leaf, tangents, is_leaf=_zero)
 
 
 def _instantiated(tangents):
@@ -1036,8 +1024,7 @@ def _linear_primitive() -> type:
             residuals, moving = maybe_accums
             if _all_zero(out_ct):
                 return
-            held = (jax.tree.map(lambda leaf: None if _zero(leaf) else leaf, out_ct, is_leaf=_zero)
-                    if self.zero_cotangents else _instantiated(out_ct))
+            held = _provided(out_ct) if self.zero_cotangents else _instantiated(out_ct)
             pulled = self.pullback(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
@@ -1054,14 +1041,14 @@ def _linear_primitive() -> type:
                 return self(residuals, moving), _held_jvp(self.apply, self.in_tree, primals, tangents,
                                                          self.out_aval)
             output, terms = self(residuals, moving), []
-            if self.residual_tangent is not None and not _all_zero(d_residuals):
-                given = jax.tree.map(lambda leaf: None if _zero(leaf) else leaf, d_residuals, is_leaf=_zero)
-                moved = (None if _all_zero(d_moving) else
-                         jax.tree.map(lambda leaf: None if _zero(leaf) else leaf, d_moving, is_leaf=_zero))
-                return output, self.residual_tangent(residuals, given, moving, output, moved)
-            if not _all_zero(d_moving):
+            residual_live, operand_live = not _all_zero(d_residuals), not _all_zero(d_moving)
+            if self.residual_tangent is not None and residual_live:
+                moved = _provided(d_moving) if operand_live else None
+                tangent = self.residual_tangent(residuals, _provided(d_residuals), moving, output, moved)
+                return output, tangent
+            if operand_live:
                 terms.append(self(residuals, _instantiated(d_moving)))
-            if not _all_zero(d_residuals):
+            if residual_live:
                 # The residuals' own, the moving leaves held still (base review 0c6ef9c11 F2).
                 held = (d_residuals, jax.tree.map(lambda _: None, moving))
                 terms.append(_held_jvp(self.apply, self.in_tree, primals, held, self.out_aval))

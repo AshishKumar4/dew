@@ -97,13 +97,11 @@ def merged(*options: Mapping[str, Option] | None) -> dict[str, Option]:
     found: dict[str, Option] = {}
     for given in options:
         for name, value in (given or {}).items():
-            if name == DISABLED_PASSES and name in found:
-                passes = (*str(found[name]).split(","), *str(value).split(","))
-                value = ",".join(dict.fromkeys(each for each in passes if each))
-            elif name == BACKEND_OPTIONS and name in found:
-                entries = [each.split("=", 1) for each in (*str(found[name]).split(","),
-                                                           *str(value).split(",")) if each]
-                value = ",".join("=".join(entry) for entry in {entry[0]: entry for entry in entries}.values())
+            if name in (DISABLED_PASSES, BACKEND_OPTIONS) and name in found:
+                entries = (entry for entry in f"{found[name]},{value}".split(",") if entry)
+                # Preserve first position. Only backend entries carry replaceable values.
+                value = ",".join({(entry.partition("=")[0] if name == BACKEND_OPTIONS else entry): entry
+                                  for entry in entries}.values())
             found[name] = value
     return found
 
@@ -178,12 +176,16 @@ def _identity(lowered: jax.stages.Lowered) -> _Identity:
         return held
 
 
+def _argument_type(aval) -> tuple:
+    return aval.shape, str(aval.dtype), aval.weak_type
+
+
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
     """The process-local program. Keep argument types and trees even where JAX prunes an argument.
     Callbacks and hoisted constants are named only by position in the text, so keep their identities."""
     held = _identity(lowered)
     if held.program is None:
-        types = tuple((a.shape, str(a.dtype), a.weak_type) for a in jax.tree.leaves(lowered.in_avals))
+        types = tuple(map(_argument_type, jax.tree.leaves(lowered.in_avals)))
         held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types,
                         host_callbacks(lowered), tuple(_cache.Same(value) for value in constants(lowered)))
     return held.program
@@ -238,7 +240,7 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     # by the printed form JAX holds, which can differ by process (a checkified program's error tree holds a
     # traceback printed by its address). A handed executable gives its results in its own output tree, so a
     # node's data that labels its leaves is part of the program.
-    types = jax.tree.map(lambda aval: (aval.shape, str(aval.dtype), aval.weak_type), lowered.in_avals)
+    types = jax.tree.map(_argument_type, lowered.in_avals)
     trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
                         _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
     stated = compiling.option_key(lowered, options)
@@ -583,7 +585,7 @@ class _Lowering:
 
     program: OuterProgram
     key: tuple[Hashable, tuple]
-    pending: Future[_Kept]
+    pending: Future[_Kept | None]
     lowered: jax.stages.Lowered
     args: tuple
     kwargs: dict
@@ -693,11 +695,7 @@ def compiling_together() -> bool:
 
 @dataclasses.dataclass
 class _Kept:
-    """An executable a program keeps (`OuterProgram._kept`) with what it was kept by: the facts its trace read
-    (`reads`), the refusals it was last found to hold under (`under`, `report.refusal_snapshot`), the compile
-    that settled it (`reserved`, `OuterProgram._compiles`), whose bound lets it go, and the digest a
-    collection holds it by when compiled within `collecting`.
-    Every compile's future answers with one (`_reserved`), so its facts go wherever it does."""
+    """A program, the facts its trace read and the reservation owning every dispatch alias."""
 
     executable: jax.stages.Compiled
     reads: Facts
@@ -707,16 +705,13 @@ class _Kept:
     """The lowering's output tree before partitioning. A compiled executable states even an
     uncommitted output's physical device, which would change the next call's input signature."""
     digest: str | None = None
-    others: Facts = dataclasses.field(init=False, repr=False)
-    """The facts of `reads` but the refusals' (`_apart`), which a call under the refusals it was found
-    holding under asks again (`_holding`)."""
+    checked: tuple[Facts, Facts] = dataclasses.field(init=False, repr=False)
 
     def __post_init__(self):
-        self.others = _apart(self.reads)[1]
+        self.checked = _apart(self.reads)
 
 
 def _apart(reads: Facts) -> tuple[Facts, Facts]:
-    """`reads` as the refusals of the launches a trace read (`report.refusals_of`) and every other fact."""
     from dew.nn.kernels.templates import report
 
     refused = _facts.of(report.refusals_of, reads)
@@ -724,32 +719,30 @@ def _apart(reads: Facts) -> tuple[Facts, Facts]:
 
 
 def _holds(reads: Facts, refusals: tuple) -> bool:
-    """Whether a program whose trace read `reads` runs a call under `refusals` (a `report.refusal_snapshot`):
-    the refusals of each launch it read (`report.refusals_of`) are those `refusals` hold, asked of the
-    snapshot itself (`report.reading`), never of the registry a compile adds to as it is judged; and every
-    other fact it read answers now as it did (`_facts.still`). Of an executable, a begun compile or a program
-    compiled over shapes of it: a refusal of another launch compiles none of it again; any other fact that
-    moved compiles it again."""
+    return _current(_apart(reads), refusals)
+
+
+def _current(checked: tuple[Facts, Facts], refusals: tuple) -> bool:
+    """Check refusal facts against the call's snapshot, other facts in the calling context."""
     from dew.nn.kernels.templates import report
 
-    refused, others = _apart(reads)
-    with report.reading(refusals):
-        if not _facts.still(refused):
-            return False
+    refused, others = checked
+    if refused:
+        with report.reading(refusals):
+            if not _facts.still(refused):
+                return False
     return _facts.still(others)
 
 
 def _holding(kept: Sequence[_Kept], refusals: tuple) -> _Kept | None:
-    """The one of `kept`, a key's, that a call under `refusals` (`report.refusal_snapshot`) runs: one found
-    to hold under them whose other facts answer still (`_Kept.others`), else one its trace's facts hold
-    under them (`_holds`), found so from here on; None where none does. A key keeps one a refusal scope its
-    calls ran in, so two scopes in turn compile none again. Asked outside the program's lock, whose fact
-    readers may call the program."""
+    """Prefer exact snapshots before considering variants from other refusal scopes."""
     for each in kept:
-        if each.under == refusals and _facts.still(each.others):
+        if each.under == refusals and _facts.still(each.checked[1]):
             return each
+    # A peer can update the last matching snapshot between passes. Check the
+    # immutable facts of every candidate here, regardless of that hint.
     for each in kept:
-        if _holds(each.reads, refusals):
+        if _current(each.checked, refusals):
             each.under = refusals
             return each
     return None
@@ -762,11 +755,6 @@ class _Shapes:
 
     abstract: Hashable
     collected: bool = False
-
-
-class _Resettled(Exception):
-    """A compile reserved under one key kept under another (`OuterProgram._settle`): the key of the refusals
-    its kept program traced under, which its waiters, joined on the reservation's, look past."""
 
 
 class _Accepted(NamedTuple):
@@ -873,7 +861,7 @@ class OuterProgram:
         # Every compile, in flight or settled, by its call's key and the refusals it began under
         # (`_reserved`), its future answering with what it kept (`_Kept`), the least recently used first and
         # at most `CACHED` (`_bounded`).
-        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Future[_Kept]] = (
+        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Future[_Kept | None]] = (
             collections.OrderedDict())
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
@@ -936,50 +924,38 @@ class OuterProgram:
     def _traced(self, held: tuple[jax.stages.Wrapped, tuple], args: tuple, kwargs: dict, *, frozen: bool
                 ) -> tuple[jax.stages.Traced, tuple[jax.stages.Wrapped, tuple], jax_core.Jaxpr] | (
                     ReadingRefused):
-        """Its trace of a call by `held`'s jit, its program the algebra pass's (`algebra.rewritten_program`):
-        its trace, lowering, executable and every relowering read one program, lowered as jit traced it or,
-        rule-changed, from its rewritten program, never retraced (`program.traced_as`). Its switch is in JAX's
-        trace context, so a held program traces afresh as it changes; a program it calls is part of it, read
-        whole (`_nested`). Within a block certifying aside, an outermost program's launches settle before it
-        lowers, retraced past a refused config by its own jit, past JAX's trace cache (`report.settled_trace`;
-        `_jitted`), so it lowers once; a nested one settles nothing mid-trace. Beside it, its jit, its refused
-        launches (`report.refusals_held`) and the pre-pass program JAX's cache returns (`_stable_trace`).
-        Each trace reads only those refusals and its own (`report.reading`), never another thread's, so a
-        jit's cache keeps the program they make; a held jit (`frozen`) reads `held`'s, none of its own, its
-        cache only its key's: one its trace records ends it, taking nothing (`report.ReadingRefused`)."""
+        """Give an outer trace one refusal snapshot and settle its launches before rewriting.
+        A retrace after a spill owns a fresh jit. Nested programs settle with their caller."""
         from dew.nn.kernels.templates import report
 
-        outermost = not _PASSING.get()
-        token = _PASSING.set(True)
-        made, reads = held, list[report.Reading]()
+        made = held
+        reads: list[report.Reading] = []
 
-        def traced_by(by: tuple[jax.stages.Wrapped, tuple], *, frozen: bool) -> jax.stages.Traced:
-            with report.reading(by[1], frozen=frozen) as read:
-                reads.append(read)
-                return by[0].trace(*args, **kwargs)
-
-        def retraced() -> jax.stages.Traced:
+        def traced_by(*, fresh: bool = False):
             nonlocal made
-            made = (self._jitted(), report.refusal_snapshot())
-            return traced_by(made, frozen=False)
+            if fresh:
+                made = self._jitted(), report.refusal_snapshot()
+            with report.reading(made[1], frozen=frozen and not fresh) as read:
+                reads.append(read)
+                return made[0].trace(*args, **kwargs)
 
+        outermost = not _PASSING.get()
         try:
-            trace = functools.partial(traced_by, held, frozen=frozen)
-            traced = report.settled_trace(trace, retraced) if outermost else trace()
-            if (after := report.refusals_held(made[1], reads[-1], traced.jaxpr)) is not None:
-                made = (made[0], after)
-            rewritten = algebra.rewritten_program(traced.jaxpr)
-            if rewritten is traced.jaxpr:
-                return traced, made, traced.jaxpr
-            return algebra.program.traced_as(traced, rewritten), made, traced.jaxpr
+            with _records.scoped(_PASSING, value=True):
+                traced = (report.settled_trace(traced_by, functools.partial(traced_by, fresh=True))
+                          if outermost else traced_by())
+                program = traced.jaxpr
+                if (after := report.refusals_held(made[1], reads[-1], program)) is not None:
+                    made = made[0], after
+                rewritten = algebra.rewritten_program(program)
+                if rewritten is not program:
+                    traced = algebra.program.traced_as(traced, rewritten)
+                return traced, made, program
         except report.ReadingRefused as refused:
-            # Its own freeze's alone: an enclosing held jit's, which this trace's reading inherits, is that
-            # trace's to retrace past, its snapshot one this trace's retrying never moves.
+            # Only the reader owning a frozen snapshot can retry past its refusal.
             if not frozen:
                 raise
             return refused
-        finally:
-            _PASSING.reset(token)
 
     @functools.cached_property
     def _rewriting(self) -> Callable:
@@ -1083,10 +1059,7 @@ class OuterProgram:
                 context.run(_REQUESTED.set, None)
 
                 def resolved():
-                    try:
-                        answer = pending.result()
-                    except _Resettled:
-                        answer = None
+                    answer = pending.result()
                     if joined is not None:
                         executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
                     elif answer is not None:
@@ -1199,7 +1172,7 @@ class OuterProgram:
         with _ran(self, executable, args, kwargs):
             return communicators.called(executable, lambda: executable(*dynamic, **named))
 
-    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept], bool]:
+    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation."""
         while True:
             with self._compiling:
@@ -1211,7 +1184,8 @@ class OuterProgram:
                     self._bounded()
                     return pending, True
                 self._compiles.move_to_end(key)
-            if not (pending.done() and pending.exception() is None) or _holds(pending.result().reads, key[1]):
+            if (not pending.done() or pending.exception() is not None
+                    or ((answer := pending.result()) is not None and _current(answer.checked, key[1]))):
                 return pending, False
             with self._compiling:
                 if self._compiles.get(key) is pending:
@@ -1223,23 +1197,20 @@ class OuterProgram:
         owning its reservation (`_reserved`, of the key and the refusals)."""
         from dew.nn.kernels.templates import report
 
-        reserved = (key, refusals)
-        pending, owner = self._reserved(reserved)
-        if owner:
-            try:
-                executable, digest, settled = self._compiled_digested(args, kwargs)
-            except BaseException as error:
-                self._released(reserved, pending, error)
-            else:
+        while True:
+            reserved = key, refusals
+            pending, owner = self._reserved(reserved)
+            if owner:
+                try:
+                    executable, digest, settled = self._compiled_digested(args, kwargs)
+                except BaseException as error:
+                    self._released(reserved, pending, error)
+                    raise
                 return self._settle(reserved, pending, executable, settled, args, kwargs, digest)
-        try:
-            kept = pending.result()
-        except _Resettled:
-            # Kept under other refusals than this call's (`_settle`): looked up, or compiled, under its own.
-            return self._kept_for(key, args, kwargs, report.refusal_snapshot())
-        # Another caller's compile, settled where a fact its trace read may answer otherwise now: taken where
-        # it holds, else compiled again (`_reserved` lets it go).
-        return kept if _holds(kept.reads, refusals) else self._kept_for(key, args, kwargs, refusals)
+            if (kept := pending.result()) is None:
+                refusals = report.refusal_snapshot()
+            elif _current(kept.checked, refusals):
+                return kept
 
     def _lowered_aside(self, args: tuple, kwargs: dict, relowered: Relowered
                        ) -> tuple[jax.stages.Lowered, tuple, Facts]:
@@ -1294,7 +1265,7 @@ class OuterProgram:
                 # A foreign owner may be waiting on our batch. Infer outputs without waiting.
                 if pending.done() and pending.exception() is None:
                     kept = pending.result()
-                    if _holds(kept.reads, key[1]):
+                    if kept is not None and _current(kept.checked, key[1]):
                         _facts.replay(kept.reads)
                         return kept.outputs, pending, None
                 joined = self._snapshot_trace(args, kwargs)
@@ -1310,7 +1281,7 @@ class OuterProgram:
         variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, ahead=ahead))
         return outputs, pending, None
 
-    def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept],
+    def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept | None],
                 executable: jax.stages.Compiled, settled: _Accepted,
                 args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
         """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
@@ -1330,19 +1301,15 @@ class OuterProgram:
                 del self._compiles[reserved]
                 owns = accepted not in self._compiles
                 if owns:
-                    answered: Future[_Kept] = Future()
+                    answered: Future[_Kept | None] = Future()
                     answered.set_result(kept)
                     self._compiles[accepted] = answered
             if owns:
                 self._kept_under(key, kept)
                 self._bounded()
-        # Its waiters, joined on its reservation, once it is kept where it is: given it where it is kept
-        # under its refusals, else sent to look up or compile under their own (`_Resettled`), so none is
-        # given a program traced past refusals its scope holds none of.
-        if accepted == reserved:
-            pending.set_result(kept)
-        else:
-            pending.set_exception(_Resettled(accepted))
+        # A moved reservation completed normally, but only matches the new key. Wake
+        # its waiters with a miss so each looks up the snapshot in its own scope.
+        pending.set_result(kept if accepted == reserved else None)
         return kept
 
     def keeps(self) -> bool:
@@ -1380,7 +1347,8 @@ class OuterProgram:
                 if kept.executable is executable:
                     kept.executable = replacement
 
-    def _released(self, key: tuple[Hashable, tuple], pending: Future[_Kept], failure: BaseException) -> None:
+    def _released(self, key: tuple[Hashable, tuple], pending: Future[_Kept | None],
+                  failure: BaseException) -> None:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none."""
         with self._compiling:
@@ -1618,9 +1586,6 @@ class PriceContext:
     deterministic: bool
 
 
-_UNSET_CONTEXT = object()
-
-
 def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
     """Portable selector options and semantic placement, or None where any live state is unknown.
 
@@ -1645,14 +1610,9 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
     settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
-    # A held trace's naming state is no setting a price states (`report.naming_settings`).
-    naming = report.naming_settings()
-    unknown = [(variable, value) for variable, value in scoped if variable not in settings + naming]
-    if unknown:
-        empty = contextvars.Context()
-        if any(empty.run(variable.get, _UNSET_CONTEXT) is not value for variable, value in unknown):
-            return None
     active = dict(scoped)
+    if any(key not in settings and key not in _cache.OUTSIDE_PRICING for key in active):
+        return None
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
     # Of the trace's Dew variables, those Dew reads (`dew._environment.VARIABLES`): a variable no Dew code

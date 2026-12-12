@@ -19,11 +19,11 @@ class Kept(logging.Handler):
 
 
 logging.getLogger("dew._code").addHandler(Kept())
-from dew._code import code_digest, whole_digest
+from dew._code import closure, code_digest, whole_digest
 print(json.dumps({name: code_digest(*roots) for name, roots in (
     ("certification", ("dew.nn.kernels.templates.report",)), ("communicators", ("dew.communicators",)),
     ("derivation", ("dew.algebra.derive",)), ("reader", ("dew._reader",)), ("computed", ("dew._computed",)))}
-    | {"whole": whole_digest(), "logged": logged}))
+    | {"whole": whole_digest(), "logged": logged, "sites": closure("dew._computed")[1]}))
 """
 
 READER = '''from typing import TYPE_CHECKING
@@ -47,8 +47,15 @@ def scan():
 """A module whose imports are a lazy table's names (one a `dict.fromkeys` states, one read in a function)
 and a nested `if TYPE_CHECKING:`'s live `else`."""
 
-COMPUTED = '''from importlib import import_module as load
+COMPUTED = '''from functools import lru_cache
+from importlib import import_module as load
+import sys as runtime
 
+alias = runtime
+
+@lru_cache(maxsize=len(alias.modules))
+def cached():
+    return alias.modules
 
 def loaded(name):
     return load(name)
@@ -89,7 +96,8 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     assert before["computed"] == before["whole"]
     assert before["whole"] not in (before["certification"], before["communicators"], before["derivation"],
                                    before["reader"])
-    assert len(before["logged"]) == 1 and "dew._computed:loaded:name" in before["logged"][0], before
+    assert len(before["logged"]) == 1
+    assert set(before["sites"]) == {"dew._computed:loaded:name", "dew._computed:cached:alias.modules"}
     kept = digests(package / "training" / "rungs.py", package / "_unread.py", package / "_version.py")
     assert {name for name in before if kept[name] != before[name]} - {"whole", "logged"} == {"computed"}, kept
     for parts, read in {("_spare.py",): True, ("algebra", "scan.py"): True,
@@ -125,7 +133,7 @@ sys.addaudithook(heard)
 _code.code_digest("dew.communicators")
 held = _code.closure("dew.communicators")[0]
 print(json.dumps({"opened": sorted(opened), "listed": sorted(listed),
-                  "closure": sorted(_code._snapshot()[name] for name in held)}))
+                  "closure": sorted(_code._TREE[name] for name in held)}))
 """
 
 
@@ -624,7 +632,7 @@ def heard(event, arguments):
 sys.addaudithook(heard)
 root = sys.argv[1]
 digest = _code.code_digest(root)
-modules = sorted(_code._snapshot()[name] for name in _code.closure(root)[0])
+modules = sorted(_code._TREE[name] for name in _code.closure(root)[0])
 print(json.dumps({"digest": digest, "parsed": sorted(parsed), "opened": sorted(opened),
                   "closure": modules}))
 """

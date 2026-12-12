@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import weakref
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 
 import jax
 from jax.core import ShapedArray
@@ -24,11 +24,11 @@ _LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
 """The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
 
 
-def install(directory: str) -> None:
+def install(directory: str, *, identity: Callable[[str], str | None]) -> None:
     """Give JAX the provider for this process's current cache directory."""
     from jax._src.pallas.mosaic_gpu import lowering_provider
 
-    lowering_provider.set_provider(MosaicLowerings(directory))
+    lowering_provider.set_provider(MosaicLowerings(directory, identity))
 
 
 def _operand(value) -> Hashable:
@@ -145,11 +145,12 @@ class MosaicLowerings:
     and the lowering then made is published over whatever holds its name by then (`_files.write_atomically`),
     never removed, so a reader repairing it never removes another's repair."""
 
-    def __init__(self, directory: str) -> None:
+    def __init__(self, directory: str, identity: Callable[[str], str | None]) -> None:
         self.directory = directory
+        self.identity = identity
 
     def lookup(self, request) -> bytes | None:
-        if (key := lowering_key(request)) is None:
+        if (key := lowering_key(request, self.identity(request.name))) is None:
             jax.monitoring.record_event(_LOWERING_EVENTS + "unkeyed")
             return None
         try:
@@ -165,7 +166,7 @@ class MosaicLowerings:
         return None
 
     def store(self, request, artifact: bytes) -> None:
-        if (key := lowering_key(request)) is None:
+        if (key := lowering_key(request, self.identity(request.name))) is None:
             return
         path = self._path(key)
         try:
@@ -179,7 +180,7 @@ class MosaicLowerings:
         return os.path.join(self.directory, key[:2], key)
 
 
-def lowering_key(request) -> str | None:
+def lowering_key(request, identity: str | None) -> str | None:
     """The full key of the Mosaic GPU lowering `request` asks for (`MosaicLowerings`): its kernel's identity
     (`report.kernel_identity`: the launch that named it, all its body is traced from and Dew's code it
     runs), what the lowering is given (each field of the request but its body, which the identity holds: its
@@ -188,9 +189,7 @@ def lowering_key(request) -> str | None:
     topology and NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None
     where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
     given of no exact form (`_typed`)."""
-    from dew.nn.kernels.templates import report
-
-    identity, installed = report.kernel_identity(request.name), _builds.installation()
+    installed = _builds.installation()
     if identity is None or installed is None:
         return None
     try:
@@ -204,30 +203,19 @@ def lowering_key(request) -> str | None:
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 
-def _typed(value) -> JSON:
-    """`value`, given to or read by a Mosaic GPU lowering, as JSON states it exactly (`tuning.encoded`): an
-    abstract value by its shape, dtype, weak type, sharding, manual axes (those it varies, is unreduced and
-    reduced over, each sorted, and the kind of its unreduced) and memory space, a mesh by its axes, their
-    types and its devices. Raises TypeError for a value of no exact form."""
+def _typed(value) -> JSON | Hashable:
+    """Key a lowering's types as its traced hook does, with sizes and target devices.
+    Local identities cannot name a lowering for a different process."""
+    from dew.algebra import terms
     from dew.nn.kernels import tuning
 
     if isinstance(value, tuple | list):
-        return [_typed(part) for part in value]
-    if isinstance(value, ShapedArray):
-        manual = value.manual_axis_type
-        axes: list[JSON] = [[str(axis) for axis in sorted(map(str, each))]
-                            for each in (manual.varying, manual.unreduced, manual.reduced)]
-        axes.append(repr(manual.unreduced_kind))
-        aval: list[JSON] = [[int(size) for size in value.shape], str(value.dtype), bool(value.weak_type),
-                            repr(value.sharding), axes, repr(value.memory_space)]
-        return {"aval": aval}
-    if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
-        shape: list[JSON] = [[str(name), int(size)] for name, size in value.shape.items()]
-        types: list[JSON] = [str(each) for each in value.axis_types]
-        if isinstance(value, jax.sharding.Mesh):
-            return {"mesh": [shape, types, value.device_ids.tolist()]}
-        device = value.abstract_device
-        held: JSON = None if device is None else [device.platform, device.device_kind, device.num_cores,
-                                                  device.compute_capability]
-        return {"abstract mesh": [shape, types, held]}
+        return tuple(_typed(part) for part in value)
+    if isinstance(value, ShapedArray | jax.sharding.Mesh | jax.sharding.AbstractMesh):
+        # Algebra intentionally shares operand types across device kinds. The generated
+        # module also depends on the device in the operand's abstract mesh.
+        given = (value, value.sharding.mesh.abstract_device) if isinstance(value, ShapedArray) else value
+        if (key := terms.plain_key(given, sized=True)) is None:
+            raise TypeError(f"{type(value).__name__} has process-local placement")
+        return key
     return tuning.encoded(value)

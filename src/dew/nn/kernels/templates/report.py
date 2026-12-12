@@ -68,7 +68,6 @@ def shared_asked(error: BaseException) -> int | None:
 
 
 _log = logging.getLogger("dew.kernels")
-_cache.lowering_store(kept_lowerings.install)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -135,9 +134,11 @@ trace is held (`tuning.lowered_once`), and a held `_Pending` would pin its launc
 _NAMING: contextvars.ContextVar[list | None] = _cache.untraced(
     contextvars.ContextVar("kernel_naming", default=None))
 """The kernels named within a `naming` block, in order, as `named` was asked and answered."""
-_BODY: contextvars.ContextVar[str | None] = contextvars.ContextVar("held_body", default=None)
+_BODY: contextvars.ContextVar[str | None] = _cache.outside_pricing(
+    contextvars.ContextVar("held_body", default=None))
 """The body a held trace traces (`held_body`), which a kernel whose call carries its launch is named by."""
-_READ: contextvars.ContextVar[list | None] = contextvars.ContextVar("launch_read", default=None)
+_READ: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar("launch_read", default=None))
 """Each read of the launch tracing within a `reading_launch` block but its carried kernels' names, calls."""
 
 
@@ -611,6 +612,9 @@ def kernel_identity(name: str) -> str | None:
     return hashlib.sha256(json.dumps([traced, provenance_code(__name__, provenance)]).encode()).hexdigest()
 
 
+_cache.lowering_store(functools.partial(kept_lowerings.install, identity=kernel_identity))
+
+
 
 
 def launch_identity() -> bytes:
@@ -1031,15 +1035,14 @@ def _aside_block() -> Iterator[Aside]:
     """A block certifying aside (`certifying_aside`) whose launches its caller settles (`_settled_aside`):
     its compiles' pool, each compile waited for as it ends."""
     aside = Aside()
-    token = _ASIDE.set(aside)
     try:
-        yield aside
+        with _records.scoped(_ASIDE, aside):
+            yield aside
     except BaseException:
         # Its captures, which no settle keeps once its trace raised, withdrawn: the next asking lowers afresh.
         _withdrawn_captures(aside.pending.items())
         raise
     finally:
-        _ASIDE.reset(token)
         if aside.opened is not None:
             aside.opened.shutdown(wait=True)
 
@@ -1236,11 +1239,10 @@ def settling() -> Iterator[None]:
         yield
         return
     settlement = _Settlement(scope)
-    token = _SETTLING.set(settlement)
     try:
-        yield
+        with _records.scoped(_SETTLING, settlement):
+            yield
     finally:
-        _SETTLING.reset(token)
         settlement.record()
 
 
@@ -1852,13 +1854,6 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     return _CERTIFYING, _TARGETED, _PULLED, _FORM, *compiling.price_settings()
 
 
-def naming_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The variables a held trace names its kernels within (`held_body`, `reading_launch`): traced, as a
-    kernel's name is its trace's, but no price's, the body naming its kernels held in their keys
-    (`_KERNELS`)."""
-    return _BODY, _READ
-
-
 def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
     """Every (launch identity, config, spilled kernels with their roles, `Refused`) refused in this context (a
     `refusals` scope's, the process's, or the `reading` a trace reads), ordered, read as bookkeeping and no
@@ -1965,30 +1960,15 @@ def misses() -> tuple[Miss, ...]:
         return tuple(_registry().missed)
 
 
-def stored() -> Mapping[records.StoredOutcome, int]:
-    """Each stored derivation's lookup this process's programs made, by its outcome (the algebra's,
-    `dew.algebra.records.stored`): a `refusals` scope's own within it."""
-    return records.stored()
-
-
-def passes() -> tuple[float, ...]:
-    """Each program's whole algebra pass, in seconds, as this process's programs traced
-    (`dew.algebra.records.passes`), the latest `RECORDS_HELD`: its regions' (`rewrites`) and its walks of the
-    program around them."""
-    return records.passes()
-
-
-def rewrites() -> tuple:
-    """The regions the algebra pass rewrote as this process's programs traced, the latest `RECORDS_HELD`
-    (`dew.algebra.records.rewrites`), for a run's telemetry: a `refusals` scope's own within it."""
-    return records.rewrites()
+# The compile report exposes the algebra's telemetry from the same recording scope.
+stored, passes, rewrites = records.stored, records.passes, records.rewrites
 
 
 @contextlib.contextmanager
 def recording() -> Iterator[Recorded]:
     """Within the block, every miss this context records and the algebra's rewrites, pass timings and
     stored lookups (`Recorded`, `dew.algebra.records.recording`), as well as all its registry's, not only a
-    search's own; a replacement's are recorded once it is kept (`_commit`)."""
+    search's own; a replacement's are recorded once it is kept (`records.commit`)."""
     recorded = Recorded()
     with _records.scoped(_RECORDING, (*_RECORDING.get(), recorded)), records.recording(recorded):
         yield recorded
@@ -2007,23 +1987,18 @@ def refusals() -> Iterator[None]:
 def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[Recorded]:
     """Refusals visible while deriving and compiling a replacement, each kernel with its roles (`Refused`),
     without changing the kept program's registry or its file; every rewrite and pass the replacement's trace
-    records, which a successful replacement commits after this scope ends (`_commit`)."""
+    records, which a successful replacement commits after this scope ends (`records.commit`)."""
     registry = _registry()
     with _GUARD:
         proposed = dict(registry.refused)
     for identity, kernel in entries:
         proposed[identity] = _joined(proposed.get(identity, frozenset()) | {kernel})
-    # A replacement's records reach the registry and a `recording` only once kept (`_commit`); its stored
-    # derivations' outcomes (cache work done either way) reach them at once (`dew.algebra.records.proposing`).
+    # Record lookup work immediately, and the replacement's rewrites only once it is kept.
     proposal = Recorded()
     with _reported_in((_Registry(refused=proposed), (proposal,))), records.proposing(proposal):
         yield proposal
 
 
-def _commit(proposal: Recorded) -> None:
-    """A successful replacement's rewrites and its passes' seconds (`_proposing`'s) recorded as the kept
-    program's (`dew.algebra.records.commit`)."""
-    records.commit(proposal)
 
 
 def _new_miss(miss: Miss) -> bool:
@@ -2101,19 +2076,19 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     in turn. `kept_from` given, each program's kept lowering is appended to its own list. A pool's processes
     take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
     autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
-    order = _pool_order([(lowered, options) for lowered, options, _ in programs])
-    taken = [programs[index] for index in order]
-    firsts = compiling.attempts([(lowered, options) for lowered, options, _ in taken])
+    inputs = [(lowered, options) for lowered, options, _ in programs]
+    order = _pool_order(inputs)
+    firsts = compiling.attempts([inputs[index] for index in order])
     held = refusal_snapshot()
     kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
-    lists = [None] * len(programs) if kept_from is None else kept_from
-    for index, (lowered, options, relower), first in zip(order, taken, firsts, strict=True):
+    for index, first in zip(order, firsts, strict=True):
+        lowered, options, relower = programs[index]
         # A program launching a config an earlier one's compile refused after its trace took it, each program
         # by what it launches (row 8603); refusals held before every trace, its derivations read.
         if refusal_snapshot() != held and refused_in(lowered):
             lowered, first = relower(), None
         kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
-                                        kept_from=lists[index])
+                                        kept_from=None if kept_from is None else kept_from[index])
     return [program for program in kept_programs if program is not None]
 
 
@@ -2214,7 +2189,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
             _kept_launch(*refusal)
         if replacement is None:
             break
-        _commit(proposal)
+        records.commit(proposal)
         for refusal, kernel in [*refusals, *((refusal, (report.kernel, report.spilled_in))
                                              for refusal, report, _ in alone)]:
             _record(refusal, frozenset({kernel}))

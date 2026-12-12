@@ -69,7 +69,7 @@ from jax.experimental import serialize_executable
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
-from dew._cache import carried, cuda_libraries, plugin_builds, topology_digest, uncached
+from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu, device_memory
 from dew._records import JSON, boolean, record
 from dew._stated import Unestablished, traceback_frames
@@ -1149,7 +1149,8 @@ def handed(ahead: AheadOfTime | None) -> Iterator[None]:
         yield
 
 
-_WHOLE: contextvars.ContextVar[bool] = contextvars.ContextVar("stepping_whole", default=False)
+_WHOLE: contextvars.ContextVar[bool] = outside_pricing(
+    contextvars.ContextVar("stepping_whole", default=False))
 
 
 def whole_steps() -> bool:
