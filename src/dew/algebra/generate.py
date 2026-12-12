@@ -448,8 +448,8 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
 
 
 def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases: Cases, *,
-             truth: Callable, primals: int | None = None, plain: Callable | None = None,
-             kept: bool = False) -> Callable[[Callable], bool]:
+             truth: Callable, primals: int | None = None,
+             plain: Callable | None = None) -> Callable[..., bool]:
     """Whether a candidate is finite wherever `truth` (float64) is, over every draw of every family of
     `cases` at its seeds: a value not finite where the truth's is, a default kernel's P0
     (docs/design/testing.md), refuses a candidate, the form as written with it (`error.choose`'s
@@ -457,11 +457,11 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
     `(*primals, *directions, *values)`) is held at its second order too, as JAX differentiates its rule:
     along a second direction of its primals, its values moving as the candidate itself states
     (`_second_order`), against its truth's own derivative. With `plain` (the plain formula, as the
-    every-order contract's `plain_fn`), a position where its own value is not finite is held by none. With
-    `kept`, a value zero or subnormal where its truth is a normal number refuses a candidate on every family,
-    as the least normals' family refuses one an FTZ target flushes (`_flushed_away`): the accurate numerics'
-    float64 case, whose ratio of roundings check 1 does not judge (`_TangentCase.chosen`), never takes a form
-    rounding its whole tangent away (the logistic's `s (1 - s)` past 37)."""
+    every-order contract's `plain_fn`), a position where its own value is not finite is held by none. Asked
+    with `kept`, a value zero or subnormal where its truth is a normal number refuses a candidate on every
+    family, as the least normals' family refuses one an FTZ target flushes (`_flushed_away`): the accurate
+    numerics' float64 case, whose ratio of roundings check 1 does not judge (`_TangentCase.chosen`), never
+    takes a form rounding its whole tangent away (the logistic's `s (1 - s)` past 37)."""
     from dew import algebra
     from dew.algebra import tangents
     from dew.nn.kernels import options
@@ -504,7 +504,7 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
             fixed[label, seed] = found
         return found
 
-    def held(candidate: Callable) -> bool:
+    def held(candidate: Callable, *, kept: bool = False) -> bool:
         ours = options.owned_program(candidate)
         # Its second order compiled once, not run op by op at every draw (JAX's per-operation dispatch of each
         # such call took much of the regeneration on a CI worker), and compiled as written
@@ -739,8 +739,6 @@ class _TangentCase:
     cases: Cases
     strict: Callable
     excused: Callable
-    kept: Callable
-    """`strict` beside its truth's every normal value kept (`in_range`'s `kept`), the accurate float64 case's."""
     pulled: tuple
     pulled_cases: Cases
     made: dict
@@ -784,7 +782,6 @@ class _TangentCase:
             # is not finite either (`TangentForm.excused`).
             in_range(function, operands, edged, truth=truth, primals=len(primals)),
             in_range(function, operands, edged, truth=truth, primals=len(primals), plain=function),
-            in_range(function, operands, edged, truth=truth, primals=len(primals), kept=True),
             (*operands, *tangent_types),
             dataclasses.replace(cases, operands=((*operands, *tangent_types),),
                                 draw=tangents.cotangents_drawn(cases.draw, len(tangent_types)),
@@ -870,6 +867,9 @@ class _TangentCase:
             # its own precision, where a ratio of two forms' roundings decides nothing.
             return transposes(candidate) and (wide or checked(both(candidate), both(reference)))
 
+        # The accurate numerics' float64 case keeps every normal value of its truth (`in_range`'s `kept`).
+        kept = wide and policy == "accurate"
+
         def own(candidate: Callable, held: Callable) -> bool:
             # A candidate reading the site it derives (a logistic's tangent through Dew's logistic)
             # differentiates as itself; one JAX cannot transpose is none, so no reference a range filter
@@ -878,7 +878,7 @@ class _TangentCase:
                 return False
             candidate = tangents.sliced(candidate, self.count)
             with self.standing(policy, candidate):
-                return held(candidate)
+                return held(candidate, kept=kept)
 
         def chose(held: Callable) -> error.Choice:
             # A float64 case chosen with 64-bit values on, its operands' dtype (its form the engine's, where a
@@ -898,7 +898,7 @@ class _TangentCase:
         # Anywhere else the site is differentiated while its form is chosen, the form as written stands in.
         with _generating(policy, target), self.standing(policy, self.function):
             try:
-                choice = chose(self.kept if wide and policy == "accurate" else self.strict)
+                choice = chose(self.strict)
             except error.OutOfRange as strictly:
                 if not self.form.excused:
                     raise error.OutOfRange(f"{label}: {strictly}") from strictly
