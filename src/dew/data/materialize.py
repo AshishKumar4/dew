@@ -22,7 +22,7 @@ from typing import ClassVar
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import record
+from dew._records import JSON, record
 from dew.batch import Batch
 from dew.data.analysis import _analyzed, _identity, _label, _name, written
 from dew.data.concurrent import Concurrently, Pool
@@ -326,8 +326,7 @@ def _memory_layout(stage: Pack | Windows, rows: list[tuple[tuple[int, ...], Reco
                    counter: CorpusCounts, derived: dict[str, str], at: int, most: int | None):
     """Lay out the held documents, carrying each example to its window by the streaming read's rules.
     Record the source identities and placement needed to recognize a saved order."""
-    from dew.data.packing import _FirstFitLaying, LastPieces, packed_documents, refuse_overlong
-    from dew.data.placement import first_fit
+    from dew.data.packing import _FitLaying, LastPieces, packed_documents, refuse_overlong
     from dew.data.steps.windows import IndexedWindows
 
     kind = "pack" if isinstance(stage, Pack) else "windows"
@@ -347,15 +346,12 @@ def _memory_layout(stage: Pack | Windows, rows: list[tuple[tuple[int, ...], Reco
     else:
         sizes = np.fromiter((len(row[field]) for row in held), dtype=np.int64, count=len(held))
         refuse_overlong(sizes, stage, source.describe())
-        if stage.policy == "first-fit" and not stage.along:
-            laying = _FirstFitLaying(stage, LastPieces(field) if marked else None)
+        if stage.policy != "concat" and not stage.along:
+            settled = LastPieces(field) if marked else None
+            laying = _FitLaying(stage, settled, best_fit=stage.policy == "best-fit")
             laid = _fit_order(laying.over(held), derived)
         else:
-            if stage.policy == "best-fit" and not stage.along:
-                order, starts = first_fit(sizes, stage.seq_len, stage.bins, stage.segments, policy=stage.policy)
-                derived["packing"] = fingerprint([order.tolist(), starts.tolist()])
-            else:
-                derived["packing"] = fingerprint(sizes)
+            derived["packing"] = fingerprint(sizes)
             laid = packed_documents(pygrain.MapDataset.source(held).to_iter_dataset(), stage, consumed=marked)
         if named is not None:
             laid = map(named, laid)
@@ -369,8 +365,8 @@ def _memory_layout(stage: Pack | Windows, rows: list[tuple[tuple[int, ...], Reco
 
 def _fit_order(windows: Iterable[tuple[Batch, tuple[int, ...]]], derived: dict[str, str]) -> Iterator[Batch]:
     """Fingerprint the actual window boundaries and document order without planning a second placement."""
-    order: list[int] = []
-    starts = [0]
+    order: list[JSON] = []
+    starts: list[JSON] = [0]
     for window, documents in windows:
         order.extend(documents)
         starts.append(len(order))

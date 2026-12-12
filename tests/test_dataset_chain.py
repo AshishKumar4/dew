@@ -393,8 +393,8 @@ def group_firsts(columns: dict[str, list]) -> dict[str, list]:
     return {"group": [columns["i"][0]] * len(columns["i"])}
 
 
-def group_rows(loader, partition=DataPartition()):
-    with contextlib.closing(loader.train(partition)) as reader:
+def group_rows(loader, partition=None):
+    with contextlib.closing(loader.train(partition or DataPartition())) as reader:
         return [(int(i), int(group)) for batch in itertools.islice(reader, 12)
                 for i, group in zip(np.ravel(batch["i"]), np.ravel(batch["group"]), strict=True)]
 

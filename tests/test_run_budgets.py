@@ -10,11 +10,12 @@ import numpy as np
 import pytest
 from recording import RecordingTracker
 from reference_error import as_given
+from resumed_support import resumed_pass
 
 from dew.batch import EXAMPLES_CONSUMED
 from dew.data import Memory
 from dew.data.compile import compile, fitted
-from dew.data.dataset import DataPartition, Loader, Loading
+from dew.data.dataset import Closeable, DataPartition, Loader, Loading
 from dew.data.pipeline import ObjectiveData, Pipeline
 from dew.distributed.batches import batch_signature
 from dew.objectives import Aux, Objective
@@ -109,6 +110,16 @@ class Pieced:
         return tuple({"text": np.full(length, int(element["id"]), np.int32)} for length in self.lengths)
 
 
+@contextlib.contextmanager
+def budget_reader(loader):
+    stream = loader.train(DataPartition())
+    try:
+        yield stream
+    finally:
+        if isinstance(stream, Closeable):
+            stream.close()
+
+
 @pytest.mark.parametrize("lengths", [(2, 5, 3), (2, 0, 5, 3)], ids=["pieces", "an-empty-piece"])
 def test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_its_every_piece(lengths):
     """A run bounded in examples whose objective makes pieces of 2, 5 and 3 tokens of each, packed first-fit
@@ -116,7 +127,6 @@ def test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_i
     an example completes in the batch that holds its second window, not its first, which holds its last
     piece; each batch, one window, consumes the examples whose every piece it and the batches before hold
     (row 5713). A piece of no tokens, laid nowhere, changes none of it."""
-    from dew.batch import EXAMPLES_CONSUMED
     from dew.data.pipeline import Pack
 
     chain = Pipeline(Memory({"id": np.arange(1, 7, dtype=np.int32)}))
@@ -126,8 +136,7 @@ def test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_i
                          loading=Loading(workers=0))
         seen: collections.Counter[int] = collections.Counter()
         counted, total = set(), 0
-        stream = loader.train(DataPartition())
-        try:
+        with budget_reader(loader) as stream:
             for batch in stream:
                 held = np.asarray(batch["text"])
                 # The documents each window holds, numbered from 1 (a window of one states none: its tokens).
@@ -139,9 +148,6 @@ def test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_i
                 assert int(np.sum(batch[EXAMPLES_CONSUMED])) == len(done), (seen, counted)
                 counted |= done
                 total += len(done)
-        finally:
-            if isinstance(stream, Closeable):
-                stream.close()
         assert total == 6
 
 
@@ -154,11 +160,18 @@ def test_each_completed_window_credits_its_source_documents_once():
         for read in ("memory", "streamed"):
             loader = compile(chain.windows(2, stride=stride, fields=("id",)).batch(1), read=read,
                              examples=4, loading=Loading(workers=0))
-            with contextlib.closing(loader.train(DataPartition())) as stream:
+            with budget_reader(loader) as stream:
                 got = [(np.asarray(batch["id"])[0].tolist(), int(np.sum(batch[EXAMPLES_CONSUMED])))
                        for batch in stream]
             assert got == [(list(range(i * stride, i * stride + 3)), credit)
                            for i, credit in enumerate(credits)]
+
+    # A pack before the windows holds the marked documents eagerly. Its three-token windows each
+    # end one example; the third gapped window owns the two ends at offsets eight and eleven.
+    docs = Memory([{"id": np.arange(i, i + 3, dtype=np.int32)} for i in range(0, 15, 3)])
+    chain = docs.pack(3, fields=("id",), bins=1).windows(2, stride=5, fields=("id",)).batch(1)
+    loader = compile(chain, read="memory", examples=5, loading=Loading(workers=0))
+    assert resumed_pass(loader, 3, [1], lambda batch: int(np.sum(batch[EXAMPLES_CONSUMED]))) == [1, 1, 2]
 
 
 CLOCKED_RECORDS = 18

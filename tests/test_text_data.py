@@ -6,7 +6,6 @@ run when a cached copy of the hub is reachable, matching the repo's policy
 that no test needs the network.
 """
 
-import contextlib
 import hashlib
 import itertools
 import json
@@ -18,6 +17,7 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
+from resumed_support import resumed_pass
 from token_support import write_token_corpus
 
 from dew.data import ByteTokenizer, Loading, Memory, presets
@@ -186,14 +186,8 @@ def test_packed_rows_fill_windows_with_whole_documents(tmp_path):
                    {"text": np.array([120000], np.int32)}])
     for policy in ("first-fit", "best-fit"):
         loader = compile(docs.pack(3, bins=2, policy=policy).batch(1), read="memory", loading=LOADING)
-        with contextlib.ExitStack() as stack:
-            original, resumed = [stack.enter_context(contextlib.closing(loader.train(DataPartition())))
-                                 for _ in range(2)]
-            first = next(original)["text"].tolist()
-            resumed.set_state(original.get_state())
-            second = next(original)["text"].tolist()
-            assert second == [[100000, 100001, 100002]] == next(resumed)["text"].tolist()
-            assert first == [[1, 2, 120000]]
+        rows = resumed_pass(loader, 2, [1], lambda batch: batch["text"].tolist())
+        assert rows == [[[1, 2, 120000]], [[100000, 100001, 100002]]]
 
 
 # ---------------------------------------------------------------------------------
@@ -239,7 +233,6 @@ def stores(tmp_path):
     boundary has to be joined out of two of them; identical windows then say
     the stream view is the stream, not the chunking.
     """
-    from dew.data import Memory
     from dew.data.sinks import export
 
     def exported(name, sizes, field):

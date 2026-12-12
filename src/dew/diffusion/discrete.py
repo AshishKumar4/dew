@@ -237,7 +237,8 @@ class DiscreteProcess:
 
         def check(canonical: ModelInputs, pooled: bool) -> tuple[ModelInputs, tuple, None]:
             prepared = jax.tree.map(lambda leaf: local_rows(leaf, host=False), canonical)
-            _validate_request(model, self, prepared, max_new_tokens, steps, n, eos_token_ids, pad_token_id, block)
+            _validate_request(model, self, prepared, max_new_tokens, steps, n, eos_token_ids,
+                              pad_token_id, block)
             controls = (max_new_tokens, steps, n, self, solver, eos_token_ids, pad_token_id, model, block)
             return prepared, controls, None
 

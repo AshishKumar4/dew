@@ -142,7 +142,7 @@ class Supervised(Objective[Ratio]):
                                             method="__call__", **mode, **progress)
         qk, sown, amax = step.observed(updates)
         # A refining step reads the walk its forward sowed, and refuses a forward that sowed none (`walks`).
-        walked = walks(updates.get(REFINEMENT, {})) if refining else None
+        walked = walks(updates[REFINEMENT] if REFINEMENT in updates else {}) if refining else None
         updates = {name: value for name, value in updates.items() if name in held}
         losses = self.criterion(outputs, batch)
         if jnp.ndim(losses) == 0:

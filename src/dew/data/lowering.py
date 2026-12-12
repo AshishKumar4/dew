@@ -935,7 +935,9 @@ class _Ruled(pygrain.IterDataset):
                               named=named)
 
 
-def _layout[Layout: Pack | Windows](stage: Layout, counted: bool, held: Documents | None = None):
+def _layout[Layout: Pack | Windows](stage: Layout, counted: bool, held: Documents | None = None
+                                   ) -> tuple[Layout, list[Callable[[Batch], Batch]],
+                                              Callable[[Batch], Batch] | None]:
     """The fields and transforms a layout applies to its documents and windows, in either read mode."""
     from dew.data.packing import numbering
 

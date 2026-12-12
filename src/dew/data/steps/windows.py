@@ -57,8 +57,9 @@ class IndexedWindows:
         if not 0 <= index < len(self):
             raise IndexError(index)
         start = self.offset + index * self.stride
-        window = {name: np.asarray(tokens[start:start + self.length + 1], dtype=self.dtype)
-                  for name, tokens in self.tokens.items()}
+        window: dict[str, np.ndarray | int] = {
+            name: np.asarray(tokens[start:start + self.length + 1], dtype=self.dtype)
+            for name, tokens in self.tokens.items()}
         if CONSUMED in self.tokens:
             span = self.credits(index)
             for name in ACCOUNTS:

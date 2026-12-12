@@ -24,7 +24,7 @@ from dew.batch import DOCUMENTS_FIELD, Batch, document_slots
 from dew.data.dataset import Records
 from dew.data.generation import Generation
 from dew.data.pipeline import ACCOUNTS, DOCUMENT, DOCUMENT_ID, DOCUMENT_INDEX, ExpandStep, Pack, Windows
-from dew.data.placement import FirstFit, first_fit
+from dew.data.placement import BestFit, FirstFit, first_fit
 from dew.data.plan import fingerprint
 from dew.data.sources.base import (
     Read,
@@ -165,7 +165,7 @@ class FirstFitPacked(pygrain.IterDataset[Batch]):
 
 type Laid = list[tuple[Batch, tuple[int, ...]]]
 """Windows a first-fit laying emits together, in order, each with the places of the documents it holds among
-those laid (`_FirstFitLaying.emitted`)."""
+those laid (`_FitLaying.emitted`)."""
 
 type Settled = Callable[[Laid], Laid]
 """What a reader makes of each set of windows a first-fit laying emits together before it hands them on: the
@@ -225,17 +225,18 @@ class LastPieces:
         return laid
 
 
-class _FirstFitLaying:
-    """Documents, each as `pack` reads one (`Pack.document`), laid first-fit into windows as they come:
+class _FitLaying:
+    """Documents, each as `pack` reads one (`Pack.document`), laid into fitting windows as they come:
     `pack.bins` windows open at a time, a document that fits none emitting every one that holds a
     document and starting afresh. Each window it emits is its fields by name, as grain hands a window
     on, with the places of the documents it holds among those laid, in the order it laid them, which
     its segment ids number from 1."""
 
-    def __init__(self, pack: Pack, settled: Settled | None = None):
+    def __init__(self, pack: Pack, settled: Settled | None = None, *, best_fit: bool = False):
         self._pack, self._settled = pack, settled
         self._lengths, self._paired = window_fields(pack)
-        self._placement = FirstFit([self._lengths[name] for name in self._paired], pack.bins, pack.segments)
+        self._placement = (BestFit(pack.seq_len, pack.bins, pack.segments) if best_fit else
+                           FirstFit([self._lengths[name] for name in self._paired], pack.bins, pack.segments))
         self._count = 0
         self.restart()
 
@@ -274,7 +275,6 @@ class _FirstFitLaying:
         self.restart()
         return windows if self._settled is None else self._settled(windows)
 
-
     def over(self, documents: Iterable[Batch]) -> Iterator[tuple[Batch, tuple[int, ...]]]:
         for document in documents:
             yield from self.lay(document)
@@ -284,10 +284,10 @@ class _FirstFitLaying:
 
 def first_fit_windows(documents: Sequence[Batch], pack: Pack) -> list[tuple[Batch, tuple[int, ...]]]:
     """`documents`, each as `pack` reads one (`Pack.document`), packed first-fit into windows in the
-    order given, as the stream's packer packs them (`FirstFitPacked`, `_FirstFitLaying`). Each window,
+    order given, as the stream's packer packs them (`FirstFitPacked`, `_FitLaying`). Each window,
     its fields by name, with the indices of the documents it holds in the order it laid them, which its
     segment ids number from 1."""
-    return list(_FirstFitLaying(pack).over(documents))
+    return list(_FitLaying(pack).over(documents))
 
 
 def placed_windows(documents: Sequence[Batch], windows: Sequence[int], pack: Pack
@@ -314,7 +314,7 @@ class _FirstFitPacking(pygrain.DatasetIterator[Batch]):
     def __init__(self, documents: pygrain.DatasetIterator[Batch], pack: Pack, settled: Settled | None):
         super().__init__(documents)
         self._documents = documents
-        self._laying = _FirstFitLaying(pack, settled)
+        self._laying = _FitLaying(pack, settled)
         self._restart(documents.get_state())
         self._counter = 0
 

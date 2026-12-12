@@ -544,15 +544,15 @@ class Scores(NamedTuple):
     layers: tuple[jax.Array, ...]
     routing: dict | None
     depths: list
-    qk: dict | None
+    qk: Variables | None
     indexer: dict | None
     total: jax.Array | None = None
     logits: jax.Array | None = None
-    inspected: dict | None = None
+    inspected: Variables | None = None
     moved: Mapping | None = None
     exits: tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...] | None,
                  tuple[jax.Array | bool, ...]] | None = None
-    amax: dict | None = None
+    amax: Variables | None = None
     """What the delayed-scaling NVFP4 projections recorded (`dew.nn.dense.NVFP4_AMAX`), where `token_scores`
     was asked for it (`amax`), else None."""
     refinement: dict | None = None
@@ -1093,8 +1093,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         params = thaw(params)
         replay = {} if routes is None else _replayed(routes, finals)
         collections = observation_collections(qk_stats, watched, amax)
-        collections.extend(name for name, asked in ((ROUTER_COLLECTION, routing), (INDEXER_COLLECTION, indexer),
-                                                     (REFINEMENT, refinement)) if asked)
+        extra = ((ROUTER_COLLECTION, routing), (INDEXER_COLLECTION, indexer), (REFINEMENT, refinement))
+        collections.extend(name for name, asked in extra if asked)
         stream_depth = depths and _streamed_depths(self.model)
         opened = [*collections, *(['prediction_inputs'] if stream_depth else []), *([EXITS] if exits else [])]
         adaptation = self.adaptation
@@ -1130,10 +1130,11 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                                           method="mtp_hidden_states", mutable=collections or False, **packing)
                 if collections:
                     states, depth_sown = states
-                    # Each depth's metrics live under its own module names. The refinement walk is the trunk's.
+                    # Each depth owns its metric trees; the refinement walk belongs to the trunk.
                     gathered = {**gathered, **{name: {**gathered.get(name, {}), **depth_sown.get(name, {})}
                                                for name in collections if name != REFINEMENT}}
-                depth_scores = self._depth_scores(params, states, targets, prepared, roles, losses.dtype, table, rows)
+                depth_scores = self._depth_scores(params, states, targets, prepared, roles, losses.dtype,
+                                                 table, rows)
         qk, inspected, recorded = read_observations(gathered, collections)
         sown = gathered.get(ROUTER_COLLECTION, {}) if routing else None
         kls = gathered.get(INDEXER_COLLECTION) if indexer else None

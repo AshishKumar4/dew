@@ -93,8 +93,9 @@ class PackedWindows:
     mask and per-document RoPE read the token pair."""
 
     def __init__(self, template: Batch, lengths: Mapping[str, int], paired: Sequence[str], bins: int):
-        self.values = {key: np.zeros((bins, lengths[key], *np.shape(template[key])[1:]),
-                                     _dtype(template[key])) for key in lengths}
+        self.values: dict[str, np.ndarray | list[np.ndarray]] = {
+            key: np.zeros((bins, lengths[key], *np.shape(template[key])[1:]), _dtype(template[key]))
+            for key in lengths}
         self.segment_ids = {key: np.zeros((bins, lengths[key]), np.int32) for key in paired}
         self.positions = {key: np.zeros((bins, lengths[key]), np.int32) for key in paired}
         self.filled = {key: [0] * bins for key in lengths}
@@ -105,9 +106,22 @@ class PackedWindows:
         self.held[window] += 1
         for key, values in self.values.items():
             value = document[key]
+            dtype = _dtype(value)
+            row = values[window]
             start = self.filled[key][window]
+            if dtype != row.dtype or (not start and np.shape(value)[1:] != row.shape[1:]):
+                # A bin starts with its own document's representation. If a later document needs a
+                # wider field, widen only this bin, never truncate an id to the first bin's dtype.
+                dtype = np.result_type(row.dtype, dtype) if start else dtype
+                if dtype != row.dtype or not start:
+                    if not isinstance(values, list):
+                        self.values[key] = values = list(values)
+                    shaped = np.zeros((len(row), *np.shape(value)[1:]), dtype)
+                    if start:
+                        shaped[:start] = row[:start]
+                    values[window] = row = shaped
             end = self.filled[key][window] = start + entries(value)
-            values[window, start:end] = value
+            row[start:end] = value
             if key in self.segment_ids:
                 self.segment_ids[key][window, start:end] = self.held[window]
                 self.positions[key][window, start:end] = np.arange(end - start, dtype=np.int32)

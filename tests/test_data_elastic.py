@@ -175,7 +175,8 @@ def jsonl_ids(tmp_path, rows=96, shards=1) -> Pipeline:
     urls = []
     for shard in range(shards):
         path = tmp_path / f"ids-{shard}.jsonl"
-        path.write_text("".join(json.dumps({"id": i}) + "\n" for i in range(shard * rows, (shard + 1) * rows)))
+        ids = range(shard * rows, (shard + 1) * rows)
+        path.write_text("".join(json.dumps({"id": i}) + "\n" for i in ids))
         urls.append(str(path))
     return Pipeline(Files(tuple(urls), format="jsonl")).repeat().filter(odd).batch(BATCH).read("streamed")
 

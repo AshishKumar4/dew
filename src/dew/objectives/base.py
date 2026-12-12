@@ -430,7 +430,8 @@ def observation_collections(qk: bool, watched: bool, amax: bool) -> list[str]:
 def read_observations(sown: Variables, opened: Sequence[str]
                       ) -> tuple[Variables | None, Variables | None, Variables | None]:
     """Read a requested collection as empty if no module sowed to it; leave an unopened one absent."""
-    return (sown.get(QK, {}) if QK in opened else None, sown.get(INSPECTED, {}) if INSPECTED in opened else None,
+    return (sown.get(QK, {}) if QK in opened else None,
+            sown.get(INSPECTED, {}) if INSPECTED in opened else None,
             sown.get(NVFP4_AMAX, {}) if NVFP4_AMAX in opened else None)
 
 
