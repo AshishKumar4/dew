@@ -349,36 +349,21 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                     checked += 1
         assert checked > 0, f"expected lowered GEMM equations in CUDA branch for {gpu}"
         if generation.compile_only_gpus(gpu):
-            def run_dense(x, w):
-                with generation.chosen(grouped_matmul="mosaic"):
-                    return gemm.gemm(x, w, transpose_rhs=(gpu == "sm90"), out_dtype=jnp.float32,
-                                     precision=jax.lax.Precision.DEFAULT)
+            def named(product):
+                def run(*operands):
+                    with generation.chosen(grouped_matmul="mosaic"):
+                        return product(*operands, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT)
+                return run
 
-            def run_grouped(x, w, s):
-                with generation.chosen(grouped_matmul="mosaic"):
-                    return gemm.gemm(x, w, s, transpose_rhs=(gpu == "sm90"), out_dtype=jnp.float32,
-                                     precision=jax.lax.Precision.DEFAULT)
-
-            def run_dx(dy, w, s):
-                with generation.chosen(grouped_matmul="mosaic"):
-                    return gemm.gemm(dy, w, s, transpose_rhs=True, out_dtype=jnp.float32,
-                                     precision=jax.lax.Precision.DEFAULT)
-
-            def run_dw(x, dy, s):
-                with generation.chosen(grouped_matmul="mosaic"):
-                    return gemm.gemm_t(x, dy, s, out_dtype=jnp.float32,
-                                       precision=jax.lax.Precision.DEFAULT)
-
-            cases = [
-                KernelCase(f"tf32_dense_{gpu}", lambda: (run_dense, (f32((256, 128)), f32((128, 128))))),
-                KernelCase(f"tf32_grouped_{gpu}",
-                           lambda: (run_grouped, (f32((256, 128)), f32((2, 128, 128)), sizes))),
-                KernelCase(f"tf32_dx_{gpu}",
-                           lambda: (run_dx, (f32((256, 128)), f32((2, 128, 128)), sizes))),
-                KernelCase(f"tf32_dw_{gpu}",
-                           lambda: (run_dw, (f32((256, 128)), f32((256, 128)), sizes))),
-            ]
-            records = compile_mosaic_kernels(cases, gpu)
+            forward = functools.partial(gemm.gemm, transpose_rhs=gpu == "sm90")
+            calls = {"dense": (forward, (f32((256, 128)), f32((128, 128)))),
+                     "grouped": (forward, (f32((256, 128)), f32((2, 128, 128)), sizes)),
+                     "dx": (functools.partial(gemm.gemm, transpose_rhs=True),
+                            (f32((256, 128)), f32((2, 128, 128)), sizes)),
+                     "dw": (gemm.gemm_t, (f32((256, 128)), f32((256, 128)), sizes))}
+            records = compile_mosaic_kernels([
+                KernelCase(f"tf32_{name}_{gpu}", functools.partial(lambda p, o: (named(p), o), *call))
+                for name, call in calls.items()], gpu)
             assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
