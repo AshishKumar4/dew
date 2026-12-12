@@ -13,7 +13,7 @@
 # files at their GitHub assets and their sha256s, which /simple lists only once a pin locking them has passed
 # main's train (row 6829). Named before the index, so it answers for the fork's projects and the index for
 # every other; the next pin removes it.
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post17/0b2f90e12151b5ca/simple/
+--extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post18/1561508527570788/simple/
 # BEGIN package index (site/scripts/gen_install.py)
 --extra-index-url https://pypi.dewml.dev/simple
 # END package index
