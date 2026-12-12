@@ -48,7 +48,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 
 INTENTS = tuple(f"intent_{index}" for index in range(64))
-"""The task's options, named as BANKING77's and CLINC150's intents are."""
+"""64 options distinguished after a shared token prefix, including in the reversed label order."""
 
 ASKED = Choice("Which intent does the customer's message express?", list(INTENTS))
 AGAIN = Choice("Which of these does the message ask for?", list(reversed(INTENTS)))
@@ -74,13 +74,12 @@ def example(index: int, extra: Mapping[str, Choice] | None = None) -> Example:
     """The `index`th message, its intent asked twice, the two questions one consistency group, beside a
     context of the customer's account, and `extra` questions asked beside them."""
     intent = INTENTS[(7 * index) % len(INTENTS)]
-    same = {name: {key: key for key in INTENTS} for name in ("intent", "again")}
     asked = {"intent": ASKED, "again": AGAIN, **(extra or {})}
     return Example(f"message {index}: my card shows a problem with {intent}, please help", asked,
                    {"intent": intent, "again": intent, **{name: question.options[0]
                                                           for name, question in (extra or {}).items()}},
                    context={"plan": ("basic", "pro")[index % 2], "region": f"r{index % 3}"},
-                   groups=(Group("intent", same),))
+                   groups=(CONSISTENT,))
 
 
 def line(each: Example) -> dict:
@@ -91,6 +90,9 @@ def line(each: Example) -> dict:
             "answers": dict(each.answers), "context": each.context,
             "groups": {group.name: {name: dict(keys) for name, keys in group.members.items()}
                        for group in each.groups}}
+
+
+CONSISTENT = Group("intent", {name: {key: key for key in INTENTS} for name in ("intent", "again")})
 
 
 PLANTED = {"unfit": {"long": LONG}, "options_alike": {"team": ALIKE}}
@@ -351,5 +353,3 @@ ONCE = next(cell for cell in CELLS if cell.head == "letters" and not cell.contex
 """The workflow's cell where it holds the claims a run of their own shows: a letter readout's, one row an
 example over one copy of its state, the workflow's shortest rows, whose runs two side by side fit a task's
 memory (a joint row's `dew train` holds nearly 8 GB)."""
-
-

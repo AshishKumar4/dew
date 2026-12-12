@@ -38,6 +38,7 @@ from dew.data.pipeline import (
     members_of,
 )
 from dew.data.shared import SharedMapping
+from dew.data.sources.base import asked
 from dew.data.storage import without_mirrors
 
 _log = logging.getLogger(__name__)
@@ -246,7 +247,7 @@ def warn_rejections(counts: Mapping[str, CorpusCounts], warn_over: float) -> Non
 @dataclasses.dataclass(frozen=True)
 class Streak:
     """A run of rejections of the records an endless repeat reads in order
-    (`dew.data.lowering._barren_bound`): two whole passes of `rows` each, and `slack` more where loading
+    (`dew.data.passes.barren_bound`): two whole passes of `rows` each, and `slack` more where loading
     workers read them in another order (`after`). Where no step before the repeat may keep another record
     on a later pass (`varying` empty) such a run is certain to go on, and is refused; otherwise it is said
     at every pass's worth past it, naming those steps."""
@@ -254,6 +255,10 @@ class Streak:
     rows: int
     varying: tuple[str, ...] = ()
     slack: int = 0
+
+    def reordered(self, workers: int, batch: int) -> Streak:
+        """Two extra rounds cover the groups buffered out of order across loading workers."""
+        return dataclasses.replace(self, slack=self.slack + 2 * workers * batch)
 
     @property
     def after(self) -> int:
@@ -540,12 +545,13 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         self._reads, self._weights, self._tokens, self._keys = parents, weights, tokens, tuple(reads)
         self._stamping, self._scale = stamping, sum(weights)
         self._delivered = [0] * len(reads)
+        self._total = 0
         # The targets each corpus delivered as a position holds them, the one corpus a row read replaced.
         self._sent: SharedMapping[int] = SharedMapping(self._keys, self._delivered)
         self._positions = _Captured(reads)
 
     def __next__(self) -> Batch:
-        total = sum(self._delivered)
+        total = self._total
         scale = self._scale
         # The first corpus furthest behind its share, scored in one pass: a key function called for each
         # of a thousand corpora took a tenth of such a mix's read (row 7840).
@@ -559,6 +565,7 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
             raise RuntimeError(
                 "token deficit mix received a window without valid targets; filter it before mixing"
             )
+        self._total += tokens
         self._delivered[chosen] += tokens
         self._sent = self._sent.replaced({self._keys[chosen]: self._delivered[chosen]})
         return value
@@ -588,6 +595,7 @@ class _DeficitIterator(pygrain.DatasetIterator[Batch]):
         total, weight = sum(restored), sum(w for w, held in zip(self._weights, kept, strict=True) if held)
         self._delivered = [delivered[key] if held else (w * total // weight if weight else 0)
                            for key, w, held in zip(self._keys, self._weights, kept, strict=True)]
+        self._total = sum(self._delivered)
         self._sent = SharedMapping(self._keys, self._delivered)
         restamped(self._stamping, state)
 
@@ -836,9 +844,11 @@ class TokenDeficit(_MemberMix):
 
     def __init__(self, parents: Sequence[pygrain.IterDataset[Batch]], weights: Sequence[float],
                  keys: Sequence[str], *, tokens: Callable[[Batch], int], names: Sequence[str],
-                 labels: Sequence[str], stamped: frozenset[str] = frozenset()):
-        super().__init__([Accepted(parent, name, label, tokens=tokens)
-                          for parent, name, label in zip(parents, names, labels, strict=True)], keys, stamped)
+                 labels: Sequence[str], streaks: Sequence[Streak | None],
+                 stamped: frozenset[str] = frozenset()):
+        inputs = zip(parents, names, labels, streaks, strict=True)
+        super().__init__([Accepted(parent, name, label, tokens=tokens, streak=streak)
+                          for parent, name, label, streak in inputs], keys, stamped)
         ratios = tuple(Fraction(weight) for weight in weights)
         scale = math.lcm(*(ratio.denominator for ratio in ratios))
         self._weights = tuple(ratio.numerator * (scale // ratio.denominator) for ratio in ratios)
@@ -1459,15 +1469,20 @@ def mixed_indexed(members: Sequence[pygrain.MapDataset], weights: Sequence[float
         members, ProportionalSelection([len(member) for member in members], weights, seed))
 
 
-def stated_weights(mixture: Mixture) -> tuple[float, ...]:
-    """Window shares for a token mixture whose members state their rows and valid targets."""
+def target_draws(mixture: Mixture, *, accepted: bool = False, training: bool = True
+                 ) -> tuple[bool, tuple[float, ...]]:
+    """A fixed schedule prices each member's target mass per draw. A per-share reader discards
+    zero-target rows *before* choosing the next member. If the stated mean includes any such rows, or
+    does not say, charge delivered targets instead. An empty validation member ends the mix unpriced."""
     from dew.data.analysis import _name
 
-    leaves = [child.source for child in mixture.pipelines if not isinstance(child.source, Combined)]
-    facts = [source.metadata() for source in leaves]
-    return token_weights(
-        [_name(child) for child in mixture.pipelines],
-        mixture.weights,
-        [integer(stated["rows"], "rows") for stated in facts],
-        [integer(stated["valid_targets"], "valid_targets") for stated in facts],
-    )
+    keys = ("rows", "valid_targets", "zero_target_windows")
+    facts = [asked(child.source, keys) for child in mixture.pipelines
+             if not isinstance(child.source, Combined)]
+    rows = [integer(fact["rows"], "rows") for fact in facts]
+    targets = [integer(fact["valid_targets"], "valid_targets") for fact in facts]
+    if not training and (0, 0) in zip(rows, targets, strict=True):
+        return True, mixture.weights
+    if accepted and min(targets) > 0 and any(fact.get("zero_target_windows") != 0 for fact in facts):
+        return False, mixture.weights
+    return True, token_weights([_name(child) for child in mixture.pipelines], mixture.weights, rows, targets)

@@ -154,12 +154,12 @@ def test_an_indexed_source_streams_as_bounded_shards_of_its_records(tmp_path, ki
     assert named == expected
     reopened = pickle.loads(pickle.dumps(manifest))
     records = source.records("indexed")
-    streamed_rows = [row for shard in reopened.shards for row in reopened.reader(shard)]
-    assert len(streamed_rows) == len(records)
-    for index, row in enumerate(streamed_rows):
-        assert row.keys() == records[index].keys()
+    streamed = (row for shard in reopened.shards for row in reopened.reader(shard))
+    for i, row in zip(range(len(records)), streamed, strict=True):
+        other = records[i]
+        assert row.keys() == other.keys()
         for name, value in row.items():
-            np.testing.assert_array_equal(value, records[index][name])
+            assert np.array_equal(value, other[name]), (i, name)
 
 
 

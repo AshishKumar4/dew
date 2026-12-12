@@ -11,17 +11,7 @@ from flax import struct
 
 from dew.nn.precision import at_least_fp32
 
-from .common import (
-    _apart,
-    _check_endpoint_domain,
-    _column,
-    _moved,
-    _push,
-    _shifted,
-    _solved_levels,
-    _split,
-    _weighted,
-)
+from .common import _apart, _check_endpoint_domain, _moved, _push, _shifted, _solved_levels, _split, _weighted
 
 
 class UniPCState(NamedTuple):
@@ -115,8 +105,8 @@ def _unipc_tables(alpha: np.ndarray, sigma: np.ndarray, lambdas: np.ndarray,
     intervals = alpha.shape[0] - 1
     corrector = np.zeros((max(intervals, 0), order + 1, len(_CORRECTED) + order + 1))
     predictor = np.zeros((max(intervals, 0), order, len(_PREDICTED) + order + 1))
-    corrector[:, :, _column(_CORRECTED, "x")] = 1.0
-    here = _column(_PREDICTED, "denoised" if predict_x0 else "eps")
+    corrector[:, :, _CORRECTED.index("x")] = 1.0
+    here = _PREDICTED.index("denoised" if predict_x0 else "eps")
 
     def reach(j: int) -> int:
         return min(order, j + 1, intervals - j if solver.lower_order_final else order)
@@ -127,18 +117,18 @@ def _unipc_tables(alpha: np.ndarray, sigma: np.ndarray, lambdas: np.ndarray,
     for j in range(intervals):
         for p in range(1, reach(j - 1) + 1 if j > 0 and j - 1 not in solver.disable_corrector else 1):
             row = corrector[j, p]
-            row[_column(_CORRECTED, "x")] = 0.0
+            row[_CORRECTED.index("x")] = 0.0
             h = lambdas[j] - lambdas[j - 1]
             hh = -h if predict_x0 else h
             rks = [(lambdas[j - 1 - k] - lambdas[j - 1]) / h for k in range(1, p)] + [np.float64(1.0)]
             B_h = b_h(hh)
             rhos = _unipc_weights(rks, hh, B_h, p, predictor=False)
             head = alpha[j] if predict_x0 else sigma[j]
-            (row[_column(_CORRECTED, "last_x")], row[_column(_CORRECTED, "previous")], row[-1],
+            (row[_CORRECTED.index("last_x")], row[_CORRECTED.index("previous")], row[-1],
              row[-2]) = _shifted(
                 np, sigma[j] / sigma[j - 1] if predict_x0 else alpha[j] / alpha[j - 1], -head * np.expm1(hh),
                 alpha[j - 1] if predict_x0 else sigma[j - 1])
-            row[_column(_CORRECTED, "update")] = -head * B_h * rhos[-1]
+            row[_CORRECTED.index("update")] = -head * B_h * rhos[-1]
             for k in range(1, p):
                 row[_history(_CORRECTED, k)] = -head * B_h * rhos[k - 1] / rks[k - 1]
         for q in range(1, reach(j) + 1):
@@ -147,9 +137,9 @@ def _unipc_tables(alpha: np.ndarray, sigma: np.ndarray, lambdas: np.ndarray,
             if terminal:
                 # The h -> infinity limit, which each prediction proves apart.
                 if predict_x0 or alpha[j] == 0:
-                    row[_column(_PREDICTED, "denoised")] = alpha[j + 1]
+                    row[_PREDICTED.index("denoised")] = alpha[j + 1]
                 else:
-                    (row[_column(_PREDICTED, "x")], row[_column(_PREDICTED, "eps")], row[-1],
+                    (row[_PREDICTED.index("x")], row[_PREDICTED.index("eps")], row[-1],
                      row[-2]) = _shifted(
                         np, alpha[j + 1] / alpha[j], -alpha[j + 1] * sigma[j] / alpha[j], sigma[j])
                 continue
@@ -158,10 +148,10 @@ def _unipc_tables(alpha: np.ndarray, sigma: np.ndarray, lambdas: np.ndarray,
             B_h = b_h(hh)
             head = alpha[j + 1] if predict_x0 else sigma[j + 1]
             if alpha[j] == 0:
-                row[_column(_PREDICTED, "denoised")] = alpha[j + 1]
-                row[_column(_PREDICTED, "eps")] = sigma[j + 1]
+                row[_PREDICTED.index("denoised")] = alpha[j + 1]
+                row[_PREDICTED.index("eps")] = sigma[j + 1]
             else:
-                row[_column(_PREDICTED, "x")], row[here], row[-1], row[-2] = _shifted(
+                row[_PREDICTED.index("x")], row[here], row[-1], row[-2] = _shifted(
                     np, sigma[j + 1] / sigma[j] if predict_x0 else alpha[j + 1] / alpha[j],
                     -head * np.expm1(hh), alpha[j] if predict_x0 else sigma[j])
             if q > 1:
@@ -238,7 +228,7 @@ class UniPC:
         previous = history[0]
         width = row.shape[0]
         corrected = {"x": x, "last_x": _moved(state.last_x, previous, row, width - 1,
-                                               _column(_CORRECTED, "previous"), width - 2),
+                                               _CORRECTED.index("previous"), width - 2),
                      "previous": previous,
                      "update": _apart(here, previous)}
         x = _weighted(row, [*(corrected[name] for name in _CORRECTED),
@@ -249,7 +239,7 @@ class UniPC:
         row = state.predictor[interval, this_order - 1]
         width = row.shape[0]
         predicted = {"x": _moved(x, here, row, width - 1,
-                                 _column(_PREDICTED, "denoised" if self.predict_x0 else "eps"), width - 2),
+                                 _PREDICTED.index("denoised" if self.predict_x0 else "eps"), width - 2),
                      "denoised": denoised, "eps": eps}
         next_x = _weighted(row, [*(predicted[name] for name in _PREDICTED),
                                 *(_apart(older, here) for older in history[:self.order - 1])])

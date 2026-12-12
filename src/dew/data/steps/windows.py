@@ -98,7 +98,8 @@ class WindowSource(View[TokenFiles]):
 
     def _own(self) -> Mapping[str, Callable[[], Stated]]:
         return {"rows": lambda: len(self.records("indexed")),
-                "valid_targets": lambda: len(self.records("indexed")) * self.length}
+                "valid_targets": lambda: len(self.records("indexed")) * self.length,
+                "zero_target_windows": lambda: 0}
 
     def lengths(self) -> np.ndarray | None:
         return None

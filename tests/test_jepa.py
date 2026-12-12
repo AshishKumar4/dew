@@ -44,16 +44,6 @@ def make_predictor(**kwargs):
                          num_layers=1, num_heads=2, mlp_ratio=2, **kwargs)
 
 
-def make_objective(mask, **kwargs):
-    return JepaObjective(make_encoder(), make_predictor(), mask,
-                         sample=Field("image", (RES, RES, 3)), **kwargs)
-
-
-def step_with(params, key=7, index=0):
-    """What the trainer hands the objective: the EMA copy is the params themselves."""
-    return Step(step=jnp.asarray(index), key=jax.random.PRNGKey(key), ema=params)
-
-
 def images(seed=0, batch=4):
     return jnp.asarray(np.random.RandomState(seed).uniform(0, 255, (batch, RES, RES, 3)))
 
@@ -66,18 +56,6 @@ def videos(seed=0, batch=2):
 SEEDS = {'image token index': 8, 'video token index': 8, 'image predictor': 16, 'video predictor': 8,
          'adapted features': 8, 'JEPA loss init': 256, 'JEPA loss trainer': 256}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada)."""
-
-
-def gathered(module, params, index, axis, dtype=None):
-    """`module`'s full encoding of a batch with its tokens taken in `order` along `axis`
-    (`index(full, order)`, the take's index): a shuffled subset's reference, and computing at `dtype`
-    on its parameters widened, its truth."""
-    apply = jax.jit((module if dtype is None else module.clone(dtype=dtype)).apply)
-
-    def run(x, order):
-        full = apply(params if dtype is None else widened(params), x)
-        return jnp.take_along_axis(full, index(full, order), axis=axis)
-    return run
 
 
 # --- masking ---------------------------------------------------------------

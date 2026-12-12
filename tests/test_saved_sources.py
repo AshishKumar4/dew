@@ -437,20 +437,6 @@ def joint_flags() -> list[str]:
             "--head.feedforward", "32", "--rows.max-len", "768"]
 
 
-@pytest.fixture(scope="module")
-def chat_decision_run(tmp_path_factory):
-    """A chat-format decision run (`joint_flags`) trained a step and saved, its directory and its state:
-    the source each of the run-from-run cells below names, trained once for them, which their mark keeps in
-    one group of a split file (`shared_setup`, row 10777: main's cut, tests/test_cuts.json, parted the three
-    into three groups, each training it again, 139 s for one in train 1139's CI)."""
-    root = tmp_path_factory.mktemp("chat-decision")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-        first = DecisionRunConfig.cli(joint_flags(), default=decision(root, drawn=False))
-        state, _ = trained(first, root, "first", trainer={"checkpoint_final": True})
-    return root / "runs" / "first", state
-
-
 TEAM = {"billing": "payments", "technical": "outages", "sales": "pricing"}
 """The question the chat-format decision runs answer, `Choice("Which team?", TEAM)`."""
 
@@ -511,82 +497,49 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
 
 
 @attending("xla")
-@pytest.mark.shared_setup("chat_decision_run")
-def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(chat_decision_run, tmp_path,
-                                                                      monkeypatch):
-    """A chat-format decision run's release, written by `dew export` and by its task's `save_pretrained`,
-    reloads answering as the run's task serves its written weights, bit for bit, on the host (the run's
-    own task is placed on its training mesh)."""
+@pytest.mark.mesh(devices=8)
+def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(tmp_path, monkeypatch):
+    """Both exports serve the original probabilities. From the same run a continuation loads its head;
+    a run requesting a new head instead loads its backbone and draws that head just as over the base."""
     from dew._cli.main import main
     from dew.decision import Choice, Decide
     from dew.decision.sources import PretrainedDecision
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    source, _ = chat_decision_run
-    team = Choice("Which team?", TEAM)
+    first = DecisionRunConfig.cli(joint_flags(), default=decision(tmp_path, drawn=False))
+    state, _ = trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    source = tmp_path / "runs" / "first"
+    team = {"team": Choice("Which team?", TEAM)}
     task = Decide.from_run(str(source))
     assert main(["export", str(source), str(tmp_path / "exported")]) == 0
     task.save_pretrained(tmp_path / "saved")
     served = Decide.of(PretrainedDecision.of(dataclasses.replace(task, variables=jax.tree.map(
         np.asarray, task.variables))))
-    expected = {text: served(text, {"team": team})["team"].probabilities
+    expected = {text: served(text, team)["team"].probabilities
                 for text in ("charged twice", "is the site down?")}
     for written in ("exported", "saved"):
         reloaded = Decide.from_pretrained(tmp_path / written)
         for text, probabilities in expected.items():
-            np.testing.assert_array_equal(reloaded(text, {"team": team})["team"].probabilities, probabilities)
+            np.testing.assert_array_equal(reloaded(text, team)["team"].probabilities, probabilities)
 
-
-@pytest.mark.shared_setup("chat_decision_run")
-def test_a_decision_run_starts_from_a_saved_chat_format_decision_run(chat_decision_run, tmp_path,
-                                                                    monkeypatch):
-    """A saved chat-format decision run is a source a second decision run names (`--pretrained <run>`):
-    the second run trains on from the first's final weights, head and backbone, its record names the run
-    and step it read, and its task loads and answers (a run from a finished chat-format run, which the
-    export's Laya-only layout refused: "Laya's layout is a marker row over a Hugging Face tokenizer", row
-    4310)."""
-    from dew.decision import Choice, Decide
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    source, state = chat_decision_run
-    run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest", "--rows.max-len",
-                                 "768"],
-                                default=decision(tmp_path, drawn=False))
-    started = run.prepare().objective.init(jax.random.key(0))
-    leaves_alike(started["params"]["head"], state.variables["params"]["head"])
-    second, _ = trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
-    assert int(second.step) == 1
-    recorded = DecisionRunConfig.load(str(tmp_path / "runs" / "second"))
-    assert recorded.pretrained == str(source) and recorded.source.step == SavedRun.pinned(str(source)).step
-    answer = Decide.from_run(str(tmp_path / "runs" / "second"))("charged twice",
-                                                                {"team": Choice("Which team?", TEAM)})["team"]
-    assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
-
-
-@pytest.mark.shared_setup("chat_decision_run")
-def test_a_decision_run_naming_its_own_head_draws_it_fresh_over_a_saved_chat_format_runs_backbone(
-        chat_decision_run, tmp_path, monkeypatch):
-    """A run naming a head of its own over a saved chat-format decision run draws it fresh over the run's
-    backbone, its head, layout and calibration set aside: it starts from the run's backbone and from the
-    head a run drawing the same head over the base draws (row 4310's run-from-run, a fresh head), and
-    trains, its task loading and answering (it was refused: "a decision release reads with its own")."""
-    from dew.decision import Choice, Decide
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    source, state = chat_decision_run
-    joint = joint_flags()
-    fresh = ["--pretrained", str(source), "--source.step", "latest", *joint[2:]]
-    drawn = DecisionRunConfig.cli(fresh, default=decision(tmp_path, drawn=False)).prepare().objective
-    over_base = DecisionRunConfig.cli(joint, default=decision(tmp_path, drawn=False)).prepare().objective
-    started = drawn.init(jax.random.key(0))
-    leaves_alike(started["params"]["backbone"], state.variables["params"]["backbone"])
-    leaves_alike(started["params"]["head"], over_base.init(jax.random.key(0))["params"]["head"])
-    third, _ = trained(DecisionRunConfig.cli(fresh, default=decision(tmp_path, drawn=False)), tmp_path,
-                       "third", trainer={"checkpoint_final": True})
-    assert int(third.step) == 1
-    answer = Decide.from_run(str(tmp_path / "runs" / "third"))("charged twice",
-                                                               {"team": Choice("Which team?", TEAM)})["team"]
-    assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
+    defaults = decision(tmp_path, drawn=False)
+    key = jax.random.key(0)
+    saved = SavedRun.pinned(str(source))
+    for name, flags in (("inherited", ["--rows.max-len", "768"]), ("fresh", joint_flags()[2:])):
+        run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest", *flags],
+                                    default=defaults)
+        trainer = dataclasses.replace(DecisionRunConfig.load(str(source)).trainer, name=name)
+        prepared = dataclasses.replace(run, trainer=trainer).prepare()
+        start = prepared.objective.init(key)["params"]
+        leaves_alike(start["backbone"], state.variables["params"]["backbone"])
+        want = state.variables if name == "inherited" else first.prepare().objective.init(key)
+        leaves_alike(start["head"], want["params"]["head"])
+        assert int(prepared.train(name).step) == 1
+        directory = source.with_name(name)
+        recorded = DecisionRunConfig.load(str(directory))
+        assert recorded.pretrained == str(source) and recorded.source.step == saved.step
+        probabilities = Decide.from_run(str(directory))("charged twice", team)["team"].probabilities
+        assert probabilities.shape == (3,) and np.all(probabilities > 0)
 
 
 @pytest.mark.mesh(devices=8)

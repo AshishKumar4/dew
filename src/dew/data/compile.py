@@ -16,8 +16,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
-import typing
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -63,6 +62,7 @@ from dew.data.analysis import (
     _written,
     draws,
     positioned_leaves,
+    priced,
     reach,
     written,
 )
@@ -111,14 +111,14 @@ from dew.data.materialize import _materialize, _Memory
 from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejections
 from dew.data.ordering import Places, place_of
 from dew.data.phase_corpora import (
-    _alone_mixed,
     _continued,
+    _corpora,
     _delivered,
     _order_keys,
     _OrderKeys,
     _placed,
     _reorders,
-    _shared,
+    _shared_streams,
     _Trained,
 )
 from dew.data.pipeline import (
@@ -376,20 +376,40 @@ def _released(pipelines: Sequence[Pipeline]) -> None:
                 source.held.records = None
 
 
+def _read_together[Result](sources: Iterable[Source], read: Callable[[list[Source]], list[tuple[int, Result]]]
+                           ) -> dict[int, Result]:
+    """Read independent stores in parallel; serialize every view sharing an underlying store."""
+    parents: dict[int, int] = {}
+    def root(key: int) -> int:
+        while key in parents:
+            following = parents[key]
+            parents[key] = parents.get(following, following)
+            key = parents[key]
+        return key
+
+    places = []
+    for source in sources:
+        roots = {root(key) for key in _opened(_store(source))}
+        first = roots.pop()
+        for other in roots:
+            parents[other] = first
+        places.append((first, source))
+    groups: dict[int, list[Source]] = {}
+    for key, source in places:
+        groups.setdefault(root(key), []).append(source)
+    if len(groups) <= 1:
+        return dict(read(next(iter(groups.values()), [])))
+    work = [within(functools.partial(read, group)) for group in groups.values()]
+    with ThreadPoolExecutor(max_workers=min(8, len(work))) as pool:
+        return dict(pair for group in pool.map(lambda task: task(), work) for pair in group)
+
+
 def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, ...]:
     sources = {id(source): source for branch in pipelines for _, source in _leaves(branch)}
     measured: dict[int, dict[str, Measuring]] = {}
     for branch in pipelines:
         for key, measuring in _measured(branch).items():
             measured.setdefault(key, {}).update({each.measure.fact: each for each in measuring})
-    # Sources whose reads open a store in common pinned together, others beside them, no lock across a read.
-    groups: list[tuple[set[int], list[Source]]] = []
-    for source in sources.values():
-        opens = _opened(_store(source))
-        joined = [group for group in groups if group[0] & opens]
-        groups = [*(group for group in groups if all(group is not each for each in joined)),
-                  (opens.union(*(each[0] for each in joined)), [*(s for e in joined for s in e[1]), source])]
-
     def pinned_group(group: Sequence[Source]) -> list[tuple[int, _Facts]]:
         stores: dict[int, tuple[Source, Records]] = {}  # each beside its records: no address reused
 
@@ -410,11 +430,7 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
         held = None if records is None else _PinnedRead(records)
         return _Facts(source, read, source.fingerprint(), metadata, source.describe(), held, label)
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(groups)))) as readers:
-        # Each read in this compilation, which fingerprints each source once (`compiling`).
-        tasks = [within(functools.partial(pinned_group, group)) for _, group in groups]
-        pinned = dict(pair for done in readers.map(lambda task: task(), tasks) for pair in done)
-
+    pinned = _read_together(sources.values(), pinned_group)
     return tuple(with_stores(branch, lambda source: pinned[id(source)]) for branch in pipelines)
 
 
@@ -440,20 +456,10 @@ def _tokenizer_contract(pipelines: Sequence[Pipeline]) -> None:
     another)."""
     corpora = [(f"corpus {_name(leaf)}", source)
                for pipeline in pipelines for leaf, source in _leaves(pipeline)]
-    # Each source read once, those over one store one after another in one thread: a store's facts are
-    # cached unlocked, which two threads reading one store at once, through views or not, would race on
-    # (row 11638).
-    sources = {id(source): source for _, source in corpora}
-    stores: dict[int, list[Source]] = {}
-    for source in sources.values():
-        *_, store = beneath(source, typing.get_args(Rows.__value__))
-        stores.setdefault(id(store), []).append(source)
+    def read(group: list[Source]) -> list[tuple[int, Mapping[str, object]]]:
+        return [(id(source), asked(source, TOKENIZER_CONTRACT)) for source in group]
 
-    def read(over: list[Source]) -> list[tuple[int, Mapping[str, object]]]:
-        return [(id(source), asked(source, TOKENIZER_CONTRACT)) for source in over]
-
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(stores)))) as readers:
-        facts = dict(pair for pairs in readers.map(read, stores.values()) for pair in pairs)
+    facts = _read_together({id(source): source for _, source in corpora}.values(), read)
     tokenizer_contract((name, facts[id(source)]) for name, source in corpora)
 
 
@@ -626,7 +632,8 @@ def _prepared(
     if metadata is not None:
         # A run's static widths, measured over every branch it reads, bind this one's run-scoped steps
         # (`run_widths`): a validation split takes training's shapes, not its own.
-        branches = tuple(_configured(branch, {**metadata, **(widths or {})}, read) for branch in branches)
+        bound = {**metadata, **(widths or {})}
+        branches = tuple(_configured(branch, bound, read) for branch in branches)
     if objective is not None:
         branches = tuple(_windowed(branch, objective) for branch in branches)
     if any(isinstance(stage, TokenBudget) for branch in branches for stage in branch.stages):
@@ -774,6 +781,7 @@ def _build(branch: Pipeline, read: Read, loading: Loading, *, batch: int, traini
         # cached steps (a process pool there is refused as the read is analyzed) reads with that many.
         threads = max(loading.threads, pooled.size)
         loading = dataclasses.replace(loading, threads=threads, read_buffer=max(loading.read_buffer, threads))
+    lowered = priced(branch, lowered, training=training)
     return _Build(read, loading, seed, batch, lowered, training=training, elastic=branch._elastic,
                   named=_own_key(branch))
 
@@ -917,6 +925,10 @@ class _Staged:
     holds (`_staged`); None for one not bounded or counted so."""
     mirrored: Mirrored = dataclasses.field(kw_only=True)
     """The mirror counters its run counts from (`_TrainingMeasured.mirrored`)."""
+
+    @functools.cached_property
+    def records(self) -> int | None:
+        return epoch_records(self.train, self.build)
 
 
 def _staged(
@@ -1127,7 +1139,8 @@ def _validation_build(build: _Build, validation: Pipeline, read: Read) -> _Build
     not as training resolved it, sized for its own pass (`_Build.tuned` over `pass_batches`): a reader opens
     each pass afresh and starts its workers again, so a pass whose Python pays for no start reads in the
     process, where training's count started up to a worker a batch of every pass."""
-    held = dataclasses.replace(build, lowering=_analyzed(validation, read, validation=True), training=False,
+    lowered = priced(validation, _analyzed(validation, read, validation=True), training=False)
+    held = dataclasses.replace(build, lowering=lowered, training=False,
                                batch=_output_batch(validation), named=_own_key(validation))
     passed = held.pass_batches(validation) if held.loading.workers == "auto" else None
     return held.tuned(validation, batches=passed)
@@ -1146,7 +1159,7 @@ def _run_batches(staged: _Staged, *, steps: int | None, examples: int | None, ep
     if examples is not None:
         return -(-examples // batch)
     if epochs is not None:
-        records = staged.passes if staged.passes is not None else epoch_records(staged.train, staged.build)
+        records = staged.passes if staged.passes is not None else staged.records
         return None if records is None else epochs * -(-records // batch)
     if tokens is not None:
         row = _row_tokens(staged.train)
@@ -1221,7 +1234,7 @@ def _compiled(
     held_reader = None if validation is None else _Held(
         validation, _validation_build(staged.build, validation, read),
         _held_coordinated(validation, packed) + _held_steps(validation) + host)
-    records = epoch_records(train, build)
+    records = staged.records
     if records == 0:
         raise ValueError(f"corpus {_name(train)} has no accepted rows")
     ordered = order_records(train, build)
@@ -1597,8 +1610,7 @@ def _compile_phases(
     # Phases whose first reads per share (its order cut where each share reads it: a stream batched by its
     # tokens after steps that drop rows) read each its own stream (`StepPhases`), on either clock.
     per_share = not first.build.global_order
-    source = _alone_mixed(source) if per_share else source
-    shared = _shared(source) if per_share else tuple({} for _ in source.pipelines)
+    source, shared = _shared_streams(source) if per_share else (source, ())
     staged = (_own_streams(source, first, shared, staged_at) if per_share
               else _in_one_order(source, first, staged_at, ordered))
     # Every phase declares the most documents a window of any phase holds, so the run steps one program.
@@ -1608,16 +1620,14 @@ def _compile_phases(
                                   chooser=chooser, steps=steps, budget=budget, tokens=tokens)
     built = [(loader_of(index, phase), end) for index, (phase, end) in enumerate(staged)]
 
-    # The first phase's reads counted from the start, each later one's as the run reaches it.
     reading = _Reads()
-    counted = reading.counted
-    counted(built[0][0])
+    reading.counted(built[0][0])
 
     @functools.cache
     def opened(index: int, ends: tuple[int, ...]) -> Loader:
         """Phase `index` as it reads where the phases before it ended at `ends`, in records (`resolved`)."""
         phase = resolved(index, ends)
-        return counted(built[index][0] if phase is staged[index][0] else loader_of(index, phase))
+        return reading.counted(built[index][0] if phase is staged[index][0] else loader_of(index, phase))
 
     @functools.cache
     def resolved(index: int, ends: tuple[int, ...]) -> _Staged:
@@ -1627,8 +1637,9 @@ def _compile_phases(
         if not index or (not tokens and ends == tuple(end for _, end in staged[:index] if end is not None)):
             return staged[index][0]
         consumed = trained_before(index, ends)
-        if tokens and all(consumed.get(ordered(chain), _Trained()) == _Trained()
-                          for _, chain in _placed(source.pipelines[index])):
+        empty = _Trained()
+        if tokens and all(consumed.get(ordered(chain), empty) == empty
+                          for chain in _corpora(source.pipelines[index])):
             return staged[index][0]
         return staged_at(index, consumed)
 
@@ -1643,19 +1654,19 @@ def _compile_phases(
     batches = tuple(phase.build.batch for phase, _ in staged)
     stages = () if tokens or per_share else phase_stages(
         batches, (0, *(end for _, end in staged[:-1] if end is not None)))
-    # A read of phases each on its own stream states its own (`StepPhases.stages`).
-    changed = _changed(batches, [loaded for loaded, _ in built])
+    loaders = tuple(loaded for loaded, _ in built)
+    changed = _changed(batches, loaders)
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         # Refused before its first batch where a phase begins inside an update (`PhaseStaging.aligned`).
         staging = None if tokens else PhaseStaging.of(
             batches, source.ends, changed, window=partition.window, one_order=not per_share)
         if per_share:
-            readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
-            stated = [functools.partial(_read_stated, loaded, partition) for loaded, _ in built]
+            readers = [functools.partial(loaded.train, partition) for loaded in loaders]
+            stated = [functools.partial(_read_stated, loaded, partition) for loaded in loaders]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
                               stated=stated,
-                              opened=lambda index: counted(built[index][0]) and None, shared=shared,
+                              opened=lambda index: reading.counted(loaders[index]) and None, shared=shared,
                               tokens=source.ends if tokens else None, staging=staging)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:
@@ -1666,7 +1677,7 @@ def _compile_phases(
                             tokens=source.ends if tokens else None, steps=None if tokens else source.ends,
                             order_records=lambda ends: opened(len(built) - 1, ends).order_records)
 
-    return _phases_loader([loaded for loaded, _ in built], training, reading, batches, stages,
+    return _phases_loader(loaders, training, reading, batches, stages,
                           token_ends=source.ends if tokens else None)
 
 

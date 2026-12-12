@@ -37,7 +37,6 @@ from dew.data.dataset import Closeable, Ranges, Records
 from dew.data.declared import Declared, HeldFile, mirrored
 from dew.data.once import locked_cached_property
 from dew.data.pipeline import Dataset
-from dew.data.steps.generic import Fields
 from dew.data.storage import (
     EXPORT_MANIFEST,
     Readable,
@@ -63,6 +62,7 @@ from .base import (
     url_label,
 )
 from .index import ArrayIndex
+from .iterator import _Stream
 
 if TYPE_CHECKING:
     from gcsfs import GCSFileSystem
@@ -868,7 +868,7 @@ class Files(Dataset):
         hold them (`_Columns`), then projected to exactly those fields (`Fields`)."""
         if self.columns is None or self.kind in ("parquet", "arrow"):
             return rows
-        return _Projected(rows, _Columns(self.columns, self.describe()), Fields(self.columns))
+        return _Projected(rows, _Columns(self.columns, self.describe()))
     @cached_property
     def _arrow_files(self) -> tuple[pafs.FileSystem, tuple[str, ...], Mapping[str, str], str | None]:
         """Where Arrow reads the files (`Store.readable`), one filesystem for all of them; each
@@ -1152,12 +1152,11 @@ class Files(Dataset):
     def _read_shard(self, shard: Shard, options: grain.ReadOptions | None = None) -> grain.IterDataset:
         if self.kind == "parquet" and shard.stop is None:
             # A file (`_by_file`), where a row group is a piece of the files (`_pieces`).
-            return _ParquetFile(self, shard.start)
+            return _Stream(_ParquetRows, self, shard.start)
         if self.kind in ("parquet", "arrow"):
             return grain.MapDataset.source(_ArrowFragment(self, shard.start)).to_iter_dataset(options)
         rows = self._shard_rows(shard, options)
-        return rows if self.columns is None else rows.map(_Columns(self.columns, self.describe())).map(
-            Fields(self.columns))
+        return rows if self.columns is None else rows.map(_Columns(self.columns, self.describe()))
 
     def _by_index(self, shard: Shard) -> ShardRows | None:
         """`shard`'s records by index as its stream gives them (`ShardRows`), where that stream reads the
@@ -1174,8 +1173,7 @@ class Files(Dataset):
         rows = _ShardLines(self.kind, path, shard)
         if self.columns is None:
             return rows
-        checked, selected = _Columns(self.columns, self.describe()), Fields(self.columns)
-        return MappedRows(rows, lambda row: selected.map(checked(row)))
+        return MappedRows(rows, _Columns(self.columns, self.describe()))
 
     def _shard_rows(self, shard: Shard, options: grain.ReadOptions | None) -> grain.IterDataset:
         if self.kind == "array_record":
@@ -1195,7 +1193,7 @@ class Files(Dataset):
             return TarRows(shard.uri, self.storage_options, self._declared_objects.get(shard.uri))
         if self.kind == "files":
             return grain.MapDataset.source(_Paths((shard.uri,))).to_iter_dataset(options)
-        return _Lines(self, shard)
+        return _Stream(_json_records if self.kind == "json" else _LineIterator, self, shard)
 
     def locality(self) -> tuple[tuple[int, ...], bool]:
         remote = False
@@ -1332,26 +1330,25 @@ class _Columns:
 
     def __call__(self, row: Batch | bytes) -> Batch:
         if not isinstance(row, Mapping):
-            raise ValueError(
-                f"{self.described} reads {type(row).__name__} rows, which have no columns to select")
-        missing = [name for name in self.columns if name not in row]
-        if missing:
-            raise ValueError(f"{self.described} has a row without the columns {missing}")
-        return row
+            raise ValueError(f"{self.described} reads {type(row).__name__} rows, which have no columns")
+        try:
+            return {key: row[key] for key in self.columns}
+        except KeyError as error:
+            missing = [key for key in self.columns if key not in row]
+            raise ValueError(f"{self.described} has a row without the columns {missing}") from error
 
 
 @dataclass(frozen=True)
 class _Projected:
     rows: Records
-    checked: _Columns
-    selected: Fields
+    select: _Columns
 
     def __len__(self) -> int:
         return len(self.rows)
 
-    def __getitem__(self, index: int) -> Batch | bytes | None:
+    def __getitem__(self, index: int) -> Batch | None:
         row = self.rows[index]
-        return None if row is None else self.selected.map(self.checked(row))
+        return None if row is None else self.select(row)
 
     def close(self) -> None:
         if isinstance(self.rows, Closeable):
@@ -1384,18 +1381,6 @@ def _group_rows(fragment: ds.FileFragment) -> np.ndarray:
     with fragment.filesystem.open_input_file(fragment.path) as opened:
         footer = pq.read_metadata(opened)
     return np.asarray([footer.row_group(group).num_rows for group in range(footer.num_row_groups)], np.int64)
-
-
-class _ParquetFile(grain.IterDataset):
-    """File `number` of a Parquet store, its shard (`Files._by_file`), read row group by row group
-    (`_ParquetRows`)."""
-
-    def __init__(self, source: Files, number: int):
-        super().__init__()
-        self.source, self.number = source, number
-
-    def __iter__(self) -> grain.DatasetIterator:
-        return _ParquetRows(self.source, self.number)
 
 
 class _ParquetRows(grain.DatasetIterator):
@@ -1745,18 +1730,6 @@ class _ShardLines:
 
     def close(self) -> None:
         self.starts = self.ends = np.empty(0, np.uint64)
-
-
-class _Lines(grain.IterDataset):
-    def __init__(self, source: Files, shard: Shard):
-        super().__init__()
-        self.source = source
-        self.shard = shard
-
-    def __iter__(self) -> grain.DatasetIterator:
-        if self.source.kind == "json":
-            return _json_records(self.source, self.shard)
-        return _LineIterator(self.source, self.shard)
 
 
 class _LineIterator(grain.DatasetIterator):

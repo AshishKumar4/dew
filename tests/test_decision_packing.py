@@ -1,6 +1,5 @@
 """Decision rows packed into windows: each row decides as it does alone, and a run is one program."""
 
-import collections
 import contextlib
 import copy
 import functools
@@ -123,11 +122,8 @@ def objective_for(arm: str) -> DecisionObjective:
 def windows(objective, rows: int, examples=EXAMPLES) -> dict:
     """A batch of `rows` packed windows of `examples`, as the run reads it."""
     data = decision_rows(examples, rows, examples, objective=objective.data())
-    reader = data.val(DataPartition())
-    try:
+    with contextlib.closing(data.val(DataPartition())) as reader:
         batch = next(reader)
-    finally:
-        reader.close()
     return jax.tree.map(np.asarray, {name: value for name, value in batch.items() if name != VALID_ROWS})
 
 
@@ -567,32 +563,9 @@ def assert_rows_decided_alone(objective, wide_modules, seeds: int, arm: str, cou
                     f"packed window: {arm}", seeds=seeds, truth_fn=truth, terms=terms)
 
 
-class Counting(ByteTokenizer):
-    """The byte vocabulary, counting the texts it tokenizes. It does not hash,
-    as a tokenizer that compares by value need not."""
-
-    __hash__ = None
-
-    def __init__(self):
-        super().__init__()
-        self.texts: collections.Counter[str] = collections.Counter()
-
-    def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
-        self.texts[text] += 1
-        return super().encode(text, add_special_tokens=add_special_tokens)
-
-
 PACKED_SEEDS = 256
 """Check 1's declared seeds for the packed charges against each example's alone, a draw a model's
 variables, sized paired by `seeds_for` on armada."""
-
-
-def _columns(batches) -> dict[str, list]:
-    columns: dict[str, list] = {}
-    for batch in batches:
-        for name, value in batch.items():
-            columns.setdefault(name, []).append(value)
-    return columns
 
 
 def test_a_packed_decision_run_main_saved_resumes_exactly():
@@ -608,18 +581,12 @@ def test_a_packed_decision_run_main_saved_resumes_exactly():
     data = decision_rows(EXAMPLES * 4, None, objective=objective.data(), tokens=2 * objective.layout.max_len)
     saved = (Path(__file__).with_name("fixtures") / "positions" / "main-ecb9577e7"
              / "decision_packed.position").read_bytes()
-    reader = data.train(DataPartition())
-    try:
+    with contextlib.closing(data.train(DataPartition())) as reader:
         next(reader)
         expected = next(reader)
-    finally:
-        reader.close()
-    resumed = dataclasses.replace(data, resume="exact").train(DataPartition())
-    try:
+    with contextlib.closing(dataclasses.replace(data, resume="exact").train(DataPartition())) as resumed:
         resumed.set_state(saved)
         got = next(resumed)
-    finally:
-        resumed.close()
     assert set(got) == set(expected)
     for name in expected:
         np.testing.assert_array_equal(np.asarray(got[name]), np.asarray(expected[name]))

@@ -1,7 +1,7 @@
 """Corpora phases share (`dew.data.pipeline.Phases`): what a phase reads (`_corpora`) and where among its
 mixes (`_placed`), a corpus by its content however a chain names it (`_corpus_key`), and the members each
-phase on its own stream continues another's by (`_shared`), a corpus a phase reads alone read as the one
-member of a mix (`_alone_mixed`); of phases read in one global order, each corpus by its name
+phase on its own stream continues another's by (`_shared_streams`); of phases read in one global order,
+each corpus by its name
 (`_order_keys`), what those before one trained of it (`_Trained`, `_delivered`) and the phase reading it
 on past it (`_continued`)."""
 
@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dew._records import JSON, json_value
 from dew.data.analysis import _drops, _member_keys, _members, _name, _until, same_stage
 from dew.data.lowering import _member_key
-from dew.data.mixing import Proportions, stated_weights
+from dew.data.mixing import Proportions, target_draws
 from dew.data.ordering import Places, place_of
 from dew.data.pipeline import (
     BatchStage,
@@ -35,86 +35,67 @@ from dew.data.pipeline import (
 )
 from dew.data.plan import fingerprint, identified, structured
 
+type _Corpus = tuple[str, tuple[int, ...]]
 
-def _corpus_key(chain: Pipeline, *, local: bool = False) -> str:
-    """A corpus (`_corpora`) as phases share it, whatever a chain names it: its store's content
-    (`Source.fingerprint`); a concatenation's, its members' in order, each what it reads and the steps it
-    reads it through (`dew.data.plan.structured`). With `local`, a store whose content only its name states
-    (a Grain dataset, a torch dataset, an iterator), given none, is besides the one object it is in this
-    process (its `id`), which `_corpus_keys` reads its run's corpora apart by and no saved key states: its
-    description names an unnamed store by its type alone, alike for two torch datasets of one class (train
-    1490's P-F7)."""
+
+def _corpus_key(chain: Pipeline) -> _Corpus:
+    """The persistent content hash, and the local identities of any unnamed leaves in source order.
+    Only the content and first-use ordinal enter a saved cursor; a handle never does."""
+    unnamed = []
     def read_of(pipeline: Pipeline) -> JSON:
         source = pipeline.source
         if not isinstance(source, Combined):
             stated = json.loads(json.dumps(source.fingerprint(), sort_keys=True, default=str))
-            if local and not identified(stated):
-                stated = {"unnamed": id(source), **stated}
+            if not identified(stated):
+                unnamed.append(id(source))
             return stated
         weights = {"weights": list(source.weights)} if isinstance(source, Mixture) else {}
         members = [[read_of(child), [structured(stage) for stage in child.stages]]
                    for child in source.pipelines]
         return json_value({type(source).__name__: members, **weights}, "a corpus's key")
 
-    return fingerprint(read_of(chain))
+    return fingerprint(read_of(chain)), tuple(unnamed)
 
 
-def _corpus_keys(phases: Phases) -> Callable[[Pipeline], str]:
-    """The key each corpus `phases` read is shared and saved by: its content's (`_corpus_key`), the key a
-    run's saved cursor names, for the first corpus in phase order that states that content, an unnamed
-    store reused across phases among them; for each later corpus of one content (another unnamed store
-    alike in every stated field), the content's with its place among them, so they share no corpus (row
-    14119) and no saved cursor's key moves, a phase appended after them included, so no phase of a reused
-    unnamed store reads again from its start. A corpus's own place in the process
-    (`_corpus_key`'s `local`) tells a repeat of it from another; no key states it."""
-    chains = [chain for pipeline in phases.pipelines for chain in (pipeline, *_corpora(pipeline))]
-    seen: dict[str, list[str]] = {}
-    for chain in chains:
-        held = seen.setdefault(_corpus_key(chain), [])
-        if (local := _corpus_key(chain, local=True)) not in held:
-            held.append(local)
-
-    def key(chain: Pipeline) -> str:
-        content = _corpus_key(chain)
-        place = seen[content].index(_corpus_key(chain, local=True))
-        return content if place == 0 else fingerprint({"content": content, "place": place})
-
-    return key
+def _corpus_reads(phases: Phases) -> dict[str, list[tuple[int, Pipeline]]]:
+    """A cursor key and its occurrences in phase order. Distinct unnamed stores with identical content
+    get disjoint ordinals; appending a phase never changes an earlier occurrence's key."""
+    names: dict[str, dict[tuple[int, ...], str]] = {}
+    assigned: dict[int, str] = {}
+    reads: dict[str, list[tuple[int, Pipeline]]] = {}
+    for index, pipeline in enumerate(phases.pipelines):
+        for chain in _corpora(pipeline):
+            store = id(chain.source)
+            if store not in assigned:
+                content, local = _corpus_key(chain)
+                aliases = names.setdefault(content, {})
+                if local not in aliases:
+                    aliases[local] = (fingerprint({"content": content, "place": len(aliases)})
+                                      if aliases else content)
+                assigned[store] = aliases[local]
+            reads.setdefault(assigned[store], []).append((index, chain))
+    return reads
 
 
 def _order_keys(phases: Phases, records: Callable[[Pipeline], int | None]) -> _OrderKeys:
-    """The key one global order's continuation tallies each corpus `phases` read by
-    (`dew.data.compile._consumed_by`, `_continued`): the name its phase reads it under (`_name`), as a
-    mix's member's draws and shuffles are keyed by it, so a store read under two names is two corpora, and
-    one read under one name in two phases one, continued past what the first trained; a later store of a
-    name that reads another content, or an unnamed store alike in every stated field (two torch datasets of
-    one class, whose descriptions are their class's), or one read in another
-    view of its places (`_view`, `_same_view`: the trained side of a token holdout beside the held, row
-    14641), the name with its place among them, an ordinal of the order the phases read them in, which a
-    saved key states with no object of the process. Taken once, where a later phase first asks (its first
-    phase prepared, so a store it provisioned in place states its index for every copy, as a resume's does:
-    taken before, a copy's facts were held without it and its plan moved on resuming; the review of train
-    1504's F5), and kept by each chain the phases wrote, which every reader of the order asks by (a store a
-    later phase provisions in place keeps its chain's key); with where each chain places its corpus among
-    its whole's places (`_OrderKeys.coordinates`), `records` counting a chain's records a pass."""
+    """Key a corpus by its name, splitting distinct content and views in first-use order. Take the
+    keys lazily, after the first phase may have provisioned its store, and keep them when later phases
+    provision theirs. Coordinates translate bounded places back to that corpus's whole order."""
     @functools.cache
     def keys() -> dict[int, str]:
-        # By name, each content and view in the order the phases first read them, a view told from another
-        # by its steps' equivalence (`_same_view`), never by a description of them; each written chain's key
-        # kept by the chain itself, which the phases hold for the read (no key states it).
-        stores: dict[str, list[tuple[str, tuple[Stage, ...]]]] = {}
+        stores: dict[str, list[tuple[_Corpus, tuple[Stage, ...]]]] = {}
         assigned: dict[int, str] = {}
         for pipeline in phases.pipelines:
             for chain in _corpora(pipeline):
-                name, view, content = _name(chain), _view(chain), _corpus_key(chain, local=True)
+                if id(chain) in assigned:
+                    continue
+                name, view, content = _name(chain), _view(chain), _corpus_key(chain)
                 contents = stores.setdefault(name, [])
                 place = next((at for at, (stated, seen) in enumerate(contents)
-                              if stated == content and _same_view(seen, view)), None)
-                if place is None:
-                    place = len(contents)
+                              if stated == content and _same_view(seen, view)), len(contents))
+                if place == len(contents):
                     contents.append((content, view))
-                assigned.setdefault(id(chain), name if place == 0 else fingerprint({"name": name,
-                                                                                    "place": place}))
+                assigned[id(chain)] = fingerprint({"name": name, "place": place}) if place else name
         return assigned
 
     def key(chain: Pipeline) -> str:
@@ -186,8 +167,8 @@ class _Coordinates:
         kept = None
         for bound in self.bounds:
             if bound < 0:
-                # All but `-bound` of what reaches it: of the whole's records, or of fewer a bound kept.
-                kept = max(min(self._whole(), self._whole() if kept is None else kept) + bound, 0)
+                whole = self._whole()
+                kept = max((whole if kept is None else min(whole, kept)) + bound, 0)
             else:
                 kept = bound if kept is None else min(kept, bound)
         return kept
@@ -246,9 +227,10 @@ def _view(chain: Pipeline) -> tuple[Stage, ...]:
     count records, not tokens: a token holdout's either part is a view of its own, its records spans of the
     store's documents (`dew.data.lowering._token_spans`: the one it cuts in two in each part, a document of
     no tokens in neither), so the whole read after one part reads from its own start."""
-    placed = chain.stages[:_placing(chain)]
-    moved = [at for at, stage in enumerate(placed) if _moves(stage)]
-    return tuple(placed[:moved[-1] + 1]) if moved else ()
+    for at in range(_placing(chain) - 1, -1, -1):
+        if _moves(chain.stages[at]):
+            return chain.stages[:at + 1]
+    return ()
 
 
 def _same_view(left: tuple[Stage, ...], right: tuple[Stage, ...]) -> bool:
@@ -281,79 +263,67 @@ def _placing(chain: Pipeline) -> int:
     return _until(chain.stages, (BatchStage, TokenBudget)) if repeat is None else repeat
 
 
-def _alone_mixed(phases: Phases) -> Phases:
-    """`phases`, read each on its own stream (`StepPhases`), with each phase that reads a corpus another
-    phase reads too, and reads it alone (the phase's chain a store's), reading it as the one member of a
-    mix of its own: its steps before its batch the member's, the batch and the steps after it the mix's.
-    A phase on its own stream continues a corpus it shares by its member's draws (`_shared`), so a corpus
-    read alone continues as `mix([(corpus, 1.0)])` written in each phase does, where it was refused. A
-    phase that reads it otherwise (in a mix of its own, a concatenation) stays as written. Every phase of a
-    read on its own streams is staged from the phases so read (`dew.data.compile._compile_phases`)."""
-    key = _corpus_keys(phases)
-    keys = [{key(chain) for chain in _corpora(pipeline)} for pipeline in phases.pipelines]
-    shared = {key for index, held in enumerate(keys) for key in held
-              if any(key in others for at, others in enumerate(keys) if at != index)}
+def _shared_streams(phases: Phases) -> tuple[Phases, tuple[dict[str, str], ...]]:
+    """Bind recurring corpora to their member keys before building the per-phase streams.
 
-    def mixed(pipeline: Pipeline) -> Pipeline:
-        if isinstance(pipeline.source, Combined) or key(pipeline) not in shared:
-            return pipeline
-        cut = _until(pipeline.stages, (BatchStage, TokenBudget))
-        # The member the corpus and its steps, named as the phase names it; its read and loading the phase's.
-        member = Pipeline(pipeline.source, pipeline.stages[:cut], pipeline.name)
-        return dataclasses.replace(pipeline, source=Mixture((member,), (1.0,)), stages=pipeline.stages[cut:])
+    A phase reading a shared store alone reads it as a singleton mix. Its batch and later steps remain
+    outside the mix. Every occurrence must draw the same rows under the same key for a cursor to pass
+    from one phase to the next.
+    """
+    chains = list(phases.pipelines)
+    by_phase: list[dict[str, str]] = [{} for _ in chains]
+    @functools.cache
+    def direct(i: int) -> dict[int, str]:
+        # Built once per mix, not once per member. A repeated object is reached by its first key,
+        # as in the original cursor format.
+        source = chains[i].source
+        if not isinstance(source, Mixture):
+            return {}
+        names = _member_keys(_members(source.pipelines))
+        keys: dict[int, str] = {}
+        for part, name in zip(source.pipelines, names, strict=True):
+            keys.setdefault(id(part), name)
+        return keys
 
-    return dataclasses.replace(phases, pipelines=tuple(mixed(pipeline) for pipeline in phases.pipelines))
-
-
-
-def _shared(phases: Phases) -> tuple[dict[str, str], ...]:
-    """Each phase's mix members a phase on its own stream (`StepPhases`) reads on from another phase, by
-    member key, and the corpus each is (`_corpus_key`; a concatenation is one, its join): the next phase
-    that reads a corpus continues it from the draws the run trained of it (`dew.data.mixing.Stamping`).
-    Refuses a shared corpus a phase reads other than as a member of its own mix, whose position no key
-    names, and one two phases read through other steps before their mixes, where the earlier's draws are
-    no draws of the later's."""
-    key = _corpus_keys(phases)
-    reads: dict[str, list[tuple[int, Pipeline]]] = {}
-    for index, pipeline in enumerate(phases.pipelines):
-        for chain in _corpora(pipeline):
-            reads.setdefault(key(chain), []).append((index, chain))
-    shared = {corpus: read for corpus, read in reads.items() if len({index for index, _ in read}) > 1}
-    members: list[dict[str, str]] = [{} for _ in phases.pipelines]
-    keyed: dict[str, str] = {}
-    for corpus, read in shared.items():
-        (first, chain), *_ = read
-        for index, held in read:
-            mix = phases.pipelines[index].source
-            if not isinstance(mix, Mixture) or not any(held is child for child in mix.pipelines):
-                # The phase that reads it otherwise may be the first that reads it: name another beside it.
-                other = next(at for at, _ in read if at != index)
-                raise ValueError(f"phases {min(index, other)} and {max(index, other)} both read "
-                                 f"{_name(held)}, and phase {index} reads it other than as a member of its "
-                                 "own mix, where a phase continues a corpus it shares by the member's key: "
-                                 f"read it as one (`mix([({_name(held)}, 1.0)])` where the phase reads it "
-                                 "alone)")
-            if len(held.stages) != len(chain.stages) or not all(
-                    same_stage(made, kept) for made, kept in zip(held.stages, chain.stages, strict=True)):
-                raise ValueError(f"phases {first} and {index} read {_name(held)} through other steps "
-                                 "before their mixes, so where the one left it is no place in the other's "
-                                 "read: give it the same steps in each, and the steps that differ after the "
-                                 "mix")
-            place = next(at for at, child in enumerate(mix.pipelines) if child is held)
-            member = _member_keys(_members(mix.pipelines))[place]
-            # A member's draws and its steps' randomness are keyed by its key in its mix (`_member_key`).
-            if keyed.setdefault(corpus, member) != member:
-                raise ValueError(f"phases {first} and {index} read {_name(held)} under other keys in their "
-                                 f"mixes ({keyed[corpus]}, {member}), which key its shuffles and draws: name "
-                                 "it (`.named(...)`) alike in each, or keep its place among the unnamed")
-            members[index][member] = corpus
-    return tuple(members)
+    for corpus, occurrences in _corpus_reads(phases).items():
+        first = occurrences[0][0]
+        if occurrences[-1][0] == first:
+            continue
+        previous = None
+        for i, chain in occurrences:
+            if chain is chains[i] and not isinstance(chain.source, Combined):
+                at = _until(chain.stages, (BatchStage, TokenBudget))
+                member = Pipeline(chain.source, chain.stages[:at], chain.name)
+                chains[i] = dataclasses.replace(chain, source=Mixture((member,), (1.0,)),
+                                                stages=chain.stages[at:])
+                chain = member
+            name = direct(i).get(id(chain))
+            if name is None:
+                other = next(index for index, _ in occurrences if index != i)
+                raise ValueError(f"phases {min(i, other)} and {max(i, other)} share {_name(chain)}, "
+                                 f"but phase {i} does not read it as a direct mix member")
+            if previous is not None:
+                stages, key_name = previous
+                if not _same_view(stages, chain.stages):
+                    raise ValueError(f"phases {first} and {i} read {_name(chain)} through different steps; "
+                                     "place the different steps after their mix")
+                if name != key_name:
+                    raise ValueError(f"phases {first} and {i} read {_name(chain)} by different member keys "
+                                     f"({key_name}, {name}); name it alike in both phases")
+            else:
+                previous = chain.stages, name
+            by_phase[i][name] = corpus
+    return dataclasses.replace(phases, pipelines=tuple(chains)), tuple(by_phase)
 
 
 def _corpora(pipeline: Pipeline) -> Iterator[Pipeline]:
     """Each corpus a phase's order places records of (`_Trained`): a chain under `pipeline`'s mixtures that
     reads a store, or a concatenation, whose join is one corpus (`_continued` reads the join on)."""
-    return (chain for _, chain in _placed(pipeline))
+    if isinstance(pipeline.source, Mixture | Phases):
+        for child in pipeline.source.pipelines:
+            yield from _corpora(child)
+    else:
+        yield pipeline
 
 
 def _placed(pipeline: Pipeline, place: tuple[int, ...] = ()) -> Iterator[tuple[tuple[int, ...], Pipeline]]:
@@ -413,7 +383,10 @@ def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained], key: _Order
         return pipeline
     if isinstance(pipeline.source, Mixture):
         return with_children(pipeline, functools.partial(_continued, consumed=consumed, key=key))
-    trained = key.coordinates(pipeline).chain(consumed.get(key(pipeline), _Trained()))
+    held = consumed.get(key(pipeline))
+    if held is None:
+        return pipeline
+    trained = key.coordinates(pipeline).chain(held)
     offset = trained.low
     if not offset and not trained.past:
         return pipeline
@@ -439,7 +412,7 @@ def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping
         case Phases(), _:
             raise ValueError("nested phases have no single corpus share")
         case Mixture() as mix, Mixture() as written:
-            weights = mix.weights if mix.tokens is None else stated_weights(mix)
+            weights = mix.weights if mix.tokens is None else target_draws(mix)[1]
             counts = Proportions.of(weights, mix.seed).counts(count)
             for child, member, taken in zip(mix.pipelines, written.pipelines, counts, strict=True):
                 _delivered(child, member, taken, before, consumed, key)

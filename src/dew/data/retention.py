@@ -58,10 +58,6 @@ class LocalRetention:
     def pin(directory: Path) -> Unlocking:
         return read_pin(_pin_path(directory))
 
-    @staticmethod
-    def _exclusive(directory: Path) -> contextlib.AbstractContextManager[bool]:
-        return evictable(_pin_path(directory))
-
     def _keys(self) -> list[Path]:
         return [
             path
@@ -87,34 +83,18 @@ class LocalRetention:
             return self._size()
 
     @staticmethod
-    def _reclaim(key: Path) -> None:
-        referenced = set()
-        for manifest in (key / "generations").glob("*/manifest.json"):
-            referenced.update(json.loads(manifest.read_bytes())["shards"])
+    def _reclaim(key: Path, *, sealed: bool) -> None:
+        """Unlink unpinned writers: abandoned (unsealed) or sealed but no longer referenced."""
+        referenced = ({part.split("/")[1] for manifest in (key / "generations").glob("*/manifest.json")
+                       for part in json.loads(manifest.read_bytes())["shards"] if part.startswith("shards/")}
+                      if sealed else set())
         for writer in (key / "shards").glob("*"):
-            if not writer.is_dir() or not re.fullmatch(r"[a-f0-9]{32}", writer.name):
-                continue
-            if any(f"shards/{writer.name}/" in path for path in referenced):
-                continue
-            with LocalRetention._exclusive(writer) as available:
-                if not available:
-                    continue
-                segments = key / "segments" / writer.name
-                if (segments / "seal.json").is_file():
-                    shutil.rmtree(writer)
-                    shutil.rmtree(segments)
-
-    @staticmethod
-    def _abandoned(key: Path) -> None:
-        """Remove `key`'s writers that stopped before they sealed and no process holds: a run that
-        ends mid-fill closes its writer unsealed, and no generation reads an unsealed writer's
-        shards (`generation._sealed`), so they hold bytes alone."""
-        for writer in (key / "shards").glob("*"):
-            if not writer.is_dir() or not re.fullmatch(r"[a-f0-9]{32}", writer.name):
+            if (writer.name in referenced or not re.fullmatch(r"[a-f0-9]{32}", writer.name)
+                    or not writer.is_dir()):
                 continue
             segments = key / "segments" / writer.name
-            with LocalRetention._exclusive(writer) as available:
-                if available and not (segments / "seal.json").is_file():
+            with evictable(_pin_path(writer)) as available:
+                if available and (segments / "seal.json").is_file() == sealed:
                     shutil.rmtree(writer)
                     if segments.is_dir():
                         shutil.rmtree(segments)
@@ -139,7 +119,7 @@ class LocalRetention:
                 yield
                 return
             for key in self._keys():
-                self._abandoned(key)
+                self._reclaim(key, sealed=False)
             candidates = sorted(
                 (manifest.stat().st_atime_ns, manifest.parent)
                 for key in self._keys()
@@ -151,7 +131,7 @@ class LocalRetention:
                     break
                 if target.is_relative_to(generation):
                     continue
-                with self._exclusive(generation) as available:
+                with evictable(_pin_path(generation)) as available:
                     if not available:
                         continue
                     key = generation.parent.parent
@@ -165,7 +145,7 @@ class LocalRetention:
                         with FileLock(str(current) + ".cas.lock"):
                             current.unlink()
                     shutil.rmtree(generation)
-                    self._reclaim(key)
+                    self._reclaim(key, sealed=True)
             held = self._size()
             if held + needed > self.max_bytes or not self._spare(needed):
                 raise OSError(
