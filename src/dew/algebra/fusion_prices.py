@@ -56,14 +56,9 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
 
 def _key(index: Index, region: Region, identity: tuple, context: tuple,
          target: targets.GpuTarget) -> str | None:
-    from dew.nn.kernels.options import price_context
-
     def stated() -> tuple:
-        derived, trace = context
-        if (placed := price_context(_trace=trace)) is None:
+        if (run := stated_context(context)) is None:
             raise _Unstated
-        abstract, priced_for, *numerics = derived
-        run = _data((abstract, _target(priced_for), numerics, placed))
         # The whole code seal covers the selector, the algebra and the target's measured tables.
         return (_code.provenance_code(__name__, None), "fusion-region-price", _tokamax_code(),
                 _structure(index, region, identity), run, _target(target))
@@ -142,6 +137,23 @@ def _plain_parameter(value) -> bool:
     if isinstance(value, type):
         return value.__module__ in ("builtins", "jax.numpy", "ml_dtypes", "numpy")
     return isinstance(value, _PLAIN) and not callable(value)
+
+
+def stated_context(context: tuple) -> str | None:
+    """A kernel choice's context (`fusion.choice_context`: the derivation's and the trace's) as plain data
+    another process states alike: the mesh, the target priced for by its rates, the numerics and the trace's
+    portable state (`options.price_context`); None where any of it is held by identity."""
+    from dew.nn.kernels.options import price_context
+
+    derived, trace = context
+    if (placed := price_context(_trace=trace)) is None:
+        return None
+    abstract, priced_for, *numerics = derived
+    try:
+        return _data((abstract, _target(priced_for), numerics, placed))
+    except _Unstated as unstated:
+        _log.debug("a kernel choice's context is held by identity: %s", unstated)
+        return None
 
 
 @functools.lru_cache(maxsize=32)

@@ -22,8 +22,8 @@ logging.getLogger("dew._code").addHandler(Kept())
 from dew._code import code_digest, whole_digest
 print(json.dumps({name: code_digest(*roots) for name, roots in (
     ("certification", ("dew.nn.kernels.templates.report",)), ("communicators", ("dew.communicators",)),
-    ("reader", ("dew._reader",)), ("computed", ("dew._computed",)))} | {"whole": whole_digest(),
-                                                                         "logged": logged}))
+    ("derivation", ("dew.algebra.derive",)), ("reader", ("dew._reader",)), ("computed", ("dew._computed",)))}
+    | {"whole": whole_digest(), "logged": logged}))
 """
 
 READER = '''from typing import TYPE_CHECKING
@@ -66,14 +66,13 @@ def _edited_run(script: str, tree: Path, tmp_path: Path, edits: tuple[Path, ...]
 
 
 def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whole_package(tmp_path):
-    """An edit of Dew's code outside the certification's and the communicators' (a trainer's), of a module
-    only a `TYPE_CHECKING` block imports and of the release's version keeps every digest; an edit of a
-    module imported by a lazy table's name, a function's own import or a nested guard's `else` changes the
-    digest of the code importing it, and one of a GPU family's template (`mosaic_sm90`) the
-    certification's. Neither store's code holds an unreviewed dynamic import: neither is the whole
-    package's, and nothing of theirs is logged. A module importing by a computed name, through an alias of
-    `import_module`, is keyed by the whole package, which any edit changes, its site logged by the
-    expression it imports."""
+    """An edit of Dew's code outside a store's (a trainer's), of a module only a `TYPE_CHECKING` block imports
+    and of the release's version keeps every digest; one of a module imported by a lazy table's name, a
+    function's own import or a nested guard's `else` changes the digest of the code importing it, one of a GPU
+    family's template (`mosaic_sm90`) the certification's, and one of the rules or the cost model a stored
+    derivation's, which a kernel's dispatch or a scan's derivation leaves (row 16118). No store's code holds
+    an unreviewed dynamic import (none is the whole package's; nothing logged); a module importing by a
+    computed name, through an alias of `import_module`, is the whole package's, its site logged."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -88,18 +87,20 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
 
     before = digests()
     assert before["computed"] == before["whole"]
-    assert before["whole"] not in (before["certification"], before["communicators"], before["reader"])
+    assert before["whole"] not in (before["certification"], before["communicators"], before["derivation"],
+                                   before["reader"])
     assert len(before["logged"]) == 1 and "dew._computed:loaded:name" in before["logged"][0], before
     kept = digests(package / "training" / "rungs.py", package / "_unread.py", package / "_version.py")
-    assert {name: kept[name] == before[name] for name in ("certification", "communicators", "reader",
-                                                          "computed")} == {
-        "certification": True, "communicators": True, "reader": True, "computed": False}
-    for parts in (("_spare.py",), ("algebra", "scan.py"), ("nn", "kernels", "generation.py")):
+    assert {name for name in before if kept[name] != before[name]} - {"whole", "logged"} == {"computed"}, kept
+    for parts, read in {("_spare.py",): True, ("algebra", "scan.py"): True,
+                        ("nn", "kernels", "generation.py"): True, ("algebra", "rules.py"): False,
+                        ("nn", "kernels", "templates", "cost.py"): False}.items():
         now = digests(package.joinpath(*parts))
-        assert now["reader"] != kept["reader"], parts
+        assert (now["derivation"] == kept["derivation"]) == read, parts
+        assert not read or now["reader"] != kept["reader"], parts
         kept = now
     now = digests(package / "nn" / "kernels" / "templates" / "mosaic_sm90.py")
-    assert now["certification"] != kept["certification"]
+    assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
 
 
 READ = """

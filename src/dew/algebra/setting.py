@@ -28,7 +28,7 @@ def target(named: str | None = None) -> GpuTarget:
 def context() -> tuple:
     """What a derivation reads where it runs beside its declaration and shapes, the key of every derivation a
     declaration holds (`walks.derive`'s forms, beside the rule sets its numerics admit,
-    `rules.admitted_names`; `scan.derive_scan`'s carry splits): forms traced under one abstract mesh hold its
+    `rules.admitted_key`; `scan.derive_scan`'s carry splits): forms traced under one abstract mesh hold its
     avals in their literals (a sharded step's bound under a local one's mesh refused to lower), and are priced
     for one target's pricing facts (`cost.pricing_key`), under one run's numerics and precision, with 64-bit
     values on or off, and under each of JAX's promotion modes (rank and dtype): what a

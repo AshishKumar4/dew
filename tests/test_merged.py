@@ -359,19 +359,7 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
 
 
 def _jaxpr_has_load(jaxpr) -> bool:
-    """Whether `jaxpr` or any nested scan/while/cond executes a Pallas `get` load."""
-    from jax import lax
-
-    for eq in jaxpr.eqns:
-        if eq.primitive.name == "get":
-            return True
-        if eq.primitive is lax.scan_p and _jaxpr_has_load(eq.params["jaxpr"].jaxpr):
-            return True
-        if eq.primitive is lax.while_p and _jaxpr_has_load(eq.params["body_jaxpr"].jaxpr):
-            return True
-        if eq.primitive is lax.cond_p and any(_jaxpr_has_load(b.jaxpr) for b in eq.params["branches"]):
-            return True
-    return False
+    return any(eq.primitive.name == "get" for eq in programs.equations(jaxpr))
 
 
 def _int_val(atom, env: dict[int, int | bool]) -> int | None:
@@ -876,20 +864,17 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
         target = generation.gpu_target(target_name)
         merged._PLANNED.clear()
         merged._MERGE_ROLES.clear()
-        cached_results = {}
-        for slices in (2, 4, 8, 16, 32, 64):
-            p_s = jax.ShapeDtypeStruct((1, slices, 16, 2, 128), jnp.float32)
-            s_s = jax.ShapeDtypeStruct((1, 2, 2, slices, 16), jnp.float32)
-            cached_results[slices] = merged._launch_for_block(
-                units, p_s, s_s, 4, 128, 64, target, out_dtype=jnp.bfloat16, out_heads=8, family=family)
-        # Several split counts share `(chunk_width, multi_chunk)`, so fewer than 6 traces populate the cache.
-        assert 1 <= len(merged._MERGE_ROLES) < 6, (target_name, len(merged._MERGE_ROLES))
-        for slices, expected in cached_results.items():
+        def priced(slices, target=target, family=family):
+            padded = jax.ShapeDtypeStruct((1, slices, 16, 2, 128), jnp.float32)
+            stacked = jax.ShapeDtypeStruct((1, 2, 2, slices, 16), jnp.float32)
+            return merged._launch_for_block(units, padded, stacked, 4, 128, 64, target,
+                                            out_dtype=jnp.bfloat16, out_heads=8, family=family)
+
+        cached = {slices: priced(slices) for slices in (2, 4, 8, 16, 32, 64)}
+        assert 1 <= len(merged._MERGE_ROLES) < len(cached), target_name
+        for slices, expected in cached.items():
             merged._MERGE_ROLES.clear()
-            p_s = jax.ShapeDtypeStruct((1, slices, 16, 2, 128), jnp.float32)
-            s_s = jax.ShapeDtypeStruct((1, 2, 2, slices, 16), jnp.float32)
-            fresh = merged._launch_for_block(
-                units, p_s, s_s, 4, 128, 64, target, out_dtype=jnp.bfloat16, out_heads=8, family=family)
+            fresh = priced(slices)
             assert fresh == expected, (target_name, slices, fresh, expected)
             chunks = -(-slices // windows.chunk_width(slices))
             pass_count = 2 if chunks > 1 else 1

@@ -18,7 +18,7 @@ from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
 from dew import algebra
-from dew.algebra import cost, engine, program, setting, terms
+from dew.algebra import cost, engine, program, setting, stored, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options, targets
 from dew.nn.kernels.templates import cost as kernel_cost, report
@@ -357,11 +357,8 @@ def test_a_deep_computation_traced_twice_is_on_par_with_the_function():
             b = b * jnp.cos(b)
         return a + b
 
-    def draw(seed):
-        return rows(seed, (8, 64))
-
-    assert_as_exact(jax.jit(algebra.rewritten(doubled)), jax.jit(doubled), draw, "two equal deep chains",
-                    seeds=16)
+    assert_as_exact(jax.jit(algebra.rewritten(doubled)), jax.jit(doubled), lambda seed: rows(seed, (8, 64)),
+                    "two equal deep chains", seeds=16)
 
 
 def test_a_region_no_rule_may_fire_in_is_recorded_unpriced():
@@ -378,14 +375,18 @@ def test_a_region_no_rule_may_fire_in_is_recorded_unpriced():
     assert fired.after < fired.before
 
 
-def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced():
+def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypatch):
     """A program whose math no rule's left side reads (no sum of two reductions, products or contractions,
     no reduction of a product), in its own body or in a scan's, is left as traced: none of its regions is
     saturated or recorded, and it computes what it traced, so a program of many such bodies pays the pass
-    nothing (row 3279: a rollout pool paid for every region)."""
-    def stepped(x):
-        return jax.lax.scan(lambda carry, row: (jnp.tanh(carry + row), carry * 2.0), x[0], x)[1]
+    nothing (row 3279: a rollout pool paid for every region). Each body it leaves as written is kept in the
+    derivation store (`stored.keep_as_written`): a process holding none of its closings walks none again."""
+    from jax.extend.core import Primitive
 
+    def stepped(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
+        return jax.lax.scan(step, x[0], x)[1]
+
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
     x = rows(4, (6, 8))[0]
     with report.refusals():
         before = jax.make_jaxpr(stepped)(x)
@@ -393,6 +394,23 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced():
         assert report.rewrites() == ()
     np.testing.assert_array_equal(np.asarray(jax.core.eval_jaxpr(after.jaxpr, after.consts, x)[0]),
                                   np.asarray(jax.core.eval_jaxpr(before.jaxpr, before.consts, x)[0]))
+    kept = len(os.listdir(tmp_path / stored.AS_WRITTEN))
+    program._STRUCTURAL_CLOSED.clear()
+    jax.make_jaxpr(algebra.rewritten(lambda x: stepped(x, lambda c, r: (jnp.tanh(c + r), c * 2.0))))(x)
+    reread = list(program._STRUCTURAL_CLOSED.values())
+
+    # A user's primitive under a JAX name may leave no decision for a process using JAX's own.
+    unsafe = tmp_path / "unsafe"
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(unsafe))
+    closed = jax.make_jaxpr(jax.lax.tanh)(x)
+    eq, = closed.jaxpr.eqns
+    other = eq.replace(primitive=Primitive(eq.primitive.name))
+    foreign = closed.replace(jaxpr=closed.jaxpr.replace(eqns=[other]))
+    program._closed(foreign, accurate=False, saturation=engine.SATURATION, kernels=False)
+    assert not (unsafe / stored.AS_WRITTEN).exists()
+
+    read = [body for body, _ in reread if body is program._AS_WRITTEN]
+    assert kept >= 1 and len(read) == kept, (kept, len(read))
 
 
 @jax.jit
@@ -579,6 +597,8 @@ def test_integer_operations_take_the_integer_units_rate(generation_name):
 
 REGISTERED_AFTER = """
 import json
+import os
+import sys
 
 import jax
 import jax.numpy as jnp
@@ -587,7 +607,7 @@ from egglog import eq, i64, rule, union, var
 from jax.core import eval_jaxpr
 
 from dew import algebra
-from dew.algebra import rules
+from dew.algebra import program, rules
 from dew.algebra.terms import Term
 
 
@@ -622,6 +642,8 @@ variable, root, params = var("x", Term), var("root", Term), var("params", i64)
 rewritten = rule(eq(variable.unary("exp", params)).to(root)).then(union(root).with_(variable))
 exponential = rules.RuleFamily("the exponential as its argument", (rewritten,), (jnp.exp, lambda x: x, None))
 rules.register(rules.Rules.declared("registered after", "reorders", (exponential,), "a test's"))
+os.environ["DEW_DERIVED_DIR"] = sys.argv[1]
+program._closed(jax.make_jaxpr(jax.lax.tanh)(x), accurate=False, saturation=algebra.SATURATION, kernels=False)
 print(json.dumps({"before": before, "after": computed()}))
 """
 """A process that rewrites a program's window, a branch body of one held program and a program holding an
@@ -638,7 +660,7 @@ def written_price(region: terms.Region, schedule) -> cost.Seconds:
                          cost_model=cost.model(region, schedule))[1]
 
 
-def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_after_it():
+def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_after_it(tmp_path):
     """A window's and a body's rewrite are kept by everything their derivation reads, the rule sets the
     registry admits among them: a set registered after a program was rewritten (a user extending the
     algebra in a running process) reaches the next rewrite of a window of its structure and of the same held
@@ -647,11 +669,12 @@ def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_af
     its windows at each registered rule's own head (`rules.heads`), read from the term its union rewrites
     however the rule spells that term's equality (here the term first, its root second), where a table
     written beside the rules listed no exponential and left such a rule unreachable."""
-    done = subprocess.run([sys.executable, "-c", REGISTERED_AFTER], capture_output=True, text=True,
-                          check=True, env={**os.environ, "JAX_PLATFORMS": "cpu"})
+    done = subprocess.run([sys.executable, "-c", REGISTERED_AFTER, str(tmp_path)], capture_output=True,
+                          text=True, check=True, env={**os.environ, "JAX_PLATFORMS": "cpu"})
     found = json.loads(done.stdout.strip().splitlines()[-1])
     assert max(found["before"]) < 1e-4
     assert min(found["after"]) > 0.1
+    assert not (tmp_path / stored.AS_WRITTEN).exists()
 
 
 @pytest.mark.parametrize("function, exponentials", [

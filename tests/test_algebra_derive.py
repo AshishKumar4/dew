@@ -293,14 +293,9 @@ def test_a_quotient_divides_at_the_divisions_own_shape():
     closed = jax.make_jaxpr(reciprocal)(total)
     numerator = closed.jaxpr.eqns[-1].invars[0]
     assert isinstance(numerator, jcore.Literal) and np.shape(numerator.val) == (), closed
-    region = terms.region(closed, {})
-    seen = []
-
-    def quotient(a, b):
-        seen.append(b.shape)
-        return a / b
-
-    found = walks.evaluator(region, [*closed.consts, total], {}, quotient=quotient)(region.outputs[0])
+    region, seen = terms.region(closed, {}), []
+    found = walks.evaluator(region, [*closed.consts, total], {},
+                            quotient=lambda a, b: seen.append(b.shape) or a / b)(region.outputs[0])
     assert seen == [(4, 1)], seen
     np.testing.assert_array_equal(np.asarray(found), np.asarray(reciprocal(total)))
 
@@ -348,10 +343,8 @@ def gradients(q, k, v):
 
 
 def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(tmp_path, monkeypatch):
-    """A declaration's forms derived under one Dew cache with the shared store set (`DEW_DERIVED_DIR`) are
-    written there, and read there, not derived again, under another Dew cache: the same forms, walking its
-    tiles to the same values (`dew.algebra.stored`); an entry torn as an unflushed write is torn by a crash
-    is derived again to those values and written whole."""
+    """A shared walk survives cache changes and torn writes. Checked and exact walks also key their
+    entries by the solver's options, including a walk already held in memory."""
     import dataclasses
 
     from dew._cache import ALGEBRA
@@ -360,119 +353,55 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
     def summed(values):
         return jnp.sum(jnp.exp(values), axis=0)
 
-    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e")
-    shapes = {"values": ((4, 3), jnp.float32)}
-    tile = {"values": jnp.asarray(np.random.default_rng(5).standard_normal((4, 3)), jnp.float32)}
-    shared = tmp_path / "shared"
-    monkeypatch.setenv("DEW_DERIVED_DIR", str(shared))
+    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys")
+    limited = (*ALGEBRA.value.oracle, ("time_limit", 1e6))
 
-    def walked_in(cache: str):
+    def step(store, cache, seed, *, checked=False, oracle=ALGEBRA.value.oracle, exact=None):
+        monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path / store))
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / cache))
-        # The store holds the greedy extraction's forms alone; the oracle derives afresh past it.
-        with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False)):
-            forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
-            before = dict(report.stored())
-            state = forms.step(forms.init(shapes), tile)
-            after = report.stored()
-        return state, {outcome: after.get(outcome, 0) - before.get(outcome, 0) for outcome in after}
-
-    first, wrote = walked_in("first")
-    entries = sorted(shared.glob("*.json"))
-    second, read = walked_in("second")
-    assert wrote.get("miss", 0) >= 1 and entries, (wrote, entries)
-    assert read.get("hit", 0) >= 1 and not read.get("miss", 0), read
-    assert not (tmp_path / "second" / "dew" / "algebra" / "derived").exists()
-    for one, other in zip(jax.tree.leaves(first), jax.tree.leaves(second), strict=True):
-        np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
-    # An entry a crash left torn (written unflushed, `stored.written`: a body cut short) is no entry: it is
-    # derived again, to the same values, and written whole.
-    for entry in entries:
-        entry.write_bytes(entry.read_bytes()[:len(entry.read_bytes()) // 2])
-    third, torn = walked_in("third")
-    assert torn.get("miss", 0) >= 1 and not torn.get("hit", 0), torn
-    for one, other in zip(jax.tree.leaves(first), jax.tree.leaves(third), strict=True):
-        np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
-    assert walked_in("fourth")[1].get("hit", 0) >= 1
-
-
-def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monkeypatch):
-    """Under the extractor's oracle (`Passes.checked`) a declaration's forms are stored by the derivation the
-    oracle held and read by another process's oracle, not derived again, to the same values; an entry an
-    unchecked derivation wrote never serves the oracle, and a changed option of its solves (`Passes.oracle`,
-    here a time limit) derives again (`derive._held`)."""
-    import dataclasses
-
-    from dew._cache import ALGEBRA
-    from dew.nn.kernels.templates import report
-
-    def summed(values):
-        return jnp.sum(jnp.exp(values), axis=0)
-
-    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e")
-    shapes = {"values": ((4, 3), jnp.float32)}
-    tile = {"values": jnp.asarray(np.random.default_rng(6).standard_normal((4, 3)), jnp.float32)}
-
-    def walked(shared: str, cache: str, *, checked: bool, oracle=ALGEBRA.value.oracle):
-        monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path / shared))
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / cache))
+        tile = {"values": jnp.asarray(np.random.default_rng(seed).standard_normal((4, 3)), jnp.float32)}
         with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked, oracle=oracle)):
-            forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+            forms = exact or walks.derive(declaration, accurate=False, saturation=SATURATION)
             before = dict(report.stored())
-            state = forms.step(forms.init(shapes), tile)
+            state = forms.step(forms.init(shaped(tile)), tile)
             after = report.stored()
-        return state, {outcome: after.get(outcome, 0) - before.get(outcome, 0) for outcome in after}
+        events = {key for key in after if after[key] > before.get(key, 0)}
+        return state, events
 
-    held, wrote = walked("held", "first", checked=True)
-    read_state, read = walked("held", "second", checked=True)
-    assert wrote.get("miss", 0) >= 1 and read.get("hit", 0) >= 1 and not read.get("miss", 0), (wrote, read)
-    for one, other in zip(jax.tree.leaves(held), jax.tree.leaves(read_state), strict=True):
-        np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
+    def same(first, other):
+        for a, b in zip(jax.tree.leaves(first), jax.tree.leaves(other), strict=True):
+            np.testing.assert_array_equal(a, b)
 
-    _, unchecked = walked("unchecked", "third", checked=False)
-    _, after_unchecked = walked("unchecked", "fourth", checked=True)
-    assert unchecked.get("miss", 0) >= 1, unchecked
-    assert after_unchecked.get("miss", 0) >= 1 and not after_unchecked.get("hit", 0), after_unchecked
+    first, wrote = step("shared", "first", 5)
+    entries = sorted((tmp_path / "shared").glob("*.json"))
+    second, read = step("shared", "second", 5)
+    assert "miss" in wrote and entries and "hit" in read and "miss" not in read
+    assert not (tmp_path / "second" / "dew" / "algebra" / "derived").exists()
+    same(first, second)
+    for entry in entries:
+        data = entry.read_bytes()
+        entry.write_bytes(data[:len(data) // 2])
+    repaired, torn = step("shared", "third", 5)
+    assert "miss" in torn and "hit" not in torn
+    same(first, repaired)
+    assert "hit" in step("shared", "fourth", 5)[1]
 
-    _, limited = walked("held", "fifth", checked=True, oracle=(*ALGEBRA.value.oracle, ("time_limit", 1e6)))
-    assert limited.get("miss", 0) >= 1 and not limited.get("hit", 0), limited
+    held, wrote = step("held", "first", 6, checked=True)
+    restored, read = step("held", "second", 6, checked=True)
+    assert "miss" in wrote and "hit" in read and "miss" not in read
+    same(held, restored)
+    assert "miss" in step("unchecked", "third", 6)[1]
+    exact = walks.derive(dataclasses.replace(declaration, exact=True), accurate=False, saturation=SATURATION)
+    assert "miss" in step("exact", "first", 7, exact=exact)[1]
+    for _, events in (step("unchecked", "fourth", 6, checked=True),
+                      step("held", "fifth", 6, checked=True, oracle=limited),
+                      step("exact", "second", 7, exact=exact, oracle=limited)):
+        assert "miss" in events and "hit" not in events, events
 
-    # A tile whose size class no canonical sizes hold (four extents under its one summed one, `_canonical`)
-    # derives at its own sizes.
+    # Four extents below the only summed extent leave no canonical sizes for this tile.
     deep = derive.Reduction(lambda values: jnp.sum(jnp.exp(values), axis=-1),
-                            {"values": ("a", "b", "c", "d", "keys")}, walked="keys", exponent="e")
-    values = jnp.asarray(np.random.default_rng(7).standard_normal((2, 3, 4, 5, 8)), jnp.float32)
+                            {"values": ("a", "b", "c", "d", "keys")}, walked="keys")
+    tile = {"values": jnp.asarray(np.random.default_rng(7).standard_normal((2, 3, 4, 5, 8)), jnp.float32)}
     forms = walks.derive(deep, accurate=False, saturation=SATURATION)
-    state = forms.step(forms.init({"values": (values.shape, values.dtype)}), {"values": values})
+    state = forms.step(forms.init(shaped(tile)), tile)
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(state)), state
-
-
-def test_an_exact_walk_holds_no_solve_across_its_solvers_options(tmp_path, monkeypatch):
-    """An exact declaration's extraction solves HiGHS whether or not the oracle checks it
-    (`derive.Reduction.exact`), so its forms are held and stored by the solver's identity
-    (`extract.solver`, `setting.context`): one walk stepped under the oracle's options and again under
-    others, unchecked, derives again and stores apart, never reading the other's solve."""
-    import dataclasses
-
-    from dew._cache import ALGEBRA
-    from dew.nn.kernels.templates import report
-
-    def summed(values):
-        return jnp.sum(jnp.exp(values), axis=0)
-
-    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path / "derived"))
-    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e",
-                                   exact=True)
-    shapes = {"values": ((4, 3), jnp.float32)}
-    tile = {"values": jnp.asarray(np.random.default_rng(7).standard_normal((4, 3)), jnp.float32)}
-    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
-
-    def stepped(oracle) -> dict:
-        with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False, oracle=oracle)):
-            before = dict(report.stored())
-            forms.step(forms.init(shapes), tile)
-            after = report.stored()
-        return {outcome: after.get(outcome, 0) - before.get(outcome, 0) for outcome in after}
-
-    first = stepped(ALGEBRA.value.oracle)
-    other = stepped((*ALGEBRA.value.oracle, ("time_limit", 1e6)))
-    assert first.get("miss", 0) >= 1 and other.get("miss", 0) >= 1 and not other.get("hit", 0), (first, other)

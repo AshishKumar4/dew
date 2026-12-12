@@ -78,7 +78,7 @@ traces each surrogate's written bodies, not its pilot's generated functions.
     and the numerics bodies of custom derivatives (§1.3). A protected span is a boundary no region crosses: it is
     opaque to both the compile-time pass and the dev-time search. One scoped exception: Dew's one logistic
     (`activations.logistic`, its span of the binder's logistic kind or its one-span declaration,
-    `forms.dews_logistic`) joins a product's epilogue, its tiles computing the span's body and its declared
+    `fusion.dews_logistic`) joins a product's epilogue, its tiles computing the span's body and its declared
     derivative kept as the epilogue's (`fused_gemm._declared`); any other protected span, one stating the
     same operation under another rule among them, stays a boundary (row 15741). The generator searches
     separately declared stable forms (§1.5), whose results land only as reviewed generated code.
@@ -105,12 +105,20 @@ bound).
 
 ### 1.3 Custom derivatives and surrogate gradients
 
-Dew holds 58 custom-derivative sites (the inventory of 2026-11-01, by class: 24 kernel, 26 numerics, 8 surrogate),
-and two more since, retired again: nGPT's join and normed hidden (`ngpt.stepped`, `ngpt.normed_hidden`, row
-1308) reversed in two passes only to restructure the norm's algebra (§0's example). Since row 11940 JAX
-differentiates `ngpt.stepped` and `ngpt.normed_hidden` as written, and neither declares a derivative rule, so no
-hand-written algebra derivative is left in `src/dew`. Both call `precision.l2_normed`, whose derivative the engine
-derives (`tangent_cases.unit_rows`): the unit norm's law (`dew.algebra.unit_norm`) proposes `r (t - y <y, t>)` and
+An algebra site gives `dew.nn.derivatives.bind` its mathematical statement and its realization. The binder
+differentiates the meaning, selects a generated tangent or applies the statement's law. A staged
+product reads the rounded intermediate the kernel saved. For a multilinear sum, each occurrence of
+a moving factor contributes once to the tangent. Its transpose groups those terms by factor before
+rounding, including contributions pooled across devices.
+
+Some linear maps need a specific numerical implementation of their adjoint. The compensated span sum
+in §6.9 avoids cancellation. The partition of moment rows selects the cotangent on the active
+support because adding zero can flush a subnormal. A widened partial sum narrows its cotangent before
+JAX transposes the collective, restoring the dual sharding. A ratio's transpose follows its symbolic
+form and keeps products unrounded until they can be summed safely.
+
+JAX differentiates nGPT's join and normed hidden as written. The engine derives the derivative of
+`precision.l2_normed` for both (`tangent_cases.unit_rows`). The unit norm's law proposes `r (t - y <y, t>)` and
 `-r (r <y, t>)` through the norm's two outputs beside the engine's own extractions, and the gate, held to the same
 function as PyTorch writes it (`x / sqrt(sum(x^2) + eps)`) through autograd, takes the cheapest form within that
 reference, where JAX's own derivative of `x rsqrt(sum(x^2) + eps)` reads `r^3`, which float32 flushes past rows
@@ -138,16 +146,11 @@ custom VJP's and JVP's forward and backward bodies, by the site's declared class
   optimizes inside each body (`Surrogate`) and never replaces the rule with autodiff's derivative of the forward,
   nor equates the two.
 
-Each site declares its class where it defines its derivative (`dew.nn.derivatives`: `declared_derivative` or
-`declared_tangent` with its kind, or `surrogate`; §6.10), so the class is read from the site, never inferred. A
-bare custom derivative in `src/dew` fails a slop check (SLOP026), it takes no default. Each declaring function wraps
-`jax.custom_vjp` or `jax.custom_jvp` around its primal and its rules, each one marked call of its kind
-(`dew.nn.derivatives.bound_span`: its arrays the operands, its other arguments and its `nondiff_argnums` bound
-in), the custom rule outermost, so a differentiated call traces its rules alone, each where it runs, and the
-check (SLOP026, row 4012) refuses `jax.custom_vjp` and
-`jax.custom_jvp` anywhere in `src/dew` but `dew/nn/derivatives.py` (a reference to JAX's `custom_vjp_call_p` is
-no application). A custom call of another library's, which declares nothing, has its bodies rewritten as any
-glue is (§6.2), reorderings over its values held by the dominance rule alone (§6.3).
+The binder records the class on each marked call (§6.10). Only `dew.nn.derivatives` applies
+`jax.custom_vjp` and `jax.custom_jvp` in Dew (SLOP026). The custom rule surrounds the marked calls,
+so a differentiated call traces each rule where it runs. The span takes the arrays as operands
+and binds its static arguments (`bound_span`). The pass rewrites a custom call from another library
+as glue (§6.2). The dominance rule governs reorderings over its values (§6.3).
 
 ### 1.4 Facts and rules
 
@@ -1309,12 +1312,12 @@ a derived form replaces a hand-written one only where it states the walk, passes
   shapes is not stored past), the region itself traced again. Its text is digested with its name, and one whose digest is
   not its own is not decoded; it is checked against that region, each value of its kind and its finishes
   and merges as a derivation holds them, before any of it is taken, and the region is extended only once
-  all of it has read. One that
-  fails to read is derived afresh past, a program or value the key or codec does not state, or an entry that
-  cannot be written, is not stored, and the extractor's oracle (`Passes.checked`) derives without the store;
-  both derive from the one live set of rules. A registered rule set is immutable once built
-  (`Rules.declared`, from its families' immutable rules): changing a built set's egglog ruleset in place is
-  unsupported, as monkeypatching is, and a set registered at run time stores nothing. Each outcome is
+  all of it has read. A missing or torn entry triggers a fresh derivation. A program the key or codec
+  cannot describe stays in memory. Under the extractor's oracle (`Passes.checked`) only checked entries
+  made with the same solver and options qualify. The pass also remembers a constant-free body that
+  remained unchanged and produced no report or recorded fact. This decision uses the same rule and
+  primitive identities, the pass's code and the kernel choices in scope. A registered rule set is
+  immutable once built (`Rules.declared`). A set registered at run time stores nothing. Each outcome is
   counted in the kernel report (`report.stored`) and a plan's kernel record, the plan's search's own
   (`report.recording`). A cold attention step's forms, a large part of its cold compile, read back in a
   fresh process with the store alone warm, the step faster to its first run, its program the same.

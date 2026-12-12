@@ -11,6 +11,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import itertools
 import math
 import threading
@@ -27,10 +28,23 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray, eval_jaxpr
 from jax.extend import core as jcore
 
-from dew import _cache
+from dew import _cache, _code
 from dew._cache import ALGEBRA
 from dew._facts import Held
-from dew.algebra import carry, cost, engine, extract, forms, fusion, records, rules, setting, terms, walks
+from dew.algebra import (
+    carry,
+    cost,
+    engine,
+    extract,
+    forms,
+    fusion,
+    records,
+    rules,
+    setting,
+    stored,
+    terms,
+    walks,
+)
 from dew.nn.derivative_kinds import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation, targets
 from dew.nn.programs import (
@@ -151,13 +165,31 @@ class _Scope:
     """Pass-scoped keys computed once outside `shard_map` contexts (`_passed`, `_within`)."""
 
     deriving: Hashable
-    kernels_key: Hashable
+    kernels_key: tuple | None
     fusion_base: tuple[Hashable, Hashable] | None
 
     @functools.cached_property
     def structural_safe(self) -> bool:
         """Walk the context only if a body actually tries cross-trace reuse."""
         return not _holds_retained_object(self.fusion_base)
+
+    @functools.cached_property
+    def store_key(self) -> bytes | None:
+        """The part of every body's persistent key shared by the pass. Runtime rule sets carry
+        identity keys, so they stop here along with other process-local choices."""
+        from dew.algebra.fusion_prices import stated_context
+
+        chosen = None
+        if self.fusion_base is not None:
+            chosen = stated_context(self.fusion_base)
+            if chosen is None:
+                return None
+        # The kernel key's leading entry is already in the stated choice context.
+        rest = None if self.kernels_key is None else self.kernels_key[1:]
+        stated = terms.plain_key((self.deriving, rest, chosen))
+        if stated is None:
+            return None
+        return repr((stated, stored.versions(), _code.code_digest(__name__))).encode()
 
 
 def _holds_retained_object(value) -> bool:
@@ -447,12 +479,12 @@ def _deriving(accurate: bool, saturation: engine.Saturation) -> Hashable:
     (`_derived`, `_closed`): the numerics' forms, the saturation, the device it is priced for
     (`setting.target`, resolved: a named target, an assumed generation or the process's own), the matmul
     precision a product of none stated is priced at (`product_modes.product_mode`) and the rule sets the
-    registry admits for those numerics (`rules.admitted`, by name), and the options an exact extraction's
+    registry admits for those numerics (`rules.admitted_key`), and the options an exact extraction's
     solves run under (`Passes.oracle`: a window whose rules shared a node extracts exactly), so a target
     assumed, a precision set, a solver's option or a set registered later derives afresh."""
     return (accurate, saturation, cost.pricing_key(setting.target()),
             str(jax.config.jax_default_matmul_precision), ALGEBRA.value.oracle,
-            rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
+            rules.admitted_key(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
 def _declared(
@@ -1201,10 +1233,12 @@ class _Body:
     reported (`fusion.Recorded`), replayed where it is written again, and its regions' rewrites."""
 
     made: jcore.Jaxpr | None
-    record: fusion.Recorded
+    record: fusion.Recorded | None
     rewrites: tuple
     provenance: str | None = None
 
+
+_AS_WRITTEN = _Body(None, None, ())
 
 _REWRITTEN: weakref.WeakKeyDictionary[jcore.Jaxpr, collections.OrderedDict[Hashable, Held[_Body]]] = (
     weakref.WeakKeyDictionary())
@@ -1215,7 +1249,10 @@ nothing changes holds None, not itself, which would keep it alive."""
 
 STRUCTURAL_HELD = 1024
 """Bounded LRU of const-free body rewrites keyed by structural `terms.jaxpr_digest` (`_STRUCTURAL_CLOSED`),
-so identical bodies freshly traced across layers or search candidates reuse rewrites without re-walking."""
+so identical bodies freshly traced across layers or search candidates reuse rewrites without re-walking. A
+body the pass leaves as written, its rewrite reporting nothing and reading no fact, is kept in the derivation
+store too (`stored.keep_as_written`, by `_as_written_name`), so a process starting cold walks it no more: most
+of a start's closings leave their body as it is."""
 
 _STRUCTURAL_CLOSED: collections.OrderedDict[Hashable, Held[_Body]] = collections.OrderedDict()
 
@@ -1242,15 +1279,16 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     # every context variable set, a call's arrays among them, which this cache, held as long as the body is,
     # would keep alive.
     key = (scope.deriving, kernels, scope.kernels_key)
-    fresh: list[_Body] = []
+    fresh = False
 
     def rewrite() -> _Body:
+        nonlocal fresh
+        fresh = True
         with records.recording(records.Recorded()) as regions:
             made, record = fusion.recorded(
                 lambda: _rewritten(closed, accurate, saturation, kernels, _cleaned=_cleaned, _scope=scope))
         prov = None if made is closed else terms.provenance_key(closed)
-        fresh.append(_Body(None if made is closed else made, record, tuple(regions.rewritten), prov))
-        return fresh[0]
+        return _Body(None if made is closed else made, record, tuple(regions.rewritten), prov)
 
     def resolve() -> _Body:
         if not scope.structural_safe:
@@ -1258,10 +1296,22 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
         body_digest = terms.body_key(closed)
         if body_digest is None:
             return rewrite()
-        context_key = fusion.choice_context(scope.fusion_base) if kernels else None
-        struct_key = (body_digest, key, context_key, bool(_cleaned))
-        hit = _cache.holding(_STRUCTURAL_CLOSED, struct_key, rewrite, STRUCTURAL_HELD)
+        struct_key = (body_digest, key, scope.fusion_base, bool(_cleaned))
+        name = None
+
+        def kept_or_rewritten() -> _Body:
+            nonlocal name
+            name = _as_written_name(closed, scope, _cleaned)
+            return _AS_WRITTEN if name is not None and stored.as_written(name) else rewrite()
+
+        hit = _cache.holding(_STRUCTURAL_CLOSED, struct_key, kept_or_rewritten, STRUCTURAL_HELD)
         if hit.made is None:
+            # Rewritten here (not held, not read from the store), it reported nothing and read no fact: kept
+            # for other processes.
+            held = _STRUCTURAL_CLOSED.get(struct_key)
+            if (name is not None and hit.record is not None and not hit.rewrites and not any(hit.record)
+                    and held is not None and held[0] is hit and not held[1]):
+                stored.keep_as_written(name)
             return hit
         prov = terms.provenance_key(closed)
         if hit.provenance == prov:
@@ -1273,11 +1323,23 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     # Reported where it is written, as its rewrite reported it, and on a reuse its regions' reports too, so a
     # report around the program holds the body's however often it is written (`fusion._traced`'s, a
     # region's).
-    body.record.replay()
+    if body.record is not None:
+        body.record.replay()
     if reused:
         for made_report in body.rewrites:
             records.record_rewrite(dataclasses.replace(made_report, reused=True))
     return closed if body.made is None else body.made
+
+
+def _as_written_name(closed: jcore.Jaxpr, scope: _Scope, cleaned: bool) -> str | None:
+    """A constant-free body's structural digest is portable only when each primitive's name is unique."""
+    if not stored.named_primitives(closed) or scope.store_key is None:
+        return None
+    digest, opaques = terms.jaxpr_digest(closed, in_process=False)
+    if opaques:
+        return None
+    key = scope.store_key + bytes([cleaned]) + digest.encode()
+    return hashlib.blake2b(key, digest_size=20).hexdigest()
 
 
 def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:

@@ -46,7 +46,7 @@ def aligned_sum(terms: Sequence[Sequence[jax.Array]], axis: int | tuple[int, ...
     rounding (base reviews 224fcf53a to af2cca564, row 8757). A product a term at a time (`twice_scaled`)
     holds each term's range, not a sum's. Its tangent is its terms' own, each factor's direction times its
     term's other factors, and each factor's gradient the cotangent times its terms' other factors, each summed
-    aligned as its value is (`_aligned_directions`): its bits carry none, so differentiated as formed every
+    aligned as its value is (`Multilinear`): its bits carry none, so differentiated as formed every
     factor's was zero, and summed plainly a cancelling entry write's terms of 2^160 were inf - inf (row 8501).
     A factor several terms share (one array: an entry write's weight) is one factor, its gradient one aligned
     sum over them. Elementwise and over a 2-D array's axes, so a Pallas TPU kernel forms it in place. At most
@@ -90,7 +90,7 @@ def aligned_segment_sum(terms: Sequence[Sequence[jax.Array]], segments: jax.Arra
 def _segmented(segments: jax.Array | None, count: int, axes: tuple[str, ...]) -> Callable:
     """`_reduction`'s counterpart for `aligned_segment_sum`: a term's rows scatter-added into `count`
     segments by `segments` (each row its own where None, the term then reduced over its own axes and laid as
-    `_reduction` reduces it: a factor's cotangent's terms, `_factor_cotangents`), then summed over each of
+    `_reduction` reduces it for a factor's cotangent), then summed over each of
     `axes` its sums vary over (each device's sum alone where every device holds the same), and the most
     products one sum holds."""
     from dew.nn.sharding import varying_like
@@ -123,7 +123,7 @@ def _aligned_terms(terms: Sequence[Sequence[jax.Array]], spec: tuple, pooled: tu
     """`aligned_sum` of `terms`, each product summed over its `spec` entry's axis (kept) and, where it gives
     `(held, shape)`, broadcast to `held` and reshaped to `shape` (a gradient's term in its factor's); with
     `pooled` manual axes, its digits summed over them too before its one rounding (`_segmented`'s axes: a
-    replicated factor's cotangent, `_factor_cotangents`); with `varies` manual axes, the sum made to vary over
+    replicated factor's cotangent, `Multilinear`); with `varies` manual axes, the sum made to vary over
     them as well (a split factor's cotangent of terms that do not vary there). Every order differentiates it
     by its multilinear law (`_aligned`), the pooled sum's and the varied one's among them, so a
     transpose pools exact products before its one rounding (a pooled sum
@@ -763,119 +763,7 @@ def _written(lead, kept, sticky, negative, lowest: int, digit: int, limits) -> j
     return jax.lax.bitcast_convert_type(signed, jnp.dtype(limits.dtype))
 
 
-def _transposed_term(term: Sequence[jax.Array], spot: int, axis, cotangent: jax.Array,
-                     power: jax.Array | None = None) -> tuple:
-    """`aligned_sum`'s cotangent of one term's factor at `spot` as products and that factor's shape in their
-    space: summed over the axes the shape is one along, then broadcast to it. The term's product reduced
-    over `axis` (its own axes) and broadcast into the value, transposed in reverse: the value's broadcast
-    summed, each of the reduction's elements taking the cotangent, the factor's broadcast summed, as one sum
-    of the cotangent times the term's other factors in a space holding the value's axes and, beside each
-    reduced one, the product's own (row 8501; mixed ranks reduced against another term's axis, base review
-    f5e6e678d F2). The term's `power`, where given, laid in that space too."""
-    rank = max(*(np.ndim(factor) for factor in term), 0 if power is None else np.ndim(power))
-    reduced = set(axis or ())
-    lead = cotangent.ndim - rank
-
-    def laid(x):
-        # A factor in the space: its reduced axes beside the value's, which it is broadcast along.
-        x = jnp.reshape(x, (1,) * (rank - np.ndim(x)) + np.shape(x))
-        return x.reshape((1,) * lead + tuple(d for k, size in enumerate(x.shape)
-                                             for d in ((1, size) if k in reduced else (size,))))
-
-    spread = cotangent.reshape(cotangent.shape[:lead] + tuple(
-        d for k, size in enumerate(cotangent.shape[lead:]) for d in ((size, 1) if k in reduced else (size,))))
-    products = (spread, *(laid(factor) for other, factor in enumerate(term) if other != spot))
-    return products, laid(term[spot]).shape, None if power is None else laid(power)
-
-
-def _cotangent_term(term: Sequence[jax.Array], spot: int, axis, cotangent: jax.Array, shape: tuple,
-                    power: jax.Array | None = None) -> tuple[tuple, tuple, jax.Array | None]:
-    """The factor at `spot` of `term`'s cotangent as one aligned sum's term (`_transposed_term`): its
-    products, their spec entry, summed along the axes the factor's shape is one along and laid in `shape`,
-    and the term's `power` laid as they are."""
-    products, held, laid = _transposed_term(term, spot, axis, cotangent, power)
-    along = tuple(d for d, size in enumerate(held) if size == 1)
-    return products, (along if along else None, (held, shape)), laid
-
-
-def _factor_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, factors, cotangent: jax.Array,
-                       live: tuple[int, ...], compensated: bool = False,
-                       exponents: tuple[int | None, ...] = ()
-                       ) -> list[jax.Array]:
-    """Each `live` factor's cotangent of the aligned sum of `shape`'s terms of `factors` at `cotangent`: each
-    of the factor's places a term of one aligned sum in its shape (`_transposed_term`), the cotangent inside
-    its products, so an overflowing partial sum or one bit-formed is none, in the factor's type and
-    placement. Where its terms vary over manual axes the factor does not (a replicated factor beside split
-    ones in a checked `shard_map`), their digits are pooled over those axes before the one rounding
-    (`_segmented`'s axes, every device walking the same digits): rounded on each device first, `(1 +
-    2^-23)(1 - 2^-23)` beside `-1` summed to 0, not `-2^-46`. The pullback of a declared
-    rule (`generation.linear_map`'s, `traced_tangent`), its value alone: reverse mode past it takes `apply`'s
-    declared derivatives. Each term's power (`exponents`' places among `factors`) scales its cotangent's
-    products as it scaled the term's; `compensated` as `aligned_sum` takes it, its value the cotangents'."""
-    from dew.nn.sharding import placed_like, varying
-
-    gradients = []
-    for place in live:
-        factor = factors[place]
-        terms, laid, powers = [], [], []
-        for index, term in enumerate(shape):
-            axis, value = spec[index]
-            given = cotangent if value is None else cotangent.reshape(value[0])
-            power = None if not exponents or exponents[index] is None else factors[exponents[index]]
-            for spot, at in enumerate(term):
-                if at == place:
-                    others = [factors[other] for other in term]
-                    products, held, raised = _cotangent_term(others, spot, axis, given, factor.shape, power)
-                    terms.append(products)
-                    laid.append(held)
-                    powers.append(raised)
-        # The manual axes its terms vary over and the factor does not, its digits pooled over them; and those
-        # the factor varies over that its terms do not, the cotangent of each shard its own (a pooled sum's
-        # transpose, its cotangent replicated beside a replicated weight), varied
-        # inside the declared rule, so its transpose pools exact products too.
-        held, wanted = varying(terms, [power for power in powers if power is not None]), jax.typeof(
-            factor).mat.varying
-        pooled, varies = tuple(sorted(held - wanted)), tuple(sorted(wanted - held))
-        summed = _aligned_terms(terms, tuple(laid), pooled, varies, compensated=compensated,
-                                powers=None if all(power is None for power in powers) else powers)
-        gradients.append(placed_like(summed.astype(factor.dtype), jax.typeof(factor)))
-    return gradients
-
-
-def _aligned_directions(shape: tuple[tuple[int, ...], ...], spec: tuple, pooled: tuple[str, ...],
-                        varies: tuple[str, ...], compensated: bool, exponents: tuple[int | None, ...],
-                        factors, directions, live: tuple[int, ...], value) -> jax.Array:
-    """`aligned_sum`'s tangent in its `live` factors' `directions` (`value` the sum's type alone, row 8757):
-    every term with one live factor replaced by its direction, a place's terms side by side, in one aligned
-    sum over its `pooled` manual axes as its value is, each moved term under its term's power, `compensated`
-    as `aligned_sum` takes it (`Multilinear.expanded`)."""
-    from dew.nn.sharding import placed_like
-
-    moving = dict(zip(live, directions, strict=True))
-    placed = [(spot, index) for spot in range(max(map(len, shape)))
-              for index, term in enumerate(shape) if spot < len(term) and term[spot] in moving]
-    moved = [(*(factors[at] for at in shape[index][:spot]), moving[shape[index][spot]],
-              *(factors[at] for at in shape[index][spot + 1:])) for spot, index in placed]
-    # In the value's layout inside the sum, which reverse mode then sums inside it too (row 8757).
-    laid = tuple((axis, (value.shape, value.shape) if held is None else held)
-                 for axis, held in (spec[index] for _, index in placed))
-    powers = _powered(tuple(exponents[index] if exponents else None for _, index in placed), factors)
-    summed = _aligned_terms(moved, laid, pooled, varies, powers=powers, compensated=compensated)
-    return placed_like(summed, value)
-
-
-def _aligned_cotangents(shape: tuple[tuple[int, ...], ...], spec: tuple, pooled: tuple[str, ...],
-                        varies: tuple[str, ...], compensated: bool, exponents: tuple[int | None, ...],
-                        factors, cotangent: jax.Array, live: tuple[int, ...]) -> list[jax.Array]:
-    """`_factor_cotangents` as the multilinear law's pullback takes it (`Multilinear.pulled`)."""
-    del pooled, varies
-    return _factor_cotangents(shape, spec, factors, cotangent, live, compensated, exponents)
-
-
 _aligned = bind(
-    Statement("test_an_aligned_sum_holds_every_order", nondiff_argnums=(0, 1, 2, 3, 4, 5), law=Multilinear(
-        _aligned_directions, _aligned_cotangents,
-        held=lambda *static: tuple(index for index in static[5] if index is not None))),
+    Statement("test_an_aligned_sum_holds_every_order", nondiff_argnums=(0, 1, 2, 3, 4, 5),
+              law=Multilinear(_aligned_terms)),
     Realization(_aligned_value, kind=Protected()))
-"""The aligned sum's value (`_aligned_value`) bound under its multilinear law: its tangent in its factors
-(no power: an integer has none) every term's with one factor's direction, in one aligned sum."""

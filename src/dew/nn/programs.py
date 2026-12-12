@@ -194,13 +194,18 @@ def reached_tangent(tangent: Callable, primals: Sequence, directions: Iterable, 
     (`reached`) the leaf of `zeros` (a tree like its output) in its place: the caller's symbolic zero, which a
     traced `jax.jvp` hands back as an array of zeros (`dew.nn.derivatives.held_tangent`,
     `generation.linear_map`'s tangent)."""
+    found, held = reached_outputs(tangent, primals, directions)
+    return jax.tree.map(lambda live, each, zero: each if live else zero, held, found, zeros)
+
+
+def reached_outputs(function: Callable, primals: Sequence, directions: Iterable):
+    """Execute one trace and identify the outputs reached by the directions in its input tree."""
     given = (tuple(primals), tuple(directions))
-    closed, shape = jax.make_jaxpr(tangent, return_shape=True)(*given)
-    found = jcore.jaxpr_as_fun(closed)(*jax.tree.leaves(given))
+    closed, shape = jax.make_jaxpr(function, return_shape=True)(*given)
     structure = jax.tree.structure(shape)
+    found = jcore.jaxpr_as_fun(closed)(*jax.tree.leaves(given))
     held = reached(closed.jaxpr, len(jax.tree.leaves(given[1])))
-    return structure.unflatten([each if reaches else zero for each, reaches, zero
-                                in zip(found, held, structure.flatten_up_to(zeros), strict=True)])
+    return structure.unflatten(found), structure.unflatten(held)
 
 
 def shape_of(atom) -> tuple[int, ...]:
@@ -1164,7 +1169,15 @@ def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[C
     input made by its `loads` entry where an equation first reads it: a kernel's program that holds a
     parameter from its first use, not from the program's start (an attention prologue's rotation angles,
     loaded after its norm, `attention_mosaic_forward._prologued`)."""
-    values = dict(zip(jaxpr.constvars, consts, strict=True)) | dict(zip(jaxpr.invars, given, strict=False))
+    return interpreted(jaxpr, consts, given, bound, loads=loads)
+
+
+def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, given: Sequence,
+                bind: Callable[[jcore.JaxprEqn, list], Sequence], *,
+                loads: Sequence[Callable[[], jax.Array]] = ()) -> list:
+    """Replay equations with a custom binding. Trailing inputs are loaded once on first use."""
+    values = dict(zip(jaxpr.constvars, consts, strict=True))
+    values.update(zip(jaxpr.invars[:len(given)], given, strict=True))
     pending = dict(zip(jaxpr.invars[len(given):], loads, strict=True))
 
     def read(atom):
@@ -1175,7 +1188,7 @@ def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[C
         return values[atom]
 
     for equation in jaxpr.eqns:
-        values.update(zip(equation.outvars, bound(equation, [read(atom) for atom in equation.invars]),
+        values.update(zip(equation.outvars, bind(equation, [read(atom) for atom in equation.invars]),
                           strict=True))
     return [read(atom) for atom in jaxpr.outvars]
 
@@ -1201,11 +1214,6 @@ def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> l
     the derivative (`dew.nn.kernels.norm_swiglu`'s `_Logical`, a row kernel's epilogue on a tile of a row's
     columns; `attention_mosaic_program.BlockPlan.sliced`, an output hook's program on a block of its tile's
     columns)."""
-    values = dict(zip(jaxpr.constvars, consts, strict=True)) | dict(zip(jaxpr.invars, args, strict=True))
-
-    def read(atom):
-        return atom.val if isinstance(atom, jcore.Literal) else values[atom]
-
     def shaped(value):
         return tuple(tile) if isinstance(value, tuple) and tuple(value) == logical else value
 
@@ -1215,17 +1223,14 @@ def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> l
         return jax.make_jaxpr(
             lambda *operands: on_tile(program, program.consts, logical, tile, *operands))(*avals)
 
-    for equation in jaxpr.eqns:
-        given = [read(atom) for atom in equation.invars]
+    def tiled(equation, given):
         if equation.primitive is jax.lax.cond_p and not isinstance(given[0], Tracer):
             # A conditional whose index is known (a predicate the activation closes over, a constant in its
             # graph) is the branch it names, run on the tile: Pallas's Triton lowering takes a traced index
             # alone (its rule reads the index's MLIR type; a constant has none).
             branch = equation.params["branches"][int(np.asarray(given[0]))]
-            values.update(zip(equation.outvars, on_tile(branch.jaxpr, branch.consts, logical, tile,
-                                                        *given[1:]), strict=True))
-            continue
-        # Each program it runs within it, a call's or each branch's (`programs.with_bodies`), retraced.
+            return on_tile(branch.jaxpr, branch.consts, logical, tile, *given[1:])
         params = with_bodies({key: shaped(value) for key, value in equation.params.items()}, retraced)
-        values.update(zip(equation.outvars, bound(equation, given, params), strict=True))
-    return [read(atom) for atom in jaxpr.outvars]
+        return bound(equation, given, params)
+
+    return interpreted(jaxpr, consts, args, tiled)

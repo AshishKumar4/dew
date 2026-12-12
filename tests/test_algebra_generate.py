@@ -111,7 +111,9 @@ def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects
     fields = jax.jit(lambda x: (jax.lax.bitcast_convert_type(x, jnp.int32) >> 23,
                                 jax.lax.bitcast_convert_type(x, jnp.int32) & 0x7FFFFF))
     read, _ = printed.formed(jax.make_jaxpr(lambda x: fields(x)[0])(jnp.zeros((4,), jnp.float32)))
-    assert "8388607" not in read.render("form") and "0x7fffff" not in read.render("form").lower(), read
+    exponent = printed.loaded_module(read.render("form"), "fields")["form"]
+    np.testing.assert_array_equal(exponent(gate)[0], fields(gate)[0])
+    assert all(eq.primitive is not jax.lax.and_p for eq in jax.make_jaxpr(exponent)(gate).jaxpr.eqns)
 
 
 def exponentials(x):

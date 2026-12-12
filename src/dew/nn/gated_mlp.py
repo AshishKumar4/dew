@@ -14,6 +14,7 @@ The fused MLP runs where its selector (`GATED_MLP`) takes it: named (`generation
 
 import contextlib
 import dataclasses
+import functools
 import math
 from collections.abc import Callable, Sequence
 
@@ -24,13 +25,14 @@ from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.nn import activations
+from dew.nn import activations, precision_values
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Staged, Statement, bind
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import INHERENT, Choice, chosen, gpu_target
 from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
+from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -64,6 +66,9 @@ class GatedCase:
     hook: Callable[[jax.Array, jax.Array], jax.Array] | None
     """The gated product's hook (`activations.gated_hook` of the activation and its limit), which the paired
     product's epilogue and the down product's prologue trace; None where the activation has no hook."""
+    gated: tuple[str, float | None] | None = None
+    """The activation and limit the hook is made from (`activations.gated_hook`), which a price is shared by
+    (`priced`); None where a caller hands its own hook."""
     grouped: bool = False
     paired: bool = True
     down_prologue: bool = True
@@ -334,24 +339,41 @@ def priced(case: GatedCase) -> str:
     """The fused MLP's preference (`GATED_MLP`): fused where the cost model prices the paired gate and up
     product with the gated product in its epilogue below the two products apart and the gated product after
     them (`fused_gemm.priced`, on the target's rates, so per family and shape: the down product is plain
-    either way); apart where it does not, where the call is grouped (its gathered region no price states) or
-    no hook forms the gated product. The receipts held: on a GH200 at 8,192 rows fused on par with apart
-    in forward and training, at 12,288 behind in forward (1.12) and on par in training (1.04 to 1.05); on an
-    A100 at 8,192 the wide form on par (row 1958)."""
-    from dew.nn.kernels import fused_gemm
+    either way); apart where it does not, and with nothing traced where neither fused form could take the
+    call (grouped, biased, unpaired, of unlike projections, or of no hook made from an activation). Held
+    receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
+    behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
+    one activation, shape, dtype and precision on one target (`_paired_cheaper`)."""
+    from dew.algebra.cost import pricing_key
 
-    if case.grouped or case.kernels is None or case.hook is None:
+    if (case.grouped or case.kernels is None or case.hook is None or case.gated is None or case.biased
+            or not case.uniform or not case.paired):
         return 'apart'
-    gate, _ = case.kernels
-    (rows, depth), hidden, dtype = case.rows.shape, gate.shape[-1], case.dtype
-    hook = case.hook
+    (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
+    precision = precision_values.effective_precision(case.precision)
+    return 'fused' if _paired_cheaper(case.gated, rows, depth, hidden, case.dtype, precision,
+                                      pricing_key(gpu_target())) else 'apart'
+
+
+@functools.lru_cache(maxsize=256)
+def _paired_cheaper(gated: tuple[str, float | None], rows: int, depth: int, hidden: int, dtype: jnp.dtype,
+                    precision: jax.lax.PrecisionLike, target: GpuTarget) -> bool:
+    """Whether the paired product of `rows` over `[depth, hidden]` kernels with `gated`'s product in its
+    epilogue prices below the products apart on `target` (`priced`); false where `target` states no tensor
+    rate, the hook untraced."""
+    from dew.nn.kernels import fused_gemm
+    from dew.nn.kernels.templates import cost
+
+    if cost.rates(target, device=True).tensor is None:
+        return False
+    hook = activations.gated_hook(*gated)
     paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
     consumers = jax.make_jaxpr(lambda product: hook(product[:, :hidden], product[:, hidden:]))(paired).jaxpr
     region = fused_gemm.Region(
-        rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=case.precision,
+        rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + 2 * hidden) * depth * dtype.itemsize), consumers=consumers,
         captured_bytes=0.0, output_bytes=float(rows * hidden * dtype.itemsize))
-    return 'fused' if fused_gemm.priced(region, gpu_target())[2] else 'apart'
+    return fused_gemm.priced(region, target)[2]
 
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)), priced)
@@ -387,8 +409,8 @@ def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
         kernels=None if kernels is None else (jax.ShapeDtypeStruct(kernels[0].shape, dtype),
                                               jax.ShapeDtypeStruct(kernels[2].shape, dtype)),
         whole=placement is not None or launched_whole(x, kernels),
-        precision=gate.precision, hook=activations.gated_hook(activation, limit), names=names,
-        placement=placement, unclamped_swiglu=activation == "swiglu" and limit is None)
+        precision=gate.precision, hook=activations.gated_hook(activation, limit), gated=(activation, limit),
+        names=names, placement=placement, unclamped_swiglu=activation == "swiglu" and limit is None)
 
 
 def _placement(x: jax.Array, projections_: Sequence[nn.Module], kernels: tuple[jax.Array, ...]):
@@ -567,20 +589,9 @@ def _wide_packed_primal(spec, rows, kernel):
                                   interpret_on_cpu=spec.interpret_on_cpu)
 
 
-def _wide_packed_kept(spec, rows, kernel):
-    """The wide producer's value and its rounded product in its native `[run, 2, GROUP]` order, which the
-    staged law's tangent reads as the kernel wrote it (`Staged`): the packed SwiGLU pull writes its
-    cotangent in that same order, and plain dense products consume it."""
-    rounded, hidden = spec.projections(rows, kernel)
-    return hidden, rounded
-
-
 def _wide_packed_product(spec, rows, kernel):
-    """The wide producer's inner stage: its gate and up products as one dense product in the operands' dtype,
-    as a 16-bit layer's (`dense._sixteen_bit_widened`): reverse mode transposes it into that dtype's
-    products of the cotangent, where one summed in fp32 and rounded transposed into fp32 products behind
-    upcasts (an A100's wide training, two fp32 GEMMs of 6.8 and 7.2 ms against the apart form's 16-bit 3.3 ms
-    ones, row 1958)."""
+    """The wide producer's inner product in the operand dtype. Its transpose then also multiplies in
+    that dtype, so training a 16-bit layer needs no fp32 products behind upcasts."""
     from dew.nn.kernels.xla_products import xla_dot
 
     return xla_dot(rows, kernel.astype(rows.dtype), precision=spec.precision).astype(spec.dtype)
@@ -595,7 +606,7 @@ def _wide_packed_activated(spec, rounded):
 
 _wide_packed_rule = bind(
     Statement("test_a_wide_mlp_holds_every_order", nondiff_argnums=(0,),
-              law=Staged(_wide_packed_kept, _wide_packed_product, _wide_packed_activated)),
+              law=Staged(_WideSpec.projections, _wide_packed_product, _wide_packed_activated)),
     Realization(_wide_packed_primal, kind=KernelGlue()))
 """The wide producer bound under its staged law: its tangent the dense product's direction through the
 SwiGLU at the rounded product the kernel wrote, never formed again."""

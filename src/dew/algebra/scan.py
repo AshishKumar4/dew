@@ -1710,11 +1710,11 @@ def _portable(left, right):
     return recurrence_algebra.portable("product", left, right)
 
 
-def _inverse_cotangent(lower, d_lower):
-    """The overlaps' cotangent of `(I + overlaps)^-1 - I` (`lower`) from its own: with `X = I + lower`,
-    `-X^T d_lower X^T` below the diagonal."""
-    back = _applied(lower.T, d_lower)
-    return _below(-_applied(lower, back.T).T)
+def _inverse_tangent(lower, d_overlaps):
+    """The tangent of `(I + overlaps)^-1 - I` (`lower`) along `d_overlaps`, the inverse's law: with
+    `X^-1 = I + lower`, `d(X^-1) = -X^-1 d_overlaps X^-1`, strictly lower as both are. Linear in its
+    direction, so its reverse is its transpose (`_lowered_rule`), derived, never stated beside it."""
+    return _below(-_applied(lower, _applied(lower.T, _below(d_overlaps).T).T))
 
 
 def _applied(lower, given):
@@ -1729,16 +1729,19 @@ def _below(square):
 
 @functools.cache
 def _lowered_rule() -> Callable:
-    """`_doubled` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by its
-    inverse's own transpose (`_lowered`'s), forward mode and every order above it by the doubling's tangent,
+    """`_doubled` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by the
+    transpose of the inverse's law (`_inverse_tangent`), forward mode and every order above it by the
+    doubling's tangent,
     so a `jax.jvp` of the derived forms runs where a custom VJP alone refused it."""
     def forward(overlaps):
         lower = _doubled(overlaps)
         return lower, lower
 
     def pulled(lower, operands, d_lower, live):
-        del operands
-        return (_inverse_cotangent(lower, d_lower),) if live else ()
+        # The law's transpose (`jax.linear_transpose`): the overlaps' cotangent derived from the tangent.
+        if not live:
+            return ()
+        return jax.linear_transpose(functools.partial(_inverse_tangent, lower), operands[0])(d_lower)
 
     return bind(Statement("test_the_derived_delta_rule_chunks_hold_their_orders", meaning=_doubled),
                 Realization(_doubled, pulled=pulled, forward=forward))
