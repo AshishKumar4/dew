@@ -132,7 +132,7 @@ class Kept(NamedTuple):
     """`_system_back`'s system's gradient."""
     values: jax.Array | None
     values_beta: jax.Array | None
-    """`_values_back`'s values' gradient and beta's through `u`."""
+    """`_system_back`'s values' gradient and beta's through `u`."""
     keys: jax.Array | None
     keys_beta: jax.Array | None
     keys_after: jax.Array | None
@@ -163,7 +163,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     """The fast backward of the gated delta rule, a decay a head (`forward`'s, `g` `[B, T, HV]`), in a 16-bit
     call, or of a call without it whose form it takes (`fast_backward_form`): `(dq, dk, dv, dg, dbeta, dh0,
     dskip, dentries, dreads)` for `do`, `dfinal`, fla's DAG through the algebra's backward tile functions
-    (`_local_back`, `_reverse`, `_scores_back`, `_query_key`, `_system_back`, `_values_back`, `_keys_back`),
+    (`_local_back`, `_reverse`, `_scores_back`, `_query_key`, `_system_back`, `_keys_back`),
     the decay's gradient summed token by token (`algebra.summed_pairs`, `algebra.summed_ranges`) and memory's
     decay added, a key head's value heads summed; reusing `inverse` and `kept` where given (`kept_forward`'s).
     Its rounding is fla's (mamba_ssm's for a `rounded` call without the delta rule; another holds its
@@ -221,8 +221,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     if delta:
         # The system's rows and the weights the reads' where the call erases along reads of its own.
         rows_of = run.k if run.reads is None else run.reads
-        d_l = _system_back(run.a, rows_of, run.v, dw, dv2, *run.prefix, run.beta, run.taken, call)
-        dv, dbeta_u = _values_back(run.a, run.v, dv2, run.beta, run.taken, call)
+        d_l, dv, dbeta_u = _system_back(run.a, rows_of, run.v, dw, dv2, *run.prefix, run.beta, run.taken,
+                                        call)
         dk_w, *rest = _keys_back(run.a, run.k, dw, d_l, *run.prefix, run.beta, run.taken, call,
                                  reads=run.reads)
         d_reads = rest.pop(0) if run.reads is not None else None
@@ -438,7 +438,7 @@ def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_d
 # functions, `algebra.local_gradient` ... `algebra.summed_ranges`), a 16-bit call's: the memory's reverse
 # recurrence a sequence at a time (`_reverse`), each chunk's scores' gradient (`_scores_back`), the queries',
 # keys' and weights' gradients a key block of a chunk at a time (`_query_key`), and the WY representation's
-# (`_system_back`, `_values_back`, `_keys_back`); each launch writes its decay's terms a chunk and value
+# (`_system_back`, `_keys_back`); each launch writes its decay's terms a chunk and value
 # head, its pairs' summed token by token (`summed_pairs`) and its ranges' by XLA's cumulative sums, which
 # XLA adds.
 
@@ -1879,11 +1879,13 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
 
 @lowered_once
 def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
-    """`dL [R, HV * C]` as `call.held`: the WY representation's backward's system part a chunk and value head
-    at a time (fla's prepare_wy_repr_bwd's, `algebra.system_gradient`) from `w`'s and `u`'s gradients `dw`,
-    `du` (`call.held`) and the inverse `a` less its unit diagonal (`_solved`'s), which `_keys_back` takes.
-    Apart from `_keys_back` and `_values_back`, each launch's tiles a thread's registers hold (in one they
-    spill)."""
+    """`(dL [R, HV * C], dv [R, HV * Dv])` as `call.held` and `dbeta [HV, R]` fp32: the WY representation's
+    backward's system and values parts a chunk and value head at a time (fla's prepare_wy_repr_bwd's,
+    `algebra.system_gradient`, `algebra.values_gradient`) from `w`'s and `u`'s gradients `dw`, `du`
+    (`call.held`) and the inverse `a` less its unit diagonal (`_solved`'s): the system's gradient, which
+    `_keys_back` takes, then the values' gradient and beta's through `u` from the inverse, values and `du` the
+    launch streamed for the system's, read once. Apart from `_keys_back`, whose tiles beside these a thread's
+    registers do not hold."""
     chunk, vb = call.chunk, call.value_block
     width, value_width, family = call.width, call.value_width, call.family
     held, given = call.held, call.given
@@ -1893,7 +1895,7 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
     staged = list(dict.fromkeys(shapes))
 
     def program(at, a_ref, k_ref, v_ref, dw_ref, du_ref, hi_ref, lo_ref, beta_ref, column_hi_ref,
-                column_lo_ref, taken_ref, dl_ref, *, streams, staging, landing):
+                column_lo_ref, taken_ref, dl_ref, dv_ref, dbeta_ref, *, streams, staging, landing):
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
         square, keyed, valued = (staging[staged.index(shape)] for shape in shapes)
@@ -1911,16 +1913,22 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
 
             gate, low = family.rows_of(hi_ref.at[h, span]), family.rows_of(lo_ref.at[h, span])
             beta = family.rows_of(beta_ref.at[h, span])
+            lower = stream_tile(slots, "lower", held)
             issue = Issuer(call, {"inverse_t": square, "inverse_l": square, "inverse_dx": keyed,
                                   "inverse_du": valued})
             d_l = algebra.system_gradient(
-                stream_tile(slots, "lower", held), functools.partial(column, "keys", given),
+                lower, functools.partial(column, "keys", given),
                 width // call.block, functools.partial(value_column, "values", given), value_width // vb,
                 functools.partial(column, "w_grads", held), functools.partial(value_column, "u_grads", held),
                 beta, gate, low, held.dtype, issue, issue.summed,
                 laid=(family.columns_of(column_hi_ref.at[h, span]),
                       family.columns_of(column_lo_ref.at[h, span])))
             held.store(dl_ref, d_l, row, chunk, h * chunk, chunk, family=family, smem=landing["square"])
+            stored = block_stored(call, dv_ref, row, h * value_width, landing["block"], width=vb)
+            family.vector_written(dbeta_ref.at[h, span], algebra.values_gradient(
+                lower, functools.partial(value_column, "values", given), value_width // vb,
+                functools.partial(value_column, "u_grads", held), beta, held.dtype,
+                Issuer(call, {"inverse_t": valued}), emit=stored))
             return carry, accumulators
 
         return mosaic.Walk(views, step)
@@ -1928,11 +1936,14 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
     tiles = stream_blocks(lower=((chunk, chunk), held), keys=((chunk, width), given),
                           values=((chunk, value_width), given), w_grads=((chunk, width), held),
                           u_grads=((chunk, value_width), held))
-    # The weighted keys' and values' products into the inverse's gradient, and its products through it: the
-    # model's.
-    model = 2 * chunk * chunk * (width + value_width + 2 * chunk)
-    # A block's keys or values scaled, narrow, beside the inverse's gradient; then it masked, its products
-    # through the inverse and the pairs' decays with their masks (`algebra.system_gradient`).
+    # The weighted keys' and values' products into the inverse's gradient, its products through it, and the
+    # inverse's product into each value block's gradient: the model's.
+    model = 2 * chunk * chunk * (width + 2 * value_width + 2 * chunk)
+    # Where products overlap (warpgroup MMA's), the values' phase holds the write gates' and their gradient's
+    # rows, and past two value blocks the next block's values loaded beside them (unstated, wide values
+    # claim a residency whose cap spills).
+    overlapping = ((held_tile(call.given, chunk, vb) if value_width // vb > 2 else []) + [f32(chunk, 4)] * 2
+                   if call.family.products_overlap else [])
     held_tiles = Held(phases=(
         # In turn: the weights' and the values' gradients against the scaled keys and values read transposed
         # ('inverse_dx', 'inverse_du'); then the masked gradient against the inverse read transposed and the
@@ -1950,72 +1961,19 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
         + largest_live_set(
             product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_transposed=True,
                               lhs_staged=True),
-            product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_staged=True))))
-    return launch_kernel(program, call, rows=1, out_type=held.shape(call.heads * chunk),
-                         grid=(call.chunks, call.heads),
-                         grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(10),
-                         steps=1, model=model,
-                         held=held_tiles,
-                         staging=staging_tiles(call.family, held, *staged),
-                         landing={"square": held.landing(chunk, chunk)})(a, k, v, dw, du, hi, lo, beta, hi,
-                                                                         lo,
-                                                                         taken)
-
-
-@lowered_once
-def _values_back(a, v, du, beta, taken, call: Call):
-    """`dv [R, HV * Dv]` as `call.held` and `dbeta [HV, R]` fp32: the WY representation's backward's values'
-    part a chunk and value head at a time (`algebra.values_gradient`): the values' gradient and beta's
-    through `u`."""
-    chunk, vb = call.chunk, call.value_block
-    value_width, family = call.value_width, call.family
-    held, given = call.held, call.given
-
-    def program(at, a_ref, v_ref, du_ref, beta_ref, taken_ref, dv_ref, dbeta_ref, *, streams, staging,
-                landing):
-        n, h = at["chunks"], at["heads"]
-        row, span = n * chunk, pl.ds(n * chunk, chunk)
-        (staged,) = staging
-        views = stream_views(lower=held.views(a_ref, row, chunk, h * chunk, chunk),
-                             values=given.views(v_ref, row, chunk, h * value_width, value_width),
-                             u_grads=held.views(du_ref, row, chunk, h * value_width, value_width))
-
-        def step(index, slots, carry, accumulators):
-            del index
-
-            column = functools.partial(column_tile, call, slots, width=vb)
-            stored = block_stored(call, dv_ref, row, h * value_width, landing["block"], width=vb)
-
-            family.vector_written(dbeta_ref.at[h, span], algebra.values_gradient(
-                stream_tile(slots, "lower", held), functools.partial(column, "values", given),
-                value_width // vb, functools.partial(column, "u_grads", held),
-                family.rows_of(beta_ref.at[h, span]), held.dtype, Issuer(call, {"inverse_t": staged}),
-                emit=stored))
-            return carry, accumulators
-
-        return mosaic.Walk(views, step)
-
-    tiles = stream_blocks(lower=((chunk, chunk), held), values=((chunk, value_width), given),
-                          u_grads=((chunk, value_width), held))
-    out_type = (held.shape(call.heads * value_width),
-                jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
-    model = 2 * chunk * chunk * value_width
-    # A value block's gradient in fp32 and narrow, its product through the inverse, and the values in fp32;
-    # where products overlap (warpgroup MMA's), the write gates' and their gradient's rows, and past two value
-    # blocks the next block's values loaded beside them (unstated, wide values claim a residency whose cap
-    # spills).
-    overlapping = ((held_tile(call.given, chunk, vb) if value_width // vb > 2 else []) + [f32(chunk, 4)] * 2
-                   if call.family.products_overlap else [])
-    held_tiles = Held(phases=(
+            product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_staged=True)),
+        # A value block's gradient in fp32 and narrow, the inverse read transposed against it ('inverse_t',
+        # `algebra.values_gradient`), and the values in fp32.
         [f32(chunk, vb)] * 3 + held_tile(held, chunk, vb) + overlapping
-        # The inverse read transposed against a value block's gradient ('inverse_t',
-        # `algebra.values_gradient`).
-        + product_fragments(call, (held, chunk, chunk), (held, chunk, vb)),))
+        + product_fragments(call, (held, chunk, chunk), (held, chunk, vb))))
+    out_type = (held.shape(call.heads * chunk), held.shape(call.heads * value_width),
+                jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
     return launch_kernel(program, call, rows=1, out_type=out_type, grid=(call.chunks, call.heads),
-                         grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(4),
-                         steps=1, model=model,
-                         held=held_tiles, staging=staging_tiles(call.family, held, (chunk, vb)),
-                         landing={"block": held.landing(chunk, vb)})(a, v, du, beta, taken)
+                         grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(10),
+                         steps=1, model=model, held=held_tiles,
+                         staging=staging_tiles(call.family, held, *staged),
+                         landing={"square": held.landing(chunk, chunk), "block": held.landing(chunk, vb)})(
+        a, k, v, dw, du, hi, lo, beta, hi, lo, taken)
 
 
 @lowered_once
