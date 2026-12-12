@@ -41,7 +41,7 @@ def on_its_platform():
 
 
 def test_the_written_modules_are_what_generation_writes(on_its_platform):
-    """Every generated module is what generation writes (`--check`), so a changed rule lands as reviewed code."""
+    """The generated modules reproduce the reviewed code under `--check`."""
     with jax.default_matmul_precision(None):
         made = generate.generate(check=True)
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
@@ -63,7 +63,7 @@ def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
 
 
 def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects():
-    """Component sharing joins a literal's dtype anchor with another slot only where every copy fills them alike
+    """A literal's dtype anchor can share a slot only where every copy fills them alike
     (row 15684)."""
     from dew.algebra import _component_sharing, printed
 
@@ -126,7 +126,7 @@ def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_writte
 
 @pytest.mark.parametrize(("name", "policy"), FORMS, ids=[f"{name}-{policy}" for name, policy in FORMS])
 def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
-    """Each generated form holds check 1 against its declaration on its own draws and each adversarial family."""
+    """Generated forms hold check 1 on the original and adversarial draws."""
     form = generate.DECLARATIONS[name]
     if isinstance(form, generate.TangentForm):
         _assert_tangent_on_par(name, form, policy)
@@ -143,7 +143,7 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
 
 
 def _assert_tangent_on_par(name: str, form: generate.TangentForm, policy: str) -> None:
-    """A derived tangent's generated form through its binder, rows doubled, beside its transpose, holds check 1
+    """The generated tangent and its transpose, bound at twice the row count, hold check 1
     against JAX's derivative of its meaning or the site's former arithmetic, on each of its families."""
     for case in form.cases.operands:
         wide = any(jnp.dtype(primal.dtype) == jnp.float64 for primal in case)

@@ -1374,8 +1374,8 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
     anchored_keys = {terms.key(term) for term in anchors}
     facts: list = []
     sides = (_bind.int_lit(0), _bind.int_lit(1))
-    slots = ((assigned, term) for assigned, group in (
-        (slot, reductions), (anchor_slot, anchors), (hi_slot, scales), (scale_slot, scales)) for term in group)
+    groups = ((slot, reductions), (anchor_slot, anchors), (hi_slot, scales), (scale_slot, scales))
+    slots = ((assigned, term) for assigned, group in groups for term in group)
     for index, (assigned, term) in enumerate(slots):
         handle, place = ref(term), _bind.int_lit(index)
         facts.append(set_(assigned(handle)).to(place))
@@ -1415,7 +1415,8 @@ def _param_move_facts(region: terms.Region) -> list:
             permutation = list(params["permutation"])
             facts.extend(fact(lays, index, axis, permutation.index(axis)) for axis in range(len(permutation)))
         elif primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-            facts.extend(fact(lays, index, axis, to) for axis, to in _moved(primitive, params, layouts[index]))
+            moves = _moved(primitive, params, layouts[index])
+            facts.extend(fact(lays, index, axis, to) for axis, to in moves)
         elif kind == "reduction":
             reduced = {int(axis) for axis in params["axes"]}
             facts.extend(fact(reduces, index, axis, axis - sum(r < axis for r in reduced))

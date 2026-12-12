@@ -63,7 +63,7 @@ def _scaled(operand: terms.Term, value: Callable[[terms.Term], jax.Array]) -> tu
     return (value(operand),)
 
 
-def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping[Hashable, jax.Array], *,
+def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, jax.Array], *,
               product: Callable[..., jax.Array] | None = None,
               chosen: Mapping[Hashable, terms.Term] | None = None,
               exponential: tuple[str, Callable[..., jax.Array]] | None = None,

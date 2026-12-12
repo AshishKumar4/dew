@@ -56,7 +56,7 @@ def gate(function, draw, seeds: int = 8):
 
 
 def test_the_accurate_policy_takes_the_log_sum_exp_fold_whose_error_its_written_form_misses():
-    """Under the accurate policy the softmax through its log-sum-exp takes `exp(s - m) / t`, no logarithm left;
+    """The accurate softmax uses `exp(s - m) / t` without a logarithm,
     under default numerics the cheapest admitted candidate."""
     admits = gate(softmax_with_lse, logits)
     accurate = choose(softmax_with_lse, OPERANDS * 3, accurate=True, saturation=algebra.SATURATION,

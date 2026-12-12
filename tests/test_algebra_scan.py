@@ -124,7 +124,7 @@ def gated_walk(forms, axes: dict, size: int = CHUNK):
 @pytest.mark.parametrize(("update_fn", "operands", "draw_fn"), [
     (gated_delta, GATED, gated_draw), (kimi_delta, KIMI, kimi_draw)], ids=["gated_delta", "kimi_delta"])
 def test_two_delta_rule_walks_merged_give_the_final_state(update_fn, operands, draw_fn):
-    """Two halves of a delta rule walk merged through the second's transfer hold check 1 against the token scan."""
+    """Merging two walks by the second transfer holds check 1 against the token scan."""
     forms = scan.derive_scan(scan.Scan(update_fn, gated_readout, operands, walked="time",
                                        state=((KEY, VALUE), jnp.float32)), saturation=SATURATION)
     half = TOKENS // CHUNK // 2
@@ -168,7 +168,7 @@ def scalar_gla(h, q, k, v, g, beta):
 @pytest.mark.parametrize(("update_fn", "operands"), [(scalar_gla, GATED), (gla, KIMI)],
                          ids=["a decay a head's", "a decay a key's"])
 def test_a_nan_key_reads_nan_through_a_decay_that_underflows(update_fn, operands):
-    """GLA's dual form reads a NaN key through a decay that underflows as NaN, as the recurrence does (row 8808)."""
+    """The dual GLA form propagates a NaN key across an underflowed decay (row 8808)."""
     declared = scan.Scan(update_fn, gated_readout, operands, walked="time", state=((KEY, VALUE), jnp.float32))
     rng = np.random.default_rng(8808)
     keys = rng.standard_normal((CHUNK, KEY))
@@ -239,7 +239,7 @@ def test_a_replayed_reads_mixed_derivative_keeps_cancellation_and_ieee_products(
 
 
 def test_a_scaled_reads_mixed_second_order_meets_its_scale_with_both_directions():
-    """A scaled read's mixed second order at scale 2^-80 is the finite 2^-60; a site's dot is the plain product's."""
+    """The read's mixed derivative keeps the scale across the two directions."""
     from dew.algebra import contraction
 
     read = contraction.scaled_contract("i,ij->j", np.float32(2.0 ** -80), np.dtype(np.float32))
@@ -319,7 +319,7 @@ def test_a_ratios_derivative_along_an_operand_narrower_than_its_domain_holds_its
 
 
 def test_a_plain_first_derivative_keeps_the_zero_of_a_direction_it_does_not_read():
-    """A first derivative's term reading no direction is a symbolic zero: its root's derivative is zero, not NaN."""
+    """A derivative independent of a direction has a zero tangent even through a root."""
     from dew.algebra import ratios, windows
 
     form = ratios.Ratio(((1.0, (("v", 0),)), (1.0, (("v", 1),))), (), 0, reduced=False, units=windows.Units(),

@@ -40,7 +40,7 @@ def test_each_contraction_states_its_own_length():
 
 
 def test_a_terms_constructor_read_once_answers_as_egglog_deconstructing_it():
-    """`terms.args_of` and `terms.made_by` answer as egglog's `get_callable_args` for every term a region holds,
+    """Compare the term readers with egglog's `get_callable_args` on every term in a region,
     through a derivation's method and function, under every constructor (row 14214)."""
     from egglog import get_callable_args, i64
 
@@ -159,7 +159,7 @@ def test_a_rewritten_clamps_derivative_is_zero_at_its_bounds_and_its_program_on_
 
 
 def test_a_clamp_is_priced_as_a_maximum_and_a_minimum_of_its_operand_read_once():
-    """A clamp's price is its operand's and a maximum and a minimum an element, its operand read once (row 7286)."""
+    """Clamp reads its operand once and pays for a min and a max per element (row 7286)."""
     def priced(fn):
         region = terms.region(jax.make_jaxpr(fn)(jnp.ones((64, 128), jnp.float32)))
         return written_price(region, cost.fused(setting.target("sm90"))).work
@@ -262,7 +262,7 @@ def test_a_rewrite_is_recorded_in_the_kernel_report():
 
 
 def test_a_pass_without_a_rule_set_leaves_its_rewrites_untaken():
-    """A pass leaving a set out admits none of its rewrites; a dev-time set, a derivation's defining set and an
+    """An omitted set contributes no rewrite. A dev-time set, a defining set and an
     unregistered name are refused."""
     from dew.algebra.program import passes
 
@@ -288,7 +288,7 @@ def test_a_pass_without_a_rule_set_leaves_its_rewrites_untaken():
 
 
 def test_a_programs_whole_pass_is_recorded_by_either_entry():
-    """Each program's whole pass is recorded in seconds by either entry (row 5339), at least its derivation's."""
+    """Both entries record the full pass time, including derivation (row 5339)."""
     x, y, a = rows(3, (8, 64), (8, 64), (8, 64))
     for run in (lambda: options.program(lambda x, y, a: two_sums(x, y, a)).compiled(x, y, a),
                 lambda: algebra.rewritten(two_sums)(x, y, a)):
@@ -305,8 +305,7 @@ def two_products_summed(a, x, y):
 
 
 def test_a_deep_computation_traced_twice_is_on_par_with_the_function():
-    """A chain of 40 steps reading each value twice, traced twice, holds check 1 rewritten; its skeletons are
-    shared objects, never walked path by path (train 902 F1)."""
+    """Rewriting two deep chains with repeated uses must preserve their numerical result."""
     def doubled(x):
         a = b = x
         for _ in range(40):
@@ -442,7 +441,7 @@ def test_a_template_walks_span_is_priced_at_its_gpus_kernel_step(generation_name
 
 
 def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
-    """A walk's dependent path waits on its products, barriers and cold copies at the part's measured latencies
+    """A walk waits for dependent products, barriers and cold copies at the measured latencies
     (rows 4123, 12371)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     assert target.product_latency and target.barrier_seconds and target.copy_latency, "a GH200's latencies"
@@ -620,7 +619,7 @@ def test_a_window_rewritten_under_another_matmul_precision_is_derived_again():
 
 
 def test_a_branch_a_pass_writes_an_ordered_effect_into_compiles_and_runs_both_ways():
-    """A conditional a pass writes an ordered effect into lowers with the effect's token and runs both branches
+    """A conditional rewritten with an ordered effect threads the token and runs both branches
     (row 12217)."""
     def branched(p, x):
         return jax.lax.cond(p, lambda x: x + 1, lambda x: x * 2, x)
@@ -683,7 +682,7 @@ def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
 
 
 def _mapped_over_rows(program, specs, devices: int = 2):
-    """`program` mapped per shard over `devices`, its inputs split as `specs` and its outputs along their rows."""
+    """Map `program` over `devices`, splitting inputs by `specs` and outputs by row."""
     from jax.sharding import Mesh, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:devices]), ("data",))

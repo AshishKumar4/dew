@@ -17,7 +17,7 @@ from dew.nn.numerics import Numerics
 
 
 def draw(seed: int = 7):
-    """Integer operands whose sums pass bf16's 256, every product and fp32 sum exact, as host arrays (rows 10096
+    """Host integer examples with exact products and fp32 sums above 256 (rows 10096
     on: a JAX draw ran on a prepare's compile-only device)."""
     rng = np.random.default_rng(seed)
     return (rng.integers(-7, 8, (256, 512)).astype(jnp.bfloat16),
@@ -33,9 +33,15 @@ def ran(fn, label: str, *operands):
     return ahead_arm(jax.jit(fn), label)(*operands)
 
 
-def _passed(fn, *operands, kernels: bool = True):
-    """`fn` under the algebra pass (`algebra.rewritten`, its kernels too where `kernels`), made where traced."""
-    return algebra.rewritten(fn, kernels=kernels)(*operands)
+def assert_gradients(label, candidate, reference, draw, *, truth=None):
+    """Compare every output and pulled operand with an independent widened program."""
+    from reference_error import assert_as_exact, with_gradients
+
+    def wide(*xs):
+        return reference(*(x.astype(jnp.float64) for x in xs))
+
+    assert_as_exact(jax.jit(with_gradients(candidate)), jax.jit(with_gradients(reference)), draw,
+                    label, seeds=8, truth_fn=with_gradients(truth or wide))
 
 
 def biased(x, w, bias, other):
@@ -126,14 +132,12 @@ LAYERS = [biased, escaping, widened, chained, gated, bare, kernel_gradient, grou
           scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
 
 
-def as_written(layer, *operands):
-    """`layer` as written over `operands`, prepared ahead where a part prepares (`ran`)."""
-    return ran(layer, f"{layer.__name__} as written", *operands)
-
-
-def under_the_pass(layer, *operands):
-    """`layer` under the pass with its kernels, prepared ahead where a part prepares (rows 10064 on)."""
-    return ran(functools.partial(_passed, layer), f"{layer.__name__} under the pass", *operands)
+def _compare(layer, *operands, kernels=True):
+    """Run the same exact example through the pass and through ordinary JAX."""
+    with generation.routes() as routes:
+        got = ran(algebra.rewritten(layer, kernels=kernels), f"{layer.__name__} under the pass", *operands)
+    assert_equal(got, ran(layer, f"{layer.__name__} as written", *operands))
+    return routes
 
 
 def assert_equal(got, expected):
@@ -162,21 +166,20 @@ def test_a_program_writing_a_ref_inside_a_nested_body_computes_as_written():
 
     x = np.random.default_rng(4783).standard_normal((4, 8)).astype(np.float32)
     with generation.assumed("sm90"):
-        assert_equal(under_the_pass(written, x), as_written(written, x))
+        _compare(written, x)
 
 
 @pytest.mark.parametrize("layer", LAYERS, ids=lambda layer: layer.__name__)
 @pytest.mark.parametrize(("generation_name", "named"), ARMS)
 def test_a_layer_under_the_pass_computes_what_it_does_as_written(layer, generation_name, named):
     """Each layer under the pass computes what it does as written, bitwise, in each arm (`ARMS`)."""
-    operands = draw()
     with generation.assumed(generation_name), generation.chosen(**named):
-        assert_equal(under_the_pass(layer, *operands), as_written(layer, *operands))
+        _compare(layer, *draw())
 
 
 @pytest.mark.parametrize("layer", [biased, chained, gated], ids=lambda layer: layer.__name__)
 def test_a_layers_gradient_under_the_pass_is_its_gradient_as_written(layer):
-    """Each layer's gradient under the pass on an H100 naming the template is its gradient as written, bitwise."""
+    """Each H100 template layer gives the original gradient bit for bit."""
     operands = draw()
     cotangent = np.random.default_rng(11).integers(-2, 3, (256, 256)).astype(jnp.bfloat16)
 
@@ -185,9 +188,7 @@ def test_a_layers_gradient_under_the_pass_is_its_gradient_as_written(layer):
 
     grad = jax.grad(loss(layer), argnums=(0, 1, 2))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        assert_equal(ran(functools.partial(_passed, grad, kernels=False), "the gradient under the pass",
-                         *operands),
-                     ran(grad, "the gradient as written", *operands))
+        _compare(grad, *operands, kernels=False)
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
@@ -252,9 +253,7 @@ def test_a_product_of_rows_in_several_axes_runs_the_template_and_computes_as_wri
     bitwise, its bias, a reordered side and a float32 cast in one layout plan (row 16004)."""
     operands = draw()
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        with generation.routes() as passed:
-            got = under_the_pass(layer, *operands)
-        assert_equal(got, as_written(layer, *operands))
+        passed = _compare(layer, *operands)
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
     assert layer is not batched_cast or any(route.choice == "gemm_epilogue" and route.kernel == "fused"
                                             for route in passed)
@@ -273,7 +272,7 @@ def test_a_product_no_region_holds_stays_as_written(kept):
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         if kept == "an empty axis":
             operands = (np.zeros((2, 3, 0), jnp.bfloat16), np.zeros((0, 4), jnp.bfloat16))
-            assert_equal(under_the_pass(batched_product, *operands), as_written(batched_product, *operands))
+            _compare(batched_product, *operands)
             return
         typed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(
             AbstractMesh((1,), (name,), axis_types=(AxisType.Auto,)), PartitionSpec()))
@@ -314,28 +313,23 @@ def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
     """An RMSNorm's normalization runs in each projection's prologue on an H100 naming the template, a model's
     norm opened in place, and the program holds check 1, gradients too."""
     from contract_support import normal_drawn
-    from reference_error import assert_as_exact, with_gradients
 
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
-    products = len(jax.tree.leaves(jax.eval_shape(layer, *shapes)))
+    sizes = (256, 512), (512, 256)
+    shapes = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in sizes)
+    leaves, tree = jax.tree.flatten(jax.eval_shape(layer, *shapes))
+    operands = normal_drawn(5096, *sizes, dtype=jnp.bfloat16)
+    cotangents = normal_drawn(5097, *(leaf.shape for leaf in leaves), dtype=jnp.bfloat16)
+
+    def drawn(seed):
+        return (*operands(seed), tree.unflatten(cotangents(seed)))
+
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        rewritten = algebra.rewritten(layer, kernels=True)
         with generation.routes() as found:
-            jax.jit(algebra.rewritten(layer, kernels=True)).trace(*shapes)
-        fused = [route for route in found if route.choice == "gemm_prologue" and route.kernel == "fused"]
-        assert len(fused) == products, [(route.choice, route.kernel) for route in found]
-
-        outputs = jax.eval_shape(layer, *shapes)
-        operands = normal_drawn(5096, (256, 512), (512, 256), dtype=jnp.bfloat16)
-        cotangents = normal_drawn(5097, *(leaf.shape for leaf in jax.tree.leaves(outputs)),
-                                  dtype=jnp.bfloat16)
-        # Each projection's own output and gradient, a cotangent of its own: two outputs swapped or one
-        # returned twice fail where their sum would not.
-        assert_as_exact(jax.jit(with_gradients(functools.partial(_passed, layer))),
-                        jax.jit(with_gradients(layer)),
-                        lambda seed: (*operands(seed), jax.tree.unflatten(jax.tree.structure(outputs),
-                                                                          list(cotangents(seed)))),
-                        f"{layer.__name__} under the pass", seeds=8,
-                        truth_fn=with_gradients(lambda *x: layer(*(a.astype(jnp.float64) for a in x))))
+            jax.jit(rewritten).trace(*shapes)
+        fused = [r for r in found if r.choice == "gemm_prologue" and r.kernel == "fused"]
+        assert len(fused) == len(leaves), found
+        assert_gradients(f"{layer.__name__} under the pass", rewritten, layer, drawn)
 
 
 def named_gate(x, w, up):
@@ -346,32 +340,8 @@ def named_gate(x, w, up):
     return gate * jax.lax.logistic(gate) * up
 
 
-@lowers("sm90")
-def test_a_named_products_consumers_are_its_epilogue_its_name_the_launchs_residual():
-    """A named product's SwiGLU is its epilogue and the name the launch's residual; the program holds check 1."""
-    from contract_support import normal_drawn
-    from reference_error import assert_as_exact, with_gradients
-
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        with generation.routes() as found:
-            traced = jax.jit(algebra.rewritten(named_gate, kernels=True)).trace(*shapes)
-        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), [
-            (route.choice, route.kernel) for route in found]
-        assert not [equation for equation in traced.jaxpr.jaxpr.eqns
-                    if equation.primitive is jax.lax.dot_general_p]
-        operands = normal_drawn(5098, (256, 512), (512, 256), (256, 256), dtype=jnp.bfloat16)
-        cotangent = normal_drawn(5099, (256, 256), dtype=jnp.bfloat16)
-        assert_as_exact(jax.jit(with_gradients(functools.partial(_passed, named_gate))),
-                        jax.jit(with_gradients(named_gate)),
-                        lambda seed: (*operands(seed), *cotangent(seed)), "a named gate under the pass",
-                        seeds=8,
-                        truth_fn=with_gradients(lambda *x: named_gate(*(a.astype(jnp.float64) for a in x))))
-
-
 def gated_mlp_product(x, w, up):
-    """A model's named gate projection and its marked SwiGLU region (`activations.gated_product`)."""
+    """A model's marked SwiGLU after a named gate projection."""
     from jax.ad_checkpoint import checkpoint_name
 
     from dew.nn import activations
@@ -380,37 +350,33 @@ def gated_mlp_product(x, w, up):
 
 
 @lowers("sm90")
-def test_a_models_gated_product_is_its_gate_projections_epilogue():
-    """A model's SwiGLU region after its named gate projection is the launch's epilogue, replayed as its
-    arithmetic on the tile, and the program holds check 1 against float64."""
+@pytest.mark.parametrize(("layer", "seed"), [(named_gate, 5098), (gated_mlp_product, 5101)],
+                         ids=["named gate", "model gated product"])
+def test_a_named_products_consumers_are_its_epilogue_its_name_the_launchs_residual(layer, seed):
+    """Both gate spellings fuse the projection and hold check 1 through their gradients."""
     from contract_support import normal_drawn
-    from reference_error import assert_as_exact, with_gradients
 
     from dew.nn import derivative_kinds
 
-    shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        with generation.routes() as found:
-            traced = jax.jit(algebra.rewritten(gated_mlp_product, kernels=True)).trace(*shapes)
-        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), [
-            (route.choice, route.kernel) for route in found]
-        left = [equation for equation in traced.jaxpr.jaxpr.eqns
-                if equation.primitive is jax.lax.dot_general_p
-                or isinstance(equation.params.get("kind"), derivative_kinds.Activation)]
-        assert not left, left
-    operands = normal_drawn(5101, (256, 512), (512, 256), (256, 256), dtype=jnp.bfloat16)
-    cotangent = normal_drawn(5102, (256, 256), dtype=jnp.bfloat16)
+    sizes = (256, 512), (512, 256), (256, 256)
+    shapes = tuple(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes)
+    operands = normal_drawn(seed, *sizes, dtype=jnp.bfloat16)
+    cotangent = normal_drawn(seed + 1, sizes[-1], dtype=jnp.bfloat16)
 
     def wide(x, w, up):
         return jax.nn.silu(x.astype(jnp.float64) @ w.astype(jnp.float64)) * up.astype(jnp.float64)
 
-    # Run as the H100's routes on this CPU: their kernels interpreted where it places them.
-    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
-        assert_as_exact(jax.jit(with_gradients(functools.partial(_passed, gated_mlp_product))),
-                        jax.jit(with_gradients(gated_mlp_product)),
-                        lambda seed: (*operands(seed), *cotangent(seed)),
-                        "a model's gated product under the pass", seeds=8, truth_fn=with_gradients(wide))
+    rewritten = algebra.rewritten(layer, kernels=True)
+    with generation.chosen(grouped_matmul="mosaic"):
+        with generation.assumed("sm90"), generation.routes() as found:
+            trace = jax.jit(rewritten).trace(*shapes)
+        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
+        assert not [eqn for eqn in trace.jaxpr.jaxpr.eqns if eqn.primitive is jax.lax.dot_general_p
+                    or isinstance(eqn.params.get("kind"), derivative_kinds.Activation)]
+        with generation.assumed("sm90", **({"interpreted": True} if layer is gated_mlp_product else {})):
+            assert_gradients(f"{layer.__name__} under the pass", rewritten, layer,
+                             lambda n: (*operands(n), *cotangent(n)),
+                             truth=wide if layer is gated_mlp_product else None)
 
 
 def gated_projection(gate, up, down):
@@ -430,8 +396,7 @@ def test_a_gated_product_of_no_product_stays_its_region():
         traced = jax.jit(algebra.rewritten(product, kernels=True)).trace(gate, up)
         assert [equation for equation in traced.jaxpr.jaxpr.eqns
                 if isinstance(equation.params.get("kind"), derivative_kinds.Activation)]
-    assert_equal(ran(functools.partial(_passed, product), "a SwiGLU under the pass", gate, up),
-                 ran(product, "a SwiGLU as written", gate, up))
+    _compare(product, gate, up)
 
 
 def named_rows(x, w):
@@ -444,7 +409,7 @@ def named_rows(x, w):
 @pytest.mark.compiles_at_run(reason="a template's certification compiles its configs as the call traces, "
                                    "no check-1 site")
 def test_a_name_on_a_products_rows_stays_outside_its_prologue():
-    """A remat name on a prologue's rows bounds the prologue, which still fuses the exp2 after it; its launch is
+    """A remat name bounds the prologue. The following exp2 still fuses. The launch is
     certified against a compile-only H100 and a config taken."""
     shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
     [device] = generation.compile_only_gpus("sm90")
@@ -466,10 +431,8 @@ def test_a_product_mapped_per_shard_runs_the_template_and_computes_as_written():
     mapped = jax.shard_map(biased, mesh=mesh, in_specs=(rows, whole, whole, rows), out_specs=rows)
     operands = draw()
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        with generation.routes() as found:
-            jax.jit(algebra.rewritten(mapped, kernels=True)).trace(*operands)
+        found = _compare(mapped, *operands)
         assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in found)
-        assert_equal(under_the_pass(mapped, *operands), as_written(mapped, *operands))
 
 
 def test_a_starts_forward_nothing_reads_is_never_written_as_a_kernel():
@@ -531,8 +494,7 @@ print(json.dumps(written))
 
 @pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
 def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_path):
-    """Regions priced in two contexts in one process are read from the store by a restarted one, each context's
-    its own, with x64 on too (rows 15691, 15711)."""
+    """A fresh process reads both contexts' prices separately, including with x64 on."""
     import json
 
     from process_support import fresh
@@ -558,7 +520,7 @@ def attended(query, key, value):
 @pytest.mark.parametrize("case", ["written products", "declined products",
                                   "declined products in an x64 process", "attention by hand"])
 def test_a_region_records_the_facts_its_trace_and_probes_read_wherever_it_is_lowered(case):
-    """A step lowered twice in one process writes or declines its regions from the first's traces and decisions,
+    """A second lowering reuses the first lowering's trace and decision for each region,
     and its recording holds the facts their traces and probes read, as the first's did."""
     import dew
 
@@ -587,7 +549,7 @@ def _template_routes(trace) -> list:
 
 @pytest.mark.parametrize("order", ["float16 by bfloat16", "bfloat16 by float16"])
 def test_a_product_of_two_16_bit_formats_is_jaxs_own_through_dew_jit(order):
-    """A float16 by bfloat16 product through `dew.jit` is JAX's own, exactly 2^17, never the template's launch."""
+    """A mixed float16 and bfloat16 product through `dew.jit` computes exactly 2^17."""
     import dew
 
     small, large = np.full((256, 512), 2.0 ** -8, np.float16), np.full((512, 256), 2.0 ** 16, jnp.bfloat16)
@@ -609,7 +571,7 @@ def test_a_product_of_two_16_bit_formats_is_jaxs_own_through_dew_jit(order):
 @pytest.mark.gpu(reason="a mixed product through dew.jit, Mosaic's template named, on an H100")
 @pytest.mark.parametrize("order", ["float16 by bfloat16", "bfloat16 by float16"])
 def test_a_product_of_two_16_bit_formats_through_dew_jit_naming_mosaic_holds_check_1(order):
-    """On an H100 naming Mosaic's template, a float16 by bfloat16 product takes no launch and holds check 1."""
+    """A mixed float16 and bfloat16 product holds check 1 on H100 with Mosaic selected."""
     from reference_error import as_given, assert_as_exact
 
     import dew
@@ -684,10 +646,8 @@ def test_a_mapped_products_written_casts_are_replayed_as_written():
     operands = (x, w, jnp.bfloat16(2))
     with (jax_config.auto_pcast(new_val=False), generation.assumed("sm90"),
           generation.chosen(grouped_matmul="mosaic")):
-        with generation.routes() as found:
-            jax.jit(algebra.rewritten(mapped, kernels=True)).trace(*operands)
+        found = _compare(mapped, *operands)
         assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in found)
-        assert_equal(under_the_pass(mapped, *operands), as_written(mapped, *operands))
 
 
 def attended_then_projected(q, k, v, w):
@@ -776,7 +736,7 @@ def one_float32_term(x, w, a):
 @pytest.mark.parametrize(("doubled", "shape", "listed"), [(False, (512, 768, 1024), False),
                          (True, (12288, 4096, 4096), True), (False, (12288, 4096, 4096), False)])
 def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled, shape, listed):
-    """A region XLA takes with its epilogue is weighed without it too (row 15741), a step A/B candidate where a
+    """An XLA epilogue leaves a bare product to price (row 15741), an A/B candidate where a
     receipt timed its bare product."""
     from dew.algebra import fusion, fusion_prices
     from dew.nn.kernels import tuning
@@ -812,7 +772,7 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled,
 @pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",
                                         "protected"])
 def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
-    """`jax.nn.silu`'s jitted call, GELU's tanh form and Dew's one logistic are each the launch's epilogue (row
+    """Jitted SiLU, GELU with tanh and Dew's logistic fuse as epilogues (row
     15741); a SiLU kept apart past lowering, one under a no-contraction directive, and a protected span with a
     rule of its own each end the region."""
     from jax.experimental.xla_metadata import set_xla_metadata
@@ -850,7 +810,7 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
 
 
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
-    """On an A100 naming the template, consumers that halve its programs stay outside; one array is its epilogue
+    """On A100, consumers halving the number of programs stay outside. One array is the epilogue
     (row 9032)."""
     from dew.nn.kernels import tuning
 

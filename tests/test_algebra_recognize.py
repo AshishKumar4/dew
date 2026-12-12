@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_algebra_fusion import ran
+from test_algebra_fusion import assert_gradients, ran
 
 from dew.nn.kernels import generation
 
@@ -25,11 +25,27 @@ SPELLINGS = {"jax.nn causal, grouped": (jax_attention(causal=True), 2, True),
 """Each plain program's attention, its key heads over 4 query heads, and whether it is causal."""
 
 
-def _routes(choice: str, trace) -> list[str]:
-    """The kernels the routes of `choice` that `trace()` reports name."""
+def _routes(choice, trace) -> list[str]:
+    choices = (choice,) if isinstance(choice, str) else choice
     with generation.routes() as found:
         trace()
-    return [route.kernel for route in found if route.choice == choice]
+    return [route.kernel for route in found if route.choice in choices]
+
+
+def _compare_routes(choice, source, recognized, own, shapes, *, reference_shapes=None, keepers=None):
+    """The ordinary trace has no Dew call. The recognized one must use the eligible direct route."""
+    from dew.algebra.recognize import KEPT
+
+    def kernels(program, args):
+        routes = set(_routes(choice, lambda: program.trace(*args)))
+        return routes - {"xla"} if choice == ("rms_norm", "swiglu") else routes
+
+    assert not kernels(source, shapes)
+    expected = set() if own is None else kernels(own, reference_shapes or shapes) - KEPT
+    if keepers is not None:
+        expected.intersection_update(keepers)
+    assert kernels(recognized, shapes) == expected
+    return expected
 
 
 def _attention_on_par(name, attend, arguments, keepers, *, heads, draw, **oracle):
@@ -37,7 +53,6 @@ def _attention_on_par(name, attend, arguments, keepers, *, heads, draw, **oracle
     from attention_oracle import attention_on_par
 
     import dew
-    from dew.algebra.recognize import KEPT
     from dew.nn.attention import scaled_dot_product_attention
 
     shapes = tuple(jax.ShapeDtypeStruct((2, 128, n, 64), jnp.bfloat16) for n in (4, heads, heads))
@@ -47,11 +62,8 @@ def _attention_on_par(name, attend, arguments, keepers, *, heads, draw, **oracle
         return scaled_dot_product_attention(q, k, v, scale_logits=True, **arguments(q, k, v))
 
     with generation.assumed("sm90"):
-        assert not _routes("attention", lambda: jax.jit(attend).trace(*shapes))
-        expected = set() if arguments is None else {
-            kernel for kernel in _routes("attention", lambda: jax.jit(own).trace(*shapes))
-            if kernel not in KEPT and (keepers is None or kernel in keepers)}
-        assert set(_routes("attention", lambda: recognized.trace(*shapes))) == expected
+        expected = _compare_routes("attention", jax.jit(attend), recognized,
+                                   None if arguments is None else jax.jit(own), shapes, keepers=keepers)
         if heads != 4:
             assert expected
             with generation.chosen(attention="template"):
@@ -229,7 +241,7 @@ def windowed_without_fill(q, k, v):
 
 @pytest.mark.parametrize(("queries", "taken"), [(65, True), (79, True), (80, False), (96, False)])
 def test_a_window_over_more_queries_than_keys_runs_the_template_where_every_row_sees_a_key(queries, taken):
-    """Over 64 keys traced for a compile-only H100: up to 79 queries take the template and hold check 1; from 80,
+    """For 64 keys on H100, up to 79 queries use the template and hold check 1. From 80,
     whose last rows see no key, the program runs as written, NaN exactly where it is."""
     from attention_oracle import attention_on_par, kept
     from contract_support import normal_drawn
@@ -271,7 +283,7 @@ def _kernels_taken(trace) -> list[str]:
 
 @pytest.mark.parametrize(("form", "queries"), [("unmasked", 64), ("a causal window", 72)])
 def test_a_plain_programs_attention_differentiated_forward_takes_no_reverse_only_kernel(form, queries):
-    """`jax.jvp` of a retained `dew.jit` traced for an H100 naming cuDNN (reverse-mode only): cuDNN takes no call
+    """Forward AD over `dew.jit` targeting H100 with reverse-only cuDNN makes no cuDNN call
     of it outside `forward_mode_attention` and takes it inside, before and after the compile point, and of a
     `dew.jit` around the program's `jax.jit` after that compile point."""
     import dew
@@ -300,7 +312,7 @@ def test_a_plain_programs_attention_differentiated_forward_takes_no_reverse_only
 
 
 def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
-    """On this GPU naming cuDNN: `jax.jvp` of a retained `dew.jit` in both orders around `forward_mode_attention`,
+    """On the cuDNN route, take `jax.jvp` of `dew.jit` in both orders around `forward_mode_attention`,
     and of a `dew.jit` around a `jax.jit`, on par with the written program's JVP (check 1)."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact
@@ -381,8 +393,8 @@ def a_plain_programs_row_of_no_mass_is_left_off_cudnn() -> None:
 
 def written_out(*, fill=-jnp.inf, logits_cast=None, initial=-jnp.inf, other_rows=False, sum_cast=None,
                 root=None):
-    """Causal softmax attention written out, each keyword a way it computes something else: a finite fill, logits
-    cast through `logits_cast`, an initial maximum above the logits, a row over another row's sum, the sum cast
+    """Causal attention with a change to its meaning per keyword. A finite fill, logits
+    rounded by `logits_cast`, an initial maximum above the logits, a different row's sum, the sum cast
     through `sum_cast`, or queries divided by `root` (Flax's form, its masked logits its dtype's least)."""
     def attend(q, k, v):
         if root is not None:
@@ -457,7 +469,7 @@ def test_a_plain_programs_masked_attention_compiles_under_a_sequence_axis():
                                                   ("a root near sqrt(D)", {"root": 32 ** 0.5 * 1.0005,
                                                                            "dtype": jnp.float32})])
 def test_only_attention_written_out_is_rewritten_as_dews(variant, options):
-    """Attention written out, scaled after its product or its queries divided by sqrt(D), filled with -inf or a
+    """Attention scaled after its product or by dividing queries by sqrt(D), filled with -inf or a
     finite constant, runs Dew's kernel on an H100; any other step keeps it XLA's."""
     import dew
 
@@ -533,7 +545,7 @@ def _norms_rewritten(fn, *operands):
 
 
 def _norms_written(fn, *shapes, families=None):
-    """`fn` with each region the compile point takes on an H100 under `families` (`recognize.NORMS`) written as
+    """`fn` with each H100 region selected under `families` (`recognize.NORMS`) written as
     Dew's call, run here on its portable arithmetic; and how many were written."""
     from jax.extend.core import jaxpr_as_fun
 
@@ -614,34 +626,26 @@ NORM_FORMS = {
 
 @pytest.mark.parametrize("form", list(NORM_FORMS))
 def test_a_plain_programs_norms_run_the_kernel_dews_own_call_takes(form):
-    """Each plain RMSNorm or SwiGLU runs, through `dew.jit` on an H100, the kernel Dew's own call routes it to,
+    """Each RMSNorm or SwiGLU through `dew.jit` takes the same H100 kernel as Dew's own call,
     and holds check 1 against the program as written."""
-    from contract_support import normal_drawn
-    from reference_error import assert_as_exact, with_gradients
-
     import dew
 
     program, own, sizes = NORM_FORMS[form]
     shapes = [jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes]
-
-    def fused(trace) -> list[str]:
-        with generation.routes() as found:
-            trace()
-        return [route.kernel for route in found if route.choice in ("rms_norm", "swiglu")
-                and route.kernel != "xla"]
-
     with generation.assumed("sm90"):
-        assert not fused(lambda: jax.jit(program).trace(*shapes))
-        expected = set(fused(lambda: jax.jit(own).trace(*shapes)))
-        assert set(fused(lambda: dew.jit(program).trace(*shapes))) == expected
-    output = jax.eval_shape(program, *shapes).shape
-    draw = normal_drawn(43, *sizes, output, dtype=jnp.bfloat16)
-    _, found = _norms_written(program, *shapes)
-    assert found == 1
-    assert_as_exact(jax.jit(with_gradients(functools.partial(_norms_rewritten, program))),
-                    jax.jit(with_gradients(program)),
-                    draw, f"dew.jit {form}", seeds=8, truth_fn=with_gradients(
-                        lambda *x: program(*(a.astype(jnp.float64) for a in x))))
+        _compare_routes(("rms_norm", "swiglu"), jax.jit(program), dew.jit(program), jax.jit(own), shapes)
+    _norm_gradients(form, program, sizes, 43, recognized=True)
+
+
+def _norm_gradients(name, program, sizes, seed, *, recognized=False):
+    from contract_support import normal_drawn
+
+    shapes = [jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes]
+    written, found = _norms_written(program, *shapes)
+    if recognized:
+        assert found == 1
+    draw = normal_drawn(seed, *sizes, jax.eval_shape(program, *shapes).shape, dtype=jnp.bfloat16)
+    assert_gradients(f"dew.jit {name}", lambda *x: written(*x)[0], program, draw)
 
 
 def checkpointed_swiglu(a, b):
@@ -743,7 +747,7 @@ WRITTEN_AS_PROGRAMS = {
 
 @pytest.mark.parametrize("name", list(WRITTEN_AS_PROGRAMS))
 def test_the_compile_point_writes_a_program_by_its_own_values(name):
-    """Each program, written after the others in either order, writes the norms it holds and holds check 1 (row
+    """In either tracing order each program writes its own norms and holds check 1 (row
     4783): a statistic over twice the width or of permuted elements is no norm."""
     from contract_support import normal_draw
     from reference_error import as_given, assert_as_exact
@@ -840,21 +844,12 @@ def test_a_norm_of_a_row_an_effect_reads_keeps_the_effect():
 @pytest.mark.parametrize("program", list(NEAR_NORMS))
 def test_a_plain_program_near_a_norm_computes_as_written(program):
     """A program resembling an RMSNorm or SwiGLU without being one holds check 1 through the compile point."""
-    from contract_support import normal_drawn
-    from reference_error import assert_as_exact, with_gradients
-
-
-    fn = NEAR_NORMS[program]
-    draw = normal_drawn(47, (256, 256), (256,), (256, 256), dtype=jnp.bfloat16)
-    assert_as_exact(jax.jit(with_gradients(functools.partial(_norms_rewritten, fn))),
-                    jax.jit(with_gradients(fn)), draw,
-                    f"dew.jit {program}", seeds=8,
-                    truth_fn=with_gradients(lambda *x: fn(*(a.astype(jnp.float64) for a in x))))
+    _norm_gradients(program, NEAR_NORMS[program], ((256, 256), (256,)), 47)
 
 
 @pytest.mark.parametrize("enclosing", ["jit", "grad"])
 def test_a_norm_whose_epsilon_an_enclosing_trace_closes_over_compiles_through_dew_jit(enclosing):
-    """An RMSNorm whose epsilon an enclosing `jax.jit` or `jax.grad` traces compiles on an H100 and computes as
+    """An RMSNorm whose epsilon comes from an enclosing JIT or gradient runs on H100 and computes as
     written, bitwise."""
     import dew
 
@@ -930,7 +925,7 @@ def swiglu_traced(program):
                          ids=["a checkpointed sigmoid", "an activation's own batching rule",
                               "a logistic declared with a rule of its own"])
 def test_a_gated_product_across_a_barrier_is_never_fused(barred):
-    """A SwiGLU across a checkpoint, its own batching rule or a logistic with a rule of its own runs as written
+    """SwiGLU across a checkpoint, a custom batch rule or a custom logistic runs as written
     on an H100, where the bare product runs Dew's fused kernel."""
     from jax.extend.core import primitives
 
@@ -1270,11 +1265,10 @@ def test_a_region_whose_call_makes_other_types_is_reported_as_each_route_ran(tak
 
 @pytest.mark.parametrize("case", ["natural", "grouped_scaled"])
 def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_jit(case):
-    """A plain gated delta rule scan runs Dew's chunked kernel through `dew.jit` on an H100 (row 3450), bitwise
+    """A plain gated delta scan takes the H100 chunked kernel through `dew.jit` (row 3450), bitwise
     Dew's own call interpreted, and its portable form holds check 1."""
     from reference_error import assert_as_exact
 
-    from dew.algebra.recognize import KEPT
     from dew.nn.kernels import recurrence, recurrence_chunk
 
     seq, batch, hk, hv, dk, dv = 64, 1, (2 if case == "natural" else 1), 2, 64, 64
@@ -1304,10 +1298,8 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
     recognized, written, portable = recurrence_programs(fn)
     own = jax.jit(own)
     with generation.assumed("sm90"):
-        assert not _routes("gated_delta_rule", lambda: written.trace(*shapes))
-        expected = {kernel for kernel in _routes(
-            "gated_delta_rule", lambda: own.trace(state_s, q_s, k_s, v_s, g_s, b_s)) if kernel not in KEPT}
-        assert expected and set(_routes("gated_delta_rule", lambda: recognized.trace(*shapes))) == expected
+        assert _compare_routes("gated_delta_rule", written, recognized, own, shapes,
+                               reference_shapes=(state_s, q_s, k_s, v_s, g_s, b_s))
 
     def draw(seed: int):
         rng = np.random.default_rng(101 + seed)

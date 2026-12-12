@@ -132,6 +132,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
         return jaxpr
     base = choice_context(_base)
+    index = Index(jaxpr)
     eligible_products, front = eligible(index, _base=base)
     held = {place for region in front for place in region.places}
     products = []
@@ -1018,7 +1019,8 @@ def window(jaxpr: jcore.Jaxpr, inputs: Sequence, places: Sequence[int], outputs:
     """The open portion of a body evaluated by a recognition proof or replayed by a launch."""
     debug = (jaxpr.debug_info._replace(arg_names=None, result_paths=None) if jaxpr.debug_info is not None
              else jcore.DebugInfo("algebra", "window", None, None))
-    return jcore.Jaxpr([], list(inputs), list(outputs), [jaxpr.eqns[place] for place in places], debug_info=debug)
+    equations = [jaxpr.eqns[place] for place in places]
+    return jcore.Jaxpr([], list(inputs), list(outputs), equations, debug_info=debug)
 
 
 def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None):

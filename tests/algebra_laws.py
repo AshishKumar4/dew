@@ -41,7 +41,7 @@ from sympy.core.sorting import default_sort_key
 from sympy.core.sympify import sympify
 from sympy.functions.elementary.miscellaneous import Max, Min
 
-from dew.algebra import SATURATION, forms, walks
+from dew.algebra import SATURATION, forms, terms, walks
 from dew.nn import programs
 
 LAWS = ("identity", "associative", "consistent", "declared")
@@ -124,85 +124,58 @@ def _outputs(value) -> tuple:
     return value if isinstance(value, tuple) else (value,)
 
 
-def skeletons(declaration, shapes: Mapping, at=None) -> tuple[str, ...]:
-    """The steps, merges, finishes and outputs the executable walk binds at these shapes."""
+def skeletons(declaration, shapes: Mapping, at=None) -> tuple:
+    """The typed structure of the executable forms, preserving output positions.
+
+    Shapes come from the witness tile. Slice limits, opaque arguments and
+    captured constants stay in the key because they can change the computation.
+    """
     if at is None:
         _, at = walks._binding(declaration, accurate=False, saturation=SATURATION)
     made = at(shapes)
-    terms = (*made.steps, *made.merges, *made.finishes, *made.outputs)
-    return _skeletons(terms, made.region)
+    region = made.region
+
+    def operation(primitive, params):
+        return terms.parameters_key(primitive, {k: v for k, v in params.items() if k not in SHAPES})
+
+    def root(term):
+        return None if term is None else walk(term.__egg_typed_expr__.expr)
+
+    @functools.cache
+    def walk(node):
+        if not isinstance(node, declarations.CallDecl):
+            return node
+        ref = node.callable
+        args = tuple(arg.expr for arg in node.args)
+        if isinstance(ref, (declarations.MethodRef, declarations.ClassMethodRef)):
+            if (ref.method_name in ("leaf", "literal") and isinstance(args[0], declarations.LitDecl)
+                    and isinstance(index := args[0].value, int)):
+                if ref.method_name == "literal":
+                    return ref, terms.parameter_key(region.literals[index])
+                if (opaque := region.made_by.get(index)) is not None:
+                    eqn = opaque.equation
+                    values = tuple(root(term) if term is not None else terms.parameter_key(value)
+                                   for term, value in zip(opaque.inputs, opaque.literals, strict=True))
+                    return operation(eqn.primitive, eqn.params), values, opaque.outputs.index(index)
+                if index < len(made.consts):
+                    return ref, index, terms.parameter_key(made.consts[index])
+            if (ref.method_name in PARAMETERS and isinstance(args[-1], declarations.LitDecl)
+                    and isinstance(slot := args[-1].value, int)):
+                return ref, tuple(map(walk, args[:-1])), operation(*region.params[slot])
+        return ref, tuple(map(walk, args))
+
+    return (made.mapped, made.floors, tuple(map(terms.parameter_key, region.literal_outputs)),
+            *(tuple(map(root, group)) for group in (made.steps, made.merges, made.finishes, made.outputs)))
+
+
+SHAPES = frozenset({"shape", "new_sizes", "sizes"})
+PARAMETERS = {op.constructor for op in terms.WRITTEN.values() if op.arity != 3}
 
 
 def certified(declaration, shapes: Mapping, made) -> None:
     """Certify the same walk that supplied the witness's structure."""
     certify(init=made.init, step=made.step, merge=made.merge, finish=made.finish,
-            declared=declaration.function, shapes=shapes, walked=declaration.walked_axes,
-            mapped=made.mapped)
-
-
-SHAPES = frozenset({"shape", "new_sizes", "sizes"})
-"""The parameters that hold a value's shape, which `skeleton` reads past: a well-typed term's are its
-operands' and its consumers' shapes, so two tiles whose extents are equal and unequal alike take them alike.
-A window's parameters (a slice's starts, limits and sizes) are no type's: they stay in the skeleton, so a
-form sliced at one place shares no certificate with a form sliced at another."""
-
-
-def _skeletons(roots, region) -> tuple[str, ...]:
-    """A term's structure in `region` (`terms.Region`): its constructors, operation names, literals and each
-    parameter but the shapes it holds (`SHAPES`), so the forms of two tiles of one declaration whose extents
-    are equal and unequal alike have one skeleton exactly where they compute alike up to their extents."""
-    @functools.cache
-    def parameter(index: int) -> str:
-        primitive, params = region.params[index]
-        kept = {name: value for name, value in sorted(params.items()) if name not in SHAPES}
-        return f"{primitive.name}{kept}"
-
-    made = {leaf: (opaque, place) for opaque in region.opaque for place, leaf in enumerate(opaque.outputs)}
-
-    def defined(leaf: int) -> str:
-        # A leaf an equation outside the language computes (a local value: a slice of an operand the walk
-        # does not read), as that equation and its inputs: a leaf's index names no computation.
-        opaque, place = made[leaf]
-        kept = {name: value for name, value in sorted(opaque.equation.params.items()) if name not in SHAPES}
-        # Each input its term or, at its own slot, its literal (`terms.Opaque`).
-        inputs = [walk(term.__egg_typed_expr__, None, 0) if term is not None else repr(literal)
-                  for term, literal in zip(opaque.inputs, opaque.literals, strict=True)]
-        return f"{opaque.equation.primitive.name}{kept}({','.join(inputs)})[{place}]"
-
-    @functools.cache
-    def walk(expr, method: str | None, place: int) -> str:
-        inner = expr.expr if isinstance(expr, declarations.TypedExprDecl) else expr
-        if isinstance(inner, declarations.LitDecl):
-            # A product's, a reduction's, a layout's and an operation's parameters, by their index.
-            if method in ("dot", "reduce", "shaped", "binary", "compare", "unary", "convert") and isinstance(
-                    inner.value, int) and place == _PARAMETER[method]:
-                return parameter(inner.value)
-            if method == "literal":
-                return repr(np.asarray(region.literals[inner.value]).tolist())
-            return repr(inner.value)
-        if isinstance(inner, declarations.CallDecl):
-            # A term's constructor is a method or a class method of its language; a function's and a
-            # container's (`Vec[i64](...)`) is named by its identifier.
-            named = inner.callable
-            methods = (declarations.MethodRef, declarations.ClassMethodRef)
-            name = named.method_name if isinstance(named, methods) else named.ident.name
-            leaf = _inner_literal(inner.args[0]) if name == "leaf" else None
-            if isinstance(leaf, int) and leaf in made:
-                return defined(leaf)
-            return f"{name}({','.join(walk(arg, name, index) for index, arg in enumerate(inner.args))})"
-        return type(inner).__name__
-
-    return tuple(walk(term.__egg_typed_expr__, None, 0) for term in roots if term is not None)
-
-
-def _inner_literal(expr):
-    """A term argument's literal value, None where it is no literal."""
-    inner = expr.expr if isinstance(expr, declarations.TypedExprDecl) else expr
-    return inner.value if isinstance(inner, declarations.LitDecl) else None
-
-
-_PARAMETER = {"dot": 2, "reduce": 3, "shaped": 2, "binary": 3, "compare": 3, "unary": 2, "convert": 2}
-"""Each term constructor's place of its parameters' index (`terms.Term`)."""
+            declared=declaration.function, shapes=shapes, walked=declaration.walked_axes, mapped=made.mapped)
 
 
 def _symbolic_tiles(shapes: Mapping, prefix: str) -> dict:

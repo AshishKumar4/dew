@@ -38,7 +38,7 @@ class Inadmissible(Exception):
     """An instantiation a rule's conditions or its terms' shapes do not admit."""
 
 
-# Conditions a real identity reads nothing of: magnitudes (every instantiation admits them), dtypes, exactness.
+# Real identities ignore the operands' magnitudes, dtypes and rounding.
 RANGE_FACTS = frozenset({"log2_bound", "reach", "log2_of", "sum_length", "contracted_length", "mode_power",
                          "log2_floor", "least"})
 ROUNDING_FACTS = frozenset({"plain", "counting_sum", "narrowed", "same_dtype", "int8_values",
@@ -371,7 +371,7 @@ def _instantiations(matched, conditions, *, symbolic: bool):
     roles = _variables(pattern, {})
     roles.update(dict.fromkeys(_free(conditions, roles, name), "axis"))
     units = _named(conditions, "unit")
-    positive = _named(conditions, "positive_scale") | _named(conditions, "positive") | _logged(pattern)
+    positive = _positive(conditions, pattern)
     inputs = sorted(n for n, role in roles.items() if role == "term" and n not in units)
     parameters = sorted(n for n, role in roles.items() if role != "term" and n not in units)
 
@@ -429,6 +429,11 @@ def _operand(name: str, shape: tuple, symbolic: bool, *, positive: bool = False)
         arr = np.asarray(symbols, dtype=object).reshape(shape)
     arr.flags.writeable = False
     return arr
+
+
+def _positive(conditions, pattern) -> set[str]:
+    return (_named(conditions, "positive_scale") | _named(conditions, "normal_scale")
+            | _named(conditions, "positive") | _logged(pattern))
 
 
 def _logged(expr) -> set[str]:
@@ -505,6 +510,12 @@ class Traced(Evaluated):
         return super().value(expr)
 
     def _method(self, name: str, values: list):
+        if name == "convert":
+            x, target = values
+            # The reference arm is evaluated again over reals by widening its inputs.
+            if x.dtype == jnp.float64:
+                return x
+            return x.astype(jnp.float32 if target == "convert_float32" else target)
         if name in ("binary", "compare"):
             x, op, y, _ = values
             return getattr(lax, rules.BOUND_AS.get(op, op))(x, y)
@@ -634,7 +645,8 @@ def _magnitude(action, evaluated, matched, conditions):
     its own."""
     names = sorted(evaluated.arrays)
     counted = _named(conditions, "counting_sum")
-    assignments = sorted({tuple(0 if name in counted else power for name, power in zip(names, chosen, strict=True))
+    assignments = sorted({tuple(0 if name in counted else power
+                                for name, power in zip(names, chosen, strict=True))
                           for chosen in itertools.product((3, 5, 0), repeat=len(names))})
     bound = {matched[0]: matched[1], **_bound(conditions)}
 
@@ -642,12 +654,11 @@ def _magnitude(action, evaluated, matched, conditions):
         return [Traced(evaluated, dict(zip(names, operands[at:at + len(names)], strict=True)), bound).value(
             action.call.args[0]) for at in range(0, len(operands), len(names))]
 
-    shapes = [jax.ShapeDtypeStruct(evaluated.arrays[name].shape, jnp.float32) for name in names] * len(assignments)
-    region = terms.region(jax.make_jaxpr(compute)(*shapes),
-                          {at: 2.0 ** power for at, power in enumerate(itertools.chain(*assignments))},
-                          forms=terms.Skeleton)
-    for output, powers in zip(region.outputs, assignments, strict=True):
-        required = region.magnitudes[terms.key(output)]
+    inputs = [jax.ShapeDtypeStruct(evaluated.arrays[name].shape, jnp.float32) for name in names]
+    shapes = inputs * len(assignments)
+    limits = {at: 2.0 ** power for at, power in enumerate(itertools.chain(*assignments))}
+    proof = terms.analyze(jax.make_jaxpr(compute)(*shapes), limits)
+    for required, powers in zip(proof.output_bounds(), assignments, strict=True):
         stated = _power(action.rhs, bound, dict(zip(names, powers, strict=True)), evaluated)
         assert required is not None and stated >= required, (stated, required, powers)
 
@@ -664,7 +675,7 @@ def _identity(difference):
 def _on_par(label, matched, conditions, unions, admitted, both):
     """Lift a small layout from 2 and 3 to 16 and 24 without changing any axis relation."""
     units = _named(conditions, "unit")
-    positive = _named(conditions, "positive_scale") | _named(conditions, "positive") | _logged(matched[1])
+    positive = _positive(conditions, matched[1])
     counted = _named(conditions, "counting_sum")
     exact = _named(conditions, "dyadic_scale")
     integers = _named(conditions, "int8_values")
@@ -682,7 +693,14 @@ def _on_par(label, matched, conditions, unions, admitted, both):
     wide.bound[matched[0]] = wide.value(matched[1])
     assert all(wide.holds(condition) for condition in conditions), label
 
-    def draw(seed):
+    # A round-trip condition names a pair of casts in the matched term.
+    # Bind their actual parameter slots, including the return to the source dtype.
+    rounds = _named(conditions, "exact_roundtrip")
+    narrow = {name for name, expr in named.items()
+              if isinstance(call := _inner(expr), decl.CallDecl)
+              and getattr(getattr(call.callable, "ident", None), "name", None) == "narrowed"}
+
+    def draw(seed, dtype):
         rng = np.random.default_rng(seed)
         operands = []
         for name in names:
@@ -692,7 +710,7 @@ def _on_par(label, matched, conditions, unions, admitted, both):
                 value = rng.integers(0, 2, shape)
             if name in integers:
                 value = rng.integers(-128, 128, shape)
-            operands.append(jnp.asarray(np.abs(value) + 0.5 if name in positive else value, jnp.float32))
+            operands.append(jnp.asarray(np.abs(value) + 0.5 if name in positive else value, dtype))
         return tuple(operands)
 
     def side(expr):
@@ -703,12 +721,27 @@ def _on_par(label, matched, conditions, unions, admitted, both):
             return Traced(wide, given, named).value(expr)
         return computed
 
-    left = side(matched[1])
-    for action in unions:
-        right = side(action)
-        assert_as_exact(right, left, draw, label, seeds=16)
-        if both:
-            assert_as_exact(left, right, draw, f"{label} back", seeds=16)
+    for dtype in terms.WIDENED if narrow or rounds else (jnp.float32,):
+        for name in narrow:
+            wide.bound[name] = dtype
+        for name in rounds:
+            outer = _inner(named[name])
+            if not isinstance(outer, decl.CallDecl) or not isinstance(
+                    inner := _inner(outer.args[0]), decl.CallDecl):
+                raise TypeError("a round trip needs two conversions")
+            for cast, target in ((inner, jnp.float32), (outer, dtype)):
+                slot = _inner(cast.args[1])
+                if not isinstance(slot, decl.UnboundVarDecl):
+                    raise TypeError("a conversion needs a dtype parameter")
+                wide.params[slot.name] = target
+        drawn = functools.partial(draw, dtype=dtype)
+        case = f"{label} {jnp.dtype(dtype).name}"
+        left = side(matched[1])
+        for action in unions:
+            right = side(action)
+            assert_as_exact(right, left, drawn, case, seeds=16)
+            if both:
+                assert_as_exact(left, right, drawn, f"{case} back", seeds=16)
 
 
 def _check_rule(name, index, rule):
@@ -724,7 +757,10 @@ def _check_rule(name, index, rule):
     if name == "carrying":
         dependency, = conditions
         source = _inner(_sides(dependency)[0])
-        reader = _inner(source.args[0]).name
+        if not isinstance(source, decl.CallDecl) or not isinstance(
+                operand := _inner(source.args[0]), decl.UnboundVarDecl):
+            raise TypeError(f"no operand of {dependency}")
+        reader = operand.name
     largest = None
     size = ()
     for number, (evaluated, value) in enumerate(_instantiations(matched, conditions, symbolic=True)):

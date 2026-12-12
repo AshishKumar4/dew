@@ -198,11 +198,8 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
             facts.append(_bind.fact(rules.plain, index))
         if (fact := dtype_parameter(region, index, primitive, params)) is not None:
             facts.append(fact)
-        if primitive is jax.lax.broadcast_in_dim_p:
-            rank, laid = len(params["shape"]), tuple(params["broadcast_dimensions"])
-            missing = [axis for axis in range(rank) if axis not in laid]
-            if len(missing) == 1 and laid == tuple(axis for axis in range(rank) if axis != missing[0]):
-                facts.append(_bind.fact(rules.along, index, missing[0]))
+        if primitive is jax.lax.broadcast_in_dim_p and (axis := terms.inserted_axis(params)) is not None:
+            facts.append(_bind.fact(rules.along, index, axis))
     facts += [set_(rules.stock(text_(name))).to(int_(index)) for name, index in region.stock.items()]
     facts += _products(region, bound)
     sizes = {size for _, extent in region.shapes for size in extent}

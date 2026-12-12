@@ -55,7 +55,7 @@ def test_each_rule_holds_its_right_side_to_its_left_side():
 
 
 def test_each_rule_holds_its_rounding_class_on_its_adversarial_families():
-    """Each registered rule on its adversarial families, by its rounding class: `exact` and `bounded` right sides
+    """On adversarial draws, the right sides of the `exact` and `bounded` sets
     hold check 1 on every one; a `reorders` right side is finite and zero wherever its left side is."""
     for name, (left, right, draw) in algebra.rules.instances().items():
         rounding = algebra.rules.qualified()[name.split(": ", 1)[0]].rounding
@@ -217,7 +217,7 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
 
 
 def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold(tmp_path, monkeypatch):
-    """A verdict another process keeps after this one's miss counts this solve as cold (row 15830's review)."""
+    """A concurrent store hit after a miss still counts the solve as cold (row 15830)."""
     from scipy.sparse import csr_array
 
     from dew.algebra import extract, records, stored

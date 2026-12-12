@@ -35,7 +35,7 @@ def _apart(activation, limit, *, truth: bool = False):
 
 
 def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
-    """The fused MLP's selector reads the dtype its products run at (fp32 for bf16 rows over fp32 kernels, bf16
+    """The selector reads the MLP product dtype (fp32 for bf16 rows over fp32 kernels, bf16
     where the layer states it) and routes by its price (`gated_mlp.priced`): a 4B MLP on an H100 fused, priced
     once for its layers, a biased one apart unpriced; a `GatedMLP` named apart asks no fused launch."""
     from dew.nn.gated_mlp import _paired_cheaper, gated_case

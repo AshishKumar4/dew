@@ -520,41 +520,31 @@ def _moment_counts(local, walked, zero) -> list:
 
 
 def _moment_means(zero) -> list:
-    """Rules recognizing weighted and masked means, zero-guards, and axis-aligned mean broadcasts."""
+    """Recognize both kinds of means with the same denominator and layout rules."""
     x, z, w, mask, t, n, s, d, c, mu = vars_("x z w mask t n s d c mu", Term)
     layout = var("layout", String)
     p, a = vars_("p a", i64)
     shape = rules.shape
-    found = [
-        rule(eq(mu).to(s.binary(String("div"), d, p)), first_sum(s, x, w, a), counts(n, w, a),
-             safe_count(d, n), eq(shape(s)).to(shape(n))).then(mean_of(mu, s, n, x, w, a)),
-        rule(eq(mu).to(s.binary(String("div"), d, p)), masked_first_sum(s, x, mask, a),
-             masked_counts(n, mask, a), safe_count(d, n),
-             eq(shape(s)).to(shape(n))).then(masked_mean_of(mu, s, n, x, mask, a)),
-        rule(mean_of(mu, s, n, x, w, a), eq(shape(mu)).to(Vec[i64].empty())).then(
-            mean_lifted(mu, s, n, x, w, a)),
-        rule(masked_mean_of(mu, s, n, x, mask, a), eq(shape(mu)).to(Vec[i64].empty())).then(
-            masked_mean_lifted(mu, s, n, x, mask, a)),
-        rule(eq(t).to(mu.shaped(layout, p)), mean_of(mu, s, n, x, w, a), inserts_axis(p, a)).then(
-            mean_lifted(t, s, n, x, w, a)),
-        rule(eq(t).to(mu.shaped(layout, p)), masked_mean_of(mu, s, n, x, mask, a), inserts_axis(p, a)).then(
-            masked_mean_lifted(t, s, n, x, mask, a)),
-        rule(eq(mu).to(c.binary(String("div"), d, p)), first_lifted(c, s, x, w, a),
-             safe_count_lifted(d, n, a), counts(n, w, a),
-             eq(shape(s)).to(shape(n))).then(mean_lifted(mu, s, n, x, w, a)),
-        rule(eq(mu).to(c.binary(String("div"), d, p)), masked_first_lifted(c, s, x, mask, a),
-             safe_count_lifted(d, n, a), masked_counts(n, mask, a),
-             eq(shape(s)).to(shape(n))).then(masked_mean_lifted(mu, s, n, x, mask, a)),
-        rule(eq(t).to(mu.shaped(String("broadcast_in_dim"), p)), mean_lifted(mu, s, n, x, w, a),
-             identity_broadcast(p), eq(shape(t)).to(shape(x))).then(mean_lifted(t, s, n, x, w, a)),
-        rule(eq(t).to(mu.shaped(String("broadcast_in_dim"), p)), masked_mean_lifted(mu, s, n, x, mask, a),
-             identity_broadcast(p), eq(shape(t)).to(shape(x))).then(masked_mean_lifted(t, s, n, x, mask, a)),
-    ]
-    found.extend(
-        rule(eq(t).to(guard), mean_fact(mu, s, n, x, ref, a), zero(z), zero(c)).then(
-            mean_fact(t, s, n, x, ref, a))
-        for mean_fact, ref in ((mean_of, w), (masked_mean_of, mask))
-        for guard in _zero_guarded(mu, n, z, c, p))
+    found = []
+    for ref, count, first, lifted, mean, expanded in (
+            (w, counts, first_sum, first_lifted, mean_of, mean_lifted),
+            (mask, masked_counts, masked_first_sum, masked_first_lifted, masked_mean_of, masked_mean_lifted)):
+        given = mean(mu, s, n, x, ref, a)
+        broadcast = expanded(mu, s, n, x, ref, a)
+        placed = expanded(t, s, n, x, ref, a)
+        same = eq(shape(s)).to(shape(n))
+        found.extend((
+            rule(eq(mu).to(s.binary("div", d, p)), first(s, x, ref, a), count(n, ref, a),
+                 safe_count(d, n), same).then(given),
+            rule(given, eq(shape(mu)).to(Vec[i64].empty())).then(broadcast),
+            rule(eq(t).to(mu.shaped(layout, p)), given, inserts_axis(p, a)).then(placed),
+            rule(eq(mu).to(c.binary("div", d, p)), lifted(c, s, x, ref, a), safe_count_lifted(d, n, a),
+                 count(n, ref, a), same).then(broadcast),
+            rule(eq(t).to(mu.shaped("broadcast_in_dim", p)), broadcast, identity_broadcast(p),
+                 eq(shape(t)).to(shape(x))).then(placed),
+        ))
+        found.extend(rule(eq(t).to(guard), given, zero(z), zero(c)).then(mean(t, s, n, x, ref, a))
+                     for guard in _zero_guarded(mu, n, z, c, p))
     return found
 
 
@@ -672,20 +662,7 @@ def moment_shapes() -> list:
     ]
 
 
-def _inserted_reshape_axes(region: terms.Region, index: int) -> list[int]:
-    """Every axis `a` that a `reshape` of parameters `index` inserts as size 1 across all terms using `index`,
-    preserving all other axes in order."""
-    pairs = []
-    for term, after in region.shapes:
-        args = terms.args_of(term, Term.shaped)
-        if (args is not None and terms.integer(args[2]) == index
-                and (before := region.shape(args[0])) is not None):
-            pairs.append((tuple(before), tuple(after)))
-    if not pairs or len({after for _, after in pairs}) != 1:
-        return []
-    after = pairs[0][1]
-    return [axis for axis in range(len(after))
-            if after[axis] == 1 and all(before == (*after[:axis], *after[axis + 1:]) for before, _ in pairs)]
+
 
 
 def moment_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
@@ -696,22 +673,20 @@ def moment_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
         return bound.get(terms.key(term), term)
 
     facts: list = []
+    layouts = region.layouts
     for index, (primitive, params) in enumerate(region.params):
         parameter = int_(index)
         if primitive is jax.lax.integer_pow_p and params.get("y") == 2:
             facts.append(is_square(parameter))
         elif primitive is jax.lax.broadcast_in_dim_p:
-            dims = tuple(int(d) for d in params["broadcast_dimensions"])
-            after = tuple(int(s) for s in params["shape"])
-            if dims == tuple(range(len(after))):
+            if tuple(params["broadcast_dimensions"]) == tuple(range(len(params["shape"]))):
                 facts.append(identity_broadcast(parameter))
-            elif len(dims) == len(after) - 1:
-                missing = [axis for axis in range(len(after)) if axis not in dims]
-                if len(missing) == 1 and dims == tuple(p for p in range(len(after)) if p != missing[0]):
-                    facts.append(inserts_axis(parameter, int_(missing[0])))
+            elif (inserted := terms.inserted_axis(params)) is not None:
+                facts.append(inserts_axis(parameter, int_(inserted)))
         elif primitive is jax.lax.reshape_p and params.get("dimensions") is None:
-            facts.extend(inserts_axis(parameter, int_(axis))
-                         for axis in _inserted_reshape_axes(region, index))
+            after = tuple(params["new_sizes"])
+            facts.extend(inserts_axis(parameter, int_(axis)) for axis, size in enumerate(after)
+                         if size == 1 and layouts[index] == after[:axis] + after[axis + 1:])
     for term, _ in region.shapes:
         named = terms.key(term)
         if region.dtypes.get(named) == np.bool_:
@@ -1490,31 +1465,22 @@ def _moment_first_decoupled(slot) -> list:
     n1, ax1 = Term.state(i_n, 1), Term.state(i_ax, 1)
     mu_done = _m_finish_u(String("mu"), n, n0, ax0, ux0)
     mu_lifted = mu_done.shaped(layout, p_lift)
-    ax_w = _m_wmean(String("avg"), n, x, w, axes, p, lift_x, fill_x)
-    ux_w = _m_wmean(String("res"), n, x, w, axes, p, lift_x, fill_x)
-    ax_m = _m_mmean(String("avg"), n, x, mask, z, axes, p, lift_x, fill_x)
-    ux_m = _m_mmean(String("res"), n, x, mask, z, axes, p, lift_x, fill_x)
+
+    def join(other, count, anchor, residual, conditions):
+        keep = _m_part(String("keep0"), n, n0, count).select(anchor, ax0)
+        chosen = _m_part(String("either"), n, n0, count).select(_m_zero_anchor(n, ax0, anchor), keep)
+        return [rewrite(other(moment_anchor(sx))).to(chosen, *conditions),
+                rewrite(other(sx)).to(_m_combine_u(n, n0, ax0, ux0, count, anchor, residual), *conditions)]
+
+    rules_for_steps = []
+    for ref, mean, args, fact in (
+            (w, _m_wmean, (w,), moment_first(sx, n, x, w, a)),
+            (mask, _m_mmean, (mask, z), masked_moment_first(sx, n, x, mask, z, a))):
+        values = [mean(String(tag), n, x, *args, axes, p, lift_x, fill_x) for tag in ("avg", "res")]
+        rules_for_steps.extend(join(Term.stepped, n, *values, (fact, eq(shape(ref)).to(to_x), *step_extra)))
     return [
-        rewrite(moment_anchor(sx).stepped()).to(
-            _m_part(String("either"), n, n0, n).select(
-                _m_zero_anchor(n, ax0, ax_w), _m_part(String("keep0"), n, n0, n).select(ax_w, ax0)),
-            moment_first(sx, n, x, w, a), eq(shape(w)).to(to_x), *step_extra),
-        rewrite(moment_anchor(sx).stepped()).to(
-            _m_part(String("either"), n, n0, n).select(
-                _m_zero_anchor(n, ax0, ax_m), _m_part(String("keep0"), n, n0, n).select(ax_m, ax0)),
-            masked_moment_first(sx, n, x, mask, z, a), eq(shape(mask)).to(to_x), *step_extra),
-        rewrite(sx.stepped()).to(
-            _m_combine_u(n, n0, ax0, ux0, n, ax_w, ux_w),
-            moment_first(sx, n, x, w, a), eq(shape(w)).to(to_x), *step_extra),
-        rewrite(sx.stepped()).to(
-            _m_combine_u(n, n0, ax0, ux0, n, ax_m, ux_m),
-            masked_moment_first(sx, n, x, mask, z, a), eq(shape(mask)).to(to_x), *step_extra),
-        rewrite(moment_anchor(sx).merged()).to(
-            _m_part(String("either"), n, n0, n1).select(
-                _m_zero_anchor(n, ax0, ax1), _m_part(String("keep0"), n, n0, n1).select(ax1, ax0)),
-            *shared),
-        rewrite(sx.merged()).to(
-            _m_combine_u(n, n0, ax0, ux0, n1, ax1, Term.state(i_sx, 1)), *shared),
+        *rules_for_steps,
+        *join(Term.merged, n1, ax1, Term.state(i_sx, 1), shared),
         rewrite(sx.finished()).to(_m_finish_u(String("sx"), n, n0, ax0, ux0), *shared),
         rewrite(mu.finished()).to(
             mu_done, eq(mu).to(sx.binary(String("div"), d, p_div)), guarded_count(d, n), *shared),
@@ -1550,54 +1516,41 @@ def _moment_second_decoupled(slot) -> list:
     zero_n = Term.literal(z_n).shaped(String("broadcast_in_dim"), fill_n)
     one_n = Term.literal(o_n).shaped(String("broadcast_in_dim"), fill_n)
     one_bind = (eq(o_n).to(one_of(n)), eq(fill_n).to(filled(to_n)))
-    n0, hi0, sc0 = Term.state(i_n, 0), Term.state(i_hi, 0), Term.state(i_sc, 0)
-    ax0, ay0 = Term.state(i_ax, 0), Term.state(i_ay, 0)
-    s0 = (Term.state(i, 0), hi0, sc0, n0, ax0, Term.state(i_sx, 0), ay0, Term.state(i_sy, 0))
-    s1 = (Term.state(i, 1), Term.state(i_hi, 1), Term.state(i_sc, 1), Term.state(i_n, 1), Term.state(i_ax, 1),
-          Term.state(i_sx, 1), Term.state(i_ay, 1), Term.state(i_sy, 1))
-    h0, h1 = s0[1:], s1[1:]
-    sc_w = _m_wcov_scale(n, x, y, axes, lift_x, fill_x)
-    ax_w = _m_wmean(String("avg"), n, x, w, axes, p, lift_x, fill_x)
-    ux_w = _m_wmean(String("res"), n, x, w, axes, p, lift_x, fill_x)
-    ay_w = _m_wmean(String("avg"), n, y, w, axes, p, lift_x, fill_x)
-    uy_w = _m_wmean(String("res"), n, y, w, axes, p, lift_x, fill_x)
-    ax_m = _m_mmean(String("avg"), n, x, mask, z, axes, p, lift_x, fill_x)
-    ux_m = _m_mmean(String("res"), n, x, mask, z, axes, p, lift_x, fill_x)
-    ay_m = _m_mmean(String("avg"), n, y, mask, z, axes, p, lift_x, fill_x)
-    uy_m = _m_mmean(String("res"), n, y, mask, z, axes, p, lift_x, fill_x)
-    hi_w = _m_wcov_tile(String("hi"), n, x, y, w, axes, p, lift_x, fill_x, sign)
-    cov_done = _m_finish_c(String("cov"), n, *s0, sign)
+
+    def state(side):
+        return tuple(Term.state(place, side) for place in (i, i_hi, i_sc, i_n, i_ax, i_sx, i_ay, i_sy))
+
+    first = state(0)
+    cov_done = _m_finish_c(String("cov"), n, *first, sign)
     c_lifted = cov_done.shaped(layout, p_lift)
+
+    def join(action, other, conditions):
+        # Scale, high correction and covariance use progressively more of the
+        # same eight fields. The tile and a second carried state share this join.
+        _, _, scale, count, ax, _, ay, _ = first
+        _, _, right_scale, right_count, bx, _, by, _ = other
+        combined = _m_combine_s(n, count, scale, ax, ay, right_count, right_scale, bx, by)
+        high = _m_combine_hi(n, *first[1:], *other[1:], sign)
+        return [rewrite(action(moment_scale(t))).to(combined, *conditions),
+                rewrite(action(moment_hi(t))).to(high, *conditions),
+                rewrite(action(t)).to(_m_combine_c(n, *first, *other, sign), *conditions)]
+
+    def means(mean, *args):
+        return tuple(mean(String(tag), n, value, *args, axes, p, lift_x, fill_x)
+                     for value in (x, y) for tag in ("avg", "res"))
+
+    weighted = (*(_m_wcov_tile(String(tag), n, x, y, w, axes, p, lift_x, fill_x, sign)
+                  for tag in ("plain", "hi")),
+                _m_wcov_scale(n, x, y, axes, lift_x, fill_x), n, *means(_m_wmean, w))
+    masked = (_m_mcov_tile(n, x, y, mask, z, axes, p, lift_x, fill_x, sign),
+              zero_n, one_n, n, *means(_m_mmean, mask, z))
     return [
-        rewrite(moment_scale(t).stepped()).to(
-            _m_combine_s(n, n0, sc0, ax0, ay0, n, sc_w, ax_w, ay_w),
-            central_moment(t, sx, sy, n, x, y, w, a, sign), eq(shape(w)).to(to_x), *step_extra),
-        rewrite(moment_scale(t).stepped()).to(
-            _m_combine_s(n, n0, sc0, ax0, ay0, n, one_n, ax_m, ay_m),
-            masked_central_moment(t, sx, sy, n, x, y, mask, z, a, sign), eq(shape(mask)).to(to_x),
-            *step_extra, *one_bind),
-        rewrite(moment_scale(t).merged()).to(
-            _m_combine_s(n, n0, sc0, ax0, ay0, Term.state(i_n, 1), Term.state(i_sc, 1),
-                         Term.state(i_ax, 1), Term.state(i_ay, 1)), *shared),
-        rewrite(moment_hi(t).stepped()).to(
-            _m_combine_hi(n, *h0, hi_w, sc_w, n, ax_w, ux_w, ay_w, uy_w, sign),
-            central_moment(t, sx, sy, n, x, y, w, a, sign), eq(shape(w)).to(to_x), *step_extra),
-        rewrite(moment_hi(t).stepped()).to(
-            _m_combine_hi(n, *h0, zero_n, one_n, n, ax_m, ux_m, ay_m, uy_m, sign),
-            masked_central_moment(t, sx, sy, n, x, y, mask, z, a, sign), eq(shape(mask)).to(to_x),
-            *step_extra, *one_bind),
-        rewrite(moment_hi(t).merged()).to(_m_combine_hi(n, *h0, *h1, sign), *shared),
-        rewrite(t.stepped()).to(
-            _m_combine_c(n, *s0, _m_wcov_tile(String("plain"), n, x, y, w, axes, p, lift_x, fill_x, sign),
-                         hi_w, sc_w, n, ax_w, ux_w, ay_w, uy_w, sign),
-            central_moment(t, sx, sy, n, x, y, w, a, sign), eq(shape(w)).to(to_x), *step_extra),
-        rewrite(t.stepped()).to(
-            _m_combine_c(n, *s0, _m_mcov_tile(n, x, y, mask, z, axes, p, lift_x, fill_x, sign), zero_n,
-                         one_n, n, ax_m, ux_m, ay_m, uy_m, sign),
-            masked_central_moment(t, sx, sy, n, x, y, mask, z, a, sign), eq(shape(mask)).to(to_x),
-            *step_extra, *one_bind),
-        rewrite(t.merged()).to(_m_combine_c(n, *s0, *s1, sign), *shared),
-        rewrite(t.finished()).to(_m_finish_c(String("sum"), n, *s0, sign), *shared),
+        *join(Term.stepped, weighted, (central_moment(t, sx, sy, n, x, y, w, a, sign),
+                                      eq(shape(w)).to(to_x), *step_extra)),
+        *join(Term.stepped, masked, (masked_central_moment(t, sx, sy, n, x, y, mask, z, a, sign),
+                                    eq(shape(mask)).to(to_x), *step_extra, *one_bind)),
+        *join(Term.merged, state(1), shared),
+        rewrite(t.finished()).to(_m_finish_c(String("sum"), n, *first, sign), *shared),
         rewrite(cov.finished()).to(
             cov_done, eq(cov).to(t.binary(String("div"), d, p_div)), guarded_count(d, n), *shared),
         rule(eq(cov).to(c.binary(String("div"), d, p_div)), eq(c).to(t.shaped(layout, p_lift)),

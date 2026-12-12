@@ -6,11 +6,10 @@ import dataclasses
 import functools
 import uuid
 from collections.abc import Callable, Hashable
-from typing import cast
 
 from egglog import BaseExpr, EGraph, String, Vec, expr_parts, i64, let
 from egglog.declarations import CallDecl, LetRefDecl, TypedExprDecl
-from egglog.runtime import RuntimeExpr
+from egglog.egraph import to_runtime_expr
 
 from dew.algebra import terms
 from dew.algebra.terms import Term
@@ -67,7 +66,14 @@ class Binder:
 
     def bind(self, term: Term) -> Term:
         root = expr_parts(term)
-        source = cast(RuntimeExpr, term)
+        source = to_runtime_expr(term)
+
+        def expression(declaration: TypedExprDecl) -> Term:
+            value = source.__with_expr__(declaration)
+            if not isinstance(value, Term):
+                raise TypeError(f"{declaration.tp} is no Term")
+            return value
+
         stack = [(root, False)]
         while stack:
             node, ready = stack.pop()
@@ -85,8 +91,8 @@ class Binder:
             made = TypedExprDecl(node.tp, dataclasses.replace(call, args=args))
             if call.callable in _CONSTRUCTORS:
                 name = f"{self._prefix}{len(self.handles)}"
-                self._pending.append(let(name, source.__with_expr__(made)))
+                self._pending.append(let(name, expression(made)))
                 made = TypedExprDecl(node.tp, LetRefDecl(name))
-                self.handles[node] = cast(Term, source.__with_expr__(made))
+                self.handles[node] = expression(made)
             self._known[node] = made
         return self.handles.get(root, term)

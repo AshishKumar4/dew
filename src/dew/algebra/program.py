@@ -65,7 +65,7 @@ class Rewrite:
     """A region's terms (`terms.region`), each root's cheapest form by its key (`terms.key`; `picked`, empty
     where none is cheaper than the region as traced), and the report of the rewrite that chose them."""
 
-    region: terms.Region
+    region: terms.Region | None
     picked: Mapping[Hashable, terms.Term]
     report: engine.AlgebraReport
 
@@ -412,12 +412,14 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
     spliced = {} if spliced is None else spliced
     deriving = _deriving(accurate, saturation) if _deriving_key is None else _deriving_key
     # The facts the windows read (`_declared`: their inputs and their equations' values) and nothing else.
-    held = fusion.proven_ranges(jaxpr, {var for window, _, origins in windows for var in (*window.invars, *origins)})
-    for window, yielded, origins in windows:
+    required = {var for window in windows for var in window.invars}
+    required.update(eqn.outvars[0] for window in windows for eqn in window.eqns)
+    held = fusion.proven_ranges(jaxpr, required)
+    for window in windows:
         began = time.perf_counter()
-        done, reused = _derived(window, accurate, saturation, deriving, _declared(window, held, origins))
+        done, reused = _derived(window, accurate, saturation, deriving, _declared(window, held))
         seconds = time.perf_counter() - began
-        landed = _splices(window, yielded, done, made_by, spliced) if done.picked else {}
+        landed = _splices(window, done, made_by, spliced) if done.picked else {}
         spliced.update(landed)
         # Recorded once its splice lands: what the program took, not what the extraction picked.
         records.record_rewrite(dataclasses.replace(done.report, spliced=len(landed), seconds=seconds,
@@ -494,15 +496,12 @@ def _deriving(accurate: bool, saturation: engine.Saturation) -> Hashable:
 
 def _declared(
     window: jcore.Jaxpr,
-    proven: tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]] | None,
-    eq_origins: Sequence[jcore.Var] = (),
+    proven: tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]],
 ) -> dict[int, terms.Proven]:
     """What the window's inputs and internal equations hold: input positions, then equation positions.
     The enclosing program's range proofs survive even when their origin is outside this window (e.g.
     a softmax's reduce_max -> sub -> exp -> reduce_sum)."""
     declared: dict[int, terms.Proven] = {}
-    if proven is None:
-        return declared
     held, apart = proven
 
     def entry_for(var: jcore.Var) -> terms.Proven:
@@ -514,8 +513,8 @@ def _declared(
     for index, var in enumerate(window.invars):
         declared[index] = entry_for(var)
     base = len(window.invars)
-    for eq_idx, orig_var in enumerate(eq_origins):
-        entry = entry_for(orig_var)
+    for eq_idx, equation in enumerate(window.eqns):
+        entry = entry_for(equation.outvars[0])
         if entry.bound is not None or entry.apart.floor is not None or entry.apart.sign != 0:
             declared[base + eq_idx] = entry
     return declared
@@ -537,47 +536,29 @@ def _derived(window: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
     return done, not derived
 
 
-def _splices(window: jcore.Jaxpr, yielded: list[jcore.Var], done: Rewrite,
-             made_by: Mapping[jcore.Var, jcore.JaxprEqn], taken: Mapping[int, list]) -> dict[int, list]:
-    """The equations each value `window` yields (`yielded`, as the program names them, in program order) is
-    made by in its cheapest form (`done`), by the id of the program's equation they stand in for (`made_by`):
-    a value another window's form made already (`taken`) kept as that one made it. The forms are traced
-    together, each term the roots share made once (`walks.forms_value`), and each equation spliced in at the
-    first root that reads it, so a value two roots read is computed once, as extraction priced the roots
-    together (spec alignment, 8995: each root traced apart emitted a shared product twice); a root of the
-    form an earlier root makes is that root's value (`_placed`)."""
-    # Each input as the window holds it (`forms.typed`): in a manual mesh's body the axes it varies over too,
-    # so a form traced over them varies as the values it replaces do.
-    leaves = [forms.typed(var, placed=False, weak=True) for var in window.invars
-              if isinstance(var.aval, ShapedArray)]
-    if len(leaves) != len(window.invars):
+def _splices(window: jcore.Jaxpr, done: Rewrite, made_by: Mapping[jcore.Var, jcore.JaxprEqn],
+             taken: Mapping[int, list]) -> dict[int, list]:
+    """Trace the changed roots together with any unchanged roots they use.
+    A root already written by an overlapping window keeps that window's definition."""
+    region = done.region
+    if region is None or not all(isinstance(var.aval, ShapedArray) for var in window.invars):
         return {}
-    changed_forms: list[terms.Term] = []
-    for out, root in zip(yielded, done.region.outputs, strict=True):
-        made_at = id(made_by[out])
-        if root is None or made_at in taken:
+    leaves = [forms.typed(var, placed=False, weak=True) for var in window.invars]
+    candidates = []
+    shared = set()
+    for out, root in zip(window.outvars, region.outputs, strict=True):
+        if not isinstance(out, jcore.Var) or root is None or id(made_by[out]) in taken:
             continue
-        form = done.picked.get(terms.key(root))
-        if form is not None and terms.key(form) != terms.key(root):
-            changed_forms.append(form)
-    shared = ({terms.key(sub) for form in changed_forms for sub in terms.subterms(form)}
-              if changed_forms else set())
-    chosen = []
-    seen_at: set[int] = set()
-    for out, root in zip(yielded, done.region.outputs, strict=True):
-        made_at = id(made_by[out])
-        if root is None or made_at in taken or made_at in seen_at:
-            continue
-        form = done.picked.get(terms.key(root))
-        if form is None:
-            continue
-        if terms.key(form) == terms.key(root) and terms.key(root) not in shared:
-            continue
-        seen_at.add(made_at)
-        chosen.append((out, form, made_at))
+        name = terms.key(root)
+        if (form := done.picked.get(name)) is not None:
+            candidates.append((out, form, id(made_by[out]), name))
+            if terms.key(form) != name:
+                shared.update(map(terms.key, terms.subterms(form)))
+    chosen = [(out, form, place) for out, form, place, name in candidates
+              if name in shared or terms.key(form) != name]
     while chosen:
         traced = jax.make_jaxpr(lambda *values, forms=tuple(form for _, form, _ in chosen):
-                                walks.forms_value(done.region, forms, values))(*leaves)
+                                walks.forms_value(region, forms, values))(*leaves)
         kept = [(out, form, made_at, made) for (out, form, made_at), made, aval
                 in zip(chosen, traced.jaxpr.outvars, traced.out_avals, strict=True)
                 if isinstance(made, jcore.Var) and made not in traced.jaxpr.invars
@@ -632,12 +613,12 @@ def _placed(window: jcore.Jaxpr, traced: jcore.Jaxpr, kept: list) -> dict[int, l
 
 
 def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
-                     ) -> list[tuple[jcore.Jaxpr, list[jcore.Var], list[jcore.Var]]]:
+                     ) -> list[jcore.Jaxpr]:
     """`jaxpr`'s windows, each cluster a jaxpr of its own: each head a rule may lower the price at
     (`rules.heads`) with the equations of the language that make its operands, `WINDOW` deep, windows that
     share an equation joined up to `CLUSTER` equations; its inputs each value it reads from outside it, its
     outputs each value it makes that the program reads outside it (the values the rewrite may compute anew),
-    in program order; those values as `jaxpr` names them; and each internal equation's original output var."""
+    in program order, with their original binders."""
     active = rules.head_primitives(post_ad=post_ad)
     candidates = [(equation, name) for equation in jaxpr.eqns
                   if (name := terms.spoken_as(equation)) is not None
@@ -706,33 +687,11 @@ def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
     returned = {atom for atom in jaxpr.outvars if not isinstance(atom, jcore.Literal)}
     windows = []
     for cluster in clusters:
-        outside: dict[jcore.Var, None] = {}
-        equations: list[jcore.JaxprEqn] = []
-        outputs: list[jcore.Var] = []
-        yielded: list[jcore.Var] = []
-        fresh: dict[jcore.Var, jcore.Var] = {}
-        members = sorted(cluster.values(), key=lambda member: order[id(member)])
-        for equation in members:
-            for atom in equation.invars:
-                if not isinstance(atom, jcore.Literal) and atom not in fresh:
-                    outside[atom] = None
-            invars = [atom if isinstance(atom, jcore.Literal) else fresh.get(atom, atom)
-                      for atom in equation.invars]
-            fresh.update({var: jcore.Var(var.aval) for var in equation.outvars})
-            outvars = [fresh[var] for var in equation.outvars]
-            equations.append(equation.replace(invars=invars, outvars=outvars))
-        for equation in members:
-            out = equation.outvars[0]
-            readers = read.get(out, ())
-            if out in returned or len(readers) > len(cluster) or any(r not in cluster for r in readers):
-                outputs.append(fresh[out])
-                yielded.append(out)
-        win_debug = (jaxpr.debug_info._replace(arg_names=None, result_paths=None)
-                     if jaxpr.debug_info is not None
-                     else jcore.DebugInfo("algebra_window", "window", None, None))
-        origins = [member.outvars[0] for member in members]
-        windows.append((jcore.Jaxpr([], list(outside), outputs, equations, debug_info=win_debug),
-                        yielded, origins))
+        places = sorted(order[identity] for identity in cluster)
+        inputs = fusion.region_inputs(jaxpr, places)
+        outputs = [out for place in places for out in jaxpr.eqns[place].outvars
+                   if out in returned or any(reader not in cluster for reader in read.get(out, ()))]
+        windows.append(fusion.window(jaxpr, inputs, places, outputs))
     return windows
 
 
@@ -884,16 +843,16 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     (commutativity's alone) takes one extraction."""
     began = time.perf_counter()
     admitted = rules.admitted(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
-    # A window's structure decides first, its egglog terms built only where a rule may fire.
-    skeleton = terms.region(closed, ranges, forms=terms.Skeleton)
-    firing = rules.firing(admitted, skeleton)
+    proof = terms.analyze(closed, ranges)
+    firing = rules.firing(admitted, proof)
     if not firing:
         fired = dict.fromkeys((sets.name for sets in admitted), 0)
-        report = engine.AlgebraReport(skeleton.equations, tuple(fired), fired, saturation.limits(skeleton),
+        count = len(proof.equations)
+        report = engine.AlgebraReport(count, tuple(fired), fired, saturation.sized(count, proof.depth()),
                                       iterations=0, nodes=0, limited=False, before=None, after=None,
                                       seconds=time.perf_counter() - began)
-        return Rewrite(skeleton, {}, report)
-    region = terms.region(closed, ranges)
+        return Rewrite(None, {}, report)
+    region = terms.materialized(proof)
     priced = cost.model(region, cost.fused(setting.target()))
     # Every admitted set declared, the ones that may fire run: one prepared graph a numerics' windows.
     with engine.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:

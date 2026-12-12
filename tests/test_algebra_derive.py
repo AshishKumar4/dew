@@ -70,7 +70,7 @@ def held(q, k, v, rows, keys):
 
 
 def held_floored(q, k, v, rows, keys):
-    """The held form over each query's keys up to its own place, its maximum floored at fp32's least finite."""
+    """Causal attention with the maximum floored at the least finite fp32 value."""
     seen = (keys[None, :] <= rows[:, None]) & (rows[:, None] > 0)
     s = jnp.where(seen, (q @ k.T) * WIDTH ** -0.5, -jnp.inf)
     safe = jnp.maximum(jnp.max(s, axis=-1), jnp.finfo(s.dtype).min)[:, None]
@@ -115,7 +115,7 @@ def row_scaled_attention(q, k, v, rows, keys):
 
 
 def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_function():
-    """Attention's walk derived with the engine's rule sets admits a linear rewrite inside the softmax walk and
+    """A linear rewrite inside the derived attention walk fires and
     holds check 1 against the written whole-operand function (docs/design/algebra.md §6.9)."""
     from dew.nn.kernels.templates import report
 
@@ -131,7 +131,7 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
 
 @pytest.mark.parametrize("stated", ["held", "held floored", "declared numerics", "raw"])
 def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
-    """Accurate declarations (weights held to 1 by a select, a floored maximum, scaled raw products, or their own
+    """Accurate declarations (exact unit weights, a floored maximum, scaled raw logits or a custom
     exponential and rescale) walk every key tile on par with the whole-operand function (check 1)."""
     function = {"held": held, "held floored": held_floored, "declared numerics": attention,
                 "raw": raw}[stated]
@@ -145,7 +145,7 @@ def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
 
 
 def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
-    """A declaration's own quotient divides its finish by each row's total before its broadcast, bit for bit the
+    """An explicit quotient divides by each row total before broadcast and matches
     plain declaration's where it divides as IEEE does."""
     seen = []
 
@@ -159,6 +159,18 @@ def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
     expected, found = (np.asarray(walked_whole(forms)(q, k, v)) for forms in (plain, own))
     assert seen and set(seen) == {(QUERIES, 1)}, seen
     np.testing.assert_array_equal(found, expected)
+
+
+@pytest.mark.parametrize("mode", ["walk", "merge"])
+def test_masked_moments_ignore_empty_tiles_and_merge_their_neighbors(mode):
+    from dew.algebra import moments
+
+    # Dyadic means and variances. Empty tiles contain only inactive observations.
+    rows = jnp.asarray([[1., 3., -9., 11., 5., 7.], [2., 4., 6., 8., 10., 12.]], jnp.float32)
+    mask = jnp.asarray([[True, True, False, False, True, True], [False] * 6])
+    mean, variance = moments.chunked_moments(rows, mask, tile=2, mode=mode)
+    np.testing.assert_array_equal(mean, [4., 0.])
+    np.testing.assert_array_equal(variance, [5., 0.])
 
 
 def test_a_walk_reducing_different_ranks_along_the_same_axis():

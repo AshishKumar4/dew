@@ -34,11 +34,14 @@ def _grouped(x):
 
 
 UNARY = {
-    "neg": lax.neg, "abs": lax.abs, "sign": lax.sign, "floor": lax.floor, "ceil": lax.ceil, "round": lax.round,
-    "exp": lax.exp, "exp2": lax.exp2, "tanh": lax.tanh, "logistic": lax.logistic, "sin": lax.sin, "cos": lax.cos,
+    "neg": lax.neg, "abs": lax.abs, "sign": lax.sign, "floor": lax.floor, "ceil": lax.ceil,
+    "round": lax.round,
+    "exp": lax.exp, "exp2": lax.exp2, "tanh": lax.tanh, "logistic": lax.logistic,
+    "sin": lax.sin, "cos": lax.cos,
     "erf": lax.erf, "square": lax.square, "is_finite": lax.is_finite, "not": lax.bitwise_not,
     "integer_pow": lambda x: lax.integer_pow(x, 3), "reduce_sum": lambda x: jnp.sum(_grouped(x), axis=1),
-    "reduce_max": lambda x: jnp.max(_grouped(x), axis=1), "reduce_min": lambda x: jnp.min(_grouped(x), axis=1),
+    "reduce_max": lambda x: jnp.max(_grouped(x), axis=1),
+    "reduce_min": lambda x: jnp.min(_grouped(x), axis=1),
     "reshape": lambda x: x.reshape(-1, 2),
     **{f"to {jnp.dtype(to).name}": (lambda x, to=to: x.astype(to)) for to in DTYPES},
 }
@@ -115,9 +118,8 @@ def _boxes(table, boxes):
     for label, declared, columns in boxes:
         grid = np.meshgrid(*columns, indexing="ij")
         operands = [jnp.asarray(np.resize(np.repeat(column.ravel(), 4), length)) for column in grid]
-        region = terms.region(jax.make_jaxpr(program)(*operands), declared, forms=terms.Skeleton)
-        for name, output, value in zip(table, region.outputs, run(*operands), strict=True):
-            power = None if output is None else region.magnitudes.get(terms.key(output))
+        bounds = terms.analyze(jax.make_jaxpr(program)(*operands), declared).output_bounds()
+        for name, power, value in zip(table, bounds, run(*operands), strict=True):
             yield name, label, power, np.asarray(value)
 
 
@@ -157,9 +159,9 @@ def test_every_stated_bound_holds_at_its_boxs_corners(dtype):
             signed = _values(dtype, p, arity=1)
             x = jnp.asarray(signed[signed <= 0])
             closed = jax.make_jaxpr(converted)(x)
-            region = terms.region(closed, {0: (-2.0 ** p, 0.0)}, forms=terms.Skeleton)
-            for expr, (actual, _) in zip(region.outputs[1::2], converted(x), strict=True):
-                if region.magnitudes.get(terms.key(expr)) == terms.UNIT + 1:
+            bounds = terms.analyze(closed, {0: (-2.0 ** p, 0.0)}).output_bounds()
+            for bound, (actual, _) in zip(bounds[1::2], converted(x), strict=True):
+                if bound == terms.UNIT + 1:
                     assert (np.asarray(actual) <= 0).all(), (actual.dtype, p)
 
 
@@ -313,7 +315,7 @@ def test_floor_and_sign_transfers(dtype):
 ], ids=["a tanh of a quotient by an undeclared value", "a sign of one", "a product of an overflowed value"])
 def test_a_bound_over_the_reals_is_stated_of_operands_proven_finite_alone(fn, declared):
     """A bound over the reals is stated of a value its operands are proven finite numbers of alone (row 5780):
-    a quotient by a value nothing holds away from zero may be a NaN, and a square that overflowed float16 times
+    division by a possible zero may give NaN, and an overflowing float16 square times
     a small scale is an infinity; a declared interval away from zero proves the quotient finite."""
     operands = (jnp.ones((4,), jnp.float32), jnp.zeros((4,), jnp.float32))
     closed = jax.make_jaxpr(fn)(*operands)

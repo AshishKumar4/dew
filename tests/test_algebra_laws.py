@@ -108,7 +108,7 @@ def witness(skeleton, kernel_tile: tuple[int, int, int], found: tuple, walked: i
 
 @contextlib.contextmanager
 def _greedy():
-    """The extractor's oracle off (`Passes.checked`): its exact solve at every derivation took most of a case."""
+    """Use the greedy extractor while enumerating the structures to certify."""
     from dew._cache import ALGEBRA
 
     with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False)):
@@ -274,7 +274,8 @@ def test_forms_that_break_a_law_are_refused():
             ("identity", forward, {"merge": kept}, declaration.function, shapes),
             ("declared", sliced, {}, declared.function, biased),
             ("declared", forward, {"finish": reshaped}, declaration.function, shapes)):
-        parts = {"init": forms.init, "step": forms.step, "merge": forms.merge, "finish": forms.finish, **changed}
+        parts = {"init": forms.init, "step": forms.step, "merge": forms.merge,
+                 "finish": forms.finish, **changed}
         with pytest.raises(laws.Unlawful) as raised:
             laws.certify(**parts, declared=function, shapes=tile(3, 2, 4), walked={"logits": 1, "values": 0},
                          mapped=forms.mapped)

@@ -120,7 +120,7 @@ def _declared_tangents() -> list[str]:
 @pytest.mark.parametrize("name", _declared_tangents())
 def test_every_derived_tangent_holds_its_bound_orders(name):
     """Each derived tangent (`tangents.derived`) bound to its meaning over a leading batch axis holds a bound
-    seam's orders (`BOUND_ORDERS`), finite wherever float64 and the meaning's JAX derivatives are, at each scale."""
+    orders (`BOUND_ORDERS`), finite wherever float64 and the JAX derivatives are at each scale."""
     from dew.algebra import generate, tangent_cases, tangents
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
@@ -143,7 +143,7 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
 
 @pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "split over a reduced axis"])
 def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
-    """A rank-five reduction runs the derived tangent's one form over its rank in reverse mode (row 15327): the
+    """A rank-five reduction takes the derived tangent over its rank in reverse mode (row 15327). The
     compensated sum's gradient is ones, the peak's the maximum's shared between ties, and a split reduced axis
     keeps the operand's placement."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
@@ -174,56 +174,41 @@ def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
     np.testing.assert_array_equal(np.asarray(peaked), peak)
 
 
-def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
-    """Softplus's derived tangent on an explicitly split operand: forward and reverse the same bits as unplaced."""
-    from dew.nn import precision
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("case", ["explicit softplus", "mapped logistic", "decode_e4m3", "decode_e5m2"])
+def test_derived_programs_match_unplaced_results_on_two_devices(case):
+    """Exercise Explicit sharding and checked manual maps at their original per-shard shapes."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
-                         devices=jax.devices()[:2])
-    x = jnp.linspace(-4.0, 4.0, 8)
+    from dew.algebra import format_cases_derived
+    from dew.nn import activations, precision
 
     def derivatives(x):
         _, tangent = jax.jvp(precision.softplus, (x,), (jnp.ones_like(x),))
-        return tangent, jax.grad(lambda x: precision.softplus(x).sum())(x)
+        return tangent, jax.grad(lambda v: precision.softplus(v).sum())(x)
 
-    unplaced = jax.jit(derivatives)(x)
-    with jax.set_mesh(mesh):
-        placed = jax.jit(derivatives)(jax.device_put(x, jax.NamedSharding(mesh, jax.P("data"))))
-    for mine, other in zip(placed, unplaced, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
-
-
-def test_a_derived_tangent_runs_in_a_shard_map_that_checks_varying_axes():
-    """The logistic's derived tangent in a checked `shard_map`: its gradient the same bits as unmapped."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    from dew.nn import activations
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    x = jnp.linspace(-4.0, 4.0, 16, dtype=jnp.float32)
-
-    def slope(x):
-        return jax.grad(lambda x: activations.logistic(x).sum())(x)
-
-    mapped = jax.shard_map(slope, mesh=mesh, in_specs=PartitionSpec("data"), out_specs=PartitionSpec("data"),
-                           check_vma=True)
-    np.testing.assert_array_equal(np.asarray(jax.jit(mapped)(x)), np.asarray(jax.jit(slope)(x)))
-
-
-def test_a_generated_fp8_decode_runs_in_a_shard_map_that_checks_varying_axes():
-    """The generated FP8 decodes in a checked `shard_map`: every code's word the same bits as unmapped."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    from dew.algebra import format_cases_derived
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
-    # Every code twice, each half one map instance's case (32 x 8).
-    codes = jnp.tile(jnp.arange(256, dtype=jnp.uint8), 2).reshape(64, 8)
-    for decode in (format_cases_derived.decode_e4m3, format_cases_derived.decode_e5m2):
-        mapped = jax.shard_map(decode, mesh=mesh, in_specs=PartitionSpec("data"),
-                               out_specs=PartitionSpec("data"), check_vma=True)
-        halves = jnp.concatenate([decode(codes[:32]), decode(codes[32:])])
-        np.testing.assert_array_equal(np.asarray(jax.jit(mapped)(codes)), np.asarray(halves))
+    devices = np.asarray(jax.devices()[:2])
+    rows = PartitionSpec("data")
+    if case == "explicit softplus":
+        mesh = Mesh(devices, ("data",), axis_types=(AxisType.Explicit,))
+        x = jnp.linspace(-4.0, 4.0, 8)
+        expected = jax.jit(derivatives)(x)
+        with jax.set_mesh(mesh):
+            actual = jax.jit(derivatives)(jax.device_put(x, NamedSharding(mesh, rows)))
+    else:
+        if case == "mapped logistic":
+            function = jax.grad(lambda x: activations.logistic(x).sum())
+            x = jnp.linspace(-4.0, 4.0, 16, dtype=jnp.float32)
+            expected = jax.jit(function)(x)
+        else:
+            function = getattr(format_cases_derived, case)
+            x = jnp.tile(jnp.arange(256, dtype=jnp.uint8), 2).reshape(64, 8)
+            expected = jnp.concatenate([function(x[:32]), function(x[32:])])
+        mapped = jax.shard_map(function, mesh=Mesh(devices, ("data",)), in_specs=rows,
+                               out_specs=rows, check_vma=True)
+        actual = jax.jit(mapped)(x)
+    for mine, other in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(mine, other)
 
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn])
@@ -242,7 +227,7 @@ def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype)
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
 def test_a_float64_derived_tangent_takes_its_float64_form_by_policy(forms):
-    """A float64 derived tangent takes its float64 form by policy: the logistic's slope at 40 is about 4.25e-18
+    """The float64 policy preserves the logistic slope of about 4.25e-18 at 40
     under the accurate forms and zero under the fast ones."""
     from dew.nn import activations, precision
     from dew.nn.kernels import generation
@@ -257,7 +242,7 @@ def test_a_float64_derived_tangent_takes_its_float64_form_by_policy(forms):
 
 
 def _launch(realized: str = "launch"):
-    """A normed product over `(gain, weight)` bound to its eager twin in `realized`'s realization, its value the
+    """A normed product over `(gain, weight)` bound to its eager twin using `realized`, its value the
     twin's plus a term of its rows; the bound seam, the twin and the launch."""
     from dew.nn.derivatives import Realization, Statement, bind
 
@@ -338,7 +323,7 @@ def test_a_launchs_second_order_is_as_exact_as_its_twins():
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
 def test_a_generated_body_takes_its_float_literal_at_its_operands_width(dtype):
-    """One emitted body (the logistic's tangent) runs at float32 and float64, its literal at its operands' width."""
+    """The emitted logistic tangent uses literals at the width of its operands."""
     from dew.algebra import tangent_cases_derived
 
     with jax.enable_x64(new_val=dtype == jnp.float64):
@@ -513,7 +498,7 @@ def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
 
 
 def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place():
-    """A launch stating its own reverse takes it, reading its forward's saved value, while forward mode stays the
+    """A launch takes the stated reverse with its saved forward value, while forward mode stays the
     meaning's; saved values or dropped outputs without a pullback are refused (row 15786)."""
     from dew.nn.derivatives import Realization, Statement, bind
 
@@ -540,7 +525,7 @@ def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place(
 
 
 def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
-    """A launch with `Realization.live_forward` is told the leaves a derivative reaches; its policy on no launch
+    """The launch reports live leaves to `Realization.live_forward`. Invalid choices of launch
     and nested are refused."""
     from dew.nn.derivatives import Realization, Statement, bind
 
@@ -675,21 +660,36 @@ def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():
     assert [float(value) for value in pulled] == [0.0, 0.5, 0.0], pulled
 
 
-def test_a_launchs_widened_checkpoint_replays_the_custom_derivative_its_recomputation_reads():
-    """A widened checkpoint replays its recomputation's custom derivative; its gradient is JAX's (row 15786)."""
+@pytest.mark.parametrize("case", ["remat", pytest.param("sharded jit", marks=pytest.mark.mesh(devices=2))])
+def test_a_widened_pullback_keeps_the_nested_derivative_and_placement(case):
+    """In float32 a widened pullback must give the original gradient and placement exactly."""
     from contract_support import normal_drawn
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    def meaning(x, w):
-        return jax.checkpoint(lambda x: jax.nn.relu(x) * x)(x) * w
+    def gradients(meaning, x, w, argnums):
+        def pulled(fn):
+            return jax.jit(jax.grad(lambda a, b: fn(a, b).sum(), argnums=argnums))(x, w)
+        return pulled(bound_launch(meaning)), pulled(meaning)
 
-    def summed(function):
-        return jax.jit(jax.grad(lambda x, w: function(x, w).sum(), argnums=(0, 1)))
+    if case == "remat":
+        def checkpoint(x, w):
+            return jax.checkpoint(lambda value: jax.nn.relu(value) * value)(x) * w
 
-    x, w = normal_drawn(15786, (8,), (8,))(0)
-    found, expected = summed(bound_launch(meaning))(x, w), summed(meaning)(x, w)
-    # Float32 throughout: nothing to widen, so the gradient is JAX's to the bit.
-    for mine, theirs in zip(found, expected, strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+        actual, expected = gradients(checkpoint, *normal_drawn(15786, (8,), (8,))(0), (0, 1))
+    else:
+        mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+        whole = NamedSharding(mesh, PartitionSpec())
+
+        def squared(x, w):
+            return jax.jit(lambda x: x * x, out_shardings=whole)(x) * w
+
+        with jax.set_mesh(mesh):
+            x = jax.device_put(jnp.arange(1.0, 9.0), NamedSharding(mesh, PartitionSpec("rows")))
+            w = jax.device_put(jnp.full((8,), 3.0), whole)
+            actual, expected = gradients(squared, x, w, 0)
+        assert actual.sharding.spec == expected.sharding.spec
+    for found, reference in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(found, reference)
 
 
 def test_a_launchs_widened_branch_keeps_its_platforms_arms_unlowered():
@@ -785,32 +785,13 @@ def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_
         jax.grad(lambda x: launched(x, jnp.ones((16, 4))).sum())(jnp.ones((8, 16)))
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_launchs_widened_jit_keeps_its_shardings():
-    """A widened jit is bound again with its own shardings, its gradient placed as JAX's (row 15786)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    whole = NamedSharding(mesh, PartitionSpec())
-
-    def meaning(x, w):
-        return jax.jit(lambda x: x * x, out_shardings=whole)(x) * w
-
-    def summed(function):
-        return jax.jit(jax.grad(lambda x, w: function(x, w).sum()))
-
-    with jax.set_mesh(mesh):
-        x = jax.device_put(jnp.arange(1.0, 9.0), NamedSharding(mesh, PartitionSpec("rows")))
-        w = jax.device_put(jnp.full((8,), 3.0), whole)
-        found, expected = summed(bound_launch(meaning))(x, w), summed(meaning)(x, w)
-    assert found.sharding.spec == expected.sharding.spec, (found.sharding, expected.sharding)
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
 
 @pytest.mark.parametrize("inner", ["inline", "jit"])
 @pytest.mark.parametrize("staging", ["jax.jit", "dew.jit"])
 def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(staging, inner):
-    """A gated MLP launched by its meaning, under JAX's jit and Dew's: each backward product whose operands are
+    """Under JAX and Dew JIT, every backward gated MLP product whose operands are
     bf16 values or their exact upcasts reads bf16 and sums in float32 (row 15786); the products reading
     SwiGLU's float32 cotangent read it as it is."""
     from contract_support import normal_drawn
@@ -872,7 +853,7 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
 
 
 def test_a_launchs_derivatives_read_its_meanings_own_roundings():
-    """nGPT's hidden activations read their meaning's float16 roundings forward and in the wide pullback: a gate
+    """nGPT preserves the float16 rounding in the forward and wide reverse passes. A gate
     of 1 by a gain of 2^-26 moves nothing (row 15786)."""
     from dew.nn import ngpt
 
@@ -897,7 +878,7 @@ def test_a_launchs_derivatives_read_its_meanings_own_roundings():
 
 @pytest.mark.mesh(devices=2)
 def test_a_placed_upcast_a_product_reads_narrow_keeps_its_placement():
-    """A narrowed product reads its placed upcast rounded back where it lies, placed as written (row 15786)."""
+    """A product narrows its placed upcast without moving it (row 15786)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn import widening

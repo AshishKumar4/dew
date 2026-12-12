@@ -543,100 +543,91 @@ def _windowed(parts: tuple, window, *, readout_stride: int = 1) -> tuple:
         for index, part in enumerate(parts))
 
 
+def _by_stride(values, count: int, stride: int):
+    """The updates for each emitted row, with no extra axis at unit stride."""
+    if stride == 1:
+        return values
+    return jax.tree.map(lambda x: x.reshape(count // stride, stride, *x.shape[1:]), values)
+
+
 def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h, walked=None) -> tuple:
-    """`chunk` walked token by token from the state `h` entering it by the affine map's parts at each token
-    (`_at_token`): `(outputs, h)`, each token's output and the state leaving the chunk, in the state's
-    carried dtype. A scalar decay follows the transition, so its cotangent reads the corrected state; a
-    per-key decay's correction and update read one decayed state, `D h`, so a state's cotangent meets the
-    decay once, summed before it does. The scalar reader contracts each outer product before it is formed,
-    so its gradient's tangent avoids a state's overflowing unscaled contraction. A token whose exponent
-    vanishes (a reset's, `RESET_DECAY`) enters a zero state, selected, so no NaN of the state before it
-    reaches the one after (row 1966's overflow orders). Each token's parts are formed inside its step
-    (`_at_token`), as the token's own update forms them: a factor applied to an operand (a reader's scale,
-    a write's gate) then meets the operand's cotangent inside the step, so a second derivative applies it
-    before the step's products, never after them, which near float32's largest overflowed (row 5426).
-    The chunk's shared operands (`every`) are laid a copy a token, so their cotangents leave the scan a
-    token each and are summed outside it, as fla sums RWKV6's bonus gradient (chunk_rwkv6's du): closed
-    over, the scan's reverse added them a token at a time in its carry, past fla's error from float64.
+    """Replay each token update and read once per group of substeps.
 
-    A walk's own hooks (`walked`, `(before, after, carried)`) take part in the tokens' steps:
-    The before hook supplies the entering state, token operands and walk-owned carry in compatible
-    coordinates; the after hook emits an output and updates the walk-owned carry (for example, storing a
-    document's memory). The result is `(outputs, h, carried)`."""
-    if declaration.readout_stride > 1:
-        return _replayed_strided(declaration, names, affine, chunk, h, walked)
-    along, count = _replay_tokens(*_walked_tokens(declaration, chunk))
-
+    Keep operand arithmetic inside each step so a reader scale or gate meets
+    its adjoint before the products, including in second derivatives. Shared
+    operands enter as rows so their adjoints sum outside the scan.
+    """
+    updates, readers, dead, every, pad, _, count = _split_walked(declaration, names, affine, chunk)
+    stride = declaration.readout_stride
     group = _apart(declaration, affine, count)
+    updates, _ = _replay_tokens(updates, every)
+    # Only the update widens the carry. A subnormal reader scale needs split decays.
+    parts = functools.partial(_at_token, declaration, names, affine)
+    z, b, u, strength, c, q, _, across, erase = jax.eval_shape(parts, _one_token(updates | readers | dead))
+    carried = _carry_type(h, *(part.dtype for part in (z, b, u, strength, c, across, erase)))
+    scale = affine.reader_scale
+    split = contraction.subnormal_reader_scale(scale, jnp.result_type(scale, q.dtype)) is not None
+    h = h.astype(carried)
 
-    def token(carry, step):
-        h, apart, index = carry
-        z, b, u, strength, c, q, r, across, erase = _at_token(declaration, names, affine, step)
-        # A token that reads the state entering it (`Scan.reads`) reads it before its decay and its write: a
-        # reset's zero, any other's whole, a decay that vanishes at this token erasing nothing it reads.
-        entering = None
-        if declaration.reads == "before":
-            read = h if declaration.reset is None else jnp.where(step[declaration.reset], 0.0, h)
-            entering = _read(read, q, affine.values_read, affine.reader_scale) + r
-        scale = affine.reader_scale
-        split_read = contraction.subnormal_reader_scale(scale, jnp.result_type(scale, q)) is not None
-        h, entered, cut, decay, factors = _token_entered(declaration, affine, h, z, step, split_read)
+    def advance(h, apart, step, t, emits):
+        given = pad | step
+        if emits:
+            z, b, u, strength, c, q, r, across, erase = parts(given)
+            readout = (q, r)
+        else:
+            z, b, u, strength, c, across, erase = parts(given, update_only=True)
+            readout = None
+
+        # A reset clears the entering read. A vanishing decay only clears what
+        # passes through the decay, so select those rows before multiplying.
+        entered = h
+        if declaration.reset is not None and (affine.before or declaration.reads == "before"):
+            entered = jnp.where(step[declaration.reset], 0.0, h)
+        _, cut = vanished(z, affine.base2)
+        h = jnp.where(cut[:, None], 0.0, h)
+        decay = (_token_factors(z, affine.base2) if split else
+                 jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
+        factors = jax.tree.map(lambda factor: factor[:, None], decay)
         if affine.across is not None:
-            # A decay along the values too (two-sided GLA's, `D h E`), at most 1 each.
             h = h * _exp(affine.base2, across)[None, :]
         if group:
-            # A token apart from its group's writes reads the state its group entered, decayed by every token
-            # since it: the group's first takes the state as it enters (`h`, its vanishing decay's zero).
-            apart = jnp.where(index % group == 0, h, jnp.where(cut[:, None], 0.0, apart))
-            apart = _scaled(apart, factors)
-            entering = _read(apart, q, affine.values_read, affine.reader_scale) + r
-        h, output = _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read,
-                                 (q, r))
-        return (h, apart, index + 1), output if entering is None else entering
+            apart = _scaled(jnp.where(t % group == 0, h, jnp.where(cut[:, None], 0.0, apart)), factors)
+        early = group or declaration.reads == "before"
+        h, output = _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split,
+                                 None if early else readout)
+        if early and readout is not None:
+            output = _read(apart if group else entered, readout[0], affine.values_read, scale) + readout[1]
+        return h, apart, output
 
-    # The state carried in the type its update's parts widen it to (`_carry_type`, the token loop's), its
-    # token's parts typed from the operands' token shapes and types, so a walk of no tokens is one too.
-    def carry_typed(step):
-        z, b, u, strength, c, _, _, across, erase = _at_token(declaration, names, affine, step)
-        return jnp.zeros((), _carry_type(h, z, b, u, strength, c, across, erase))
+    def row(state, inputs):
+        h, apart, own = state
+        index, substeps, readout = inputs
+        output = None
+        # A nested scan reordered the substeps' decay gradients beyond the
+        # token reference's error. The stride is static even for a forked walk.
+        for place in range(stride):
+            t = None if index is None else index * stride + place
+            step = substeps if stride == 1 else jax.tree.map(lambda x, at=place: x[at], substeps)
+            emits = place == stride - 1
+            if emits:
+                step = step | readout
+            if walked is not None:
+                h, step, own = walked[0](t, h, step, own)
+                h = h.astype(carried)
+            h, apart, output = advance(h, apart, step, t, emits)
+            if walked is not None:
+                output, own = walked[1](t, h, output, own)
+        return (h, apart, own), output
 
-    carried = jax.eval_shape(carry_typed, _one_token(along)).dtype
-    h = h.astype(carried)
-    if walked is None:
-        (h, _, _), outputs = lax.scan(token, (h, h, 0), along)
-        return outputs, h
-    before, after, own = walked
-
-    def hooked(state, step):
-        # A document's memory taken up at its first token, which begins a group (a position's ranks, a
-        # group, are one document's), so its group's state is that memory (`token`'s `apart`).
-        ((h, apart, index), own), (t, step) = state, step
-        h, step, own = before(t, h, step, own)
-        (h, apart, index), output = token((h.astype(carried), apart, index), step)
-        output, own = after(t, h, output, own)
-        return ((h, apart, index), own), output
-
-    ((h, _, _), own), outputs = lax.scan(hooked, ((h, h, 0), own), (jnp.arange(count), along))
-    return outputs, h, own
-
-
-def _token_entered(declaration: Scan, affine, h, z, step: Mapping, split_read: bool) -> tuple:
-    """`(h, entered, cut, decay, factors)` for `_replay_step`, alike in `_replayed` and its strided substeps:
-    `h` with keys whose decay vanishes (`cut`) zeroed; the entering state a correction reads (a reset's zero,
-    `_started`), else None; the keys' decay, split for a subnormal reader scale, and its column factors."""
-    entered = (None if not affine.before else h if declaration.reset is None
-               else jnp.where(step[declaration.reset], 0.0, h))
-    _, cut = vanished(z, affine.base2)
-    decay = (_token_factors(z, affine.base2) if split_read
-             else jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
-    return (jnp.where(cut[:, None], 0.0, h), entered, cut, decay,
-            jax.tree.map(lambda factor: factor[:, None], decay))
+    indices = jnp.arange(count // stride) if walked is not None or group else None
+    initial = (h, h if group else None, None if walked is None else walked[2])
+    (h, _, own), outputs = lax.scan(row, initial, (indices, _by_stride(updates, count, stride), readers))
+    return (outputs, h) if walked is None else (outputs, h, own)
 
 
 def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read: bool,
                  readout: tuple | None = None):
-    """One token's state update and optional readout (`readout` is `(q, r)`), shared by `_replayed` and
-    `_replayed_strided` so every precision split stays identical."""
+    """Update the state and optionally emit a readout, keeping each precision split explicit."""
     scale, along = affine.reader_scale, affine.values_read
     if affine.before:
         # The correction reads the state the token enters, before its decay (RWKV7's erase); its adjoint
@@ -683,62 +674,6 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
         u = u - strength * jnp.sum(c[:, None] * decayed, axis=0)
     h = decayed + b[:, None] * u[None, :]
     return (h, None) if readout is None else (h, _read(h, readout[0], along, scale) + readout[1])
-
-
-def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h,
-                      walked=None) -> tuple:
-    """`_replayed` for `Scan.readout_stride > 1` (row 9715): updates `stride` times per logical token, each
-    group's substeps written out in its step (`stride` is static), as the token walk's: a nested scan of the
-    substeps took their decay gradients past the token walk's error from float64 (a stride-3 forked walk's
-    past the unstrided form's under check 1, the excess at the substeps alone). A walk's `before` hook takes
-    each substep's update operands, and at a group's emitting row its readout operands beside them, the
-    operands it returns that row's update's and readout's both, as `_replayed`'s hook takes each token's."""
-    update_along, readout_only, dead_along, every, placeholders, _, count = _split_walked(
-        declaration, names, affine, chunk)
-    stride = declaration.readout_stride  # `_split_walked` refuses one its chunk cannot take
-    _apart(declaration, affine, count)
-    readouts = count // stride
-    update_along, _ = _replay_tokens(update_along, every)
-    grouped = {n: v.reshape(readouts, stride, *v.shape[1:]) for n, v in update_along.items()}
-    one = _one_token(update_along | readout_only | dead_along)
-    scale = affine.reader_scale
-    reader_dtype = jax.eval_shape(lambda step: _readout_at_token(names, affine, step)[0], one).dtype
-    split_read = contraction.subnormal_reader_scale(scale, jnp.result_type(scale, reader_dtype)) is not None
-    carried = jax.eval_shape(
-        lambda step: jnp.zeros((), _carry_type(
-            h, *_at_token(declaration, names, affine, step, update_only=True))), one).dtype
-    h = h.astype(carried)
-
-    def advance(h, step, emits=False):
-        # One substep's operands as one map: its update's, and where it emits (a group's last) its readout's
-        # beside them, whatever a walk's hook left of them.
-        given = {**placeholders, **step}
-        z, b, u, strength, c, _, erase = _at_token(declaration, names, affine, given, update_only=True)
-        h, entered, _, decay, factors = _token_entered(declaration, affine, h, z, step, split_read)
-        readout = _readout_at_token(names, affine, given) if emits else None
-        return _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read, readout)
-
-    def group(state, inputs):
-        h, own = state
-        row, substeps, readout = inputs
-        output = None
-        for place in range(stride):
-            emits = place == stride - 1
-            step = jax.tree.map(lambda x, place=place: x[place], substeps)
-            if emits:
-                step.update(readout)
-            if walked is not None:
-                h, step, own = walked[0](row * stride + place, h, step, own)
-                h = h.astype(carried)
-            h, output = advance(h, step, emits=emits)
-            if walked is not None:
-                output, own = walked[1](row * stride + place, h, output, own)
-        return (h, own), output
-
-    indices = None if walked is None else jnp.arange(readouts)
-    start = (h, None if walked is None else walked[2])
-    (h, own), outputs = lax.scan(group, start, (indices, grouped, readout_only))
-    return (outputs, h) if walked is None else (outputs, h, own)
 
 
 @functools.partial(jax.tree_util.register_dataclass,
@@ -1269,21 +1204,14 @@ def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, val
         return read + r
 
     updates = (stepped, B, s, C, values, valued, A, back)
-    if readout_stride == 1:
-        def step(carry, token):
-            *update_args, q, r = token
-            carry = update_state(carry, tuple(update_args))
-            return carry, read_state(carry, q, r)
-
-        (h, _, _), outputs = lax.scan(step, (h, h, 0), (*updates, Q, R))
-        return outputs, h
-
-    readouts = count // readout_stride
-    grouped = jax.tree.map(lambda x: x.reshape(readouts, readout_stride, *x.shape[1:]), updates)
+    grouped = _by_stride(updates, count, readout_stride)
 
     def group_step(carry, token):
         substeps, q, r = token
-        carry, _ = lax.scan(lambda inner, sub: (update_state(inner, sub), None), carry, substeps)
+        if readout_stride == 1:
+            carry = update_state(carry, substeps)
+        else:
+            carry, _ = lax.scan(lambda inner, sub: (update_state(inner, sub), None), carry, substeps)
         return carry, read_state(carry, q, r)
 
     (h, _, _), outputs = lax.scan(group_step, (h, h, 0), (grouped, Q, R))

@@ -31,7 +31,7 @@ def _operands(parts, first, direction, stride, *, strided):
     (2, 2, 21), (3, 3, 20), (3, 2, 21),
 ], ids=["s2-aligned", "s3-aligned", "s3-offstride"])
 def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin, through):
-    """Forked document segments with walked hooks under `readout_stride > 1`, a declared reset among them, keep
+    """Walked hooks for strided readouts over forked documents with a reset keep
     update-space indices while emitting and differentiating `T // stride` rows."""
     chunk = 24
     readouts = chunk // stride

@@ -254,31 +254,23 @@ def _digest(value) -> Hashable:
     return dtype, array.shape, hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
 
 
-def _training_ok(candidate: Candidate) -> bool:
-    """Whether `candidate` has no post-match training probe or its training probe passes."""
-    return candidate.training_ok is None or candidate.training_ok()
-
-
 def _chosen(index: fusion.Index, places: tuple[int, ...], members: Sequence[Candidate],
             accurate: bool) -> int | None:
-    """The first of one region's candidates whose call takes a kernel, which the e-graph proves equal to the
-    region (`_equalities`, of the taken ones alone), and whose post-match training probe holds (`training_ok`,
-    checked only after equivalence is proven so rejected candidates stage no VJP); None where none is. A
-    candidate equal to the region as written is decided there, taken or refused by its probe; the e-graph
-    weighs only the rest, so one refused hides none equal only after saturation (row 14103)."""
-    undecided = []
-    for number, candidate in enumerate(members):
-        if not candidate.taken():
-            continue
-        if not _equalities(index, [(candidate, places)], accurate, saturating=False)[0]:
-            undecided.append(number)
-        elif _training_ok(candidate):
-            return number
-    if not undecided:
+    """Share one canonical trace of a region and its eligible declarations.
+
+    Prefer an identical program, then prove the remaining equalities together.
+    Only a proven candidate needs a training probe. A failed probe leaves the
+    other equivalent candidates eligible.
+    """
+    selected = [i for i, member in enumerate(members) if member.taken()]
+    if not selected:
         return None
-    equal = _equalities(index, [(members[number], places) for number in undecided], accurate)
-    return next((number for number, same in zip(undecided, equal, strict=True)
-                 if same and _training_ok(members[number])), None)
+    candidates = [members[i] for i in selected]
+    for local in _equalities(index, places, candidates, accurate):
+        training = candidates[local].training_ok
+        if training is None or training():
+            return selected[local]
+    return None
 
 
 def _holds(equation: jcore.JaxprEqn, primitive: jcore.Primitive) -> bool:
@@ -361,42 +353,51 @@ _HELD_BOUND: weakref.WeakKeyDictionary[jcore.Jaxpr, frozenset[jcore.Primitive]] 
 """Each program's primitives (`_bound`), held while the program lives."""
 
 
-def _between(index: fusion.Index, operands: Sequence[jcore.Var],
-             outputs: Sequence[jcore.Var]) -> tuple[int, ...] | None:
-    """The places of the equations computing `outputs` from `operands` and constants, in body order: None
-    where they read another value of the body than the operands (an unbound input), hold more than `SPAN`
-    equations, hold an effect or an equation that changes a derivative (`BARRIERS`, at any depth of the
-    programs they nest: neither does the call written in their place), make a value the body reads outside
-    them but the outputs, or make an output a reader outside reads before the region's last equation."""
+def _slice(index: fusion.Index, operands: Sequence[jcore.Var], outputs: Sequence[jcore.Var],
+           descendants: Collection[jcore.Var] | None = None, most: int = 0) -> tuple[set[int], list] | None:
+    """Follow producers to the operands, stopping at barriers and values outside their reach."""
+    consts = index.consts if descendants is None else _constants(index)
+    barriers = _barriers(index)
+    extras: dict[jcore.Var, None] = {}
     places: set[int] = set()
-    frontier = [var for var in outputs if var not in operands]
-    bound = set(operands)
+    frontier = list(outputs)
     while frontier:
         var = frontier.pop()
+        if var in operands or var in index.consts:
+            continue
+        if descendants is not None and var not in descendants and var not in consts:
+            extras[var] = None
+            if len(extras) > most:
+                return None
+            continue
         place = index.producer.get(var)
         if place is None:
-            if var not in index.consts:
+            if descendants is None:
                 return None
             continue
         if place in places:
             continue
+        if place in barriers or len(places) >= SPAN:
+            return None
         places.add(place)
-        if len(places) > SPAN:
-            return None
-        frontier += [atom for atom in index.jaxpr.eqns[place].invars
-                     if isinstance(atom, jcore.Var) and atom not in bound]
-    made, last = set(outputs), max(places, default=-1)
+        frontier.extend(atom for atom in index.jaxpr.eqns[place].invars if isinstance(atom, jcore.Var))
+    return places, list(extras)
+
+
+def _between(index: fusion.Index, operands: Sequence[jcore.Var],
+             outputs: Sequence[jcore.Var]) -> tuple[int, ...] | None:
+    """The region must be closed and all external reads must follow the splice."""
+    found = _slice(index, operands, outputs)
+    if found is None:
+        return None
+    places, _ = found
+    last = max(places, default=-1)
     for place in places:
-        equation = index.jaxpr.eqns[place]
-        if equation.effects or _binds(equation, BARRIERS):
-            return None
         for var in index.jaxpr.eqns[place].outvars:
             outside = index.readers[var] - places
-            if var not in made and (var in index.escaping or outside):
+            if var not in outputs and (var in index.escaping or outside):
                 return None
-            # A result is written where the region's last equation stood (`fusion._spliced`): a reader
-            # outside the region before it would read it before it is made.
-            if var in made and any(reader < last for reader in outside):
+            if var in outputs and any(reader < last for reader in outside):
                 return None
     return tuple(sorted(places))
 
@@ -413,77 +414,57 @@ barrier but no identity either
 stops the same value, and a stop on a call's operand stays outside the call."""
 
 
-def _check_joint(closed: jcore.Jaxpr, widths: Sequence[int], accurate: bool, *,
-                 saturating: bool = True) -> list[bool]:
-    """Compare program outputs against declared outputs in canonical form `closed`, falling back to e-graph
-    saturation under `rules.admitted(accurate)` only when no candidate matches directly."""
-    # Each output as its value (the variable itself, or a literal's value), the program's results first, then
-    # each declaration's in the same order: each candidate's places among them, its results' and its own.
-    written = [terms.literal_key(atom) if isinstance(atom, jcore.Literal) else atom
-               for atom in closed.jaxpr.outvars]
-    declared = sum(widths)
-    spans = [(at, declared + at, width) for at, width in zip(itertools.accumulate(widths, initial=0), widths,
-                                                              strict=False)]
-    shared = [written[at:at + width] == written[to:to + width] for at, to, width in spans]
-    if any(shared):
-        first = shared.index(True)
-        return [number == first for number in range(len(widths))]
-    if not saturating:
-        return shared
-    region = terms.region(closed)
-    admitted = rules.admitted(accurate)
-    made = region.outputs
-    with engine.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
-        engine.graphed(region, graph)
-        engine.saturate(graph, region, admitted, SATURATION, facts_settled=True)
-        return [all(ours is not None and theirs is not None and graph.check_bool(eq(ours).to(theirs))
-                    for ours, theirs in zip(made[at:at + width], made[to:to + width], strict=True))
-                for at, to, width in spans]
-
-
-def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int, ...]]],
-                accurate: bool, *, saturating: bool = True) -> list[bool]:
-    """Whether each candidate's results are its declaration's, in one e-graph of every span's equations and
-    every declaration, saturated under the rule sets the numerics admit (the module's account). Where a
-    candidate's results are already its declaration's own values in the normal form
-    (`normal_form.canonical`: one term, which every rule set admits), that candidate is equal and the rest are
-    not weighed: no e-graph is built; nor where not `saturating`, which weighs that alone."""
-    if not spans:
-        return []
-    if (scan_body := spans[0][0].body) is not None:
-        inputs = list(scan_body.invars)
-        run_body = jcore.jaxpr_as_fun(scan_body)
-        widths = [len(scan_body.outvars)] * len(spans)
+def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[Candidate],
+                accurate: bool) -> Iterator[int]:
+    """Yield canonical matches first. Only unmatched outputs need saturation."""
+    body = members[0].body
+    if body is not None:
+        inputs = list(body.invars)
+        run = jcore.jaxpr_as_fun(body)
+        widths = [len(body.outvars)] * len(members)
 
         def joint(*values):
-            ours = list(run_body(*values))
-            computed = [val for _ in spans for val in ours]
-            for candidate, _ in spans:
-                computed += _declaration(candidate, inputs)(*values)
-            return computed
+            actual = list(run(*values)) * len(members)
+            return actual + [out for candidate in members for out in _declaration(candidate, inputs)(*values)]
     else:
-        places = sorted(set().union(*(set(span) for _, span in spans)))
         made = {var for place in places for var in index.jaxpr.eqns[place].outvars}
-        inputs = list(dict.fromkeys(atom for place in places for atom in index.jaxpr.eqns[place].invars
-                                    if isinstance(atom, jcore.Var) and atom not in made
-                                    and atom not in index.consts))
-        inputs += [var for candidate, _ in spans for var in candidate.operands if var not in made
+        inputs = [var for var in fusion.region_inputs(index.jaxpr, places) if var not in index.consts]
+        inputs += [var for candidate in members for var in candidate.operands if var not in made
                    and var not in inputs]
-        wanted = list(dict.fromkeys(var for candidate, _ in spans for var in (*candidate.operands,
-                                                                             *candidate.outputs)))
-        run, consts = _window(index, places, inputs, wanted)
-        widths = [len(candidate.outputs) for candidate, _ in spans]
+        wanted = list(dict.fromkeys(var for member in members for var in (*member.operands, *member.outputs)))
+        evaluate, consts = _window(index, places, inputs, wanted)
+        widths = [len(member.outputs) for member in members]
 
         def joint(*values):
-            held = dict(zip(wanted, run(*consts, *values), strict=True))
-            computed = [held[var] for candidate, _ in spans for var in candidate.outputs]
-            for candidate, _ in spans:
-                computed += _declaration(candidate)(*(held[var] for var in candidate.operands))
-            return computed
+            held = dict(zip(wanted, evaluate(*consts, *values), strict=True))
+            actual = [held[var] for member in members for var in member.outputs]
+            return actual + [out for member in members
+                             for out in _declaration(member)(*(held[var] for var in member.operands))]
 
     with meshed(inputs):
         closed = normal_form.canonical(jax.make_jaxpr(joint)(*(typed(var) for var in inputs)))
-    return _check_joint(closed, widths, accurate, saturating=saturating)
+    written = [terms.literal_key(atom) if isinstance(atom, jcore.Literal) else atom
+               for atom in closed.jaxpr.outvars]
+    pending = []
+    at, to = 0, sum(widths)
+    for number, width in enumerate(widths):
+        if written[at:at + width] == written[to:to + width]:
+            yield number
+        else:
+            pending.append((number, at, to, width))
+        at, to = at + width, to + width
+    if not pending:
+        return
+    region = terms.region(closed)
+    admitted = rules.admitted(accurate)
+    results = region.outputs
+    with engine.fresh_graph(rules.FACTS, *(group.ruleset for group in admitted)) as graph:
+        engine.graphed(region, graph)
+        engine.saturate(graph, region, admitted, SATURATION, facts_settled=True)
+        matches = [number for number, at, to, width in pending
+                   if all(a is not None and b is not None and graph.check_bool(eq(a).to(b))
+                          for a, b in zip(results[at:at + width], results[to:to + width], strict=True))]
+    yield from matches
 
 
 _DECLARATIONS: collections.OrderedDict[Hashable, Held[Callable]] = collections.OrderedDict()
@@ -586,32 +567,8 @@ def _extras(index: fusion.Index, row: jcore.Var | Sequence[jcore.Var], output: j
     if not all(output in found for found in walks):
         return None
     descendants = walks[0] if len(walks) == 1 else set().union(*walks)
-    consts, barriers = _constants(index), _barriers(index)
-    eqns, producer = index.jaxpr.eqns, index.producer
-    extras: dict[jcore.Var, None] = {}
-    seen: set[jcore.Var] = set()
-    places: set[int] = set()
-    frontier = [output]
-    while frontier:
-        var = frontier.pop()
-        if var in seen or var in rows:
-            continue
-        seen.add(var)
-        if var not in descendants and var not in consts:
-            extras[var] = None
-            if len(extras) > most:
-                return None
-            continue
-        place = producer.get(var)
-        if place is not None:
-            if place in barriers:
-                return None
-            if place not in places:
-                places.add(place)
-                if len(places) > SPAN:
-                    return None
-                frontier.extend(atom for atom in eqns[place].invars if isinstance(atom, jcore.Var))
-    return list(extras)
+    found = _slice(index, rows, (output,), descendants, most)
+    return None if found is None else found[1]
 
 
 def _constants(index: fusion.Index) -> frozenset[jcore.Var]:
@@ -1297,19 +1254,19 @@ def _norm_bits(bound: terms.Magnitude, apart: terms.Apart, half_key_bits: int) -
     return 0 if apart.unit_norm else bound + half_key_bits
 
 
-def _recurrence_bounded(
-    state_bound: terms.Magnitude | None, state_apart: terms.Apart,
-    q_bound: terms.Magnitude | None, q_apart: terms.Apart,
-    k_bound: terms.Magnitude | None, k_apart: terms.Apart,
-    v_bound: terms.Magnitude | None, v_apart: terms.Apart,
-    beta_bound: terms.Magnitude | None, beta_apart: terms.Apart, *,
-    seq_len: int, key_width: int, inter_dtype, inter_nmant: int, stored_sub_exp: int, chunk_size: int,
-    state_dtype, state_source_dtype, out_dtype, scale: float | None, delta: bool, has_beta: bool,
-    decay: str,
-) -> bool:
-    """Whether the selected chunked kernel's captured operand layout (`_recurrence_kernels`) preserves
-    lossless entering-state and inter-chunk carries, upper-range finiteness (ungated `K @ K^T`, `Q @ K^T`,
-    contractive WY inverse, peak state/readout), and lower-range non-underflow into `out_dtype` (row 3450)."""
+def _recurrence_bounded(options, facts, layout: _KernelLayout, state, source_dtype, seq_len: int) -> bool:
+    """Read the bounds in exactly the operand order used by the selected kernel."""
+    hooks, roles, out_dtype = options
+    scale, delta, decay = hooks.scale, hooks.delta, hooks.decay
+    inter_dtype, inter_nmant, stored_sub_exp, chunk_size = layout
+    state_dtype, key_width = state.dtype, state.shape[-2]
+    state_bound, state_apart = facts[0]
+    operands = {name: facts[index] for name, index in roles}
+    q_bound, q_apart = operands["query"]
+    k_bound, k_apart = operands["key"]
+    v_bound, v_apart = operands["value"]
+    has_beta = "beta" in operands
+    beta_bound, beta_apart = operands.get("beta", (None, terms.NOWHERE))
     if (state_bound is None or q_bound is None or k_bound is None or v_bound is None
             or not (state_apart.finite and q_apart.finite and k_apart.finite and v_apart.finite)
             or (scale is not None and (not math.isfinite(scale) or scale <= 0.0 or scale > 1.0))
@@ -1319,7 +1276,7 @@ def _recurrence_bounded(
     if inter_nmant < int(out_info.nmant):
         return False
     if state_bound != terms.NOTHING and not _lossless_in_layout(
-            state_source_dtype, inter_dtype, inter_nmant, stored_sub_exp):
+            source_dtype, inter_dtype, inter_nmant, stored_sub_exp):
         return False
     work_cap = min(56, int(inter_info.maxexp) - 4)
     v_cap = int(out_info.minexp) - int(inter_info.minexp)
@@ -1485,45 +1442,20 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
     return _cache.holding(_RECURRENCE_ROUTES, key, probe, fusion.DECISIONS_HELD)
 
 
-def _recurrence_route_admits(
-    call: Callable, operands: Sequence[jcore.Var], options: Hashable, hooks, *,
-    state_bound: terms.Magnitude | None, state_apart: terms.Apart, state_source_dtype,
-    q_bound: terms.Magnitude | None, q_apart: terms.Apart,
-    k_bound: terms.Magnitude | None, k_apart: terms.Apart,
-    v_bound: terms.Magnitude | None, v_apart: terms.Apart,
-    beta_bound: terms.Magnitude | None, beta_apart: terms.Apart,
-    seq_len: int, key_width: int, common, out_dtype, scale: float | None, delta: bool, has_beta: bool,
-) -> bool:
-    """Validate training VJP eligibility and numerical range against each ACTUAL selected forward and
-    training kernel's captured operand layout (`_recurrence_kernels`), checked only after token equivalence
-    is proven. Under `forms="accurate"` (`docs/design/algebra.md §3`, `docs/design/testing.md`) leaves plain
-    token scans intact so exact fp32 intra-chunk cancellation is preserved; under default `forms="fast"`
-    admits `bf16` delta-rule scans under the default-form contract (Check-1 on drawn inputs, finite where
-    the reference is finite, and exact zero for structural zeros—zero/empty operands—per
-    `docs/design/testing.md` and Check-1's term-sized cancelling-row rule, not accidental cancellation of
-    nonzero `bf16` scores) while holding entering-state, chunk-boundary, WY-inverse, and overflow/subnormal
-    guards."""
-    if generation.numerics().forms == "accurate":
-        return False
-    fwd_ok, fwd_kernels, fwd_mosaic = _recurrence_kernels(call, operands, options, vjp=False)
-    bwd_ok, bwd_kernels, bwd_mosaic = _recurrence_kernels(call, operands, options, vjp=True)
-    if not (fwd_ok and bwd_ok):
-        return False
-    active = [*((kernel, fwd_mosaic) for kernel in fwd_kernels),
-              *((kernel, bwd_mosaic) for kernel in bwd_kernels)]
-    if not active:
-        return False
-    state_dtype = aval(operands[0]).dtype
-    for kernel, captured in active:
-        layout = captured if kernel == "mosaic_gpu" else (_fla_layout(common) if kernel == "fla" else None)
-        if layout is None or not _recurrence_bounded(
-                state_bound, state_apart, q_bound, q_apart, k_bound, k_apart, v_bound, v_apart,
-                beta_bound, beta_apart, seq_len=seq_len, key_width=key_width,
-                inter_dtype=layout[0], inter_nmant=layout[1], stored_sub_exp=layout[2], chunk_size=layout[3],
-                state_dtype=state_dtype, state_source_dtype=state_source_dtype, out_dtype=out_dtype,
-                scale=scale, delta=delta, has_beta=has_beta, decay=hooks.decay):
+def _recurrence_route_admits(call, operands, options, facts, source_dtype, common, seq_len) -> bool:
+    """Check the actual forward and pullback layouts after proving token equivalence."""
+    layouts = set()
+    for vjp in (False, True):
+        admitted, kernels, captured = _recurrence_kernels(call, operands, options, vjp=vjp)
+        if not admitted:
             return False
-    return True
+        for kernel in kernels:
+            layout = captured if kernel == "mosaic_gpu" else _fla_layout(common) if kernel == "fla" else None
+            if layout is None:
+                return False
+            layouts.add(layout)
+    return bool(layouts) and all(_recurrence_bounded(options, facts, layout, aval(operands[0]),
+                                                     source_dtype, seq_len) for layout in layouts)
 
 
 def _recurrence_candidates(
@@ -1538,13 +1470,10 @@ def _recurrence_candidates(
 
     _, value_heads, key_width, value_width = state_aval.shape
     seq_len = ys_aval.shape[0]
-    state_bound, state_apart = held.get(operands[0]), apart.get(operands[0], terms.NOWHERE)
     operand_facts = tuple((held.get(var), apart.get(var, terms.NOWHERE)) for var in operands)
-    xs = operands[1:]
     body_xs = scan_body.jaxpr.invars[1:]
     for q_idx in q_cands:
         q_heads = xs_avals[q_idx].shape[2]
-        q_bound, q_apart = held.get(xs[q_idx]), apart.get(xs[q_idx], terms.NOWHERE)
         scales = _query_scales(scan_body.jaxpr, body_xs[q_idx], key_width)
         for g_idx in g_cands:
             if g_idx == q_idx:
@@ -1554,8 +1483,6 @@ def _recurrence_candidates(
             if len(betas) > 1 or len(rest) - len(betas) != 2:
                 continue
             beta_idx = betas[0] if betas else None
-            beta_bound = None if beta_idx is None else held.get(xs[beta_idx])
-            beta_apart = terms.NOWHERE if beta_idx is None else apart.get(xs[beta_idx], terms.NOWHERE)
             kv_idxs = [i for i in rest if i != beta_idx]
             decay = "none" if g_idx is None else ("scalar" if xs_avals[g_idx].ndim == 3 else "vector")
             modes = ((True, False), (False, True)) if beta_idx is not None else ((False, False),)
@@ -1566,8 +1493,6 @@ def _recurrence_candidates(
                 common = jnp.result_type(xs_avals[q_idx].dtype, xs_avals[k_idx].dtype, xs_avals[v_idx].dtype)
                 if at_least_fp32(common) != state_aval.dtype:
                     continue
-                k_bound, k_apart = held.get(xs[k_idx]), apart.get(xs[k_idx], terms.NOWHERE)
-                v_bound, v_apart = held.get(xs[v_idx]), apart.get(xs[v_idx], terms.NOWHERE)
                 roles_list: list[tuple[str, int]] = [("query", q_idx + 1), ("key", k_idx + 1),
                                                      ("value", v_idx + 1)]
                 if g_idx is not None:
@@ -1587,14 +1512,8 @@ def _recurrence_candidates(
                         call = functools.partial(_recurrence_chunk_call, hooks=hooks, roles=roles,
                                                  out_dtype=ys_aval.dtype)
                         opts = (hooks, roles, ys_aval.dtype)
-                        admit = functools.partial(
-                            _recurrence_route_admits, call, operands, opts, hooks,
-                            state_bound=state_bound, state_apart=state_apart,
-                            state_source_dtype=state_source_dtype,
-                            q_bound=q_bound, q_apart=q_apart, k_bound=k_bound, k_apart=k_apart,
-                            v_bound=v_bound, v_apart=v_apart, beta_bound=beta_bound, beta_apart=beta_apart,
-                            seq_len=seq_len, key_width=key_width, common=common, out_dtype=ys_aval.dtype,
-                            scale=scale, delta=delta, has_beta=beta_idx is not None)
+                        admit = functools.partial(_recurrence_route_admits, call, operands, opts,
+                                                  operand_facts, state_source_dtype, common, seq_len)
                         yield Candidate(
                             operands, outputs, call, declared,
                             lambda call=call, operands=operands, opts=opts: (
@@ -1607,6 +1526,9 @@ def _recurrences(index: fusion.Index, place: int) -> Iterator[Candidate]:
     """Linear-recurrence candidates anchored on a `scan_p` equation (row 3450): verifies array avals,
     state/output shapes, step-body equation budget (`SPAN`), shared `terms.proven` decay/range proofs, and
     data-dependency roles (`read_by`) before offering `recurrence.Hooks` declarations to the e-graph."""
+    # Accurate arithmetic keeps the token scan even where the fast form matches.
+    if generation.numerics().forms == "accurate":
+        return
     equation = index.jaxpr.eqns[place]
     operands = tuple(atom for atom in equation.invars if isinstance(atom, jcore.Var))
     if (equation.primitive is not jax.lax.scan_p or equation.effects

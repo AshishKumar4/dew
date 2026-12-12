@@ -47,7 +47,7 @@ FORMS = {
 
 @pytest.mark.parametrize("name", FORMS)
 def test_a_forms_traced_decode_is_its_decode(name):
-    """A form traced in JAX's integer operations decodes every register of every drawn word as its own decode."""
+    """The traced integer program decodes every drawn word into the reference registers."""
     form = FORMS[name]()
     words = np.random.default_rng(3733).integers(0, 1 << 32, size=4096, dtype=np.uint64)
     traced = ahead_arm(jax.jit(form.traced), f"{name}'s traced decode")(words.astype(np.uint32))
@@ -80,7 +80,7 @@ def _inlined(form: bits.BitForm, generation: str):
 @pytest.mark.parametrize("name", FORMS)
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_forms_ptx_compiles_for_the_gpu(generation, name):
-    """A form's PTX inlined in a Mosaic GPU kernel compiles for a compile-only GPU of `generation`: ptxas takes
+    """Compile the inlined PTX in a Mosaic kernel for `generation`. The assembler takes
     every instruction a form writes (`FORMS`). Its values are held where a kernel consumes it (row 3733)."""
     from kernel_compile import lowered_for
 
@@ -130,7 +130,7 @@ def _encodes(name: str):
 
 @pytest.mark.shards(units=192, per_task=96)
 def test_each_encode_is_the_reference_cast_on_every_fp32_word():
-    """e4m3's, e5m2's and e2m1's encodes and their instruction forms are the saturating reference cast on every
+    """Both encoders for e4m3, e5m2 and e2m1 match the saturating reference cast on every
     one of the 2^32 fp32 words: a proof by exhaustion (row 4050)."""
     cases = list(itertools.product(MINIFLOATS, range(SLICES)))
     assert len(cases) == 192, "the shards mark counts each slice of each encode"

@@ -18,7 +18,7 @@ def _merge(outputs, totals, anchors):
 
 
 def _ways(fn, label: str):
-    """`fn` each way a cell runs the law (`WAYS`): op by op, eagerly and jitted ahead as a GPU tier part runs it,
+    """Run `fn` as the tier runs the law (`WAYS`), op by op, eagerly and jitted ahead,
     each run before any is judged."""
     def eager(*args):
         with jax.disable_jit():
@@ -42,7 +42,7 @@ FLOAT64_WAYS = [way for way in WAYS if way.values != ("on a tpu",)]
 
 
 def _gradients_derivatives_along(o, w, along_outputs, along_masses):
-    """The first merged channel's gradient as to the totals differentiated along outputs and masses, forward and
+    """The first channel's total gradient differentiated along outputs and masses, forward and
     reverse over reverse, one program for every case of its shapes."""
     def gradient(o, w):
         return jax.grad(lambda each: _merge(o, each, jnp.zeros_like(each))[0])(w)
@@ -66,7 +66,7 @@ GRADIENTS = {
 @pytest.mark.parametrize("case", list(GRADIENTS))
 @pytest.mark.parametrize("way", WAYS)
 def test_the_derivatives_of_the_merges_gradient_are_the_laws(case, way):
-    """The merge's gradient differentiated along outputs and masses is the law's: 1/4 at a zero gap, a massless
+    """The mixed gradient along outputs and masses is 1/4 at a zero gap, a massless
     state moved by its own total and gap, a subnormal gap finite."""
     outputs, totals, along_outputs, along_masses, mixed, hessian = (np.asarray(x, np.float32)
                                                                     for x in GRADIENTS[case])
