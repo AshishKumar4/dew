@@ -56,8 +56,8 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
 from dew.nn import float_bits
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Statement, Tiling, bind, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
@@ -1460,7 +1460,8 @@ MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product", MX_CELLS)
 
 
 def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_dtype,
-                  interpret_on_cpu: bool = False, gather: jax.Array | None = None) -> jax.Array:
+                  interpret_on_cpu: bool = False, gather: jax.Array | None = None,
+                  decoded=jnp.float32) -> jax.Array:
     """Each group's rows of `lhs` (`[rows, depth]`) times its matrix of `matrices` (`[groups, width, depth]`,
     K-major), both MXFP8 (`MxFp8`): each value its code times its 32 depths' scale, every product exact in
     fp32, summed in fp32 and rounded once to `out_dtype` (row 4519). Group `g` holds `group_blocks[g]` whole
@@ -1468,25 +1469,30 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     the template on Blackwell's block-scaled tensor cores where named (`mosaic_gpu.gmm`'s `mx_scales`), else
     the decoded operands' product in XLA. `gather`, int32 `[rows]`, makes the rows `lhs`'s rows at its entries
     (`gemm`'s `gather`, a mixture of experts' tokens): their codes read where they lie, their scales by the
-    same table (`_block_scaled`)."""
-    (summed,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather)
+    same table (`_block_scaled`). `decoded`, the dtype XLA's arm decodes the values in: bfloat16 where the
+    codes were quantized from 16-bit values, each exact in it (`projections.mxfp8_projection`'s), float32
+    for any other operand (a least scale's subnormal codes lie below bfloat16's least subnormal)."""
+    (summed,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather, decoded=decoded)
     return summed.astype(out_dtype)
 
 
 def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, interpret: bool,
                   gather: jax.Array | None = None, *, epilogue: Callable | None = None, sides: tuple = (),
                   side_axes: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),),
-                  out_forms: tuple | None = None, dense: bool = False) -> tuple[jax.Array, ...]:
+                  out_forms: tuple | None = None, dense: bool = False, decoded=jnp.float32
+                  ) -> tuple[jax.Array, ...]:
     """A block-scaled grouped product summed in fp32 (`mxfp8_product`'s, `nvfp4_block_product`'s): `op`
     selects the template on Blackwell's block-scaled tensor cores (`mosaic_gpu.gmm`'s `mx_scales`, the
     operands' `codes` and their block `scales`, `product.block_format`'s) where named and planned, else
-    the operands' block-scaled values (`decoded`: each exact in bfloat16 and in TF32, so DEFAULT's products
-    are exact) summed as XLA sums fp32 products. Gathered rows (`gather`) are the template's gather
-    (tcgen05's load warp's, row 1376) and their block scales the same table's rows of `lhs.scales`, gathered
-    as every call's scales are laid out anew for the products (`mosaic_sm100.scales_tiled`), a sixteenth or a
-    thirty-second of the rows' bytes (row 4851). Its outputs a tuple: the sums alone, or with `epilogue`
-    its outputs in `dtypes` and `out_forms` through the launch's epilogue of its `sides` (each at its
-    `side_axes`; `nvfp4_block_finished`), XLA's the same function of its sums (`_finished`)."""
+    the operands' block-scaled values decoded in `decoded`, summed as XLA sums fp32 products: bfloat16 where
+    each value is exact in it, a 16-bit product (no float32 launch, which a B300 ran only on Ampere's MMA), or
+    float32, each exact in TF32, so DEFAULT's products are exact either way. Gathered rows (`gather`) are
+    the template's gather (tcgen05's load warp's, row 1376) and their block scales the same table's rows of
+    `lhs.scales`, gathered as every call's scales are laid out anew for the products
+    (`mosaic_sm100.scales_tiled`), a sixteenth or a thirty-second of the rows' bytes (row 4851). Its outputs a
+    tuple: the sums alone, or with `epilogue` its outputs in `dtypes` and `out_forms` through the launch's
+    epilogue of its `sides` (each at its `side_axes`; `nvfp4_block_finished`), XLA's the same function of its
+    sums (`_finished`)."""
     from dew.nn.kernels import grouped_quantized
     from dew.nn.kernels.templates import mosaic_sm100
 
@@ -1525,8 +1531,8 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
         sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-        lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded()
-        mat_val = dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales).decoded()
+        lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
+        mat_val = dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales).decoded(decoded)
         values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
         summed = xla_products.xla_ragged_dot(values, jnp.swapaxes(mat_val, 1, 2), sizes,
                                              precision=jax.lax.Precision.DEFAULT,
@@ -1554,7 +1560,9 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
                        for where, kind in op.declared) else None)
     case = _scaled_case(launch, cell, bound, whole=launched_whole(*operands))
     if selection.select(op, case).kernel != 'mosaic':
-        return portable(*operands)
+        # XLA's product as the selector chose it: a protected span the algebra pass keeps whole, which would
+        # otherwise hand its bare decoded dot to the grouped template the selector did not choose.
+        return marked(Protected(), portable)(*operands)
     assert case.tile is not None, "the selector names the template where it plans a tile"
     return xla_products.dispatched(mosaic, portable, interpret, *operands)
 
@@ -1605,7 +1613,10 @@ def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax
     (`NVFP4_BLOCK_OP`) runs the template on Blackwell's block-scaled tensor cores where named
     (`mosaic_gpu.gmm`'s `mx_scales`, `kind::mxf4nvf4`), else the decoded operands' product in XLA; `gather`
     as `mxfp8_product`'s."""
-    (summed,) = _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, gather)
+    # Each NVFP4 value (a code's at most two significant bits times its E4M3 scale, 2^-10 to 2688) is exact in
+    # bfloat16, the tensor scales applied after the sums.
+    (summed,) = _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, gather,
+                              decoded=jnp.bfloat16)
     return twice_scaled(summed, lhs.scale, matrices.scale).astype(out_dtype)
 
 
@@ -1641,6 +1652,7 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
             else ColumnLocal(scaled) if column_local(finish) else scaled)
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
     return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
+                         decoded=jnp.bfloat16,
                          sides=(*tiles, *vectors), side_axes=side_axes,
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
                          dense=dense)

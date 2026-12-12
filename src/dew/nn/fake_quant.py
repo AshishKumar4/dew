@@ -137,35 +137,25 @@ def fp8_scaled_blocks(x, block: int):
     return blocks, fp8_block_scale(largest_magnitude(blocks, -1, keepdims=True))
 
 
-def fp8_codes(values, *, transposed: bool = False):
-    """`values` (fp32, a block over its scale) rounded to E4M3FN, ties to even, clamped to +-448: an FP8
-    block's codes (`fp8_rounded`'s, before its scale). On CUDA, float32 values, clipped first, take XLA's own
-    conversion to E4M3FN and back, an optimization barrier between (`lax.platform_dependent`; without it,
-    XLA GPU's excess precision deletes the pair), one hardware rounding to nearest even where the
-    arithmetic took a dozen operations an element (row 14171: a bank's codes pass 6.6 ms on a GH200), the
-    same codes bit for bit (tests/test_gemm_blockwise.py's `fp8_codes_convert_as_the_rounding_does`, a
-    native cell of tests/test_gpu_gemm.py: every code, the midpoints between them and their neighbours, the
-    subnormal codes' range, past 448); a NaN its canonical NaN there, its own payload elsewhere, which no
-    stored code holds. Elsewhere, and at any other width (a float64 truth's), the rounding by arithmetic
-    (`_round_e4m3fn`). `transposed` means the fusion producing `values` transposes them (a K-major
-    bank in `blocks_quantized`). Hold its bytes as codes: packing words after that fusion materialized
-    another bank of 3,758,096,384 bytes at 256 x 7168 x 2048 (row 14171)."""
+def fp8_codes(values, *, transposed: bool = False, stored: bool = False):
+    """Saturate and round to E4M3FN. Return bytes for an MX operand or the rounded values
+    at the input width. CUDA holds a narrow result across the conversion so excess precision
+    cannot delete the rounding. Packing words helps the natural wide path only."""
     clipped = jnp.clip(values, -E4M3_MAX, E4M3_MAX)
+    dtype = jnp.float8_e4m3fn if stored else clipped.dtype
+
+    def rounded(x):
+        return _round_e4m3fn(x).astype(dtype)
+
+    def converted(x):
+        codes = x.astype(jnp.float8_e4m3fn)
+        held = jax.lax.optimization_barrier(codes) if stored or transposed else _held_codes(codes)
+        # A rounding has zero tangent. A straight-through estimate belongs to its caller.
+        return jax.lax.stop_gradient(held.astype(dtype))
+
     if clipped.dtype != jnp.float32:
-        return _round_e4m3fn(clipped)
-    return jax.lax.platform_dependent(clipped, cuda=lambda x: _converted(x, transposed=transposed),
-                                      default=_round_e4m3fn)
-
-
-def _converted(clipped, *, transposed: bool = False):
-    """`fp8_codes`' CUDA branch: float32 `clipped` to E4M3FN and back, the narrow value held past XLA GPU's
-    excess precision, which deletes a bare f32 -> f8 -> f32 pair (row 14171: 1.0625 kept, where E4M3
-    ties it to 1.0); its derivative zero, the rounding's (`_round_e4m3fn`'s `lax.round`), where the casts'
-    own would pass the tangent through (`jvp` of `MxFp8.quantized(x).decoded()`
-    on CUDA gave ones for zeros). A rounding's straight-through estimate is its caller's (`fp8_rounded`)."""
-    codes = clipped.astype(jnp.float8_e4m3fn)
-    held = jax.lax.optimization_barrier(codes) if transposed else _held_codes(codes)
-    return jax.lax.stop_gradient(held.astype(jnp.float32))
+        return rounded(clipped)
+    return jax.lax.platform_dependent(clipped, cuda=converted, default=rounded)
 
 
 def _held_codes(codes):
