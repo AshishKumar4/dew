@@ -375,6 +375,47 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     np.testing.assert_array_equal(np.asarray(taken[:, 0], np.float32), 128.0)
 
 
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+def test_projections_joined_under_a_recipe_on_their_last_axis_keep_each_ones_blocks(recipe):
+    """`joined.joined_dense` stacking on the last axis (a delta net's gates) under a recipe that takes the
+    projections: each one's columns side by side in the GEMM, not interleaved, so no block along the width
+    holds columns of both (head review of c70688df1ac). One projection's 2^20 weights blocked beside the
+    other's ones rounded the ones to zero in a blockwise FP8 weight block; its 2^20 cotangent beside the
+    other's ones rounded those in an MXFP8 cotangent block, the input's gradient zero where the zero-weight
+    projection's cotangent alone was large."""
+    from dew.nn.joined import joined_dense, joins
+    from dew.nn.kernels.generation import Choice
+
+    width = projections.RECIPES[recipe].block
+
+    class Gates(nn.Module):
+        probe: bool = False
+
+        @nn.compact
+        def __call__(self, x):
+            gates = [Dense(width, dtype=jnp.bfloat16, use_bias=False, name=name) for name in ("b", "a")]
+            joined = joins(gates, Choice.DELTA_GATES, x)
+            if self.probe:
+                return joined
+            apart = jnp.stack([gate(x) for gate in gates], axis=-1)
+            return apart, joined_dense(x, gates, axis=-1) if joined else apart
+
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    for large, cotangent in ((2.0 ** 20, (1.0, 1.0)), (0.0, (2.0 ** 20, 1.0))):
+        params = {"params": {"b": {"kernel": jnp.full((128, width), large, jnp.float32)},
+                             "a": {"kernel": jnp.ones((128, width), jnp.float32)}}}
+        dy = jnp.broadcast_to(jnp.asarray(cotangent, jnp.bfloat16), (128, width, 2))
+        with (generation.assumed("sm80"), generation.chosen(delta_gates="joined"),
+              generation.run_precision(RECIPE_NUMERICS[recipe]), projection_role("mlp")):
+            assert Gates(probe=True).apply(params, x)
+            (apart, taken), pull = jax.vjp(functools.partial(Gates().apply, params), x)
+            [d_apart], [d_taken] = pull((dy, jnp.zeros_like(dy))), pull((jnp.zeros_like(dy), dy))
+        np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(apart, np.float32))
+        np.testing.assert_array_equal(np.asarray(d_taken, np.float32), np.asarray(d_apart, np.float32))
+        assert np.all(np.asarray(apart, np.float32)[..., 1] == 128.0)
+        assert np.any(np.asarray(d_apart, np.float32))
+
+
 @pytest.mark.parametrize("program", ["jitted", "op by op", "launched"])
 def test_an_mxfp8_operand_of_zero_blocks_quantizes_to_its_values(program):
     """Padded blocks and non-square grouped matrices agree in both storage orders; one launch

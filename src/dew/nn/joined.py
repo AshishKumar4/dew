@@ -100,13 +100,13 @@ def projections_of(projections: Sequence[nn.Module], depth: int | None = None) -
         return Projections(dense=False, dot_general=False, intercepted=False, held=False, recipe=False,
                            observed=False)
     leaves = _leaves(projections, depth)
+    takes = () if leaves is None else _recipe_takes(leaves.kernels)
     return Projections(
         dense=True,
         dot_general=all(projection.dot_general in (None, float32_dot_general)
                         and projection.dot_general_cls is None for projection in projections),
         intercepted=any(intercepting(projection) or projection.product_owned() for projection in projections),
-        held=leaves is not None, recipe=leaves is not None and any(_recipe_takes(leaves.kernels)),
-        recipe_apart=leaves is not None and _recipe_apart(leaves.kernels),
+        held=leaves is not None, recipe=any(takes), recipe_apart=_recipe_apart(takes),
         observed=any(observed(projection) for projection in projections), leaves=leaves)
 
 
@@ -140,17 +140,17 @@ def _recipe_takes(kernels: Sequence[jax.Array]) -> tuple[bool, ...]:
     return tuple(recipe_takes(*shape) for shape in (*shapes, joined))
 
 
-def _recipe_apart(kernels: Sequence[jax.Array]) -> bool:
-    """Whether one recipe product of projections' `kernels` would quantize them otherwise than each its own
-    (`_recipe_takes`). Taken alike by a recipe whose scales are its blocks' alone (blockwise FP8's, MXFP8's),
-    one product of them quantizes their input once and each block of their columns as apart: the recipe's
+def _recipe_apart(takes: Sequence[bool]) -> bool:
+    """Whether one recipe product of projections would quantize them otherwise than each its own, by whether
+    the run's recipe takes each and their join (`takes`, `_recipe_takes`). Taken alike by a recipe whose
+    scales are its blocks' alone (blockwise FP8's, MXFP8's), one product of them, each one's columns side by
+    side (`joined_dense`), quantizes their input once and each block of their columns as apart: the recipe's
     blocks run along the depth, each width holds whole blocks along the width, and their cotangent's blocks
     along the width never straddle two of them; the GEMM's sums alone are ordered otherwise. Taken unalike,
     one GEMM of them would not be quantized as they are apart (train 928 F1: two 16-wide gates no MXFP8
     block takes, joined 32 wide, which one does). NVFP4 scales each tensor whole besides its blocks (a
     weight's and a cotangent's largest magnitude), which one product of them would share where apart each
     takes its own (train 1731: a 2^24 up projection's scale rounded every gate code to zero)."""
-    takes = _recipe_takes(kernels)
     if not any(takes):
         return False
     held = recipe_role()
@@ -320,20 +320,29 @@ def _mapped[R](product: Callable[..., R], inputs: jax.Array, kernels: tuple,
 def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> jax.Array:
     """`projections`' outputs of `x` from one GEMM, stacked on output axis `axis`: -2 gives
     `[..., n, features]`, -1 `[..., features, n]` (`_one_product`); `joins` says when the result is
-    theirs."""
+    theirs. The GEMM's columns are the projections' interleaved where they stack on -1, so the product
+    writes the stacked layout itself; under a recipe that takes them, each projection's columns side by side
+    and the stacked axis moved after it, as a recipe's blocks along the width (blockwise FP8's weight blocks,
+    MXFP8's cotangent blocks) would otherwise take some columns of each."""
     if axis not in (-2, -1):
         raise ValueError(f"the projections stack on output axis -2 or -1, not {axis}")
+    leaves = _leaves(projections, x.shape[-1])
+    side_by_side = axis == -2 or (leaves is not None and any(_recipe_takes(leaves.kernels)))
 
     def stacked(parts: tuple) -> jax.Array:
-        # A kernel is [inputs, features]; the stacked axis sits beside its features as it will in the
-        # output, and the biases beside theirs, so each output column pairs with its own bias.
-        return jnp.stack(parts, axis=axis + parts[0].ndim + 1).reshape(*parts[0].shape[:-1], -1)
+        # A kernel is [inputs, features]; the stacked axis sits beside its features, before them where side
+        # by side, and the biases beside theirs, so each output column pairs with its own bias.
+        at = (-2 if side_by_side else -1) + parts[0].ndim + 1
+        return jnp.stack(parts, axis=at).reshape(*parts[0].shape[:-1], -1)
 
     y = _one_product(x, projections, stacked)
     if y is None:
         return jnp.stack([projection(x) for projection in projections], axis=axis)
-    width = projections[0].features
-    return y.reshape(*y.shape[:-1], *((len(projections), width) if axis == -2 else (width, len(projections))))
+    width, count = projections[0].features, len(projections)
+    if side_by_side:
+        y = y.reshape(*y.shape[:-1], count, width)
+        return y if axis == -2 else jnp.swapaxes(y, -1, -2)
+    return y.reshape(*y.shape[:-1], width, count)
 
 
 def concatenated_dense(x: jax.Array, projections: Sequence[Dense]) -> tuple[jax.Array, ...]:
