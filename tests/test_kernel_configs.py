@@ -603,22 +603,18 @@ def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     # rows must be whole 128-byte units (row 14182: an RTX PRO 6000 faults otherwise); a grouped form whose
     # output rows are none may derive no Mosaic tile, its call routed elsewhere. Every other form, and every
     # form at an aligned width, derives one.
-    assert forms <= wanted and wanted - forms <= _grouped_unaligned(generation_name, shape), wanted - forms
+    assert forms <= wanted, forms - wanted
+    if missing := wanted - forms:
+        assert missing <= _grouped_unaligned(generation_name, shape, missing), missing
 
 
-def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
-    """The gate's forms at `shape` that store a grouped call's rows by TMA (a `gmm` launch, neither dense nor
-    scattered, its padding family, `_families`' first as `_aligned` reads it, staging its outputs by TMA,
-    `Transport.stores_chunks`) into rows of no whole 128-byte units at the width its launch's tiles pad it
-    to (`_aligned_extents`' whole tiles, as its derivation reads it: a partial last tile's chunks are its
-    whole tiles') in a dtype it stores (`_stored_dtypes`, its epilogue's outputs'): those a grouped call's
-    alignment may leave without a Mosaic tile (row 14182)."""
+def _grouped_unaligned(generation_name: str, shape: str, missing: set[str]) -> set[str]:
+    """Check missing forms against each grouped TMA store's actual padded width and output dtypes."""
     found = set()
     with generation.assumed(generation_name):
         target = generation.gpu_target()
         for form, launch, operands, options in _gemm_forms(*GEMM_SHAPES[shape]):
-            if (form not in _generation_forms(generation_name)
-                    or not isinstance(launch, grouped_matmul.MosaicGmm)
+            if (form not in missing or not isinstance(launch, grouped_matmul.MosaicGmm)
                     or options.get("dense") or options.get("scatter") is not None):
                 continue
             ba = launch.bind(*operands, **options)
@@ -631,28 +627,24 @@ def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
                 found.add(form)
     return found
 
+
 def _family_first(generation_name: str) -> bool:
     """Whether `generation_name` is the first of the gate's generations (`gate_generations`, by capability)
     whose most capable bundle is its family's (`bundles.of`'s name): the one that compiles the family's
     crossings and its contract, each of its forms' code its family's whatever the generation."""
     family = bundles.of(generation_name, jnp.bfloat16, stated=True)
-    for param in generations(*gate_generations(stated=True)):
-        for name in param.values:
-            found = bundles.of(name, jnp.bfloat16, stated=True)
-            if found is not None and found.name == family.name:
-                return name == generation_name
+    for name in gate_generations(stated=True):
+        found = bundles.of(name, jnp.bfloat16, stated=True)
+        if found is not None and found.name == family.name:
+            return name == generation_name
     return False
 
 
 def _generation_forms(generation_name: str) -> set[str]:
     """The forms a generation's GEMM launches emit (`_emitted_forms`), each on the most capable issuer
     whose bundle takes it (`bundles.groups`)."""
-    forms, taken = set(), set()
-    for group in bundles.groups(generation_name, jnp.bfloat16, stated=True):
-        own = _emitted_forms(group[0]) - taken
-        taken |= own
-        forms |= own
-    return forms
+    return {form for group in bundles.groups(generation_name, jnp.bfloat16, stated=True)
+            for form in _emitted_forms(group[0])}
 
 
 def _gate_forms(generation_name: str) -> set[str]:
@@ -732,10 +724,9 @@ def _gated(names: tuple[str, ...]) -> list:
     without deriving a tile, so collecting the module derives nothing (row 5492: a derivation of every case
     at import was costly for each of the gate's rows). One process a generation: each of its tests paid much
     of its time in a process's and its gate's start."""
-    held = {name: _gate_forms(name) - set(CROSSED_FORMS)
-            for param in generations(*names) for name in param.values}
-    return [pytest.param(name, tuple(sorted(held[name])), marks=param.marks, id=name)
-            for param in generations(*names) for name in param.values if held[name]]
+    return [pytest.param(name, tuple(sorted(forms)), marks=param.marks, id=name)
+            for param in generations(*names) for name in param.values
+            if (forms := _gate_forms(name) - CROSSED_FORMS.keys())]
 
 
 @COMPILES_ON_CPU
@@ -773,81 +764,97 @@ def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(gen
     assert not failed, "\n".join(failed)
 
 
-ALIKE_BUILDS = """
+def _gate_run(program: str, *arguments: str, flags: str = ""):
+    """Run a compile gate with fresh JAX and Mosaic caches and read its final record."""
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    if flags:
+        environment["XLA_FLAGS"] = f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()
+    run = subprocess.run([sys.executable, "-c", program, *arguments], capture_output=True, text=True,
+                         env=environment, timeout=1500)
+    assert run.returncode == 0, run.stderr[-3000:]
+    return json.loads(run.stdout.splitlines()[-1])
+
+
+GATE_CASE = """
 import dataclasses, json, sys
 import kernel_compile as kc
 import test_kernel_configs as configs
 from dew.nn.kernels.templates import report
 
-traced, lowered_for = [], kc.lowered_for
+def forward():
+    return configs._gate_cases("sm90", "forward")[0].case
 
+def resources(run):
+    return [[k["kernel"], k["registers"], k["spilled"], k["cap"]] for k in run["kernels"]]
+"""
+
+BUILD_VERDICTS = GATE_CASE + """
+mode, calls, refused = sys.argv[1], [], set()
+lowered_for, remade, read_kernels = kc.lowered_for, kc._Rebuilt.__call__, kc._read_kernels
 
 def counting(*args, **kwargs):
-    traced.append(True)
+    calls.append(True)
     return lowered_for(*args, **kwargs)
 
+def judging(self, kernels):
+    found = remade(self, kernels)
+    if plant:
+        for name, (module, binary) in found.items():
+            if binary.kind == "mosaic_gpu" and module is not None and (not refused or module in refused):
+                refused.add(module)
+                found[name] = module, dataclasses.replace(binary, spilled=64)
+    return found
 
-def second(found):
-    [(build, run)] = found[0]["builds"].items()
-    kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
-               for kernel in run["kernels"]]
-    return {"build": build, "lowered": run["lowered"], "first": found[0]["lowered"], "same": "same" in run,
-            "certifications": run["certifications"], "kernels": kernels, "models": run["stated_models"],
-            "traced": len(traced)}
+def reading(run, *args, **kwargs):
+    read_kernels(run, *args, **kwargs)
+    if mode == "first spills" and not records and run["kernels"]:
+        run["kernels"][0]["spilled"] = 64
 
+def verdict(build, run):
+    return {"build": build, "lowered": run["lowered"], "same": "same" in run, "traced": len(calls),
+            "certifications": run["certifications"], "kernels": resources(run)}
 
-kc.lowered_for, alike, remade = counting, kc._judged_alike, kc._Rebuilt._assembled
-out = {}
-with report.refusals():
-    [case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
-    # Every build traced, as before the shortcut; then the shortcut's.
-    kc._judged_alike = lambda *_: None
-    out["traced"] = second(kc._compiled_here([case], "sm90"))
-    kc._judged_alike = alike
-    traced.clear()
-    out["alike"] = second(kc._compiled_here([case], "sm90"))
-    # The second build's assembler planted to refuse the first kernel it judges (its first certification's).
-    planted = set()
-
-    def refusing(self, module, binary):
-        made = remade(self, module, binary)
-        if made.kind == "mosaic_gpu" and module is not None and module in (planted or {module}):
-            planted.add(module)
-            return dataclasses.replace(made, spilled=64)
-        return made
-
-    kc._Rebuilt._assembled = refusing
-    traced.clear()
-    out["planted"] = second(kc._compiled_here([case], "sm90"))
-print(json.dumps(out))
+kc.lowered_for, kc._Rebuilt.__call__, kc._read_kernels = counting, judging, reading
+records = []
+if mode == "together":
+    with report.refusals():
+        case, alike = forward(), kc._judged_alike
+        for arm in ("traced", "alike", "planted"):
+            calls.clear()
+            plant = arm == "planted"
+            kc._judged_alike = (lambda *_: None) if arm == "traced" else alike
+            [first] = kc._compiled_here([case], "sm90")
+            [(build, run)] = first["builds"].items()
+            records.append(dict(verdict(build, run), first=first["lowered"], models=run["stated_models"]))
+else:
+    case = forward()
+    for build in kc.each_build("sm90"):
+        for _ in range(2):
+            calls.clear()
+            plant = mode == "planted" and len(records) == 2
+            [run] = kc._compiled_here([case], "sm90", (build,), test="paired")
+            records.append(verdict(build, run))
+print(json.dumps(records))
 """
-"""One of the H100 gate's forward cases compiled in a fresh process three ways
-(`kernel_compile._compiled_here`, its second CUDA build's record and how many times the case was traced):
-with every build tracing, with the shortcut (`_judged_alike`), and with the second build's assembler planted
-to refuse the first kernel it judges."""
+
+
+def _refused_launches(run):
+    return [certified for certified in run["certifications"]
+            if any(verdict for *_, verdict in certified["kernels"].values())]
+
 
 
 @COMPILES_ON_CPU
 @lowers("sm90")
 def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced():
-    """A case's second CUDA build, its assembler holding every verdict the first build's certifications held,
-    selects the first build's program traced once (`kernel_compile._judged_alike`): its record, its program,
-    its certifications' verdicts and each kernel's registers, spills and cap, is the one tracing it again
-    makes, whose program the first build's lowering digest already named (no build-dependent input but
-    its verdicts reaches a derivation: `_judged_alike`'s audit). Where that assembler refuses a kernel the
-    first's held, the build traces again and steps: its certifications hold the refusal and its program is
-    another (the gate traced each case once a build)."""
-    run = subprocess.run([sys.executable, "-c", ALIKE_BUILDS], capture_output=True, text=True,
-                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
-    assert run.returncode == 0, run.stderr[-3000:]
-    out = json.loads(run.stdout.splitlines()[-1])
-    traced, alike, planted = out["traced"], out["alike"], out["planted"]
+    """Compare both builds with and without trace reuse, then force a different verdict on the second."""
+    out = _gate_run(BUILD_VERDICTS, "together")
+    traced, alike, planted = out
     assert (traced["traced"], alike["traced"], planted["traced"]) == (2, 1, 2), out
     assert traced["same"] and traced["lowered"] == traced["first"], traced
     assert {key: value for key, value in alike.items() if key != "traced"} == {
         key: value for key, value in traced.items() if key != "traced"}, (alike, traced)
-    refused = [certified for certified in planted["certifications"]
-               if any(verdict for *_, verdict in certified["kernels"].values())]
+    refused = _refused_launches(planted)
     assert refused and not planted["same"] and planted["lowered"] != planted["first"], planted
 
 
@@ -907,45 +914,35 @@ def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_p
     assert (writer.queued, writer.skipped) == (128, 1)
 
 
-KEPT_COMPILES = """
-import json, os, sys
-import compile_evidence, compile_records
-import kernel_compile as kc
-import test_kernel_configs as configs
-from dew.nn.kernels.templates import report
+STORED_COMPILE = GATE_CASE + """
+import compile_evidence, compile_records, functools, hashlib, os
 
-mode, path = sys.argv[1], sys.argv[2]
+mode, path = sys.argv[1:]
 store = json.load(open(path)) if os.path.exists(path) else {}
 compile_records.STORE[:] = [store.get, store.__setitem__]
-made = {"launches": 0, "programs": 0}
-kept = compile_records.kept
-
+made, kept = {"launches": 0, "programs": 0}, compile_records.kept
 
 def counted(stated_key, compile, **printing):
     def compiled():
-        found = compile()
-        made["programs" if found.get("program") else "launches"] += 1
-        return found
+        result = compile()
+        made["programs" if result.get("program") else "launches"] += 1
+        return result
     return kept(stated_key, compiled, **printing)
 
-
 compile_records.kept = counted
+"""
+
+KEPT_COMPILES = STORED_COMPILE + """
 if mode == "ptxas":
     stated = compile_evidence.version
     compile_evidence.version = lambda tool: stated(tool) + " (another build)"
 with report.refusals():
-    [case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
-    [found] = kc._compiled_here([case], "sm90")
+    [found] = kc._compiled_here([forward()], "sm90")
 json.dump(store, open(path, "w"))
-kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
-           for kernel in found["kernels"]]
-print(json.dumps({"made": made, "lowered": found["lowered"], "binaries": found["binaries"],
-                  "thunks": found["thunks"], "certifications": found["certifications"], "kernels": kernels}))
+print(json.dumps({"made": made, "kernels": resources(found),
+                  **{key: found[key] for key in ("lowered", "binaries", "thunks", "certifications")}}))
 """
-"""One of the H100 gate's forward cases compiled in a fresh process (`kernel_compile._compiled_here`, its
-first build's record) over a compile record store held in the file argv[2] (`compile_records.STORE`): `fill`
-and `hit` as they are, `ptxas` with the ptxas version every key reads changed, `flag` under another XLA flag
-(XLA_FLAGS, set by the caller): how many launches and programs it compiled, and its record."""
+
 
 
 @COMPILES_ON_CPU
@@ -960,12 +957,7 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     store = tmp_path / "store.json"
 
     def ran(mode: str, flags: str = "") -> dict:
-        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path),
-                       "XLA_FLAGS": f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()}
-        run = subprocess.run([sys.executable, "-c", KEPT_COMPILES, mode, str(store)], capture_output=True,
-                             text=True, env=environment, timeout=1500)
-        assert run.returncode == 0, run.stderr[-3000:]
-        return json.loads(run.stdout.splitlines()[-1])
+        return _gate_run(KEPT_COMPILES, mode, str(store), flags=flags)
 
     fill, hit = ran("fill"), ran("hit")
     assert fill["made"]["launches"] and fill["made"]["programs"], fill["made"]
@@ -1013,23 +1005,8 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     assert compiles == [False, True, True], compiles
 
 
-ROUTED_KEPT = """
-import functools, hashlib, json, os, sys
-import compile_records
-import kernel_compile as kc
-import test_kernel_configs as configs
-
-mode, path = sys.argv[1], sys.argv[2]
-store = json.load(open(path)) if os.path.exists(path) else {}
-compile_records.STORE[:] = [store.get, store.__setitem__]
-made, read, kept, reader = [], [], compile_records.kept, kc.collective_axes
-
-
-def counted(stated_key, compile, **printing):
-    def compiled():
-        made.append(stated_key)
-        return compile()
-    return kept(stated_key, compiled, **printing)
+ROUTED_KEPT = STORED_COMPILE + """
+read, reader = [], kc.collective_axes
 
 
 def collectives(module, mesh):
@@ -1039,18 +1016,15 @@ def collectives(module, mesh):
     return found | {("all-reduce", frozenset({"data"}))} if mode == "reread" else found
 
 
-compile_records.kept, kc.collective_axes = counted, collectives
+kc.collective_axes = collectives
 expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
 case = configs.support.KernelCase("nvfp4 16 rows", functools.partial(configs._nvfp4_projected, 16, None),
                                   expected=expected)
 [found] = kc.compile_mosaic_kernels([case], "sm80")
 json.dump(store, open(path, "w"))
-print(json.dumps({"route": found["route"], "made": len(made), "read": read}))
+print(json.dumps({"route": found["route"], "made": sum(made.values()), "read": read}))
 """
-"""A routed case (an NVFP4 projection on a compile-only A100) compiled in a fresh process over a compile
-record store held in the file argv[2]: `fill` as it is, `reread` with its collectives' reader changed
-(`kernel_compile.collective_axes` reading one more, as an edit of it would): its route, how many compiles it
-made, and the digests of the modules its reader was handed."""
+
 
 
 @COMPILES_ON_CPU
@@ -1062,74 +1036,11 @@ def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
     is handed the module the filling run compiled, byte for byte (row 15661)."""
     store = tmp_path / "store.json"
 
-    def ran(mode: str) -> dict:
-        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
-        run = subprocess.run([sys.executable, "-c", ROUTED_KEPT, mode, str(store)], capture_output=True,
-                             text=True, env=environment, timeout=1500)
-        assert run.returncode == 0, run.stderr[-3000:]
-        return json.loads(run.stdout.splitlines()[-1])
-
-    filled, reread = ran("fill"), ran("reread")
+    filled, reread = (_gate_run(ROUTED_KEPT, mode, str(store)) for mode in ("fill", "reread"))
     assert filled["made"] and filled["read"], filled
     assert filled["route"]["collectives"] == [] and filled["route"]["launches"] == ["dew_gmm"], filled
     assert reread["made"] == 0 and reread["read"] == filled["read"], reread
     assert reread["route"]["collectives"] == [["all-reduce", ["data"]]], reread
-
-
-PAIRED_BUILDS = """
-import dataclasses, json, sys
-import kernel_compile as kc
-import test_kernel_configs as configs
-from dew.nn.kernels.templates import report
-
-traced, lowered_for, remade, read_kernels = [], kc.lowered_for, kc._Rebuilt._assembled, kc._read_kernels
-planted, first_spills = sys.argv[1] == "planted", sys.argv[1] == "first spills"
-
-
-def counting(*args, **kwargs):
-    traced.append(True)
-    return lowered_for(*args, **kwargs)
-
-
-refusing = set()
-
-
-def assembling(self, module, binary):
-    made = remade(self, module, binary)
-    # The second build's first call alone (the third call).
-    if planted and len(calls) == 3 and made.kind == "mosaic_gpu" and module in (refusing or {module}):
-        refusing.add(module)
-        return dataclasses.replace(made, spilled=64)
-    return made
-
-
-def reading(record, *args, **kwargs):
-    read_kernels(record, *args, **kwargs)
-    # The first build's first call's program spilling, as that build's assembler alone would read it.
-    if first_spills and len(calls) == 1 and record["kernels"]:
-        record["kernels"][0]["spilled"] = 64
-
-
-kc.lowered_for, kc._Rebuilt._assembled, kc._read_kernels = counting, assembling, reading
-calls = []
-[case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
-for build in kc.each_build("sm90"):
-    for _ in range(2):
-        traced.clear()
-        calls.append(build)
-        [found] = kc._compiled_here([case], "sm90", (build,), test="paired")
-        calls_made = len(traced)
-        kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
-                   for kernel in found["kernels"]]
-        print(json.dumps({"build": build, "traced": calls_made, "same": "same" in found,
-                          "lowered": found["lowered"], "certifications": found["certifications"],
-                          "kernels": kernels}))
-"""
-"""One of the H100 gate's forward cases compiled in a fresh process as a gate stepping each build alone
-compiles it (`kernel_compile.each_build`, `_compiled_here(builds=(build,), test=...)`), twice a build:
-`plain`; `planted` with the second build's assembler refusing its first kernel in its first call alone; or
-`first spills` with the first build's first call's program spilling a kernel the second build's does not.
-Each call's build, how many times it traced the case, whether it took its pair's program and its record."""
 
 
 @COMPILES_ON_CPU
@@ -1139,10 +1050,7 @@ def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_
     """A gate's second-build calls each take their first-build pair's program untraced while every verdict
     before held; once a call's verdicts differ from its pair's (a refusal its pair held, or a spill the second
     build's program lacks), that call and every one after it traces."""
-    run = subprocess.run([sys.executable, "-c", PAIRED_BUILDS, mode], capture_output=True, text=True,
-                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
-    assert run.returncode == 0, run.stderr[-3000:]
-    first0, first1, second0, second1 = (json.loads(line) for line in run.stdout.splitlines()[-4:])
+    first0, first1, second0, second1 = _gate_run(BUILD_VERDICTS, mode)
     assert (first0["traced"], first1["traced"]) == (1, 1), (first0, first1)
     if mode == "plain":
         assert (second0["traced"], second1["traced"]) == (0, 0) and second0["same"] and second1["same"]
@@ -1150,8 +1058,7 @@ def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_
             assert {key: second[key] for key in ("lowered", "kernels")} == {
                 key: first0[key] for key in ("lowered", "kernels")}, (second, first0)
     elif mode == "planted":
-        refused = [certified for certified in second0["certifications"]
-                   if any(verdict for *_, verdict in certified["kernels"].values())]
+        refused = _refused_launches(second0)
         assert second0["traced"] == 1 and refused and second0["lowered"] != first0["lowered"], second0
         assert second1["traced"] == 1 and not second1["same"], second1
     else:
@@ -1303,8 +1210,7 @@ def test_each_family_emits_every_launch_form_at_each_consumer_count(generation_n
     family = bundles.of(generation_name, jnp.bfloat16)
     assert family is not None
     # Every contract form is compiled beside the gate's picks (`test_each_gemm_mainloop_compiles_...`).
-    assert generation_name in {name for param in generations(*gate_generations(stated=True))
-                               for name in param.values}
+    assert generation_name in gate_generations(stated=True)
     gated = _family_forms(generation_name) if _family_first(generation_name) else set(PLAIN_GATE_FORMS)
     assert _family_forms(generation_name) & gated <= _gate_forms(generation_name)
     cases = _contract_cases(generation_name)
@@ -1572,22 +1478,6 @@ def test_an_amperes_dense_product_compiles_its_tile_within_its_registers():
     assert not failed, "\n".join(failed)
 
 
-@COMPILES_ON_CPU
-def test_an_amperes_gpt_oss_projection_runs_the_template_named_for_it():
-    """gpt-oss-120b's 2880-wide expert projection, forward and backward, the template named, compiled for a
-    compile-only A100: its program launches the template's grouped product and kernel gradient, a product
-    reading the experts' matrices whole (`kernel_compile.Expected`, its route evidence). Every tile width
-    dividing 2880 is an odd multiple of 64, whose ragged store's one-row rung no warpgroup's strided layout
-    holds: the template refused each such tile, so the call it was named for (row 4474), until that rung was
-    copied in a row's layout (`swizzling.copied`)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None, None, None),
-                        launches=frozenset({"dew_gmm", "dew_tgmm"}), shards={"dew_gmm": (4, 2880, 2880)})
-    cases = [support.KernelCase("gpt-oss projection", _gpt_oss_projected, expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, "sm80")) == []
-
-
 def _blockwise_projected():
     """A blockwise-scaled FP8 MoE projection (`gemm.blockwise_fp8_product`, DeepSeek-V3's 1 x 128 rows and
     128 x 128 weight blocks, eight experts) through the template named."""
@@ -1604,19 +1494,6 @@ def _blockwise_projected():
                      f32((16, 4096)), f32((8, 16, 6)))
 
 
-@COMPILES_ON_CPU
-def test_an_hoppers_blockwise_fp8_product_runs_the_template_named_for_it():
-    """A blockwise-scaled FP8 MoE projection, the template named, compiled for a compile-only H100: its
-    program launches the template's grouped product, reading the experts' FP8 matrices whole
-    (`kernel_compile.Expected`, its route evidence; row 4518)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None,) * 5, launches=frozenset({"dew_gmm"}),
-                        shards={"dew_gmm": (8, 768, 2048)})
-    cases = [support.KernelCase("blockwise fp8", _blockwise_projected, expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, "sm90")) == []
-
-
 def _nvfp4_projected(rows: int, named: str | None):
     """An NVFP4 projection of `rows` rows (`gemm.nvfp4_product`, Llama-3-8B's up: 4096 deep, 14336 wide),
     its kernel `named`, else the selector's."""
@@ -1630,23 +1507,6 @@ def _nvfp4_projected(rows: int, named: str | None):
             return gemm.nvfp4_product(lhs, matrix, out_dtype=jnp.bfloat16)
 
     return product, (jax.ShapeDtypeStruct((rows, 4096), jnp.bfloat16),)
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize(("rows", "named"), [(64, "packed"), (16, None)], ids=["named", "decode-cell"])
-def test_an_amperes_nvfp4_product_compiles_and_runs_its_packed_kernel(rows, named):
-    """An NVFP4 projection on a compile-only A100, its packed kernel named, or at a decode step's rows with no
-    kernel named (`grouped_cells.NVFP4_CELLS`' A100 decode cell, measured faster than the matrix decoded once
-    a call): its program launches the template's packed product (`kernel_compile.Expected`, its route
-    evidence), which ptxas compiles, its E2M1 codes decoded by their form's traced reading (`BitForm.traced`,
-    row 3733), its E4M3 block scales by integer arithmetic (`bits.scales_decoded`) where their FP8 conversion
-    took sm89's `cvt .e4m3x2` and an A100's ptxas refused the kernel (row 3621)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
-    cases = [support.KernelCase(f"nvfp4 {rows} rows", functools.partial(_nvfp4_projected, rows, named),
-                                expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, "sm80")) == []
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64])
@@ -1705,21 +1565,6 @@ def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generatio
     assert tile.grid_block_n == band, tile
 
 
-def test_a_hoppers_nvfp4_decode_runs_its_packed_kernel():
-    """An NVFP4 projection at a decode step's 16 rows on a compile-only H100, no kernel named
-    (`grouped_cells.NVFP4_CELLS`' H100 decode cell, measured faster than the matrix decoded once a call):
-    its program launches the template's packed product (`kernel_compile.Expected`, its route evidence)."""
-    _assert_launches("sm90", "nvfp4 16 rows", functools.partial(_nvfp4_projected, 16, None), 1, "dew_gmm")
-
-
-def test_a_hoppers_nvfp4_prefill_shares_its_stage_decode():
-    """An NVFP4 projection at a prefill's 4096 rows on a compile-only H100, its packed kernel named: its
-    consumers share each stage's decode, each its share of the columns, meeting at a named barrier
-    (`packed.shared_decode`, row 3621's prefill), which ptxas compiles (`kernel_compile.Expected`)."""
-    _assert_launches("sm90", "nvfp4 4096 rows", functools.partial(_nvfp4_projected, 4096, "packed"), 1,
-                     "dew_gmm")
-
-
 def _gathered_projection():
     """An expert projection of gathered rows (`gemm.gemm`'s `gather`: Qwen3-30B-A3B's gate|up, 2048 deep and
     768 wide, eight experts, 1024 tokens of top-2 slots), its tokens read where they lie."""
@@ -1735,21 +1580,6 @@ def _gathered_projection():
     return product, (jax.ShapeDtypeStruct((1024, 2048), jnp.bfloat16),
                      jax.ShapeDtypeStruct((2048,), jnp.int32),
                      *(jax.ShapeDtypeStruct((8, 2048, 768), jnp.bfloat16),) * 2)
-
-
-def test_a_hoppers_gathered_projection_runs_the_template_producers_gather():
-    """A paired expert projection of gathered rows on a compile-only H100 (row 1376): its own cell
-    ('grouped forward gathered', which no old route reads), its program launching the template's grouped
-    product, whose producer warpgroup gathers each step's rows by cp.async into the swizzled ring
-    (`gathered.Ring`), which ptxas compiles (`kernel_compile.Expected`, its route evidence)."""
-    _assert_launches("sm90", "gathered projection", _gathered_projection, 4, "dew_gmm")
-
-
-def test_a_b200s_gathered_projection_runs_the_template_load_warps_gathers():
-    """A paired expert projection of gathered rows on a compile-only B200 (row 1376): its program launches the
-    template's grouped product on tcgen05's bundle, whose load warp gathers each step's rows by TMA's
-    four-row gathers (`gathered.Committed`), which ptxas compiles (`kernel_compile.Expected`)."""
-    _assert_launches("sm100", "gathered projection", _gathered_projection, 4, "dew_gmm")
 
 
 def _gathered_projection_gradient():
@@ -1772,20 +1602,6 @@ def _gathered_projection_gradient():
                       jax.ShapeDtypeStruct((2048, 768), jnp.bfloat16))
 
 
-def test_a_hoppers_gathered_projections_reverse_pass_reads_its_rows_where_they_lie():
-    """The reverse pass of a gathered, scattered expert projection on a compile-only H100 (row 1376): its
-    program launches the template's kernel gradient, whose producer gathers each step's token rows and
-    cotangent rows by cp.async (`gathered.Ring`), which ptxas compiles (`kernel_compile.Expected`)."""
-    _assert_launches("sm90", "gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm")
-
-
-def test_a_b200s_gathered_projections_reverse_pass_reads_its_rows_on_the_template():
-    """The reverse pass of a gathered, scattered expert projection on a compile-only B200 (row 4852): its
-    kernel gradient on the template's next issuer, mma.sync's consumer-fed rings, whose loading consumer
-    gathers each step's token and cotangent rows by cp.async (`gathered.Ring`), which ptxas compiles."""
-    _assert_launches("sm100", "gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm")
-
-
 def _blockwise_gradient():
     """A blockwise-scaled FP8 MoE projection's kernel gradient (`gemm.blockwise_fp8_kernel_gradient`: 2048
     deep, 768 wide, eight experts of 4 to 12 whole 128-row blocks) through the template named."""
@@ -1799,23 +1615,6 @@ def _blockwise_gradient():
     fp8 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float8_e4m3fn)
     f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
     return gradient, (fp8((2048, 8192)), fp8((768, 8192)), f32((64, 2048)), f32((64, 768)))
-
-
-def test_an_hoppers_blockwise_fp8_kernel_gradient_runs_the_template_named_for_it():
-    """A blockwise-scaled FP8 kernel gradient, the template named, compiled for a compile-only H100: its
-    program launches the template's kernel gradient (`kernel_compile.Expected`, its route evidence; row
-    4518)."""
-    _assert_launches("sm90", "blockwise fp8 gradient", _blockwise_gradient, 4, "dew_tgmm")
-
-
-def _assert_launches(target: str, name: str, case, operands: int, launch: str):
-    """`case`, compiled for a compile-only `target` on one device, its `operands` unplaced, launches the
-    template's `launch` (`kernel_compile.Expected`, its route evidence)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
-
-    expected = Expected(axes=(("data", 1),), specs=(None,) * operands, launches=frozenset({launch}))
-    cases = [support.KernelCase(name, case, expected=expected)]
-    assert route_failures(cases, compile_mosaic_kernels(cases, target)) == []
 
 
 MX_BLOCKS = {"experts": (4, 12, 8, 4, 4, 8, 8, 16), "dense": (64,)}
@@ -1840,25 +1639,55 @@ def _block_scaled(choice: str, of, blocks: tuple[int, ...]):
     return run, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
 
 
-@pytest.mark.parametrize("blocks", MX_BLOCKS)
-@pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_a_blackwells_mx_product_runs_the_template_named_for_it(target, blocks):
-    """An MX projection (`MX_BLOCKS`: an MoE layer's or a dense one's), the template named, compiled for a
-    compile-only B200 and B300: its program launches the template's grouped product
-    (`kernel_compile.Expected`, its route evidence), each 32 depths of its FP8 operands scaled in the
-    block-scaled tensor cores' products (row 4519)."""
-    _assert_launches(target, f"mx {blocks} projection", functools.partial(
-        _block_scaled, "mxfp8", lambda formats, gemm: (formats.MxFp8, gemm.mxfp8_product), MX_BLOCKS[blocks]),
-                     2, "dew_gmm")
+def _projection(name, call, operands, *launches, weights=None):
+    """A replicated projection. When the experts must stay whole, check the shard they actually read."""
+    from kernel_compile import Expected
+
+    expected = Expected(axes=(("data", 1),), specs=(None,) * operands, launches=frozenset(launches),
+                        shards={} if weights is None else {"dew_gmm": weights})
+    return support.KernelCase(name, call, expected=expected)
 
 
-def test_a_blackwells_nvfp4_product_runs_the_template_named_for_it():
-    """An NVFP4 MoE projection, the template named, compiled for a compile-only B200: its program launches
-    the template's grouped product (`kernel_compile.Expected`), each sixteen depths of its E2M1 operands
-    scaled by their E4M3 scales in the block-scaled tensor cores' products (`kind::mxf4nvf4`, row 4519)."""
-    _assert_launches("sm100", "nvfp4 projection", functools.partial(
-        _block_scaled, "nvfp4_block", lambda formats, gemm: (formats.NvFp4Block, gemm.nvfp4_block_product),
-        MX_BLOCKS["experts"]), 2, "dew_gmm")
+def _nvfp4(rows, named=None):
+    return _projection(f"nvfp4 {rows} rows", functools.partial(_nvfp4_projected, rows, named), 1, "dew_gmm")
+
+
+GATHERED = (
+    _projection("gathered projection", _gathered_projection, 4, "dew_gmm"),
+    _projection("gathered projection gradient", _gathered_projection_gradient, 5, "dew_tgmm"),
+)
+MX = tuple(_projection(f"mx {name} projection", functools.partial(
+    _block_scaled, "mxfp8", lambda formats, gemm: (formats.MxFp8, gemm.mxfp8_product), blocks), 2, "dew_gmm")
+           for name, blocks in MX_BLOCKS.items())
+
+
+@pytest.mark.parametrize(("target", "cases"), [
+    pytest.param("sm80", (
+        _projection("gpt-oss projection", _gpt_oss_projected, 3, "dew_gmm", "dew_tgmm",
+                    weights=(4, 2880, 2880)),
+        _nvfp4(64, "packed"), _nvfp4(16),
+    ), id="sm80", marks=COMPILES_ON_CPU),
+    pytest.param("sm90", (
+        _projection("blockwise fp8", _blockwise_projected, 5, "dew_gmm", weights=(8, 768, 2048)),
+    ), id="sm90-fp8", marks=COMPILES_ON_CPU),
+    pytest.param("sm90", (
+        _nvfp4(16), _nvfp4(4096, "packed"), *GATHERED,
+        _projection("blockwise fp8 gradient", _blockwise_gradient, 4, "dew_tgmm"),
+    ), id="sm90"),
+    pytest.param("sm100", (
+        *GATHERED, *MX, _projection("nvfp4 projection", functools.partial(
+            _block_scaled, "nvfp4_block", lambda fmt, ops: (fmt.NvFp4Block, ops.nvfp4_block_product),
+            MX_BLOCKS["experts"]), 2, "dew_gmm"),
+    ), id="sm100"),
+    pytest.param("sm103", MX, id="sm103"),
+])
+def test_compiled_projections_launch_their_products_and_gradients(target, cases):
+    """Read all the target's routes from the same compile gate. Check each CUDA build separately,
+    including the automatic decode routes and the named packed prefill and block-scaled projections."""
+    from kernel_compile import compile_mosaic_kernels, route_failures
+
+    assert route_failures(cases, compile_mosaic_kernels(cases, target)) == []
+
 
 
 def test_each_triton_call_needs_a_launch_of_its_own():
@@ -1866,17 +1695,11 @@ def test_each_triton_call_needs_a_launch_of_its_own():
     A100: with every custom kernel its executable launches (`assembled.launched_kernels`), the gate reads
     their shared bytes; without one of the two `probe` launches, or without `probe_headroom`'s, it has no
     evidence (row 1381), where matching a launch by a name's prefix took one launch for both calls."""
-    from jax.experimental import pallas as pl
-    from kernel_compile import _compiled, triton_evidence
-
-    def double(x_ref, o_ref):
-        o_ref[...] = x_ref[...] * 2
+    from kernel_compile import _compiled, triton_evidence, triton_kernel
 
     def program(x):
-        shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
-
         def call(name, operand):
-            return pl.pallas_call(double, out_shape=shape, name=name)(operand)
+            return triton_kernel(lambda row: row * 2, x, name)(operand)
         return call("probe", call("probe_headroom", call("probe", x)) + 1)
 
     operand = jax.ShapeDtypeStruct((16, 128), jnp.float32)
@@ -2074,13 +1897,10 @@ def _compile_held(monkeypatch, until: threading.Event) -> list[bool]:
 
 def _unrun_kernels_program():
     """Lower an sm90 program containing an unreachable Pallas kernel inside a 0-trip `while_loop`."""
-    from jax.experimental import pallas as pl
-
-    def added(x_ref, out_ref):
-        out_ref[...] = x_ref[...] + 1
+    from kernel_compile import triton_kernel
 
     shape = jax.ShapeDtypeStruct((128,), jnp.float32)
-    unrun = jax.jit(pl.pallas_call(added, out_shape=shape, name="unrun_kernel"))
+    unrun = jax.jit(triton_kernel(lambda row: row + 1, shape, "unrun_kernel"))
 
     def stepped(x):
         return jax.lax.while_loop(lambda _: False, unrun, x) * 2

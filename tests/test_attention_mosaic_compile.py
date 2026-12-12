@@ -1369,10 +1369,12 @@ def _unit_axis_rows() -> list[Row]:
     """A score hook forming a unit column (`q_pos[:, :1]`) or a unit row (`k_pos[:1, :]`, which Mosaic
     GPU selects by a reduction across warps, its scratch its warpgroups reserve, ledger 1428), its
     training forward and backward on an H100. The two hooks, one function a loop defined apart from its
-    `axis` default, and two lambdas begun on one line apart from a constant, each compile as their own
-    kernels: a held launch's kernels named by its form read a local function by its name alone, so each
-    pair took one name and the second was refused as the first launch's (row 14179's check, a graded run on
-    1f1b804059)."""
+    `axis` default, and two lambdas begun on one line, the second scaling its column by whether its scores
+    are square, each compile as their own kernels: a held launch's kernels named by its form read a local
+    function by its name alone, so the axis pair took one name and the second was refused as the first
+    launch's (row 14179's check, a graded run on 1f1b804059); the lambdas are one program at the identity's
+    square tile and two at the rectangle the kernel calls them at, which that check refused: a kernel's name
+    reads what its hooks ran there (`report.kernels_renamed`)."""
     spans256 = template.spans(256, 256, 1, causal=True)
     q256 = jax.ShapeDtypeStruct((1, 256, 4, 128), jnp.bfloat16)
     k256 = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
@@ -1382,7 +1384,8 @@ def _unit_axis_rows() -> list[Row]:
             return s + 0.01 * (q_pos[:, :1] if axis == 0 else k_pos[:1, :]).astype(s.dtype)
 
         mods[f"step-axis{axis}"] = unit_axis
-    mods["near"], mods["far"] = lambda s, q, k: s + 0.01 * q[:, :1], lambda s, q, k: s + 0.02 * q[:, :1]
+    mods["near"], mods["squares"] = lambda s, q, k: s + 0.01 * q[:, :1], lambda s, q, k: s + (
+        0.01 if s.shape[0] == s.shape[1] else 0.02) * q[:, :1]
 
     def within_shared(record: dict) -> None:
         assert not failures([record]), "\n".join(failures([record]))

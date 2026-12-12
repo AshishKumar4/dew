@@ -248,13 +248,8 @@ def _unsqueezed(hook, positions: tuple, tiles: int, *arguments):
             target[axis] = side.shape[place]
         return jax.lax.broadcast_in_dim(side, tuple(target), tuple(kept))
 
-    # The tuner imports this module: read at a call.
-    from dew.nn.kernels import tuning
-
-    sides = arguments[tiles:]
-    # Called through the tuner, its program at these tiles is the launch's own (row 14179).
-    return tuning.called(hook, *arguments[:tiles], *(restored(side, where)
-                                                     for side, where in zip(sides, positions, strict=True)))
+    sides = (restored(side, where) for side, where in zip(arguments[tiles:], positions, strict=True))
+    return hook(*arguments[:tiles], *sides)
 
 
 NO_HOOKS = Hooks()

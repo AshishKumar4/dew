@@ -11,7 +11,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.experimental import pallas as pl
 from jax.sharding import Mesh
 
 from dew.nn.kernels.generation import (
@@ -35,11 +34,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _doubled(x):
     """A Pallas kernel that interprets wherever Dew's kernels do (`triton_runs`)."""
-    def kernel(x_ref, o_ref):
-        o_ref[...] = x_ref[...] * 2
+    from kernel_compile import triton_kernel
 
-    return pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
-                          interpret=not triton_runs(), name="doubled")(x)
+    return triton_kernel(lambda row: row * 2, x, "doubled", interpret=not triton_runs())(x)
 
 
 FAMILIES = {

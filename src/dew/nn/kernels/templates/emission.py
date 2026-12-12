@@ -16,7 +16,7 @@ import math
 import operator
 import threading
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -29,10 +29,10 @@ from jax._src.lax import control_flow
 from jax._src.pallas import core as pallas_core, mpmd, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
-from jax._src.pallas.triton import core as triton_core
 from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
+from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import derivative_kinds, programs
@@ -330,16 +330,6 @@ _EIGHT_BIT = frozenset({jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2)
 
 def _bytes(aval) -> int:
     return elements_of(aval) * jnp.dtype(aval.dtype).itemsize
-
-
-def _holding(around: tuple, described: Callable, held: Iterable, handed: Iterable = (),
-             outputs: Sequence = (), last: Mapping = MappingProxyType({})) -> tuple:
-    """What a count holds where asked (`live_points`): `around`, its enclosing bodies' values, beside its own
-    `held` but those `handed` to the body running (`_Counting.handed`), and the `outputs` of an equation read
-    past it (`last`), as `described` describes them (`liveness.described`)."""
-    handed = set(handed)
-    return (*around, *described(value for value in held if value not in handed),
-            *described(value for value in outputs if value in last))
 
 
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
@@ -828,12 +818,11 @@ class _Counting:
                 viewed = viewed.inner_aval
             self.grouped(transfer_work.slot_ring(slot, transforms or ()), _bytes(viewed))
 
-    def rose(self, words: int, held: Callable[[], tuple]) -> None:
-        """A program point holding `words`: its `peak` past them where it is less, and the point, what it
-        holds there (`held()`), where asked (`live_points`)."""
+    def rose(self, words: int, held: tuple | None) -> None:
+        """Count the peak and retain individual points only for a liveness report."""
         self.peak = max(self.peak, words)
-        if _LIVE_POINTS.get():
-            self.points.append(liveness.Point(words, held()))
+        if held is not None:
+            self.points.append(liveness.Point(words, held))
 
     def took(self, count: "_Counting") -> None:
         """The count of a body it runs (a trip's, a warp's, an arm's): its peak (`rose`) and its points."""
@@ -869,8 +858,8 @@ class _Counting:
         words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
                                                   indexed=self.shared.indexed))
         around, enclosing, around_held = self.around, self.scope, self.around_held
-        held_values = functools.partial(liveness.described, laid=self.scope, threads=self.threads,
-                                        indexed=self.shared.indexed, defined=equations)
+        describe = (liveness.descriptions(equations, enclosing, self.threads, self.shared.indexed, words)
+                    if _LIVE_POINTS.get() else None)
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
         # `owned`): its other inputs are its caller's, held there, which no reading of them here frees. An
         # accumulator its scope allocates holds registers from its first store (`liveness.first_stored`).
@@ -878,7 +867,7 @@ class _Counting:
         unwritten = {ref for refs in stored.values() for ref in refs}
         kept = {variable for variable in own if variable in last and variable not in unwritten}
         holding = sum(map(words, kept))
-        self.rose(around + holding, functools.partial(_holding, around_held, held_values, kept))
+        self.rose(around + holding, None if describe is None else around_held + describe(kept))
         products: set = set()
         views = liveness.Views()
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
@@ -908,8 +897,9 @@ class _Counting:
             self.handing, handed = self.handed(equation, freed, owner)
             handed_words = sum(map(words, handed))
             self.around = around + holding - handed_words
-            if _LIVE_POINTS.get():
-                self.around_held = _holding(around_held, held_values, kept, handed)
+            if describe is not None:
+                self.around_held = around_held + describe(var for var in kept if var not in handed)
+            enclosing_values = self.around_held
             if enclosing.regions:
                 self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
@@ -930,8 +920,8 @@ class _Counting:
             self.rose(around + holding + made - handed_words
                       - _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
                                   self.scope),
-                      functools.partial(_holding, around_held, held_values, kept, handed, equation.outvars,
-                                        last))
+                      None if describe is None else enclosing_values + describe(
+                          var for var in equation.outvars if var in last))
             made_here = {variable for variable in (*equation.outvars, *stored.get(at, ()))
                          if last.get(variable, -1) > at and variable not in root and variable not in views}
             made_here |= views.released(dying, last, at)
@@ -2031,20 +2021,24 @@ def built_with(cost: pl.CostEstimate | Stated | None) -> pl.CostEstimate | None:
     return None if isinstance(cost, Stated) else cost
 
 
-def costed(launch: Callable, cost: pl.CostEstimate | Stated | None) -> Callable:
+def costed(launch: Callable, cost: pl.CostEstimate | Stated | None,
+           counting: "Callable[[Launched], None] | None" = None) -> Callable:
     """`launch` (a `mosaic.Family.kernel`, built `built_with` its `cost`), its `pallas_call`'s `cost_estimate`
     counted from its emission where it states its walk (`Stated`): traced once, its estimate filled
     (`_filled`), then bound as traced, declaring it a bound where the walk is the most its data takes
     (`Stated.bounded`, `instrumentation.BOUNDED`), its data's work where only the common walk is stated
-    (`Stated.common`, `instrumentation.UNSIZED`). Any other cost is the launch's own."""
-    if not isinstance(cost, Stated):
+    (`Stated.common`, `instrumentation.UNSIZED`). Any other cost is the launch's own. Each kernel's count
+    (`launched_of`: at no steps where its cost states no walk) is handed to `counting` where given."""
+    if not isinstance(cost, Stated) and counting is None:
         return launch
-    declared = {**({BOUNDED: "1"} if cost.bounded else {}), **({UNSIZED: "1"} if cost.common else {})}
+    stated = cost if isinstance(cost, Stated) else None
+    declared = {} if stated is None else {**({BOUNDED: "1"} if stated.bounded else {}),
+                                          **({UNSIZED: "1"} if stated.common else {})}
 
     @functools.wraps(launch)
     def counted(*operands):
         traced, shape = jax.make_jaxpr(launch, return_shape=True)(*operands)
-        filled = _filled(traced, cost)
+        filled = _filled(traced, stated, counting)
         with set_xla_metadata(**declared):
             return jax.tree.unflatten(jax.tree.structure(shape),
                                       jax_core.eval_jaxpr(filled, filled.consts, *jax.tree.leaves(operands)))
@@ -2052,18 +2046,20 @@ def costed(launch: Callable, cost: pl.CostEstimate | Stated | None) -> Callable:
     return counted
 
 
-def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
-    """`jaxpr` with its kernel's estimate counted (`_estimate`), the calls holding it (a custom batching
-    rule's, `plgpu.kernel`'s) rewritten around it."""
+def _filled(jaxpr: jax_core.Jaxpr, stated: Stated | None, counting: Callable | None) -> jax_core.Jaxpr:
+    """Stop at a native launch. A warp map inside its body is part of the count, not another
+    launch. Publish each launch once, including a register-only count when it states no walk."""
     def rewritten(equation):
-        if equation.primitive in programs.NATIVE_KERNELS:
+        if equation.primitive not in programs.NATIVE_KERNELS:
+            return None
+        if stated is not None:
             launched = _LAUNCHED[_body(equation)] = _counted_once(equation, stated)
-            work = launched.work
-            return equation.replace(params={**equation.params, "cost_estimate": _estimate(work)})
-        return equation.replace(params={name: _filled(value, stated) if isinstance(value, jax_core.Jaxpr)
-                                        else value for name, value in equation.params.items()})
+            equation = equation.replace(params={**equation.params, "cost_estimate": _estimate(launched.work)})
+        if counting is not None:
+            counting(launched_of(equation))
+        return equation
 
-    return jaxpr.replace(eqns=[rewritten(equation) for equation in jaxpr.eqns])
+    return report.rewrite_calls(jaxpr, rewritten)
 
 
 def _counted_once(kernel, stated: Stated) -> "Launched":
@@ -2112,7 +2108,7 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
         name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
     else:
         name, threads = kernel.params["name"], triton_warps(kernel)
-    if not isinstance(name, str) or not report.named_here(name):
+    if not isinstance(name, str) or not report.named_here(name := report.called_name(name, kernel)):
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
         # A statement a trace holds (a ragged walk's steps) is its trace's own.
@@ -2351,7 +2347,7 @@ def forms_of(compiler_params) -> Mapping | None:
     held = compiler_params
     if isinstance(compiler_params, Mapping):
         held = compiler_params.get("mosaic_gpu") or compiler_params.get("triton")
-    if isinstance(held, triton_core.CompilerParams):
+    if isinstance(held, pltriton.CompilerParams):
         return TRITON_FORMS
     if not isinstance(held, gpu_core.CompilerParams):
         return None
@@ -2361,6 +2357,14 @@ def forms_of(compiler_params) -> Mapping | None:
 def _body(kernel) -> jax_core.Jaxpr:
     """A kernel equation's body: its `mpmd_map`'s one jaxpr or its `pallas_call`'s."""
     return kernel.params["jaxprs"][0] if kernel.primitive is mpmd.mpmd_map_p else kernel.params["jaxpr"]
+
+
+def renamed_body(body: jax_core.Jaxpr, name: str) -> jax_core.Jaxpr:
+    """The same costed Pallas body under its final name, as the Mosaic lowering provider reads it."""
+    named = body.replace(debug_info=body.debug_info.replace_func_name(name))
+    if (counted := _LAUNCHED.get(body)) is not None:
+        _LAUNCHED[named] = counted
+    return named
 
 
 def live_points(kernel) -> tuple[tuple[liveness.Point, ...], ...]:
@@ -2401,7 +2405,7 @@ def triton_warps(kernel) -> int | None:
     backend's launch."""
     params = None if kernel.primitive is mpmd.mpmd_map_p else kernel.params.get("compiler_params")
     held = params.get("triton") if isinstance(params, Mapping) else params
-    if not isinstance(held, triton_core.CompilerParams):
+    if not isinstance(held, pltriton.CompilerParams):
         return None
     return TRITON_WARPS if held.num_warps is None else held.num_warps
 

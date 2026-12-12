@@ -7,19 +7,113 @@ import hashlib
 import json
 import logging
 import os
+import weakref
+from collections.abc import Hashable
 
 import jax
 from jax.core import ShapedArray
 
 from dew import _builds, _files
 from dew._records import JSON
-from dew.nn.kernels.templates import report
 
 _log = logging.getLogger(__name__)
 
 
 _LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
 """The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
+
+
+def install(directory: str) -> None:
+    """Give JAX the provider for this process's current cache directory."""
+    from jax._src.pallas.mosaic_gpu import lowering_provider
+
+    lowering_provider.set_provider(MosaicLowerings(directory))
+
+
+def _operand(value) -> Hashable:
+    """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
+    never to the process's effect objects. Unknown parameters keep a kernel local."""
+    from jax._src.named_sharding import UNSPECIFIED
+    from jax._src.pallas.mosaic_gpu import core as gpu
+    from jax._src.state import types as state
+
+    from dew.algebra import terms
+    from dew.nn import derivative_kinds as marks
+
+    def structural(fields):
+        return terms.opaque(terms.parameter_key(fields), resolve=_operand)
+
+    if value is UNSPECIFIED:
+        return ()
+    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued,
+                       gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
+        return ()
+    if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
+        # The owning equation records the operand positions below in canonical order.
+        return ()
+    if type(value) in (state.AbstractRef, gpu.WGMMAAbstractAccumulatorRef, gpu.AbstractTMEMRef):
+        placement = (value.layout, value.collective) if isinstance(value, gpu.AbstractTMEMRef) else ()
+        return structural((value.inner_aval, value.memory_space, value.kind, placement))
+    if isinstance(value, jax.tree_util.PyTreeDef):
+        node = value.node_data()
+        if node is None:
+            return ()
+        kind, metadata = node
+        if kind.__module__.partition(".")[0] in ("builtins", "jax", "dew"):
+            return (kind.__module__, kind.__qualname__, structural(metadata),
+                    tuple(_operand(child) for child in value.children()))
+    raise TypeError(f"no persistent kernel representation for {type(value)}")
+
+
+_PROGRAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def hooked_program(body) -> tuple[str, bool]:
+    """The actual program beside the launch's fixed-tile key. An identity-only parameter or
+    callback can still have a display name, but authorizes no lowering or emission reuse."""
+    if (found := _PROGRAMS.get(body)) is not None:
+        return found
+    key, portable = _hook_key(body)
+    found = hashlib.sha256(repr(key).encode()).hexdigest(), portable
+    if portable:
+        _PROGRAMS[body] = found
+    return found
+
+
+def _hook_key(body) -> tuple[Hashable, bool]:
+    from jax._src.pallas.mosaic_gpu import primitives
+    from jax._src.state import types as state
+
+    from dew import _code
+    from dew.algebra import terms
+    from dew.nn import programs
+    from dew.nn.kernels import tuning
+
+    key = terms.parameter_key(body)
+    accesses = []
+    for position, eqn in enumerate(programs.equations(body)):
+        if eqn.primitive in programs.HOST_CALLS:
+            return terms.opaque(key), False
+        if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
+            # JAX stores a ref effect's input as a Var, even though the primitive states an
+            # operand number. Recover the number before sorting the unordered effect set.
+            slots = {id(var): at for at, var in enumerate(eqn.invars)}
+            if any(id(eff.input) not in slots for eff in refs):
+                return terms.opaque(key), False
+            accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
+        if eqn.primitive is primitives.inline_mgpu_p:
+            # This callable runs during lowering, after the body was keyed. Only a declared
+            # immutable inline form with all its inputs stated can be replayed from the cache.
+            fn = eqn.params["mgpu_fn"]
+            params = vars(type(fn)).get("__dataclass_params__")
+            if not (params is not None and params.frozen and _code.provenance([fn])
+                    and _code.states_its_code([fn]) and tuning.holdable(fn)):
+                return terms.opaque(key), False
+    try:
+        return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
+    except TypeError as unknown:
+        _log.debug("A hook's kernel is local: %s", unknown)
+        return terms.opaque(key), False
 
 
 class MosaicLowerings:
@@ -67,23 +161,25 @@ class MosaicLowerings:
 def lowering_key(request) -> str | None:
     """The full key of the Mosaic GPU lowering `request` asks for (`MosaicLowerings`): its kernel's identity
     (`report.kernel_identity`: the launch that named it, all its body is traced from and Dew's code it
-    runs), what the lowering is given (its operands' and results' types, its compiler parameters and meshes)
-    and reads of the process (`request.inputs`: the GPU it targets, its shared memory, topology and
-    NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None where no
-    process may serve it: a kernel no launch named alone, an installation of no identity, a value given of
-    no exact form (`_typed`)."""
+    runs), what the lowering is given (each field of the request but its body, which the identity holds: its
+    operands' and results' types, its compiler parameters and meshes, the serialization mode JAX
+    0.12.2.post18 states) and reads of the process (`request.inputs`: the GPU it targets, its shared memory,
+    topology and NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None
+    where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
+    given of no exact form (`_typed`)."""
+    from dew.nn.kernels.templates import report
+
     identity, installed = report.kernel_identity(request.name), _builds.installation()
     if identity is None or installed is None:
         return None
     try:
-        given = [_typed(value) for value in (request.in_shapes, request.out_shapes, request.params,
-                                              request.gpu_mesh, request.jax_mesh)]
-        read = {field.name: _typed(getattr(request.inputs, field.name))
-                for field in dataclasses.fields(request.inputs)}
+        given, read = ({field.name: _typed(getattr(stated, field.name))
+                        for field in dataclasses.fields(stated) if field.name not in ("jaxpr", "inputs")}
+                       for stated in (request, request.inputs))
     except TypeError as unstated:
         _log.debug("the lowering of %s is kept by no process: %s", request.name, unstated)
         return None
-    keyed = ["mosaic gpu lowering", installed, identity, request.name, given, read]
+    keyed = ["mosaic gpu lowering", installed, identity, given, read]
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 

@@ -55,20 +55,23 @@ class Point(NamedTuple):
     held: tuple[Held, ...]
 
 
-def described(variables: Iterable, *, laid: Mapping, threads: int, indexed: frozenset,
-              defined: Sequence) -> tuple[Held, ...]:
-    """Each of `variables` holding registers (`words`) as a count reads it (`Held`), its defining equation
-    among `defined` (its body's), the most registers first."""
-    defining = {variable: equation for equation in defined for variable in equation.outvars}
-    found = []
-    for variable in variables:
-        if count := words(variable, laid, threads, indexed):
-            equation = defining.get(variable)
-            primitive = "input" if equation is None else str(equation.primitive)
-            traced = "" if equation is None else _traced(equation)
-            found.append(Held(variable.aval, laid_out(variable, laid), count, threads, variable in indexed,
-                              primitive, traced))
-    return tuple(sorted(found, key=lambda held: -held.words))
+def descriptions(equations: Sequence, laid: Mapping, threads: int, indexed: frozenset,
+                 counted: Callable) -> Callable[[Iterable], tuple[Held, ...]]:
+    """Describe a body's live variables at each point, largest first. A value spanning many points
+    shares its layout, register count and source location across them."""
+    defined = {var: eqn for eqn in equations for var in eqn.outvars}
+
+    @functools.cache
+    def held(var) -> Held:
+        equation = defined.get(var)
+        return Held(var.aval, laid_out(var, laid), counted(var), threads, var in indexed,
+                    "input" if equation is None else str(equation.primitive),
+                    "" if equation is None else _traced(equation))
+
+    def described(variables: Iterable) -> tuple[Held, ...]:
+        return tuple(sorted((held(var) for var in variables if counted(var)), key=lambda value: -value.words))
+
+    return described
 
 
 def _traced(equation) -> str:

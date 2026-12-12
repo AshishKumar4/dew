@@ -594,15 +594,21 @@ def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOpt
     """Each of `programs` compiled once (`attempted`), in order, all at once, at most `compile_threads()`
     at a time; one alone in this thread. JAX's cache key reads a module's context without writing it from
     0.12.0.1.post54 (pyproject's pin), so programs one thread lowered in one context compile together."""
-    if len(programs) < 2:
-        return [attempted(*program) for program in programs]
+    return independent(programs, lambda program: attempted(*program))
+
+
+def independent[Source, Result](sources: Sequence[Source], compile_one: Callable[[Source], Result]
+                                ) -> list[Result]:
+    """Run independent compiler work in the caller's context, joined in input order. A single item
+    needs no pool. Finish every worker before leaving the caller's scope, including on failure."""
+    if len(sources) < 2:
+        return [compile_one(source) for source in sources]
     from dew.nn.kernels.options import pallas_backends_imported
 
     pallas_backends_imported()
-    with ThreadPoolExecutor(min(len(programs), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        # Each in the submitting thread's context: the compile's target reads it (`for_devices`).
-        return [each.result() for each in [pool.submit(contextvars.copy_context().run, attempted, *program)
-                                           for program in programs]]
+    with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
+        pending = [pool.submit(contextvars.copy_context().run, compile_one, source) for source in sources]
+        return [each.result() for each in pending]
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:

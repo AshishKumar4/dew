@@ -572,20 +572,12 @@ def _cubin(registers: int, frame: int) -> bytes:
     return header + names + info + b"".join(sections)
 
 
-def _kernel_proto(name: str, registers: int, frame: int, notes: tuple[tuple[str, str], ...] = (),
-                  spilled: int | None = None) -> bytes:
-    """A `MosaicGpuKernelProto`, built through the plugin's own schema (`jax.extend.mosaic_gpu`'s
-    `kernel_record_class`): its binary, kernel name, launch's shared memory, what ptxas noted of a loss of
-    performance (each a code and a message) and the bytes it spilled, where measured."""
-    from jax.extend import mosaic_gpu
+def _kernel_proto(name: str, registers: int, frame: int) -> bytes:
+    """MosaicGpuKernelProto wire fixture (jaxlib/mosaic/gpu/mosaic_gpu.proto). The reader accepts
+    the same record on builds with a Python descriptor and ones exposing only a native reader."""
+    return (_field(1, 4) + _field(8, _cubin(registers, frame))
+            + _field(9, f"{name}_mosaic_gpu_kernel".encode()) + _field(10, 1024))
 
-    record = mosaic_gpu.kernel_record_class()(version=4, gpu_binary=_cubin(registers, frame),
-                                              kernel_name=f"{name}_mosaic_gpu_kernel", smem_bytes=1024)
-    for code, message in notes:
-        record.assembler_notes.add(code=code, message=message)
-    if spilled is not None:
-        record.spilled_bytes = spilled
-    return record.SerializeToString()
 
 
 def _thunk(calls: int, kernels: list[bytes]) -> bytes:
@@ -703,16 +695,13 @@ def test_a_draw_within_a_draw_takes_the_draws_program():
 
 
 def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill():
-    """Each Mosaic GPU call a thunk names has its binary (`assembled.thunk_kernels`): two calls and two kernel
-    protos read as two kernels, their registers and frames their cubins'; two calls and one is refused, as a
-    missing binary would read as a kernel that does not spill (row 2851)."""
-
-    both = assembled.thunk_kernels(_thunk(2, [_kernel_proto("dew_gmm__l0123456789", 168, 0),
-                                           _kernel_proto("dew_tgmm", 255, 344)]))
-    read = [(kernel.kernel, kernel.launch, kernel.registers, kernel.frame, kernel.shared) for kernel in both]
+    """Both calls in one thunk need a binary. Losing one must fail inspection."""
+    kernels = [_kernel_proto("dew_gmm__l0123456789", 168, 0), _kernel_proto("dew_tgmm", 255, 344)]
+    both = assembled.carried_entries([("", _thunk(2, kernels))])
+    read = [(k.kernel, k.launch, k.registers, k.frame, k.shared) for k, _ in both]
     assert read == [("dew_gmm", "0123456789", 168, 0, 1024), ("dew_tgmm", None, 255, 344, 1024)]
     with pytest.raises(ValueError):
-        assembled.thunk_kernels(_thunk(2, [_kernel_proto("dew_gmm", 168, 0)]))
+        assembled.carried_entries([("", _thunk(2, [_kernel_proto("dew_gmm", 168, 0)]))])
 
 
 @COMPILE_ONLY
@@ -1389,12 +1378,6 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     (found,) = kc.reports({}, [unread])
     assert "machine code" in found.unread
     assert found.failure(232448, 0) is not None
-
-
-def widest(derived):
-    """`derived`'s paired product at its widest, 128 x 256 at two stages (`SpillingFirst`)."""
-    columns = derived.grid_block_n * derived.block_n
-    return dataclasses.replace(derived, block_n=256, grid_block_n=columns // 256, stages=2)
 
 
 RECONFIGURING_PTX = """

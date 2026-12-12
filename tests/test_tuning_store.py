@@ -287,10 +287,8 @@ def _hooks() -> list:
 
 
 def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
-    """The identity's invariant (`tuning.KernelOp.identified`): two hooks of one launch's identity lower to
-    one program, the same equations and constants, over every pair of hooks of every kind (`_hooks`); and
-    where two do at the tile their identity is read and differ at the tile their kernel calls them (row
-    14179), the kernel's trace calling the second is refused."""
+    """Compare colliding identities on every pair of hooks, then lower hooks that agree only on
+    their identity tile. Both the emitted names and the call's own trace must distinguish them."""
     op = _HookedKernel()
     tile = jnp.ones((8, 16), jnp.float32)
     hooks = _hooks()
@@ -305,9 +303,10 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
             assert lowered(one) == lowered(other), f"{one} and {other} share {first}"
             assert_computes_the_oracle(one(tile), other(tile), f"{one} and {other}", roundings=0)
 
-    # Row 14179: two hooks alike at the square their identity is read at, apart at the rectangle the
-    # kernel calls them at, share the identity; the kernel's trace calling the second through the tuner
-    # (`tuning.called`) is refused, never named, certified or refused as the first's.
+    from kernel_compile import triton_kernel
+
+    from dew.nn import programs
+
     def doubled(value):
         return value * 2.0
 
@@ -316,17 +315,23 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
 
     square = jax.ShapeDtypeStruct((16, 16), jnp.float32)
     assert tuning.program(doubled, square) == tuning.program(squares_doubled, square)
-    arguments = op.bind(TILE, _Hooks(None, ()))
+    # Hold the pre-trace key fixed. Only the rectangular kernel body distinguishes these calls.
+    arguments = op.bind(TILE, _Hooks(doubled, ()))
 
-    def kernel_called(hook):
+    def kernel_names(hook, calls):
         with generation.assumed("sm90"), report.launching(op, arguments, 1):
-            report.named("hooked_kernel")
-            jax.make_jaxpr(lambda value: tuning.called(hook, value))(jnp.ones((2, 16), jnp.float32))
+            provisional = report.named("hooked_kernel")
+            kernel = triton_kernel(hook, TILE, provisional)
+            traced = jax.make_jaxpr(lambda x: tuple(kernel(x) for _ in range(calls)))(TILE)
+            named = report.kernels_renamed(traced.jaxpr)
+            return provisional, [eqn.params["name"] for eqn in programs.equations(named)
+                                 if eqn.primitive in programs.NATIVE_KERNELS]
 
-    kernel_called(doubled)
-    kernel_called(doubled)
-    with pytest.raises(NotImplementedError):
-        kernel_called(squares_doubled)
+    before, [first] = kernel_names(doubled, 1)
+    assert kernel_names(doubled, 2) == (before, [first, first])
+    same, [second] = kernel_names(squares_doubled, 1)
+    assert before == same and first != second
+
 
 
 def _traced(block: compiles.Compiles) -> int:
