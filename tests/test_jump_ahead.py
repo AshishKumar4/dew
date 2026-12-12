@@ -87,11 +87,7 @@ weights, as a 9B's step's are beside its block (the regime where a jump's place 
 
 def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bool = False
                    ) -> tuple[Trainer, dict]:
-    """The decoder (`Sourced`) with its middle layers looped twice, the loss weighing each pass's exit alike,
-    fully sharded over two compile-only H100s whose allocators hold `limit` bytes, its step whole,
-    recomputing as `policy` states (a `DECODER_REMAT` place; its model's own where None), its loop reading
-    its block gathered as the run states where `gathered`; and the batch it steps on. A `heavy` one's block
-    weights outweigh its step's activations (`HEAVY_TEXT`)."""
+    """A twice-looped block on two compile-only H100s. In the heavy variant weights dominate."""
     from dew.nn.backbones.decoder_stack import Loop
 
     shape = ({"vocab_size": 256, "emb_features": 1024, "num_heads": 8, "mlp_features": 8192} if heavy
@@ -111,16 +107,20 @@ def planned(trainer: Trainer, batch: dict) -> dict:
     return record(compile_ahead(trainer, batch).plan, "plan")
 
 
-def reducing(trainer: Trainer, batch: dict) -> tuple[dict, int]:
-    """The plan `trainer`'s step on `batch` compiled ahead settles, and how many reductions (all-reduces and
-    reduce-scatters, fused or not) the executable it admits holds: a looped block read gathered reduces its
-    gradient once a layer, not once a pass."""
+def reducing(trainer: Trainer, batch: dict):
+    """The pre-placement search, plus the reductions its actual executable runs."""
     from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training.ahead import _targeted, step_batch
 
-    plan = planned(trainer, batch)
-    assert trainer.executable is not None
-    return plan, sum(1 for instruction in hlo_instructions(trainer.executable).values()
-                     if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused})
+    compiler = trainer._compiler
+    with _targeted(trainer, batch, what="step", platforms=(frozenset({"gpu"}),)) as target:
+        start = target.start
+        compiler.planned_unplaced(trainer._stepping(), start.abstract, step_batch(trainer, batch),
+                                  start.unplaced(trainer.device_mesh), start.placed_variables)
+        held = compiler._unplaced
+        assert held is not None
+        ops = hlo_instructions(held.planned.executable)
+        return held, sum(bool({"all-reduce", "reduce-scatter"} & {op.op, *op.fused}) for op in ops.values())
 
 
 def read(plan: dict) -> list[tuple[bool, bool]]:
@@ -130,39 +130,36 @@ def read(plan: dict) -> list[tuple[bool, bool]]:
 
 @pytest.mark.parametrize("policy", DECODER_REMAT, ids=[str(index) for index in range(len(DECODER_REMAT))])
 def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_path, monkeypatch, policy):
-    """A looped decoder fully sharded over two H100s with room to spare, recomputing as each place of a
-    decoder's ladder states: its start fits at its one compile, and its block read gathered once (one
-    reduce-scatter of its gradient a layer where each pass reduced its own) is its second, taken as it
-    fits, its headroom holding the copy and the gradient's partial sum the planner reads off the placed
-    state; the plan admitted reads it gathered (row 15418)."""
+    """Each layer reduces its gradient once when the gathered block fits beside the initial plan."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     plan = planned(*looped_decoder(ROOMY, policy))
     assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, plan
 
 
 def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
-    """The program a roomy looped start's plan admits, its block read gathered by its search, reduces as a
-    run that states its loop gathered reduces, fewer times than the snug start's sharded one, which reduces
-    each pass's gradient (row 15418: the plan's gathering is the program it runs, not its label). The snug
-    start, on H100s whose allocators hold its sharded step and an eighth of its block's weights, less than
-    the gathered copy and partial gradient the search prices for reading the block gathered (half the
-    block's weights apart over FSDP 2, each in the read dtype and its gradient's), fits at its one compile
-    and its headroom holds no gathered copy, so it asks no second, its plan sharded (row 15418). The margin
-    is the search's own quote's, never the two programs' temporaries, which an arithmetic rewrite may order
-    either way."""
+    """Place the last fitting probe of the selected rung, even when both layouts fitted."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     trainer, batch = looped_decoder(ROOMY)
     roomy, chosen = reducing(trainer, batch)
-    sharded, _ = roomy["probes"]
+    probes, winner = roomy.probes()
+    sharded, gathered = probes
+    assert winner == 1 and gathered.get("loop_gathered") and not sharded.get("loop_gathered")
     shapes = jax.eval_shape(trainer.objective.model.init, jax.random.key(0), np.ones((1, SEQ), np.int32))
     block = sum(leaf.size * leaf.dtype.itemsize for name in ("layers_1", "layers_2")
                 for leaf in jax.tree.leaves(shapes["params"][name]))
     room = ROOMY - sharded["headroom"] + block // 8
     snug, kept = reducing(*looped_decoder(room))
-    _, stated = reducing(*looped_decoder(ROOMY, gathered=True))
-    assert read(roomy)[-1] == (True, True) and read(snug) == [(True, False)], (roomy, snug)
-    assert "loop_gathered" not in snug, snug
-    assert chosen == stated < kept, (chosen, stated, kept)
+    resume, text = looped_decoder(ROOMY)
+    resume._compiler.resume_rung(roomy.planned.rung)
+    continued, stated = reducing(resume, text)
+    assert continued.probes()[0][0].get("loop_gathered")
+    # A later gathered sibling must not supply headroom to the sharded plan.
+    small = record(snug.compiled.plan, "plan")
+    assert read(small) == [(True, False)] and "loop_gathered" not in small
+    replay = dataclasses.replace(snug.compiled, plan={**small, "probes": [*small["probes"], *probes]})
+    assert snug._replace(compiled=replay).probes()[1] == 1
+    _, explicit = reducing(*looped_decoder(ROOMY, gathered=True))
+    assert chosen == stated == explicit < kept, (chosen, stated, explicit, kept)
 
 
 def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy(
