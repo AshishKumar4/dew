@@ -14,7 +14,7 @@ import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -655,9 +655,14 @@ def _named_fields(metrics: Sequence[Metric]) -> list[tuple[str, str]]:
     return [(metric.name, field) for metric in metrics for field in _declared_fields(metric)]
 
 
+@runtime_checkable
+class _ReadsFields(Protocol):
+    @property
+    def fields(self) -> Sequence[str]: ...
+
+
 def _declared_fields(metric: Metric) -> tuple[str, ...]:
-    """Fields a metric reads in addition to its artifact, including optional host fields."""
-    return tuple(getattr(metric, "fields", ()))
+    return tuple(metric.fields) if isinstance(metric, _ReadsFields) else ()
 
 
 def _metrics_read(metrics: Sequence[Metric], batch: Batch, split: str) -> None:
