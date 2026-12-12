@@ -1336,6 +1336,43 @@ def _product_widths(blocks: dict, staging: tuple, chunk: int) -> tuple[int, ...]
     return tuple(sorted(width for width in found if 16 <= width <= 256 and width % 16 == 0))
 
 
+def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, *, staging: tuple = (),
+                 landing: dict | None = None, once: dict | None = None, consumers: int = 1,
+                 swizzles: dict[str, int] | None = None, reduces: bool = True, after: tuple = (),
+                 issues: bool = True, together: tuple[int, ...] = (), sums: tuple[int, ...] = (),
+                 reducing: bool = False, after_walks: tuple = (), persistent: bool = False
+                 ) -> tuple[resources.LaunchPlan | None, int, resources.Launch, int, Callable[[int], dict],
+                            Callable[[int], resources.Scope], tuple, dict, tuple]:
+    """A launch's tiles laid and planned (`launch_kernel`'s, its arguments' meanings theirs): `(plan,
+    programs, planning, registers, allocations, scope, staging, landing, after_walks)`, its consumer
+    registers its `held` model's beside its addresses, its shared memory `shared_allocation`'s, planned by
+    `_walk_laid` at setmaxnreg's least (a raised producer moves registers within a program's pool, which its
+    entry sets and so how many programs a multiprocessor holds; its consumers' share beside it is the
+    assembler's to certify, `template.Mosaic._raised`) and at most the residents its tiles cap `name` at."""
+    family = call.family
+    staging, after_walks = halves_tiled(family, staging), halves_tiled(family, after_walks)
+    registers = held.registers(family, addressed((*staging, *after_walks), landing or {}))
+    allocations, scope, staged, landed = shared_allocation(call, blocks, staging, landing or {}, once=once,
+                                                           consumers=consumers, swizzles=swizzles,
+                                                           reduces=reduces, after=after, issues=issues,
+                                                           together=together, sums=sums,
+                                                           reducing=consumers * reducing,
+                                                           after_walks=after_walks)
+    found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
+                                                      stages=stages, consumers=consumers,
+                                                      entry=held.entry(family),
+                                                      most_programs=call.residents.of(name))
+    return found, programs, planning, registers, allocations, scope, staged, landed, after_walks
+
+
+def launch_plan(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, **laid
+                ) -> resources.LaunchPlan | None:
+    """The plan of the launch `name` (`recurrence...`, as `named` names it for `call`) as `launch_kernel`
+    plans it from the same description (`_laid_launch`): its ring depth and the programs a multiprocessor
+    holds, at most its tiles' cap on it (`Call.residents`); None where none holds it."""
+    return _laid_launch(call, named(name, call), held, blocks, grid, stages, **laid)[0]
+
+
 def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: dict, stages: int | tuple, live,
                   steps: float, model: float, held: Held, staging: tuple = (), once: dict | None = None,
                   landing: dict | None = None, persistent: bool = False, reduces: bool = True,
@@ -1391,24 +1428,12 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     name = named(name or f"recurrence{program.__qualname__.split('.')[0]}", call)
     producer = call.producers.of(name)
     assert not after_walks or (consumers == 1 and not persistent), "a walk of one role reads past its walk"
-    staging, after_walks = halves_tiled(family, staging), halves_tiled(family, after_walks)
-    registers = held.registers(family, addressed((*staging, *after_walks), landing or {}))
-    allocations, scope, staging, landing = shared_allocation(call, blocks, staging, landing or {}, once=once,
-                                                             consumers=consumers, swizzles=swizzles,
-                                                             reduces=reduces, after=after, issues=issues,
-                                                             together=together, sums=sums,
-                                                             reducing=consumers * reducing,
-                                                             after_walks=after_walks)
+    found, programs, planning, registers, allocations, scope, staging, landing, after_walks = _laid_launch(
+        call, name, held, blocks, grid, stages, staging=staging, landing=landing, once=once,
+        consumers=consumers, swizzles=swizzles, reduces=reduces, after=after, issues=issues,
+        together=together, sums=sums, reducing=reducing, after_walks=after_walks, persistent=persistent)
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
-
-    # Planned at setmaxnreg's least: a raised producer moves registers within a program's pool, which its
-    # entry sets and so how many programs a multiprocessor holds, and its consumers' share beside it is the
-    # assembler's to certify (`template.Mosaic._raised`), not the model's.
-    found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
-                                                      stages=stages, consumers=consumers,
-                                                      entry=held.entry(family),
-                                                      most_programs=call.residents.of(name))
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
     # template's legality refuses, and it builds at its shallowest depth, as a probe of the config compiles
     # it.

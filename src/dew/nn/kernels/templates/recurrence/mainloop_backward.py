@@ -39,6 +39,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     held_tile,
     launch_fits,
     launch_kernel,
+    launch_plan,
     lowered_once,
     masks,
     prefix_reader,
@@ -1226,21 +1227,67 @@ def _memory_sum(call: Call, issue: Issuer, entered: Parts, leaving: Parts) -> ja
 
 
 def _query_key_split(call: Call) -> tuple[int, int]:
-    """`_query_key`'s value columns a program takes of each value head and the value block its products step
-    over: the widest whole number of value tiles (`Call.value_block`) dividing the value width whose streams
-    (each step's values, output gradient and corrected values' gradient `[C, vq]`, its memories `[block,
-    vq]`, the queries', keys' and scores' gradient's blocks) fit the block's shared memory
-    (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block that holds
-    them (`_query_key_blocks`), a tile where none does:
-    an fp32 call's two parts and a 256-wide value row overflow an A100's block. A split of whole tiles, not a
-    half (192 columns would take 96, a block and a half), so its programs read no column past their first
-    block's. Each split's bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its
-    streams one deep, its landing). Natively as interpreted: ptxas's fold of the weights' gradient's sign
-    flip into a zero-register HGMMA is the JAX fork's float-sign-ops lowering's to avoid (row 4346)."""
+    """`_query_key`'s value split and value block (`_query_key_chosen`'s)."""
+    vq, vb, _ = _query_key_chosen(call)
+    return vq, vb
+
+
+def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
+    """`_query_key`'s value columns a program takes of each value head, the value block its products step over
+    and its launch there (`_query_key_launch`): of the whole numbers of value tiles (`Call.value_block`)
+    dividing the value width whose streams (each step's values, output gradient and corrected values' gradient
+    `[C, vq]`, its memories `[block, vq]`, the queries', keys' and scores' gradient's blocks) fit the block's
+    shared memory (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block
+    that holds them (`_query_key_blocks`), the one whose launch, planned as it launches (`_query_key_launch`,
+    `mainloop.launch_plan`: at its tiles' cap on its residents), hides the most latency (`resources.hidden` of
+    its programs a multiprocessor and ring depth), the widest among equals; a tile where none fits: an fp32
+    call's two parts and a 256-wide value row overflow an A100's block. A split of whole tiles, not a half
+    (192 columns would take 96, a block and a half), so its programs read no column past their first block's.
+    Each split's bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its streams one
+    deep, its landing). Natively as interpreted: ptxas's fold of the weights' gradient's sign flip into a
+    zero-register HGMMA is the JAX fork's float-sign-ops lowering's to avoid (row 4346)."""
     blocks = _query_key_blocks(call)
-    return next(((vq, vb) for vq in whole_blocks(call.value_width, call.value_block)
-                 for vb in blocks if _query_key_fits(call, vq, vb, holds=False)),
-                (call.value_block, blocks[0]))
+    fitting = {vq: next((vb for vb in blocks if _query_key_fits(call, vq, vb, holds=False)), None)
+               for vq in whole_blocks(call.value_width, call.value_block)}
+    splits = {vq: vb for vq, vb in fitting.items() if vb is not None}
+    launched = {vq: _query_key_launch(call, vq, vb) for vq, vb in splits.items()}
+    if not launched:
+        return call.value_block, blocks[0], _query_key_launch(call, call.value_block, blocks[0])
+    order = resources.hidden(call.family, 1)
+
+    def ranked(vq: int) -> tuple:
+        found = launch_plan(call, "recurrence_query_key", **launched[vq].arguments)
+        return (order(found.programs, found.stages) if found else (0, 0), vq)
+
+    vq = max(launched, key=ranked)
+    return vq, splits[vq], launched[vq]
+
+
+class QueryKeyLaunch(NamedTuple):
+    """`_query_key`'s launch at a value split (`_query_key_launch`): whether it holds its sums
+    (`_query_key_holds`) and `launch_kernel`'s planning arguments."""
+
+    holds: bool
+    arguments: dict
+
+
+def _query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
+    """`_query_key`'s launch at value split `vq` and value block `vb` as its plan reads it (`launch_kernel`'s
+    arguments, which `_query_key_split` plans each split by, `mainloop.launch_plan`): its grid, its streams
+    and those its walk loads once (`_walked_once`), its sums held where they fit (`_query_key_holds`), its
+    landing, staging and register model. Persistent (a program a tile pays each tile's setup), but without
+    the delta rule where products read registers (a forked SSD spills there at every rung); two deep, a
+    tile's walk past no steps, a persistent ring's the next tile's."""
+    family, splits, holds = call.family, call.value_width // vq, _query_key_holds(call, vq, vb)
+    tiles, once = _walked_once(call, _query_key_streams(call, vq))
+    return QueryKeyLaunch(holds, {"stages": (1, min(2, call.group)),
+            "grid": (splits, call.width // call.block, call.chunks, call.heads // call.group),
+            "blocks": tiles, "once": once or None, "held": _query_key_held(call, vq, vb, holds=holds),
+            "swizzles": _query_key_swizzles(call, vq, vb),
+            "landing": _query_key_landing(call, splits, _query_key_summed(call, splits, holds)),
+            "staging": _score_stage(call, vq) + (_query_key_staging(call) if holds else ()),
+            "persistent": call.delta or not family.operands_in_registers,
+            "together": (call.block,) * (2 + call.delta + 2 * (splits == 1))})
 
 
 def _query_key_blocks(call: Call) -> list[int]:
@@ -1420,8 +1467,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     width, value_width, family = call.width, call.value_width, call.family
     held, memories, given = call.held, call.memories, call.given
     grads = _score_grads(call)
-    vq, vb = _query_key_split(call)
-    holds = _query_key_holds(call, vq, vb)
+    vq, vb, launched = _query_key_chosen(call)
+    holds = launched.holds
     splits, blocks, group = value_width // vq, vq // vb, call.group
     keyed_width, key_blocks = call.heads // group * width, width // call.block
 
@@ -1506,23 +1553,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
         return mosaic.Walk(views, step, steps=group, segments=() if call.delta else (
             (step, 0, 1), (functools.partial(step, scores=False), 1, group)), once=once)
 
-    summed = _query_key_summed(call, splits, holds)
-    tiles, once = _walked_once(call, _query_key_streams(call, vq))
-    # Persistent (a program a tile pays each tile's setup), but without the delta rule where products read
-    # registers (a forked SSD spills there at every rung).
-    # Two deep, a tile's walk past no steps, a persistent ring's the next tile's.
     dq, dk, *rest = launch_kernel(
-        program, call, rows=0, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
-        grid=(splits, width // call.block, call.chunks, call.heads // group),
-        live=chunk_liveness(10 if ds is not None else 9),
-        grid_names=("values", "blocks", "chunks", "heads"), blocks=tiles, once=once or None, steps=call.group,
+        program, call, rows=0, out_type=_query_key_outputs(call, vq, _query_key_summed(call, splits, holds)),
+        live=chunk_liveness(10 if ds is not None else 9), grid_names=("values", "blocks", "chunks", "heads"),
+        steps=call.group,
         model=_query_key_model(call) / splits + (2 * chunk * chunk * value_width if ds is None else 0),
-        block=vb if family.operands_in_registers else None,
-        held=_query_key_held(call, vq, vb, holds=holds), swizzles=_query_key_swizzles(call, vq, vb),
-        landing=_query_key_landing(call, splits, summed),
-        staging=_score_stage(call, vq) + (_query_key_staging(call) if holds else ()),
-        persistent=call.delta or not family.operands_in_registers, together=(call.block,) * (
-            2 + call.delta + 2 * (splits == 1)))(
+        block=vb if family.operands_in_registers else None, **launched.arguments)(
         q, k, corrected, do, dv, h, dh, *((ds,) if ds is not None else ()), hi, lo, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
     weights, decayed = rest[:call.delta], rest[call.delta:]

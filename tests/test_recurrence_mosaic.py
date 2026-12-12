@@ -1587,6 +1587,35 @@ def test_a_b300s_solve_runs_two_programs_a_multiprocessor_unspilled():
     assert solved and not mosaic_failures([{**record, "kernels": solved}]), solved
 
 
+@pytest.mark.parametrize('target', ['sm90', 'sm103'])
+def test_the_query_key_launch_takes_the_value_split_whose_plan_hides_most_latency(target):
+    """Qwen3.5-4B's gated delta net layer's training on an H100 and a B300, planned at its derived tiles: its
+    query/key gradient launch splits a 128-wide value row in halves, each planned at two programs a
+    multiprocessor and one stage, where the whole row planned one program at two stages
+    (`mainloop_backward._query_key_split`, `resources.hidden`); with its residents capped at one (a
+    compile's step down, `mainloop.Residents`), the whole row at two stages again, a half at one program
+    hiding less."""
+    dtype, f32 = jnp.bfloat16, jnp.float32
+    shapes = (8, 1536, 16, 128), (8, 1536, 16, 128), (8, 1536, 32, 128)
+    args = [*(jax.ShapeDtypeStruct(shape, dtype) for shape in shapes),
+            jax.ShapeDtypeStruct((8, 1536, 32), f32), jax.ShapeDtypeStruct((8, 1536, 32), dtype),
+            jax.ShapeDtypeStruct((8, 32, 128, 128), f32)]
+    name = 'qwen3.5-27b-gdn'
+    facts = generation.gpu_target(target)
+    bound = template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0, **_form(name, dtype),
+                                 **_skipped(name))
+    with generation.assumed(facts):
+        tiles = template.MOSAIC.derived(bound, facts)
+        capped = dataclasses.replace(tiles, residents=resources.Residents((("recurrence_query_key", 1),)))
+        (derived,), (held,) = ([launch for launch in template.MOSAIC.launches(bound, config, facts,
+                                                                              backward=True)
+                                if launch.name == "recurrence_query_key"] for config in (tiles, capped))
+    assert (derived.resident, derived.stages) == (2, 1), derived
+    assert (held.resident, held.stages) == (1, 2), held
+    # The whole row streams its values, output gradient and memories twice as wide a step.
+    assert held.step_bytes > derived.step_bytes, (held, derived)
+
+
 def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
     """Follow build-specific refusal roles. Recheck the entire program at the settled rung."""
     stepped, spilled = set(), set()
