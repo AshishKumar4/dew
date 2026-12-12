@@ -642,7 +642,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         refinement = self.refinement if step.training else None
         if refinement is not None:
             refinement.check_count(batch)
-            variables = query_weights(self.model.backbone, variables, component="backbone")
+            variables = query_weights(self.model.backbone, variables, inputs.tokens.shape,
+                                      component="backbone")
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
             progress=self.progress(step), loop_passes=counted,
@@ -677,9 +678,11 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                              "naming them: a refinement objective numbers its windows' rows (`data`)")
         segments = None if documents is None else inputs.segments
 
+        scored_model = self._exits(self.model)
+
         def query(_site, anchor, at, tau):
-            return self.model.refined(variables, anchor, at, tau, inputs, train=True,
-                                      rngs=query_rngs(step.key), progress=self.progress(step))
+            return scored_model.refined(variables, anchor, at, tau, inputs, train=True,
+                                        rngs=query_rngs(step.key), progress=self.progress(step))
 
         rows = inputs.tokens.shape[0]
         scored = jnp.asarray(batch["scored"]) * self.row_weights(batch, rows)[:, None]

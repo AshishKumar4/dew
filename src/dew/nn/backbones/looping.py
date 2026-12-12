@@ -49,11 +49,11 @@ from flax import linen as nn
 from flax.core import lift, meta
 from flax.core.scope import DenyList
 from flax.linen.transforms import lift_direct_transform
-from flax.traverse_util import flatten_dict, unflatten_dict
+from flax.traverse_util import unflatten_dict
 
 from dew import _cache
 from dew.batch import part, sows_appended, thaw, unboxed
-from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, mesh_axes, spec_axes
+from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
 
 from ..attention_residuals import DepthAttention, ReadBank, shifted_input, unshifted_output
@@ -86,9 +86,11 @@ from ..protocols import (
     fixed_remat,
 )
 from ..sharding import (
+    RESIDUAL,
     explicit_over,
     gathered_over,
     handed_over,
+    parameter_path,
     placed_layout,
     splits_beside,
     stacked_axes,
@@ -975,10 +977,15 @@ def banked_runs(variables: Mapping[str, Mapping], span: tuple[int, int]) -> tupl
                                                     if isinstance(tree, Mapping)})
 
 
-def stream_axes(rules: LogicalAxisRules) -> tuple[str, ...]:
-    """Candidate token axes including fallbacks, as the planner prices the copy."""
-    streams = ("activation_batch", "activation_length")
-    return tuple(dict.fromkeys(axis for name, axes in rules if name in streams for axis in mesh_axes(axes)))
+def stream_axes(rules: LogicalAxisRules, *, token_shape: tuple[int, int] | None = None,
+                mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None) -> tuple[str, ...]:
+    """Token axes actually used, or every candidate including fallbacks for a shape-free budget."""
+    if token_shape is not None:
+        mesh = jax.sharding.get_abstract_mesh() if mesh is None else mesh
+        used = spec_axes(logical_spec(RESIDUAL[:2], token_shape, rules=rules, mesh=mesh))
+        return tuple(name for name in mesh.axis_names if name in used)
+    candidates = (axis for name, axes in rules if name in RESIDUAL[:2] for axis in mesh_axes(axes))
+    return tuple(dict.fromkeys(candidates))
 
 
 def gathered_axes(token_axes: Collection[str]) -> frozenset[str]:
@@ -986,7 +993,11 @@ def gathered_axes(token_axes: Collection[str]) -> frozenset[str]:
     return frozenset({*token_axes, FSDP_AXIS})
 
 
-def query_weights(model, variables, *, component: str | None = None):
+def _named_leaves(tree):
+    return ((parameter_path(path), value) for path, value in jax.tree_util.tree_leaves_with_path(tree))
+
+
+def query_weights(model, variables, token_shape, *, component: str | None = None):
     """Share a gathered loop's matrices with later queries that need the task's scores.
     A copy handed in by an accumulation window already serves all these reads."""
     if (GATHERED_COPY in variables or placed_layout() is None or not isinstance(model, LoopGathering)
@@ -994,13 +1005,15 @@ def query_weights(model, variables, *, component: str | None = None):
             or not loop_gathers(model.loop)):
         return variables
     mesh = jax.sharding.get_abstract_mesh()
-    axes = gathered_axes(stream_axes(axis_rules()))
+    # The rule table also names fallbacks. A sequence axis that cannot divide
+    # these tokens is absent from the pass, so it must not own a copy here.
+    axes = gathered_axes(stream_axes(axis_rules(), token_shape=token_shape, mesh=mesh))
     source = variables if component is None else part(variables, component)
     if splits_beside(mesh, axes) or not gatherable(
             model.loop, source, model.gathered_span(), mesh.shape.get(FSDP_AXIS, 1)):
         return variables
     params = unboxed(thaw(source).get("params", {}))
-    copies = {path: handed_copy(leaf, axes, mesh) for path, leaf in flatten_dict(params).items()
+    copies = {path: handed_copy(leaf, axes, mesh) for path, leaf in _named_leaves(params)
               if group_layers(path[0]) is not None and model.summed_reads(path, leaf.ndim)}
     if not copies:
         return variables
@@ -1054,12 +1067,12 @@ def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: t
                      span: tuple[int, int], axes: Collection[str]) -> dict:
     """Read the caller's copies where available, otherwise gather as the layout
     places each leaf. Unbox without restoring the original shard's constraints."""
-    handed = flatten_dict(variables.get(GATHERED_COPY, {}))
+    handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
 
     def leaf(where, value):
         keys = tuple(jax.tree_util.DictKey(key) for key in scope) + tuple(where)
         raw = unboxed(value)
-        path = tuple(str(key.key) for key in where if isinstance(key, jax.tree_util.DictKey))
+        path = parameter_path(where)
         summed = summed_reads(loop, span, path, raw.ndim)
         if path in handed and summed:
             return handed_over(handed.pop(path), axes)

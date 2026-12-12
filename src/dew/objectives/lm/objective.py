@@ -799,6 +799,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         missing = self._missing_flops(model)
         if missing is not None:
             raise MissingFlopsCount(missing)
+        return self._scored_trunk(model)
+
+    def _scored_trunk(self, model):
+        """An exit-scored walk and its queries must accept the same held parameters."""
         return exiting(model) if self._reads_exits(model) else model
 
     def model_flops(self, model, batch: Batch) -> float:
@@ -870,7 +874,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         model = self.model
         if not isinstance(model, LoopGathering) or model.loop_gathered() is None:
             return None
-        return (exiting(model) if self._reads_exits(model) else model), variables
+        return self._scored_trunk(model), variables
 
     def _reads_exits(self, model) -> bool:
         """Whether the loss scores each pass's exit of `model`: under the exit objective (`exit_entropy`), or
@@ -1857,7 +1861,7 @@ class LMObjective(TokenScorer):
         refining = train and step.training and self.refinement is not None
         drawn, refined_at = self._query_times(prepared, batch, step) if refining else (None, None)
         if refining and refined_at is None:
-            params = query_weights(self.model, params)
+            params = query_weights(self.model, params, self._rows(prepared)[0].shape)
         scores = self.token_scores(
             params, prepared, train=train, rngs=model_rngs(step.key, training=train),
             progress=self.progress(step),
@@ -1991,9 +1995,10 @@ class LMObjective(TokenScorer):
         inputs = _inputs(prepared)
 
         def query(_site, anchor, at, tau):
-            return self.model.apply(thaw(params), anchor, at, tau, inputs.tokens, train=True,
-                                    rngs=query_rngs(step.key), method="refined", **inputs.kwargs(),
-                                    **progressed(self.model, self.progress(step)))
+            model = self._scored_trunk(self.model)
+            return model.apply(thaw(params), anchor, at, tau, inputs.tokens, train=True,
+                               rngs=query_rngs(step.key), method="refined", **inputs.kwargs(),
+                               **progressed(model, self.progress(step)))
 
         real = real_slots(inputs.token_fields, weights.shape)
         if row_weights is not None:
