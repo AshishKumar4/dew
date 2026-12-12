@@ -119,30 +119,27 @@ def test_a_checkpoint_between_evaluations_scores_only_the_suites_its_policies_re
 
 
 def test_a_save_its_evaluation_scores_once_landed_resumes_with_the_count_that_evaluation_left(tmp_path):
-    """A cadence save its evaluation scores once it has landed (the save before its score) resumes with the
-    stop rule's count as that evaluation left it, published with its scores, so a restart from it counts on
-    where the run did (row 16173: it resumed with the count before that evaluation, and stopped later), from
-    its persistent copy and from the local one written beside it, which a same-host restart reads first
-    (16173's review: the local copy kept the count before the evaluation)."""
+    """Both checkpoint copies must carry the evaluation that sets the plateau baseline."""
+    import shutil
+
     from dew.training.budget import Plateau
 
+    def stopped(saved, steps=6, resume="require"):
+        run = Trainer(Overfit(), optax.sgd(0.1), key=0, checkpoints=saved)
+        return int(run.fit(dataset(train=Training), steps=steps, checkpoint_every=2, checkpoint_final=False,
+                           eval_every=2, resume=resume, stop=Plateau("loss", evals=1, min_delta=1., split="near"),
+                           validation=two_suites()).step)
+
     local = {"local_directory": str(tmp_path / "local"), "local_every": 2}
-    run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
-                  checkpoints=Checkpoints(str(tmp_path / "run"), keep=5, **local))
-    run.fit(dataset(train=Training), steps=3, checkpoint_every=2, eval_every=2, log_every=1,
-            stop=Plateau("loss", evals=5, split="near"), validation=two_suites())
-    for saved in (Checkpoints(str(tmp_path / "run")), Checkpoints(str(tmp_path / "run"), **local)):
-        control = saved.control(2)
-        assert [held["step"] for name, held in control.items() if name.startswith("plateau:")] == [2], control
+    path = tmp_path / "run"
+    assert stopped(Checkpoints(str(path), **local), steps=3, resume="never") == 3
+    copy = shutil.copytree(path, tmp_path / "persistent")
+    expected = stopped(Checkpoints(str(tmp_path / "whole")), resume="never")
+    assert stopped(Checkpoints(str(copy))) == stopped(Checkpoints(str(path), **local)) == expected == 4
 
 
 def test_a_pause_ranks_its_step_so_a_resume_restoring_the_best_restores_it(tmp_path):
-    """A run pausing at a step its checkpoint cadence saves, restoring no best, ranks that checkpoint by the
-    suite its run ranks by, its first suite's loss (rows 15980, 15993): fitted again with the same pause and
-    `restore_best`, the run is already there and restores the paused step's model, where an unranked pause
-    left it no best to read. The pause's checkpoint is written before the evaluation that scores it, which
-    then loses no training where it fails: the step is on disk as the suite is read (a run lost its last
-    steps to an evaluation that failed before its save)."""
+    """A pause saves before scoring and the resumed run can restore the best model at that step."""
     from dew.training.budget import Pause
 
     committed: list[list[int]] = []
@@ -230,10 +227,7 @@ def test_a_stream_ending_past_a_save_publishes_the_scores_it_lacked_on_it(tmp_pa
 
 
 def test_a_published_ranking_keeps_its_step_past_the_latest(tmp_path):
-    """A step whose ranking was published after its save (its stream ending past it) is kept for that ranking
-    once newer steps pass it (row 15994): resumed to train on, keeping one latest step, the run keeps the
-    earlier step its validation ranks best beside the latest, its published scores in place, as a fresh
-    checkpointer saves on before reading the run's steps, and restores it."""
+    """Published scores keep an earlier winner restorable when a fresh writer saves a newer step."""
     class EndsLater(Training):
         def __next__(self):
             if self.index == 7:
@@ -300,10 +294,7 @@ def test_a_stream_ending_past_a_recovery_save_ranks_it_by_every_suites_published
 
 
 def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp_path):
-    """A step whose stream ends just past its cadence save, which a rule alone would keep the model of (every
-    second step's weights), is kept whole by the ranking the scores published for it give (row 15994): held
-    whole until the stream's end settles its scores, its retention decided again with them before any of it
-    is cut."""
+    """A published ranking protects the whole state even when a cadence keeps only weights."""
     from dew.checkpoints import Keep
 
     keep = Keep(latest=0, every=2, weights_only=True)
@@ -331,11 +322,13 @@ def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path)
         for step, loss in ((1, 0.3), (2, 0.1), (3, 0.2)):
             first.scored(step, {"val/loss": loss}, [Ranking("val/loss", loss, top=2)],
                          {"best_loss": loss, "committed_tokens": 0, "consumed_examples": 1})
-    with Checkpoints(directory, keep=Keep(latest=1)) as second:
+    keep = Keep(latest=1, where=lambda kept: kept.mode == "min" and kept.step == 1)
+    with Checkpoints(directory, keep=keep) as second:
         assert second.control(2) == {**clocks(2), "best_loss": 0.1}
         second.save(4, {"w": np.full(2, 4.0, np.float32)})
         second.wait()
-        assert [kept.step for kept in second.kept()] == [2, 3, 4]
+        assert [kept.step for kept in second.kept()] == [1, 2, 3, 4]
+        np.testing.assert_array_equal(second.restore(step=1)[0]["w"], np.ones(2))
     config = TrainerConfig(checkpoint_dir=str(tmp_path))
     with config._reading("run") as prepared:
         assert prepared.selected.step == 4

@@ -3,6 +3,7 @@ and the climb past that rung where the resumed devices need more (`StepCompiler.
 
 import dataclasses
 import threading
+import time
 
 import jax
 import pytest
@@ -36,7 +37,8 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
     expected = whole.fit(data, steps=2, log_every=100, checkpoint_every=1)
     resumed = run("climbed", LIMIT)
     together = threading.Barrier(2, timeout=60)
-    read = resumed.checkpoints.restore
+    read, position = resumed.checkpoints.restore, resumed.checkpoints.position
+    observed = []
 
     def load(*args, **kwargs):
         together.wait()
@@ -46,11 +48,21 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
         together.wait()
         return data.train(partition)
 
+    def read_position(step, share):
+        began = time.perf_counter()
+        saved = position(step, share)
+        observed.append((step, time.perf_counter() - began))
+        return saved
+
     monkeypatch.setattr(resumed.checkpoints, "restore", load)
+    monkeypatch.setattr(resumed.checkpoints, "position", read_position)
     with LocalTracker(tmp_path / "startup") as tracker:
         resumed.tracker = tracker
         actual = resumed.fit(dataclasses.replace(data, train=training), steps=2, checkpoint_every=1)
-        metrics = next(values for _, values in tracker.scalars() if "startup/restore_seconds" in values)
+        metrics = {name: value for _, row in tracker.scalars() for name, value in row.items()}
+    [(step, elapsed)] = observed
+    assert step == 1 and elapsed <= metrics["startup/resume_seconds"]
+    assert metrics["startup/resume_end_s"] <= metrics["goodput/time_to_first_step_s"]
     assert metrics["startup/restore_begin_s"] <= metrics["startup/read_end_s"]
     assert metrics["startup/restore_end_s"] <= metrics["startup/place_end_s"]
     first = resumed.plan["probes"][0]
@@ -80,11 +92,7 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
 
 
 def test_a_checkpoint_an_earlier_ladder_climbed_to_save_dot_except_mlp_resumes_at_that_rung(tmp_path):
-    """A checkpoint whose step trained at 'save_dot_except_mlp', a rung an earlier ladder climbed to that this
-    one holds in 'save_dot_except_mlpwi''s place (`RETIRED_RUNGS`), resumes in a run that leaves its remat
-    open at 'save_dot_except_mlp' itself, the rung its checkpoint records, and lands where the run it
-    continues lands: the resumed run computes what that run did (train 1564 F1: the resume read no rung of
-    the ladder in the record and started at none, silently)."""
+    """Preserve the retired remat policy and the uninterrupted run's state through resume."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
 
     corpus = token_files(tmp_path)
