@@ -449,9 +449,11 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
     assert joined.count == 1
 
     staged, enter = threading.Barrier(2, timeout=30), _cache.carried()
+    joining = contextvars.copy_context()
 
     def borrow():
-        nested(two)
+        with enter():
+            nested(two)
         staged.wait()
 
     def alternate():
@@ -459,7 +461,7 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
         current = 2
         nested(two)
         current = 1
-        waiting.append(pool.submit(enter()(compiled_passes), [borrow]))
+        waiting.append(pool.submit(joining.run, compiled_passes, [borrow]))
         staged.wait()
         nested(two)
         current = 2  # Already staged A. Any late trace would now see B.
