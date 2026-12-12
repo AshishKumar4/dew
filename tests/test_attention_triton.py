@@ -641,24 +641,16 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
     spans = template.spans(512, 512, 1, causal=True)
     params, initial = jax.eval_shape(lambda: draw(0))
 
-    def hooked(p, init):
-        return template.Hooks(score=Hook(score_mod, tuple(map(Side, p, kinds))), initial=init)
-
     def call(q, k, v, p, init, dout=None):
-        h = hooked(p, init)
+        h = template.Hooks(score=Hook(score_mod, tuple(map(Side, p, kinds))), initial=init)
+        train = _pinned_step(spans, h, pins=False, natural=natural)
         outputs = []
         with report.certifying(None):
             for cfg in configs:
                 with tuning.pinned({attention_triton.TritonForward: cfg,
                                     attention_triton.TritonBackward: joint(cfg)}):
-                    if dout is None:
-                        outputs.append(attention_triton.forward(q, k, v, spans, h, natural=natural))
-                    else:
-                        out, *kept = attention_triton.forward(q, k, v, spans, h, residuals=True,
-                                                              natural=natural)
-                        g = attention_triton.backward(q, k, v, spans, h, dout, residuals=tuple(kept),
-                                                      natural=natural)
-                        outputs.append((out, g.query, g.key, g.value))
+                    outputs.append(attention_triton.forward(q, k, v, spans, h, natural=natural)
+                                   if dout is None else train(q, k, v, dout))
         return tuple(outputs)
 
     operands = (shape, shape, shape, params, initial, *((shape,) if step else ()))
@@ -684,12 +676,16 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, *, s
                        "attention_dkv": attention_triton._dkv_staging}[kernel]
             staging = counted(backward, launch.config, target, score_kinds)
         staged[(kernel, launch.config)] = (binary["shared"], staging)
-    forwards = {cfg for kernel, cfg in staged if kernel.startswith("attention_forward")}
-    assert set(configs) <= forwards, (configs, staged)
+    walks = ("attention_forward",) if natural else ("attention_forward", "attention_forward_natural")
+    required = {(kernel, cfg) for cfg in configs for kernel in walks}
     if step:
-        required = {(kernel, joint(tile)) for tile in configs
-                    for kernel in ("attention_dq", "attention_dkv")}
-        assert required <= staged.keys(), required - staged.keys()
+        required.update((k, joint(cfg)) for cfg in configs for k in ("attention_dq", "attention_dkv"))
+    if algebra.headroom(dtype):
+        # A scaled launch can retile if the pin does not fit its additional registers.
+        scaled = {cfg for kernel, cfg in staged if kernel == "attention_forward_scaled"}
+        assert scaled, staged
+        required.update((kernel + "_scaled", cfg) for cfg in scaled for kernel in walks)
+    assert required <= staged.keys(), required - staged.keys()
     return staged
 
 
