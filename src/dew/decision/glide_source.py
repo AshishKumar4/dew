@@ -8,19 +8,15 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
-from flax import linen as nn
-
 from dew import _records
 from dew.data.text import HFTokenizer
-from dew.interop.composite import CompositeSource, HeadComponent, NativeComponent, SourceKind
-from dew.interop.pretrained import Pretrained
-from dew.registry import dtype_name, import_path
+from dew.interop.composite import CompositeSource, NativeComponent, SourceKind
+from dew.registry import import_path
 
 from .calibration import Calibration, Temperatures
-from .head import CodeReadout, Head
+from .head import CodeReadout
 from .layout import Framing, Instructions, Labels, OptionLines, SegmentLayout, State, Text
-from .model import DecisionModel
-from .sources import PretrainedDecision, head_axes
+from .sources import DecisionHeadSource, PretrainedDecision
 
 DECISION_CONFIG = "decision_config.json"
 READOUT = "readout.safetensors"
@@ -34,10 +30,6 @@ ANSWER = "\n</think>\n\nAnswer: ("
 """The assistant's turn past its opened thought: the empty thought closed, and the answer's cue, whose
 last token the readout reads (glide/prompt.py `Prompter.post`)."""
 _PATHS = {"weight": ("rows",)}
-
-
-def _path(name: str) -> tuple[str, ...] | None:
-    return _PATHS.get(name)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -92,16 +84,15 @@ def _loop(midloop: Mapping[str, object]) -> Mapping[str, object] | None:
                          "(n_gate = n_lora = 0)")
     passes = _records.integer(midloop.get("passes") or 1, "passes")
     stated = midloop.get("blocks") or [[midloop["a"], midloop["b"]]]
-    inclusive = sorted((tuple(_records.integers(block, "midloop.blocks")) for block in
-                        _records.listed(stated, "midloop.blocks", read=lambda value, _: value,
-                                        what="a list of [first, last] layers")), key=lambda block: block[1])
+    inclusive = _records.listed(stated, "midloop.blocks", read=_records.integers,
+                               what="a list of [first, last] layers")
     if passes < 1 or any(len(block) != 2 or not 0 <= block[0] <= block[1] for block in inclusive):
         raise ValueError(f"the release's recurrence runs at least one pass over blocks [first, last], got "
                          f"{passes} over {inclusive}")
     if passes == 1:
         return None
-    return {"steps": passes, "blocks": [[first, last + 1] for first, last in inclusive], "euler": True,
-            "step_norm": False}
+    return {"steps": passes, "blocks": [[a, b + 1] for a, b in sorted(inclusive, key=lambda pair: pair[1])],
+            "euler": True, "step_norm": False}
 
 
 def layout(labels: Labels, prefill: str, *, max_len: int = WINDOW) -> SegmentLayout:
@@ -138,26 +129,10 @@ def prefill(tokenizer: HFTokenizer) -> str:
     return ("" if opened else "<think>\n") + ANSWER
 
 
-@dataclasses.dataclass(frozen=True)
-class CodeHeadSource(HeadComponent):
-    """The release's readout, its codes' rows over the backbone's final states (`CodeReadout`)."""
-
-    def axes(self, head: nn.Module, backbone: Pretrained) -> dict[tuple[str, ...], tuple[str | None, ...]]:
-        return head_axes(head, backbone)
-
-    def build(self, backbone: Pretrained | None, dtype: str, *,
-              shapes: Mapping[str, tuple[int, ...]] | None) -> Head:
-        if backbone is None:
-            raise ValueError("a GLiDE readout reads its native backbone's final states")
-        width, compute = DecisionModel.head_size(backbone.model)
-        held = _records.record(self.record, "head")
-        fields = _records.record(held["fields"], "head.fields")
-        codes = len(_records.integers(fields["label_ids"], "label_ids"))
-        if shapes is not None and shapes != {"weight": (codes, width)}:
-            raise ValueError(f"{READOUT} holds one `weight` of [{codes}, {width}], its codes' rows over the "
-                             f"backbone's states, got {dict(shapes)}")
-        return Head.from_record(_records.json_value({**held, "fields": {
-            **fields, "dtype": None if compute is None else dtype_name(compute)}}, "head"), width)
+def _code_rows(fields: dict[str, object], width: int, shapes: Mapping[str, tuple[int, ...]] | None) -> None:
+    codes = len(_records.integers(fields["label_ids"], "label_ids"))
+    if shapes is not None and shapes != {"weight": (codes, width)}:
+        raise ValueError(f"{READOUT} holds one weight of [{codes}, {width}], got {dict(shapes)}")
 
 
 class GlideSource(SourceKind):
@@ -186,9 +161,9 @@ class GlideSource(SourceKind):
         labels = Labels(variants=("{}",), names=read.codes)
         if labels.ids(tokenizer, len(read.codes)) != tuple((token,) for token in read.token_ids):
             raise ValueError(f"{DECISION_CONFIG}'s codes are not its tokenizer's tokens of their ids")
-        head = CodeHeadSource({"class": import_path(CodeReadout),
-                               "fields": {"label_ids": list(read.token_ids)}},
-                              _path, weight_file=READOUT)
+        head = DecisionHeadSource({"class": import_path(CodeReadout),
+                                   "fields": {"label_ids": list(read.token_ids)}},
+                                  _PATHS.get, weight_file=READOUT, bind_shapes=_code_rows)
         # The release's temperature as its engine applies it, held within no narrower bounds.
         temperatures = Temperatures(default=read.temperature,
                                     lowest=min(Temperatures.lowest, read.temperature),

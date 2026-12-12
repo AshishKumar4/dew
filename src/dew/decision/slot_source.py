@@ -9,23 +9,21 @@ from typing import Literal, Self
 
 import jax
 import numpy as np
-from flax import linen as nn
 
 from dew import _records
 from dew._files import write_atomically
 from dew.collective import read_home, writes_weights
 from dew.data.text import HFTokenizer
-from dew.interop.composite import CompositeSource, HeadComponent, NativeComponent, SourceKind
+from dew.interop.composite import CompositeSource, NativeComponent, SourceKind
 from dew.interop.layouts import Unwritable
-from dew.interop.pretrained import Pretrained
 from dew.interop.releases import HeadFiles
 from dew.interop.routes import with_overrides
 from dew.interop.safetensors_io import LazyTensors
-from dew.registry import dtype_name, import_path
+from dew.registry import import_path
 
 from .calibration import Calibration
 from .formats import beyond_default
-from .head import Head, LabelReadout, SlotReadout
+from .head import LabelReadout, SlotReadout
 from .layout import (
     LABEL_NAMES,
     LETTERS,
@@ -39,9 +37,8 @@ from .layout import (
     Text,
     per_question,
 )
-from .model import DecisionModel
 from .release import released_decision, released_length
-from .sources import PretrainedDecision, head_axes, initialized_head
+from .sources import DecisionHeadSource, PretrainedDecision, initialized_head
 
 SLOT_SYSTEM = ("Apply the question to the state. Choose exactly one of the listed options. Respond with only "
                "its uppercase letter, with no explanation or reasoning.")
@@ -54,10 +51,6 @@ SLOT_LABELS = tuple(name for name in LABEL_NAMES if name not in _NOT_ONE_TOKEN)[
 """OneJev qev/prompt.py's 256 labels at 81ce62f1597c91e46767d4d02d6ac2e18534fe94."""
 _PATHS = {"slot": ("slots",), "q.weight": ("q",), "k.weight": ("k",)}
 _LABELS = Labels(variants=("{}",), names=SLOT_LABELS)
-
-
-def _path(name: str) -> tuple[str, ...] | None:
-    return _PATHS.get(name)
 
 
 def _attention(overrides: Mapping[str, object]) -> Mapping[str, object]:
@@ -132,31 +125,15 @@ def _full_attention(overrides: Mapping[str, object]) -> str:
     return mask
 
 
-def _spelled(tokenizer: HFTokenizer) -> list[bool]:
-    """Whether `tokenizer` spells each of `SLOT_LABELS` bare as one token that round-trips."""
-    valid = []
-    for label in SLOT_LABELS:
-        ids = tokenizer.encode(label, add_special_tokens=False)
-        valid.append(len(ids) == 1 and tokenizer.decode(ids) == label)
-    return valid
-
-
 def slot_names(tokenizer: HFTokenizer) -> tuple[str, ...] | Unwritable:
-    """The labels the slot release's engine admits for `tokenizer` (`_verify_slots`), read once: every
-    bare A-Z label as one round-tripping token, then all pairs together or none; why it reads no row of
-    `tokenizer`'s where it spells a bare letter otherwise."""
-    valid = _spelled(tokenizer)
-    if not all(valid[:len(LETTERS)]):
+    """The engine needs all bare letters to round-trip. It admits the remaining labels as a group."""
+    def spelled(name: str) -> bool:
+        ids = tokenizer.encode(name, add_special_tokens=False)
+        return len(ids) == 1 and tokenizer.decode(ids) == name
+
+    if not all(map(spelled, LETTERS)):
         return Unwritable("the slot tokenizer must spell each bare A-Z label as one round-tripping token")
-    return SLOT_LABELS if all(valid) else LETTERS
-
-
-def _labels(tokenizer: HFTokenizer, names: tuple[str, ...], count: int
-            ) -> tuple[Labels, tuple[tuple[int, ...], ...]]:
-    """The first `count` of `names` (`slot_names`) as the release's labels, and their ids."""
-    labels = Labels(variants=("{}",), names=names[:count])
-    return labels, labels.ids(tokenizer, min(count, len(names)))
-
+    return SLOT_LABELS if all(map(spelled, SLOT_LABELS[len(LETTERS):])) else LETTERS
 
 
 def _one_variant(mode: str, labels: Labels) -> None:
@@ -166,32 +143,18 @@ def _one_variant(mode: str, labels: Labels) -> None:
         raise ValueError(f"the slot pointer head reads one label id a slot, and its layout's labels are "
                          f"written {len(labels.variants)} ways")
 
-@dataclasses.dataclass(frozen=True)
-class SlotHeadSource(HeadComponent):
-    def axes(self, head: nn.Module, backbone: Pretrained) -> dict[tuple[str, ...], tuple[str | None, ...]]:
-        return head_axes(head, backbone)
-
-    def build(self, backbone: Pretrained | None, dtype: str, *,
-              shapes: Mapping[str, tuple[int, ...]] | None) -> Head:
-        if backbone is None:
-            raise ValueError("a slot readout needs its native backbone")
-        width, compute = DecisionModel.head_size(backbone.model)
-        held = _records.record(self.record, "head")
-        fields = dict(_records.record(held["fields"], "head.fields"))
-        if self.initialize is not None:
-            labels = _records.integers(fields["label_ids"], "label_ids")
-            if shapes is None:
-                fields["slot_rows"] = len(labels)
-            else:
-                if set(shapes) != _PATHS.keys():
-                    raise ValueError("a stored slot head holds slot, q.weight and k.weight")
-                slot, query, key = (shapes[name] for name in ("slot", "q.weight", "k.weight"))
-                if (len(slot) != 2 or slot[1] != width or slot[0] < len(labels) or len(query) != 2
-                        or query[1] != width or query[0] < 1 or key != query):
-                    raise ValueError("a stored slot head's slots and projections must match its backbone")
-                fields.update(slot_rows=slot[0], head_dim=query[0])
-        return Head.from_record(_records.json_value({**held, "fields": {
-            **fields, "dtype": None if compute is None else dtype_name(compute)}}, "head"), width)
+def _slot_rows(fields: dict[str, object], width: int, shapes: Mapping[str, tuple[int, ...]] | None) -> None:
+    labels = _records.integers(fields["label_ids"], "label_ids")
+    if shapes is None:
+        fields["slot_rows"] = len(labels)
+        return
+    if shapes.keys() != _PATHS.keys():
+        raise ValueError("a stored slot head holds slot, q.weight and k.weight")
+    slot, query, key = (shapes[name] for name in ("slot", "q.weight", "k.weight"))
+    if (len(slot) != 2 or slot[1] != width or slot[0] < len(labels) or len(query) != 2
+            or query[1] != width or query[0] < 1 or key != query):
+        raise ValueError("a stored slot head's slots and projections must match its backbone")
+    fields.update(slot_rows=slot[0], head_dim=query[0])
 
 
 def _torch_readout(tensors: Mapping[str, np.ndarray], path: Path) -> None:
@@ -251,7 +214,8 @@ class SlotSource(SourceKind):
         task has one; why it holds no task of `bundle`'s where its engine reads no row of its tokenizer's
         (`slot_names`)."""
         layout = bundle.layout
-        assert per_question(layout) and layout.labels is not None
+        if not per_question(layout) or layout.labels is None:
+            return Unwritable("the slot format needs its whole-question layout")
         fields = _records.record(_records.record(bundle.head.record(), "head")["fields"], "head.fields")
         count = len(_records.listed(fields["label_ids"], "label_ids", read=lambda value, _: value,
                                     what="a list of label ids"))
@@ -260,7 +224,7 @@ class SlotSource(SourceKind):
         names = slot_names(bundle.decision_tokenizer)
         if isinstance(names, Unwritable):
             return names
-        canonical, _ = _labels(bundle.decision_tokenizer, names, count)
+        canonical = dataclasses.replace(_LABELS, names=names[:count])
         prompt = SlotSource.layout(max_len=layout.max_len, labels=canonical, blocks=layout.blocks)
         return (None if layout == prompt else layout), layout.max_len, beyond_default(bundle.calibration)
 
@@ -331,7 +295,7 @@ class SlotSource(SourceKind):
         names = slot_names(tokenizer)
         if isinstance(names, Unwritable):
             raise ValueError(names.reason)
-        labels, _ = _labels(tokenizer, names, count)
+        labels = dataclasses.replace(_LABELS, names=names[:count])
         # The release's window, else an external release's default, over its prompt; and the layout and
         # calibration it states whole over that, whose labels the readout reads.
         layout, calibration = released_decision(
@@ -340,10 +304,13 @@ class SlotSource(SourceKind):
         read = layout.labels or labels
         _one_variant(mode, read)
         ids = read.ids(tokenizer, min(count, read.capacity(tokenizer)))
-        head = (SlotHeadSource({"class": import_path(LabelReadout), "fields": {
-                    "label_ids": [list(row) for row in ids]}}, _path)
-                if mode == "slot_lm" else SlotHeadSource({"class": import_path(SlotReadout), "fields": {
-                    "label_ids": [row[0] for row in ids], "head_dim": dimension, "slot_rows": count}},
-                    _path, weight_file="readout_head.pt", initialize=initialized_head))
+        if mode == "slot_lm":
+            head = DecisionHeadSource({"class": import_path(LabelReadout),
+                                       "fields": {"label_ids": [list(row) for row in ids]}}, _PATHS.get)
+        else:
+            head = DecisionHeadSource({"class": import_path(SlotReadout), "fields": {
+                "label_ids": [row[0] for row in ids], "head_dim": dimension, "slot_rows": count}},
+                _PATHS.get, weight_file="readout_head.pt", initialize=initialized_head,
+                bind_shapes=_slot_rows)
         return CompositeSource(NativeComponent(config), head, PretrainedDecision.from_components, "",
                                {"layout": layout, "calibration": calibration, "strict_specials": False})

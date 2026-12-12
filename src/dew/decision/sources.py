@@ -40,41 +40,44 @@ from .release import released_decision
 from .task import Decide
 
 
-def head_axes(head: nn.Module, backbone: Pretrained) -> dict[tuple[str, ...], tuple[str | None, ...]]:
-    """The axes a readout draws each of its parameters in over `backbone` (`DecisionModel.initialize_head`
-    traced for shapes alone, `drawn_axes`): the table a loaded readout is placed by. The backbone's leaves
-    enter as their shapes, a streamed load's unread ones (`SourceLeaf`) among them."""
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), backbone.variables)
-    return drawn_axes(lambda key, variables: DecisionModel(backbone.model, from_record(Head, head))
-                      .initialize_head(key, variables, jnp.zeros((1, 1), jnp.int32)), shapes)
+def _draw(head: nn.Module, backbone: Pretrained, key: jax.Array, variables: Variables) -> Variables:
+    return DecisionModel(backbone.model, from_record(Head, head)).initialize_head(
+        key, variables, jnp.zeros((1, 1), jnp.int32))
 
 
 def initialized_head(head: nn.Module, backbone: Pretrained) -> Variables:
-    """A release's readout drawn over its backbone (`DecisionModel.initialize_head`), the variables a reader
-    whose stored tensors fill part of them starts from (`HeadComponent.initialize`)."""
-    return DecisionModel(backbone.model, from_record(Head, head)).initialize_head(
-        jax.random.key(0), backbone.variables, jnp.zeros((1, 1), jnp.int32))
+    """Initial variables for a release with an optional readout tensor file."""
+    return _draw(head, backbone, jax.random.key(0), backbone.variables)
 
 
 @dataclasses.dataclass(frozen=True)
 class DecisionHeadSource(HeadComponent):
-    """The head constructor reads the native backbone's output width and compute dtype."""
+    """A released head reads its backbone's states. A standalone joint head states their width.
+    Each external tensor schema binds only the fields its own weight header determines."""
+
+    bind_shapes: Callable[[dict[str, object], int, Mapping[str, tuple[int, ...]] | None], None] | None = None
 
     def axes(self, head: nn.Module, backbone: Pretrained) -> dict[tuple[str, ...], tuple[str | None, ...]]:
-        return head_axes(head, backbone)
+        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), backbone.variables)
+        return drawn_axes(partial(_draw, head, backbone), shapes)
 
     def build(self, backbone: Pretrained | None, dtype: str, *,
               shapes: Mapping[str, tuple[int, ...]] | None) -> Head:
         held = _records.record(self.record, "head")
-        fields = _records.record(held["fields"], "head.fields")
+        fields = dict(_records.record(held["fields"], "head.fields"))
+        stored_width = fields.pop("hidden_size", None)
         if backbone is None:
-            width = _records.integer(fields["hidden_size"], "hidden_size")
-            compute = dtype
+            width, compute = _records.integer(stored_width, "standalone head hidden_size"), dtype
         else:
             width, compute = DecisionModel.head_size(backbone.model)
-        configured = {name: value for name, value in fields.items() if name != "hidden_size"}
-        return Head.from_record(_records.json_value({**held, "fields": {
-            **configured, "dtype": None if compute is None else dtype_name(compute)}}, "head"), width)
+        if self.bind_shapes is not None:
+            self.bind_shapes(fields, width, shapes)
+        fields["dtype"] = None if compute is None else dtype_name(compute)
+        return Head.from_record({**held, "fields": fields}, width)
+
+
+def _backbone_fields(backbone: Pretrained) -> dict:
+    return {field.name: getattr(backbone, field.name) for field in dataclasses.fields(Pretrained)}
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -123,8 +126,7 @@ class PretrainedDecision(Pretrained):
         """The native backbone alone, as it was read and as it is adapted (`adapt`), without the
         readout: its own `export` and `save`, which its release places beside the readout
         (`dew.decision.formats.decision_plan`)."""
-        held = {field.name: getattr(self, field.name) for field in dataclasses.fields(Pretrained)}
-        return Pretrained(**held)
+        return Pretrained(**_backbone_fields(self))
 
     def export(self, variables: Mapping[str, object] | None = None) -> Mapping[str, np.ndarray]:
         """Every tensor the release `save` writes, the readout's beside the backbone's, by its name in the
@@ -169,8 +171,8 @@ class PretrainedDecision(Pretrained):
                                            for key in path):
             raise ValueError("the backbone carries LoRA factors its model binds to no adapter")
         # The task's numerics and kernel pins, which a decoder bundle built of its model states none of.
-        held = {**{field.name: getattr(decoder, field.name) for field in dataclasses.fields(Pretrained)},
-                "numerics": task.precision, "kernels": task.kernels}
+        held = _backbone_fields(decoder)
+        held.update(numerics=task.precision, kernels=task.kernels)
         # The layout as the task was given it (`Decide.declared`): a sharing a task derives to serve over its
         # backbone (`shared_for`), a cap at its window, is no statement of the release's, which each reader
         # derives again over its own window (a run trained from it, a server of it).
@@ -193,7 +195,7 @@ class PretrainedDecision(Pretrained):
                                 pad=_token(hf.pad_token_id, "pad"))
         else:
             specials = Specials.of(tokenizer)
-        inherited = {field.name: getattr(backbone, field.name) for field in dataclasses.fields(Pretrained)}
+        inherited = _backbone_fields(backbone)
         inherited["source"] = directory
         return cls(**inherited, head=head, head_variables=head_variables, layout=layout, specials=specials,
                    calibration=calibration, decision_tokenizer=tokenizer, assumed=assumed,
