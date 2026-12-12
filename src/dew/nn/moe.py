@@ -85,7 +85,7 @@ from .precision import (
     softplus,
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
-from .sharding import automatic_axes, declared
+from .sharding import automatic_axes, declared, on_shards
 
 # 'softmax' normalizes a token's affinities over the experts (Mixtral,
 # Qwen3.5); 'sigmoid' scores each expert on its own (DeepSeek V3, GLM, Kimi,
@@ -533,17 +533,17 @@ class Router(nn.Module):
         if weighs_one(self.top_k, self.normalize_weights, self.weight_sum_min,
                       single_softmax=self.num_experts == 1 and self.score_function == 'softmax'):
             fixed_router(self.path, self.kernel)
-        case = RouterCase(whole=not automatic_axes(), plain=self._plain(tokens, media, routes, blocks),
+        rows = projections.rows_split(logits)
+        case = RouterCase(whole=rows is not None or not automatic_axes(),
+                          plain=self._plain(tokens, media, routes, blocks),
                           experts=self.num_experts, top_k=self.top_k, dtype=jnp.dtype(logits.dtype))
         if select(ROUTER, case).kernel == 'fused':
-            # The softmax router's choice and weights in one launch (`kernels.router`), one token row's
-            # counts beside them where asked.
-            counting = counting and math.prod(logits.shape[:-1]) == 1
-            weights, indices, scores, *counts = routed(logits, top_k=self.top_k,
-                                                       normalized=self.normalize_weights, counted=counting)
-            # What it chose by, stated as the unfused router states it (`selection`, a plain router's scores
-            # themselves): a capture of its choice reads that call (tests/selection_margins.py, train 1536's
-            # review), and a program computes nothing of it.
+            # Counts are group sizes for a single token globally, never for each shard's first token.
+            local = functools.partial(routed, top_k=self.top_k, normalized=self.normalize_weights,
+                                      counted=counting and math.prod(logits.shape[:-1]) == 1)
+            weights, indices, scores, *counts = (local(logits) if rows is None else
+                                                 on_shards(local, rows, (logits,)))
+            # Selection captures and the auxiliary loss both read the assembled scores.
             self.selection(scores)
             self._sown(logits, scores, indices)
             return weights * self.routed_scaling_factor, indices, (counts[0] if counts else None)

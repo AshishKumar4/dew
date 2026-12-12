@@ -1129,17 +1129,16 @@ class Violation(AssertionError):
 
 
 def _trace_list(trace) -> list:
-    """Materialize a linked trace `(parent, entry)` (or None) into a chronological list."""
-    if trace is None:
-        return []
-    if isinstance(trace, list):
-        return trace
+    """Expand local runs only when checking races or reporting a violation."""
     out = []
     while trace is not None:
         trace, entry = trace
-        out.append(entry)
-    out.reverse()
-    return out
+        if len(entry) == 2:
+            out.append(entry)
+        else:
+            thread, start, stop = entry
+            out.extend((thread, (thread, index)) for index in reversed(range(start, stop)))
+    return out[::-1]
 
 
 class _Barrier(NamedTuple):
@@ -1238,10 +1237,8 @@ class _Program:
 
 
 def _advance(trace, thread: int, start: int, stop: int):
-    """Keep local events in the race trace. They never block or change synchronization state."""
-    for position in range(start, stop):
-        trace = trace, (thread, (thread, position))
-    return trace
+    """Local instructions never block. Keep their precise range beside the synchronization event."""
+    return trace if start == stop else (trace, (thread, start, stop))
 
 
 class _Protocol:
@@ -1274,7 +1271,9 @@ class _Protocol:
         else:
             update = _Barrier(phase + 1, self.initial.slots[at].pending, 0, 0)
         slots = (*before.slots[:at], update, *before.slots[at + 1:])
-        after = self.vectors.setdefault(slots, _Barriers(slots))
+        after = self.vectors.get(slots)
+        if after is None:
+            after = self.vectors[slots] = _Barriers(slots)
         edge = after, at if update.phases != phase else None
         before.after[arrival] = edge
         return edge
@@ -1358,9 +1357,10 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
             else:
                 after, changed = before.after.get(arrival) or protocol.arrive(before, arrival, (trace, event))
             made = positions, after, flight
-            if made in seen:
-                continue
+            prior = len(seen)
             seen.add(made)
+            if len(seen) == prior:
+                continue
             checked = trace, event
             if changed is not None:
                 # An arrival can invalidate any thread's next wait only when a phase completes.
