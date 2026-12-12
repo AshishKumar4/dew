@@ -4,7 +4,7 @@ largest logit off, each exponential over their sum), its `top_k` on the
 scores, ties going to the lower expert as `lax.top_k` takes them, and the chosen experts' weights: their
 logits' own softmax (`moe.renormalized_softmax`), or their scores as they are where the router does not
 renormalize. XLA's router spent 13 launches a layer on these at an MoE decode step (row 14176: the softmax's
-compensated sum and its division, the gather, the top-k's sort and slice), 27.4% of an MoE B1 decode step's
+sum and its division, the gather, the top-k's sort and slice), 27.4% of an MoE B1 decode step's
 glue.
 
 A program a token row, one warpgroup, the experts spread over its threads (`scan.blocked`), a row of experts

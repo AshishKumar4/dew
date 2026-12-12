@@ -124,16 +124,16 @@ def linear_attention(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.
     (`SanaMultiscaleLinearAttention.apply_linear_attention`): each query's product with the keys'
     value-weighted sum, over its product with the keys' sum. Its sums over the positions are each taken
     in groups of at most `_GROUP_POSITIONS` (`_FEWEST_GROUPS` of them, or `ceil(N / 256)` where there are
-    more), zero-padded to a whole count: the values' and keys' products summed per group and joined by a
-    compensated sum, and, backward, the cotangents' and queries' per group and joined as `broadcast_summed`'s
-    transpose joins a spread (`precision.spread`'s blocked sums on a CPU). One float32 sum over the
-    positions left the queries', keys' and values' gradients 1.5-2x Diffusers' error from float64 at 96 to
-    16384 positions, as did 4 groups at 4096 and either sum alone grouped (check 1, row 13524). Each sum
-    stages its groups' `[heads, width + 1, width]` products: past 4096 positions about an eighth of the
-    queries' size at a 32-wide head, below it sixteen products. Where a CPU sums float32 products in
-    float64 and rounds once (`precision.sums_in_float64`, in its lowering alone), each sum is that one sum:
-    a group's partial rounded first would only coarsen it, or overflow where positions cancel past
-    float32's range."""
+    more), zero-padded to a whole count: the values' and keys' products summed per group and the groups
+    joined in float32 (`precision.fp32_sum`), and, backward, the cotangents' and queries' per group and
+    joined as `broadcast_summed`'s transpose joins a spread (`precision.spread`'s blocked sums on a CPU).
+    One float32 sum over the positions left the queries', keys' and values' gradients 1.5-2x Diffusers'
+    error from float64 at 96 to 16384 positions, as did 4 groups at 4096 and either sum alone grouped
+    (check 1, row 13524). Each sum stages its groups' `[heads, width + 1, width]` products: past 4096
+    positions about an eighth of the queries' size at a 32-wide head, below it sixteen products. Where a
+    CPU sums float32 products in float64 and rounds once (`precision.sums_in_float64`, in its lowering
+    alone), each sum is that one sum: a group's partial rounded first would only coarsen it, or overflow
+    where positions cancel past float32's range."""
     value = jnp.concatenate([value, jnp.ones_like(value[..., :1])], axis=-1)
 
     def whole(query, key, value):
@@ -153,8 +153,8 @@ def linear_attention(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.
 
 
 def _grouped(query: jax.Array, key: jax.Array, value: jax.Array) -> jax.Array:
-    """`linear_attention`'s sums over the positions in groups met by a compensated sum, `value` past its
-    column of ones."""
+    """`linear_attention`'s sums over the positions in groups joined in float32, `value` past its column of
+    ones."""
     batch, positions, heads, width = key.shape
     groups = max(_FEWEST_GROUPS, -(-positions // _GROUP_POSITIONS))
     padding = ((0, 0), (0, -positions % groups), (0, 0), (0, 0))
