@@ -235,20 +235,11 @@ class Cache:
         input publishes the generation of `source`, the source they are. The
         inputs `missing` that a read skips (a store's absent records) are written
         as a fill starts, so it can complete without reading them."""
-        computed = _Mapped(parent if transform is None else parent.map_with_index(_Passthrough(transform)))
-        if transform is not None and _volatile(transform):
-            return computed
-        try:
-            self._root(key)
-            published = self.generation(key)
-        except (OSError, sqlite3.Error) as error:
-            if not self.read_on(error, "looks up nothing"):
-                raise
-            return computed
-        if published is not None:
-            # An optional cache's replay computes a record its generation cannot give (`Cache.read_on`).
-            replay = (_Published(published, transform, self, parent).at if self.optional
-                      else _Published(published, transform))
+        replay = (_Computed() if transform is not None and _volatile(transform)
+                  else self._lookup(key, transform, parent))
+        if isinstance(replay, _Computed):
+            return _Mapped(parent if transform is None else parent.map_with_index(_Passthrough(transform)))
+        if replay is not None:
             return _Mapped(grain.MapDataset.range(len(parent)).map(replay))
         return _CachedMap(parent, self, key, transform, source, tuple(missing))
 
@@ -270,31 +261,31 @@ class Cache:
         so a position saved with the cache resumes without it and the reverse (row 4217). A read that
         `writes` nothing (shards no fill of the store names) reads a published generation where there is
         one and computes its records where there is none, filling nothing."""
-        computed = (reader if transform is None
-                    else _PassthroughReader(reader, _Passthrough(transform), pool))
-        if transform is not None and _volatile(transform):
-            return computed
+        volatile = transform is not None and _volatile(transform)
+        replay = _Computed() if volatile else self._lookup(key, transform)
+        if replay is None and not writes:
+            replay = _Computed()
+        if isinstance(replay, _Computed) and (volatile or not transparent):
+            return reader if transform is None else _PassthroughReader(reader, _Passthrough(transform), pool)
+        # Only a writer needs the number of shards before it can seal the generation.
+        if replay is None and source is not None and shard_count is None:
+            shard_count = len(source.manifest().shards)
+        return _CachedReader(reader, self, key, transform, replay, source, transparent, shard_count,
+                             pool=pool)
+
+    def _lookup(self, key: DependencyManifest, transform: Transform | None,
+                inputs: grain.MapDataset | None = None) -> _Published | _Computed | None:
+        """Replay a generation, fill a missing one, or compute if optional storage is unavailable."""
         try:
-            self._root(key)
             published = self.generation(key)
         except (OSError, sqlite3.Error) as error:
             if not self.read_on(error, "looks up nothing"):
                 raise
-            if not transparent:
-                return computed
-            # A transparent read computes its records in the form it saves with the cache read.
-            return _CachedReader(reader, self, key, transform, _Computed(), source, transparent=True)
-        if published is None and not writes:
-            return computed if not transparent else _CachedReader(reader, self, key, transform, _Computed(),
-                                                                  source, transparent=True)
-        # The shards the fill is keyed by, counted once for every shard's writer (`_Writer._published`): the
-        # reader's own where it states them (a positioned stream's, `stream_manifest`), else the store's.
-        shards = None if source is None else (shard_count if shard_count is not None
-                                              else len(source.manifest().shards))
-        return _CachedReader(reader, self, key, transform,
-                             None if published is None
-                             else _Published(published, transform, self if self.optional else None), source,
-                             transparent, shards, pool=pool)
+            return _Computed()
+        if published is None:
+            return None
+        return (_Published(published, transform, self, inputs) if self.optional
+                else _Published(published, transform))
 
     def generation(self, key: DependencyManifest) -> Generation | None:
         root = self._root(key)
@@ -325,8 +316,21 @@ class Cache:
         return published
 
 
+class _Reading:
+    """A cache read with no outstanding writes to finish or abandon."""
+
+    def close(self) -> None:
+        pass
+
+    def finish(self) -> None:
+        pass
+
+    def metrics(self) -> CacheStats:
+        return _READING
+
+
 @dataclass(frozen=True)
-class _Published:
+class _Published(_Reading):
     """The completions a generation published under a fill's key holds, read
     in place of running the fill's steps: a fill another run completed."""
 
@@ -338,11 +342,7 @@ class _Published:
     inputs: grain.MapDataset | None = None
     """The inputs by index a replay by index computes a record from where it reads on."""
 
-    def __call__(self, row_id: RowId) -> CachedValue:
-        """The record at `row_id`, as a replay by index reads it."""
-        return _projected(self.generation.outputs(row_id), self.transform)
-
-    def at(self, index: int) -> CachedValue:
+    def __call__(self, index: int) -> CachedValue:
         """The record at `index` of its inputs, as a replay by index reads it: computed from that
         input where an optional cache's generation cannot give it (`Cache.read_on`)."""
         try:
@@ -362,18 +362,9 @@ class _Published:
                 raise
             return _transformed(ordinal, value, transform)
 
-    def finish(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-    def metrics(self) -> CacheStats:
-        return _READING
-
 
 @dataclass(frozen=True)
-class _Parted:
+class _Parted(_Reading):
     """A shard's records read from a generation a read of its parts filled (`_CachedIter._parted`): each
     record its part's (`ids`, which hold `parts`' ranges of the shard's records), at its place there."""
 
@@ -386,30 +377,12 @@ class _Parted:
         part, place = self.parts.locate(ordinal)
         return self.published.process((self.ids[part], place), place, value, transform)
 
-    def finish(self) -> None:
-        pass
 
-    def close(self) -> None:
-        pass
-
-    def metrics(self) -> CacheStats:
-        return _READING
-
-
-class _Computed:
+class _Computed(_Reading):
     """Rows computed and kept nowhere: the inputs of a key published under other IDs."""
 
     def process(self, row_id: RowId, ordinal: int, value: Record, transform: Transform | None) -> Outputs:
         return _transformed(ordinal, value, transform)
-
-    def finish(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-    def metrics(self) -> CacheStats:
-        return _READING
 
 
 _READING: CacheStats = {"admitting": False, "spool_bytes": 0, "uploaded_bytes": 0, "upload_seconds": 0.0,
@@ -809,7 +782,7 @@ class _Writer:
         self._release()
         self._completed()
 
-class _Mapped(grain.MapDataset[CachedValue]):
+class _Mapped(_Reading, grain.MapDataset[CachedValue]):
     """An indexed cache read, with no fill for a volatile prefix."""
 
     def __init__(self, parent: grain.MapDataset):
@@ -833,15 +806,6 @@ class _Mapped(grain.MapDataset[CachedValue]):
 
     def start(self) -> None:
         pass
-
-    def close(self) -> None:
-        pass
-
-    def finish(self) -> None:
-        pass
-
-    def metrics(self) -> CacheStats:
-        return _READING
 
 
 class _CachedMap(_Mapped):

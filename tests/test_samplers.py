@@ -63,22 +63,10 @@ from dew.diffusion import (
     expand,
 )
 from dew.diffusion.discrete import DiscreteProcess, LogLinear
+from dew.diffusion.schedules.source import SourceSchedule
 from dew.nn.programs import on_host
 from dew.registry import solvers
-from dew.sampling import (
-    DEIS,
-    KDPM2,
-    LMS,
-    PNDM,
-    RK4,
-    TCD,
-    Consistency,
-    DPMSolverMultistep,
-    DPMSolverSinglestep,
-    MultiStepDPM,
-    UniPC,
-    sample,
-)
+from dew.sampling import DEIS, RK4, DPMSolverMultistep, DPMSolverSinglestep, MultiStepDPM, UniPC, sample
 
 
 def handed_exactly(oracle, x, *handed):
@@ -596,63 +584,11 @@ def test_rk4_and_the_multistep_integrator_are_flaxdiffs(name, solver, barriered)
         assert_on_par_with_flaxdiff(f"{name} walk", flaxdiff_walked(solver))
 
 
-############################################################################################################
-# The Diffusers 0.34.0 schedulers, from the fixtures tools/diffusers_reference.py records
-############################################################################################################
-
 DIFFUSERS_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "diffusers"
 REFERENCE = json.loads((DIFFUSERS_FIXTURES / "schedulers.json").read_text())
 SCHEDULER_SEEDS = DIFFUSERS_FIXTURES / "scheduler_seeds"
 BETAS = np.load(DIFFUSERS_FIXTURES.parent / "schedules" / "betas.npz")["improved_diffusion_linear_1000"]
 """improved-diffusion's linear table, the VP and VE cases' (tools/diffusers_reference.py's BETAS)."""
-"""Each scheduler family's seeded walks over check 1's seeds (tools/diffusers_reference.py seeds)."""
-
-# Each fixture case's Dew solver. The scheduler, its config and the model
-# convention a case was recorded under are in schedulers.json.
-DIFFUSERS_CASES = {
-    "dpm_multistep.pp_2m": DPMSolverMultistep(2, "dpmsolver++", "midpoint", lower_order_final=False),
-    "dpm_multistep.pp_2m_short_no_taper": DPMSolverMultistep(lower_order_final=False),
-    "dpm_multistep.pp_2h": DPMSolverMultistep(2, "dpmsolver++", "heun"),
-    "dpm_multistep.pp_3": DPMSolverMultistep(3, "dpmsolver++"),
-    "dpm_multistep.dpm_2m": DPMSolverMultistep(2, "dpmsolver", "midpoint"),
-    "dpm_multistep.dpm_2h": DPMSolverMultistep(2, "dpmsolver", "heun"),
-    "dpm_multistep.dpm_3": DPMSolverMultistep(3, "dpmsolver"),
-    "dpm_multistep.sde_pp_2m": DPMSolverMultistep(2, "sde-dpmsolver++", "midpoint"),
-    "dpm_multistep.sde_pp_2h": DPMSolverMultistep(2, "sde-dpmsolver++", "heun"),
-    "dpm_multistep.sde_pp_3": DPMSolverMultistep(3, "sde-dpmsolver++"),
-    "dpm_multistep.sde_2m": DPMSolverMultistep(2, "sde-dpmsolver", "midpoint"),
-    "dpm_multistep.sde_2h": DPMSolverMultistep(2, "sde-dpmsolver", "heun"),
-    "dpm_multistep.pp_3_short": DPMSolverMultistep(3, "dpmsolver++"),
-    "dpm_multistep.pp_2_euler_final": DPMSolverMultistep(2, "dpmsolver++", euler_at_final=True),
-    "dpm_singlestep.pp_2": DPMSolverSinglestep(2, "dpmsolver++"),
-    "dpm_singlestep.pp_2_uneven": DPMSolverSinglestep(2),
-    "dpm_singlestep.pp_3_uneven": DPMSolverSinglestep(3, solver_type="heun"),
-    "dpm_singlestep.pp_3h_final": DPMSolverSinglestep(3, "dpmsolver++", "heun", lower_order_final=True),
-    "dpm_singlestep.pp_3m": DPMSolverSinglestep(3, "dpmsolver++", "midpoint"),
-    "dpm_singlestep.dpm_3h_final": DPMSolverSinglestep(3, "dpmsolver", "heun", lower_order_final=True),
-    "dpm_singlestep.sde_pp_2": DPMSolverSinglestep(2, "sde-dpmsolver++"),
-    "dpm_singlestep.sde_pp_3h_final": DPMSolverSinglestep(3, "sde-dpmsolver++", "heun",
-                                                          lower_order_final=True),
-    "deis.2": DEIS(2),
-    "deis.3": DEIS(3),
-    "deis.3_short": DEIS(3),
-    "unipc.bh2_2": UniPC(2, "bh2"),
-    "unipc.bh1_3": UniPC(3, "bh1"),
-    "unipc.eps_bh2_2": UniPC(2, "bh2", predict_x0=False),
-    "unipc.bh2_3_short_nocorr": UniPC(3, "bh2", disable_corrector=(2, 5)),
-    "pndm.plms": PNDM(skip_prk_steps=True),
-    "pndm.prk": PNDM(),
-    "lcm.4": Consistency(),
-    "tcd.eta_0": TCD(0.0),
-    "tcd.eta_03": TCD(0.3),
-    "tcd.eta_1": TCD(1.0),
-    "kdpm2.plain": KDPM2(),
-    "kdpm2.ancestral": KDPM2(ancestral=True),
-    "lms.4": LMS(4),
-    "lms.2": LMS(2),
-    "edm_dpm.pp_2m": DPMSolverMultistep(2, "dpmsolver++", "midpoint"),
-    "edm_dpm.sde_pp_2m": DPMSolverMultistep(2, "sde-dpmsolver++", "midpoint"),
-}
 
 
 class VEOracle(nn.Module):
@@ -698,9 +634,11 @@ def diffusers_walked(name: str, grid):
     the grid and that state as values (`sample`'s `initial`)."""
     from dew.nn.inputs import request_key
 
-    solver = DIFFUSERS_CASES[name]
-    process, model = reference_process(name)
     case = REFERENCE["cases"][name]
+    solver = SourceSchedule.from_config({"_class_name": case["scheduler"], **case["config"]}).solver
+    if case["step_kwargs"]:
+        solver = dataclasses.replace(solver, **case["step_kwargs"])
+    process, model = reference_process(name)
     grid = np.asarray(grid, np.float32)
 
     @jax.jit
@@ -730,7 +668,7 @@ Karras levels read the table's ends alone, which no public input moves level by 
 draws its reference's error is heavy-tailed past check 1's 512 seeds."""
 
 
-@pytest.mark.parametrize("name", sorted(set(DIFFUSERS_CASES) - set(OPEN_CASES)))
+@pytest.mark.parametrize("name", sorted(REFERENCE["cases"].keys() - OPEN_CASES.keys()))
 def test_solver_matches_diffusers_latents_and_gradient(name):
     """Every latent of the walk and the vector-Jacobian product of the final
     latent through the whole trajectory, on par with Diffusers 0.34.0's own
@@ -748,6 +686,21 @@ def test_solver_matches_diffusers_latents_and_gradient(name):
         stored, name, seeds, inputs_of=functools.partial(scheduler_draw, scale=stored[f"{name}.scale"]))
     assert_as_exact(dew_programs(lambda index, inputs: walked(inputs)), recorded, draw, name, seeds=seeds,
                     truth_fn=truth)
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_a_unipc_walk_started_inside_its_grid_tapers_at_the_same_endpoint(wide):
+    # The clean prediction is zero, so x follows sigma exactly. Two adjacent double-precision
+    # grid points can share their float32 rounding without being the same solver interval.
+    with jax.enable_x64(new_val=wide):
+        process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+        solver = UniPC(order=3)
+        grid = jnp.array([0.875, 0.5 + (2 ** -28 if wide else 0.125), 0.5, 0.25, 0.125])
+        x, key = jnp.array([[1.0, -2.0]]), jax.random.key(0)
+        _, trajectory = sample(process.denoiser(ZeroEndpoint(), {}, {}), x, solver=solver, key=key,
+                               times=grid[2:], initial=solver.init(x, grid, process, key=key),
+                               final_denoise=False, record=lambda latent, state, clean: latent)
+        np.testing.assert_array_equal(trajectory, [[[0.5, -1.0]], [[0.25, -0.5]]])
 
 
 @pytest.mark.parametrize("solver", [DPMSolverMultistep(order=1), DPMSolverSinglestep(order=1), DEIS(order=1)],

@@ -84,29 +84,18 @@ def test_a_generation_of_one_holdout_part_reads_as_that_part():
 
     source = Memory([{"id": index} for index in range(12)])
     train, held = Pipeline(source).holdout(records=5)
-    part = publish(tagged(train), _cache(), read="indexed")
-    assert tagged_ids(tagged(train).cache(part)) == tagged_ids(tagged(train))
-    assert tagged_ids(tagged(train)) == [(index, index * 10) for index in range(5, 12)]
+    held_train = tagged(train)
+    part = publish(held_train, _cache(), read="indexed")
+    cached = held_train.cache(part)
+    expected = tagged_ids(held_train)
+    assert tagged_ids(cached) == expected == [(index, index * 10) for index in range(5, 12)]
     with pytest.raises(ValueError):
         iterate(tagged(held).cache(part), read="indexed")
     store = publish(tagged(Pipeline(source)), _cache(), read="indexed")
     served = [tagged_ids(tagged(branch).cache(store)) for branch in (train, held)]
     assert served == [tagged_ids(tagged(train)), tagged_ids(tagged(held))]
-
-
-def test_a_generation_of_a_held_out_part_reads_under_the_holdouts_taken_from_that_part():
-    """A generation published from a training part stands in for it under a second holdout taken
-    from that part: the second holdout picks from the generation's rows as from the part's."""
-    from dew.data.compile import publish
-    from dew.data.pipeline import Pipeline
-
-    source = Memory([{"id": index} for index in range(12)])
-    part, _ = Pipeline(source).holdout(records=2)
-    generation = publish(tagged(part), _cache(), read="indexed")
-    for cached, uncached in zip(tagged(part).cache(generation).holdout(records=1),
-                                tagged(part).holdout(records=1), strict=True):
-        assert tagged_ids(cached) == tagged_ids(uncached)
-
+    for nested, uncached in zip(cached.holdout(records=1), held_train.holdout(records=1), strict=True):
+        assert tagged_ids(nested) == tagged_ids(uncached)
 
 @dataclass(frozen=True)
 class Offset:
@@ -138,74 +127,41 @@ def _ids(batches):
             for batch in batches]
 
 
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_published_generation_after_a_shuffle_reads_as_the_steps_it_stands_for(tmp_path, read):
-    """A generation published from a step that keeps one row for each input stands in for that
-    step after a shuffle, read as the shuffled step's rows; one published from a step that drops
-    rows holds no row for each input, so a shuffle before it is refused, naming the cache that
-    reads it by input."""
-    from dew.data.compile import publish
-    from dew.data.dataset import Loading
-    from dew.data.pipeline import Pipeline
-
-    loading = Loading(workers=0, threads=1, read_buffer=1)
-    source = Memory([{"id": index} for index in range(12)])
-
-    generation = publish(Pipeline(source).map(Offset(10)), Cache(str(tmp_path / "one")), read="indexed",
-                         loading=loading)
-    expected = first_batches(Pipeline(source).shuffle(3).map(Offset(10)), read, loading)
-    cached = Pipeline(source).shuffle(3).map(Offset(10)).cache(generation)
-    assert first_batches(cached, read, loading) == expected
-    kept = Pipeline(source).map(Offset(10)).filter_map(Keeps(5), identity="keeps@1")
-    dropped = publish(kept, Cache(str(tmp_path / "kept")), read="indexed", loading=loading)
-    with pytest.raises(ValueError):
-        first_batches(Pipeline(source).shuffle(3).map(Offset(10)).filter_map(Keeps(5), identity="keeps@1")
-                .cache(dropped), read, loading)
-
-
 @dataclass(frozen=True)
-class KeepsBy:
-    """A configured step that binds to `step`, which drops records."""
+class Bind:
+    """A configured step, with its cardinality determined by the transform it binds."""
 
-    step: Keeps
-    identity = "keeps-by@1"
+    step: Offset | Keeps
+    identity = "bind@1"
 
     def __call__(self, metadata):
         return self.step
 
 
-@dataclass(frozen=True)
-class OffsetBy:
-    """A configured step that binds to `step`, keeping every record."""
-
-    step: Offset
-    identity = "offset-by@1"
-
-    def __call__(self, metadata):
-        return self.step
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_generation_of_a_configured_step_after_a_shuffle_reads_as_the_steps_it_stands_for(tmp_path, read):
-    """A generation published from a configured step that states it keeps every record stands in for
-    it after a shuffle, read as the uncached chain's rows; one that binds to a step dropping records
-    against its statement is refused."""
+def test_a_published_generation_after_a_shuffle_reads_as_the_steps_it_stands_for(tmp_path):
     from dew.data.compile import publish
     from dew.data.dataset import Loading
     from dew.data.pipeline import Configured, Pipeline
 
     loading = Loading(workers=0, threads=1, read_buffer=1)
-    source = Memory([{"id": index} for index in range(12)])
+    base = Pipeline(Memory([{"id": index} for index in range(12)]))
+    shuffled = base.shuffle(3)
+    plain = Offset(10)
+    bound = Configured(Bind(plain), needs=(), one_to_one=True)
+    def dropping(chain):
+        return chain.map(plain).filter_map(Keeps(5), identity="keeps@1")
 
-    def stepped(chain):
-        return chain.map(Configured(OffsetBy(Offset(10)), needs=(), one_to_one=True))
-
-    generation = publish(stepped(Pipeline(source)), Cache(str(tmp_path / "one")), read=read, loading=loading)
-    expected = first_batches(stepped(Pipeline(source).shuffle(3)), read, loading)
-    assert first_batches(stepped(Pipeline(source).shuffle(3)).cache(generation), read, loading) == expected
-    with pytest.raises(ValueError):
-        first_batches(Pipeline(source).map(Configured(KeepsBy(Keeps(5)), needs=(), one_to_one=True)), read,
-                      loading)
+    direct = publish(base.map(plain), Cache(str(tmp_path / "one")), read="indexed", loading=loading)
+    dropped = publish(dropping(base), Cache(str(tmp_path / "kept")), read="indexed", loading=loading)
+    for read in ("memory", "indexed"):
+        prepared = publish(base.map(bound), Cache(str(tmp_path / read)), read=read, loading=loading)
+        for step, generation in ((plain, direct), (bound, prepared)):
+            rows = shuffled.map(step)
+            assert first_batches(rows.cache(generation), read, loading) == first_batches(rows, read, loading)
+        with pytest.raises(ValueError):
+            first_batches(dropping(shuffled).cache(dropped), read, loading)
+        with pytest.raises(ValueError):
+            first_batches(base.map(Configured(Bind(Keeps(5)), needs=(), one_to_one=True)), read, loading)
 
 
 def test_a_stream_into_a_root_with_room_for_one_shard_seals_it_and_writes_no_more(tmp_path, caplog):

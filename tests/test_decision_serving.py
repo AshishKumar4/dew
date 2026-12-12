@@ -91,10 +91,16 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
 
     asked = Example("the card was charged twice", {"q": Choice("Which team?", ["cards", "loans", "fraud"])},
                     {"q": "cards"})
+    laid = wide.layout.rows(wide.tokenizer, wide.specials, asked.state, asked.questions)
+    options = max(len(question.options) for row in laid for question in row.questions)
     objective = DecisionObjective(wide)
+    assert objective.options is None
     start = objective.init(jax.random.key(0))
-    state = Trainer(objective, optax.adam(1e-5), key=0).fit(
-        decision_rows([asked] * 8, 8, objective=objective.data()), steps=1, log_every=100)
+    with Checkpoints(str(tmp_path / "today"), keep=1) as checkpoints:
+        state = Trainer(objective, optax.adam(1e-5), key=0, checkpoints=checkpoints).fit(
+            decision_rows([asked] * 8, 8, objective=objective.data()), steps=1, checkpoint_every=1,
+            log_every=100)
+        checkpoints.wait()
     before, after = (jax.tree.leaves(tree["params"]) for tree in (start, state.variables))
     lost = 0
     for first, stepped in zip(before, after, strict=True):
@@ -105,25 +111,6 @@ def test_a_bfloat16_release_serves_in_its_stored_dtype_and_trains_a_step_on_floa
         lost += int(np.sum((stepped != first) & (stepped.astype(jnp.bfloat16) == first.astype(jnp.bfloat16))))
     assert lost > 0
 
-
-@attending("xla")
-def test_a_saved_run_records_its_widths_and_a_server_of_it_compiles_its_passes_up_front(decide, tmp_path):
-    """A fit records the most options a question its data holds, as its layout steps bound them
-    (`Loader.widths`, `DecisionObjective.bind_widths`), with its checkpoint, over data that states none
-    ahead; the task loaded from the run pads each pass's questions to them (`Budget`), so a scoring server
-    over it compiles its passes' programs up front (ledger 2074). A record written before runs recorded
-    them, or by one that recorded a count of questions beside them, loads with none, and its server
-    compiles none ahead."""
-    asked = Example("the card was charged twice", {"q": Choice("Which team?", ["cards", "loans", "fraud"])},
-                    {"q": "cards"})
-    laid = decide.layout.rows(decide.tokenizer, decide.specials, asked.state, asked.questions)
-    options = max(len(question.options) for row in laid for question in row.questions)
-    objective = DecisionObjective(decide)
-    assert objective.options is None
-    checkpoints = Checkpoints(str(tmp_path / "today"), keep=1)
-    state = Trainer(objective, optax.sgd(0.0), key=0, checkpoints=checkpoints).fit(
-        decision_rows([asked] * 8, 8, objective=objective.data()), steps=1, checkpoint_every=1, log_every=100)
-    checkpoints.wait()
     record = objective.inference_record()
     assert isinstance(record, dict) and record["options"] == options and "questions" not in record
     earlier = {**{name: value for name, value in record.items() if name != "options"}, "questions": 1}
