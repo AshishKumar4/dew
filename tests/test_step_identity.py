@@ -922,14 +922,8 @@ def library_scaled_by(factor: int):
 @pytest.mark.parametrize(("made", "same", "other"), [
     (shifted_by, 0, 1), (library_scaled_by, 3, 4)], ids=["own", "library"])
 def test_a_step_made_inside_a_function_resumes_exactly_only_with_its_closure(made, same, other, monkeypatch):
-    """A step made inside a function is stated by its code and what it reads, its closure among it
-    (`dew._stated.stated`), whosever module made it: one of the user's own, which reads a jitted function
-    of the user's and closes over a typed PRNG key, and one a library's module made (`library_scaled_by`).
-    Its run resumes exactly where its closure holds the same value, and is refused where it holds another.
-    Such a step was inexact (its name's `<locals>`); then a jitted function of the user's had no
-    statement, a typed key crashed the statement that fetched its bits (row 7814; train 1019's review, F1
-    and F3), and a library's held by its module's version alone shared one identity over any closure
-    (train 1022's review)."""
+    """Exact resume checks the closure captured by both library and user steps. A change in
+    JIT policy also changes the identity of the function the step calls."""
     def reader(value):
         return read_step(made(value))
 
@@ -938,10 +932,13 @@ def test_a_step_made_inside_a_function_resumes_exactly_only_with_its_closure(mad
     with pytest.raises(ValueError):
         resumed_changes(reader(other), state)
     if made is shifted_by:
-        # The same source code wrapped under a different jit policy has a different trace identity.
-        monkeypatch.setattr(sys.modules[__name__], "BUMPED", jax.jit(_bumped, inline=True))
-        with pytest.raises(ValueError):
-            resumed_changes(reader(same), state)
+        from jax.experimental import pjit
+
+        # pjit still reads the ambient resource environment, even with the same defaults as jit.
+        for policy in (pjit.pjit(_bumped), jax.jit(_bumped, inline=True)):
+            monkeypatch.setattr(sys.modules[__name__], "BUMPED", policy)
+            with pytest.raises(ValueError):
+                resumed_changes(reader(same), state)
 
 
 def shifted_where_weak(value):
