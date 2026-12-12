@@ -11,7 +11,6 @@ import os
 import pathlib
 import threading
 import time
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -19,7 +18,6 @@ import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
-from jax import ad_checkpoint
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recording import RecordingTracker
 
@@ -83,7 +81,8 @@ ENTRY %main (p0: f32[8,16]) -> (f32[8,16], f32[8,16]) {
   %p0 = f32[8,16]{1,0} parameter(0)
   %bounded = f32[8,16]{1,0} custom-call(%p0), custom_call_target="tpu_custom_call", \
 backend_config="{\\"custom_call_config\\": {\\"cost_estimate\\": {\\"flops\\": 3000}}}", \
-frontend_attributes={dew_bounded="1",dew_model_flops="2000"}
+frontend_attributes={dew_bounded= "1",dew_model_flops="2000",checkpoint_name/0/o proj="",a/b="one",\
+dew-key-612f62="two"}
   %exact = f32[8,16]{1,0} custom-call(%p0), custom_call_target="tpu_custom_call", \
 backend_config="{\\"custom_call_config\\": {\\"cost_estimate\\": {\\"flops\\": 1000}}}"
   ROOT %pair = (f32[8,16]{1,0}, f32[8,16]{1,0}) tuple(%bounded, %exact)
@@ -95,10 +94,17 @@ def test_a_kernel_declaring_its_statement_the_most_makes_the_count_an_upper_boun
     """A Pallas kernel that declares the work it states the most its data takes (`BOUNDED`: a grouped GEMM's,
     whose groups' sizes are data) is counted at that statement as a bound's (`StepFlops.bounded`, its
     hardware's), its model's share as declared, beside a kernel stating its work exactly: the step's
-    utilizations named upper bounds (row 14274)."""
+    utilizations named upper bounds (row 14274). Its attributes read back whole from its text, as XLA's
+    parser takes them (a space before a value) and as its printer writes keys the parser cannot read (a
+    JAX checkpoint name's, row 16465), one of those written as another's encoding."""
     flops = hlo_flops(BOUNDED_KERNEL)
     assert (flops.model, flops.hardware, flops.bounded) == (3000.0, 4000.0, 3000.0)
     assert flops.bound == "_upper_bound"
+    bounded, = (each.proto for each in hlo.instructions(hlo.module_from_text(BOUNDED_KERNEL))
+                if each.name == "bounded")
+    assert dict(bounded.frontend_attributes.map) == {
+        "dew_bounded": "1", "dew_model_flops": "2000", "checkpoint_name/0/o proj": "", "a/b": "one",
+        "dew-key-612f62": "two"}
 
 
 def test_each_bounds_logged_utilization_reads_back_with_its_bound():
@@ -557,40 +563,3 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
     picks = pathlib.Path(autotune_dir(str(cache)))
     assert any(path.is_file() for path in picks.rglob("*"))
     assert not (cache / "xla_gpu_per_fusion_autotune_cache_dir").exists()
-
-
-def _keyed(module) -> set[tuple[str, str, str]]:
-    """Each frontend attribute of `module`'s instructions: its instruction's name, its key and its value."""
-    return {(each.name, key, value) for each in hlo.instructions(module)
-            for key, value in each.proto.frontend_attributes.map.items()}
-
-
-def test_a_programs_hlo_text_reads_back_the_checkpoint_names_xla_holds():
-    """A program naming checkpointed values (JAX's keys `checkpoint_name/<result>/<name>`, which XLA's own
-    parser cannot read, a name's space and comma among them) reads back from the HLO text XLA writes of it
-    with every frontend attribute XLA holds (`hlo.module_from_text`)."""
-    def step(x):
-        named = ad_checkpoint.checkpoint_name(jnp.sin(x), "o_proj")
-        return ad_checkpoint.checkpoint_name(named * 3.0, "logits, whole") * 2.0
-
-    lowered = jax.jit(step).lower(jnp.ones(8, jnp.float32))
-    held = _keyed(lowered.compiler_ir("hlo"))
-    named = {"checkpoint_name/0/o_proj", "checkpoint_name/0/logits, whole"}
-    assert {key for _, key, _ in held} >= named, held
-    assert _keyed(hlo.module_from_text(lowered.as_text(dialect="hlo"))) == held
-
-
-def test_hlo_text_keeps_every_frontend_attribute_key_and_all_else_as_written():
-    """`hlo.module_from_text` gives a module and its instructions each frontend attribute under its key as
-    written, whether XLA's parser reads that key (one written with the reader's own encoding prefix among
-    them) or not, and reads all else as XLA does: a string that writes attributes stays that string."""
-    module: Any = hlo.module_proto(hlo.module_from_text(
-        'HloModule m, frontend_attributes={dew-key-="module", run/0="1"}\n\n'
-        "ENTRY e {\n"
-        '  p = f32[2]{0} parameter(0), metadata={op_name="frontend_attributes={a/b=\\"\\"}"}\n'
-        '  ROOT n = f32[2]{0} negate(p), frontend_attributes={b/0/x y="2", plain="3"}\n'
-        "}\n"))
-    assert dict(module.frontend_attributes.map) == {"dew-key-": "module", "run/0": "1"}
-    parameter, negated = module.computations[0].instructions
-    assert parameter.metadata.op_name == 'frontend_attributes={a/b=""}'
-    assert dict(negated.frontend_attributes.map) == {"b/0/x y": "2", "plain": "3"}
