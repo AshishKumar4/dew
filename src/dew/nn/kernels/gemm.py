@@ -1445,7 +1445,7 @@ MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")
 
 def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_dtype,
                   interpret_on_cpu: bool = False, gather: jax.Array | None = None,
-                  decoded=jnp.float32, taken: Taken | None = None) -> jax.Array:
+                  decoded=jnp.float32, taken: Taken[_Scaled] | None = None) -> jax.Array:
     """Each group's rows of `lhs` (`[rows, depth]`) times its matrix of `matrices` (`[groups, width, depth]`,
     K-major), both MXFP8 (`MxFp8`): each value its code times its 32 depths' scale, every product exact in
     fp32, summed in fp32 and rounded once to `out_dtype` (row 4519). Group `g` holds `group_blocks[g]` whole
@@ -1463,17 +1463,17 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     return out
 
 
-class Taken(NamedTuple):
+class Taken[P](NamedTuple):
     """A block-scaled call its selector decided for the template from its operands' shapes alone
     (`mxfp8_takes`, `block_scaled_gradient_takes`): the prepared call (`_scaled`'s, or the gradient's launch
     and case) and the route, published where the call runs, so it is neither prepared nor decided twice."""
 
-    prepared: tuple
+    prepared: P
     route: generation.Route
 
 
 def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype, whole: bool,
-                interpret_on_cpu: bool = False) -> Taken | None:
+                interpret_on_cpu: bool = False) -> Taken[_Scaled] | None:
     """`mxfp8_product` into `out_dtype` on operands laid as `lhs` and `matrices` (their codes and scales
     abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources), as its selector decides it,
     published nowhere: the decision (`Taken`, which the product's `taken` runs) where it runs the template,
@@ -1482,11 +1482,11 @@ def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype
     scaled = _scaled(lhs, matrices, group_blocks, interpret_on_cpu, dtypes=(jnp.dtype(out_dtype),),
                      whole=whole)
     route = selection.decided(MXFP8, scaled.case)
-    return Taken(tuple(scaled), route) if route.kernel == 'mosaic' else None
+    return Taken(scaled, route) if route.kernel == 'mosaic' else None
 
 
 def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, op: selection.Op, *,
-                                whole: bool, interpret_on_cpu: bool = False) -> Taken | None:
+                                whole: bool, interpret_on_cpu: bool = False) -> Taken[tuple] | None:
     """`block_scaled_gradient` on operands laid as `lhs` and `rhs` (their codes and scales abstract,
     `MxFp8.laid`), placed `whole`, as `op` decides it, published nowhere: its decision where it runs the
     template (`Taken`, the gradient's `taken`), else None, as `mxfp8_takes`."""
@@ -1496,7 +1496,7 @@ def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, o
 
 
 def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *, decoded=jnp.bfloat16,
-                          interpret_on_cpu: bool = False, taken: Taken | None = None) -> jax.Array:
+                          interpret_on_cpu: bool = False, taken: Taken[tuple] | None = None) -> jax.Array:
     """Each group's rows of `lhs` and of `rhs`, both block-scaled along their rows (`MxFp8`'s or
     `NvFp4Block`'s `transpose`: codes `[depth, rows]` and `[width, rows]`, each block of rows a scale),
     contracted over the group's rows: `[groups, depth, width]` fp32, every product exact, the tensor scales
@@ -1631,7 +1631,7 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
                   side_axes: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),),
                   out_forms: tuple | None = None, dense: bool = False, decoded=jnp.float32,
                   apart: Callable[[], tuple] | None = None,
-                  taken: Taken | None = None) -> tuple[jax.Array, ...]:
+                  taken: Taken[_Scaled] | None = None) -> tuple[jax.Array, ...]:
     """A block-scaled grouped product summed in fp32 (`mxfp8_product`'s, `nvfp4_block_product`'s): `op`
     selects the template on Blackwell's block-scaled tensor cores (`mosaic_gpu.gmm`'s `mx_scales`, the
     operands' `codes` and their block `scales`, `product.block_format`'s) wherever it plans a tile, else

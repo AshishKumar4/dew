@@ -582,25 +582,29 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
 
     one = _one_group_tokens(x, group_blocks)
     tokens = cotangent[None]
-    taken = (mxfp8_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(tokens, transpose=True), one[1],
-                         out_dtype=w.dtype, whole=launched_whole(x, tokens), interpret_on_cpu=interpret)
-             if one is not None else
-             block_scaled_gradient_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True),
-                                         group_blocks, MXFP8, whole=launched_whole(x, cotangent),
-                                         interpret_on_cpu=interpret))
-    if taken is not None and one is not None:
-        # The template's product over the tokens, whose operands alone are quantized to codes, run as decided.
-        live, blocks = one
-        rows, kept = MxFp8.quantized(x, transpose=True), MxFp8.quantized(tokens, transpose=True, live=live)
-        d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
-                            decoded=_mx_decoded(x, cotangent), taken=taken)[None]
-    elif taken is not None:
-        # The template's grouped kernel gradient over each group's tokens, its operands alone quantized to
-        # codes along them, run as decided.
-        rows, cotangents = MxFp8.quantized(x, transpose=True), MxFp8.quantized(cotangent, transpose=True)
-        d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8, interpret_on_cpu=interpret,
-                                    taken=taken).astype(w.dtype)
+    d_w = None
+    if one is not None:
+        taken = mxfp8_takes(MxFp8.laid(x, transpose=True), MxFp8.laid(tokens, transpose=True), one[1],
+                            out_dtype=w.dtype, whole=launched_whole(x, tokens), interpret_on_cpu=interpret)
+        if taken is not None:
+            # The template's product over the tokens, whose operands alone are quantized to codes, run as
+            # decided.
+            live, blocks = one
+            rows = MxFp8.quantized(x, transpose=True)
+            kept = MxFp8.quantized(tokens, transpose=True, live=live)
+            d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
+                                decoded=_mx_decoded(x, cotangent), taken=taken)[None]
     else:
+        grouped = block_scaled_gradient_takes(
+            MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, MXFP8,
+            whole=launched_whole(x, cotangent, group_blocks), interpret_on_cpu=interpret)
+        if grouped is not None:
+            # The template's grouped kernel gradient over each group's tokens, its operands alone quantized
+            # to codes along them, run as decided.
+            rows, cotangents = MxFp8.quantized(x, transpose=True), MxFp8.quantized(cotangent, transpose=True)
+            d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8, interpret_on_cpu=interpret,
+                                        taken=grouped).astype(w.dtype)
+    if d_w is None:
         d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x, cotangent))
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
