@@ -146,11 +146,10 @@ class RowProgram(FieldHook):
             raise ValueError('the hook does not restrict to this grouped fragment')
         # The launch squeezed the singleton dimensions recorded in axes, keeping each real vector in
         # its layout. Broadcast its block to the shape the whole function accepted, not to a full tile.
-        def restored(tile, axes):
-            return restored(tile, axes, rows, columns)
         tiled = self._pull(rows, columns)
         if tiled is not None:
-            return tiled((0, 0), (), *(restored(x, dims) for x, dims in zip(tiles, self.axes, strict=True)))
+            return tiled((0, 0), (), *(restored(x, dims, rows, columns)
+                                       for x, dims in zip(tiles, self.axes, strict=True)))
         # A proven unit program also covers partial/padded tiles the fuser cannot pull as one block.
         # Evaluate independent units; do not retry the original Python callback on a different shape.
         unit = self.unit

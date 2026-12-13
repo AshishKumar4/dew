@@ -22,6 +22,7 @@ from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import NVFP4, SCALE_DEPTH
 
 if TYPE_CHECKING:
+    from .templates import cost as unit_cost
     from .templates import mosaic
     from .templates.gemm import allocations
 
@@ -123,7 +124,7 @@ class MosaicPackedGmm(MosaicGmm):
         copies = 1 if packed.shared_decode(tile, interpret=False) else tile.warpgroups
         return (rows, stored), (None, pricing.Decoded(stage, copies, work))
 
-    def _stored_value(self, ba) -> tuple[float, object]:
+    def _stored_value(self, ba) -> tuple[float, unit_cost.Work | None]:
         """A matrix value's stored bytes and its decode's work (`pricing.Decoded`'s, None unpriced): NVFP4's
         code's half byte and its sixteen depths' one E4M3 scale (the format's geometry, whatever the bank's
         size, an empty one's too), its decode priced on the pipes its bit forms issue on (row 14106)."""
@@ -213,7 +214,7 @@ class MosaicWordPackedGmm(MosaicPackedGmm):
     def _packed_form(self, ba) -> dict:
         return {'packed_format': self._desc(ba).name}
 
-    def _stored_value(self, ba) -> tuple[float, object]:
+    def _stored_value(self, ba) -> tuple[float, unit_cost.Work | None]:
         # Its format's bytes a value, its decode unpriced.
         return self._desc(ba).weight_bytes, None
 

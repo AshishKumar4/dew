@@ -431,7 +431,7 @@ class PairedScaleRing(PairedRing, ScaleRing):
         return tile, self.topology.replicated()
 
 
-def block_scale_views(row_scales: Ref, matrix_scales: Ref, step: Callable[[Any], Any], *,
+def block_scale_views(row_scales: Ref, matrix_scales: Ref, step: Callable[[jax.Array], jax.Array], *,
                       paired: bool = False) -> dict[str, tuple]:
     """A block-scaled product's scale rings' views (`ScaleRing`'s, `PairedScaleRing`'s, by their names): its
     rows' and its matrix's scale tiles at the tile's (`row_scales`, `matrix_scales`, `scales_tiled`'s), a
