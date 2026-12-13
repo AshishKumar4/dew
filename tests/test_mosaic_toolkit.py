@@ -1388,9 +1388,14 @@ def test_a_walks_sums_kept_in_tcgen05s_chunks_take_a_factor_in_place():
                                               for each in scratch["factors"]))
             for scratch, family in planned if "factors" in scratch]
     assert held == [((2, 128), True)], held
-    # As a B200 lowers it: the tile read in the WGMMA layout, its pieces joined and stored back.
-    lowered_for(functools.partial(_chunk_products, groups=2, keep=True, after=doubled, interpret=False),
-                tuning.shapes((x, w)), "sm100")
+    # As a B200 lowers it: the tile read in the WGMMA layout, its pieces joined and stored back; and the whole
+    # tile rescaled at once, as `corrections.rescaled` takes a chunks family's (no zero-sized piece beside).
+    def halved(family, sums):
+        corrections.rescaled(family, sums[1], lambda value: value / 2)
+
+    for after in (doubled, halved):
+        lowered_for(functools.partial(_chunk_products, groups=2, keep=True, after=after, interpret=False),
+                    tuning.shapes((x, w)), "sm100")
 
 
 @INTERPRETS

@@ -1453,7 +1453,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         with those columns replaced and committed before a later product adds onto it (`_updated`), once
         however many columns `fn` takes."""
         count = acc.shape[1] - first if columns is None else columns
-        self._updated(acc, lambda whole: _spliced(whole, fn(whole[:, first:first + count]), first),
+        self._updated(acc, lambda whole: _spliced(whole, fn(*_columns(whole, first, first + count)), first),
                       interpret=False)
 
     def read(self, acc: Accumulator | jax.Array, *, first: int = 0, columns: int | None = None,
@@ -1681,9 +1681,18 @@ PADDED = 32
 
 
 def _spliced(whole: jax.Array, value: jax.Array, first: int) -> jax.Array:
-    """`whole`, a tile read from tensor memory, its columns from `first` replaced by `value`'s."""
-    pieces = [whole[:, :first], value.astype(whole.dtype), whole[:, first + value.shape[-1]:]]
-    return jnp.concatenate([piece for piece in pieces if piece.shape[1]], axis=1)
+    """`whole`, a tile read from tensor memory, its columns from `first` replaced by `value`'s: only the
+    columns either side that exist sliced (Mosaic GPU lowers no zero-sized slice of a register array)."""
+    end = first + value.shape[-1]
+    pieces = [*_columns(whole, 0, first), value.astype(whole.dtype), *_columns(whole, end, whole.shape[1])]
+    return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=1)
+
+
+def _columns(tile: jax.Array, first: int, end: int) -> tuple[jax.Array, ...]:
+    """`tile`'s columns from `first` to `end`: the tile itself where they are all of it, none where none."""
+    if first >= end:
+        return ()
+    return (tile,) if (first, end) == (0, tile.shape[1]) else (tile[:, first:end],)
 
 
 def _left_key(depth: int, dtype) -> str:
