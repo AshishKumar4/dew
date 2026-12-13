@@ -61,12 +61,20 @@ is `C` times the carry's work, so a short chunk's program spends more of itself
 on its own state recurrence than on the products it exists for. Re-time on a
 v5e and a v6e before changing it."""
 
-TPU_PROGRAM_WORDS = 1 << 20
-"""The most fp32 words of one program's blocks the kernel is chosen for,
-4 MiB (`_program_words`, one set of its blocks): an admission heuristic, not the
-scoped VMEM limit Mosaic enforces nor a peak-allocation or buffering bound, which
-each target's limits model apart. Re-time on a v5e and a v6e before changing
-it."""
+PROGRAM_SHARE = 4
+"""The parts of a TPU core's scoped VMEM (`targets.shared_budget`) one set of a
+program's blocks may take (`program_words`), the rest its pipeline's further
+buffers and Mosaic's values: 4 MiB of a v5e's 16 MiB, the bound v5e's compiles
+held (rows 12124, 12125), and 8 MiB of a v6e's 32 MiB, a compile-only v6e's."""
+
+
+def program_words() -> int:
+    """The most fp32 words of one program's blocks the kernel takes on the target
+    (`_program_words`, one set of its blocks): its scoped VMEM's `PROGRAM_SHARE`."""
+    from . import targets
+
+    return targets.shared_budget(generation.gpu_target()) // (PROGRAM_SHARE * 4)
+
 
 def scan_widths(width: int) -> int:
     """A scan kernel's padded width for a head or state `width`: the power of two at or past it, at least
@@ -115,17 +123,17 @@ def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: st
     The kernel needs a tpu backend, a float32 scan (a wider scan takes the
     XLA path in its own dtype), three power-of-two widths so that Mosaic's
     tiling wastes no lanes, and its blocks (including any forked `tables` whole
-    `[P, N]` slices and `rotations` whole `[1, N]` slices) within
-    `TPU_PROGRAM_WORDS`. Whether its chunk is long enough to prefer it
-    (`MIN_CHUNK`) is the selector's measured preference, not this. A GPU's
-    route is the selector's (`recurrence_chunk.SCAN`).
+    `[P, N]` slices and `rotations` whole `[1, N]` slices) within the target's
+    share of its scoped VMEM (`program_words`). Whether its chunk is long enough
+    to prefer it (`MIN_CHUNK`) is the selector's measured preference, not this.
+    A GPU's route is the selector's (`recurrence_chunk.SCAN`).
     """
     if backend != 'tpu' or jnp.dtype(dtype) != jnp.float32:
         return False
     widths = (chunk_size, head_dim, state_size)
     if any(width < MIN_WIDTH or width & (width - 1) for width in widths):
         return False
-    return _program_words(*widths, tables=tables, rotations=rotations) <= TPU_PROGRAM_WORDS
+    return _program_words(*widths, tables=tables, rotations=rotations) <= program_words()
 
 
 def ssd_kernel_platform(chunk_size: int, head_dim: int, state_size: int, *,

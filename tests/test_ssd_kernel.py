@@ -739,7 +739,7 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
     import recurrence_matrix
     from jax.extend.mlir import ir
 
-    from dew.nn.kernels.ssd import TPU_PROGRAM_WORDS, forked_tables, ssd_kernel_runs
+    from dew.nn.kernels.ssd import forked_tables, program_words, ssd_kernel_runs
 
     operands, seeded = levels_documents_draw(0)
     entry_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), (operands, seeded))
@@ -768,7 +768,8 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
     # physical (8, 128) fp32 tiles (> v5e's 16 MiB scoped VMEM).
     chunk_size, width, docs, seq_len = 64, 16, 3000, 3008
     logical_words = chunk_size * chunk_size + chunk_size * 3 * width + (1 + 1 + docs) * width * width
-    assert logical_words <= TPU_PROGRAM_WORDS
+    with generation.assumed("v5e"):
+        assert logical_words <= program_words()
     narrow_shapes = (
         jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
         jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.float32),
@@ -783,7 +784,8 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
         jax.ShapeDtypeStruct((1, docs, 1), jnp.float32),
     )
     tables = forked_tables(1, 0, narrow_shapes[8:11], "forward")
-    assert not ssd_kernel_runs(chunk_size, width, width, "tpu", dtype=jnp.float32, tables=tables)
+    with generation.assumed("v5e"):
+        assert not ssd_kernel_runs(chunk_size, width, width, "tpu", dtype=jnp.float32, tables=tables)
 
     def narrow_forward(c, b, x, beta, state, firsts, loads, stores, e_key, e_val, e_weight):
         operands = recurrence_chunk.Chunk(
@@ -837,21 +839,22 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
 
 
 def test_oversized_forked_entry_tables_route_off_tpu_ssd():
-    """Forked calls whose dense `_whole` entry/table windows exceed `TPU_PROGRAM_WORDS` (e.g. 576 one-token
-    documents at C=64, P=64, N=1024, whose entry table alone is 144 MiB) are refused by TPU admission and
-    routed to `xla`, while small forked calls still select `tpu`."""
+    """Forked calls whose dense `_whole` entry/table windows exceed a v5e's program share of its scoped VMEM
+    (`ssd.program_words`; e.g. 576 one-token documents at C=64, P=64, N=1024, whose entry table alone is
+    144 MiB) are refused by TPU admission and routed to `xla`, while small forked calls still select `tpu`."""
     from dew.nn.kernels.recurrence_chunk import Forked, scan_kernel
     from dew.nn.kernels.ssd import forked_tables, ssd_kernel_runs
 
     chunk_size, head_dim, state_size, docs = 64, 64, 1024, 576
-    assert ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32)
     entry_key = jax.ShapeDtypeStruct((1, docs, 1, 1, state_size), jnp.float32)
     entry_value = jax.ShapeDtypeStruct((1, docs, 1, 1, head_dim), jnp.float32)
     entry_weight = jax.ShapeDtypeStruct((1, docs, 1), jnp.float32)
-    for product in ("forward", "training"):
-        tables = forked_tables(1, 0, (entry_key, entry_value, entry_weight), product)
-        assert not ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32,
-                                   tables=tables)
+    with generation.assumed("v5e"):
+        assert ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32)
+        for product in ("forward", "training"):
+            tables = forked_tables(1, 0, (entry_key, entry_value, entry_weight), product)
+            assert not ssd_kernel_runs(chunk_size, head_dim, state_size, "tpu", dtype=jnp.float32,
+                                       tables=tables)
 
     def route_for(seq_len: int, p_dim: int, n_dim: int, num_docs: int, given_slots: int, held: int):
         routed: dict[str, str] = {}
@@ -910,6 +913,42 @@ def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
 
     assert route() == "xla"
     assert route(ssd="tpu") == "tpu"
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_scan_past_a_v5es_program_share_is_a_v6es_tpu_scan_and_compiles_there():
+    """A rated scan whose program's blocks pass a v5e's share of its scoped VMEM (`ssd.program_words`: C=64,
+    P=128, N=4096, 1,060,864 fp32 words against a v5e's 1,048,576) is the XLA path's on a v5e and the TPU
+    scan's on a v6e, whose 32 MiB give it twice the words, and libtpu compiles its training step there for a
+    compile-only v6e, both SSD launches Mosaic TPU kernels."""
+    from kernel_compile import lower_tpu_case
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.mixers.mamba2 import chunk_ssd
+
+    length, head_dim, state_size = 128, 128, 4096
+    shaped = jax.ShapeDtypeStruct
+    operands = (shaped((1, length, 1, head_dim), jnp.float32), shaped((1, length, 1), jnp.float32),
+                shaped((1,), jnp.float32), shaped((1, length, 1, state_size), jnp.float32),
+                shaped((1, length, 1, state_size), jnp.float32), shaped((1,), jnp.float32))
+
+    def trained(x, dt, A, B, C, D):
+        def loss(x, B, C):
+            out, _ = chunk_ssd(x, dt, A, B, C, D, chunk_size=64)
+            return jnp.sum(out)
+
+        return jax.grad(loss, argnums=(0, 1, 2))(x, B, C)
+
+    def launched(target: str):
+        lowered = lower_tpu_case(trained, operands, target)
+        return {call.name for call in kernel_calls(lowered) if call.kind == "mosaic_tpu"}, lowered
+
+    v5e, _ = launched("v5e")
+    assert not v5e & {"ssd_forward", "ssd_backward"}, v5e
+    v6e, lowered = launched("v6e")
+    assert {"ssd_forward", "ssd_backward"} <= v6e, v6e
+    lowered.compile()
 
 
 def test_tpu_forked_padded_document_with_nonfinite_entry_has_zero_gradient():
