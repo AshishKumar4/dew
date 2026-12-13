@@ -839,7 +839,10 @@ class _TangentCase:
         try:
             with self.standing(policy, tangents_sliced(candidate, self.count)):
                 jax.eval_shape(self.both(candidate), *self.pulled)
-        except Exception as untransposed:
+        except (NotImplementedError, AssertionError) as untransposed:
+            # JAX's refusals to transpose, the ones generation meets: a primitive of no transpose rule
+            # (NotImplementedError), and its backward pass's assertion on a value read nonlinearly in the
+            # directions (an undefined primal it cannot accumulate).
             _log.debug("%s: a candidate does not transpose: %r", label, untransposed)
             return False
         return True

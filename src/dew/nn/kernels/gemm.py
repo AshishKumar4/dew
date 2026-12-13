@@ -41,7 +41,7 @@ import dataclasses
 import functools
 import types
 import weakref
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -78,7 +78,6 @@ from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_r
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
-    Formed,
     Hooks,
     Residualized,
     StatedPrologue,
@@ -86,6 +85,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     given_hook,
     held_outputs,
     kept_outputs,
+    stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
@@ -99,7 +99,8 @@ if TYPE_CHECKING:
 
 
 
-_UNBUILT: contextvars.ContextVar[bool] = contextvars.ContextVar('gemm_unbuilt', default=False)
+_UNBUILT: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar('gemm_unbuilt', default=False))
 """Whether the calls traced here are weighed, not built (`unbuilt`)."""
 
 
@@ -578,15 +579,21 @@ class WordPackedCase:
         return self.plan()
 
 
-def word_packed_op(stages: str, reference: str, row: str, *, slower: str | None = None
+def word_packed_op(stages: str, reference: str, row: str, *, behind: Mapping[str, str] | None = None
                    ) -> selection.Op[WordPackedCase]:
     """The selector of a product whose matrix the template's `stages` make in place (a word-packed format's
     words decoded inline, FP8 codes converted; ledger `row`): that Mosaic launch wherever its tile holds, but
-    where a receipt measured it behind `reference` (`slower`, the receipt), else `reference`, XLA's product of
-    the matrix made whole."""
-    measured = () if slower is None else (selection.Requirement(
-        'measured', lambda case: False, f"{stages} measured behind {reference}: {slower}", row,
-        kind='measured'),)
+    on a generation a receipt measured it behind `reference` (`behind`, each generation's receipt), else
+    `reference`, XLA's product of the matrix made whole; a generation no receipt measured takes the launch."""
+    def receipt() -> str | None:
+        # The receipt that measured the launch behind on the call's target (its recorded generation's), None
+        # where none did.
+        target = generation.gpu_target().generation
+        return next((reading for measured, reading in (behind or {}).items() if measured == target), None)
+
+    measured = () if not behind else (selection.Requirement(
+        'measured', lambda case: receipt() is None,
+        lambda case: f"{stages} measured behind {reference}: {receipt()}", row, kind='measured'),)
     return selection.Op(generation.Choice.GROUPED_MATMUL, (
         selection.Kernel('mosaic', (
             selection.Requirement(
@@ -1706,18 +1713,28 @@ def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax
     exact in fp32, summed in fp32, times both tensor scales, rounded once to `out_dtype`. Group `g` holds
     `group_blocks[g]` whole 128-row blocks, in order (the block scales' tiles). Its selector
     (`NVFP4_BLOCK_OP`) runs the template on Blackwell's block-scaled tensor cores wherever it plans a tile
-    (`mosaic_gpu.gmm`'s `mx_scales`, `kind::mxf4nvf4`), else the decoded operands' product in XLA; `gather`
-    as `mxfp8_product`'s."""
-    # Each NVFP4 value (a code's at most two significant bits times its E4M3 scale, 2^-10 to 2688) is exact in
-    # bfloat16, the tensor scales applied after the sums.
-    (summed,) = _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, gather,
-                              decoded=jnp.bfloat16)
-    return twice_scaled(summed, lhs.scale, matrices.scale).astype(out_dtype)
+    (`mosaic_gpu.gmm`'s `mx_scales`, `kind::mxf4nvf4`), its tensor scales applied and its output rounded in
+    the launch's epilogue (`nvfp4_block_finished`), so no fp32 sums are stored and read back; else the decoded
+    operands' product in XLA; `gather` as `mxfp8_product`'s."""
+    (product,) = nvfp4_block_finished(lhs, matrices, group_blocks, epilogue=Hook(SUMMED),
+                                      out_dtypes=(out_dtype,), interpret_on_cpu=interpret_on_cpu,
+                                      gather=gather)
+    return product
+
+
+def _summed(acc: jax.Array) -> jax.Array:
+    """A product's scaled sums as they are (`SUMMED`)."""
+    return acc
+
+
+SUMMED = ColumnLocal(_summed, rows_local=True)
+"""`nvfp4_block_product`'s epilogue: its scaled sums as they are, each column's and each row's its own."""
 
 
 def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *,
                          epilogue: Hook, out_dtypes: tuple, epilogue_scalars: tuple = (),
                          out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
+                         gather: jax.Array | None = None,
                          apart: Callable[[], tuple] | None = None) -> tuple[jax.Array, ...]:
     """`nvfp4_block_product`'s fp32 sums times both tensor scales (`twice_scaled`) through `epilogue`, its
     several outputs in `out_dtypes`: the template's epilogue on Blackwell's block-scaled tensor cores, its
@@ -1730,11 +1747,14 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     there, carried as a vector over the rows (the launch's side of one value a row: a
     register a thread where a thread holds a row, tcgen05's, where a vector over the columns held a chunk's
     64 and spilled). `dense`: its one group covers every row, which a
-    transposed form's stores need (`quantized.forms_refusal`). `apart`, `_block_scaled`'s."""
+    transposed form's stores need (`quantized.forms_refusal`). `gather`, `mxfp8_product`'s; `apart`,
+    `_block_scaled`'s. Each NVFP4 value (a code's at most two significant bits times its E4M3 scale, 2^-10 to
+    2688) is exact in bfloat16, its decoded product's dtype in XLA."""
     from .templates.gemm.quantized import QuantizedRows
 
     finish, tiles = hook_sides.finished(epilogue)
-    vectors = tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scalar), lhs.codes.shape[:1])
+    rows = lhs.codes.shape[:1] if gather is None else gather.shape
+    vectors = tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scalar), rows)
                     for scalar in (lhs.scale, matrices.scale, *epilogue_scalars))
 
     def scaled(acc, *sides):
@@ -1745,9 +1765,10 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     # A codec's own rows read out as it states them; any other finish scaled entrywise, column-local where
     # it is (a tcgen05 hook's chunks, `ColumnLocal`).
     emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles)) if isinstance(finish, QuantizedRows)
-            else ColumnLocal(scaled) if column_local(finish) else scaled)
+            else ColumnLocal(scaled, rows_local=isinstance(finish, ColumnLocal) and finish.rows_local)
+            if column_local(finish) else scaled)
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
-    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
+    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, gather, epilogue=emit,
                          decoded=jnp.bfloat16, sides=(*tiles, *vectors), side_axes=side_axes,
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
                          dense=dense, apart=apart)
@@ -1877,11 +1898,12 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     before_sides, before_axes, before_broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
     after_sides, after_axes, after_broadcast = hook_sides.launchable(epilogue_arrays, epilogue_axes)
     # Matrices side by side state one dtype, each one's output's (`gmm_call`'s `beside`); an epilogue stating
-    # its outputs' forms (`hooks.Formed`: a wide product's narrowed gated product), each stored so.
+    # its outputs' forms (`hooks.Formed`: a wide product's narrowed gated product, a fused quantize's codes
+    # and block scales), each stored so.
     stated = tuple(dtype.name for dtype in dtypes) if several and not beside else None
     hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated,
                   prologue_broadcast=before_broadcast, epilogue_broadcast=after_broadcast,
-                  out_forms=epilogue.out_forms if stated and isinstance(epilogue, Formed) else None)
+                  out_forms=stated_forms(epilogue) if stated else None)
     product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype))
     def cast(matrix):
         # A matrix in the rows' dtype, as the product multiplies it; an abstract one's statement.
@@ -1923,7 +1945,10 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     if epilogue is None:
         d_accs = tuple(cotangents[:count])
         return d_accs, (), tuple(d is None or jnp.promote_types(d.dtype, compute) == compute for d in d_accs)
-    reached = tuple(at for at, cotangent in enumerate(cotangents) if cotangent is not None)
+    # An integer output (a quantizing epilogue's codes and scale bytes) carries no cotangent: its tangent
+    # space is float0's, so its zeros join no VJP.
+    reached = tuple(at for at, cotangent in enumerate(cotangents)
+                    if cotangent is not None and jnp.issubdtype(dtypes[at], jnp.inexact))
 
     def kept(*args):
         outs = _tupled(epilogue, *args)

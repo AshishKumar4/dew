@@ -391,7 +391,6 @@ Branch coverage of src/dew over the scenario suite (the files ci.py SCENARIO_SUI
 | src/dew/nn/autoencoders/dc_ae.py | 246 | 103 | 32 | 0 | 51.4% |
 | src/dew/objectives/diffusion/objective.py | 520 | 221 | 146 | 40 | 51.5% |
 | src/dew/decision/calibration.py | 108 | 46 | 14 | 1 | 51.6% |
-| src/dew/config/earlier.py | 136 | 60 | 40 | 13 | 51.7% |
 | src/dew/training/display.py | 489 | 216 | 190 | 26 | 52.0% |
 | src/dew/interop/pretrained.py | 1026 | 441 | 314 | 76 | 52.2% |
 | src/dew/decision/inputs.py | 142 | 56 | 36 | 3 | 52.2% |

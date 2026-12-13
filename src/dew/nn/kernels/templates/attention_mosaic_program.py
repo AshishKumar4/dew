@@ -337,6 +337,13 @@ class Tiles:
         return _tiles_relaunch(self)
 
 
+def peaks_tiles(family: mosaic.Family, tiles: "Tiles") -> "Tiles":
+    """The tiles a training walk's peaks launch (its rows' maxima and anchor keys) takes: its walk's own, or
+    a role-placed family's relaunch's in the walk's form, whose issuer walks no row's peaks alone (a step's
+    weights its consumer's hand-off, `placed.py`)."""
+    return dataclasses.replace(tiles.relaunch, natural_form=False) if family.places_on_role else tiles
+
+
 @functools.lru_cache(maxsize=4096)
 def _tiles_relaunch(tiles: "Tiles") -> "Tiles":
     return dataclasses.replace(
@@ -459,6 +466,11 @@ def split_queries(family: mosaic.Family) -> bool:
 
 
 def holders(family: mosaic.Family, consumers: int) -> int:
+    """The key blocks a program of the dK/dV launch holds: a pair's CTAs' each (`pairs_product`: its
+    cluster, a block a CTA, its walk theirs together); one its consumers share (`split_queries`, a role's
+    placed products); else one a consumer."""
+    if family.pairs_product:
+        return family.cluster
     return 1 if split_queries(family) or family.places_on_role else consumers
 
 
@@ -1084,8 +1096,9 @@ def keys_first_sides(family: mosaic.Family) -> tuple[Kind, ...]:
 
 def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_first=None, *,
            keys_first: bool = False, held=None, slot=None, at: tuple = (0, 0), origins=None,
-           column: int | None = None):
-    """Read a hook side parameter as a scalar (`HEAD`) or full tile broadcast matching `like`."""
+           column: int | None = None, layout=None):
+    """Read a hook side parameter as a scalar (`HEAD`) or full tile broadcast matching `like`, a tile's in
+    `layout` (its rows' in its rows' reduction) where given, else in the family's."""
     queries, keys = like.shape[::-1] if keys_first else like.shape
     if kind is Kind.BAND:
         return _band_param(family, ref, origins, row, head, first, k_first, queries, keys,
@@ -1112,12 +1125,12 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
             like.shape[-1])
     block = ref.at[axes.placed(laid, places)]
     if kind in (Kind.TILE, Kind.OUTPUT):
-        value = family.tile_of(block)
+        value = family.tile_of(block, layout)
         return value.T if local else value
     # A query's or a key's along the tile's rows or its columns, as the tile lays its queries.
     along_rows = (kind is Kind.QUERY) != keys_first
-    return (algebra.expand(family.rows_of(block), like) if along_rows
-            else algebra.across(family.columns_of(block), like))
+    return (algebra.expand(family.rows_of(block, None if layout is None else layout.reduce(1)), like)
+            if along_rows else algebra.across(family.columns_of(block), like))
 
 
 def _band_param(family: mosaic.Family, ref, origins, row, head, first, k_first, queries: int, keys: int, *,
@@ -1337,34 +1350,42 @@ def _chosen(condition: bool, chosen, otherwise):
 
 def alike_places(family: mosaic.Family, consumers: int, *, turning: bool = False,
                  asymmetric: bool = False) -> tuple[tuple[int, ...], ...] | None:
-    """Symmetric warpgroup classes for `Stated.alike` on producer-fed warpgroup MMA launches."""
+    """Symmetric warpgroup classes for `Stated.alike`: the consumers of a producer-fed warpgroup MMA launch,
+    or of a forward whose products a role of their own issues (`placed.Tcgen05Placed`'s rows, its issuer's
+    warp in a warpgroup past them), each walking its own steps, every other warpgroup its own class; a walk
+    whose first consumer alone copies or stores is `asymmetric`."""
     from dew.nn.kernels.templates import mosaic_sm90
 
-    if (consumers <= 1 or turning or asymmetric or not isinstance(family, mosaic_sm90.Wgmma)
-            or family.feeds_itself or family.pairs_product):
+    symmetric = family.places_on_role or (isinstance(family, mosaic_sm90.Wgmma) and not family.feeds_itself)
+    if consumers <= 1 or turning or asymmetric or not symmetric or family.pairs_product:
         return None
-    total = sum(role.count for role in family.roles(consumers).roles if not role.warp)
+    total = (family.warpgroups(consumers) if family.places_on_role
+             else sum(role.count for role in family.roles(consumers).roles if not role.warp))
     return (tuple(range(consumers)), *((index,) for index in range(consumers, total)))
 
 
 def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk,
            segmented: bool = False, programs: int | None = None,
-           alike: tuple[tuple[int, ...], ...] | None = None) -> Stated | None:
-    """Launch cost statement (`cost.Stated`) over `tile_walk`, segmented or persistent when requested."""
+           alike: tuple[tuple[int, ...], ...] | None = None, on_role: bool = False) -> Stated | None:
+    """Launch cost statement (`cost.Stated`) over `tile_walk`, segmented or persistent when requested; a
+    walk `on_role` (`Family.places_on_role`, whose issuer walks beside its consumers) states the steps its
+    producers stream, each program's union of its holders' (`Walked.streamed`, a pair's CTAs' each)."""
     walked = walks(spec, tile_walk, whole=segmented)
     if walked is None:
         return None
-    steps = walked.steps * batch * heads
-    whole = walked.whole * batch * heads
-    segments = SegmentSteps((whole, steps - whole)) if segmented else None
-    if programs is None:
-        return Stated(steps, longest=walked.longest, segments=segments, alike=alike)
-    order = walked.streamed[::-1] if spec.form == "causal" else walked.streamed
     width = batch * heads
+    steps = walked.steps * width
+    whole = walked.whole * width
+    segments = SegmentSteps((whole, steps - whole)) if segmented else None
+    streamed = sum(walked.streamed) * width if on_role else None
+    if programs is None:
+        return Stated(steps, longest=walked.longest, segments=segments, alike=alike, streamed=streamed)
+    order = walked.streamed[::-1] if spec.form == "causal" else walked.streamed
     visits = [0] * programs
     for index in range(len(order) * width):
         visits[index % programs] += order[index // width]
-    return Stated(steps, longest=max(visits), tiles=len(order) * width, segments=segments, alike=alike)
+    return Stated(steps, longest=max(visits), tiles=len(order) * width, segments=segments, alike=alike,
+                  streamed=streamed)
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:

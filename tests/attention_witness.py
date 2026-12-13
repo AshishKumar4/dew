@@ -76,9 +76,26 @@ def summed(p: Iv, lane: Lane) -> Iv:
     return fp32(Iv(p.lo.sum(-1) - slack, p.hi.sum(-1) + slack), lane)
 
 
+EMULATED_ERROR = 2.0 ** -10
+"""`exponentials.emulated_exp2`'s relative error beside the correctly rounded 2^x: its cubic's
+(`exponentials.POLY_EX2`, within an fp16 rounding) and its fp32 evaluation's, bounded by an fp16 ulp."""
+
+
+def emulated_exp2(x: Iv, lane: Lane) -> Iv:
+    """`exponentials.emulated_exp2`'s 2^x of an fp32 value within `x`: the correctly rounded exponential's
+    enclosure (`exp2`) widened by `EMULATED_ERROR`, zero where it may fall below the normal range (its
+    exponent clamped at -127 scales to an exact 0)."""
+    exact = exp2(x, lane)
+    return Iv(np.where(exact.lo < 2.0 ** FLOAT32.emin, 0.0, exact.lo * (1 - EMULATED_ERROR)),
+              exact.hi * (1 + EMULATED_ERROR))
+
+
 def step(m_before, l_before, acc_before, q, keys, values, kept, factor: float, m_after, lane: Lane,
-         capped: tuple[float, float] | None = None, *, products: Iv | None = None) -> dict:
-    """Single key-tile fold-form online softmax step enclosure for `m`, `l`, and `acc`."""
+         capped: tuple[float, float] | None = None, *, products: Iv | None = None, lag: float | None = None,
+         emulated: int = 0) -> dict:
+    """Single key-tile fold-form online softmax step enclosure for `m`, `l`, and `acc`: a lagging walk's
+    maximum (`lag`, `algebra.Forward.lag`) the carried one while the tile's peak passes it by at most the lag,
+    and the tile's last `emulated` columns' exponentials the lanes' (`emulated_exp2`)."""
     products = dot(point(q), point(keys.T), lane) if products is None else products
     if capped is None:
         products = Iv(np.where(kept, products.lo, -np.inf), np.where(kept, products.hi, -np.inf))
@@ -90,12 +107,23 @@ def step(m_before, l_before, acc_before, q, keys, values, kept, factor: float, m
         logits = Iv(np.where(kept, logits.lo, -np.inf), np.where(kept, logits.hi, -np.inf))
         peak = fp32(Iv(logits.lo.max(-1), logits.hi.max(-1)), lane)
     maximum = Iv(np.maximum(m_before, peak.lo), np.maximum(m_before, peak.hi))
+    if lag is not None:
+        # The carried maximum kept where the peak reaches at most `lag` past it, the peak's past that, either
+        # where the peak's enclosure straddles the limit.
+        limit = m_before + lag
+        maximum = Iv(np.where(peak.lo > limit, maximum.lo, m_before),
+                     np.where(peak.hi <= limit, m_before, maximum.hi))
     first = np.isneginf(m_before)
     alpha = exp2(fp32(point(np.where(first, 0.0, m_before - m_after)), lane), lane)
     alpha = Iv(np.where(first, 0.0, alpha.lo), np.where(first, 0.0, alpha.hi))
     exponents = hull(fp32(add(logits, point(-m_after[:, None])), lane),
                      fp32(add(fp32(logits, lane), point(-m_after[:, None])), lane))
-    weights = exp2(Iv(np.where(kept, exponents.lo, 0.0), np.where(kept, exponents.hi, 0.0)), lane)
+    held = Iv(np.where(kept, exponents.lo, 0.0), np.where(kept, exponents.hi, 0.0))
+    weights = exp2(held, lane)
+    if emulated:
+        lanes = emulated_exp2(held, lane)
+        weights = Iv(np.concatenate([weights.lo[:, :-emulated], lanes.lo[:, -emulated:]], -1),
+                     np.concatenate([weights.hi[:, :-emulated], lanes.hi[:, -emulated:]], -1))
     weights = Iv(np.where(kept, weights.lo, 0.0), np.where(kept, weights.hi, 0.0))
     carried = mul(point(l_before), alpha)
     sums = summed(weights, lane)
@@ -138,7 +166,8 @@ class ForwardProducts:
 def witnessed(query, key, value, kept, records: dict, *, lane: Lane | None = None,
               capped: tuple[float, float] | None = None,
               products: ForwardProducts | None = None) -> dict[str, tuple[np.ndarray, ...]]:
-    """Verify stored forward states (`m`, `l`, `acc`) and `out` against step enclosures."""
+    """Verify stored forward states (`m`, `l`, `acc`) and `out` against step enclosures, at the walk's lag
+    and emulated columns (`records`' `lag` and `emulated`, `launched`'s) where it states them."""
     base_lane = attention_lane() if lane is None else lane
     q, k, v = (np.asarray(np.asarray(x, np.float32), np.float64) for x in (query, key, value))
     count, width = records["m"].shape[2], records["tile"]
@@ -161,7 +190,8 @@ def witnessed(query, key, value, kept, records: dict, *, lane: Lane | None = Non
                 tile_products = (dot(point(q[b, :, h]), point(k[b, at, kv].T), lane) if products is None
                                  else products.tile(q, k, base_lane, b, h, j, width))
                 found = step(m_before, l_before, acc_before, q[b, :, h], k[b, at, kv], v[b, at, kv],
-                             tile_kept, factor, m_after, lane, capped, products=tile_products)
+                             tile_kept, factor, m_after, lane, capped, products=tile_products,
+                             lag=records.get("lag"), emulated=records.get("emulated", 0))
                 for name in ("m", "l", "acc"):
                     stored = records[name][b, h, j]
                     rows = walked if name != "acc" else walked[:, None] & np.ones(stored.shape, bool)
@@ -222,48 +252,76 @@ def operands(seed: int, width: int = SHAPE[3]):
             rng.standard_normal(shape, dtype=np.float32).astype(bf16))
 
 
+def _certified_traced(q, k, v, *, form: str, interpret: bool = False):
+    """The certify program the witness runs: its tile and the columns of each key tile whose exponentials its
+    launch emulates on the lanes (`lanes_taken`, read off the program it traces, so a replay reads them
+    beside its states), and its states."""
+    import jax.numpy as jnp
+
+    spans, hooks = spans_of(form, q.shape[0]), hooks_of(form)
+
+    def certify(q, k, v):
+        return attention_mosaic.certified(q, k, v, spans, hooks, interpret=interpret)
+
+    tiles, out = certify(q, k, v)
+    lanes = lanes_taken(lambda *operands: certify(*operands)[1], (q, k, v), tiles.block_k)
+    return jnp.asarray(tiles.block_k, jnp.int32), jnp.asarray(lanes, jnp.int32), out
+
+
 def _certified_native(query, key, value, *, form: str, site: str):
     import jax
-    import jax.numpy as jnp
     from reference_error import ahead_arm
 
     from dew.nn.kernels import generation
 
-    def program(q, k, v):
-        tiles, out = attention_mosaic.certified(q, k, v, spans_of(form, q.shape[0]), hooks_of(form))
-        return jnp.asarray(tiles.block_k, jnp.int32), out
-
+    program = functools.partial(_certified_traced, form=form)
     shapes = ", ".join(f"{np.dtype(x.dtype).name}{list(np.shape(x))}" for x in (query, key, value))
     label = f"attention witness, {site}, {form}, {generation.assumption()}, {shapes}"
-    block_k, found = ahead_arm(jax.jit(program), label)(query, key, value)
-    return int(np.asarray(block_k)), found
+    return ahead_arm(jax.jit(program), label)(query, key, value)
 
 
 @functools.cache
 def _certified_interpreted(form: str):
     import jax
-    import jax.numpy as jnp
 
     from dew.nn.kernels import generation
 
     @jax.jit
     def run(q, k, v):
         with generation.assumed("sm90"):
-            tiles, out = attention_mosaic.certified(q, k, v, spans_of(form, q.shape[0]),
-                                                    hooks_of(form), interpret=True)
-            return jnp.asarray(tiles.block_k, jnp.int32), out
+            return _certified_traced(q, k, v, form=form, interpret=True)
 
     return run
 
 
+def lanes_taken(program, operands: tuple, block_k: int) -> int:
+    """The columns of each key tile whose exponentials `program`'s launch emulates on the lanes
+    (`exponentials.split_launch`): its step tile's width less the widest fp32 tile its special-function
+    units take, 0 where it builds no exponent's bits (`emulated_exp2`'s shift)."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn import programs
+
+    found = list(programs.equations(jax.make_jaxpr(program)(*operands).jaxpr))
+    if not any(eqn.primitive is jax.lax.shift_left_p for eqn in found):
+        return 0
+    widths = [programs.shape_of(eqn.invars[0])[-1] for eqn in found if eqn.primitive is jax.lax.exp2_p
+              and len(programs.shape_of(eqn.invars[0])) == 2
+              and getattr(eqn.invars[0].aval, "dtype", None) == jnp.float32]
+    return block_k - max(width for width in widths if width <= block_k)
+
+
 def launched(query, key, value, form: str, *, interpret: bool, site: str = "witness") -> dict:
-    if not interpret:
-        block_k, (out, rows, sums) = _certified_native(query, key, value, form=form, site=site)
-    else:
-        raw_k, (out, rows, sums) = _certified_interpreted(form)(query, key, value)
-        block_k = int(np.asarray(raw_k))
+    # A GPU tier's prepare hands its arm's zeros: a tile of none, no split.
+    certify = (functools.partial(_certified_native, form=form, site=site) if not interpret
+               else _certified_interpreted(form))
+    raw_k, lanes, (out, rows, sums, lag) = certify(query, key, value)
+    block_k, emulated = int(np.asarray(raw_k)), int(np.asarray(lanes))
+    stated = float(np.asarray(lag))
     return {"out": np.asarray(out, np.float64), "m": np.asarray(rows[0], np.float64),
-            "l": np.asarray(rows[1], np.float64), "acc": np.asarray(sums, np.float64), "tile": block_k}
+            "l": np.asarray(rows[1], np.float64), "acc": np.asarray(sums, np.float64), "tile": block_k,
+            "lag": None if np.isnan(stated) else stated, "emulated": emulated}
 
 
 def refused(found: dict, name: str) -> int:
@@ -303,16 +361,22 @@ def assert_faults_refused(*, interpret: bool, lane: Lane | None = None,
 
 
 def _rescale_refused(q, k, v, truth: dict, *, lane, products=None) -> None:
+    # A capped walk's, whose maximum moves on every tile that passes it (`algebra.Forward.lag`: none for a
+    # score hook's), so its every step rescales.
     m, acc = truth["m"], truth["acc"]
     alpha = np.exp2(np.where(np.isfinite(m[:, :, :-1]), m[:, :, :-1] - m[:, :, 1:], 0.0))
     dropped = dict(truth, acc=np.concatenate(
         [acc[:, :, :1], acc[:, :, 1:] + acc[:, :, :-1] * (1 - alpha)[..., None]], 2))
-    assert refused(witnessed(q, k, v, mask_of("full"), dropped, lane=lane, products=products), "acc")
+    capped = capped_constants("capped", SHAPE[3])
+    held = witnessed(q, k, v, mask_of("capped"), dropped, lane=lane, capped=capped, products=products)
+    assert refused(held, "acc")
 
 
 def _maximum_refused(q, k, v, truth: dict, *, lane, products=None) -> None:
     wrong = dict(truth, m=np.concatenate([truth["m"][:, :, :1], truth["m"][:, :, :-1]], 2))
-    assert refused(witnessed(q, k, v, mask_of("full"), wrong, lane=lane, products=products), "m")
+    capped = capped_constants("capped", SHAPE[3])
+    held = witnessed(q, k, v, mask_of("capped"), wrong, lane=lane, capped=capped, products=products)
+    assert refused(held, "m")
 
 
 def _narrowed_refused(q, k, v, truth: dict, *, lane, products=None) -> None:
@@ -342,8 +406,8 @@ def _capped_refused(q, k, v, causal: dict, capped: dict, *, lane, products=None)
 
 
 FAULTS = {
-    "rescale": (("full",), _rescale_refused),
-    "maximum": (("full",), _maximum_refused),
+    "rescale": (("capped",), _rescale_refused),
+    "maximum": (("capped",), _maximum_refused),
     "narrowed": (("full",), _narrowed_refused),
     "shifted": (("causal",), _shifted_refused),
     "bounded": (("window", "documents"), _bounded_refused),

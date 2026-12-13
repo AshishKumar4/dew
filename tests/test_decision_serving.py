@@ -219,7 +219,9 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
 @attending("xla")
 def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(decide):
     """One window per pass, all windows together and splitting a planned pass after admission
-    give the same answers in the same order without a compile on the first live pass."""
+    give the same answers in the same order without a compile on the first live pass. A device with room
+    between one window's pass and all of them holds the windows its whole pass's compile reads room for,
+    past the declared counts: fewer passes than one window each."""
     from dataclasses import replace
 
     from dew.nn.kernels.options import keeping, release
@@ -255,14 +257,15 @@ def test_a_server_whose_rows_overrun_its_pass_answers_them_in_passes_it_warmed(d
     with keeping(measured):
         whole.run()
     assert [future.result() for future in futures] == [future.result() for future in again]
-    # A device with room for the small executable must split at existing windows.
+    # A device with room for the small executable splits at existing windows, as many a pass as it holds.
     limited = ScoringServer(*task.scoring())
     with stand_in_gpus(jax.devices(), (small + max(peaks)) // 2, share=1):
         split = [limited.submit(body) for body in bodies]
         limited.compile_waiting()
         with Compiles(None) as warm:
             limited.run()
-    assert warm.count == 0 and limited.metrics() == narrow.metrics()
+    sized = sum(value for name, value in limited.metrics().items() if name.endswith("/passes"))
+    assert warm.count == 0 and 1 < sized < passes, limited.metrics()
     assert [future.result() for future in futures] == [future.result() for future in split]
 
     # The first live answer remains usable if the allocator cannot hold the remaining

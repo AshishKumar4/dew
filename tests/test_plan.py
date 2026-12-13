@@ -44,8 +44,9 @@ from dew.state import TrainState, apart
 from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
+from dew.training.guided import Trials
 from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, step_fits
-from dew.training.planning import SEARCHED, Companion, PlanRefused, Trials
+from dew.training.planning import SEARCHED, Companion, PlanRefused
 
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}

@@ -35,6 +35,7 @@ from dew.nn.kernels.options import calls_staged, compiling_together, program
 from dew.nn.protocols import Looped, WalksInPieces
 
 if TYPE_CHECKING:
+    from dew._records import JSON
     from dew.batch import Batch, Variables
     from dew.data.pipeline import Pack
     from dew.decision.task import ConfidenceExit, Decide
@@ -159,10 +160,19 @@ def _publishing():
 
 
 def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> list[bool]:
-    """Compile all candidates together. Split a refused group to find which pass needs less room."""
-    from dew._coordination import agreed
+    """Whether each candidate pass fits its devices (`admitted_shares`)."""
+    return [share is not None and share >= 1 for share in admitted_shares(mesh, attempts)]
+
+
+def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> list[float | None]:
+    """The share of each candidate pass's rows its devices hold room for, 1 where it fits, the least any
+    process reads: compiled together, a refused group split to find which pass needs less room. A pass short
+    of room is sized by its compile's memory: what it places beside its resident bytes and its temporaries
+    (`admission`) against what its devices left them; None where no compile measured it (its compile alone
+    refused)."""
+    from dew._coordination import agreed, agreed_values
     from dew.nn.kernels.options import compiled_passes
-    from dew.training.memory import step_fits
+    from dew.training.memory import step_fits_admitted
 
     walks = [_Walk() for _ in attempts]
     pending = [functools.partial(walk.measure, call) for walk, call in zip(walks, attempts, strict=True)]
@@ -170,13 +180,28 @@ def admitted_passes(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
         pieces = compiled_passes(pending, publishing=_publishing)
     except _NoRoom:
         if len(attempts) == 1:
-            return [False]
+            return [None]
         half = len(attempts) // 2
-        return admitted_passes(mesh, attempts[:half]) + admitted_passes(mesh, attempts[half:])
+        return admitted_shares(mesh, attempts[:half]) + admitted_shares(mesh, attempts[half:])
     plans = agreed("scoring live buffers", lambda: [walk.footprints(calls)
                                                      for walk, calls in zip(walks, pieces, strict=True)])
-    return [all(step_fits(piece, mesh, held=held, built=built)[0] for piece, held, built in calls)
-            for calls in plans]
+
+    def share(piece: jax.stages.Compiled, held: int, built: int) -> float | None:
+        fits, headroom, terms = step_fits_admitted(piece, mesh, held, built)
+        moving = None if terms is None else terms[1] + terms[2]
+        if fits or headroom is None or not moving or moving <= 0:
+            return 1.0 if fits else None
+        return max(0.0, (moving + headroom) / moving)
+
+    def least(shares: Sequence[float | None]) -> float | None:
+        known = [share for share in shares if share is not None]
+        return min(known, default=1.0) if len(known) == len(shares) else None
+
+    local: list[JSON] = [least([share(*call) for call in calls]) for calls in plans]
+    _, every = agreed_values("scoring room", lambda: local, lambda shares: shares)
+    ranks = [[share if isinstance(share, float) else None for share in rank]
+             for rank in every if isinstance(rank, list)]
+    return [least(each) for each in zip(*ranks, strict=True)]
 
 
 type Window = tuple[Batch, tuple[int, ...]]

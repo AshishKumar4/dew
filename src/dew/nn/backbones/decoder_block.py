@@ -18,6 +18,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew import _cache
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
 from dew._records import JSON, scoped
 from dew.nn.dense import Dense
@@ -569,7 +570,8 @@ class RematPolicy:
         return None
 
 
-_SCANNED_REMAT: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_scanned_remat", default=False)
+_SCANNED_REMAT: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_scanned_remat", default=False))
 """Whether a block traces inside a scanned run whose forward and backward are separate loops
 (`scanned_remat`), so `nn.remat` may set `prevent_cse=False`."""
 

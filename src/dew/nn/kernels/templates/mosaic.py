@@ -38,7 +38,6 @@ from dew.nn.kernels.templates import (
     handoffs,
     inline_forms,
     outputs,
-    persistent,
     product,
     report,
     resources,
@@ -47,8 +46,9 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.bodies import role_waited
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
-from dew.nn.kernels.templates.rings import CLUSTER, Ref, besides, drain, loaded_once, produced, released_once
+from dew.nn.kernels.templates.rings import CLUSTER, Ref, drain, loaded_once, produced, released_once
 from dew.nn.kernels.templates.stores import Output, column_spans, written
+from dew.nn.kernels.templates.walks import Walk
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
 Operand = Ref | jax.Array
@@ -81,13 +81,13 @@ def _nothing() -> None:
 def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int | None,
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
-           model_flops: int | None = None, prefetched: Callable | None = None,
-           model: resources.RegisterModel | None = None, roles: bool = False, emulated: int = 0) -> Callable:
+           model_flops: int | None = None, prefetched: Callable | None = None, roles: bool = False,
+           model: resources.RegisterModel | None = None, emulated: exponentials.Emulation | None = None
+           ) -> Callable:
     """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
     axis even at size one. A single consumer using the lane-level pipeline has no such axis
-    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated`, a
-    launch config's (so its name carries it), the columns of each fp32 tile's exponential its body emulates
-    on the lanes (`exponentials.split_launch`, `emulated_columns`)."""
+    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated` splits
+    its body's exponentials over the special-function units and lanes (`exponentials.Emulation`)."""
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
@@ -99,7 +99,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
                             cost_estimate=emission.built_with(cost), **axes)
-    built = exponentials.split_launch(built, emulated)
+    built = built if emulated is None else exponentials.split_launch(built, *emulated)
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
@@ -403,85 +403,6 @@ def ahead_stages(products: Sequence[Product]) -> int:
     """The least slots a walk's rings take where it issues `products` (`Family.walk`): the next step's slot
     held beside the step's own, two where it issues any ahead, one otherwise."""
     return 2 if ahead_streams(products) else 1
-
-
-@dataclasses.dataclass(frozen=True)
-class Kept:
-    """A walk's sums kept in its issuer's own memory past the walk (`Issuer.accumulated`: tcgen05's rows,
-    whose sums stay in tensor memory, their 256 fp32 columns a row past a thread's registers): the
-    accumulator `acc` (its issuer's) and, `scaled`, each block of columns as stored, `scale(block)`, a
-    function of the block whose rows are the accumulator's, which the family applies where it stores them
-    a block of columns at a time (`Family.stored`)."""
-    acc: Any
-    scale: Callable[[jax.Array], jax.Array] | None = None
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return tuple(self.acc.shape)
-
-    def scaled(self, scale: Callable[[jax.Array], jax.Array]) -> "Kept":
-        """The sums each block of columns taken by `scale` (a function of the block), as stored."""
-        return dataclasses.replace(self, scale=scale)
-
-
-@dataclasses.dataclass(frozen=True)
-class Walk:
-    """A program's walk of its tile, its steps storing what it computes (no accumulator past them, and its
-    `carry`, from its value here, only between them: a per-key memory's gradients across key blocks): the
-    family's loads of its streams' `views` (`viewed`) and its consumer's walk of `step` over its `steps` steps
-    (one by default), or of its `segments` `(step, lo, hi)` where given. Where a `prologue` is given, the
-    consumer runs it before its walk waits on the streams' first tiles, and each step takes what it returns
-    (`loaded`), its own loads in flight beside the streams'. A launch runs it on its roles (`Transport.run`),
-    a persistent launch's tile the same plan through `persist`'s walk (`persisted`; row 14188)."""
-
-    views: dict
-    step: Callable
-    steps: int = 1
-    prologue: Callable | None = None
-    segments: tuple = ()
-    carry: object = ()
-    sums: tuple = ()
-    """The fp32 accumulators `(rows, columns)` its steps issue their products into (`Issuer.summed`'s `into`),
-    held across the steps by the family (`Family.walk`'s `shapes`: tcgen05's tensor memory, wgmma's scoped
-    accumulators, mma.sync's carried registers), zero as the walk starts, each step's `accumulators`."""
-    read: Callable | None = None
-    """Where given, run by the consumer after the last step with the walk's carry and its `sums` as the family
-    hands them back (`Issuer.read` takes each one's value): a walk's sums read and stored once."""
-    once: dict = dataclasses.field(default_factory=dict)
-    """Views of blocks every step reads alike (a tile's operands its key blocks all take), by stream name:
-    loaded once, one deep and outside the rings' rotation, awaited before the first step, each step reading
-    it among its slots (`rings.Beside`), given back after the last (`Transport.run`'s `once`)."""
-
-    def stepped(self, once: Callable[[], dict] | None = None) -> tuple:
-        """Its segments, each step given its prologue's value, the prologue run here (in the consumer), and
-        its slots beside the once streams' slots `once()` acquires where given (`rings.Beside`), after the
-        prologue's loads start: they wait on none of the streams'."""
-        loaded = None if self.prologue is None else self.prologue()
-        held = None if once is None else once()
-        return tuple((_besides(step if loaded is None else functools.partial(step, loaded=loaded), held),
-                      lo, hi) for step, lo, hi in (self.segments or ((self.step, 0, self.steps),)))
-
-    def persisted(self, walk: persistent.PersistentWalk) -> tuple:
-        """Walked on a persistent tile (`Transport.persist`'s `walk`, a `persistent.PersistentWalk`), as `run`
-        walks it on a launch's roles: its steps or segments, its prologue first, its once streams' slots the
-        tile's (`PersistentWalk.once`, acquired after the prologue's loads start), its sums held across the
-        steps and read (`read`) once after its last. Its carry and sums. A tile whose roles walk it apart
-        (`PersistentWalk.whole`: tcgen05's products and their read) walks no prologue or read, which each role
-        would run."""
-        if not walk.whole and (self.prologue is not None or self.read is not None):
-            raise NotImplementedError("a tile walked apart by two roles takes no prologue or read: each role "
-                                      "would run it, one on a carry the other computed")
-        carry, sums = walk(self.stepped(walk.once if self.once else None), self.carry, self.sums)
-        if self.read is not None:
-            self.read(carry, sums)
-        return carry, sums
-
-
-def _besides(step: Callable, once: dict | None) -> Callable:
-    """`step` reading its slots beside the `once` streams' (`besides`), as it is where none."""
-    if not once:
-        return step
-    return lambda index, slots, *rest, **given: step(index, besides(slots, once), *rest, **given)
 
 
 class Issuer[Accumulator](abc.ABC):
@@ -953,6 +874,11 @@ class Issuer[Accumulator](abc.ABC):
     inference walk's among them (tcgen05's rows, a row a lane, a block of its columns at a time); else only a
     walk whose sums take no factor keeps them (the training walk's split sums, tcgen05's chunks)."""
 
+    rescale_columns: int | None = None
+    """The kept sums' columns an in-place rescale takes at once (`corrections.rescaled`): a block where a
+    thread holds its rows' columns beside a step's other values (tcgen05's rows), None where the whole tile
+    is read and stored at once (tcgen05's chunks, whose tile's columns are no column slice of it)."""
+
     rewalks: bool = True
     """Whether its program takes the fold's masked natural rewalk in place (`algebra.walked_launches`'
     `in_place`, its outputs' rows written where a flag keeps them); else the rewalk runs on the device's
@@ -1362,9 +1288,9 @@ class Issuer[Accumulator](abc.ABC):
         columns = self.iota(shape, 1)
         return columns & self.lane_columns, columns & ~self.lane_columns
 
-    def rows_of(self, ref) -> jax.Array:
-        """A row vector read from `ref` (`[rows]`) in a row's layout."""
-        return plgpu.load(ref, layout=self.row, optimized=False)
+    def rows_of(self, ref, layout=None) -> jax.Array:
+        """A row vector read from `ref` (`[rows]`) in a row's layout, or `layout` where given."""
+        return plgpu.load(ref, layout=self.row if layout is None else layout, optimized=False)
 
     def columns_of(self, ref) -> jax.Array:
         """A column vector read from `ref` (`[columns]`) in a column's layout (a tile's keys')."""
@@ -1499,6 +1425,8 @@ class Transport[Allocated, Opened](abc.ABC):
     """Whether its two consumers may take alternate tiles whole, their products in turn (`persist`'s
     `pingpong`): where a producer of its own loads every tile's steps (`ring_family.RingFamily`'s), so neither
     consumer loads a tile its partner walks."""
+
+    claims_tiles: bool = False  # whether its `persist` may claim tiles as it runs (`persistent.claiming`)
 
     reads_settled: bool = False
     """Whether its `persist` reads settled streams ahead of its launch's wait (`bodies.settled`,
@@ -1717,13 +1645,10 @@ class Transport[Allocated, Opened](abc.ABC):
         where None: a launch states more where its producer's issue loop holds more)."""
         self.takes_consumers(consumers)
         consumer = handoffs.Role("consumer", consumers)
-        if self.loads_on_role and self.places_on_role:
-            roles = (consumer, handoffs.Role("producer", warp=True, weight=0),
-                     handoffs.Role("issuer", warp=True, weight=0))
-        elif self.loads_on_role:
-            roles = (consumer, handoffs.Role("producer", weight=0))
-        else:
-            roles = (consumer,)
+        warp = self.places_on_role
+        loads = (handoffs.Role("producer", warp=warp, weight=0),) if self.loads_on_role else ()
+        issues = (handoffs.Role("issuer", warp=True, weight=0),) if self.loads_on_role and warp else ()
+        roles = (consumer, *loads, *issues)
         axis = "wg" if consumers > 1 or self.names_lone_consumer else None
         return handoffs.Schedule(roles, axis=axis, floor=producer if self.loads_on_role else None)
 
@@ -2192,13 +2117,13 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: handoffs.Joined = (), roles: bool = False,
-               emulated: int = 0) -> Callable:
+               emulated: exponentials.Emulation | None = None) -> Callable:
         """Launch a program over `grid` with the family's roles and any joined roles.
         Resident programs share the register file, scratch and accumulator storage. The
         entry issues prefetched views before its launch wait. The first `scalars` inputs
         are tables, staged in scalar memory on TPU. Report emitted work separately from
-        `model_flops`, the work attributable to the model. `emulated`, the columns of each fp32 tile's
-        exponential the body emulates on the lanes (`kernel`'s)."""
+        `model_flops`, the work attributable to the model. `emulated`, the split of the body's
+        exponentials (`kernel`'s)."""
         del scalars  # GPU programs read tables directly from global memory.
         groups, budget = self._launch_roles(consumers, cluster, joined, producer=producer, moves=moves,
                                             programs=resident, tmem=tmem)
@@ -2256,6 +2181,10 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     turns = 1
     """The accumulator turns its tiles take: one, its consumers store a tile once its products are done;
     two, a tile's epilogue reads one turn while the next tile's products fill the other (`Tcgen05Rings`)."""
+
+    def turned(self, turns: int) -> "Family | None":
+        """It taking `turns` accumulator turns (a tile's `turns`): itself at its own, else None."""
+        return self if turns == self.turns else None
 
     @property
     def register_step(self) -> int:

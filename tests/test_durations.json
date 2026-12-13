@@ -2814,6 +2814,11 @@ null,
 null,
 270794752
 ],
+"tests/test_armada_ci.py::test_a_stalled_pytests_threads_say_which_still_compute": [
+1.473,
+null,
+216178688
+],
 "tests/test_armada_ci.py::test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on": [
 20.923,
 null,
@@ -2833,6 +2838,11 @@ null,
 4.972,
 null,
 270794752
+],
+"tests/test_armada_ci.py::test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named": [
+0.175,
+null,
+223621120
 ],
 "tests/test_armada_ci.py::test_an_open_after_the_tests_ended_is_the_records_input": [
 4.913,
@@ -2873,16 +2883,6 @@ null,
 4.661,
 null,
 311541760
-],
-"tests/test_armada_deadlines.py::test_a_stalled_pytests_threads_say_which_still_compute": [
-1.473,
-null,
-216178688
-],
-"tests/test_armada_durations.py::test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named": [
-0.175,
-null,
-223621120
 ],
 "tests/test_armada_file_store.py::test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_prefix": [
 0.007,

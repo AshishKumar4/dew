@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import INTERPRETS, interprets
+from map_judge import marked_seeds
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, sigmoid, softplus
 
@@ -311,8 +312,9 @@ that decay a head, every leaf but the entering memory's gradient; each key its o
 keys, against Kimi's delta attention, every leaf."""
 
 
+@pytest.mark.check1_shards(seeds=16, per_task=8)
 @pytest.mark.parametrize('case', KEY_DECAY_CASES)
-def test_a_key_decays_read_erase_on_the_template_is_as_exact_as_its_reference(case):
+def test_a_key_decays_read_erase_on_the_template_is_as_exact_as_its_reference(case, request):
     """The delta rule erasing along reads of its own under a decay a key dimension (PKDA's) on the template,
     16-bit (the system's rows the reads' in its own pairs and the intra walk, its weights the reads' and its
     decayed keys the keys' apart, `chunk_forward._paired` and `_key_weighted`; its backward's the same,
@@ -327,10 +329,11 @@ def test_a_key_decays_read_erase_on_the_template_is_as_exact_as_its_reference(ca
     leaf, the keys' gradient its reads' and its own summed, which check 1 holds to fla's recorded sites
     (`test_recurrence_mosaic_gradient`): a read's decay taken from another key's, or a term lost between the
     reads' gradient and the keys', moves it far past. fla's recorded PKDA sites hold it once its recorded
-    fixture lands (rows 1459, 12696)."""
+    fixture lands (rows 1459, 12696). Its seeds two tasks' (a task of all 16 ran past a task's bound)."""
     dew, reference, truth, draw = KEY_DECAY_CASES[case]
     assert_as_exact(jax.jit(dew), jax.jit(reference), draw,
-                    f"a key decay's read erase on the template: {case}", seeds=SEEDS, truth_fn=jax.jit(truth))
+                    f"a key decay's read erase on the template: {case}", seeds=marked_seeds(request),
+                    truth_fn=jax.jit(truth))
 
 
 def test_the_squash_saturated_keeps_the_centers_and_moments_gradients():

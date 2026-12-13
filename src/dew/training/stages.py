@@ -335,8 +335,8 @@ class StageLocal:
         count, `afresh`'s schedules), gives its moving arrays over the same way."""
         stack = functools.partial(self.state, convert=self.staged)
         placement = validated(self.stacked_shapes(state))
+        from dew.distributed.host import released
         from dew.state import apart, together  # read where called, as this module reads dew.state's types
-        from dew.training.planning import released
 
         given = () if not consumed or sources is None else apart(sources)[0]
         if not self.sites:
@@ -354,7 +354,7 @@ class StageLocal:
 
         # Placed whole giving the handed arrays over (`donate`, where a placement other than theirs copies
         # them), then stacked giving the placed ones over; the handed arrays no placement or stacking
-        # aliased are freed after (`planning.released`), as nothing reads the handed state again: a
+        # aliased are freed after (`host.released`), as nothing reads the handed state again: a
         # placement JAX reshards by slicing gives nothing over, and a layer stacked anew aliases nothing.
         (handed, frozen), (moving_laid, frozen_laid) = apart(state), apart(laid)
         moving = jax.device_put(handed, moving_laid, donate=True)

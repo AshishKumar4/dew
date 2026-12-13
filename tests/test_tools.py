@@ -31,11 +31,6 @@ CLAIMS = json.loads((FIXTURES / "provenance.json").read_text())["references"]
 
 
 # ---------------------------------------------------------------------------
-# tools/saved_runs_reference.py
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # tools/t5_reference.py
 # ---------------------------------------------------------------------------
 
@@ -841,6 +836,23 @@ SILU_SITE = ("import jax\nimport flax.linen as nn\nfrom jax.nn import silu\n"
 value, JAX's sigmoid (lines 5, 6, 7, 9); the package's own silu and logistic, which it is not."""
 
 
+HLO_SITE = ("import jax\n"
+            "def modules(executable: jax.stages.Compiled):\n"
+            "    read = executable.hlo_modules()\n"
+            "    later = executable.hlo_modules\n"
+            "    return read, later, executable.hlo_modules_count\n")
+"""SLOP035's site: an executable's `hlo_modules` called and passed on (lines 3, 4); an attribute that merely
+begins so, which it is not."""
+
+CHECKPOINT_SITE = ("def names(key, index):\n"
+                   "    named = key.startswith(\"checkpoint_name/\")\n"
+                   "    prefix = f\"checkpoint_name/{index}/\"\n"
+                   "    said = \"a name JAX writes as checkpoint_name/<result>/<name>\"\n"
+                   "    return named, prefix, said\n")
+"""SLOP036's site: JAX's checkpoint-name prefix as a literal and as an f-string's head (lines 2, 3); prose
+that mentions it mid-sentence, which it is not."""
+
+
 @pytest.mark.parametrize(("code", "site", "packages", "lines", "owner"), [
     ("SLOP025", ROLLOUT, ("rl", "objectives", "training"), (3, 5, 6, 8),
      ("src/sparx/nn/kernels/options.py",
@@ -851,11 +863,17 @@ value, JAX's sigmoid (lines 5, 6, 7, 9); the package's own silu and logistic, wh
      ("src/sparx/nn/precision.py", "import jax\nfine = jax.nn.softplus(1.0)\n")),
     ("SLOP031", SILU_SITE, ("nn", "rl", "objectives"), (5, 6, 7, 9),
      ("src/sparx/nn/activations.py", "import jax\nfine = jax.nn.silu(1.0)\n")),
-], ids=["outer program", "custom derivative", "softplus", "silu"])
+    ("SLOP035", HLO_SITE, ("training", "nn", "telemetry"), (3, 4),
+     ("src/sparx/telemetry/hlo.py",
+      "def compiled_modules(executable):\n    return executable.hlo_modules()\n")),
+    ("SLOP036", CHECKPOINT_SITE, ("training", "telemetry"), (2, 3),
+     ("src/sparx/training/live_buffers.py", "from jax.ad_checkpoint import checkpoint_names\n")),
+], ids=["outer program", "custom derivative", "softplus", "silu", "hlo modules", "checkpoint names"])
 def test_a_construct_built_outside_its_owner_module_is_reported(tmp_path, code, site, packages, lines, owner):
-    """SLOP025, SLOP026, SLOP030 and SLOP031: a construct one module of `src/<package>` owns (the compile
-    point's `OuterProgram`, JAX's custom derivatives, softplus, silu) is reported wherever its site builds it
-    in any package but that module, and not in the owner, the tests or the tools. Its findings alone: a custom
+    """SLOP025, SLOP026, SLOP030, SLOP031, SLOP035 and SLOP036: a construct one module of `src/<package>` owns
+    (the compile point's `OuterProgram`, JAX's custom derivatives, softplus, silu, an executable's HLO
+    modules; JAX's checkpoint names, which none of its own parses) is reported wherever its site builds it in
+    any package but that module, and not in the owner, the tests or the tools. Its findings alone: a custom
     derivative's site is SLOP028's too, which reads whether it declares its contract."""
     def found(root, files: dict[str, str]) -> list[tuple[str, int, str]]:
         return [entry for entry in linted(root, files) if entry[2] == code]

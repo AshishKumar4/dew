@@ -25,6 +25,18 @@ def drawing(tokens: int, width: int):
     return draw
 
 
+def _arms_and_references(arms: dict, refs: dict) -> tuple:
+    """Every arm's output by name, and the reference's at each arm's spans."""
+    def ours(q, k, v):
+        return {key: fn(q, k, v) for key, (_, fn) in arms.items()}
+
+    def reference(q, k, v):
+        by_tag = {tag: template.reference(q, k, v, spans) for tag, spans in refs.items()}
+        return {key: by_tag[tag] for key, (tag, _) in arms.items()}
+
+    return ours, reference
+
+
 def _grids(fn, *args) -> list[tuple]:
     found = []
     for eqn in equations(jax.make_jaxpr(fn)(*args).jaxpr):
@@ -67,20 +79,47 @@ def test_a_deferring_forward_is_on_par_interpreted(tokens, width, causals, sched
                 assert (min(HEADS * -(-tokens // 128), mps),) in grids, (name, grids)
             arms[f"{tag}-{name}"] = (tag, run_one)
 
-    def ours(q, k, v):
-        return {key: fn(q, k, v) for key, (_, fn) in arms.items()}
-
-    def reference(q, k, v):
-        by_tag = {tag: template.reference(q, k, v, spans) for tag, spans in refs.items()}
-        return {key: by_tag[tag] for key, (tag, _) in arms.items()}
-
+    ours, reference = _arms_and_references(arms, refs)
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"deferring forward {tokens} {width}",
                     seeds=SEEDS)
 
 
 @INTERPRETS
+def test_a_deferring_training_forward_is_on_par_interpreted():
+    """An H100's anchored training walk defers its PV a step under the next step's softmax
+    (`_deferred_trained`, FlashAttention 3's intra-warpgroup overlap), alone and with paired turns, causal and
+    full: its output from its split sums matches the reference interpreted (check 1)."""
+    from dew.nn.kernels.templates import attention_mosaic_forward as fwd, attention_mosaic_program
+
+    tokens, width = 128, 64
+    draw = drawing(tokens, width)
+    sm90 = generation.gpu_target("sm90")
+    family = attention_mosaic_program.bundle_of(attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA),
+                                                jnp.bfloat16, target=sm90)
+    arms, refs = {}, {}
+    for causal in (True, False):
+        spans = template.spans(tokens, tokens, ROWS, causal=causal)
+        tag = "causal" if causal else "full"
+        refs[tag] = spans
+        for turns in (None, True):
+            tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA, ahead=True, turns=turns)
+            assert fwd.logits_ahead(family, tiles, width, jnp.bfloat16, stages=2, training=True)
+
+            def run_one(q, k, v, *, spans=spans, tiles=tiles):
+                with _device(interpret=True, target=sm90), _pinned(tiles):
+                    return attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT,
+                                                    interpret=True)[0]
+
+            arms[f"{tag}-{'paired' if turns else 'alone'}"] = (tag, run_one)
+
+    ours, reference = _arms_and_references(arms, refs)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "deferring training forward", seeds=SEEDS)
+
+
+@INTERPRETS
 def test_a_packed_forwards_tile_walking_no_key_is_zero_interpreted():
-    """Row 13687: trailing all-padding query tile under deferred schedule writes finite zeros."""
+    """Row 13687: trailing all-padding query tile under deferred schedule writes finite zeros, its inference
+    walk's and its anchored training walk's, whose empty walk drains nothing."""
     tokens, padded = 256, 64
     ids = jnp.concatenate([jnp.repeat(jnp.arange(1, 3, dtype=jnp.int32), 96),
                            jnp.zeros(padded, jnp.int32)])[None]
@@ -90,13 +129,18 @@ def test_a_packed_forwards_tile_walking_no_key_is_zero_interpreted():
 
     def packed(q, k, v):
         with _device(interpret=True), _pinned(tiles):
-            return attention_mosaic.forward(q, k, v, spans, interpret=True)
+            return {"inference": attention_mosaic.forward(q, k, v, spans, interpret=True),
+                    "training": attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT,
+                                                         interpret=True)[0]}
 
     def held(out, _inputs):
-        assert np.isfinite(out).all() and not np.asarray(out)[..., tokens - padded:, :, :].any()
+        for walked in out.values():
+            assert np.isfinite(walked).all() and not np.asarray(walked)[..., tokens - padded:, :, :].any()
 
-    assert_as_exact(jax.jit(packed), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
-                    draw, "packed deferred PV", seeds=SEEDS, held=held)
+    def reference(q, k, v):
+        return dict.fromkeys(("inference", "training"), template.reference(q, k, v, spans))
+
+    assert_as_exact(jax.jit(packed), jax.jit(reference), draw, "packed deferred PV", seeds=SEEDS, held=held)
 
 
 @COMPILES_ON_CPU
@@ -116,6 +160,16 @@ def test_deferred_derivation_and_rewalk_invariants():
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
         cfg = op.derived(ba, target)
         assert isinstance(cfg, attention_mosaic.Tiles) and cfg.ahead is True, cfg
+        # Its anchored training walk defers at width 64, unpinned (`MosaicForward._with_mode`), and not at
+        # width 256 (`DEFERRED_TRAINING_WIDTH`).
+        trained = op.bind(*args, residuals=template.Kept.SPLIT, interpret=False)
+        trained_cfg = op.derived(trained, target)
+        assert isinstance(trained_cfg, attention_mosaic.Tiles) and trained_cfg.ahead is None, trained_cfg
+        q64, k64 = (jax.ShapeDtypeStruct((1, tokens, heads, 64), jnp.bfloat16) for heads in (16, 4))
+        n_op, n_args = attention_mosaic._forward_call(q64, k64, k64, spans, None, scale=None,
+                                                      natural=attention_mosaic.NATURAL)
+        narrow = n_op.derived(n_op.bind(*n_args, residuals=template.Kept.SPLIT, interpret=False), target)
+        assert isinstance(narrow, attention_mosaic.Tiles) and narrow.ahead is True, narrow
         fam = attention_mosaic.bundle_of(cfg, q256.dtype, target=target)
         assert fwd.ring_stages(fam, cfg, tokens) == 2 and not fwd.pairs_turns(fam, cfg)
         assert fwd.pairs_turns(fam, dataclasses.replace(cfg, turns=True))

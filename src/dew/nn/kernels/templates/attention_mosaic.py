@@ -23,6 +23,7 @@ from dew.nn.kernels.templates import (
     cost,
     mosaic,
     mosaic_sm90,
+    mosaic_sm100,
     placed,
     product,
     report,
@@ -78,7 +79,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_halves
+from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_widths
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -130,6 +131,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     mixed_operands,
     most_consumers,
     named_layouts,
+    peaks_tiles,
     placed_scratch,
     reducing,
     refused,
@@ -546,7 +548,12 @@ class MosaicForward(_Mainloop[Tiles]):
             return config  # Let pinnable diagnose an unavailable family.
         config = self._with_mode(ba, config, target)
         if config != config.main_walk():
-            return config.main_walk() if config.natural_form or self._unrewalked(ba) else config
+            # A role-placed family's anchored training walk keeps the relaunch it names for its peaks
+            # (`peaks_tiles`), which no rewalk of an unrewalked call needs.
+            peaked = (ba.arguments.get("residuals") is Kept.SPLIT
+                      and bundle_of(config, query.dtype, target=target).places_on_role)
+            unneeded = config.natural_form or (self._unrewalked(ba) and not peaked)
+            return config.main_walk() if unneeded else config
         if config.natural_form:
             return config
         return self._relaunched(ba, config, target) or config
@@ -587,11 +594,12 @@ class MosaicForward(_Mainloop[Tiles]):
         if config.mode is not None:
             config = dataclasses.replace(config, mode=None)
         args = ba.arguments
+        family = bundle_of(config, args["query"].dtype, target=target)
+        # A training walk defers its PV as an inference walk does (`_deferred_trained`), its mode none.
+        config = self._deferring(ba, family, config, target)
         if args.get("residuals") is Kept.SPLIT:
             return config
-        family = bundle_of(config, args["query"].dtype, target=target)
         in_place = self.rewalks_in_place(family, config, args["query"], args["value"], target)
-        config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
     def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: targets.GpuTarget) -> Tiles:
@@ -602,6 +610,9 @@ class MosaicForward(_Mainloop[Tiles]):
         if ring_stages(family, config, self.keys) < 2:
             # A deferring walk holds two ring slots (the previous step's values beside the next step's keys):
             # a single-slot walk has no second stage to overlap.
+            return config
+        if (ba.arguments.get("residuals") is Kept.SPLIT
+                and ba.arguments["value"].shape[-1] > DEFERRED_TRAINING_WIDTH):
             return config
         deferring = dataclasses.replace(config, ahead=True)
         ahead = self._ahead(ba, deferring, target)
@@ -625,6 +636,15 @@ class MosaicForward(_Mainloop[Tiles]):
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         """Check main launch legality, natural rewalk compatibility, and in-place `into_raw` fit."""
         if not self._launch_legal(ba, config, target):
+            return False
+        # A training walk's peaks launch on its own tiles where they are not the walk's (`peaks_tiles`): a
+        # family's that walks a row's peaks alone.
+        dtype = ba.arguments["query"].dtype
+        if (ba.arguments.get("residuals") is Kept.SPLIT
+                and (peaks := peaks_tiles(bundle_of(config, dtype, target=target), config)) is not config
+                and (not self._launch_legal(ba, peaks, target)
+                     or bundle_of(peaks, dtype, target=target).places_on_role
+                     or not self.within(self.registers(ba, peaks, peaks=True, target=target), peaks))):
             return False
         if not (config.natural_form or self._unrewalked(ba)):
             decides = self.deciding(ba, config, target=target)
@@ -651,6 +671,12 @@ class MosaicForward(_Mainloop[Tiles]):
         # products' scratch then none it takes (`Issuer.product_scratch`). Checked before `super().legal`
         # because `staged_bytes` calls `_products` -> `product_scratch`, which requires `ahead=True`.
         if family.places_on_role and not self._ahead(ba, config, target):
+            return False
+        # Its sums leave tensor memory a block of columns at a time (`placed`'s `stored`), an output hook
+        # taking each block as it leaves: one acting entry by entry.
+        hooked_width = _width(ba.arguments["value"].shape[-1], family, query.dtype)
+        if family.places_on_role and self.output_mod is not None and not forward_block_plan(
+                (config.block_q, hooked_width), config.columns, self.out_dtype, self._output).pointwise:
             return False
         # A borrowed-key walk releases its key slot in the same step as its value read.
         if self.reads_key_slot(family) and self._ahead(ba, config, target):
@@ -1003,9 +1029,17 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def held(self, ba: tokamax.BoundArguments, config: Tiles, *, decides: bool | None = None,
              masked: bool = False) -> bool:
-        return (self.within(self.registers(ba, config, decides=decides, masked=masked), config)
-                and (ba.arguments.get("residuals") is not Kept.SPLIT
-                     or self.within(self.registers(ba, config, peaks=True, decides=decides), config)))
+        if not self.within(self.registers(ba, config, decides=decides, masked=masked), config):
+            return False
+        if ba.arguments.get("residuals") is not Kept.SPLIT:
+            return True
+        # Its peaks launch's at that launch's tiles (`peaks_tiles`), once a role-placed walk names the
+        # relaunch they run on (`_relaunched`; `legal` holds them there).
+        dtype = ba.arguments["query"].dtype
+        peaks = peaks_tiles(bundle_of(config, dtype), config)
+        if peaks is not config and bundle_of(peaks, dtype).places_on_role:
+            return True
+        return self.within(self.registers(ba, peaks, peaks=True, decides=decides), peaks)
 
     def _rewalk_admitted(self, ba: tokamax.BoundArguments, launched: Tiles,
                          target: targets.GpuTarget) -> bool:
@@ -1013,12 +1047,17 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _relaunched(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
-        """Attach the largest legal natural rewalk dividing `config` (or fallback family rewalk)."""
-        config = config.main_walk()
-        if self._unrewalked(ba):
-            return config
+        """Attach the largest legal natural rewalk dividing `config` (or fallback family rewalk); a
+        role-placed family's anchored training walk, which rewalks none, its fallback family's for its peaks
+        launch (`peaks_tiles`), the one a completed config names kept."""
         query, value = ba.arguments["query"], ba.arguments["value"]
         family = bundle_of(config, query.dtype, target=target)
+        peaked = family.places_on_role and ba.arguments.get("residuals") is Kept.SPLIT
+        if peaked and config.relaunch_family is not None:
+            return config
+        config = config.main_walk()
+        if self._unrewalked(ba):
+            return self._rewalked_apart(ba, config, family, target, priced=priced) if peaked else config
         if not family.rewalks:
             return self._rewalked_apart(ba, config, family, target, priced=priced)
         decides = self.deciding(ba, config, target=target)
@@ -1175,7 +1214,8 @@ class MosaicForward(_Mainloop[Tiles]):
         base = forward_products(family, config, value_width, query.dtype, parts=self.parts,
                                 scaled=scaled, ahead=ahead, training=training,
                                 tmem_columns=target.tmem_columns)
-        if family.places_on_role and self.parts == 1:
+        if family.places_on_role and self.parts == 1 and not training:
+            # A training walk's launches take the base products (`_trained_launches` passes none).
             with_query = forward_products(family, config, value_width, query.dtype, parts=self.parts,
                                           scaled=scaled, ahead=ahead, training=training,
                                           query_width=query_width, tmem_columns=target.tmem_columns)
@@ -1297,21 +1337,41 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _placed_refusal(self, ba: tokamax.BoundArguments, hooks: Hooks, family: mosaic.Family
                         ) -> Refusal | None:
-        """Refusal reason for role-placed (`tcgen05.rows`) forwards, which require plain 16-bit inference."""
+        """Refusal reason for role-placed (`tcgen05.rows`) forwards: its consumer hands its issuer a step's
+        weights alone, the values' tiles the issuer's, so no walk whose weights read a value tile (a dropping,
+        scaled, bounded or rounded one) or splits its keys, and its sums start empty in tensor memory, so no
+        initial state holding values (sinks' valueless one its walk starts from); a score hook, an output hook
+        (entry by entry, its launch's legality), kept output rows, an anchored training walk (its peaks
+        another family's, `peaks_tiles`) and an fp32 output its own."""
         arguments = ba.arguments
-        query, value = arguments["query"], arguments["value"]
-        given = (arguments.get("initial"), hooks.drop, arguments.get("table"), arguments.get("sources"),
-                 arguments.get("scales"), hooks.score.fn, hooks.output.fn, self.query_mod)
+        value, initial = arguments["value"], arguments.get("initial")
+        given = (None if initial is None or initial.valueless else initial, hooks.drop,
+                 arguments.get("table"), arguments.get("sources"), arguments.get("scales"), self.query_mod)
         walked = (self.scaled or self.bounded or self.masked or self.subtracted or self.splits > 1
-                  or self.rounds is not None or arguments.get("residuals") is Kept.SPLIT)
+                  or self.rounds is not None)
         if any(each is not None for each in given) or walked or self.parts > 1:
-            return Refusal('hooks', f"{family.name}'s consumer gives its issuer a plain inference walk's "
-                           "weights alone: no hook, initial state, dropout, cache, scaled, split or training "
-                           "walk")
-        if self.out_dtype not in (None, jnp.dtype(query.dtype).name) or not family.keeps_sums(value.shape[3]):
-            return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory, its output the "
-                           "query's dtype")
+            return Refusal('hooks', f"{family.name}'s consumer gives its issuer a step's weights alone, its "
+                           "sums in tensor memory: no initial state holding values, query prologue, dropout, "
+                           "cache, scaled, bounded, rounded or key-split walk")
+        if not family.keeps_sums(value.shape[3]):
+            return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
+        held = (arguments.get("residuals") not in (None, Kept.NONE) or hooks.output.fn is not None
+                or initial is not None or hooks.score.fn is not None)
+        if held and value.shape[3] > ROWS_HELD_WIDTH:
+            return Refusal('hooks', f"{family.name}'s consumer holds a training, hooked or resumed walk's "
+                           f"state beside its blocks' reads to width {ROWS_HELD_WIDTH}")
         return None
+
+
+DEFERRED_TRAINING_WIDTH = 128
+"""The widest value width an anchored training walk defers its PV at (`MosaicForward._deferring`): an H100's
+width-256 training walk deferring on two consumers at 64 x 16 counted 291 registers against the 167 its
+proposal held, and stepped down to three consumers, which ptxas refused (C7602: 158 of 128)."""
+
+ROWS_HELD_WIDTH = 128
+"""The widest value width at which `tcgen05.rows`' consumer holds a training, hooked or resumed walk's state
+beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward spilled 68 and 152 bytes
+on one consumer (its register proposal 168, its count 453 and 901), where widths 64 compile spill-free."""
 
 
 def streams(query, target: targets.GpuTarget) -> bool:
@@ -1564,7 +1624,17 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # Its scratch as its launch allocates it (`placed_scratch`, the head widths as staged, `_width`).
         width, value_width = (_width(ba.arguments[name].shape[-1], family, query.dtype) // tiles.columns
                               for name in ("query", "value"))
-        halves = dq_halves(width * tiles.columns) if config.fused else ()
+        # A pair's products (`placed.Tcgen05PairedKeys`): none the interpreter runs (Pallas's interpreted
+        # tcgen05 takes no collective product), each CTA's half of a product's columns tcgen05's 2-CTA unit
+        # (16) apart (`_paired_blocks`: the step's queries' and its share of the head's columns), a fused dQ
+        # collective too (one `.cta_group` a kernel), dQᵀ's rows the head's width, tcgen05's 2-CTA M=128.
+        if family.pairs_product and (
+                ba.arguments["interpret"]
+                or any(columns % (family.cluster * mosaic_sm100.PAIRED_COLUMNS)
+                       for columns in (walked, width, value_width))
+                or (config.fused and width != placed.PAIRED_DQ_WIDTH)):
+            return False
+        halves = dq_widths(family, width * tiles.columns, walked) if config.fused else ()
         products = placed_scratch(family, walked, query.dtype, halves,
                                   (width, value_width) if family.holds_keys else (width,))["products"]
         return family.product_columns(products) <= (target.tmem_columns or 0)
@@ -1656,40 +1726,47 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return False
         return Template.legal(self, ba, config, target)
 
-    def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
-        """The config whose launches tcgen05's walked placements take for the call (`walked_layouts`,
-        `placed.Tcgen05Walked`), trying the fused keys-first launch first at the largest fitting query step,
-        then two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares. None where
-        the device has none or none fits."""
+    def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
+        """The configs whose launches tcgen05's walked placements take for the call (`walked_layouts`,
+        `placed.Tcgen05Walked`), on one CTA and over a pair (`placed.Tcgen05PairedKeys`), each where one fits,
+        which `derived` prices: the fused keys-first launch at the largest fitting query step where one fits;
+        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares. Empty
+        where the device has none or none fits."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
         base = next((layout for layout in backward_layouts(target.generation, query.dtype)
                      if not split_queries(layout)), None)
         if keys is None:
-            return None
+            return ()
         steps = walked_extents(keys, query.dtype, query.shape[1])
 
-        def keys_first(step: int, **tiles) -> BackwardTiles:
-            return BackwardTiles(**tiles, dkv_family=keys.name, dkv_consumers=keys.consumers,
-                                 dkv_blocks=(step, keys.rows))
+        def keys_first(step: int, dkv: mosaic.Family = keys, **tiles) -> BackwardTiles:
+            return BackwardTiles(**tiles, dkv_family=dkv.name, dkv_consumers=dkv.consumers,
+                                 dkv_blocks=(step, dkv.rows))
 
+        launches = (keys, found.get(placed.PAIRED_KEYS.name))
         if base is not None:
-            for step in steps:
-                fused = keys_first(step, block_q=step, block_k=step, stages=2, consumers=1, fused=True,
-                                   family=base.name)
-                if self.takes(ba, fused, target):
-                    return fused
+            fused = (next((config for step in steps for config in (keys_first(
+                step, dkv, block_q=step, block_k=step, stages=2, consumers=1, fused=True, family=base.name),)
+                if self.takes(ba, config, target)), None) for dkv in launches if dkv is not None)
+            if taken := tuple(config for config in fused if config is not None):
+                return taken
         if queries is None:
-            return None
+            return ()
         extents = walked_extents(queries, query.dtype, key.shape[1])
         column_pairs = sorted(((dq_cols, dkv_cols) for dq_cols in (1, 2, 4) for dkv_cols in (1, 2, 4)),
                               key=lambda pair: (sum(pair), pair))
-        two = (keys_first(step, block_q=queries.rows, block_k=walked, stages=2, consumers=queries.consumers,
-                          family=queries.name, columns=dq_cols,
-                          dkv_columns=None if dkv_cols == dq_cols else dkv_cols)
-               for dq_cols, dkv_cols in column_pairs for walked in extents for step in steps)
-        return next((config for config in two if self.takes(ba, config, target)), None)
+
+        def two(dkv: mosaic.Family) -> BackwardTiles | None:
+            configs = (keys_first(step, dkv, block_q=queries.rows, block_k=walked, stages=2,
+                                  consumers=queries.consumers, family=queries.name, columns=dq_cols,
+                                  dkv_columns=None if dkv_cols == dq_cols else dkv_cols)
+                       for dq_cols, dkv_cols in column_pairs for walked in extents for step in steps)
+            return next((config for config in configs if self.takes(ba, config, target)), None)
+
+        return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
+                     if config is not None)
 
     def ladder(self, ba: tokamax.BoundArguments, config: Hashable) -> tuple[Hashable, ...]:
         # The query blocks its derivation walks below `config`'s for its consumer's rows (`_query_walk`) on
@@ -1724,8 +1801,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         def build() -> tuple[BackwardTiles, ...]:
             if self._family(ba, target) is None:
                 return ()
-            if not self.query_only and (walked := self.walked(ba, target)) is not None:
-                return (self._deepened(ba, walked, target),)
+            if not self.query_only and (walked := self.walked(ba, target)):
+                return tuple(self._deepened(ba, config, target) for config in walked)
             return tuple(self.candidates(ba, target))
 
         return _cache.holding(_BACKWARD_OFFERED, key, build, DERIVATIONS_HELD)
@@ -2220,7 +2297,7 @@ def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         query = prologued(query, hooks.query.fn, hooks.query.sides)
         hooks = dataclasses.replace(hooks, query=NO_HOOK)
     return config, certified_walk(query, key, value, spans, hooks, scale=op.scale, natural=op.natural,
-                                  tiles=config, interpret=interpret, registered=registered,
+                                  tiles=config, interpret=interpret, scaled=op.scaled, registered=registered,
                                   tmem_columns=target.tmem_columns)
 
 

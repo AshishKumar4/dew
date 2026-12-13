@@ -151,7 +151,7 @@ def local_count(value: jax.Array) -> int:
 @dataclasses.dataclass
 class WindowCount:
     """The microbatches a window committed apart holds, counted on the host (row 15740,
-    `dew.training.compiler.StepCompiler.runner`, `dew.training.planning.Trials.profiled`): read from a
+    `dew.training.compiler.StepCompiler.runner`, `dew.training.guided.Trials.profiled`): read from a
     state's window where it is not the one it last returned (`read`, `returned`: its fill leaf, no other of
     the window's leaves held), each process its own (`local_count`), so no process waits on a round another
     does not enter; advanced a microbatch at a time, full every `size` (`filled`)."""

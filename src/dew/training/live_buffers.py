@@ -36,6 +36,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Protocol
 
 import jax
+from jax._src import ad_checkpoint
 
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import array_bytes, call_scratch, xla_gemm
@@ -766,12 +767,11 @@ def _cublas(maker) -> bool:
 
 
 def _result_name(maker, index: tuple[int, ...]) -> tuple[str, ...]:
-    """JAX tags each result with one key per name. Preserve punctuation and ignore names
-    belonging to siblings or a tuple that contains this result."""
+    """The names JAX's frontend attributes give `maker`'s result `index`, one key a name (`checkpoint_key`),
+    read back by JAX's own reader of them (`checkpoint_names`); none for a tuple that contains the result."""
     if len(index) > 1 or (not index and maker.shape.tuple_shapes):
         return ()
-    prefix = f"checkpoint_name/{index[0] if index else 0}/"
-    return tuple(sorted(key[len(prefix):] for key in maker.frontend_attributes.map if key.startswith(prefix)))
+    return ad_checkpoint.checkpoint_names(maker.frontend_attributes.map, index[0] if index else 0)
 
 
 def _role(maker, index: tuple[int, ...]) -> str:

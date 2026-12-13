@@ -36,6 +36,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -45,6 +46,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import jax
+import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew import _pool, _xla_flags
@@ -66,6 +68,7 @@ from dew._devices import (
 )
 from dew._isolated import Isolated, IsolatedFailure
 from dew.runtime_calls import RuntimeProbe, program_calls, runtime_probe, runtime_started
+from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_instructions
 from dew.telemetry.trace import collective
 
@@ -89,11 +92,15 @@ class Collectives:
     groups: frozenset[tuple[int, ...]] = frozenset()
     exchanges: frozenset[tuple[int, ...]] = frozenset()
     permutes: Mapping[tuple[int, ...], frozenset[tuple[int, int]]] = dataclasses.field(default_factory=dict)
+    estimated: bool = False
+    """Whether they are read off a program's shardings, its module unread (`split_over`): charged as it is
+    admitted, never taken as made by its run (`Resident.ran`) nor kept (`collectives_kept`)."""
 
     def __or__(self, other: Collectives) -> Collectives:
         joined = {clique: self.permutes.get(clique, frozenset()) | other.permutes.get(clique, frozenset())
                   for clique in {*self.permutes, *other.permutes}}
-        return Collectives(self.groups | other.groups, self.exchanges | other.exchanges, joined)
+        return Collectives(self.groups | other.groups, self.exchanges | other.exchanges, joined,
+                           self.estimated or other.estimated)
 
     def to_json(self) -> dict:
         return {"groups": sorted(map(list, self.groups)), "exchanges": sorted(map(list, self.exchanges)),
@@ -347,11 +354,16 @@ def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) ->
     its all-to-alls, however XLA states it, and its permutes' directed pairs on one clique of all its
     devices; a group whose positions lie past the assignment is taken as every device, and a send or a
     receive of no pairs read as connecting every pair. The communicators it read are kept under the digest
-    of Dew's own code, so a change to how it reads a program reads them again (`collectives_kept`)."""
+    of Dew's own code, so a change to how it reads a program reads them again (`collectives_kept`). A
+    program beyond what XLA serializes to read (`hlo.compiled_modules`) is read by its shardings
+    (`split_over`)."""
     groups: set[tuple[int, ...]] = set()
     exchanges: set[tuple[int, ...]] = set()
     pairs: set[tuple[int, int]] = set()
-    for instruction in hlo_instructions(program).values():
+    read_of = hlo_instructions(program)
+    if not read_of and isinstance(program, jax.stages.Compiled) and hlo.compiled_modules(program) is None:
+        return split_over(program, gpus)
+    for instruction in read_of.values():
         kind = collective(instruction.op)
         if kind is None:
             continue
@@ -368,6 +380,172 @@ def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) ->
         if kind in EXCHANGES:
             exchanges.update(taken)
     return Collectives(frozenset(groups), frozenset(exchanges), {gpus: frozenset(pairs)} if pairs else {})
+
+
+_EXPLICIT: weakref.WeakKeyDictionary[jax.stages.Compiled, Collectives] = weakref.WeakKeyDictionary()
+"""The collectives each multi-device GPU program Dew compiled states itself in its StableHLO (`Stated`), as
+positions in its device assignment: what `split_over` reads of a program its module goes unread of beside
+its shardings, the all-to-alls and permutes of its manual regions among them."""
+
+STATED = frozenset({"stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter",
+                    "stablehlo.all_to_all", "stablehlo.collective_permute", "stablehlo.custom_call",
+                    "sdy.mesh"})
+"""The operations `Stated` reads: the collectives, and the meshes a collective's groups may name."""
+
+
+@dataclasses.dataclass
+class Stated:
+    """The collectives a lowering's StableHLO states itself, its manual regions' (a shard_map's), by positions
+    in its device assignment, read an operation at a time (`read`, as a compile's one walk of its module
+    visits them, `compiling._requirements`): each all-gather's, all-reduce's and reduce-scatter's groups,
+    each all-to-all's and ragged all-to-all's (a custom call) as exchanges as well, and each permute's
+    pairs, a group stated by device or by its mesh's axes (as JAX states them under Shardy, its mesh inline
+    or a module's `sdy.mesh`, `along`); `undecoded` where one is stated in another form, an axis's part or
+    a mesh of devices in their own order, which leaves them unknown. What its partitioner adds later, its
+    shardings say (`split_over`)."""
+
+    groups: set[tuple[int, ...]] = dataclasses.field(default_factory=set)
+    exchanges: set[tuple[int, ...]] = dataclasses.field(default_factory=set)
+    pairs: set[tuple[int, int]] = dataclasses.field(default_factory=set)
+    along: list[tuple[bool, str, tuple[str, ...]]] = dataclasses.field(default_factory=list)
+    """Each group stated by a module's mesh's axes: whether an exchange's, the mesh's name and the axes."""
+    meshes: dict[str, dict[str, int] | None] = dataclasses.field(default_factory=dict)
+    """Each module mesh's axes' sizes by name, in order; None for one of devices in their own order."""
+    undecoded: bool = False
+
+    def read(self, op) -> None:
+        from jax.extend.mlir import ir
+        from jax.extend.mlir.dialects import sdy, stablehlo
+
+        def into(attribute, *, exchange: bool) -> None:
+            held, target = attribute.maybe_downcast(), self.exchanges if exchange else self.groups
+            if isinstance(held, ir.DenseIntElementsAttr) and np.array(held).ndim == 2:
+                # A group's padding (-1, where its groups are of unequal sizes) is no device.
+                target.update(tuple(int(each) for each in row if each >= 0) for row in np.array(held))
+                return
+            if not stablehlo.ReplicaGroupMeshAxesAttr.isinstance(attribute):
+                self.undecoded = True
+                return
+            grouped = stablehlo.ReplicaGroupMeshAxesAttr(attribute)
+            stated = list(ir.ArrayAttr(grouped.axes))
+            refs = [stablehlo.AxisRefAttr(ref) for ref in stated if stablehlo.AxisRefAttr.isinstance(ref)]
+            if len(refs) != len(stated) or any(ref.sub_axis_info is not None for ref in refs):
+                self.undecoded = True
+                return
+            axes, named = tuple(ref.name for ref in refs), grouped.mesh.maybe_downcast()
+            if isinstance(named, ir.FlatSymbolRefAttr):
+                self.along.append((exchange, named.value, axes))
+                return
+            mesh = stablehlo.MeshAttr(grouped.mesh)
+            inline = (stablehlo.MeshAxisAttr(each) for each in ir.ArrayAttr(mesh.axes))
+            sizes = {axis.name: axis.size for axis in inline}
+            rows = None if mesh.device_ids is not None else _along(sizes, axes)
+            self.undecoded |= rows is None
+            target.update(rows or ())
+
+        named, attributes = op.name, op.attributes
+        if named == "sdy.mesh":
+            mesh = sdy.MeshAttr(attributes["mesh"])
+            sizes = {axis.name: axis.size for axis in (sdy.MeshAxisAttr(each) for each in mesh.axes)}
+            self.meshes[ir.StringAttr(attributes["sym_name"]).value] = None if mesh.device_ids else sizes
+        elif named in ("stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter"):
+            into(attributes["replica_groups"], exchange=False)
+        elif named == "stablehlo.all_to_all":
+            into(attributes["replica_groups"], exchange=True)
+        elif named == "stablehlo.collective_permute":
+            held = attributes["source_target_pairs"].maybe_downcast()
+            if isinstance(held, ir.DenseIntElementsAttr) and np.array(held).ndim == 2:
+                self.pairs.update((int(source), int(target)) for source, target in np.array(held))
+            else:
+                self.undecoded = True
+        elif named == "stablehlo.custom_call" and "ragged_all_to_all" in str(attributes["call_target_name"]):
+            # Its groups in its backend config, a dictionary (`jax.lax.ragged_all_to_all`'s lowering).
+            config = attributes["backend_config"].maybe_downcast() if "backend_config" in attributes else None
+            if isinstance(config, ir.DictAttr) and "replica_groups" in config:
+                into(config["replica_groups"], exchange=True)
+            else:
+                self.undecoded = True
+
+    def collectives(self) -> Collectives | None:
+        """What it read, an exchange's group a group too, as the compiled module's reader takes them
+        (`collectives_of`); None where a group went undecoded."""
+        groups, exchanges = set(self.groups), set(self.exchanges)
+        for exchange, name, axes in self.along:
+            sizes = self.meshes.get(name)
+            rows = None if sizes is None else _along(sizes, axes)
+            if rows is None:
+                return None
+            (exchanges if exchange else groups).update(rows)
+        if self.undecoded:
+            return None
+        devices = tuple(range(1 + max((position for group in (*groups, *exchanges, *self.pairs)
+                                       for position in group), default=-1)))
+        return Collectives(frozenset(groups | exchanges), frozenset(exchanges),
+                           {devices: frozenset(self.pairs)} if self.pairs else {})
+
+
+def _along(sizes: dict[str, int], axes: tuple[str, ...]) -> list[tuple[int, ...]] | None:
+    """The groups along a mesh's `axes` (its axes' `sizes` by name, in order), the others held, as positions
+    in its device order; None where it names an axis the mesh holds none of."""
+    names = list(sizes)
+    if any(axis not in names for axis in axes):
+        return None
+    along = [names.index(axis) for axis in axes]
+    positions = np.moveaxis(np.arange(math.prod(sizes.values())).reshape(list(sizes.values())), along,
+                            range(-len(along), 0))
+    return [tuple(int(position) for position in row)
+            for row in positions.reshape(-1, math.prod(sizes[axis] for axis in axes))]
+
+
+def lowered(compiled: jax.stages.Compiled, stated: Stated) -> None:
+    """Keep what the lowering `compiled` was compiled from states of its collectives itself (`Stated`), for
+    `split_over`: read where Dew compiles a multi-device GPU program (`compiling.xla_compiled`)."""
+    read = stated.collectives()
+    if read is not None:
+        _EXPLICIT[compiled] = read
+
+
+def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectives:
+    """The communicators a compiled program whose module goes unread makes on `gpus`, estimated: a group
+    along each set of its mesh's axes one of its arguments' or results' shardings splits a dimension over,
+    each of those axes alone and every device together (a loss's reduction), the collectives XLA's
+    partitioner writes along them, beside those its StableHLO states itself (`lowered`), each placed as
+    its device assignment (its mesh's devices) orders them. A program whose lowering Dew did not read (one
+    its compilation cache loaded) has each group taken as an all-to-all's too and each axis's ring as a
+    permute's, what its manual regions may make."""
+    from dew.mesh import mesh_axes
+
+    shardings = [sharding for sharding in jax.tree.leaves((program.input_shardings, program.output_shardings))
+                 if isinstance(sharding, NamedSharding)]
+    mesh = shardings[0].mesh if shardings else None
+    if not isinstance(mesh, Mesh):
+        return Collectives(frozenset({gpus}) if len(gpus) > 1 else frozenset(), estimated=True)
+    place = {device: position for position, device in enumerate(mesh.devices.flat)}
+    axes: set[tuple[str, ...]] = {tuple(mesh.axis_names)}
+    for sharding in shardings:
+        # Its placement's axes (`partitions`), a sum it still carries (`reduced`) none of a placement's.
+        for entry in sharding.spec.partitions:
+            named = () if entry is PartitionSpec.UNCONSTRAINED else mesh_axes(entry)
+            axes.update({named, *((axis,) for axis in named)})
+    groups: set[tuple[int, ...]] = set()
+    rings: set[tuple[int, int]] = set()
+    for along in axes:
+        size = math.prod(mesh.shape[axis] for axis in along)
+        if size < 2:
+            continue
+        moved = [mesh.axis_names.index(axis) for axis in along]
+        for row in np.moveaxis(mesh.devices, moved, range(-len(moved), 0)).reshape(-1, size):
+            group = tuple(gpus[place[device]] for device in row)
+            groups.add(group)
+            if len(along) == 1:
+                rings.update(pair for index in range(size) for step in (1, -1)
+                             if (pair := (group[index], group[(index + step) % size]))[0] != pair[1])
+    stated = _EXPLICIT.get(program)
+    if stated is None:
+        made = Collectives(frozenset(groups), frozenset(groups), {gpus: frozenset(rings)} if rings else {})
+    else:
+        made = Collectives(frozenset(groups)) | Collectives.of(stated.to_json(), gpus)
+    return dataclasses.replace(made, estimated=True)
 
 
 PROGRAM_FLOOR = 8 << 20
@@ -484,7 +662,8 @@ class Resident:
             self.settled.add(key)
             if pending is None:
                 return
-            self.held = self.held | pending.made
+            if not pending.made.estimated:
+                self.held = self.held | pending.made
             for gpu in pending.gpus:
                 if gpu in before and gpu in after:
                     took = before[gpu] - after[gpu] - pending.charged.get(gpu, 0) - grown.get(gpu, 0)
@@ -521,10 +700,10 @@ class Resident:
                                        "program admitted that has not run need more than its GPUs have free "
                                        "outside XLA's pool now", {gpu: added.get(gpu, 0) for gpu in now},
                                        {gpu: now[gpu] for gpu in now})
-            if loaded is None:
+            if loaded is None and not made.estimated:
                 # A program of no identity, which no run of it is taken by, is held as made.
                 self.held = self.held | made
-            elif loaded.key not in self.settled and loaded.key not in self.pending:
+            elif loaded is not None and loaded.key not in self.settled and loaded.key not in self.pending:
                 own = needs.needed(made, room, runtime=False, made=self.held)
                 self.pending[loaded.key] = Pending(loaded.gpus, made, {
                     gpu: own.get(gpu, 0) for gpu in loaded.gpus})
@@ -652,7 +831,10 @@ def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
             return Collectives.of(found, gpus)
         except (IndexError, KeyError, TypeError, ValueError) as unread:
             _log.info("a program's kept communicators are read again from its text: %s", unread)
-    positions = collectives_of(program(), tuple(range(len(gpus)))).to_json()
+    read = collectives_of(program(), tuple(range(len(gpus))))
+    if read.estimated:
+        return dataclasses.replace(Collectives.of(read.to_json(), gpus), estimated=True)
+    positions = read.to_json()
     if path is not None:
         keep(path, positions, "a program's communicators")
     return Collectives.of(positions, gpus)

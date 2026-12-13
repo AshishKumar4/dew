@@ -34,6 +34,7 @@ from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
 from dew.nn.precision import (
+    accurate_exp,
     at_least_fp32,
     biased,
     compensated_add,
@@ -68,6 +69,15 @@ def state_precision() -> jax.lax.PrecisionLike:
     routes a dot to an emitter by its shape, and its CPU's elemental emitter takes no named algorithm (row
     5473)."""
     return effective_precision(exact_float32(None))
+
+
+def exp2(x) -> jax.Array:
+    """`2^x` of a decay's exponent to fp32's rounding on the device the program runs for
+    (`precision.accurate_exp`): its backend's own where that is so (a GPU's, a CPU's), else Dew's polynomial
+    on the vector unit (a TPU core's, whose own exp2 held the template's accurate forms far past the fp32
+    recurrence's distance from float64), the one exp2 of every exact decay form here (`plain_decay`, the fast
+    forms', takes the device's own)."""
+    return accurate_exp(x, base2=True)
 
 
 def portable(name: str, left, right):
@@ -184,9 +194,17 @@ def scanned_prefix(g, stage: Callable[[tuple], Callable[[int], tuple]], *, chunk
     product into the sum (`fma(g, log2(e), shifted)`), its rounding counted twice beside the Dekker residual
     that keeps it: the native prefix lost the residual the interpreted one kept, a key's gated write one
     bf16 step from the witness's at a tie."""
-    pair = prefix_terms(g)
+    return doubling_scan(prefix_terms(g), stage, chunk)
+
+
+def doubling_scan(pair: tuple, stage: Callable[[tuple], Callable[[int], tuple]], rows: int) -> tuple:
+    """A compensated scan of `pair`'s `rows` by doubling (Hillis-Steele's: `log2(rows)` steps, each row's
+    running pair added to the one `shift` rows away, `shift` doubling): `stage(pair)` a step's pair staged and
+    its reader, `reader(0)` its own rows, `reader(shift)` those `shift` rows away, zeros past the tile's
+    edge: a prefix where it reads above (`scanned_prefix`), a suffix where it reads below
+    (`own_pairs._doubled_suffix`)."""
     shift = 1
-    while shift < chunk:
+    while shift < rows:
         staged = stage(pair)
         pair = compensated_add(staged(0), staged(shift))
         shift *= 2
@@ -205,7 +223,7 @@ def raised(whole, part: jax.Array | float = 0.0):
     factors spill no launch where three do (ledger 2519), each set from `n` as a float (`power2`'s
     `integral`)."""
     n = _floor(whole)
-    return power2(jnp.exp2((whole - n) + part), n, reach=TWO_FACTOR_REACH, integral=True)
+    return power2(exp2(whole - n + part), n, reach=TWO_FACTOR_REACH, integral=True)
 
 
 def _floor(x):
@@ -289,7 +307,7 @@ def between(later, earlier):
     `plain_decay`), and the ports' ranges; a decay whose exponent is at most zero is `decay`'s; the
     template's ranges (`range_decay`) and a decay from the prefix's start are `raised`'s."""
     (whole, fraction), (other, its_fraction) = later, earlier
-    return jnp.exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
+    return exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
 
 
 def decay(later, earlier, *, plain: bool = False):
@@ -302,7 +320,7 @@ def decay(later, earlier, *, plain: bool = False):
     if plain:
         return plain_decay(later, earlier)
     (whole, fraction), (other, its_fraction) = later, earlier
-    return jnp.exp2(fraction - its_fraction) * exact_power2(jnp.maximum(whole - other, -127.0))
+    return exp2(fraction - its_fraction) * exact_power2(jnp.maximum(whole - other, -127.0))
 
 
 def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None):
@@ -759,17 +777,28 @@ def keys_gated_carried(state, keys: Callable[[int, int], Tile], values: Callable
     limbs, `mainloop.Call.write_keys`). One block's product as its issue takes it (its parts apart); several
     blocks' into one accumulator (`summed`, each block's gated keys formed as it is staged), not an
     accumulator a block, which spills."""
-    def gated(i, b):
-        return Transposed((keys(i, b).value().astype(jnp.float32) * gates[b][:, None]).astype(dtype))
+    writes = keys_gated_writes(keys, values, gates, dtype)
 
     def written(i):
         if len(gates) == 1:
-            return issue("write", gated(i, 0), values(0))
+            ((name, gated, block),) = writes(i)
+            return issue(name, gated(), block)
         assert summed is not None, "several blocks' writes sum into one accumulator"
-        return summed([("write", functools.partial(gated, i, b), values(b)) for b in range(len(gates))],
-                      state[i].shape)
+        return summed(writes(i), state[i].shape)
 
     return advance(state, decay, written)
+
+
+def keys_gated_writes(keys: Callable[[int, int], Tile], values: Callable[[int], Tile], gates: Sequence,
+                      dtype) -> Callable[[int], list]:
+    """`keys_gated_carried`'s write of key slice `i` as its products: `[("write", gated(i, b), values(b))]`
+    over the chunk's blocks of rows `b`, each block's keys gated by its tokens' `gates[b]` in fp32 and cast to
+    `dtype` as its product stages them (`gated(i, b)` called there), the values as they are: summed into one
+    accumulator, or onto a memory a walk keeps in its issuer's memory (`states._kept`)."""
+    def gated(i, b):
+        return Transposed((keys(i, b).value().astype(jnp.float32) * gates[b][:, None]).astype(dtype))
+
+    return lambda i: [("write", functools.partial(gated, i, b), values(b)) for b in range(len(gates))]
 
 
 def plain_decay(later: tuple, earlier: tuple = ()):
@@ -780,7 +809,10 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     where `range_decay`'s, `between`'s and `raised`'s exact exponents serve the accurate forms. Its range is
     theirs where a caller's exponent is a decay's, at most zero: it flushes where they flush. A pair past
     its token (a tile's upper triangle) may overflow to infinity, which every caller selects away; a factor
-    past one (a pair split at an anchor, `own_anchored`) keeps its guarded form."""
+    past one (a pair split at an anchor, `own_anchored`) keeps its guarded form. The device's own exp2, as
+    the references' (fla's, mamba_ssm's, and the portable math's on a TPU core, whose own exp2 is no
+    closer): the accurate forms' exponents alone take fp32's rounding (`exp2`), whose polynomial on a TPU
+    core slowed the template's 16-bit SSD forward by more than a third."""
     differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
     return jnp.exp2(functools.reduce(operator.add, differences))
 
@@ -1868,7 +1900,7 @@ def decay_gradient(pairs, after, leaving, memory, ending):
     token already (`summed_pairs`'), its ranges' (`summed_ranges` of `after` and `leaving`), and the memory's
     decay across the chunk, `memory` `[...]` its gradient `sum(S dS)`, through `exp2(ending)` (the chunk's
     last base-2 prefix) from the chunk's start, every token's."""
-    return pairs + summed_ranges(after, leaving) + (memory * jnp.exp2(ending))[..., None]
+    return pairs + summed_ranges(after, leaving) + (memory * exp2(ending))[..., None]
 
 
 def summed_pairs(pairs, issue: Issue = portable, columns: Callable[[jax.Array], jax.Array] | None = None, *,

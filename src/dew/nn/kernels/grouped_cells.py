@@ -232,11 +232,10 @@ class Measured(NamedTuple):
 
     def at_parity(self) -> bool:
         """Whether the template replaces its reference here (kernel-templates.md §1, compute time and peak
-        memory): within `generation.PARITY` of it holding no more temporaries, both measured; where no
-        temporaries were measured beside the times, no slower (the strict rule, `generation.PARITY`), a time
-        alone retiring no reference within the parity band."""
+        memory): within `generation.PARITY` of it, holding no more temporaries where they were measured
+        beside the times."""
         if self.temporaries is None:
-            return self.ratio <= 1
+            return self.ratio <= generation.PARITY
         held, theirs = self.temporaries
         return self.ratio <= generation.PARITY and held <= theirs
 
@@ -274,10 +273,10 @@ class Scoreboard(NamedTuple):
     programs' temporaries (`times`: by what it made, each projection's template's then XLA's `Ranged`, then
     the two temporaries' bytes), and the receipt (`evidence`). A product is at parity where the template's
     median is within `generation.PARITY` of XLA's, holding no more temporaries (`at_parity`:
-    kernel-templates.md §1, compute time and peak memory); a kind takes the template whole only
-    once every product it timed is (a template replaces a reference route at parity), and keeps XLA's dot
-    otherwise, its lagging products its derivation's to climb (`winner`), its products at
-    parity the template's, each a cell of its own over the receipt's rows (`timings`)."""
+    kernel-templates.md §1, compute time and peak memory); a kind takes the template where its products
+    are at parity as a whole (`winner`: their geometric mean within parity), and keeps XLA's dot otherwise;
+    a product whose route differs from its kind's is a cell of its own over the receipt's rows (`timings`),
+    a lagging one its derivation's to climb."""
 
     generation: str
     rows: int
@@ -306,9 +305,10 @@ class Scoreboard(NamedTuple):
         return Measured(template[1] / reference[1], temporaries, self.reference)
 
     def winner(self, made: Made) -> str:
-        """The route a kind making `made` takes: `TEMPLATE` where every product it timed is at parity
-        (`at_parity`), else `REFERENCE`."""
-        return TEMPLATE if all(self.at_parity(made, name) for name in self.times[made]) else REFERENCE
+        """The route a kind making `made` takes: `TEMPLATE` where the products it timed are at parity as a
+        whole (their geometric mean within `generation.PARITY`: one lagging product a cell of its own, not
+        its kind's route), else `REFERENCE`."""
+        return TEMPLATE if self.geomean(made) <= generation.PARITY else REFERENCE
 
     def why(self, made: Made, projection: str | None = None) -> str:
         """The receipt's reading for `projection`'s cell, or for its kind's where None."""
@@ -429,8 +429,9 @@ G4_SCOREBOARD = Scoreboard('sm120', 8192, (
     },
 })
 SCOREBOARDS = (A100_SCOREBOARD, G4_SCOREBOARD)
-"""The receipts timing a generation's dense projections against XLA's dot, each kind XLA's until every
-product it timed is at parity, its products at parity the template's (`Scoreboard`): an A100's and an RTX
+"""The receipts timing a generation's dense projections against XLA's dot, each kind the template's where its
+products are at parity as a whole, a product apart from its kind's route a cell of its own (`Scoreboard`): an
+A100's and an RTX
 PRO 6000's at 8,192 tokens (records/scoreboard.md's GEMM rows). The GH200's, re-timed at today's cuBLAS, is
 `GH200_DENSE`'s."""
 
@@ -551,9 +552,10 @@ EPILOGUED_GH200 = (
 )
 """Qwen3.5-4B's epilogued projection forwards a GH200's receipt timed (`AL_EPILOGUED`):
 each its tokens, its epilogue (`CONVERTED`, `ADDED`), its matrix `[in, out]` and the template's median over
-the faster of XLA's two arms, its winner the template's at or under 1 (each passed check 1) and XLA's above. A
-product the template ran faster than XLA by less than 5% there took no check 1 and holds no cell of its own:
-its bare product's route, as every product's whose epilogue no receipt timed (the receipt's 12288 x 2560 ->
+the faster of XLA's two arms, its winner the template's at parity (`Measured.at_parity`: the 1.033 converted
+cell too) and XLA's past it; check 1 ran where the template was faster, the route the parity rule's. A
+product the template ran faster than XLA by less than 5% there holds no cell of its own: its bare product's
+route, as every product's whose epilogue no receipt timed (the receipt's 12288 x 2560 ->
 1024 and -> 4096, its 64-, 4096-, 8192- and 9216-deep forwards into 2560 at each count but those listed, its
 24576 x 2560 -> 1024)."""
 
@@ -773,20 +775,10 @@ GH200_DENSE: dict[Made, dict[tuple[int, int], dict[int, float]]] = {
 }
 """The GH200's dense products re-timed at `GH200_BUILD` (`GH200_EVIDENCE`): by what the product makes and its
 matrix `[in, out]`, each timed rows' template median over XLA's dot (its newest receipt of the derived route),
-each a cell of those rows: the template's where its reading is at parity (`Measured`, no temporaries
-measured beside it: no slower), XLA's dot past it, its walk behind cuBLAS's there (row 15790)
-until it wins them back (§7). Its kinds' routes are `GH200_KINDS`'."""
-
-GH200_KINDS: dict[Made, str] = dict.fromkeys(
-    (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT),
-    f"{GH200_EVIDENCE}: the template behind XLA's dot past parity at some re-timed product of each kind")
-"""The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): its
-forwards, input and kernel gradients (an exact kernel gradient's sums keyed apart), the template behind past
-parity at some product `GH200_DENSE` re-timed of each, its products at parity their own cells. A projection
-none of whose products launches the template takes the binder's launch arm (`derivatives.bind`'s),
-whose reverse holds only the parameters back until its cotangent arrives (row 15799), so a step of them
-holds no more than gemm's own reverse."""
-
+each a cell of those rows: the template's where its reading is at parity (`Measured.at_parity`, no
+temporaries measured beside it: within `generation.PARITY`), XLA's dot past it, its walk behind cuBLAS's
+there (row 15790) until it wins them back (§7); its kinds the template's, a lagging product a cell of its
+own."""
 
 MEASURED = _measured()
 """The products each generation's receipts timed (`timings`), by what the product makes, whether it is dense

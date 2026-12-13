@@ -2,13 +2,19 @@
 that dot rounds it; `fused_gemm.analysis`' decisions, raises and costs from a region's shapes alone."""
 
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from generation_support import INTERPRETS
+from jax.ad_checkpoint import checkpoint_name
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import fused_gemm, generation
+from dew.nn import norms
+from dew.nn.kernels import formats, fused_gemm, generation
+from dew.nn.numerics import ACCURATE
 
 
 def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matrix():
@@ -105,3 +111,177 @@ def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     assert_as_exact(dew_fn, ref_fn, draw, label, truth_fn=truth, seeds=32)
 
 
+
+
+def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs():
+    """A region ending in a stated block-scaled quantize of its epilogue's value (`formats.MxFp8.quantized`,
+    `NvFp4Block.quantized` at a supplied tensor scale): its epilogue fused, the quantize's codec in the launch
+    and its codes and block scales stored in the stage's forms, read back bitwise the quantize's own beside
+    the epilogue's other output (fp32, so the launch sums as the product declares at any precision), whose
+    gradients hold check 1 against the region unfused; resident, its launch's residency judged on its own
+    bundle (`hooked_resident`); 64 rows priced too; a grouped product's refused, its block scales a dense
+    launch's alone to store transposed."""
+    given = jnp.float32(0.75)
+    quantizers = {"mxfp8": formats.MxFp8.quantized,
+                  "nvfp4": lambda y, scale: formats.NvFp4Block.quantized(y, scale)}
+
+    def region(recipe, sizes=None):
+        def run(x, w, bias, scale):
+            y = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32) + bias
+            value, quantize = y.astype(jnp.bfloat16), quantizers[recipe]
+            return y, quantize(value) if recipe == "mxfp8" else quantize(value, scale)
+        return run
+
+    def draw(seed):
+        rng = np.random.default_rng(1230 + seed)
+        return (jnp.asarray(rng.standard_normal((128, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((256,)), jnp.float32),
+                jnp.asarray(rng.standard_normal((128, 256)), jnp.bfloat16))
+
+    def arm(recipe, stage, *, quantized):
+        def run(x, w, bias, dy):
+            with generation.assumed("sm100"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+                (y, stated), pull = jax.vjp(lambda *a: fused_gemm.fused(region(recipe), *a, given),
+                                            x, w, bias)
+                grads = pull((dy.astype(y.dtype), jax.tree.map(jnp.zeros_like, stated)))
+            return (y, jax.tree.leaves(stated)) if quantized else (y, *grads)
+        return jax.jit(run)
+
+    def truth(x, w, bias, dy):
+        wide = (a.astype(jnp.float64) for a in (x, w, bias))
+        y, pull = jax.vjp(lambda x, w, bias: x @ w + bias, *wide)
+        return y, *pull(dy.astype(jnp.float64))
+
+    x, w, bias, _ = draw(0)
+    for recipe in quantizers:
+        with generation.assumed("sm100"):
+            with generation.chosen(grouped_matmul="mosaic"):
+                found = fused_gemm.analysis(region(recipe), x, w, bias, given)
+            grouped = fused_gemm.analysis(region(recipe, jnp.asarray([128], jnp.int32)), x, w[None], bias,
+                                          given)
+            # Rows no tcgen05 tile's 128 divides price their codec on whole tiles, never at the share's rows.
+            fewer = fused_gemm.analysis(region(recipe), x[:64], w, bias, given)
+        assert (fewer.epilogue.kernel, fewer.refused) == ("fused", None), fewer
+        # Resident: its tcgen05 launch's programs its own, the bare product's 128 rows mma.sync's.
+        assert (found.epilogue.kernel, found.launch.kernel, found.refused, found.resident) == (
+            "fused", "mosaic", None, True), found
+        assert found.fused_seconds < found.unfused_seconds, found
+        refused = (grouped.epilogue.kernel, grouped.epilogue.refusal.code)
+        assert refused == ("xla", "quantized_grouped"), grouped
+        with generation.run_precision(ACCURATE):
+            (fused_y, fused_q), (y, q) = (arm(recipe, stage, quantized=True)(*draw(0))
+                                          for stage in ("fused", "xla"))
+        np.testing.assert_array_equal(np.asarray(fused_y), np.asarray(y))
+        for got, want in zip(fused_q, q, strict=True):
+            assert got.dtype == want.dtype and got.shape == want.shape, (recipe, got, want)
+            np.testing.assert_array_equal(np.atleast_1d(np.asarray(got)).view(np.uint8),
+                                          np.atleast_1d(np.asarray(want)).view(np.uint8))
+        assert_as_exact(arm(recipe, "fused", quantized=False), arm(recipe, "xla", quantized=False), draw,
+                        f"fused_gemm {recipe} quantizing epilogue", truth_fn=truth, seeds=8)
+
+
+def test_a_quantizing_stage_its_launch_would_compute_otherwise_is_refused():
+    """A quantizing epilogue the launch would compute otherwise than the region declares is the epilogue
+    route's refusal, the region run as written: an fp32 product above the default precision read only
+    through the quantize, over a walk of several depth steps (its exact sums no stored output's,
+    `product.declared`), and a bf16 one there whose named fp32 value, a launch's output, would promote its
+    sums; under x64 an fp64 product, or an fp32 one the consumer widens before it quantizes (the codec reads
+    fp32), its launch XLA's (no kernel takes x64)."""
+    rng = np.random.default_rng(1232)
+    x = jnp.asarray(rng.standard_normal((128, 512)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((512, 256)) / 16, jnp.bfloat16)
+
+    def summed(x, w):
+        return formats.MxFp8.quantized(fused_gemm.product(x, w, out_dtype=jnp.float32,
+                                                          precision=jax.lax.Precision.HIGHEST))
+
+    def named(x, w):
+        y = fused_gemm.product(x, w, out_dtype=jnp.bfloat16, precision=jax.lax.Precision.HIGHEST)
+        return formats.MxFp8.quantized(checkpoint_name(y.astype(jnp.float32), "quantized"))
+
+    def wide(x, w):
+        return formats.MxFp8.quantized(fused_gemm.product(x, w, out_dtype=jnp.float64))
+
+    def widened(x, w):
+        return formats.MxFp8.quantized(fused_gemm.product(x, w, out_dtype=jnp.float32).astype(jnp.float64))
+
+    def refused(region, code, launch="mosaic"):
+        with generation.assumed("sm100"):
+            with generation.chosen(grouped_matmul=launch):
+                found = fused_gemm.analysis(region, x, w)
+            with generation.chosen(grouped_matmul="xla"):
+                fused = jax.tree.leaves(jax.jit(functools.partial(fused_gemm.fused, region))(x, w))
+        assert (found.epilogue.kernel, found.epilogue.refusal.code) == ("xla", code), found
+        for got, want in zip(fused, jax.tree.leaves(jax.jit(region)(x, w)), strict=True):
+            np.testing.assert_array_equal(np.atleast_1d(np.asarray(got)).view(np.uint8),
+                                          np.atleast_1d(np.asarray(want)).view(np.uint8))
+
+    for region in (summed, named):
+        refused(region, "quantized_sums")
+    with jax.enable_x64(new_val=True):
+        for region in (wide, widened):
+            refused(region, "quantized_width", launch="xla")
+
+
+@INTERPRETS
+def test_a_launch_quantizing_its_epilogue_stores_the_quantizes_bytes():
+    """The template's tcgen05 launch of a bf16 product whose epilogue quantizes it as MXFP8 (a B200's,
+    interpreted): its codes and its transposed block scales stored as the launch's forms store them, bitwise
+    the stated quantize's of the region run apart."""
+    rng = np.random.default_rng(1231)
+    x = jnp.asarray(rng.standard_normal((128, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((128, 128)) / 8, jnp.bfloat16)
+
+    def region(x, w):
+        y = fused_gemm.product(x, w, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
+        return formats.MxFp8.quantized(y)
+
+    def run(stage, launch):
+        with generation.assumed("sm100"), generation.chosen(gemm_epilogue=stage, grouped_matmul=launch):
+            return jax.tree.leaves(jax.jit(lambda *a: fused_gemm.fused(region, *a))(x, w))
+
+    for got, want in zip(run("fused", "mosaic"), run("xla", "xla"), strict=True):
+        np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+
+def test_a_fused_norms_launch_is_its_products_prologue():
+    """An RMS norm's fused launch (`norms.rms_normalized`'s Pallas kernel) before a product: its meaning
+    split as a written norm's (`norm_swiglu.norm_stage`), the rows' statistic in XLA and their scaling the
+    launch's prologue, its value and its gradients holding check 1 against the norm launched apart."""
+    def region(x, scale, w):
+        normed = norms.rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                      scale_after_cast=False, fp32_statistics=True, implementation="pallas")
+        return fused_gemm.product(normed, w, out_dtype=jnp.float32).astype(jnp.bfloat16)
+
+    def draw(seed):
+        rng = np.random.default_rng(1232 + seed)
+        return (jnp.asarray(rng.standard_normal((128, 128)), jnp.bfloat16),
+                jnp.asarray(1 + rng.standard_normal(128) / 8, jnp.float32),
+                jnp.asarray(rng.standard_normal((128, 96)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 96)), jnp.bfloat16))
+
+    def arm(stage):
+        def run(x, scale, w, dy):
+            # The norm's launch interpreted, as a CPU runs it for the H100 it is lowered for.
+            with (generation.assumed("sm90", interpreted=True),
+                  generation.chosen(gemm_prologue=stage, grouped_matmul="xla")):
+                out, pull = jax.vjp(lambda *a: fused_gemm.fused(region, *a), x, scale, w)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def truth(x, scale, w, dy):
+        def plain(x, scale, w):
+            return (x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + 1e-6) * scale) @ w
+        out, pull = jax.vjp(plain, *(a.astype(jnp.float64) for a in (x, scale, w)))
+        return out, *pull(dy.astype(jnp.float64))
+
+    x, scale, w, _ = draw(0)
+    with generation.assumed("sm90"), generation.routes() as routes:
+        jax.eval_shape(region, x, scale, w)
+    assert (generation.Choice.RMS_NORM, "pallas") in {(r.choice, r.kernel) for r in routes}, routes
+    with generation.assumed("sm90"):
+        found = fused_gemm.analysis(region, x, scale, w)
+    assert (found.prologue.kernel, found.refused) == ("fused", None), found
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a fused norm's launch as its prologue",
+                    truth_fn=truth, seeds=8)

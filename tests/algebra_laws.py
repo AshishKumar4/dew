@@ -36,7 +36,11 @@ import numpy as np
 import sympy
 from egglog import declarations
 from jax.extend import core as jcore
+from sympy.core.exprtools import factor_terms
+from sympy.core.function import expand
+from sympy.core.mul import Mul
 from sympy.core.numbers import oo
+from sympy.core.relational import Relational
 from sympy.core.sorting import default_sort_key
 from sympy.core.sympify import sympify
 from sympy.functions.elementary.miscellaneous import Max, Min
@@ -56,12 +60,17 @@ class Unlawful(ValueError):
 
 
 def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable, declared: Callable,
-            shapes: Mapping, walked: Mapping[str, int], mapped: Callable | None = None) -> None:
+            shapes: Mapping, walked: Mapping[str, int], mapped: Callable | None = None,
+            anchored: bool = False) -> None:
     """`LAWS` proven for forms `init(shapes)`, `step(state, tiles)`, `merge(a, b, shapes=)` and
     `finish(state, tiles, shapes=)` at `shapes`, `declared(**operands)` the function over the
     whole operands, each traced at its operands' own dtypes; `Unlawful` where a law fails. An output along the
     walked axis, which `finish` gives as None, is each tile's own (`mapped(tiles)`, `Derived.mapped`): the
-    tiles' joined along it are the declared function's."""
+    tiles' joined along it are the declared function's. A walk whose step keeps its anchor past a lag
+    (`anchored`, `derive.Reduction.lag`) reaches one state up to its anchor (each sum at the anchor it
+    carries), so its states' laws compare the two sides re-anchored at the larger of their anchors: each
+    merged with an empty state held there (an anchor its empty state holds at the least value, its sums
+    nothing)."""
     empty = init(shapes)
     tile_types = {name: jax.ShapeDtypeStruct(shape, dtype) for name, (shape, dtype) in shapes.items()}
     if not empty:
@@ -90,22 +99,34 @@ def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable
     def stepped(state, tile):
         return stepping(state, tile)
 
+    # A finish reads no walked operand, its others whole.
+    def finished_of(state, given):
+        return finish(state, {**dict.fromkeys(walked), **given}, shapes=shapes)
+
+    finishing = _program(finished_of, (state_types, whole_types))
     empty_symbols = tuple(_constant(part) for part in empty)
-    _equal("identity", merged(empty_symbols, states[0]), states[0])
-    _equal("identity", merged(states[0], empty_symbols), states[0])
-    _equal("associative", merged(merged(states[0], states[1]), states[2]),
-           merged(states[0], merged(states[1], states[2])))
-    _equal("consistent", stepped(states[0], tiles[0]), merged(states[0], stepped(empty_symbols, tiles[0])))
+    anchors = [any(element in (-oo, LEAST) for element in np.ravel(part)) for part in empty_symbols]
+    larger = np.frompyfunc(lambda first, second: _extremum(Max, first, second), 2, 1)
+
+    def alike(law, first, second):
+        if anchored:
+            held = tuple(np.asarray(larger(mine, theirs), object) if anchor else nothing
+                         for mine, theirs, nothing, anchor in zip(first, second, empty_symbols, anchors,
+                                                                  strict=True))
+            first, second = merged(first, held), merged(second, held)
+        _equal(law, first, second)
+
+    alike("identity", merged(empty_symbols, states[0]), states[0])
+    alike("identity", merged(states[0], empty_symbols), states[0])
+    alike("associative", merged(merged(states[0], states[1]), states[2]),
+          merged(states[0], merged(states[1], states[2])))
+    alike("consistent", stepped(states[0], tiles[0]), merged(states[0], stepped(empty_symbols, tiles[0])))
     walked_state = stepped(stepped(empty_symbols, tiles[0]), tiles[1])
     joined = {name: np.concatenate([tiles[0][name], tiles[1][name]], axis=walked[name])
               if name in walked else tiles[0][name] for name in shapes}
     joined_types = {name: jax.ShapeDtypeStruct(np.shape(value), shapes[name][1])
                     for name, value in joined.items()}
-    # A finish reads no walked operand, its others whole.
-    def finished_of(state, given):
-        return finish(state, {**dict.fromkeys(walked), **given}, shapes=shapes)
-
-    finished = _outputs(_evaluate(finished_of, (state_types, whole_types), (walked_state, whole)))
+    finished = _outputs(finishing(walked_state, whole))
     theirs = _outputs(_evaluate(lambda tile: declared(**tile), (joined_types,), (joined,)))
     mapping = _program(mapped, (tile_types,)) if mapped else None
     along = [_outputs(mapping(tile)) for tile in tiles] if mapping else None
@@ -175,7 +196,8 @@ PARAMETERS = {op.constructor for op in terms.WRITTEN.values() if op.arity != 3}
 def certified(declaration, shapes: Mapping, made) -> None:
     """Certify the same walk that supplied the witness's structure."""
     certify(init=made.init, step=made.step, merge=made.merge, finish=made.finish,
-            declared=declaration.function, shapes=shapes, walked=declaration.walked_axes, mapped=made.mapped)
+            declared=declaration.function, shapes=shapes, walked=declaration.walked_axes, mapped=made.mapped,
+            anchored=declaration.lag is not None)
 
 
 def _symbolic_tiles(shapes: Mapping, prefix: str) -> dict:
@@ -474,15 +496,31 @@ def _evaluated(pair) -> tuple:
 
 def _cases(mine, theirs):
     """Both sides with each comparison they hold (a mask's position against a key's, a sign) decided each way
-    in turn: an identity of every assignment is one of every realizable one. An assignment under which the
-    right side, the declared or the law's own, has no value is no case of the law."""
-    relations = sorted((mine - theirs).atoms(sympy.core.relational.Relational), key=str)
+    in turn, each comparison as its difference's sign (`_compared`): an identity of every assignment is one
+    of every realizable one. An assignment under which the right side, the declared or the law's own, has no
+    value is no case of the law."""
+    compared = {relation: _compared(relation) for relation in (mine - theirs).atoms(Relational)}
+    relations = sorted({relation for relation in compared.values()
+                        if isinstance(relation, Relational)}, key=str)
     for truths in itertools.product((sympy.true, sympy.false), repeat=len(relations)):
         decided = dict(zip(relations, truths, strict=True))
-        mine_case, theirs_case = mine.xreplace(decided), theirs.xreplace(decided)
+        # Each comparison as it is written decided by its class's truth: one rewritten in place would be
+        # written again by the expression holding it (a selection's condition), past the decision's reach.
+        held = {relation: decided.get(each, each) for relation, each in compared.items()}
+        mine_case, theirs_case = mine.xreplace(held), theirs.xreplace(held)
         if theirs_case.has(sympy.nan, sympy.zoo):
             continue
         yield decided, mine_case, theirs_case
+
+
+def _compared(relation):
+    """`relation` as its sides' difference against zero, that difference's exponentials split into their
+    terms' (`power_exp`) and its positive factors dropped: a comparison of one value at two anchors (a
+    state's sum against zero, `2**(a - m) s` and `s`) is one comparison, decided once, where two would be
+    decided apart, each way, in assignments no real value takes."""
+    difference = factor_terms(expand(relation.lhs - relation.rhs, power_exp=True))
+    kept = [factor for factor in Mul.make_args(difference) if not factor.is_positive]
+    return relation.func(Mul(*kept), 0)
 
 
 def _scaled_out(expression):

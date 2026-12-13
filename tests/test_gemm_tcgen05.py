@@ -121,6 +121,36 @@ def _tail_product(generation_name: str, rows: int, depth: int, width: int, progr
                      jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16))
 
 
+def _claimed_product(rows: int, depth: int, width: int):
+    """A dense bf16 forward at `TAIL_TILE` claimed (`Tiles.claimed`, a program a tile, each claimed as the
+    launch runs by its issuing warpgroup, `mosaic_sm100.CLAIMING`) on a B200, and its abstract operands."""
+    tiles = dataclasses.replace(TAIL_TILE, claimed=True)
+
+    def product(x, w, interpret=False):
+        with generation.assumed("sm100"):
+            return mosaic_gpu.gmm(x, w, jnp.asarray([rows], jnp.int32), tiles=tiles, transpose_rhs=False,
+                                  out_dtype=jnp.float32, interpret=interpret, dense=True,
+                                  multiprocessors=generation.gpu_target().multiprocessors)
+
+    return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16))
+
+
+def a_claimed_dense_product_stores_each_tile_its_programs_claim_on_a_b200():
+    """On a B200 (a GPU flow's cell, `test_gpu_gemm`), a dense product whose programs claim its tiles as they
+    run (`Tiles.claimed`: a program a tile, its issuing warpgroup claiming the next from the cluster launch
+    control) loads, multiplies and stores each tile as the static walk does: 512 tiles of distinct sums over
+    148 multiprocessors, each checked bitwise against the whole product (lowering the scheduler alone runs
+    none of that path)."""
+    rows, depth, width = 4096, 512, 4096
+    product, _ = _claimed_product(rows, depth, width)
+    x, w = (jax.random.randint(jax.random.key(key), shape, -1, 2).astype(jnp.bfloat16)
+            for key, shape in ((0, (rows, depth)), (1, (1, depth, width))))
+    got = jax.jit(product)(x, w)
+    expected = np.asarray(x, np.float32) @ np.asarray(w[0], np.float32)
+    np.testing.assert_array_equal(np.asarray(got, np.float32).reshape(expected.shape), expected)
+
+
 @INTERPRETS
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(generation_name):
@@ -208,6 +238,7 @@ COMPILED = {
                                       lambda: _rounded_gated(dataclasses.replace(TILE, block_n=128))),
     "balanced tail, B200": ("sm100", lambda: _tail_product("sm100", 4096, 4096, 4096)),
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
+    "dense, claimed, B200": ("sm100", lambda: _claimed_product(4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
@@ -523,3 +554,32 @@ def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
                                                                                 tiling.Tiles)}
     assert (grouped_matmul.MosaicGmm, "tcgen05.pair") in side_by_side, side_by_side
     assert (grouped_matmul.MosaicTgmm, "tcgen05.pair") not in side_by_side, side_by_side
+
+
+def test_a_launch_walking_a_fixed_wave_of_programs_takes_no_claimed_tile():
+    """A claimed tile (`Tiles.claimed`) is taken only by a launch scheduling its claims through its grid and
+    `persist` (`mosaic_gpu.gmm`'s): a grouped forward's, as it takes the tile unclaimed; never a kernel
+    gradient's or a symmetric product's, each a fixed wave of programs (`mosaic_tgmm.tgmm`, `syrk.syrk`),
+    which took a claimed tile's budget and launched it unclaimed."""
+    from dew.nn.kernels.templates.gemm import syrk
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+    forward, gradient = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
+    taken = []
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        for op, bound in ((forward, forward.bind(bf16((4096, 4096)), bf16((1, 4096, 4096)), sizes,
+                                                 out_dtype="float32", trans_rhs=False, interpret=False)),
+                          # Dense, its rows' stage read as loaded: no stage a role rewrites, which a claim
+                          # refuses apart.
+                          (gradient, gradient.bind(bf16((4096, 4096)), bf16((4096, 4096)), sizes, (),
+                                                   out_dtype="float32", interpret=False, dense=True)),
+                          (syrk.MOSAIC_SYRK, syrk.MOSAIC_SYRK.bind(bf16((1, 4096, 4096)), None,
+                                                                  transpose=False, out_dtype="bfloat16",
+                                                                  interpret=False))):
+            tile = dataclasses.replace(op.derived(bound, target), cluster=1, splits=1, pingpong=False,
+                                       family="tcgen05")
+            taken.append((op.candidate(bound, tile, target),
+                          op.candidate(bound, dataclasses.replace(tile, claimed=True), target)))
+    assert taken == [(True, True), (True, False), (True, False)], taken

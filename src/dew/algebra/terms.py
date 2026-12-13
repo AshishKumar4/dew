@@ -1226,19 +1226,47 @@ class _Identity:
         return isinstance(other, _Identity) and other.held is self.held
 
 
+_RESOLVED: contextvars.ContextVar[dict[tuple[int, Callable], tuple[tuple, str]] | None] = (
+    contextvars.ContextVar("resolved", default=None))
+"""Each nested program's resolved opaques' digest (`opaque`), by the identity of its opaques (the tuple
+`jaxpr_digest` holds for its body, which every key of that body shares; held beside its digest, so its
+identity names it while the call lasts) and the resolver, within one outermost resolving call and the calls
+its `resolve` makes."""
+
+
 def opaque(key, *, resolve: Callable[..., Hashable] | None = None) -> Hashable:
     """Replace identity-only parameters with their type names for a portable description.
     A consumer with a narrower vocabulary can also supply their values by `resolve`, including
-    those of nested programs. It must decline values it cannot identify."""
+    those of nested programs. It must decline values it cannot identify. A nested program
+    (`_SubKey`, one a DAG shares among the equations calling it) is resolved once a call and stands as
+    its structural digest beside the digest of its resolved opaques: written out at every call of it, a
+    kernel body's nested calls grew its description exponentially in their depth. The resolved digest is
+    held by the opaques' identity, never by `_SubKey` equality, which is weaker than what `resolve` reads
+    (a JAX abstract ref compares equal across kinds `resolve` tells apart)."""
+    if resolve is None:
+        return _opaque(key, None, {})
+    if (held := _RESOLVED.get()) is not None:
+        return _opaque(key, resolve, held)
+    resolving: dict[tuple[int, Callable], tuple[tuple, str]] = {}
+    with _records.scoped(_RESOLVED, resolving):
+        return _opaque(key, resolve, resolving)
+
+
+def _opaque(key, resolve: Callable[..., Hashable] | None,
+            resolved: dict[tuple[int, Callable], tuple[tuple, str]]) -> Hashable:
     if isinstance(key, tuple) and len(key) == 3 and key[0] == "object":
         if resolve is None:
             return key[:2]
         value = key[2]
         if isinstance(value, _SubKey):
-            return (*key[:2], value.digest, opaque(value.opaques, resolve=resolve))
+            named = (id(value.opaques), resolve)
+            if (found := resolved.get(named)) is None:
+                parts = repr(_opaque(value.opaques, resolve, resolved)).encode()
+                found = resolved[named] = (value.opaques, hashlib.blake2b(parts, digest_size=20).hexdigest())
+            return (*key[:2], value.digest, found[1])
         return (*key[:2], resolve(value.held if isinstance(value, _Identity) else value))
     if isinstance(key, tuple):
-        return tuple(opaque(part, resolve=resolve) for part in key)
+        return tuple(_opaque(part, resolve, resolved) for part in key)
     return key
 
 
@@ -2024,7 +2052,7 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
     # An abstract scalar: the pass reads a jit's trace after it is made, where a process compiling for a
     # device it does not hold (a compile-only GPU) places no array.
     scalar = jax.ShapeDtypeStruct((), jnp.float32)
-    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, -a, jnp.maximum(a, a), jnp.exp(a),
+    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, -a, jnp.maximum(a, a), a > a, jnp.exp(a),
                                        jnp.log1p(a), jnp.expm1(a), jax.lax.rsqrt(a),
                                        jax.lax.integer_pow(a, -1),
                                        *(a.astype(narrow).astype(jnp.float32) for narrow in WIDENED)))(scalar)
