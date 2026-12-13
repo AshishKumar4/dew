@@ -675,6 +675,53 @@ def test_the_tpu_launches_gradients_hold_check_1(case):
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
 
+TPU_WALKS = {
+    "forward, tiles of three steps": ("forward", (512, 384, 256), (512,)),
+    "forward, tiles of one step": ("forward", (384, 128, 256), (384,)),
+    "grouped forward, its groups ragged and its last empty":
+        ("forward", (512, 256, 256), (128, 0, 200, 184, 0)),
+    "kernel gradient, tiles of two steps": ("kernel gradient", (256, 256, 384), (256,)),
+    "grouped kernel gradient, its groups of one step, three, none and none last":
+        ("kernel gradient", (512, 256, 256), (128, 0, 384, 0)),
+}
+"""A TPU core's launches over several 128 x 128 x 128 tiles (`rows`, `depth`, `width`; its groups' rows):
+dense tiles each stored whole (both staging slots in turn), grouped tiles walking their groups' steps (one,
+three, none), a launch whose last tiles walk none."""
+
+
+@runs("v5e")
+@pytest.mark.parametrize("case", list(TPU_WALKS))
+def test_a_tpu_launch_copies_its_next_tiles_blocks_and_its_tiles_out_while_it_walks(case):
+    """A TPU core's persistent launch (`mosaic_tpu.VmemRings.persist`) copies each tile's first blocks under
+    the tile before it and each whole tile out under the tile after it, its results exactly a plain
+    product's: interpreted, every copy lands only where it is awaited, so a block or a tile read or rewritten
+    before its copy's wait reads another's. Integer operands, whose sums fp32 holds exactly."""
+    from dew.nn.kernels.templates.gemm import mosaic_gpu
+
+    role, (rows, depth, width), sizes = TPU_WALKS[case]
+    rng = np.random.default_rng(0)
+    groups = len(sizes)
+    dense = groups == 1
+    x = rng.integers(-7, 8, (rows, depth)).astype(np.float32)
+    tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
+    starts = np.cumsum((0, *sizes))
+    with generation.assumed("v5e"):
+        if role == "forward":
+            w = rng.integers(-7, 8, (groups, depth, width)).astype(np.float32)
+            found = mosaic_gpu.gmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(w, jnp.bfloat16),
+                                   jnp.asarray(sizes, jnp.int32), tiles=tiles, transpose_rhs=False,
+                                   out_dtype=jnp.bfloat16, multiprocessors=1, interpret=True, dense=dense)
+            expected = np.concatenate([x[lo:hi] @ w[g] for g, (lo, hi) in enumerate(zip(starts, starts[1:]))])
+            expected = jnp.asarray(expected, jnp.bfloat16)
+        else:
+            dy = rng.integers(-7, 8, (rows, width)).astype(np.float32)
+            found = mosaic_tgmm.tgmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(dy, jnp.bfloat16),
+                                     jnp.asarray(sizes, jnp.int32), tiles=tiles, out_dtype=jnp.float32,
+                                     multiprocessors=1, interpret=True, dense=dense)
+            expected = np.stack([x[lo:hi].T @ dy[lo:hi] for lo, hi in zip(starts, starts[1:])])
+    np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
+
+
 KERNEL_GRADIENT_CELLS = [
     pytest.param(None, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma"), False, id="3-way split"),
     pytest.param(None, tiling.Tiles(64, 64, 64, 2, 1, splits=5, family="wgmma"), False, id="5-way split"),
