@@ -35,7 +35,7 @@ SEEDS = 8
 CHOICES = frozenset({"mxfp8", "nvfp4_block", "mx_quantize", "nvfp4_quantize"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run its
 format's choice `mosaic_gpu` and every choice outside `CHOICES` at XLA; a cell's operands quantized by its
-format's launch where a receipt names its generation (`mx_quantize.RECEIVED`, `nvfp4_quantize.RECEIVED`)."""
+format's launch where its selector defaults to it (`mx_quantize.takes_launch`, `nvfp4_quantize.RECEIVED`)."""
 KERNELS = {"mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}),
            "mx_quantize": frozenset({"pallas"}), "nvfp4_quantize": frozenset({"pallas"})}
 """The kernels under test of each choice the cells run: the template's block-scaled products and each
@@ -134,7 +134,7 @@ def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
                         lambda seed: _operands(combination, seed), "-".join(case), seeds=SEEDS,
                         truth_fn=_truth(format_, groups))
     ran_alone(routes, (FORMATS[format_][0], "mosaic"), CHOICES)
-    if format_ == "mxfp8" and combination["generation"] in mx_quantize.RECEIVED:
+    if format_ == "mxfp8" and mx_quantize.takes_launch(combination["generation"]):
         assert ("mx_quantize", "pallas") in {(found.choice, found.kernel) for found in routes}, routes
 
 

@@ -3,7 +3,8 @@ magnitude's exponent and their E4M3 codes, the blocks along the source's last ax
 contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows with the
 codes written transposed, as `formats.MxFp8.quantized` states the rule, whose XLA arithmetic takes a pass
 for the block maximum, another for the scale's select and another for the codes' convert. Its selector
-(`QUANTIZE`) takes the launch where a receipt measured it faster (`RECEIVED`), else XLA's arithmetic."""
+(`QUANTIZE`) takes the launch where the products it feeds run block-scaled (`takes_launch`), else XLA's
+arithmetic."""
 
 import dataclasses
 import math
@@ -25,9 +26,16 @@ TILE, WARPS = (64, 128), 4
 DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
 """The sources the launch reads, each exact in float32, its arithmetic's width."""
 
-RECEIVED = frozenset({'sm103'})
-"""The generations a receipt measured the launch faster than XLA's passes or at parity, its bytes theirs: a
-B300's. Elsewhere XLA's stays the default and the launch runs where a call names it."""
+def takes_launch(generation_name: str) -> bool:
+    """Whether the quantization's default is the launch on a device of `generation_name`: one whose tensor
+    instructions read block-scaled operands (`targets.Architecture.block_scales`), where the MX products the
+    codes feed run on the template, its bytes XLA's passes' (a B300's receipt measured it faster than those
+    passes, its family's first). Elsewhere XLA's stays the default and the launch runs where a call names
+    it."""
+    from dew.nn.kernels import targets
+
+    found = targets.architecture(generation_name)
+    return found is not None and found.block_scales
 
 @dataclasses.dataclass(frozen=True)
 class QuantizeCase:
@@ -68,9 +76,9 @@ SUPPORTS = supports(MXFP8.depth)
 
 QUANTIZE: Op[QuantizeCase] = Op(
     Choice.MX_QUANTIZE, (Kernel('pallas', SUPPORTS), Kernel('xla', (), generic=True)),
-    lambda case: 'pallas' if generation.device_generation() in RECEIVED else 'xla')
-"""The MXFP8 quantization's selector: the launch where a receipt measured it (`RECEIVED`) or a call names
-it, else XLA's passes (`formats.MxFp8.quantized`)."""
+    lambda case: 'pallas' if takes_launch(generation.device_generation()) else 'xla')
+"""The MXFP8 quantization's selector: the launch where the products it feeds run block-scaled
+(`takes_launch`) or a call names it, else XLA's passes (`formats.MxFp8.quantized`)."""
 
 
 def quantized(x: jax.Array, *, transpose: bool, live: jax.Array | None = None
