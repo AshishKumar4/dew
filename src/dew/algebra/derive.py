@@ -1302,9 +1302,10 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
                   for name, (shape, dtype) in tile.shapes.items()}
         began = time.perf_counter()
         try:
-            # Within the class's making, whose recording holds what this trace reads.
+            # Within the class's making, whose recording holds what this trace reads. A declaration's own
+            # code may refuse sizes it was never written for (a shape JAX's ops reject, an index past one).
             closed, region = _traced(tile.declaration, tile.names, shapes, tile.context, tile.traces)
-        except Exception as untraced:
+        except (TypeError, ValueError, IndexError) as untraced:
             _log.info("a class's canonical sizes do not trace, derived at its own: %s", untraced)
             return None
         there = dataclasses.replace(tile, shapes=shapes, closed=closed, region=region, began=began, facts={})
