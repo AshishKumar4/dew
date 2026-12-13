@@ -1044,7 +1044,7 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
                 "an fp32 product), which the template's whole products (its accurate parts, or a 16-bit "
                 "operand's own) do not compute; it rounds an fp32 product at the default alone, under the "
                 "run's fast forms (`fast_rounding`)", row=INHERENT, kind='handoff'),
-    Requirement('readout', lambda case: case.readout or case.apart > 0, READOUT_HANDOFF, row='ledger 6128',
+    Requirement('readout', lambda case: case.readout or case.apart > 0, READOUT_HANDOFF, row='ledger 16678',
                 kind='handoff'),
 )
 """What the recurrence template's Mosaic GPU mainloop (`templates.recurrence.template.Mosaic`) needs of a
@@ -2396,9 +2396,11 @@ SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
     Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
                 "a dot algorithm the run declares that narrows the scan's products, which the template takes "
                 "whole in fp32", row=INHERENT, kind='handoff'),
+    # The accurate forms' compensated sums are the portable math's by design, the opt-in branch beside the
+    # default's (the template's, at the reference's rounding): no template lifts it.
     Requirement('forms', lambda case: case.fast,
                 "the run's accurate forms, whose sums the portable math compensates (row 1698); the template "
-                "sums at mamba_ssm's rounding, the fast forms' bar", row='ledger 2968', kind='measured'),
+                "sums at mamba_ssm's rounding, the fast forms' bar", row=INHERENT, kind='measured'),
 )
 """What the template's selective scan (`templates.recurrence.selective`) needs of a call: no caller's
 `shard_map` that checks varying axes, a GPU of a family its bundles cover, 16-bit or fp32 operands, whole
