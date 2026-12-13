@@ -1502,6 +1502,8 @@ class Transport[Allocated, Opened](abc.ABC):
     `pingpong`): where a producer of its own loads every tile's steps (`ring_family.RingFamily`'s), so neither
     consumer loads a tile its partner walks."""
 
+    claims_tiles: bool = False  # whether its `persist` may claim tiles as it runs (`persistent.claiming`)
+
     reads_settled: bool = False
     """Whether its `persist` reads settled streams ahead of its launch's wait (`bodies.settled`,
     `ring_family.RingFamily.persist`'s `settled`): a producer of its own issuing every ring's loads."""

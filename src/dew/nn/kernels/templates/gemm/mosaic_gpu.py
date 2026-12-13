@@ -136,6 +136,10 @@ tcgen05 consumers' 112 to 192 against 64 to 112); the register model (`resources
 takes no move where a separate tensor-memory issuer's entry share already reaches the hardware's raise
 ceiling."""
 
+CLAIMED = ("tiles",)
+"""The grid axis of a launch whose programs claim its tiles, a program a tile (`Tiles.claimed`,
+`mosaic.Family.persist`'s `claimed`)."""
+
 
 def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles, transpose_rhs: bool,
         out_dtype, multiprocessors: int, interpret: bool | plgpu.InterpretGPUParams = False,
@@ -394,6 +398,23 @@ def launched(family: mosaic.Family, multiprocessors: int, walked: int,
     return min(multiprocessors, max(walked, 1)) if not family.walks_scoped else max(walked, 1)
 
 
+def _grid(tiles: Tiles, walk, pairs: int) -> dict:
+    """A persistent launch's grid and its axis names: a wave of `pairs` programs walking its tiles in a fixed
+    order; or, claimed (`Tiles.claimed`), a program a tile along `CLAIMED`, its issuing warpgroup claiming
+    them (`mosaic_sm100.CLAIMING`)."""
+    if tiles.claimed:
+        return {'grid': (tiles.splits * walk.grid[0] * walk.grid[1],), 'grid_names': CLAIMED}
+    return {'grid': (pairs,), 'grid_names': ("programs",)}
+
+
+def _persisted(tiles: Tiles) -> dict:
+    """What a launch's `persist` takes of its tile's schedule: its claims (`Tiles.claimed`, its tiles along
+    `CLAIMED`) or its consumers' alternating tiles (`Tiles.pingpong`), neither else."""
+    if tiles.claimed:
+        return {'claimed': CLAIMED}
+    return {'pingpong': True} if tiles.pingpong else {}
+
+
 class _SideAwaits:
     """A gmm walk's epilogue side tiles copied before each tile's walk and awaited in its epilogue
     (`Family.loading`), their latency under its products, where `early`: a family whose tiles finish one
@@ -517,7 +538,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=_unrolled(prologue, packed_rows, exact_sums),
                            **_summed(family, tiles, exact_sums, allocations.held), producer=producer,
-                           whole=allocations.whole, **({'pingpong': True} if tiles.pingpong else {}),
+                           whole=allocations.whole, **_persisted(tiles),
                            chunks=tiles.stated(allocations.outputs, family), exchanged=allocations.exchanged,
                            **_prologue_rewrite(rewritten, family, prologue, (prologue_axes, prologue_gmems),
                                                (stepped, read, fixed), (fixed_smems, fixed_barriers), g))
@@ -533,7 +554,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     operands = _gmm_operands(lhs, rhs, paired, scales, step_scales, mx_scales, gather, scatter, joined,
                              beside_matrices, (chained_operands, when, into))
     called = (*(operands if dense else (table, *operands)), *prologue_operands, *epilogue_operands)
-    kernel = family.kernel(body, out_type=out_type, grid=(multiprocessors // pair,), grid_names=("programs",),
+    kernel = family.kernel(body, out_type=out_type, **_grid(tiles, walk, pairs),
                            consumers=consumers + rewriting, producer=producer, resident=tiles.programs,
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
                            scalars=0 if dense else 1, **_named(when, reads, called, rhs),
@@ -710,7 +731,9 @@ def _prefetched(tiles: Tiles, grid: tuple, depth: int, transpose_rhs: bool, inte
         # The matrix is the launch's second operand, after the rows (`gmm`'s operands: a dense call's
         # take no table), the matrices side by side next.
         del lhs_gmem
-        _, column_tile = tail_of.planar_snake(lax.axis_index("programs"), grid, 1, tiles.grid_block_n)
+        # Its first tile the program's own index, along the launch's grid (a claimed one's, a tile each).
+        program = lax.axis_index(CLAIMED[0] if tiles.claimed else "programs")
+        _, column_tile = tail_of.planar_snake(program, grid, 1, tiles.grid_block_n)
         if beside is None:
             view = (matrix_columns(matrix_gmem.at[0], column_tile, block_n=tiles.block_n,
                                     transpose_rhs=transpose_rhs), rhs_index(transpose_rhs))

@@ -930,6 +930,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
                 or (family.pairs_product and ba.arguments['interpret'])
                 or self._pair_refuses(ba, config, family) or self._pingpong_refuses(ba, config, family)
+                or self._claimed_refuses(ba, config, family)
                 or not self._divides(ba, config, target) or self._refused(ba, config, target)):
             return False
         hooks = ba.arguments['hooks']
@@ -997,6 +998,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         consumer's half)."""
         return config.pingpong and (not family.takes_pingpong or (self.STAGED_ROWS and not self.unstaged(ba))
                                     or self._scaled or config.swapped)
+
+    def _claimed_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
+        """Whether a claimed tile (`Tiles.claimed`) is one the launch does not run: a gathered call's, whose
+        ring spreads its rows' loads over every load warp, where a claiming launch loads on its first alone,
+        an exactly summed one's or one whose stage its family's role rewrites, none of which a claiming
+        `persist` takes (`mosaic_sm100.persist_schedule`'s `claims`)."""
+        return config.claimed and (ba.arguments.get('gather') is not None
+                                   or bool(ba.arguments.get('exact_sums')) or self.rewritten(ba, family))
 
     def _pair_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a pair's product refuses the call at `config` (`mosaic_gpu.pair_refuses`, the statement
