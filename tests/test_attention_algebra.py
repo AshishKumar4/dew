@@ -8,7 +8,7 @@ import pytest
 from arm_arithmetic import as_written, products_held
 from reference_error import as_given, assert_as_exact
 from test_attention_template import CASES
-from test_attention_triton import SCORE_HOOKS, TEMPLATE_FORMS, check_backward, check_backward_each
+from test_attention_triton import HOOK_KINDS, SCORE_HOOKS, TEMPLATE_FORMS, check_backward, check_backward_each
 
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import (
@@ -29,16 +29,13 @@ LARGEST = float(np.finfo(np.float32).max)
 DERIVATIVE_SEEDS, ALONG_SEEDS, SECOND_ORDER_SEEDS = 256, 512, 256
 
 
-@pytest.mark.parametrize("batch", [
-    ("temperature", "key-bias", "tile-bias", "custom-vjp"),
-    ("resumed", "row-indexed", "band-bias"),
-], ids=["params-custom", "resumed-band"])
-def test_the_plain_jax_backward_is_on_par_under_every_score_hook(batch):
-    """Portable backward across every score hook kind, plus `softcap-sinks-alibi` in default & accurate."""
-    for hook in batch:
-        check_backward(CASES["causal-documents-window"], SCORE_HOOKS[hook], jnp.bfloat16, TILES[1],
-                       natural=False, accurate=False, mainloop="portable")
-    if batch[0] == "temperature":
+@pytest.mark.parametrize("names", [HOOK_KINDS, SCORE_HOOKS["resumed"]], ids=["kinds", "resumed"])
+def test_the_plain_jax_backward_is_on_par_under_every_score_hook(names):
+    """Portable backward under every score hook kind at once (`HOOK_KINDS`) and a resumed state, plus
+    `softcap-sinks-alibi` in default & accurate."""
+    check_backward(CASES["causal-documents-window"], names, jnp.bfloat16, TILES[1], natural=False,
+                   accurate=False, mainloop="portable")
+    if names == HOOK_KINDS:
         check_backward_each(CASES["causal-documents-window"], SCORE_HOOKS["softcap-sinks-alibi"],
                             jnp.float32, ((TILES[1], None),), mainloop="portable", forms=TEMPLATE_FORMS)
 

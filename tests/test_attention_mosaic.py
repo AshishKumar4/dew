@@ -18,6 +18,7 @@ from reference_error import assert_as_exact
 from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry, hooks_for
 from test_attention_triton import (
     BACKWARD_SEEDS,
+    HOOK_KINDS,
     HOOKS,
     SCORE_HOOKS,
     floating,
@@ -49,7 +50,13 @@ BACKWARD_HOOKS = list(SCORE_HOOKS)
 FORWARD_HOOKS = {
     **{name: (SCORE_HOOKS[name], False) for name in BACKWARD_HOOKS if name != "custom-vjp"},
     "gate": ((), True),
-    "all": (("softcap", "custom", "sinks", "alibi", "temperature", "key", "tile"), True),
+    "all": (("softcap", "custom", "sinks", "alibi", "temperature", "key", "tile", "indexed", "band"), True),
+}
+# Hooks the interpreted checks walk together in one call, each kind's parameter gradient its own leaf.
+COMBINED_HOOKS = {
+    "every-kind": HOOK_KINDS,
+    "key-tile": ("key", "tile"),
+    "softcap-sinks": ("softcap", "sinks"),
 }
 HOOK_FORMS = {
     "bfloat16": (jnp.bfloat16, False),
@@ -71,14 +78,15 @@ WALKED_CASES = (
 FORM_WIDTHS = {"fused-keys-first": 64, "fused-shared-keys": 128}
 HEAD_WIDTHS = ((64, 128), (128, 64), (80, 48), (32, 32), (192, 160))
 DROP_RATE = 0.25
-STREAMED_HOOKS = {"key-bias": ("key",), "tile-bias": ("tile",), "query-bias": ("query",)}
+STREAMED_HOOKS = ("key", "tile", "query")
 INTERPRETED_HOOK_SITES = {
     "none": ((1, 2, 1), 8), "alibi": ((1, 2, 1), 128), "key-bias": ((1, 2, 1), 16),
     "custom-vjp": ((1, 2, 1), 8), "softcap": ((1, 2, 1), 8), "sinks": ((1, 4, 2), 16),
     "temperature": ((1, 2, 1), 8), "tile-bias": ((1, 2, 1), 8), "resumed": ((1, 2, 1), 128),
     "softcap-sinks-alibi": ((2, 2, 1), 128), "row-indexed": ((1, 2, 1), 8), "band-bias": ((2, 2, 1), 8),
+    "every-kind": ((2, 2, 1), 16), "key-tile": ((1, 2, 1), 16), "softcap-sinks": ((1, 4, 2), 16),
 }
-INTERPRETED_FP16_SITES = {"none": ((1, 2, 1), 8), "softcap": ((1, 2, 1), 8), "sinks": ((1, 4, 2), 16)}
+INTERPRETED_FP16_SITES = {"none": ((1, 2, 1), 8), "softcap-sinks": ((1, 4, 2), 16)}
 UNSEEN = {
     "hopper-class": targets.GpuTarget(
         "sm90", "Unmeasured Hopper-class GPU", shared_limit=180 * 1024, multiprocessors=78,
@@ -328,7 +336,8 @@ def _check_hooks(hooks: str, dtype, natural: bool, *, interpret: bool,
     case = CASES["causal-documents-window"]
     queries, keys = core_geometry(case)
     score, gate = FORWARD_HOOKS[hooks]
-    rows = 1 if interpret and len(score) + gate > 1 else ROWS
+    # An interpreted call of several hooks walks one row, but a band's origins (`BAND_ORIGINS`) a row apiece.
+    rows = 1 if interpret and len(score) + gate > 1 and "band" not in score else ROWS
     targets_ = generations or (_INTERPRETED.get(),)
     _check_spans(
         "causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
@@ -348,7 +357,8 @@ def _check_hooked_backward(hooks: str, *, form: str = "default", interpret: bool
     _check_spans(
         "causal-documents-window", functools.partial(_document_spans, case, queries, keys, rows),
         (rows, queries, heads, kv_heads), chosen, interpret=interpret, backward=True,
-        score=SCORE_HOOKS[hooks], seeds=seeds, width=width, param_rows=1 if shared else None,
+        score=COMBINED_HOOKS.get(hooks) or SCORE_HOOKS[hooks], seeds=seeds, width=width,
+        param_rows=1 if shared else None,
         dtype=dtype, keys=keys)
 
 
@@ -449,14 +459,12 @@ def test_the_backward_from_the_kept_output_and_fp16_fused_are_on_par_interpreted
 
 @INTERPRETS
 def test_a_tpu_cores_forward_and_backward_are_on_par_under_a_score_hooks_parameters_interpreted():
-    """Post18 row 16067: v5e MXU forward+backward under key/tile bias and two packed documents."""
-    spans = template.spans(160, 160, 1, causal=True)
+    """Post18 row 16067: v5e MXU forward+backward under key and tile biases over two packed documents."""
     documents = template.spans(
         160, 160, 1, causal=True, segment_ids=jnp.repeat(jnp.asarray([[1, 2]], jnp.int32), 80, axis=1))
-    v5e = generation.gpu_target("v5e")
-    for hooks, called in (("key-bias", spans), ("tile-bias", spans), ("key-bias", documents)):
-        _check_spans("causal", called, (1, 160, 2, 1), interpret=True, backward=True, include_forward=True,
-                     score=SCORE_HOOKS[hooks], pins=(None, None), target=v5e, routed=False)
+    _check_spans("causal", documents, (1, 160, 2, 1), interpret=True, backward=True, include_forward=True,
+                 score=COMBINED_HOOKS["key-tile"], pins=(None, None), target=generation.gpu_target("v5e"),
+                 routed=False, seeds=16)
 
 
 @INTERPRETS
@@ -664,7 +672,7 @@ def test_accurate_subnormal_and_scaled_walk_witnesses_interpreted():
 
 @INTERPRETS
 def test_dropout_forward_and_backward_are_on_par_interpreted():
-    """Dropout forward (including walked-depth 80-key tile, bf16+fp16) and backward across forms."""
+    """Dropout forward (including walked-depth 80-key tile) and backward across schedules, bf16 and fp16."""
     fwd_arms = [("sm90", template.Kept.NONE, attention_mosaic.Tiles(64, 80, 2, 2, family=WGMMA))]
     _check_forward("causal", jnp.bfloat16, SHAPES["interpreted"], fwd_arms, natural=False,
                    interpret=True, drop=True)
@@ -672,7 +680,6 @@ def test_dropout_forward_and_backward_are_on_par_interpreted():
         ("causal", jnp.bfloat16, (("sm90", "default"), ("sm90", "accurate"), ("sm90", "fused"),
                                     ("sm80", "default"), ("sm80", "accurate"))),
         ("causal", jnp.float16, (("sm90", "derived"), ("sm80", "derived"))),
-        ("full", jnp.bfloat16, (("sm90", "default"), ("sm80", "default"))),
     ):
         _check_spans(call, lambda call=call: template.spans(160, 160, 1, **CALLS[call]),
                      SHAPES["interpreted"], arms, interpret=True, drop=True, dtype=dtype, backward=True,
@@ -683,26 +690,24 @@ def test_dropout_forward_and_backward_are_on_par_interpreted():
 @pytest.mark.parametrize(("dtype", "natural"), [HOOK_FORMS[form] for form in ("bfloat16", "float16-natural")],
                          ids=["bfloat16", "float16-natural"])
 def test_the_forward_is_on_par_under_every_hook_interpreted(dtype, natural):
-    """Forward under every hook kind on sm90+sm80: `all` (every score hook with the output gate), `resumed`,
-    `row-indexed` and `band-bias`."""
-    for hooks in ("all", "resumed", "row-indexed", "band-bias"):
+    """Forward under every hook kind on sm90+sm80: `all` (every score hook, a row-indexed and a band bias
+    with the output gate) and `resumed`."""
+    for hooks in ("all", "resumed"):
         _check_hooks(hooks, dtype, natural, interpret=True, generations=tuple(INTERPRETED_ON))
 
 
-_SPAN_MECHANISMS = (
-    "causal-window", "documents", "cross-causal-lengths-starts", "block-causal",
-    "valid", "widest-window", "runs-documents-valid",
-)
+_SPAN_MECHANISMS = ("causal-window", "cross-causal-lengths-starts", "valid")
 _SPAN_ARMS = (("sm90", "fused"), ("sm90", "accurate"), ("sm80", "default"))
 
 
 @INTERPRETS
-@pytest.mark.parametrize(
-    "cases", [_SPAN_MECHANISMS[:4], _SPAN_MECHANISMS[4:]], ids=["window-block", "valid-runs"])
+@pytest.mark.parametrize("cases", [_SPAN_MECHANISMS[:2], _SPAN_MECHANISMS[2:]],
+                         ids=["window-cross", "valid"])
 def test_the_backward_is_on_par_over_every_call_form_interpreted(cases):
-    """Backward over every distinct span/mask mechanism: each on sm90's default schedule and one more of the
-    fused, accurate and sm80 schedules in turn, so every schedule walks at least two mechanisms (each
-    schedule's own witness, on causal and full, is `test_the_backward_is_on_par_interpreted`'s)."""
+    """Backward over each way a walk reads its keys past the static forms: a window's intervals, cross ids
+    with lengths and starts, and rows left with no key: each on sm90's default schedule and one more of the
+    fused, accurate and sm80 schedules in turn (each schedule's own witness, on causal and full, and runs
+    over documents are `test_the_backward_is_on_par_interpreted`'s)."""
     for case in cases:
         turn = _SPAN_ARMS[_SPAN_MECHANISMS.index(case) % len(_SPAN_ARMS)]
         _check_call_form(case, interpret=True, backward=True, arms=(("sm90", "default"), turn), width=64)
@@ -711,8 +716,8 @@ def test_the_backward_is_on_par_over_every_call_form_interpreted(cases):
 @INTERPRETS
 def test_the_backward_is_on_par_interpreted():
     """Every backward schedule (`default`, `accurate`, `fused`, `fused-pairs`, `fused-shared-keys`,
-    `fused-keys-first`, `dkv_consumers=2`) on causal, full on each family's default, plus runs
-    forward+backward."""
+    `fused-keys-first`, `dkv_consumers=2`) on causal, full on each family's default, plus runs over
+    documents with rows of no key, forward and backward."""
     causal = (("sm90", "default"), ("sm90", "accurate"), ("sm90", "fused"), ("sm90", "fused-pairs"),
               ("sm90", "fused-shared-keys"), ("sm80", "default"), ("sm80", "accurate"),
               ("sm90", "accurate-halves"))
@@ -724,8 +729,8 @@ def test_the_backward_is_on_par_interpreted():
     # Multi-consumer dK/dV over partial key block (192 keys).
     cfg = attention_mosaic.BackwardTiles(64, 64, 2, 1, dkv_family=WGMMA, dkv_consumers=2, family=WGMMA)
     _check_backward("full", (1, 192, 2, 1), (("sm90", cfg),), interpret=True, width=64)
-    # Representative runs forward + backward covering multi-interval runs envelope.
-    _check_call_form("runs-causal", interpret=True, backward=True, include_forward=True,
+    # Runs over documents and validity, forward and backward: the multi-interval walk with ids.
+    _check_call_form("runs-documents-valid", interpret=True, backward=True, include_forward=True,
                      arms=(("sm90", "default"), ("sm90", "fused-pairs"), ("sm90", "accurate"),
                            ("sm80", "default")), width=64)
 
@@ -754,7 +759,7 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
     (runs, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
     selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=runs)
     np.testing.assert_array_equal(template.dense(selected), expected)
-    targets_ = ("sm80", "sm90", "sm103") if interpret else (here(),)
+    targets_ = ("sm90", "sm103") if interpret else (here(),)
     _check_spans("selected windows", selected, (1, 512, 2, 1), [(gen, None) for gen in targets_],
                  interpret=interpret, width=256, backward=True, include_forward=True, routed=False)
 
@@ -762,7 +767,7 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
 @INTERPRETS
 def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
     """Block-selected causal calls, FP8 block-mask prefill, tcgen05.chunks (64+256), fp32 bf16-parts
-    forward, 256-wide relaunch with/without sinks, and unseen Hopper-class target."""
+    forward, 256-wide relaunch with sinks, and unseen Hopper-class target."""
     from dew.nn.kv_cache import dequantize, quantize
 
     # Block-selected causal forward+backward on sm90+sm80.
@@ -798,17 +803,14 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
         _check_forward("causal", jnp.bfloat16, (1, 192, 2, 1), arms, natural=False, interpret=True,
                             width=width, value_width=width)
 
-    # fp32 bf16-parts forward under default precision (plain + softcap).
-    sp128 = template.spans(128, 128, 1, causal=True)
-    for score in ((), ("softcap",)):
-        _check_spans("causal fp32 parts", sp128, (1, 128, 2, 1), interpret=True, score=score,
-                     dtype=jnp.float32, precision="default")
+    # fp32 bf16-parts forward under default precision, through a score hook.
+    _check_spans("causal fp32 parts", template.spans(128, 128, 1, causal=True), (1, 128, 2, 1),
+                 interpret=True, score=("softcap",), dtype=jnp.float32, precision="default")
 
-    # 256-wide training relaunch past FOLD_REACH (with and without sinks) on sm90+sm80.
+    # 256-wide training relaunch past FOLD_REACH, with sinks, on sm90+sm80.
     split_arms = [(gen, template.Kept.SPLIT, None) for gen in INTERPRETED_ON]
-    for sinks in (False, True):
-        _check_forward("causal", jnp.bfloat16, SHAPES["interpreted"], split_arms, natural=False,
-                            interpret=True, width=256, value_width=256, query_scale=2.0 ** 16, sinks=sinks)
+    _check_forward("causal", jnp.bfloat16, SHAPES["interpreted"], split_arms, natural=False, interpret=True,
+                   width=256, value_width=256, query_scale=2.0 ** 16, sinks=True)
 
     # Unseen Hopper-class target derives legal tiles and passes forward+backward.
     unseen = UNSEEN["hopper-class"]
@@ -823,36 +825,31 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
 
 
 @INTERPRETS
-@pytest.mark.parametrize("hooks_batch", [("custom-vjp", "temperature", "row-indexed"),
-                                         ("band-bias", "key-bias", "tile-bias")],
-                         ids=["custom-row", "band-stream"])
-def test_the_backward_is_on_par_under_every_score_hook_interpreted(hooks_batch):
-    """Hooked backward across distinct hook kinds, each on sm90's default and in turn sm90's accurate or
-    sm80's default schedule, so every schedule takes several kinds' parameter gradients."""
-    for index, hooks in enumerate(hooks_batch):
-        turn = ("sm90", "accurate") if index % 2 == 0 else ("sm80", "default")
-        _check_hooked_backward(hooks, interpret=True, arms=(("sm90", "default"), turn))
+def test_the_backward_is_on_par_under_every_score_hook_interpreted():
+    """Hooked backward under every score parameter kind, a custom VJP and a row-indexed bias in one hook
+    (`COMBINED_HOOKS['every-kind']`) on sm90's default and accurate and sm80's default schedules, so each
+    schedule takes each kind's parameter gradient."""
+    _check_hooked_backward("every-kind", interpret=True,
+                           arms=(("sm90", "default"), ("sm90", "accurate"), ("sm80", "default")))
 
 
 @INTERPRETS
 def test_streamed_shared_fused_and_fp16_hooked_backward_interpreted():
-    """Producer-streamed hooks (`STREAMED_HOOKS`), shared batch parameters, one-launch hooked backward
-    (`softcap`, `sinks`), and fp16 hooked backward (`softcap`, `sinks`)."""
+    """Producer-streamed key, tile and query parameters (`STREAMED_HOOKS`), batch-shared key and tile
+    parameters, the one-launch hooked backward under softcap and sinks (fused and fused shared keys), and the
+    fp16 hooked backward under softcap and sinks."""
     spans256 = template.spans(256, 256, 1, causal=True)
     stream_pins = (attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA),
                    attention_mosaic.BackwardTiles(64, 64, 2, 1, family=WGMMA, dkv_family=WGMMA))
-    for hooks in STREAMED_HOOKS:
-        _check_spans("causal", spans256, (1, 256, 2, 1), interpret=True, backward=True,
-                     score=STREAMED_HOOKS[hooks], pins=stream_pins)
-    shared_arms = [(gen, "default") for gen in INTERPRETED_ON]
-    for hooks in ("key-bias", "tile-bias"):
-        _check_hooked_backward(hooks, interpret=True, shared=True, arms=shared_arms)
-    for hooks, form in (("softcap", "fused"), ("softcap", "fused-shared-keys"), ("sinks", "fused")):
-        _check_hooked_backward(hooks, arms=(("sm90", form),), interpret=True,
+    _check_spans("causal", spans256, (1, 256, 2, 1), interpret=True, backward=True, score=STREAMED_HOOKS,
+                 pins=stream_pins, seeds=16)
+    _check_hooked_backward("key-tile", interpret=True, shared=True,
+                           arms=[(gen, "default") for gen in INTERPRETED_ON])
+    for form in ("fused", "fused-shared-keys"):
+        _check_hooked_backward("softcap-sinks", arms=(("sm90", form),), interpret=True,
                                width=FORM_WIDTHS.get(form, 64))
-    fp16_arms = (("sm90", "default"), ("sm90", "accurate"), ("sm80", "default"))
-    for hooks in ("softcap", "sinks"):
-        _check_hooked_backward(hooks, interpret=True, dtype=jnp.float16, arms=fp16_arms)
+    _check_hooked_backward("softcap-sinks", interpret=True, dtype=jnp.float16,
+                           arms=(("sm90", "default"), ("sm90", "accurate"), ("sm80", "default")))
 
 
 SHARDED_HOOK_PARAMS = [

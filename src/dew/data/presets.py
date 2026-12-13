@@ -209,18 +209,19 @@ def sft(dataset: Dataset, tokenizer: str | SavedTokenizer, *, seq_len: int, batc
         messages: str = "messages", long: Literal["chunk", "truncate", "drop"] = "chunk",
         pack: Literal["first-fit", "best-fit", "concat"] = PACK_POLICY, bins: int = PACK_BINS,
         segments: int | None = None, cache: str | Cached | None = None, records: int | None = None,
-        host: tuple[HostStep, ...] = ()) -> Pipeline:
+        host: tuple[HostStep, ...] = (), numbered: bool = False) -> Pipeline:
     """Conversations in `messages` rendered through the tokenizer's chat
     template, each token's speaker kept beside it for an assistant-only loss,
     and packed into rows of `seq_len + 1` tokens by `pack`, as `lm` packs (`segments` conversations at
-    most a row, as `lm` takes them), in batches of `batch` rows (`batch=None`, `records` and `host` as
+    most a row, each row naming its conversations where `numbered`, as `lm` takes them), in batches of
+    `batch` rows (`batch=None`, `records` and `host` as
     `images` takes them). A conversation longer than a row is cut into pieces that keep
     every turn (`long="chunk"`), cut at its end (`"truncate"`), or dropped
     and counted (`"drop"`). `cache` holds the rendered conversations so cut or fitted, as `lm` holds
     its documents, so the cache is that `seq_len`'s and `long`'s alone."""
 
     rendered = dataset.map(chat.template(tokenizer, messages=messages))
-    packing = Pack(seq_len + 1, _CHAT_FIELDS, bins=bins, policy=pack, segments=segments)
+    packing = Pack(seq_len + 1, _CHAT_FIELDS, bins=bins, policy=pack, segments=segments, numbered=numbered)
     windows = _conversation_windows(rendered, packing, long=long, cache=cache)
     return _finished(windows, batch=batch, records=records, host=host)
 
@@ -259,7 +260,8 @@ def _conversation_windows(rendered: Dataset, pack: Pack, *, long: Literal["trunc
     fitted = chat.fit_length(pack.seq_len, long=long)
     # A concatenating pack cuts conversations where its rows end, so its cuts overlap by one token too.
     pack = dataclasses.replace(pack, overlap=1) if pack.policy == "concat" else pack
-    return _cached(rendered.filter_map(fitted) if long == "drop" else rendered.map(fitted), cache)._then(pack)
+    fitting = rendered.filter_map(fitted) if long == "drop" else rendered.map(fitted)
+    return _numbered(_cached(fitting, cache), pack)._then(pack)
 
 
 def prompts(dataset: Dataset, tokenizer: str | SavedTokenizer, *, max_prompt_len: int, batch: int | None,

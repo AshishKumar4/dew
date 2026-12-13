@@ -417,14 +417,19 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         width, value_width = query.shape[-1], value.shape[-1]
         rows, keys, stages = config.block_q, config.block_k, config.stages
         staged = _Staged.of(target, query.dtype, rows)
-        held = staged.buffers(stages)
-        elements = (stages if staged.fp32 else held) * keys * width + held * keys * value_width + rows * width
-        if staged.fp32 or (not staged.warpgroup and rows < value_width):
-            elements += rows * keys
+        elements = staged.buffers(stages) * keys * (width + value_width) + rows * width
         split = _kept(ba.arguments.get("residuals")) is Kept.SPLIT
         # tcgen05 inference and per-query hooks can use fewer slots and barriers
         # than two full product rings. Admission still budgets both rings.
         whole = staged.tensor_memory and (not split or Kind.QUERY in self.score_kinds)
+        if staged.fp32:
+            # The weights staged for their product, `[rows, keys]`, and the rows' statistics' changes of
+            # layout, a word a row, share one region with the sums' change of layout, `[rows, Dv]`, which
+            # Triton keeps in some walks and not in others: the region budgeted whole.
+            elements += rows * max(keys + 1, value_width)
+            whole = True
+        elif not staged.warpgroup and rows < value_width:
+            elements += rows * keys
         extra = staged.barrier_bytes(2)
         if split and not staged.fp32:
             if staged.tensor_memory:

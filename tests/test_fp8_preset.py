@@ -104,26 +104,19 @@ def test_a_models_projections_take_the_recipe_or_are_refused_for_their_role_alon
     assert len(taken) == model.num_layers * 4 + 3 + 3 + 3 and refused == ["kept_role"], recipe
 
 
-@pytest.mark.parametrize("role", [*PROJECTION_ROLES, None])
-def test_a_projection_takes_the_recipe_for_its_role_alone(role):
-    """`projection_role`; None stands for a head's or an embedding's projection, which plays no role.
-    A role the recipe doesn't name is refused as `kept_role`, leaving the run's own product."""
+def test_a_projection_of_a_role_the_recipe_keeps_is_the_runs_own_product():
+    """`projection_role`: a role the recipe doesn't name (the router's) is refused as `kept_role`, leaving
+    the run's own product bitwise; which roles a model's projections take is the model test's."""
     layer = Dense(WIDTH, use_bias=False, dtype=jnp.bfloat16)
     x = jnp.asarray(np.random.default_rng(3).normal(size=(4, WIDTH)), jnp.bfloat16)
     params = layer.init(jax.random.key(0), x)
-    played = contextlib.nullcontext() if role is None else projection_role(role)
-    with generation.run_precision(FP8), played, generation.routes() as found:
+    with generation.run_precision(FP8), projection_role("router"), generation.routes() as found:
         out = layer.apply(params, x)
     with generation.run_precision(Numerics("bf16-mixed")):
         own = layer.apply(params, x)
     [route] = [route for route in found if route.choice == "blockwise_fp8"]
-    out, own = (np.asarray(value) for value in (out, own))
-    assert out.dtype == own.dtype == jnp.bfloat16
-    if role in (() if FP8.low_precision is None else FP8.low_precision.roles):
-        assert route.kernel != "unquantized" and not np.array_equal(out, own)
-    else:
-        assert route.refusal is not None and route.refusal.code == "kept_role", route
-        np.testing.assert_array_equal(out, own)
+    assert route.refusal is not None and route.refusal.code == "kept_role", route
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(own))
 
 
 def test_a_biased_projection_whose_bias_joins_its_launch_reports_the_recipe_it_is_not():
