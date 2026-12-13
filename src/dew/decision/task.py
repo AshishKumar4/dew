@@ -2120,8 +2120,10 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         """Measure the queue's distinct programs together, keeping the plan's question and option widths. A
         pass short of room holds the windows its compile's memory reads its devices as holding
         (`admitted_shares`), and every pass on its mesh from then on at most their tokens, however long its
-        windows; one whose compile alone was refused, measuring none, shrinks to another declared window
-        count of its length. Refused where no window of its length fits."""
+        windows, counted as its devices run them (whole device batches, `RowPlan`; a batch past them where
+        one is all a pass is), a width settled above them admitted again; one whose compile alone was
+        refused, measuring none, shrinks to another declared window count of its length. Refused where no
+        window of its length fits."""
         from dew._devices import stated_share
         from dew.decision.walking import admitted_shares
 
@@ -2139,12 +2141,21 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return [self._widths[key] for key in keys], ()
         scoring.before_admission()
         warmed = set()
-        pending = {key: text for key, text in zip(keys, texts, strict=True) if key not in self._widths}
+        least = RowPlan.over(weights_mesh, 1).count
+
+        def held(rows: int, length: int) -> int:
+            return RowPlan.over(weights_mesh, rows).count * length
+
+        def capped(text: PlannedPass[Encoded]) -> PlannedPass[Encoded]:
+            room, length = self._tokens.get(mesh), text.shape.length
+            if room is None or held(text.shape.rows, length) <= room:
+                return text
+            return next(text.parts(max(room // length // least * least, least)))[1]
+
+        given = dict(zip(keys, texts, strict=True))
+        pending = {key: text for key, text in given.items() if key not in self._widths}
         while pending:
-            if (room := self._tokens.get(mesh)) is not None:
-                pending = {key: text if text.shape.rows * text.shape.length <= room
-                           else next(text.parts(max(1, room // text.shape.length)))[1]
-                           for key, text in pending.items()}
+            pending = {key: capped(text) for key, text in pending.items()}
             attempts = [functools.partial(self.decide._forwarded, text, variables,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
                         for text in pending.values()]
@@ -2160,17 +2171,22 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                 if share is not None:
                     # Its devices run its windows padded to a multiple of theirs (`RowPlan`), a pass's least
                     # one window; each sizing runs fewer, the least tried before it is refused.
-                    least, count = (RowPlan.over(weights_mesh, rows).count for rows in (1, shape.rows))
+                    count = RowPlan.over(weights_mesh, shape.rows).count
                     if count <= least:
                         raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
                                           f"memory than its devices hold: its compile reads room for "
                                           f"{share:.0%} of it")
                     rows = min(max(math.floor(count * share) // least * least, least), count - least)
-                    held = rows * shape.length
+                    room = min(self._tokens.get(mesh, held(rows, shape.length)), held(rows, shape.length))
                     _log.warning("a scoring pass of %d windows of %d tokens needs more memory than its "
                                  "devices hold; by its compile's memory it holds %d, and every pass on its "
-                                 "devices at most %d tokens", shape.rows, shape.length, rows, held)
-                    self._tokens[mesh] = min(self._tokens.get(mesh, held), held)
+                                 "devices at most %d tokens", shape.rows, shape.length, rows, room)
+                    self._tokens[mesh] = room
+                    for settled in [settled for settled, width in self._widths.items()
+                                    if settled[0] == mesh and held(width, settled[1].length) > room]:
+                        del self._widths[settled]
+                        if settled in given:
+                            pending[settled] = given[settled]
                 else:
                     smaller = [s.rows for s in self.decide.pass_shapes
                                if s.length == shape.length and s.rows < shape.rows]
