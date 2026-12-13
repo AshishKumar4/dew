@@ -68,6 +68,9 @@ def restoring[L, E](trainer: Trainer[L, E], run: FitRun, start: Start,
     """Start the array read once admission and the data cursor are settled. A pool restores in order
     with its other agreements. A host-mastered restore needs the banked shapes made at placement."""
     if trainer.host_master or jax.process_count() > 1:
+        checkpoints, step = trainer.checkpoints, start.resume
+        if checkpoints is not None and step is not None and WINDOW_FROM in checkpoints.control(step):
+            resume_shape(trainer, start)  # A replay steps at its save's split, which no window states.
         return start
     resume_shape(trainer, start)
     load = array_read(trainer, start, start.abstract, positioned=False)

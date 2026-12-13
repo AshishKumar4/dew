@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 from typing import TYPE_CHECKING
 
 import jax
@@ -87,7 +88,14 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
     pending = stats_window.replace(
         gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
         replayed_statistics=None if shared else buffer(stats_window.batch_statistics), started=started)
-    return state if kept_window(state.accumulation, pending, read=False) else state.with_window(pending)
+    if not kept_window(state.accumulation, pending, read=False):
+        return state.with_window(pending)
+    held = state.accumulation
+    assert held is not None
+    # A window a checkpoint held, laid out as the step's but holding no start, read with the step's
+    # (`dew.training.compiler.unknown_start` makes it).
+    return state if held.started is not None else state.with_window(
+        dataclasses.replace(held, started=started))
 
 
 def allocated_window(pending: Accumulation, placement: Placement[Accumulation | None],
