@@ -193,8 +193,12 @@ def _turned_chunk(x, dt, A, B, C, lam, turn, unturned, following, state, starts,
     call's table's given memories `[B, S', H, N, P]`, each the state after its last token's turn) with
     `starts` `[B, S]` each document's first token, its readout apart from each token's own writes, and the
     token's own at `gamma` (`_rank_terms`). A forked call's `forked` is `(loads, stores, held, entries)`,
-    `entries(keys)` its documents' entry writes from the keys (`Chunk.entry_key`). Returns `(output, final
-    state, keys)`."""
+    `entries(keys)` its documents' entry writes from the keys (`Chunk.entry_key`). A bf16 call's op output in
+    bf16, as mamba_ssm's kernels store `y`, its gradient read so, which the template's fast backward trains
+    (`mainloop_backward.fast_backward_form`): asked in fp32, its training fell to the portable math (row
+    16681). Another call's in `work`: an fp16 one trains on no template form, and its reads grow past fp16's
+    range where its decays keep them (a repeated token's over a slow decay). Returns `(output, final state,
+    keys)`."""
     batch, length, rank, heads, _ = x.shape
     # The op turns its state each token (`Hooks.turns`), a token's turn on its first rank's.
     hooks = dataclasses.replace(MAMBA3, ranks=rank, turns=turn.shape[-1])
@@ -213,7 +217,8 @@ def _turned_chunk(x, dt, A, B, C, lam, turn, unturned, following, state, starts,
                        Chunk(_ranked(queries), _ranked(keys), _ranked(jnp.asarray(x, operand)),
                              log_decay=_ranked(decay), beta=_ranked(gate), state=state,
                              starts=None if begins is None else _ranked(begins), turn=turns, **table),
-                       **({} if chunk_size is None else {'chunk_size': chunk_size}), dtype=work)
+                       **({} if chunk_size is None else {'chunk_size': chunk_size}),
+                       dtype=operand if jnp.dtype(operand) == jnp.bfloat16 else work)
     out = out.reshape(x.shape) + _rank_terms((C, B), jnp.asarray(x, work), lam * dt)
     return out, final, keys
 
