@@ -261,6 +261,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             plain += pricing.tgmm_prefetch_registers(family, config, ba=ba, target=target)
         plain += pricing.bounded_registers(family, config, dtype, dense=bool(ba.arguments.get('dense')),
                                            staged_rows=self.STAGED_ROWS)
+        if (self.STAGED_ROWS and family.feeds_itself and family.operands_in_registers
+                and (self._steps(ba, config, family, tailed=merging) or 0) > 1):
+            # A consumer-fed bundle's kernel gradient whose walk states its steps (static trips, a dense
+            # call's untailed walk, `mosaic_tgmm.tgmm_states_steps`) and has a step after its first holds
+            # that next step's right block beside a step's fragments, as its compiled kernels do; its
+            # grouped walk, its trips traced, holds none.
+            cotangent = jnp.dtype(ba.arguments['cotangent'].dtype).itemsize
+            plain += -(-config.block_k * columns * cotangent // (4 * resources.THREADS))
         accumulator = -(-config.share * columns // resources.THREADS)
         # Kernel gradient prepares its depth half of each step's rows stage (`_staged_halves`, row 3117).
         staged = rewritten = 0
