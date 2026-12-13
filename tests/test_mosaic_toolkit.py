@@ -1897,19 +1897,22 @@ def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
     2-CTA backward's partial sums reaching one global add)."""
     shape = (128,)
 
-    def body(out_ref):
-        def store(total):
-            out_ref[...] = total
+    def body(out_gmem):
+        def scoped(out_smem, **scratch):
+            def store(total):
+                out_smem[...] = total
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(out_smem, out_gmem)
+                plgpu.wait_smem_to_gmem(0)
 
-        def scoped(part, landed):
             rank = jax.lax.axis_index("cluster").astype(jnp.float32)
-            value = jnp.full(shape, rank + 1.0, jnp.float32)
-            across.summed_across_pair(value, {"part": part, "landed": landed}, store)
+            across.summed_across_pair(jnp.full(shape, 1.0, jnp.float32) * (rank + 1.0), scratch, store)
 
-        pl.run_scoped(scoped, **across.pair_summing(shape))
+        pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_summing(shape))
 
     summed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(2,),
-                          grid_names=("x",), cluster=(2,), cluster_names=("cluster",))
+                          grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
+                          compiler_params=mosaic.compiler_params())
     from dew.nn.kernels.lowered import kernel_calls
 
     lowered = lowered_for(summed, (), "sm100")
