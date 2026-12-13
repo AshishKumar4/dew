@@ -121,6 +121,36 @@ def _tail_product(generation_name: str, rows: int, depth: int, width: int, progr
                      jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16))
 
 
+def _claimed_product(rows: int, depth: int, width: int):
+    """A dense bf16 forward at `TAIL_TILE` claimed (`Tiles.claimed`, a program a tile, each claimed as the
+    launch runs by its issuing warpgroup, `mosaic_sm100.CLAIMING`) on a B200, and its abstract operands."""
+    tiles = dataclasses.replace(TAIL_TILE, claimed=True)
+
+    def product(x, w, interpret=False):
+        with generation.assumed("sm100"):
+            return mosaic_gpu.gmm(x, w, jnp.asarray([rows], jnp.int32), tiles=tiles, transpose_rhs=False,
+                                  out_dtype=jnp.float32, interpret=interpret, dense=True,
+                                  multiprocessors=generation.gpu_target().multiprocessors)
+
+    return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16))
+
+
+def a_claimed_dense_product_stores_each_tile_its_programs_claim_on_a_b200():
+    """On a B200 (a GPU flow's cell, `test_gpu_gemm`), a dense product whose programs claim its tiles as they
+    run (`Tiles.claimed`: a program a tile, its issuing warpgroup claiming the next from the cluster launch
+    control) loads, multiplies and stores each tile as the static walk does: 512 tiles of distinct sums over
+    148 multiprocessors, each checked bitwise against the whole product (lowering the scheduler alone runs
+    none of that path)."""
+    rows, depth, width = 4096, 512, 4096
+    product, _ = _claimed_product(rows, depth, width)
+    x, w = (jax.random.randint(jax.random.key(key), shape, -1, 2).astype(jnp.bfloat16)
+            for key, shape in ((0, (rows, depth)), (1, (1, depth, width))))
+    got = jax.jit(product)(x, w)
+    expected = np.asarray(x, np.float32) @ np.asarray(w[0], np.float32)
+    np.testing.assert_array_equal(np.asarray(got, np.float32).reshape(expected.shape), expected)
+
+
 @INTERPRETS
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(generation_name):
@@ -208,6 +238,7 @@ COMPILED = {
                                       lambda: _rounded_gated(dataclasses.replace(TILE, block_n=128))),
     "balanced tail, B200": ("sm100", lambda: _tail_product("sm100", 4096, 4096, 4096)),
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
+    "dense, claimed, B200": ("sm100", lambda: _claimed_product(4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
