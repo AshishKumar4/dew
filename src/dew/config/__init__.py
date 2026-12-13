@@ -367,10 +367,14 @@ def _chain_label(chain: Dataset | None) -> str:
 
 
 
-def run_record(saved: Mapping[str, object]) -> dict[str, object]:
-    """A saved run's class record as `RunConfig.record` writes it, its class and its fields, without the marks
-    an earlier Dew wrote beside them."""
-    return {key: saved[key] for key in ("class", "fields") if key in saved}
+EARLIER_MARKS = ("layout_unsettable", "additive_unsettable", "kernels_split")
+"""The marks a Dew before 1.0 wrote beside a run's class record, which a record it saved still holds."""
+
+
+def run_record(saved: Mapping[str, object]) -> Mapping[str, object]:
+    """A saved run's record as `RunConfig.record` writes it, the marks an earlier Dew wrote beside its class
+    and its fields (`EARLIER_MARKS`) left out; anything else as it is, which reading it refuses."""
+    return {key: value for key, value in saved.items() if key not in EARLIER_MARKS}
 
 
 def _launched_apart(record: dict[str, JSON]) -> dict[str, JSON]:
@@ -1065,7 +1069,7 @@ class RunConfig:
         record = json.loads((path if named_file else path / RUN_FILE).read_text())
         registry.import_trusted(record, trust)
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
-        run_class, fields = cls._named(run_record(record), trust)
+        run_class, fields = cls._named(record, trust)
         return run_class._from_saved(fields)
 
     def found(self, directory: str) -> Self:

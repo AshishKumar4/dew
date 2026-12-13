@@ -11,8 +11,8 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from model_support import Doubled, Shifted, attending
 import run_kinds
+from model_support import Doubled, Shifted, attending
 from run_kinds import SEQ, captioned, decision, diffusion, lm, pictures, read, trained
 from test_lm_recipe import write_token_files
 from token_support import write_token_corpus

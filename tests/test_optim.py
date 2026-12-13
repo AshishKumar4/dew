@@ -1,7 +1,5 @@
 """Optimizer compatibility, QK clipping and schedule precision."""
 
-import dataclasses
-import json
 
 import jax
 import jax.numpy as jnp
@@ -9,17 +7,14 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from optim_support import LR
 from reference_error import as_given, assert_as_exact
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.numerics import ACCURATE
 from dew.optim import (
     Adam,
     Cosine,
     Exponential,
     Linear,
-    Muon,
     OneCycle,
     OptimConfig,
     Power,
