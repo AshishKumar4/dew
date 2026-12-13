@@ -164,7 +164,8 @@ def _set_environment(wandb: Wandb | None, xla_flags: str | None,
     """The env vars wandb and the tokenizers read, the run's XLA flags and
     Dew's defaults beside them, the GPU pool's share sized to leave its
     communicators room (`dew.communicators`, a process that `joins` no pool
-    alone), and the compilation cache: everything read before a backend opens."""
+    alone), NCCL's bootstrap over loopback where it joins none, and the
+    compilation cache: everything read before a backend opens."""
     if wandb is not None and wandb.offline:
         os.environ['WANDB_MODE'] = 'offline'
     # HF tokenizers fork a thread pool, and grain's workers fork the process, which deadlocks a pool
@@ -182,6 +183,10 @@ def _set_environment(wandb: Wandb | None, xla_flags: str | None,
                      "whose XLA may have parsed its flags since: they are unproven. Set XLA_FLAGS before "
                      "the process starts, as `dew train` does, to make them certain", xla_flags)
     pooled(joins=joins)
+    if not joins:
+        # A process alone bootstraps its devices' NCCL communicators over loopback: NCCL's own pick of an
+        # interface can be a link-local one (a BMC's USB LAN) whose accept never returns. One set is theirs.
+        os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
     if compilation_cache_dir:
         enable_compilation_cache(compilation_cache_dir)
 
