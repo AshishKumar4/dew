@@ -436,9 +436,7 @@ def settled_heap(run: FitRun, *, compiled: bool = False) -> None:
         gc.collect()
 
 CHECKPOINT_OWED = "checkpoint_owed"
-"""A run's control (`FitRun.stop_control`) where a save its cadence fell on inside an update's window waits
-for the window to close, a save there holding the window's gradient sum, a trainable-size float32 tree
-(`dew.state.without_empty_window`): kept with a local save, so a resume from it owes the save too."""
+"""A run's control (`FitRun.stop_control`) where it owes a save (`FitRun.owes`)."""
 
 
 @dataclasses.dataclass
@@ -469,7 +467,7 @@ class FitRun:
     """The run's committed tokens as its budget, cadences and schedule read them (`FitPlan.committed`)."""
     stop_control: dict = dataclasses.field(default_factory=dict)
     """The run's control a save records and a resume restores: its stopping's, and a save its cadence owes
-    (`CHECKPOINT_OWED`)."""
+    (`owes`)."""
     last_local_saved: int | None = None
     stopped: bool = False
     training: dict[str, jax.Array] = dataclasses.field(default_factory=dict)
@@ -575,6 +573,21 @@ class FitRun:
     warmed: JSON = None
     """The last rung whose scoring programs were prepared."""
     validation_shapes: dict[str, list[Batch]] | None = None
+
+    @property
+    def owed(self) -> bool:
+        """Whether the run owes a save its cadence fell on (`owes`)."""
+        return bool(self.stop_control.get(CHECKPOINT_OWED))
+
+    def owes(self, owed: bool) -> None:
+        """Owe the save its cadence fell on, not taken now, where `owed`: one inside an update's window, a
+        save there holding the window's gradient sum, a trainable-size float32 tree
+        (`dew.state.without_empty_window`), which waits for the window to close. Kept in the control a
+        save records (`CHECKPOINT_OWED`), so a resume from a local save between owes it too."""
+        self.stop_control.pop(CHECKPOINT_OWED, None)
+        if owed:
+            self.stop_control[CHECKPOINT_OWED] = True
+            self.checkpoint_due = False
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
         warm = self.startup.warm
