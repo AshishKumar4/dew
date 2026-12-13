@@ -466,6 +466,11 @@ def split_queries(family: mosaic.Family) -> bool:
 
 
 def holders(family: mosaic.Family, consumers: int) -> int:
+    """The key blocks a program of the dK/dV launch holds: a pair's CTAs' each (`pairs_product`: its
+    cluster, a block a CTA, its walk theirs together); one its consumers share (`split_queries`, a role's
+    placed products); else one a consumer."""
+    if family.pairs_product:
+        return family.cluster
     return 1 if split_queries(family) or family.places_on_role else consumers
 
 

@@ -113,6 +113,10 @@ PRODUCT_COLUMNS = 256
 each CTA's shared memory holds half of the right operand's columns and its tensor memory all of them for its
 own rows."""
 
+PAIRED_COLUMNS = 16
+"""The columns a CTA's half of a pair's product's right operand steps by (Mosaic GPU's 2-CTA `tcgen05.mma`:
+each CTA's N a multiple of 16)."""
+
 
 def swizzled(dtype, contraction: int) -> tuple:
     """A stage's transforms for an operand block of `dtype` contracting `contraction` elements a step: 8-row
@@ -142,11 +146,15 @@ class Signals:
     tensor-core ordered where a product's commit arrives at it or a role's tensor-memory stores precede its
     arrival (`tensor_core`), else a load's; `arrivals` arrive at a turn (`handoffs.HandOff`'s producer's), on
     each CTA of a pair (`topology`) where its products span one, whose leader waits for both CTAs' roles
-    (the cluster's barrier, as `Accumulators`' read barrier over a pair)."""
+    (the cluster's barrier, as `Accumulators`' read barrier over a pair): each CTA's arrival lands on both
+    CTAs' barriers, so either CTA's role may wait; where `leader`, on the leader's alone, which only the
+    leader's roles may wait on (the partner's never completes): a hand-off to the leader's product warp
+    from both CTAs' roles (a keys-first walk's given lefts, `placed.Tcgen05PairedKeys`)."""
     count: int = 1
     tensor_core: bool = True
     arrivals: int = 1
     topology: Topology = SINGLE
+    leader: bool = False
 
     def arrived(self, produced: int, released: int) -> "Signals":
         del released  # a signal is only filled
@@ -156,7 +164,8 @@ class Signals:
         del target
         if self.topology.paired:
             return plgpu.ClusterBarrier(collective_axes=(rings.CLUSTER,), num_arrivals=self.arrivals,
-                                        num_barriers=self.count, orders_tensor_core=self.tensor_core)
+                                        num_barriers=self.count, orders_tensor_core=self.tensor_core,
+                                        leader_tracked=self.leader)
         return plgpu.Barrier(num_arrivals=self.arrivals, num_barriers=self.count,
                              orders_tensor_core=self.tensor_core)
 
@@ -562,8 +571,11 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
 
     def tensor_memory(self, shape: tuple[int, int], dtype=jnp.float32):
         """A scoped allocation of a tile of `shape` in tensor memory (`pl.run_scoped`'s), 16-bit elements two
-        to a column; `Accumulator(ref, shape, dtype=dtype)` once scoped."""
-        return plgpu.TMEM(shape, dtype, packed=jnp.dtype(dtype).itemsize < 4)
+        to a column; `Accumulator(ref, shape, dtype=dtype)` once scoped. Over a pair (`topology`) allocated
+        together on both CTAs, as every tensor-memory allocation of a kernel whose products span the pair is:
+        a kernel's tcgen05 instructions take one `.cta_group` (PTX ISA), so Mosaic GPU allocates its tensor
+        memory all one way."""
+        return plgpu.TMEM(shape, dtype, packed=jnp.dtype(dtype).itemsize < 4, collective=self.topology.paired)
 
     def signals(self, count: int = 1, *, by_products: bool = True) -> "Signals":
         """`count` barriers between a program's roles, one a turn, each arrived at once a turn by the product
