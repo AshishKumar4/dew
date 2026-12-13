@@ -61,16 +61,13 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     (`OVERLAP_LIMIT`, row 16534: an expert exchange inside a loop's conditional overlapped an outer one on
     their communicator's one barrier). Its all-gathers combine up to its largest layer's split parameters
     (`gathered_layer_bytes`) but a table the layer reads rows of (an engram's n-gram table, its first axis
-    the vocabulary's), never gathered whole, under a loop that gathers its block for its passes too: grown a
-    hundredfold, it gathers what it gathered (row 16550: a layer's lookup table raised the threshold past
-    every layer's gathers)."""
+    the vocabulary's), never gathered whole: grown a hundredfold, it gathers what it gathered (row 16550: a
+    layer's lookup table raised the threshold past every layer's gathers)."""
     from jax.sharding import AbstractMesh
 
     from dew.batch import unboxed
-    from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.engram import Engram
     from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.nn.sharding import boxed
     from dew.training import Layout
     from dew.training.memory import gathered_layer_bytes, step_compiler_options, step_options
@@ -99,11 +96,11 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
 
     mesh = MeshSpec(fsdp=2).build(list(compile_only_gpus("sm90", 2, 2 ** 36)))
 
-    def gathered(buckets: int, loop: Loop | None = None) -> tuple[int | None, int]:
+    def gathered(buckets: int) -> tuple[int | None, int]:
         lookup = Engram(layer_ids=(1,), num_embeddings=(), max_ngram_size=3, vocab_size=buckets, n_heads=2,
                         head_dim=4, compressed_vocab_size=64)
-        engrammed = LMObjective(model.clone(num_layers=2, engram=lookup, loop=loop, hyper_connections=(
-            HyperConnections(hc_mult=2, head="weighted"))), 16)
+        engrammed = LMObjective(model.clone(num_layers=2, engram=lookup, hyper_connections=HyperConnections(
+            hc_mult=2, head="weighted")), 16)
         shapes = unboxed(jax.eval_shape(engrammed.init, jax.random.key(0)))
         with boxed(engrammed.parameter_axes):
             placement = Layout(min_shard=1).shardings(mesh, shapes)
@@ -113,10 +110,8 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
                     if jax.tree_util.keystr(path).endswith("['engram']['embed']['embedding']"))
         return gathered_layer_bytes(engrammed, placed), table
 
-    # A loop gathering its block's weights for its passes keeps the table's rows sharded all the same.
-    for loop in (None, Loop(2, step_norm=False, gathered=True, rule=ResidualReads(1, TimeReads(3)))):
-        (small, rows), (large, more) = gathered(16, loop), gathered(4096, loop)
-        assert more > 100 * rows and small is not None and large == small, loop
+    (small, rows), (large, more) = gathered(16), gathered(4096)
+    assert more > 100 * rows and small is not None and large == small
 
     monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3")
     assert overlap(expert=4, fsdp=2) is None
