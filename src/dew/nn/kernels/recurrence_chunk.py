@@ -585,7 +585,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                    given['weight'], work=work, dtype=dtype, fuses=fuses)
 
 
-def _decided_forward(case_of: Callable[..., PortCase], only: str | None) -> str | None:
+def _decided_forward(case_of: Callable[..., "PortCase"], only: str | None) -> str | None:
     """The forward's kernel of a call asked for one kernel's (`_on_kernels`' `only`), decided once unreported
     and published where it is that kernel, else `_Untaken`; None where no kernel was asked for."""
     if only is None:
