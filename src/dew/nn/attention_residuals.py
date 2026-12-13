@@ -459,7 +459,8 @@ def _read(read, values, parameters, **options):
 def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapter_b=None, *,
                        norm_eps: float) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
-    `values` (a tuple of `[B, S, D]` arrays) the weight `starts` (`ω`), in at least float32:
+    `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
+    alike over its streams) the weight `starts` (`ω`), in at least float32:
 
         D = Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s,    alpha = n softmax_s(q · RMSNorm(v_s) / √D),
 
@@ -467,8 +468,10 @@ def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapte
     is taken over exactly its `n` sources, as each one's exponent over their mean (one at equal scores,
     exactly, where `n` times a softmax would round), less their stopped maximum. At a zero query and bias
     every share is one and the departure exactly zero."""
+    from .pass_rules import over_streams
+
     wide = at_least_fp32(values[0].dtype)
-    at = at.astype(wide)
+    at = over_streams(at, values[0].ndim).astype(wide)
     query = jnp.einsum('...r,rd->...d', at, queries.astype(wide))
     keys = [unweighted_rmsnorm(value, norm_eps, implementation='xla').astype(wide) for value in values]
     scale = jnp.asarray(queries.shape[-1] ** -0.5, wide)

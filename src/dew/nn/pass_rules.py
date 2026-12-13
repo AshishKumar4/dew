@@ -217,6 +217,18 @@ def bank_point(bank):
     return bank.point if isinstance(bank, MemoryBank) else bank
 
 
+def over_streams(weights, ndim: int) -> jax.Array:
+    """Read weights `[..., rows]` laid over a stream of `ndim` axes `[B, *tokens, *streams, D]`: a row's or a
+    token's (`[B, 1, rows]`, `[B, S, rows]`) given a unit axis for each stream axis past its tokens
+    (hyper-connections' `[B, S, M, D]`), so what they weigh broadcasts over the streams; a scalar time's
+    `[rows]` broadcasts as it is."""
+    weights = jnp.asarray(weights)
+    extra = ndim - weights.ndim
+    if weights.ndim == 1 or extra <= 0:
+        return weights
+    return weights.reshape(*weights.shape[:-1], *(1,) * extra, weights.shape[-1])
+
+
 def bank_lanes(bank):
     return bank.lanes if isinstance(bank, MemoryBank) else None
 
@@ -254,6 +266,8 @@ class StepGate(nn.Module):
 
 @functools.partial(jax.checkpoint, static_argnums=(6,))
 def _gate(entered, delta, weights, wi, ws, bias, eps):
+    weights = over_streams(weights, entered.ndim)
+
     def score(x, query):
         return jnp.sum(_normalized(x, eps) * jnp.einsum('...r,rd->...d', weights, query), axis=-1)
 
@@ -294,6 +308,7 @@ class CrossPassMemory(nn.Module):
 
 
 def _memory_logits(unit, weights, query, bias):
+    weights = over_streams(weights, unit.ndim - 1)
     return (jnp.einsum('h...d,hd->...h', unit, query) * unit.shape[-1] ** -0.5
             + jnp.einsum('...r,rh->...h', weights, bias))
 
@@ -309,6 +324,7 @@ def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     from .hyper_connections import sinkhorn
 
     unit = _normalized(lanes, eps)
+    weights = over_streams(weights, unit.ndim - 1)
     rate = logistic(_memory_logits(unit, weights, qb, bb))
     logits = (jnp.einsum('h...d,hjd->...hj', unit, qm) * unit.shape[-1] ** -0.5
               + jnp.einsum('...r,rhj->...hj', weights, bm))

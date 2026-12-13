@@ -107,6 +107,17 @@ def test_a_host_walk_computes_in_its_offsets_own_float64():
     np.testing.assert_array_equal(ended, stepped + 0.5 * ((stepped + 2.0**-41) - first))
 
 
+def refined_estimate(looped, variables, tokens, *, forward: bool):
+    """A walk's estimate at τ = 0.25: asked of its forward (`loop_refining`), or its refined query from the
+    point `refined_point` forms between the walk's ends."""
+    walk = looped.apply(variables, tokens, loop_refining=0.25 if forward else None,
+                        mutable=[REFINEMENT])[1][REFINEMENT]
+    if forward:
+        return walk["estimate"][0]
+    point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
+    return looped.apply(variables, walk["anchor"][0], point, 0.25, tokens, method="refined")
+
+
 def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
     by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
     for steps, rule, fields in ((3, by_pass, {"implicit": True}), (3, by_pass, {"shared_cache": True}),
@@ -174,6 +185,59 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
     assert not np.array_equal(zero.point, one.point)
 
 
+def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time():
+    """Hyper-connections' four streams `[B, S, M, D]` under a residual-read loop of time reads that shift
+    the anchor, gate each step and keep memory lanes (row 16547): every read's weights, a row's
+    `[B, 1, rows]` or a token's `[B, S, rows]`, weigh that row's streams alone, so each row's refined query
+    at its own time is the query of every row at that time, bit for bit, its point and its lanes; a walk's
+    forward estimate at τ is its refined query from the point `refined_point` forms between its streams'
+    ends; its exits leave the streams collapsed to the one residual the head reads; and its loss trains
+    every read."""
+    from dew.nn.hyper_connections import HyperConnections
+
+    streams = HyperConnections(hc_mult=4)
+    rule = ResidualReads(1, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
+                         adapter_rank=4, memory_lanes=2, step_gate=True)
+    looped = decoder(Loop(3, step_norm=False, rule=rule, sampler="spread", horizon=5)).clone(
+        hyper_connections=streams)
+    tokens = ids(length=6)
+    variables = moved_reads(looped.init(jax.random.key(0), tokens), 3)
+    logits, sown = looped.apply(variables, tokens, mutable=[REFINEMENT])
+    walk = sown[REFINEMENT]
+    anchor = jnp.asarray(walk["anchor"][0])
+    assert anchor.shape == (*tokens.shape, streams.hc_mult, looped.emb_features)
+    assert jnp.shape(logits) == (*tokens.shape, VOCAB) and np.isfinite(np.asarray(logits)).all()
+    start = MemoryBank(walk["last"][0], walk["lanes_last"][0])
+
+    def query(tau) -> MemoryBank:
+        updated = looped.apply(variables, anchor, start, tau, tokens, method="refined")
+        assert isinstance(updated, MemoryBank)
+        return updated
+
+    # A row's time `[B]`, which its weights read as `[B, 1, rows]`, and a token's `[B, S]`, as `[B, S, rows]`.
+    for shape in ((2,), tokens.shape):
+        queried = query(TimedStep(jnp.zeros(shape).at[1].set(0.75), 0.5))
+        for row, tau in enumerate((0.0, 0.75)):
+            same = query(TimedStep(jnp.full(shape, tau), 0.5))
+            np.testing.assert_array_equal(queried.point[:, row], same.point[:, row])
+            np.testing.assert_array_equal(queried.lanes[:, row], same.lanes[:, row])
+
+    gradients = jax.grad(lambda params: jnp.sum(looped.apply({**variables, "params": params}, tokens)))(
+        variables["params"])
+    for name in ("loop_read_0", "loop_shift", "loop_step_gate", "loop_memory"):
+        leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(gradients[name])]
+        assert all(np.isfinite(leaf).all() for leaf in leaves) and any(leaf.any() for leaf in leaves), name
+
+    exiting = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), exits=True)).clone(
+        hyper_connections=streams)
+    held = moved_reads(exiting.init(jax.random.key(1), tokens), 4)
+    _, exits = exiting.apply(held, tokens, mutable=["exits"])
+    assert [jnp.shape(state) for state in exits["exits"]["states"]] == [(*tokens.shape, exiting.emb_features)]
+
+    np.testing.assert_array_equal(refined_estimate(exiting, held, tokens, forward=True),
+                                  refined_estimate(exiting, held, tokens, forward=False))
+
+
 WALK_SEEDS = 8
 """Paired sizing for the spread walk against queries and the cached walk against prefixes."""
 
@@ -223,13 +287,7 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
         np.testing.assert_array_equal(two.apply(variables, tokens), looped.apply(variables, tokens))
 
     def asked(params, *, forward: bool):
-        bound = {**variables, "params": params}
-        walk = looped.apply(bound, tokens, loop_refining=0.25 if forward else None,
-                            mutable=[REFINEMENT])[1][REFINEMENT]
-        if forward:
-            return walk["estimate"][0]
-        point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.25))
-        return looped.apply(bound, walk["anchor"][0], point, 0.25, tokens, method="refined")
+        return refined_estimate(looped, {**variables, "params": params}, tokens, forward=forward)
 
     np.testing.assert_array_equal(asked(variables["params"], forward=True),
                                   asked(variables["params"], forward=False))
