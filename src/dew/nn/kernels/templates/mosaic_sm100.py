@@ -428,6 +428,19 @@ class PairedScaleRing(PairedRing, ScaleRing):
         return tile, self.topology.replicated()
 
 
+def block_scale_views(row_scales: Ref, matrix_scales: Ref, step: Callable[[jax.Array], jax.Array], *,
+                      paired: bool = False) -> dict[str, tuple]:
+    """A block-scaled product's scale rings' views (`ScaleRing`'s, `PairedScaleRing`'s, by their names): its
+    rows' and its matrix's scale tiles at the tile's (`row_scales`, `matrix_scales`, `scales_tiled`'s), a
+    step j's whole tiles at `step(j)`; a pair's rows' split as its rows are (`rings.Paired`), each CTA its own
+    128-row tile's, its matrix's loaded whole by each CTA."""
+    def at(j):
+        return 0, step(j), 0, 0
+
+    return {'a_scales': (row_scales, (lambda j: rings.Paired(at(j), 0)) if paired else at),
+            'b_scales': (matrix_scales, at)}
+
+
 CHUNK_COLUMNS = 64
 """The accumulator columns an epilogue reads out of tensor memory at once: 64 fp32 registers a thread of its
 warpgroup, the GEMM epilogue's chunk (`chunk_columns`)."""

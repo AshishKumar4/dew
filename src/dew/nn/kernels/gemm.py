@@ -496,18 +496,20 @@ class BatchedCase:
 BATCHED: selection.Op[BatchedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
     selection.Kernel('mosaic', (
         selection.Requirement(
+            'host', lambda case: generation.backend() == 'gpu',
+            "a host's: the template's grouped product would run XLA's arithmetic there by another order",
+            BATCHED_ROW, kind='measured'),
+        selection.Requirement(
             'dtype', lambda case: case.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)),
             lambda case: f"a batched product of {case.dtype} operands, where the template's grouped products "
             "take 16-bit ones (a complex or wider one keeps XLA's dot, uncast)", BATCHED_ROW),
         selection.Requirement(
             'rows', lambda case: case.rows, "its left operand contracts an axis other than its last: the "
-            "template's rows would be a transposed copy", BATCHED_ROW),
-        selection.Requirement(
-            'measured', lambda case: False, "no receipt yet has the template's grouped product beat XLA's "
-            "batched dot", BATCHED_ROW, kind='measured'))),
+            "template's rows would be a transposed copy", BATCHED_ROW))),
     selection.Kernel('xla', (), generic=True)))
 """A batched product's selector (`batched_product`): the template's grouped product, its batches the groups,
-where a receipt names it; else XLA's dot as the caller wrote it."""
+wherever its operands are 16-bit and its left operand's rows its own; else XLA's dot as the caller wrote
+it."""
 
 
 def joined_depths(products: Sequence[tuple[jax.Array, jax.Array]], group_sizes: jax.Array | None = None, *,
@@ -576,19 +578,22 @@ class WordPackedCase:
         return self.plan()
 
 
-def word_packed_op(stages: str, reference: str, row: str) -> selection.Op[WordPackedCase]:
+def word_packed_op(stages: str, reference: str, row: str, *, slower: str | None = None
+                   ) -> selection.Op[WordPackedCase]:
     """The selector of a product whose matrix the template's `stages` make in place (a word-packed format's
-    words decoded inline, FP8 codes converted; ledger `row`): that Mosaic launch where a measurement found it
-    faster and its tile holds, else `reference`, XLA's product of the matrix made whole."""
+    words decoded inline, FP8 codes converted; ledger `row`): that Mosaic launch wherever its tile holds, but
+    where a receipt measured it behind `reference` (`slower`, the receipt), else `reference`, XLA's product of
+    the matrix made whole."""
+    measured = () if slower is None else (selection.Requirement(
+        'measured', lambda case: False, f"{stages} measured behind {reference}: {slower}", row,
+        kind='measured'),)
     return selection.Op(generation.Choice.GROUPED_MATMUL, (
         selection.Kernel('mosaic', (
             selection.Requirement(
                 'sharding', lambda case: case.whole,
                 f"a mesh axis or its operands' placement splits them: {reference} partitions them, which a "
                 "launch reads whole", row),
-            selection.Requirement(
-                'measured', lambda case: False, f"no receipt yet has {stages} beat {reference}", row,
-                kind='measured'),
+            *measured,
             selection.Requirement(
                 'launch', lambda case: case.tile is not None,
                 f"no legal tile of {stages} holds this shape on the target", row),
