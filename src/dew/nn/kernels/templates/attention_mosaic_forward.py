@@ -1555,10 +1555,10 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
     if not training or trained is None:
         out_view = stored().out
 
-        def out_params(like, column=None):
+        def out_params(like, column=None, layout=None):
             at = (column if column_offset is None
                   else column_offset if column is None else column_offset + column)
-            return tuple(_param(family, ref, kind_of(param), row, head, first, like, column=at)
+            return tuple(_param(family, ref, kind_of(param), row, head, first, like, column=at, layout=layout)
                          for ref, param in zip(hooked.output, hooks.output.sides, strict=True))
 
         if isinstance(state.acc, mosaic.Kept):
@@ -1572,10 +1572,11 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                 taken = jnp.where(factor[:, None] != 0, taken, 0.0)
                 if hooks.output.fn is None:
                     return taken
-                # An output hook entry by entry (its launch's legality) on each block as its sums leave.
+                # An output hook entry by entry (its launch's legality) on each block as its sums leave,
+                # its sides read in the block's layout.
                 hook = (hooks.output.fn if program.block_plan is None
                         else program.block_plan.replay(hooks.output.fn, block.shape))
-                return hook(taken, *map(kept_value, out_params(taken, column)))
+                return hook(taken, *map(kept_value, out_params(taken, column, family.stored_layout)))
 
             kept = state.acc.scaled(ratio)
             out_stage(lambda stage: family.stored((kept,), (out_view,), smem=stage))

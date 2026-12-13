@@ -82,6 +82,10 @@ class Tcgen05Placed(Tcgen05Rings):
         return TMEM.reduce(1)
 
     @property
+    def stored_layout(self):
+        return STORED
+
+    @property
     def column(self):
         return TMEM.reduce(0)
 
@@ -304,7 +308,17 @@ class Tcgen05Placed(Tcgen05Rings):
         # Its last two steps' weighted values, each turn's last phase observed in order.
         for back in (2, 1):
             pl.when(count >= back)(lambda back=back: summed.wait(summed.turn(count - back)))
+        # A walk of no step: its sums no product's, zeros (a sink's state scales them by its own total).
+        pl.when(count <= 0)(lambda: self.zeroed(kept))
         return carry, kept
+
+    def zeroed(self, kept: tuple) -> None:
+        """The sums `kept` in tensor memory (`mosaic.Kept`'s) written zeros: a walk's no product wrote."""
+        for sums in kept:
+            for column in range(0, sums.acc.shape[1], RESCALED_COLUMNS):
+                zeros = jnp.zeros((self.rows, min(RESCALED_COLUMNS, sums.acc.shape[1] - column)))
+                self.write(sums.acc, plgpu.layout_cast(zeros, TMEM), first=column)
+        plgpu.commit_tmem()
 
     def correcting(self, lo, hi, value_width: int) -> None:
         """The correction warpgroup's walk of steps `lo + 1` to `hi`: awaits each step's rescale factor from
@@ -791,13 +805,7 @@ class Tcgen05Walked(Tcgen05Placed):
         finished.wait(finished.turn(0))
         if own == 0:
             # A block no step reads: its sums no product's, zeros (the first warpgroup's to store).
-            @pl.when(hi <= lo)
-            def _():
-                for sums in kept:
-                    for column in range(0, sums.acc.shape[1], RESCALED_COLUMNS):
-                        zeros = jnp.zeros((self.rows, min(RESCALED_COLUMNS, sums.acc.shape[1] - column)))
-                        self.write(sums.acc, plgpu.layout_cast(zeros, TMEM), first=column)
-                plgpu.commit_tmem()
+            pl.when(hi <= lo)(lambda: self.zeroed(kept))
 
         return carry, kept
 

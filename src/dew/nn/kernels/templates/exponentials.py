@@ -172,4 +172,5 @@ def derived_split(kernel, unit: int) -> Callable[[int], int] | None:
     if not step.exponentials:
         return None
     other = cost.repeated(dataclasses.replace(step, exponentials=0.0), 1.0 / step.exponentials)
-    return functools.partial(emulated_columns, target, other=other, unit=unit)
+    # Its every step's tile of a width (a peeled, a paired and a last step's alike) derived once.
+    return functools.cache(functools.partial(emulated_columns, target, other=other, unit=unit))

@@ -1084,8 +1084,9 @@ def keys_first_sides(family: mosaic.Family) -> tuple[Kind, ...]:
 
 def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_first=None, *,
            keys_first: bool = False, held=None, slot=None, at: tuple = (0, 0), origins=None,
-           column: int | None = None):
-    """Read a hook side parameter as a scalar (`HEAD`) or full tile broadcast matching `like`."""
+           column: int | None = None, layout=None):
+    """Read a hook side parameter as a scalar (`HEAD`) or full tile broadcast matching `like`, a tile's in
+    `layout` (its rows' in its rows' reduction) where given, else in the family's."""
     queries, keys = like.shape[::-1] if keys_first else like.shape
     if kind is Kind.BAND:
         return _band_param(family, ref, origins, row, head, first, k_first, queries, keys,
@@ -1112,12 +1113,12 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
             like.shape[-1])
     block = ref.at[axes.placed(laid, places)]
     if kind in (Kind.TILE, Kind.OUTPUT):
-        value = family.tile_of(block)
+        value = family.tile_of(block, layout)
         return value.T if local else value
     # A query's or a key's along the tile's rows or its columns, as the tile lays its queries.
     along_rows = (kind is Kind.QUERY) != keys_first
-    return (algebra.expand(family.rows_of(block), like) if along_rows
-            else algebra.across(family.columns_of(block), like))
+    return (algebra.expand(family.rows_of(block, None if layout is None else layout.reduce(1)), like)
+            if along_rows else algebra.across(family.columns_of(block), like))
 
 
 def _band_param(family: mosaic.Family, ref, origins, row, head, first, k_first, queries: int, keys: int, *,

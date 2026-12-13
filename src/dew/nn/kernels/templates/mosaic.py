@@ -1116,6 +1116,12 @@ class Issuer[Accumulator](abc.ABC):
         which its products read, not beside every loop carry."""
         return ref
 
+    @property
+    def stored_layout(self):
+        """The layout a block of its sums takes where `stored` hands it to a kept sums' scale (`Kept`): its
+        accumulator's, or the epilogue's where its sums live in tensor memory (`placed.py`)."""
+        return self.layout
+
     def stored_row(self, vector: jax.Array, smem) -> jax.Array:
         """`vector` `[rows]` in the layout the epilogue's `stored` callback reads: unchanged where the family
         scales in place, or relayed through `smem` where its sums live in tensor memory (`placed.py`)."""
@@ -1356,9 +1362,9 @@ class Issuer[Accumulator](abc.ABC):
         columns = self.iota(shape, 1)
         return columns & self.lane_columns, columns & ~self.lane_columns
 
-    def rows_of(self, ref) -> jax.Array:
-        """A row vector read from `ref` (`[rows]`) in a row's layout."""
-        return plgpu.load(ref, layout=self.row, optimized=False)
+    def rows_of(self, ref, layout=None) -> jax.Array:
+        """A row vector read from `ref` (`[rows]`) in a row's layout, or `layout` where given."""
+        return plgpu.load(ref, layout=self.row if layout is None else layout, optimized=False)
 
     def columns_of(self, ref) -> jax.Array:
         """A column vector read from `ref` (`[columns]`) in a column's layout (a tile's keys')."""
