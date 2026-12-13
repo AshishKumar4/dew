@@ -242,10 +242,12 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     _ranged_streams(model)
     messages = None if model.loop is None else model.loop.messages
     # A residual-read loop norms nothing between its passes: each evaluation starts from the block's input
-    # and the offsets, hyper-connections' streams whole (an array, not Single-Pass's carried collapse beside
-    # them).
+    # and the offsets, hyper-connections' streams whole over the whole stack, so every state of the block
+    # holds them (an array, not Single-Pass's carried collapse beside them); a range of layers enters and
+    # leaves them at its ends, which `_plain_between_passes` admits within a phase.
+    hc = model.hyper_connections
     streamed = (model.loop is not None and isinstance(model.loop.rule, ResidualReads)
-                and model.hyper_connections is not None and not model.hyper_connections.single_pass)
+                and hc is not None and hc.hc_layers is None and not hc.single_pass)
     carried = [name for name in ("altup", "hyper_connections", "attention_residuals", "dspark")
                if getattr(model, name) is not None and not _plain_between_passes(model, name)
                # A loop passing messages enters every pass at the block's input, so its passes refill the

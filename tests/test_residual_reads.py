@@ -192,7 +192,8 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     at its own time is the query of every row at that time, bit for bit, its point and its lanes; a walk's
     forward estimate at τ is its refined query from the point `refined_point` forms between its streams'
     ends; its exits leave the streams collapsed to the one residual the head reads; and its loss trains
-    every read."""
+    every read. Streams over a range of layers that crosses the block's edge, which a state of the block
+    would hold and its next not, are refused."""
     from dew.nn.hyper_connections import HyperConnections
 
     streams = HyperConnections(hc_mult=4)
@@ -227,6 +228,11 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     for name in ("loop_read_0", "loop_shift", "loop_step_gate", "loop_memory"):
         leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(gradients[name])]
         assert all(np.isfinite(leaf).all() for leaf in leaves) and any(leaf.any() for leaf in leaves), name
+
+    crossing = decoder(Loop(2, layers=(1, 3), step_norm=False, rule=ResidualReads(1, TimeReads(3)))).clone(
+        num_layers=3, hyper_connections=HyperConnections(hc_mult=4, hc_layers=(0, 2)))
+    with pytest.raises(ValueError):
+        crossing.init(jax.random.key(0), tokens)
 
     exiting = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3)), exits=True)).clone(
         hyper_connections=streams)
