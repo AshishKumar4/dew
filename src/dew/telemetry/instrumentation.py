@@ -21,7 +21,7 @@ import re
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from typing import NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -33,6 +33,9 @@ from dew.telemetry.compiles import (
     count_compilation_cache as count_compilation_cache,
 )
 from dew.telemetry.trace import collective
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.targets import GpuTarget
 
 # A multiply-add is two FLOPs.
 _MAC = 2
@@ -1451,3 +1454,29 @@ def model_flops_utilization(
     if peak is None:
         return None
     return flops_per_step / step_time / peak
+
+
+def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.0) -> float | None:
+    """The seconds one device's call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak
+    and its bytes over its memory's rate, as XLA's cost analysis counts them in its whole HLO before it
+    partitions it: `share` of each, the device's share of its rows. A device reading weights gathered whole
+    reads more of them than its share, which their gather, priced apart over a slower link, outweighs. Read
+    by this process's CPU client, which needs no device of
+    `program`'s target (a compile-only GPU's backend counts none) and counts every target's program alike by
+    its shapes. None where `target` states neither rate, the process holds no CPU client (a run restricted
+    to its GPUs) or the analysis counts nothing."""
+    from jax._src import xla_bridge
+
+    peak, rate, client = target.bf16_peak, target.memory_rate, xla_bridge.backends().get("cpu")
+    if not (peak and rate) or client is None:
+        return None
+    module = program.compiler_ir("hlo")
+    if module is None:
+        return None
+    # XLA's bindings, whose cost analysis JAX's own Lowered.cost_analysis calls: jaxlib ships no stub of them.
+    bindings = importlib.import_module("jaxlib._jax")
+    counted = bindings.hlo_module_cost_analysis(client, module.as_hlo_module())
+    if not counted:
+        return None
+    flops, moved = float(counted.get("flops", 0.0)), float(counted.get("bytes accessed", 0.0))
+    return share * max(flops / peak, moved / rate)

@@ -970,7 +970,7 @@ def test_a_host_step_under_autopgle_runs_its_programs_guided_by_a_trials_profile
 
     from dew.nn.kernels.options import running
     from dew.telemetry.compiles import executable_only
-    from dew.training.planning import Trials
+    from dew.training.guided import Trials
 
     ran = []
 

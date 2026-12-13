@@ -64,7 +64,7 @@ from dew.distributed.batches import (
     shard_batch,
     split_fields,
 )
-from dew.distributed.host import snapshot
+from dew.distributed.host import released, snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
@@ -165,6 +165,7 @@ from dew.training.distributed import (
     transferred_copy,
 )
 from dew.training.evaluation import EvalSuite, Evaluator, episodic
+from dew.training.guided import Trials
 from dew.training.inspection import Inspection
 from dew.training.interval import Interval, TokenClock, committed_tokens, copied, leaf_paths
 from dew.training.memory import (
@@ -179,7 +180,7 @@ from dew.training.memory import (
 from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes, prepare_counts, uncounted
 from dew.training.observe import Observe
 from dew.training.phase_passes import PhasePasses, SampledPasses
-from dew.training.planning import Planned, Trials, read_whole, released, splits
+from dew.training.planning import Planned, read_whole, splits
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed

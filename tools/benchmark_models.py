@@ -64,7 +64,7 @@ from dew.state import TrainState
 from dew.telemetry.benchmark import carried
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.ahead import AheadOfTime, compile_ahead, step_batch
-from dew.training.planning import Trials
+from dew.training.guided import Trials
 
 Batch = dict[str, np.ndarray | Mapping[str, np.ndarray] | ModelInputs | Coordinates | SegmentBound]
 
