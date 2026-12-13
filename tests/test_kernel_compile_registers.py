@@ -161,23 +161,28 @@ def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
 
 
 @COMPILES_ON_CPU
-def test_a_judged_projection_reuses_the_certified_lowering_in_its_program():
-    """The assembler still checks each build. The program should reuse its selected tile's module."""
+@pytest.mark.parametrize("hooked", [False, True], ids=["plain", "hooked"])
+def test_a_judged_projection_reuses_the_certified_lowering_in_its_program(hooked):
+    """The assembler still checks each build. The program reuses its selected tile's module, and each kernel,
+    a hooked projection's too, is kept for every process (row 16230: a hooked launch's kernels were kept by
+    no store while each build's judge remade them, lowered again by each build and process)."""
     from test_certified_capture import lowering_events
 
     from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates.gemm.hooks import Hooks
 
     op = grouped_matmul.MosaicGmm()
-    args = op.bind(jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16),
-                   jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32),
-                   out_dtype="bfloat16", trans_rhs=False, interpret=False)
+    weights = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16)
+    paired = {"paired": weights, "hooks": Hooks(epilogue=lambda g, u: jax.nn.silu(g) * u)} if hooked else {}
+    rows, sizes = jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32)
+    args = op.bind(rows, weights, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False, **paired)
     launch, operands = op.lowering(args, None)
     case = KernelCase("projection", lambda: (launch, operands))
     with lowering_events() as (_, reused, events):
         records = kc.compile_mosaic_kernels([case], "sm90")
     assert not (failed := kc.mosaic_failures(records)), failed
     assert all(run["certifications"] for run in kc.runs(records))
-    assert f"jit({launch.__name__})" in reused, (reused, events)
+    assert f"jit({launch.__name__})" in reused and "unkeyed" not in events, (reused, events)
 
 
 @COMPILES_ON_CPU
