@@ -747,13 +747,15 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
 
 
-@pytest.mark.parametrize("train", [False, True], ids=["unrolled", "scanned"])
+@pytest.mark.parametrize("train", [False, True], ids=["scanned", "called once"])
 def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
     each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
-    loop's, bitwise, one exit state sown where that sows two, and fewer products by the skipped codas."""
-    every = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exits=True), dtype="float32")
-    scored = every.clone(loop=Loop(3, layers=(1, 3), exits=(0,)))
+    loop's, bitwise, one exit state sown where that sows three, and fewer products by the skipped codas. Its
+    two passes between its scored one and its last run as one run of passes: under one scan, or each a call
+    of one program in training (`_Passes.form`)."""
+    every = tiny(num_layers=4, loop=Loop(4, layers=(1, 3), exits=True), dtype="float32")
+    scored = every.clone(loop=Loop(4, layers=(1, 3), exits=(0,)))
     assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
     with pytest.raises(ValueError):
         Loop(3, exits=(2,))
@@ -771,7 +773,7 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     (out_every, sown_every), (out_scored, sown_scored) = run(every), run(scored)
     np.testing.assert_array_equal(np.asarray(out_scored), np.asarray(out_every))
     states_every, states_scored = sown_every["exits"]["states"], sown_scored["exits"]["states"]
-    assert len(states_every) == 2 and len(states_scored) == 1
+    assert len(states_every) == 3 and len(states_scored) == 1
     np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
 
     def products(graph, times: int = 1) -> int:
@@ -796,8 +798,8 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     # each scored exit.
     from dew.nn.backbones.decoder_counts import final_norm_runs, layer_passes
 
-    assert [layer_passes(model, 3) for model in (every, scored)] == [3, 2]
-    assert final_norm_runs(every) - final_norm_runs(scored) == int(every.normed_output)
+    assert [layer_passes(model, 3) for model in (every, scored)] == [4, 2]
+    assert final_norm_runs(every) - final_norm_runs(scored) == 2 * int(every.normed_output)
 
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
