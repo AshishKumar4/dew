@@ -216,14 +216,17 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
 @pytest.mark.parametrize("restarted", [False, True])
 def test_a_chunked_compensated_prefix_of_rows_an_explicit_axis_splits_stays_split(restarted):
     """A chunked compensated prefix (`scan.compensated(chunk=...)`, Mamba-3's turned frames) along a sequence
-    whose rows an Explicit mesh axis splits, as a gathered loop's region splits a batch over fsdp, traces and
-    makes its sums split as its values are: its walks carry sums typed as the values they sum."""
+    whose rows an Explicit mesh axis splits, as a gathered loop's region splits a batch over fsdp, its
+    documents' starts given whole where given (as the frames pass them), traces and makes its sums split as
+    its values are: its walks carry sums typed as the values they sum, and select between them by flags
+    placed as they are."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     mesh = AbstractMesh((4,), ("fsdp",), axis_types=(AxisType.Explicit,))
     split = NamedSharding(mesh, PartitionSpec("fsdp"))
     values = jax.ShapeDtypeStruct((4, 16, 8), jnp.float32, sharding=split)
-    restarts = jax.ShapeDtypeStruct((4, 16, 8), jnp.bool_, sharding=split) if restarted else None
+    whole = NamedSharding(mesh, PartitionSpec())
+    restarts = jax.ShapeDtypeStruct((4, 16, 1), jnp.bool_, sharding=whole) if restarted else None
 
     def prefixes(values, restarts):
         return scan.compensated(values, axis=1, restarts=restarts, chunk=4)
