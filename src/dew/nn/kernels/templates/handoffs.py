@@ -9,7 +9,7 @@ import dataclasses
 import functools
 import itertools
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Self
 
 from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
@@ -77,7 +77,9 @@ class Slots:
     released: int = 1
     tensor_core: bool = False
 
-    def arrived(self, produced: int, released: int) -> Slots:
+    def arrived(self, produced: int, released: int) -> Self:
+        """These slots with their arrivals stated (`Schedule.stated`): the ring of its own kind, `Buffers` or
+        `PeerBuffers`, which allocate and open it."""
         return dataclasses.replace(self, produced=produced, released=released)
 
 
