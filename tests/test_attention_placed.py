@@ -7,8 +7,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.core import ShapedArray
 from generation_support import COMPILES_ON_CPU, INTERPRETS
+from jax.core import ShapedArray
 from reference_error import assert_as_exact
 from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _pinned, _sd
 
