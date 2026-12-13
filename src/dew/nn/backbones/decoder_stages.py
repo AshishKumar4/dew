@@ -145,12 +145,25 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
     return (*view.banked, *formed, *(('cache',) if opening else ()))
 
 
+class ScannedSpan:
+    """A `prior_bank` asking `stack` to run its span's like layers as one scan whatever runs the decoder
+    stores them in, as a read bank's span runs (`ReadBank`), its layers reading no bank: a residual-read
+    loop's first pass over each sub-block, whose layers the decoder stores one a run (`loop_spans`)."""
+
+
+SCANNED_SPAN = ScannedSpan()
+"""The one `ScannedSpan`."""
+
+
 def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer_input,
           attention_metadata=None, span: tuple[int, int] | None = None, prior_bank=None, kv_store=None):
     """Run the decoder layers in `span`, using the same checkpoint tree for plain, scanned and
     pipelined execution. Carry key and value publications in `kv_store` and write updates
     back after a mapped call. A loop's `prior_bank` supplies its cross-pass summaries or the
-    current sub-block's anchored reads. Decode and stage initialization draw layers apart."""
+    current sub-block's anchored reads, or asks the span's like layers scanned as a read bank's are
+    (`SCANNED_SPAN`). Decode and stage initialization draw layers apart."""
+    spanned = isinstance(prior_bank, ScannedSpan)
+    prior_bank = None if spanned else prior_bank
     stored = (off_stages(decoder, type(decoder).stack, functools.partial(stage_view, decoder))
               or _held_apart(decoder, span))
     if stored is not None:
@@ -182,7 +195,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                 return _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata,
                                prior_bank, store, initialize=True)
         return unrolled(x, first, end)
-    reading = isinstance(prior_bank, ReadBank)
+    reading = isinstance(prior_bank, ReadBank) or spanned
     if stages == 1 and not reading and not scanned():
         return unrolled(x, first, end)
     staged = stored_by_stage(decoder.variables)

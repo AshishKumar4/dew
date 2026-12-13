@@ -968,11 +968,14 @@ UNROLLED_SEEDS = 8
 @attending("reference")
 @pytest.mark.parametrize("form", ["plain", "adapted", "residual reads"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
-    """Check memory and gradient parity for the unrolled and scanned passes."""
+    """Check memory and gradient parity for the unrolled and scanned passes. A residual-read loop's scanned
+    step runs its first pass's sub-block as one scan of its four layers, as its later passes run the three
+    past their first (row 16546)."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
     from dew.lora import LoRA
+    from dew.nn.programs import equations
     from dew.telemetry.instrumentation import hlo_instructions
 
     reads = form == "residual reads"
@@ -996,6 +999,11 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
                and any("looped/while" in traced for traced in instruction.traced)]
     assert not stacked, stacked[:3]
     evaluated = scanning(training) if reads else training
+    if reads:
+        program = jax.make_jaxpr(evaluated)(*draw(0)).jaxpr
+        lengths = {equation.params["length"] for equation in equations(program)
+                   if equation.primitive is jax.lax.scan_p}
+        assert {3, 4} <= lengths, lengths
     assert_as_exact(evaluated, dew_path(_logits_and_gradients(plain, train=False)), draw,
                     f"training and inference passes, {form}",
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
