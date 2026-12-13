@@ -1583,9 +1583,15 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
     start, end = ((spans.start, spans.end) if spans.per_span > 1
                   else (pad(spans.start, padded_q), pad(spans.end, padded_q)))
     padded_query = pad(query, padded_q, padded_d) if pad_query else query
+
+    def rowed(ids: jax.Array | None, count: int) -> jax.Array | None:
+        # One row of ids every row of the call shares, a row apiece: each launch reads a row's by its row.
+        if ids is None:
+            return None
+        return pad(jnp.broadcast_to(ids, (spans.start.shape[0], *ids.shape[1:])), count)
+
     return PaddedCall(padded_query, padded_key, padded_value, start, end,
-                   None if spans.query_ids is None else pad(spans.query_ids, padded_q),
-                   None if spans.key_ids is None else pad(spans.key_ids, padded_k),
+                   rowed(spans.query_ids, padded_q), rowed(spans.key_ids, padded_k),
                    tuple(pad_score(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),

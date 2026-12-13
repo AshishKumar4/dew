@@ -320,7 +320,8 @@ def test_a_calls_maps_of_its_keys_are_its_own_where_an_explicit_axis_splits_its_
     ids lie whole (a sparse selection's runs beside a call's documents), over packed documents with key
     validity, over runs of them, and over runs beside one row of ids the call's rows share, read their keys
     (`reads`), walk their tiles (`block_map`: runs merged, readers, whole-document tiles) and mask them
-    (`dense`) as the unsplit call's with its ids a row apiece, bit for bit."""
+    (`dense`) as the unsplit call's with its ids a row apiece, bit for bit; the launches' operands hold the
+    shared row's ids a row apiece (`padded_call`)."""
     rows = jax.sharding.PartitionSpec("data")
     mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
                          devices=jax.devices()[:2])
@@ -354,3 +355,10 @@ def test_a_calls_maps_of_its_keys_are_its_own_where_an_explicit_axis_splits_its_
     shared = {"runs": True, "segment_ids": "shared"}
     for case in (CASES["documents-causal-valid"], RUN_CASES["runs-documents-valid"], shared):
         held_as_one(case)
+    # The launches' operands a row of ids apiece, whose rows a launch reads by its row.
+    queries, keys = geometry(shared)
+    spans = template.spans(queries, keys, ROWS, **arguments(shared))
+    query = jnp.zeros((ROWS, queries, 2, 32), jnp.float32)
+    key = jnp.zeros((ROWS, keys, 1, 32), jnp.float32)
+    called = template.padded_call(query, key, key, spans, template.Hooks(), 32)
+    assert called.query_ids.shape[0] == called.key_ids.shape[0] == ROWS
