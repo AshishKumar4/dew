@@ -2140,3 +2140,21 @@ def test_a_claiming_launchs_planned_shared_memory_is_what_its_persist_scopes():
     # Two claims of a grid index (int32), and two 16-byte answers, each array aligned, and eight barriers.
     alignment, barrier = resources.SMEM_ALIGNMENT, resources.BARRIER_BYTES
     assert planned[1] - planned[0] == 2 * alignment + 8 * barrier
+
+
+def test_a_tcgen05_family_turned_to_a_count_is_one_family_a_count_and_refuses_row_tiled_scale_slots():
+    """`Tcgen05Rings.turned`: one accumulator turn or two, each count one family however often asked (a cache
+    keyed by a family hits), turned back to its own count the family itself, any other count none; a
+    block-scale slot of two tiles of rows (a 256-column pair product's matrix scales) takes more than all of
+    tensor memory, so no tile is derived whose scale slots its tensor-memory refs cannot slice."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    pair = mosaic_sm100.PAIR
+    one = pair.turned(1)
+    assert (one.turns, one is pair.turned(1), one.turned(2) is pair, pair.turned(2) is pair,
+            pair.turned(3)) == (1, True, True, True, None)
+    with generation.assumed("sm100"):
+        columns = generation.gpu_target().tmem_columns
+        scales = jnp.float8_e8m0fnu
+        assert one.stream_tensor_columns({"rows": ((1, 4, 32, 16), scales)}, 5) <= columns
+        assert one.stream_tensor_columns({"matrix": ((2, 4, 32, 16), scales)}, 5) > columns

@@ -707,14 +707,14 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     def turned(self, turns: int) -> "Tcgen05Rings | None":
         # Two turns, or one (CUTLASS's sm100 block-scaled builder's at a 256-column product, whose two turns
         # and scale rings outgrow tensor memory): its epilogue then reads a tile out before the next tile's
-        # products issue (`Accumulators` of one).
+        # products issue (`Accumulators` of one). One family a count (`_turned`), as caches keyed by it ask.
         if turns not in (1, 2):
             return None
-        if turns == self.turns:
-            return self
-        held = copy.copy(self)
-        held.turns = turns
-        return held
+        base = self.untuned or self
+        return base if turns == base.turns else _turned(base, turns)
+
+    untuned: "Tcgen05Rings | None" = None
+    """The family a turned one (`turned`) was made from; None for one at its own turns."""
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
                        interpret: bool, exchange) -> tuple[Callable, Callable] | None:
@@ -789,9 +789,15 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     def stream_tensor_columns(self, blocks: dict, stages: int) -> int:
         # Each block-scale ring's tensor memory as `streams` allocates it (`scale_memory` in `SCALES_LAYOUT`,
         # its rows past 128 and its replication its own columns: `resources.tensor_memory_columns`).
+        memories = [(scale_memory(shape, stages), dtype) for shape, dtype in blocks.values()
+                    if tuple(shape[-2:]) == SCALE_TILE]
+        if any(rows > SCALE_ROWS for (rows, _), _ in memories):
+            # A slot of several tiles of scale rows (a 256-column product's matrix scales) is sliced by its
+            # rows, which the pinned JAX's tensor-memory refs refuse (jax 0.12.2.post22 slices them): more
+            # than all of tensor memory, so no tile takes one.
+            return (generation.gpu_target().tmem_columns or 0) + 1
         return resources.tensor_memory_columns([
-            plgpu.TMEM(scale_memory(shape, stages), dtype, layout=plgpu.TMEMLayout.SCALES_LAYOUT)
-            for shape, dtype in blocks.values() if tuple(shape[-2:]) == SCALE_TILE])
+            plgpu.TMEM(memory, dtype, layout=plgpu.TMEMLayout.SCALES_LAYOUT) for memory, dtype in memories])
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,
@@ -1159,6 +1165,14 @@ class Tcgen05PairRings(Tcgen05Rings):
     gathers_rows = False
     # A step's block is its CTAs' halves, each copied whole (`PairedRing`): an operand's parts stream apart.
     copies_in_pieces = False
+
+
+@functools.cache
+def _turned(family: Tcgen05Rings, turns: int) -> Tcgen05Rings:
+    """`family` taking `turns` accumulator turns (`Tcgen05Rings.turned`): one copy a family and count."""
+    held = copy.copy(family)
+    held.turns, held.untuned = turns, family
+    return held
 
 
 RINGS = Tcgen05Rings()
