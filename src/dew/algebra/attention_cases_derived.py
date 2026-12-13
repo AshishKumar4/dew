@@ -39,10 +39,11 @@ from dew.algebra import _generated
 from dew.algebra.shared_derived import (
     shared_component_20,
     shared_component_25,
-    shared_component_46,
+    shared_component_29,
     shared_component_48,
     shared_component_49,
     shared_component_57,
+    shared_component_58,
 )
 
 
@@ -73,25 +74,22 @@ def _keys_cotangent_0(x1, x2, x3, x4, x5):
 
 
 def _online_softmax_step_0(x1, x2, x3, x4, x5):
-    v6 = lax.reduce_max_p.bind(x4, axes=(1,), out_sharding=None)
-    v7 = _generated.bound(lax.max_p, x2, v6)
-    v8 = _generated.bound(lax.sub_p, x2, v7)
-    v9 = lax.exp2_p.bind(v8, accuracy=None)
-    v10 = _generated.bound(lax.mul_p, x3, v9, out_dtype=None)
-    v11 = lax.broadcast_in_dim_p.bind(v7, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
-    v12 = _generated.bound(lax.sub_p, x4, v11)
-    v13 = lax.exp2_p.bind(v12, accuracy=None)
-    v14 = lax.reduce_sum_p.bind(v13, axes=(1,), out_sharding=None)
-    v15 = _generated.bound(lax.add_p, v10, v14)
-    v16 = lax.broadcast_in_dim_p.bind(
-        v9, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
-    v17 = _generated.bound(lax.mul_p, x1, v16, out_dtype=None)
-    v18 = _generated.bound(
-        lax.dot_general_p, v13, x5, dimension_numbers=(((1,), (0,)), ((), ())),
+    v10, v11, v14 = shared_component_29(x4, x1, x2, (1,))
+    v15 = _generated.bound(lax.mul_p, x3, v14, out_dtype=None)
+    v16 = lax.broadcast_in_dim_p.bind(v11, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
+    v17 = _generated.bound(lax.sub_p, x4, v16)
+    v18 = lax.exp2_p.bind(v17, accuracy=None)
+    v19 = lax.reduce_sum_p.bind(v18, axes=(1,), out_sharding=None)
+    v20 = _generated.bound(lax.add_p, v15, v19)
+    v21 = lax.broadcast_in_dim_p.bind(
+        v14, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
+    v22 = _generated.bound(lax.mul_p, x1, v21, out_dtype=None)
+    v23 = _generated.bound(
+        lax.dot_general_p, v18, x5, dimension_numbers=(((1,), (0,)), ((), ())),
         precision=(lax.Precision.HIGHEST, lax.Precision.HIGHEST), preferred_element_type=jnp.dtype('float32'),
         out_sharding=None)
-    v19 = _generated.bound(lax.add_p, v17, v18)
-    return (v19, v7, v15)
+    v24 = _generated.bound(lax.add_p, v22, v23)
+    return (v24, v10, v20)
 
 
 def _queries_cotangent_0(x1, x2, x3, x4, x5, x6, x7, x8):
@@ -244,9 +242,9 @@ def key_dropped_cotangents(*operands, policy: str = 'default', target: str = 'sm
 
 _key_walk_factors_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((64, 32), 'float32'), ((32,), 'float32'))):
-        functools.partial(shared_component_46, p1=(0,), p3=(1, 32), p4=(1,)),
+        functools.partial(shared_component_57, p2=(0,), p3=(1, 32), p4=(1,)),
     ('default', 'sm90', (((128, 64), 'float32'), ((64,), 'float32'))):
-        functools.partial(shared_component_46, p1=(0,), p3=(1, 64), p4=(1,)),
+        functools.partial(shared_component_57, p2=(0,), p3=(1, 64), p4=(1,)),
 })
 
 
@@ -325,9 +323,9 @@ def query_dropped_cotangents(*operands, policy: str = 'default', target: str = '
 
 _query_walk_factors_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((32, 64), 'float32'), ((32,), 'float32'))):
-        functools.partial(shared_component_46, p1=(1,), p3=(32, 1), p4=(0,)),
+        functools.partial(shared_component_57, p2=(1,), p3=(32, 1), p4=(0,)),
     ('default', 'sm90', (((64, 128), 'float32'), ((64,), 'float32'))):
-        functools.partial(shared_component_46, p1=(1,), p3=(64, 1), p4=(0,)),
+        functools.partial(shared_component_57, p2=(1,), p3=(64, 1), p4=(0,)),
 })
 
 
@@ -351,9 +349,9 @@ def query_weights(*operands, policy: str = 'default', target: str = 'sm90'):
 
 _sink_state_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((1, 32, 8), 'float32'),)):
-        functools.partial(shared_component_57, p1=(0, 2, 1), p3=(1, 8, 32), p4=(), p6=(1, 8, 32, 64)),
+        functools.partial(shared_component_58, p1=(0, 2, 1), p3=(1, 8, 32), p4=(), p6=(1, 8, 32, 64)),
     ('default', 'sm90', (((2, 64, 16), 'float32'),)):
-        functools.partial(shared_component_57, p1=(0, 2, 1), p3=(2, 16, 64), p4=(), p6=(2, 16, 64, 64)),
+        functools.partial(shared_component_58, p1=(0, 2, 1), p3=(2, 16, 64), p4=(), p6=(2, 16, 64, 64)),
 })
 
 

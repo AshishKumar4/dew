@@ -92,6 +92,10 @@ class Forward:
     narrowed: DTypeLike | None = None
     registered: bool = False
     excluded: bool = True
+    kept_rows: bool = False
+    """Whether its rows' maximum and denominator are kept past the walk (a training forward's residuals, which
+    a backward and the template's contract read as the row's own maximum and its sum): its maximum lags
+    none (`lag`)."""
 
     @property
     def reach(self) -> float:
@@ -102,10 +106,12 @@ class Forward:
         """How far the fast form's walked maximum lags a tile's in its exponential's units (`LAG` binades,
         FlashAttention 4's rescale threshold): most steps then rescale nothing, their factor exactly one,
         and the weights reach at most `2^LAG`; none for the accurate form, a dropping, scaled or rounded
-        walk, whose weights' bounds read them at most one, nor a raw fold's, whose maximum is in raw
-        products' units, not binades."""
+        walk, whose weights' bounds read them at most one, a raw fold's, whose maximum is in raw products'
+        units, not binades, a walk whose rows are kept (`kept_rows`), nor a score hook's, whose launch's
+        walk takes each tile's maximum (an H100's capped certify walk moved it on every tile within the
+        lag)."""
         if (self.natural or not self.approximate or self.dropped != 1.0 or self.headroom or self.scaled
-                or self.rounds is not None or self.raw):
+                or self.rounds is not None or self.raw or self.kept_rows or self.score_mod is not None):
             return None
         return LAG if self.base2 else float(np.float32(LAG * np.log(2.0)))
 
@@ -1240,7 +1246,9 @@ def anchored_step(spec: Forward, carry: Carry, keys: Keys) -> Carry:
     multiplier = drawn(keys.coords, keys.coords.q_pos, keys.coords.k_pos)
 
     def split(held: Scaled | None) -> Carry:
-        parts, rest, own_tile, anchor = _split_tile(keys, taken, value.dtype, arg, multiplier, held,
+        # The values' dtype the tile's operand states: a walk whose values its products' issuer reads
+        # loads none (`placed`'s rows).
+        parts, rest, own_tile, anchor = _split_tile(keys, taken, keys.values.dtype, arg, multiplier, held,
                                                     spec.reach)
         # The tile's fp32 weights' sum and its other keys' narrowed weights' sum taken before its products,
         # so neither the weights nor their narrowed copies widened back stay live across them and cause

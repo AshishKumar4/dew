@@ -124,6 +124,32 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
     return max(fin, live(family, [], [(block_q, value_width, ed)] * 2) + r) if masked else fin
 
 
+def _placed_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
+                      natural: bool, params: tuple, runs: int, started: bool, block_plan: BlockPlan | None,
+                      span_mask: list) -> int:
+    """`forward_registers`' proposal for a role-placed family's consumer (`tcgen05.rows`): its step's logits
+    and weights beside a score hook's tiles, and its store's blocks as they leave tensor memory beside an
+    output hook's tiles at each."""
+    block_q, block_k = tiles.block_q, tiles.block_k
+    logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
+    ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
+    read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))
+    hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
+    stored = [(block_q, read, jnp.float32)] * 2 + [(block_q, read, ed)]
+    if block_plan is not None and block_plan.output_hook and block_plan.program is not None:
+        # An output hook takes each block its sums leave tensor memory in (`Kept.scale`), its sides beside it:
+        # its program's peak tiles at that block.
+        stored += list(peak_hook_tiles(block_plan.program.jaxpr, block_plan.tile or (block_q, value_width),
+                                       chunk=read))
+    phases = [[logits, weights, *hooked, *span_mask], stored]
+    if natural:
+        phases.append([logits] * 2 + [(block_q, block_k, jnp.int32)])
+    held = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
+            + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
+            + _runs_bounds(family, block_q, runs))
+    return resources.live_registers(family, [(block_q, 1, jnp.float32)] * 2, *phases) + held + vectors
+
+
 def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool = False, params: tuple = (), width: int | None = None, parts: int = 1,
                       scaled: bool = False, codes: bool = False, positions: int = 0, per_span: int = 1,
@@ -141,15 +167,9 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     if runs > 1:
         span_mask.append(predicate if streamed_runs(family, runs) else bits)
     if family.places_on_role:
-        ed = dtype if block_plan is None or block_plan.out_dtype is None else block_plan.out_dtype
-        read = min(value_width, swizzling.swizzle_columns(ed, swizzling.swizzle_for(ed, value_width)))
-        role_step = [logits, weights, *span_mask]
-        role_phases = [role_step, [(block_q, read, jnp.float32)] * 2 + [(block_q, read, ed)]]
-        if natural:
-            role_phases.append([logits] * 2 + [bits])
-        held_regs = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
-                     + _runs_bounds(family, block_q, runs))
-        walked = resources.live_registers(family, [(block_q, 1, jnp.float32)] * 2, *role_phases) + held_regs
+        walked = _placed_registers(family, tiles, value_width, dtype, residuals, natural=natural,
+                                   params=params, runs=runs, started=started, block_plan=block_plan,
+                                   span_mask=span_mask)
     else:
         hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
         drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []

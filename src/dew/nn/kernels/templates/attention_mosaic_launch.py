@@ -465,7 +465,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                          interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
                          model_flops=model, registers=resources.Counted(registers), shared=shared, tmem=tmem,
                          reducing_warpgroups=reduced, reduces=reduces, joined=joined,
-                         emulated=emulated_unit(spec, query.dtype, parts))(
+                         emulated=emulated_unit(spec, family, query.dtype, parts))(
                              query_in, key, value, *leaves)
 
 
@@ -474,12 +474,16 @@ EMULATED_UNIT = 16
 of every family's accumulator layout."""
 
 
-def emulated_unit(spec: algebra.Forward, dtype, parts: int) -> int:
+def emulated_unit(spec: algebra.Forward, family: mosaic.Family, dtype, parts: int) -> int:
     """The column group a launch's exponentials split at between the special-function units and the fp32
     lanes (`exponentials.split_launch`, FlashAttention 4's mix), as many groups as its own step derives: a
-    fast form's base-2 walk over 16-bit operands alone, whose weights its products read in 16 bits; an
-    accurate form, fp32 operands and their parts keep the special-function units' exponential (0)."""
-    held = spec.approximate and spec.base2 and parts == 1 and jnp.dtype(dtype).itemsize == 2
+    fast form's base-2 walk over 16-bit operands alone, whose weights its products read in 16 bits, on a
+    family whose sums stay in tensor memory (`scopes_products`, tcgen05's); an accurate form, fp32 operands
+    and their parts, and a family carrying its sums in registers keep the special-function units'
+    exponential (0): an H100's width-256 training walk on three consumers asked ptxas 158 of its 128
+    registers once its lanes took the emulation's polynomial (C7602)."""
+    held = (spec.approximate and spec.base2 and parts == 1 and jnp.dtype(dtype).itemsize == 2
+            and scopes_products(family))
     return EMULATED_UNIT if held else 0
 
 

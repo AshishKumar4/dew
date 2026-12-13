@@ -481,6 +481,7 @@ def forward_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeyS
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
         table=None if training else table, subtracted=not training and subtracted, scales=scales,
         scaled=scaled, allow_unpadded_query=not training and parts == 1)
+    spec = dataclasses.replace(spec, kept_rows=training or rows)
     paged = (None if call.table is None or call.page is None
              else paged_reads(call.table, call.page, tiles.block_k))
 
@@ -1423,19 +1424,22 @@ def _certified_step(family: mosaic.Family, certified: tuple, index, state: algeb
 
 
 def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
-                   scale: float, natural: bool, tiles: Tiles, interpret: bool, subtracted: bool = False,
-                   registered: ForwardRegisters | None = None, tmem_columns: int | None = None):
+                   scale: float, natural: bool, tiles: Tiles, interpret: bool, scaled: bool,
+                   subtracted: bool = False, registered: ForwardRegisters | None = None,
+                   tmem_columns: int | None = None):
     """The forward's certify form (off in production; native step witness): its plain launch at
     `tiles` alone, no fold's rewalk, whose walk stores its online-softmax state after each key tile j
     (`algebra.Partial`: the rows' running maxima and denominators in the walk's units, the sums before the
     finish's divide). Returns the launch's output `[B, Q, H, Dv]` (the production launch's to the bit), the
-    maxima and denominators `[2, B, H, tiles, Q]` and the sums `[B, H, tiles, Q, Dv]` fp32, written in place
+    maxima and denominators `[2, B, H, tiles, Q]`, the sums `[B, H, tiles, Q, Dv]` fp32, written in place
     into refs (`_launch`'s `into`) that hold the empty state where a query block walks no key tile (a causal
     call's past its diagonal, `_Program.reach`): the maximum -inf, the denominator and sums zero, so no entry
     is left unwritten. The logits are in the walk's log2 units (`algebra.exponent`: the scale folded, or the
     raw products scaled after the subtraction where `subtracted`), their exponentials `ex2.approx` where the
     launch approximates (`approximate`). A call of one block of the value columns (`Tiles.columns` None), one
-    slice, no output hook. Its launch states its registers by `registered` (`_launch`'s)."""
+    slice, no output hook. Its launch states its registers by `registered` (`_launch`'s), its form the
+    production walk's (`scaled` as the call's common walk takes it: an unscaled fast walk's maximum lags,
+    `algebra.Forward.lag`), that lag returned last (NaN where it lags none)."""
     walked_initial(hooks.initial)
     if tiles.columns is not None or hooks.output.fn is not None:
         raise ValueError("the certify form walks one block of the value columns, no output hook")
@@ -1443,7 +1447,7 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
-        subtracted=subtracted)
+        subtracted=subtracted, scaled=scaled)
     at, at_spans = _form_tiles(spec, call, spec, tiles, spans_of)
     q, form = _rewalked(spec, spec, raw, taken, hooks, bundle_of(at, raw.dtype))
     batch, padded, heads, _ = q.shape
@@ -1462,7 +1466,8 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     out, rows, sums = (jax.freeze(ref) for ref in held)
     out = head_unlayout(family, out, heads)
     queries, width = call.queries, value.shape[3]
-    return out[:, :queries, :, :width], rows[..., :queries], sums[:, :, :, :queries, :width]
+    lag = jnp.asarray(jnp.nan if form.lag is None else form.lag, jnp.float32)
+    return out[:, :queries, :, :width], rows[..., :queries], sums[:, :, :, :queries, :width], lag
 
 
 def _settles_rarely(spec: algebra.Forward, state: algebra.Partial, *, initial: bool, hooked: bool) -> bool:

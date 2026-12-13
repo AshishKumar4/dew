@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
-from jax.core import ShapedArray
 from reference_error import assert_as_exact
 from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _gated_output, _pinned, _sd
 
@@ -340,24 +339,23 @@ def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interp
 
 
 def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
-    """A B200's 16-bit forward at width 64, whose step its special-function units bound past its products,
+    """A B200's 16-bit forward at width 32, whose step its special-function units bound past its products,
     splits each step's exponentials with the fp32 lanes (`attention_mosaic_launch.emulated_unit`,
-    `exponentials.split_launch`: FlashAttention 4's mix): its kernel body takes 2^x of fewer columns than a
-    key tile on those units and builds the rest's exponents."""
+    `exponentials.split_launch`: FlashAttention 4's mix): a kernel takes 2^x of fewer columns of a logit tile
+    than either of its walks' key tiles on those units."""
     spans = template.spans(1024, 1024, 1, causal=True)
-
-    q, k = _sd(1, 1024, 4, 64, dtype=jnp.bfloat16), _sd(1, 1024, 2, 64, dtype=jnp.bfloat16)
+    q, k = _sd(1, 1024, 4, 32, dtype=jnp.bfloat16), _sd(1, 1024, 2, 32, dtype=jnp.bfloat16)
     with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        tiles = op.derived(op.bind(*args, residuals=template.Kept.NONE, interpret=False), target)
         traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
-    found = list(programs.equations(traced.jaxpr))
-
-    def tiles_of(primitive) -> list:
-        return [aval for eqn in found if eqn.primitive is primitive
-                and isinstance(aval := eqn.outvars[0].aval, ShapedArray) and aval.ndim == 2]
-
-    widths = {aval.shape[-1] for aval in tiles_of(jax.lax.exp2_p)}
-    # The emulation places each exponent's integer part in an fp32's exponent bits (`emulated_exp2`).
-    assert tiles_of(jax.lax.shift_left_p) and min(widths) < max(widths), widths
+    assert tiles is not None
+    walked = {tiles.block_k, tiles.relaunch.block_k}
+    widths = {programs.shape_of(eqn.invars[0])[-1] for eqn in programs.equations(traced.jaxpr)
+              if eqn.primitive is jax.lax.exp2_p and len(programs.shape_of(eqn.invars[0])) == 2}
+    assert widths - walked, (widths, walked)
 
 
 @INTERPRETS

@@ -1320,7 +1320,18 @@ class MosaicForward(_Mainloop[Tiles]):
                            "cache, scaled, bounded, rounded or split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
+        held = (arguments.get("residuals") not in (None, Kept.NONE) or hooks.output.fn is not None
+                or initial is not None or hooks.score.fn is not None)
+        if held and value.shape[3] > ROWS_HELD_WIDTH:
+            return Refusal('hooks', f"{family.name}'s consumer holds a training, hooked or resumed walk's "
+                           f"state beside its blocks' reads to width {ROWS_HELD_WIDTH}")
         return None
+
+
+ROWS_HELD_WIDTH = 128
+"""The widest value width at which `tcgen05.rows`' consumer holds a training, hooked or resumed walk's state
+beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward spilled 68 and 152 bytes
+on one consumer (its register proposal 168, its count 453 and 901), where widths 64 compile spill-free."""
 
 
 def streams(query, target: targets.GpuTarget) -> bool:
@@ -2229,7 +2240,7 @@ def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         query = prologued(query, hooks.query.fn, hooks.query.sides)
         hooks = dataclasses.replace(hooks, query=NO_HOOK)
     return config, certified_walk(query, key, value, spans, hooks, scale=op.scale, natural=op.natural,
-                                  tiles=config, interpret=interpret, registered=registered,
+                                  tiles=config, interpret=interpret, scaled=op.scaled, registered=registered,
                                   tmem_columns=target.tmem_columns)
 
 

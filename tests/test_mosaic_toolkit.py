@@ -1790,8 +1790,9 @@ def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_roundi
     and a bfloat16 rounding over fp32's (a softmax's weights, read in 16 bits), exactly 0 at -127 and below
     and infinity at 128, as the hardware's flushing exponential does; the counter prices the emulated columns
     as no special-function work; and the split derived for a B200's softmax row, whose exponentials bound it,
-    moves whole column groups, none where the lanes are already the busier unit or a TPU states no rate
-    (row 16566: FlashAttention 4's MUFU and FMA mix)."""
+    moves whole column groups, none where the lanes are already the busier unit, a B300's twice-as-fast
+    exponentials stay below its products, or a TPU states no rate (row 16566: FlashAttention 4's MUFU and FMA
+    mix)."""
     from reference_error import assert_within_roundings
 
     from dew.nn.kernels.templates import cost, exponentials, operation_work
@@ -1816,6 +1817,11 @@ def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_roundi
     derived = exponentials.emulated_columns(b200, 128, other=softmax, unit=16)
     assert 0 < derived < 128 and derived % 16 == 0
     assert exponentials.emulated_columns(b200, 128, other=cost.Work(operations=64), unit=16) == 0
+    # A step whose products take 448 flops a logit: a B200's exponentials still bound it, a B300's, twice as
+    # fast, do not.
+    products = cost.Work(flops=448, operations=2)
+    assert 0 < exponentials.emulated_columns(b200, 128, other=products, unit=16) < 128
+    assert exponentials.emulated_columns(generation.gpu_target("sm103"), 128, other=products, unit=16) == 0
     assert exponentials.emulated_columns(generation.gpu_target("v5e"), 128, other=softmax, unit=16) == 0
 
 
