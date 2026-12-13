@@ -19,6 +19,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_gradient as gradient,
+    flat_adds,
     mosaic,
     placed,
     resources,
@@ -439,11 +440,17 @@ def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], expone
 
 
 def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq, *,
-              columns: tuple[pl.Slice, int] | None = None, lent=None) -> None:
+              columns: tuple[pl.Slice, int] | None = None, lent=None, flat: bool = False) -> None:
     """Atomically add a consumer's dQ tile into `dq_ref` through rotating `out_smem` slots, or through its
-    one slot and the `lent` buffer (`FusedStaging.lent`) in turn, every earlier add retired."""
+    one slot and the `lent` buffer (`FusedStaging.lent`) in turn, every earlier add retired; `flat`, through
+    those two a thread's quads at a time into its block of the permuted accumulator (`flat_adds`)."""
     row, head = place
     rows = dq.shape[0]
+    if flat:
+        half = flat_adds.quads(dq.shape[1]) // 2
+        flat_adds.flat_added(dq, (out_smem.at[index, pl.ds(0, rows)], lent),
+                             dq_ref.at[0, row, head, lax.div(q_first, flat_adds.ROWS)], parts=(half, half))
+        return
     # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
     # head's width).
     share, width = (None, dq.shape[1]) if columns is None else columns
