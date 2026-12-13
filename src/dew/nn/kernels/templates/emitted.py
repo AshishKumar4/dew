@@ -310,3 +310,33 @@ def mean(walks: Sequence[Work], shares: Sequence[float] | None = None) -> Work:
     taken = [repeated(mean(walks[at * each:(at + 1) * each]), share) for at, share in enumerate(shares)]
     paths = functools.reduce(followed, (step.chains for step in taken))
     return dataclasses.replace(sum(taken, Work()), chains=paths)
+
+
+@dataclasses.dataclass
+class Loop:
+    """A loop being counted (`emission._Counting.loop`): its body's work a trip, and the walk steps a trip
+    runs (its marks, `derivative_kinds.WalkStep`, along the branches its warpgroup takes)."""
+
+    work: Work = dataclasses.field(default_factory=Work)
+    marks: float = 0
+    tiles: float = 0
+    streams: float = 0
+    exact: bool = True
+    """Whether `marks` are the steps every trip marks, not an estimate: no loop within it whose trips the
+    count does not run one by one (a while's, one trip counted), no arms or warps marking apart (the most
+    taken)."""
+
+    def merged(self, children: Sequence["Loop"], *, alternatives: Callable | None = None) -> None:
+        """Warp work sums in order. Conditional arms use their envelope. Both use the largest
+        step count, but a warp with no steps contributes no competing count."""
+        if alternatives is None:
+            self.work = sum((child.work for child in children), self.work)
+        else:
+            self.work = self.work + alternatives([child.work for child in children])
+        marks = {child.marks for child in children}
+        self.marks += max(marks, default=0)
+        self.tiles += max((child.tiles for child in children), default=0)
+        self.streams += max((child.streams for child in children), default=0)
+        if alternatives is None:
+            marks.discard(0)
+        self.exact &= len(marks) <= 1 and all(child.exact for child in children)

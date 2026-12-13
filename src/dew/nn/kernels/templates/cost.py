@@ -650,12 +650,31 @@ def waited_whole(work: Work, target: targets.GpuTarget) -> float:
                 for chain in work.chains), default=0.0)
 
 
-TPU_OVERLAP = 1.6
-"""How far a TPU core's copies from its HBM overlap its compute (`overlapped`): its seconds the
-`TPU_OVERLAP`-norm of the two, between their sum (1) and the longer of them (infinity). A core's DMA engines
-copy beside its compute, which reads and writes the same VMEM, so each slows the other: fit on a v5e's
-attention forward over its tiles (block_q from 128 to 1024 rows, block_k from 256 to 2048 columns), whose
-order the longer of its units inverted."""
+@functools.cache
+def core_rates(target: targets.GpuTarget) -> Rates:
+    """One program's rates on `target` (`rates` but the device's): a GPU multiprocessor's, its device memory
+    the launch's whole to price (`seconds`), none of a program's own; a TPU core's with its HBM copies at its
+    share of the device's bandwidth, which its DMA engines copy at for its program alone."""
+    at = rates(target, device=False)
+    if not targets.tpu(target) or (whole := rates(target, device=True).device) is None:
+        return at
+    return at._replace(device=whole / (target.multiprocessors or 1))
+
+
+def core_computed(work: Work, target: targets.GpuTarget) -> float:
+    """A TPU core's seconds computing `work`: its MXU's or its vector and transcendental units' together
+    (`grouped`), at its rates (`core_rates`), the longer."""
+    ran = grouped(units(work, core_rates(target))[0], target)
+    return max(ran.tensor, ran.cuda)
+
+
+def copy_exposed(copied: float, ran: float, target: targets.GpuTarget) -> float:
+    """The seconds a TPU core's program waits on a copy of `copied` bytes past the `ran` seconds it computed
+    beside it since its start (`core_computed`): the copy's time at its core's HBM rate (`core_rates`) less
+    those, none less than none. A copy waited at once (a walk's first block, a load or a store its next
+    statement reads) waits its whole time; one a step ahead, what of it outlasts the step."""
+    rate = core_rates(target).device
+    return max(0.0, copied / rate - ran) if rate else 0.0
 
 
 def grouped(on_units: UnitSeconds, target: targets.GpuTarget) -> UnitSeconds:
@@ -667,20 +686,16 @@ def grouped(on_units: UnitSeconds, target: targets.GpuTarget) -> UnitSeconds:
     return on_units._replace(cuda=on_units.cuda + on_units.special, special=0.0)
 
 
-def overlapped(on_units: UnitSeconds, target: targets.GpuTarget) -> float:
-    """A program's seconds over its units (`units`, at one multiprocessor's rates or the device's): the
-    longest unit's on a GPU, whose units issue apart; on a TPU core, its compute's (its MXU's, or its VPU's
-    and transcendental unit's together, `grouped`, the MXU's pushes hidden under them) and its HBM copies'
-    combined at `TPU_OVERLAP`, or another unit's where longer: the longest of its groups where it copies
-    nothing from its HBM (a walk's program, whose copies are the launch's)."""
+def overlapped(on_units: UnitSeconds, target: targets.GpuTarget, waited: float = 0.0) -> float:
+    """A program's seconds over its units (`units`, at one multiprocessor's rates, a TPU core's or the
+    device's): the longest unit's on a GPU, whose units issue apart; on a TPU core the longest of its groups
+    (`grouped`: its MXU's, its vector and transcendental units' together, the MXU's pushes beneath them, its
+    HBM copies', which its DMA engines run beside its compute), past the copies' seconds it waits on with
+    nothing beside them (`waited`, `copy_exposed`), which add."""
     issued = grouped(on_units, target)
     if not targets.tpu(target):
         return max(issued)
-    computed = max(issued.tensor, issued.cuda)
-    # Its compute's alone, exactly, where it copies nothing (a walk's program, the longest of its groups).
-    combined = (computed if not issued.device else
-                (computed ** TPU_OVERLAP + issued.device ** TPU_OVERLAP) ** (1 / TPU_OVERLAP))
-    return max(combined, *issued._replace(tensor=0.0, cuda=0.0, device=0.0))
+    return max(issued._replace(device=max(0.0, issued.device - waited))) + waited
 
 
 def walked(work: Work, target: targets.GpuTarget) -> float:
@@ -777,11 +792,12 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     per_program = dataclasses.replace(work, **shared, kernels=0)
     per_sm = spread(count, target.multiprocessors or 1)
     waves = spread(count, wave(target.multiprocessors, resident))
-    at = rates(target, device=False)
+    at = core_rates(target)
     on_units = units(per_program, at)[0]
     turns = serial and target.clocks.copy is not None
     exposed = waited_whole(per_program, target) if turns else 0.0
-    taken = overlapped(on_units, target)
+    # A TPU core's copies its program waits on with nothing beside them (`Chain.exposed`, `copy_exposed`).
+    taken = overlapped(on_units, target, waited_whole(per_program, target) if targets.tpu(target) else 0.0)
     throughput = max(taken, on_units.tensor + on_units.issue if serial else 0.0)
 
     multiprocessor = target.architecture.multiprocessor
