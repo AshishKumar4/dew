@@ -147,15 +147,28 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
-    """A bare product can run the launch selected while pricing it."""
+    """A bare product can run the launch selected while pricing it; a region taken past its launch's measured
+    cell (`RegionDecision.candidate`, `_takes`) runs the launch's preferred kernel, named for its call."""
     from dew.nn.kernels import fused_gemm
 
     launch = None
     if _is_direct(region) and not region.form.transpose_lhs and decision.analysis is not None:
         launch = decision.analysis.launch
-    return Written(region.places, region.inputs, region.outputs, region.at,
-                   _fusing(index.jaxpr, region, fused_gemm, launch),
+    call = _fusing(index.jaxpr, region, fused_gemm, launch)
+    if decision.candidate is not None and decision.analysis is not None:
+        call = _named_launch(call, decision.analysis.launch)
+    return Written(region.places, region.inputs, region.outputs, region.at, call,
                    ("product", index.structure(region.inputs, region.replayed, region.outputs)))
+
+
+def _named_launch(call: Callable, launch) -> Callable:
+    """`call` with its product's launch the kernel `launch` (a `generation.Route`) prefers, named as an A/B's
+    arm names it (`generation.chosen`), where a measured cell gave it XLA's."""
+    def named(*inputs):
+        with generation.chosen(**{str(launch.choice): launch.preferred}):
+            return call(*inputs)
+
+    return named
 
 
 def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
@@ -1227,10 +1240,18 @@ class RegionDecision(NamedTuple):
     held with the decision, so a search reading it prices no region again; None for no region's (`fewer`'s
     walk of every variant)."""
     candidate: Candidate | None = None
-    """Where the region, not fused, is a whole step's A/B to decide (`_candidate`), what priced it so: its
-    launch XLA's by a measured cell, its nearest receipt's ratio still pricing it fused cheaper than its
-    product and its epilogue apart; None for every other region. The pass reports it (`_listed`), a step's
+    """Where the region is a whole step's A/B to decide (`_candidate`), what priced it so: its launch XLA's by
+    a measured cell, its nearest receipt's ratio still pricing it fused cheaper than its product and its
+    epilogue apart; None for every other region. Taken (its ratio within `BEHIND`), it is written with its
+    launch named the template's (`_written_product`); not taken, the pass reports it (`_listed`), a step's
     routes listing it."""
+
+
+BEHIND = 1.15
+"""How far behind XLA's dot a template's product may run on its own, its receipt's ratio, and still take a
+region its fused price at that ratio wins (`_takes`; kernel-templates.md §6: a template behind its reference
+past parity takes the default where its fused region's price beats the reference's region, up to about 15%
+behind, the whole step's A/B confirming it)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1288,8 +1309,10 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     favour fusion more than measurement does, so a region whose launch the selector gives XLA is never fused
     by price alone; a call naming the template (an A/B's arm) fuses it. Where that measured cell's receipt
     states the template's ratio `r` to XLA's dot and the region at it weighs cheaper fused
-    (`found.fused_seconds * r < found.unfused_seconds`), it stays XLA's, a candidate for the whole step's A/B
-    that decides a template behind its reference past parity, its fusions counted (`_candidate`)."""
+    (`found.fused_seconds * r < found.unfused_seconds`, `_candidate`), the template takes it while it runs at
+    most `BEHIND` behind XLA's dot (`r <= BEHIND`), its launch named the template's where it is written
+    (`_fusing`): the whole step's A/B then confirms it. Further behind, it stays XLA's, a candidate for that
+    A/B, its fusions counted."""
     found = analyzed(index, region)
 
     def kernel(route) -> bool:
@@ -1314,18 +1337,21 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     # 9032: `fused_gemm.Analysis.resident`); refused for it, the region is still weighed without its stages.
     # Fused where it is the cheaper (`fused_gemm.Analysis.cheaper`: no more work no rule prices than XLA's).
     taken = all(map(kernel, stages)) and found.cheaper and found.resident
-    candidate = None if taken or not kernel(found.epilogue) else _candidate(index, region, found)
-    return RegionDecision(taken, launchable, launched, found, candidate=candidate)
+    if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
+        return RegionDecision(taken, launchable, launched, found)
+    candidate = _candidate(index, region, found)
+    return RegionDecision(candidate is not None and candidate.ratio <= BEHIND, launchable, launched, found,
+                          candidate=candidate)
 
 
 def _candidate(index: Index, region: Region, found) -> Candidate | None:
     """Whether `region`, its epilogue the kernel's and its residency kept with it, is a whole step's A/B to
     decide (`RegionDecision.candidate`): its product's launch XLA's by a measured cell (a forward's or an
     input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed as a bare product of its
-    operands' dtype storing the dot's own result dtype (`grouped_cells.timed_ratio`, the timed rows nearest
-    its own: an estimate for this call; a dot summing into fp32 that its epilogue casts matches no bf16-out
-    receipt), and the region fused at that ratio `r` the cheaper (`found.fused_seconds * r <
-    found.unfused_seconds`: the product and its epilogue apart)."""
+    operands' dtype storing what the region stores (`grouped_cells.timed_ratio`, the timed rows nearest its
+    own: an estimate for this call; a dot summing into fp32 whose epilogue casts it to bf16 stores bf16, as a
+    bf16-out receipt's product does, its sum in fp32 too), and the region fused at that ratio `r` the cheaper
+    (`found.fused_seconds * r < found.unfused_seconds`: the product and its epilogue apart)."""
     from dew.nn.kernels import grouped_cells
 
     launch, fused, apart = found.launch, found.fused_seconds, found.unfused_seconds
@@ -1336,7 +1362,9 @@ def _candidate(index: Index, region: Region, found) -> Candidate | None:
         return None
     product = index.jaxpr.eqns[region.product]
     lhs, matrix = product.invars[:2]
-    operands, stored = dtype_of(lhs), dtype_of(product.outvars[0])
+    written = {dtype_of(var) for var in region.outputs}
+    operands = dtype_of(lhs)
+    stored = written.pop() if len(written) == 1 else dtype_of(product.outvars[0])
     if operands is None or stored is None:
         return None
     made = grouped_cells.Made.INPUT_GRADIENT if region.form.transpose_rhs else grouped_cells.Made.FORWARD

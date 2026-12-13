@@ -758,22 +758,31 @@ def one_float32_term(x, w, a):
     return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
 
 
-@pytest.mark.parametrize(("doubled", "shape", "listed"), [(False, (512, 768, 1024), False),
-                         (True, (12288, 4096, 4096), True), (False, (12288, 4096, 4096), False)])
-def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled, shape, listed):
-    """An XLA epilogue leaves a bare product to price (row 15741), an A/B candidate where a
-    receipt timed its bare product."""
+def converted(x, w, *, transposed: bool = False):
+    """A product summed into float32 and cast to bfloat16: a bf16-out product (its receipt's); against its
+    matrix `transposed`, an input gradient's."""
+    return jax.lax.dot_general(x, w, (((1,), (int(transposed),)), ((), ())),
+                               preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+
+converted_gradient = functools.partial(converted, transposed=True)
+
+
+@pytest.mark.parametrize(("program", "operands", "outcome"), [
+    (converted, ((8192, 4096), (4096, 28672)), "fused"),
+    (converted_gradient, ((4096, 4096), (2560, 4096)), "listed"),
+    (converted_gradient, ((4096, 8192), (2560, 8192)), "apart")])
+def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(program, operands, outcome):
+    """An XLA epilogue leaves a bare product to price (row 15741). At sm90's lagging cells, which a measured
+    cell gives XLA's dot: a forward whose receipt times the template within `fusion.BEHIND` of it (1.099x,
+    its fp32 sum cast to bf16 read as the bf16-out receipt's) and whose fused price at that ratio is the less
+    is the template's, its launch named so; an input gradient further behind (1.208x) is the whole step's
+    A/B to decide, listed; one whose fused price at its ratio (1.163x) is no less stays apart."""
     from dew.algebra import fusion, fusion_prices
     from dew.nn.kernels import tuning
 
-    def converted(x, w):
-        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
-                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
-    rows, depth, width = shape
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    traced = jax.make_jaxpr(doubled_product if doubled else converted)(shaped((rows, depth)),
-                                                                        shaped((depth, width))).jaxpr
+    traced = jax.make_jaxpr(program)(*map(shaped, operands)).jaxpr
     index = fusion.Index(traced)
 
     def fewer(**named):
@@ -786,12 +795,15 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled,
     assert decision.analysis is not None and decision.analysis.launch.kernel == "xla", decision
     assert [variant.places for variant in variants] == [(region.product,)], variants
     assert fewer(grouped_matmul="xla")[2] == []
-    assert not decision.taken and (decision.candidate is not None) == listed, decision
+    assert decision.taken == (outcome == "fused"), decision
+    assert (decision.candidate is not None) == (outcome != "apart"), decision
     with generation.assumed("sm90"), generation.routes() as found:
         fusion.fused_program(traced)
         restored = fusion_prices._restored(tuning.decoded(tuning.encoded((tuple(decision), ()))), region)
     assert restored == decision, (restored, decision)
-    assert [route.refusal.code for route in found if route.refusal].count("step_ab") == listed, found
+    assert [route.refusal.code for route in found if route.refusal].count("step_ab") == (outcome == "listed")
+    fused = [route.kernel for route in found if route.choice == "gemm_epilogue"]
+    assert ("fused" in fused) == (outcome == "fused"), found
 
 
 @pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",
