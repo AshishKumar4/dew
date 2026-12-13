@@ -202,7 +202,8 @@ def test_a_read_its_source_cannot_take_is_refused_asking_its_source_once():
             asked.append(read)
             return super().supports(read)
 
-    rows = Asked(lambda: iter([{"x": np.zeros(2, np.float32)}] * 4), "rows", None, None, False).batch(2)
+    rows = Asked(lambda: iter([{"x": np.zeros(2, np.float32)}] * 4), identity="rows", state=None,
+                 load_state=None, replay=False).batch(2)
     with pytest.raises(ValueError):
         compile(rows, read="indexed")
     assert asked.count("indexed") == 1, asked

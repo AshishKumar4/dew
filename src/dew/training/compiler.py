@@ -47,8 +47,8 @@ from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training._candidates import (
     RunShape,
-    StepSettings,
     Stepping,
+    StepSettings,
     _shaped,
     candidate_for,
     copies_narrow,
