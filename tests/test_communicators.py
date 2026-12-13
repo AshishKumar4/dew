@@ -411,6 +411,7 @@ def test_a_program_whose_module_goes_unread_is_admitted_by_its_shardings_and_its
     device together, the collectives its partitioner writes, which hold those its module states; and the
     all-to-all its manual region states (an expert exchange's), read off the lowering Dew compiled it from.
     One whose lowering went unread (a compilation cache's) has each group taken as an exchange's too."""
+    from jax.extend.mlir import ir
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"))
@@ -434,8 +435,18 @@ def test_a_program_whose_module_goes_unread_is_admitted_by_its_shardings_and_its
     unread = communicators.split_over(compiled, devices)
     assert unread.estimated and {tuple(sorted(group)) for group in unread.groups} == along
     assert {tuple(sorted(group)) for group in unread.exchanges} == along
-    communicators.lowered(compiled, program)
+    # As a GPU compile reads its lowering, an operation at a time (`compiling._requirements`).
+    read = communicators.Stated()
+
+    def visit(op):
+        if op.name in communicators.STATED:
+            read.read(op)
+        return ir.WalkResult.ADVANCE
+
+    program.compiler_ir("stablehlo").operation.walk(visit)
+    assert read.collectives() is not None, read
+    communicators.lowered(compiled, read)
     stated = communicators.split_over(compiled, devices)
     assert {tuple(sorted(group)) for group in stated.exchanges} == fsdp, stated
-    read = communicators.collectives_of(compiled, devices)
-    assert {tuple(sorted(group)) for group in read.groups | read.exchanges} <= along, (read, stated)
+    made = communicators.collectives_of(compiled, devices)
+    assert {tuple(sorted(group)) for group in made.groups | made.exchanges} <= along, (made, stated)

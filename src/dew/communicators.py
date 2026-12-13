@@ -383,55 +383,72 @@ def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) ->
 
 
 _EXPLICIT: weakref.WeakKeyDictionary[jax.stages.Compiled, Collectives] = weakref.WeakKeyDictionary()
-"""The collectives each GPU program Dew compiled states itself in its StableHLO (`lowered`), as positions
-in its device assignment: what `split_over` reads of a program its module goes unread of beside its
-shardings, the all-to-alls and permutes of its manual regions among them."""
+"""The collectives each multi-device GPU program Dew compiled states itself in its StableHLO (`Stated`), as
+positions in its device assignment: what `split_over` reads of a program its module goes unread of beside
+its shardings, the all-to-alls and permutes of its manual regions among them."""
+
+STATED = frozenset({"stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter",
+                    "stablehlo.all_to_all", "stablehlo.collective_permute", "stablehlo.custom_call"})
+"""The StableHLO operations `Stated` reads."""
 
 
-def lowered(compiled: jax.stages.Compiled, program: jax.stages.Lowered) -> None:
-    """Keep what `program`, the lowering `compiled` was compiled from, states of its collectives itself
-    (`_stated`), for `split_over`: read where Dew compiles a GPU program (`compiling.xla_compiled`)."""
-    _EXPLICIT[compiled] = _stated(program)
+@dataclasses.dataclass
+class Stated:
+    """The collectives a lowering's StableHLO states itself, its manual regions' (a shard_map's), by positions
+    in its device assignment, read an operation at a time (`read`, as a compile's one walk of its module
+    visits them, `compiling._requirements`): each all-gather's, all-reduce's and reduce-scatter's groups,
+    each all-to-all's and ragged all-to-all's (a custom call) as exchanges as well, and each permute's
+    pairs; `undecoded` where a group is stated in a form not read (by mesh axes), which leaves them unknown.
+    What its partitioner adds later, its shardings say (`split_over`)."""
 
+    groups: set[tuple[int, ...]] = dataclasses.field(default_factory=set)
+    exchanges: set[tuple[int, ...]] = dataclasses.field(default_factory=set)
+    pairs: set[tuple[int, int]] = dataclasses.field(default_factory=set)
+    undecoded: bool = False
 
-def _stated(program: jax.stages.Lowered) -> Collectives:
-    """The collectives `program`'s StableHLO states itself, its manual regions' (a shard_map's), by positions
-    in its device assignment: each all-gather's, all-reduce's and reduce-scatter's groups, each all-to-all's
-    and ragged all-to-all's (a custom call) as exchanges, and each permute's pairs. What its partitioner adds
-    later, its shardings say (`split_over`)."""
-    from jax.extend.mlir import ir
+    def read(self, op) -> None:
+        from jax.extend.mlir import ir
 
-    groups: set[tuple[int, ...]] = set()
-    exchanges: set[tuple[int, ...]] = set()
-    pairs: set[tuple[int, int]] = set()
+        def rows(attribute) -> list[tuple[int, ...]]:
+            held = attribute.maybe_downcast()
+            if not isinstance(held, ir.DenseIntElementsAttr) or np.array(held).ndim != 2:
+                self.undecoded = True
+                return []
+            # A group's padding (-1, where its groups are of unequal sizes) is no device.
+            return [tuple(int(each) for each in row if each >= 0) for row in np.array(held)]
 
-    def rows(attribute) -> list[tuple[int, ...]]:
-        held = attribute.maybe_downcast()
-        values = np.array(held) if isinstance(held, ir.DenseIntElementsAttr) else np.zeros((0, 0))
-        # A group's padding (-1, where its groups are of unequal sizes) is no device.
-        return [tuple(int(each) for each in row if each >= 0) for row in values] if values.ndim == 2 else []
-
-    def visit(op: ir.Operation) -> ir.WalkResult:
         named, attributes = op.name, op.attributes
         if named in ("stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter"):
-            groups.update(rows(attributes["replica_groups"]))
+            self.groups.update(rows(attributes["replica_groups"]))
         elif named == "stablehlo.all_to_all":
-            exchanges.update(rows(attributes["replica_groups"]))
+            self.exchanges.update(rows(attributes["replica_groups"]))
         elif named == "stablehlo.collective_permute":
-            pairs.update((source, target) for source, target in rows(attributes["source_target_pairs"]))
-        elif (named == "stablehlo.custom_call" and "ragged_all_to_all" in str(attributes["call_target_name"])
-              and "mhlo.backend_config" in attributes):
-            config = attributes["mhlo.backend_config"].maybe_downcast()
+            self.pairs.update((source, target) for source, target in rows(attributes["source_target_pairs"]))
+        elif named == "stablehlo.custom_call" and "ragged_all_to_all" in str(attributes["call_target_name"]):
+            # Its groups in its backend config, a dictionary (`jax.lax.ragged_all_to_all`'s lowering).
+            config = attributes["backend_config"].maybe_downcast() if "backend_config" in attributes else None
             if isinstance(config, ir.DictAttr) and "replica_groups" in config:
-                exchanges.update(rows(config["replica_groups"]))
-        return ir.WalkResult.ADVANCE
+                self.exchanges.update(rows(config["replica_groups"]))
+            else:
+                self.undecoded = True
 
-    module = program.compiler_ir("stablehlo")
-    if module is not None:
-        module.operation.walk(visit)
-    devices = tuple(range(1 + max((position for group in (*groups, *exchanges, *pairs) for position in group),
-                                  default=-1)))
-    return Collectives(frozenset(groups), frozenset(exchanges), {devices: frozenset(pairs)} if pairs else {})
+    def collectives(self) -> Collectives | None:
+        """What it read, an exchange's group a group too, as the compiled module's reader takes them
+        (`collectives_of`); None where a group went undecoded."""
+        if self.undecoded:
+            return None
+        devices = tuple(range(1 + max((position for group in (*self.groups, *self.exchanges, *self.pairs)
+                                       for position in group), default=-1)))
+        return Collectives(frozenset(self.groups | self.exchanges), frozenset(self.exchanges),
+                           {devices: frozenset(self.pairs)} if self.pairs else {})
+
+
+def lowered(compiled: jax.stages.Compiled, stated: Stated) -> None:
+    """Keep what the lowering `compiled` was compiled from states of its collectives itself (`Stated`), for
+    `split_over`: read where Dew compiles a multi-device GPU program (`compiling.xla_compiled`)."""
+    read = stated.collectives()
+    if read is not None:
+        _EXPLICIT[compiled] = read
 
 
 def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectives:
