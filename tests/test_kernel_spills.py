@@ -1217,10 +1217,11 @@ def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
 
 @lowers("sm90")
 def test_a_gated_call_traced_under_remat_lowers_alone_with_its_own_arguments():
-    """A call whose declared output gate rides the template's arms, the rows that see a key read from its
-    documents, traced inside a remat and then alone, lowers with its own arguments alone: no tracer of the
-    first trace rides the second as an argument hoisted ahead of them (row 16549: a gated, document-packed
-    decoder's step lowered with one more argument than its tree, and its compile ahead failed)."""
+    """A gradient through a call whose declared output gate rides the template's arms, the rows that see a
+    key read from its documents inside a remat, traced once and then again, lowers with its own arguments
+    alone: no tracer of the first trace rides the second as an argument hoisted ahead of them (row 16549: a
+    gated, document-packed decoder's step lowered with one more argument than its tree, and its compile
+    ahead failed)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import attention as template, attention_route
@@ -1235,9 +1236,13 @@ def test_a_gated_call_traced_under_remat_lowers_alone_with_its_own_arguments():
 
     shapes = (*(jax.ShapeDtypeStruct((2, 64, heads, 64), jnp.bfloat16) for heads in (4, 2, 2, 4)),
               jax.ShapeDtypeStruct((2, 64), jnp.int32))
+    def loss(*arguments):
+        return gated(*arguments).astype(jnp.float32).sum()
+
+    stepped = jax.grad(jax.checkpoint(loss), argnums=(0, 1, 2, 3))
     with generation.assumed("sm90"):
-        jax.jit(jax.checkpoint(gated)).trace(*shapes)
-        lowered = lowered_for(gated, shapes, "sm90")
+        jax.jit(stepped).trace(*shapes)
+        lowered = lowered_for(stepped, shapes, "sm90")
     assert len(jax.tree.leaves(lowered.in_avals)) == len(shapes)
 
 
