@@ -806,9 +806,10 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
     """Compile-only libtpu v5e qualification for the turned TPU route (row 7940):
     (1) a turned forked call with entry writes (`entries=True`) and load rotations lowers and compiles both
     `ssd_forward` and `ssd_backward` within v5e's 16 MiB scoped VMEM;
-    (2) a 3,000-document turned forked call (`C=64, P=N=16`, 1 given slot, no held/entries) whose rotation
-    tables alone exceed physical `(8, 128)` VMEM tiles routes off the TPU's scan (to the template, whose
-    table walk reads its slots from HBM) and compiles cleanly on v5e."""
+    (2) a 3,000-document turned forked call (`C=64, P=N=16`, 2 given slots, each document adding the other
+    (`Chunk.adds`), no held/entries) whose rotation tables alone exceed physical `(8, 128)` VMEM tiles routes
+    off the TPU's scan (to the template, whose table walk reads its slots from HBM, each added slot scaled
+    before it adds with no value barrier, which Mosaic TPU refuses: `Issuer.fenced`) and compiles on v5e."""
     from test_recurrence_chunk import TURNED, entering_documents
 
     turned_op, turned_cot = _narrowed_entries(TURNED, 0)
@@ -829,16 +830,14 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
         jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.bfloat16),
         jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
         jax.ShapeDtypeStruct((1, seq_len, 1), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, 1, 1, width, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, 2, 1, width, width), jnp.float32),
         jax.ShapeDtypeStruct((1, seq_len, 1, 4), jnp.float32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
+        *(jax.ShapeDtypeStruct((1, docs), jnp.int32),) * 4,
     )
 
-    def rot_forward(q, k, v, g, beta, state, turn, firsts, loads, stores):
+    def rot_forward(q, k, v, g, beta, state, turn, firsts, loads, stores, adds):
         op = recurrence_chunk.Chunk(q, k, v, log_decay=g, beta=beta, state=state, turn=turn,
-                                    firsts=firsts, loads=loads, stores=stores, held=0)
+                                    firsts=firsts, loads=loads, stores=stores, adds=adds, held=0)
         return recurrence_chunk.chunk(rot_hooks, op, chunk_size=chunk_size)
 
     _compile_v5e(rot_forward, rot_shapes, expect_tpu=False)

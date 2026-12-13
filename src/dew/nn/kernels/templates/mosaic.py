@@ -864,6 +864,12 @@ class Issuer[Accumulator](abc.ABC):
     """Whether a body may address its threads (`plgpu.inline_mgpu`, warp shuffles); where not (a TPU core's
     vector units), a template takes the whole-tile form it takes for the Mosaic GPU interpreter too."""
 
+    def fenced[T](self, values: T, interpret: bool) -> T:
+        """`values` computed as written, none of them reassociated with what follows (a scale kept before
+        the add after it): `lax.optimization_barrier`'s fence, which an interpreted program's XLA keeps."""
+        del interpret
+        return lax.optimization_barrier(values)
+
     places_on_role: bool = False
     """Whether its products are issued by a role of their own (`issuing`, `Family.scheduled`'s `issuer`), a
     step ahead of the consumers that read their results and give them their left operands (`scored`,

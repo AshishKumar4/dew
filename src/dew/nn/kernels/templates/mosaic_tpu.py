@@ -114,6 +114,11 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
 
     column_scratch = 0  # its column sums take no scratch
 
+    def fenced[T](self, values: T, interpret: bool) -> T:
+        # Natively, Mosaic TPU lowers each operation as written, reassociating no floating-point arithmetic,
+        # and refuses a barrier over values (it has no fence for one); interpreted, XLA's.
+        return lax.optimization_barrier(values) if interpret else values
+
     _VALUES = "a TPU core holds no register layout: its values are Mosaic TPU's, in vregs or VMEM"
 
     @property

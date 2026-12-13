@@ -196,7 +196,8 @@ class Taking:
                 # The second slot a document adds to the one it enters (`Table.adds`), zero for none.
                 extra = slot(entry(adds, n), i, by) * inv
                 if self.turning is not None:
-                    memory, extra = lax.optimization_barrier((memory, extra))
+                    call = self.slots.call
+                    memory, extra = call.family.fenced((memory, extra), call.interpret)
                 memory = memory + extra
             return memory
 
