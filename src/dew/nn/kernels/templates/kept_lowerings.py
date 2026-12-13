@@ -2,19 +2,22 @@
 `dew._cache.keep_lowerings`): each by its full key (`lowering_key`), its kernel's identity as its launch named
 it (`report.kernel_identity`), what the lowering is given and reads, and the installed JAX (`_builds`)."""
 
+import collections
+import contextvars
 import dataclasses
 import hashlib
 import inspect
 import json
 import logging
 import os
+import threading
 import weakref
 from collections.abc import Callable, Hashable
 
 import jax
 from jax.core import ShapedArray
 
-from dew import _builds, _files
+from dew import _builds, _files, _records
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -24,8 +27,9 @@ _LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
 """The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
 
 
-def install(directory: str, *, identity: Callable[[str], str | None]) -> None:
-    """Give JAX the provider for this process's current cache directory."""
+def install(directory: str | None, *, identity: Callable[[str], str | None]) -> None:
+    """Give JAX the provider for this process's current cache directory, or its memory alone where none is
+    named (`dew._cache.lowering_store`, the one registration)."""
     from jax._src.pallas.mosaic_gpu import lowering_provider
 
     lowering_provider.set_provider(MosaicLowerings(directory, identity))
@@ -34,6 +38,7 @@ def install(directory: str, *, identity: Callable[[str], str | None]) -> None:
 def _operand(value) -> Hashable:
     """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
     never to the process's effect objects. Unknown parameters keep a kernel local."""
+    from jax._src import config as jax_config
     from jax._src.named_sharding import UNSPECIFIED
     from jax._src.pallas import core as pallas
     from jax._src.pallas.mosaic_gpu import core as gpu
@@ -41,12 +46,17 @@ def _operand(value) -> Hashable:
 
     from dew.algebra import terms
     from dew.nn import derivative_kinds as marks
+    from dew.nn.kernels import options
 
     def structural(fields):
         return terms.opaque(terms.parameter_key(fields), resolve=_operand)
 
-    if value is UNSPECIFIED:
+    if value is UNSPECIFIED or options.unconfigured(value):
+        # An equation traced under tokamax's unset configuration (its `user_context`) as under none.
         return ()
+    if value is jax_config.config_ext.unset:
+        # A config an equation's context holds unset (`terms.context_key`), as a price states it.
+        return ("jax unset",)
     if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued,
                        gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
         return ()
@@ -66,7 +76,13 @@ def _operand(value) -> Hashable:
         if kind.__module__.partition(".")[0] in ("builtins", "jax", "dew"):
             return (kind.__module__, kind.__qualname__, structural(metadata),
                     tuple(_operand(child) for child in value.children()))
-    raise TypeError(f"no persistent kernel representation for {type(value)}")
+    # A mesh axis named by an identity alone (`plgpu.warp_map`'s warps, a vmapped kernel's new grid
+    # dimension: `object()`), stated by the slot its program binds it at, so its uses read it there and two
+    # such axes stay two; any other bare object no key states.
+    slot = (_AXES.get() or {}).get(id(value)) if type(value) is object else None
+    if slot is not None:
+        return ("axis", slot)
+    raise TypeError(f"no persistent kernel representation for {type(value)}", value)
 
 
 _PROGRAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -74,20 +90,20 @@ _PROGRAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 def hooked_program(body) -> tuple[str, bool]:
     """The actual program beside the launch's fixed-tile key. An identity-only parameter or
-    callback can still have a display name, but authorizes no lowering or emission reuse."""
-    if (found := _PROGRAMS.get(body)) is not None:
-        return found
-    key, portable = _hook_key(body)
-    found = hashlib.sha256(repr(key).encode()).hexdigest(), portable
-    if portable:
-        _PROGRAMS[body] = found
+    callback can still have a display name, but authorizes no lowering or emission reuse. Held by its body
+    either way: a local one's identities are its body's, alive while it is (each naming of its kernel
+    rekeyed it)."""
+    if (found := _PROGRAMS.get(body)) is None:
+        key, portable = _hook_key(body)
+        found = _PROGRAMS[body] = hashlib.sha256(repr(key).encode()).hexdigest(), portable
     return found
 
 
 def owned_body(template):
-    """Give a costed launch its own body without hashing an unchanged hooked program twice."""
+    """Give a costed launch its own body without hashing an unchanged hooked program twice: a portable one's
+    key is its program's, which the copy shares; a local one's its own objects', which it does not."""
     body = template.with_consts(template.consts)
-    if (held := _PROGRAMS.get(template)) is not None:
+    if (held := _PROGRAMS.get(template)) is not None and held[1]:
         _PROGRAMS[body] = held
     return body
 
@@ -101,7 +117,7 @@ def _hook_key(body) -> tuple[Hashable, bool]:
 
     key = terms.parameter_key(body)
     accesses = []
-    for position, eqn in enumerate(programs.equations(body)):
+    for position, eqn in enumerate(_distinct_equations(body, set())):
         if eqn.primitive in programs.HOST_CALLS:
             return terms.opaque(key), False
         if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
@@ -114,10 +130,61 @@ def _hook_key(body) -> tuple[Hashable, bool]:
         if eqn.primitive is primitives.inline_mgpu_p and not _portable_inline(eqn.params["mgpu_fn"]):
             return terms.opaque(key), False
     try:
-        return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
+        with _records.scoped(_AXES, _axis_slots(body)):
+            return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
     except TypeError as unknown:
-        _log.debug("A hook's kernel is local: %s", unknown)
+        if _log.isEnabledFor(logging.DEBUG):
+            _log.debug("A hook's kernel is local: %s, held at %s", unknown.args[0],
+                       _held_at(body, unknown.args[-1]))
         return terms.opaque(key), False
+
+
+_AXES: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar("hooked_axes", default=None)
+"""The mesh axes a hook's body binds by a bare object, by its identity, as `_hook_key` states them
+(`_axis_slots`)."""
+
+
+def _axis_slots(body) -> dict[int, int]:
+    """Each bare object a program within `body` binds as a mesh axis (a field of an `mpmd_map`'s mesh, or an
+    element of one), by its identity, numbered in the order the programs bind them: the slot every use of it
+    (an `axis_index`) is stated by."""
+    slots: dict[int, int] = {}
+    for eqn in _distinct_equations(body, set()):
+        for mesh in eqn.params.get("meshes", ()):
+            for field in dataclasses.fields(mesh):
+                value = getattr(mesh, field.name)
+                for name in value if isinstance(value, tuple) else (value,):
+                    if type(name) is object:
+                        slots.setdefault(id(name), len(slots))
+    return slots
+
+
+def _held_at(body, value) -> str:
+    """Where in `body` a value no key states is held, for the log of its refusal: the first equation's
+    primitive and parameter whose leaves hold it, or whose context's configs do."""
+    from dew.algebra import terms
+
+    for eqn in _distinct_equations(body, set()):
+        for name, param in eqn.params.items():
+            if any(leaf is value for leaf in jax.tree.leaves(param)):
+                return f"{eqn.primitive.name}.{name}"
+        if any(config is value for config in terms.equation_configs(eqn.ctx).values()):
+            return f"{eqn.primitive.name} (its context)"
+    return "no equation's parameter leaves or context"
+
+
+def _distinct_equations(jaxpr, seen: set[int]):
+    """Every equation of `jaxpr` and of each program within it, each program once however many equations
+    call it (`programs.equations` yields a shared body at each call: a body calling one jitted body twice at
+    each of 12 levels, 4096 times): its accesses are its own at every call, and the key states the calls."""
+    from jax.extend import core as jcore
+
+    if id(jaxpr) in seen:
+        return
+    seen.add(id(jaxpr))
+    yield from jaxpr.eqns
+    for inner in jcore.subjaxprs(jaxpr):
+        yield from _distinct_equations(inner, seen)
 
 
 def _portable_inline(fn) -> bool:
@@ -137,38 +204,109 @@ def _portable_inline(fn) -> bool:
                 and _code.states_its_code([fn]) and tuning.holdable(fn))
 
 
-class MosaicLowerings:
-    """The Mosaic GPU lowerings of Dew's kernels kept in `directory` for every process, as JAX's lowering
-    provider asks for and hands them (`jax._src.pallas.mosaic_gpu.lowering_provider`), each by its full key
-    (`lowering_key`). A kernel no launch named alone is lowered as it is with none kept. An entry holds its
-    artifact's digest, which a read checks: one of other bytes (torn, of another version) reads as none,
-    and the lowering then made is published over whatever holds its name by then (`_files.write_atomically`),
-    never removed, so a reader repairing it never removes another's repair."""
+HELD_BYTES = 256 << 20
+"""The lowered artifacts' bytes a provider holds in memory (`MosaicLowerings.held`), the least recently
+asked for let go past them, its directory keeping each."""
 
-    def __init__(self, directory: str, identity: Callable[[str], str | None]) -> None:
+
+class MosaicLowerings:
+    """The Mosaic GPU lowerings of Dew's kernels it holds (`held`) and keeps in `directory` for every process
+    (none where None), as JAX's lowering provider asks for and hands them
+    (`jax._src.pallas.mosaic_gpu.lowering_provider`), each by its full key (`lowering_key`). A kernel no
+    launch named alone is lowered as it is with none kept. An entry holds its artifact's digest, which a read
+    checks: one of other bytes (torn, of another version) reads as none, and the lowering then made is
+    published over whatever holds its name by then (`_files.write_atomically`), never removed, so a reader
+    repairing it never removes another's repair."""
+
+    def __init__(self, directory: str | None, identity: Callable[[str], str | None]) -> None:
+        from dew.nn.kernels import options
+
         self.directory = directory
         self.identity = identity
+        # The lowerings it made or read, by full key, the most recently asked for within `HELD_BYTES`: a
+        # kernel lowered by one program (a certification's) and asked for by another (its step's) read here,
+        # no file read nor lowering again; all dropped at `release`, as the programs they were lowered for.
+        self.held: collections.OrderedDict[str, bytes] = collections.OrderedDict()
+        self._bytes = 0
+        self._holding = threading.Lock()
+        options.held_until_release(self)
+
+    def released(self) -> None:
+        """Drop the lowerings it holds (`dew.release`): its directory's stay."""
+        with self._holding:
+            self.held.clear()
+            self._bytes = 0
+
+    def _asked(self, key: str) -> bytes | None:
+        """The artifact held under `key`, now the most recently asked for; None where none is."""
+        with self._holding:
+            if (artifact := self.held.get(key)) is not None:
+                self.held.move_to_end(key)
+            return artifact
+
+    def _hold(self, key: str, artifact: bytes) -> None:
+        """`artifact` held under `key`, the least recently asked let go past `HELD_BYTES` (a planner lowering
+        candidate after candidate holds what its candidates share, not every kernel each lowered); one past
+        the budget alone held by its directory only."""
+        if len(artifact) > HELD_BYTES:
+            return
+        with self._holding:
+            if (before := self.held.pop(key, None)) is not None:
+                self._bytes -= len(before)
+            self.held[key] = artifact
+            self._bytes += len(artifact)
+            while self._bytes > HELD_BYTES:
+                self._bytes -= len(self.held.popitem(last=False)[1])
 
     def lookup(self, request) -> bytes | None:
         if (key := lowering_key(request, self.identity(request.name))) is None:
             jax.monitoring.record_event(_LOWERING_EVENTS + "unkeyed")
             return None
-        try:
-            with open(self._path(key), "rb") as entry:
-                held = entry.read()
-        except OSError:
-            held = b""
-        digest, artifact = held[:32], held[32:]
-        if len(digest) == 32 and hashlib.sha256(artifact).digest() == digest:
+        if (artifact := self._asked(key)) is not None:
+            jax.monitoring.record_event(_LOWERING_EVENTS + "hit")
+            return artifact
+        if (artifact := self._read(key)) is not None:
+            self._hold(key, artifact)
             jax.monitoring.record_event(_LOWERING_EVENTS + "hit")
             return artifact
         jax.monitoring.record_event(_LOWERING_EVENTS + "miss")
+        self._said("missed", request)
         return None
+
+    def _read(self, key: str) -> bytes | None:
+        """The artifact kept under `key` in the directory, None where none is or its digest fails."""
+        if self.directory is None:
+            return None
+        try:
+            with open(os.path.join(self.directory, key[:2], key), "rb") as entry:
+                held = entry.read()
+        except OSError:
+            held = b""  # None kept, or unreadable: lowered afresh and kept over it.
+        digest, artifact = held[:32], held[32:]
+        return artifact if len(digest) == 32 and hashlib.sha256(artifact).digest() == digest else None
+
+    def _said(self, what: str, request) -> None:
+        """A lowering missed or kept, logged with a digest of each part of its key, so a reader of two
+        programs' logs finds the part a kernel's two requests differ in (a step missing what its
+        certification kept)."""
+        if not _log.isEnabledFor(logging.DEBUG):
+            return
+        if (keyed := _keyed(request, self.identity(request.name))) is None:
+            return
+        _, installed, identity, given, read = keyed
+        parts = {"installed": installed, "identity": identity, **given,
+                 **{f"read.{field}": value for field, value in read.items()}}
+        _log.debug("%s the lowering of %s: %s", what, request.name,
+                   {part: _key([value])[:10] for part, value in sorted(parts.items())})
 
     def store(self, request, artifact: bytes) -> None:
         if (key := lowering_key(request, self.identity(request.name))) is None:
             return
-        path = self._path(key)
+        self._hold(key, artifact)
+        self._said("kept", request)
+        if self.directory is None:
+            return
+        path = os.path.join(self.directory, key[:2], key)
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             # Its digest checked as it is read: published with no flush to the disk (`_files.replacing`).
@@ -176,8 +314,6 @@ class MosaicLowerings:
         except OSError as unwritten:
             _log.debug("the lowering of %s is kept by no process: %s", request.name, unwritten)
 
-    def _path(self, key: str) -> str:
-        return os.path.join(self.directory, key[:2], key)
 
 
 def lowering_key(request, identity: str | None) -> str | None:
@@ -189,8 +325,18 @@ def lowering_key(request, identity: str | None) -> str | None:
     topology and NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None
     where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
     given of no exact form (`_typed`)."""
+    keyed = _keyed(request, identity)
+    return None if keyed is None else _key(keyed)
+
+
+def _keyed(request, identity: str | None) -> list | None:
+    """What `lowering_key` digests of `request`: the installation, the identity, what the lowering is given
+    and what it reads, each by name; None where it keys none."""
     installed = _builds.installation()
-    if identity is None or installed is None:
+    if identity is None:
+        _log.debug("the lowering of %s is kept by no process: no launch named it alone", request.name)
+        return None
+    if installed is None:
         return None
     try:
         given, read = ({field.name: _typed(getattr(stated, field.name))
@@ -199,7 +345,10 @@ def lowering_key(request, identity: str | None) -> str | None:
     except TypeError as unstated:
         _log.debug("the lowering of %s is kept by no process: %s", request.name, unstated)
         return None
-    keyed = ["mosaic gpu lowering", installed, identity, given, read]
+    return ["mosaic gpu lowering", installed, identity, given, read]
+
+
+def _key(keyed: list) -> str:
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 

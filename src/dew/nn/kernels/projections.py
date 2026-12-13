@@ -125,8 +125,8 @@ def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bo
     return part and all(start % block == 0 and end % block == 0 for start, end in spans)
 
 
-_JOINED: contextvars.ContextVar[tuple[int, ...] | None] = contextvars.ContextVar("joined_columns",
-                                                                                  default=None)
+_JOINED: contextvars.ContextVar[tuple[int, ...] | None] = _cache.outside_pricing(
+    contextvars.ContextVar("joined_columns", default=None))
 """The widths of the projections whose kernels the product traced within `joined_columns` holds side by side,
 None outside one."""
 

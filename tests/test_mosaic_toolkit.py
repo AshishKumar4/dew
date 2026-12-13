@@ -2140,3 +2140,20 @@ def test_a_claiming_launchs_planned_shared_memory_is_what_its_persist_scopes():
     # Two claims of a grid index (int32), and two 16-byte answers, each array aligned, and eight barriers.
     alignment, barrier = resources.SMEM_ALIGNMENT, resources.BARRIER_BYTES
     assert planned[1] - planned[0] == 2 * alignment + 8 * barrier
+
+
+def test_a_bodys_residues_walk_a_callee_shared_at_every_level_once_a_level():
+    """`provenance.congruences` of a body whose every level calls one jitted body twice states its result's
+    residue (even, as its innermost body's product by two is), walking the shared callee once a level: 30
+    levels, which walked once a path are a billion walks (a launch count's analysis under a hook's nested
+    calls)."""
+    from dew.nn.kernels.templates import provenance
+
+    def level(inner):
+        return jax.jit(lambda x: inner(x) + inner(x))
+
+    nested = jax.jit(lambda x: x * 2)
+    for _ in range(30):
+        nested = level(nested)
+    closed = jax.make_jaxpr(nested)(jnp.int32(0))
+    assert provenance.congruences(closed.jaxpr)[closed.jaxpr.outvars[0]] == (0, 2)

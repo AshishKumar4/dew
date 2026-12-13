@@ -331,3 +331,77 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
     assert {b.kind for b in raw} == {"mosaic_gpu", "triton"} and all(b.uses_tmem is None for b in raw)
     assert {(b.kind, b.uses_tmem) for b in assembled.decoded_entries(entries, decoded=True)} == {
         ("mosaic_gpu", True), ("triton", False)}
+
+
+
+
+@COMPILES_ON_CPU
+def test_a_kernel_two_programs_lower_is_lowered_once_in_a_process_with_no_cache_directory():
+    """A launch's kernel, lowered by one program and then by another in a process naming no cache directory,
+    is read from the process's own lowerings the second time (a cold step lowered each certified kernel
+    again, its certification's lowering of it unread): the first conversion lowers it, the second none."""
+    from jax._src.pallas.mosaic_gpu import lowering_provider
+    from test_certified_capture import lowering_events
+
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates import kept_lowerings
+
+    op = grouped_matmul.MosaicGmm()
+    args = op.bind(jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16),
+                   jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32),
+                   out_dtype="bfloat16", trans_rhs=False, interpret=False)
+    launch, operands = op.lowering(args, None)
+    # A provider of its own, holding none of what this process lowered before.
+    previous = lowering_provider.set_provider(kept_lowerings.MosaicLowerings(None, report.kernel_identity))
+    try:
+        with lowering_events() as (_, _, first):
+            kc.lowered_for(launch, operands, "sm90")
+        with lowering_events() as (_, _, second):
+            kc.lowered_for(lambda *values: launch(*values), operands, "sm90")
+    finally:
+        lowering_provider.set_provider(previous)
+    assert "miss" in first, first
+    assert "hit" in second and "miss" not in second, second
+
+
+@COMPILES_ON_CPU
+def test_a_kernel_launched_in_a_scanned_decoder_run_is_kept_for_every_process():
+    """A launch traced inside a decoder's scanned run (`sharding.scanned_run`, which states where its layers'
+    parameters are stored and no kernel's body reads) names its kernels as it does anywhere else, so the
+    lowering store keeps each (a scanned run's state left every kernel named under it unstated, its
+    lowerings keyed by none and made again at every call)."""
+    from test_certified_capture import lowering_events
+
+    from dew.nn import sharding
+    from dew.nn.kernels import gemm, generation
+
+    def product(lhs, rhs, sizes):
+        with sharding.scanned_run(("decoder", "layers"), 0, 1):
+            return gemm.gemm(lhs, rhs, sizes, out_dtype=jnp.bfloat16)
+
+    operands = (jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16),
+                jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32))
+    with generation.chosen(grouped_matmul="mosaic"), lowering_events() as (_, _, events):
+        kc.lowered_for(product, operands, "sm90")
+    assert events and "unkeyed" not in events, events
+
+
+def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
+    """A kernel's body that maps its warps (`plgpu.warp_map`, whose mesh names its axis by a fresh bare
+    object, an identity alone and no name any process shares) has a program every process states, so the
+    kernels its launch names are kept (each grouped matmul whose body so maps its warps was keyed by none,
+    lowered again at every call)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        plgpu.warp_map(lambda warp: None)
+        o_ref[...] = x_ref[...] + 1.0
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert portable

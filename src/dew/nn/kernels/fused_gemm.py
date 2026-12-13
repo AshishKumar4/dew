@@ -159,10 +159,12 @@ def _fuse(region, inputs):
         _FUSING.reset(fusing)
 
 
-_FUSIBLES: contextvars.ContextVar[list | None] = contextvars.ContextVar('fused_gemm_fusibles', default=None)
+_FUSIBLES: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_fusibles', default=None))
 """The fusible products a region makes while `fused` traces it."""
 
-_FUSING: contextvars.ContextVar[bool] = contextvars.ContextVar('fused_gemm_fusing', default=False)
+_FUSING: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_fusing', default=False))
 """Whether `fused` fuses the region traced here (`fuser.fuse`): its trace of the region reads the fusible's
 output types alone, and the fuser calls the fusible's function afresh with the fusions it finds
 (`fuse_jaxpr`), so the product traced within the region is unbuilt (`gemm.unbuilt`), its launch built by
@@ -270,7 +272,8 @@ class Formed:
     side_bytes: float
 
 
-_PRICED: contextvars.ContextVar[list | None] = contextvars.ContextVar('fused_gemm_priced', default=None)
+_PRICED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_priced', default=None))
 """The regions `_product` traces while `analysis` collects them."""
 
 

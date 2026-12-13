@@ -1345,7 +1345,7 @@ class OuterProgram:
 
     def guided(self, executable: jax.stages.Compiled, replacement: jax.stages.Compiled) -> None:
         """`executable`, one this program holds, replaced by `replacement`, its compile again guided by a
-        profile of its runs (AutoPGLE's, `dew.training.planning.guided_compile`), wherever the program holds
+        profile of its runs (AutoPGLE's, `dew.training.guided.guided_compile`), wherever the program holds
         it (kept, ready to run, or compiled over shapes) under the same key: its calls run the guided one
         from here on. A replacement of other inputs' or outputs' types, placements or layouts, leaf by leaf,
         is refused, as a guided compile is the same program. A collection (`collecting`) holding `executable`
@@ -1621,7 +1621,11 @@ def kernel_context() -> PriceContext | None:
     kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
     judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
     never the module a kernel lowers to."""
-    with _records.scoped(_PASSING, value=True), _cache.KERNEL_JUDGED(None):
+    from dew.nn.kernels.templates import report
+
+    # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
+    with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
+          _cache.KERNEL_JUDGED(None)):
         return price_context()
 
 
@@ -1650,12 +1654,16 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     # library's variable of the same name or a live callback in one of the settings.
     settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
     active = dict(scoped)
-    if any(key not in settings and key not in _cache.OUTSIDE_PRICING for key in active):
+    if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
+        _log.debug("selector context is not portable: settings %s are no price's", unstated)
         return None
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
     try:
-        states = tuple((name, _price_state(value)) for name, value in zip(names, traced, strict=True))
+        # tokamax's unset configuration, its ops' `user_context`, configures nothing: as no user context.
+        states = tuple((name, () if name == "user_context" and unconfigured(value) else _price_state(value))
+                       for at, (name, value) in enumerate(zip(names, traced, strict=True))
+                       if at not in _cache.UNPRICED_STATES)
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
                             tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
@@ -1664,16 +1672,23 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
         return None
 
 
+def unconfigured(value) -> bool:
+    """Whether `value` is tokamax's unset configuration (its `_DEFAULT`, the `user_context` a tokamax op
+    traces under), which no kernel's body reads: a kernel named under it and under no user context is one."""
+    if type(value) is not object:
+        return False
+    from tokamax._src.config import _DEFAULT
+
+    return value is _DEFAULT
+
+
 def _price_state(value):
     """Only typed selector data; an unknown extension value or a callable cannot name a store entry, but a
     class its module defines (a pinned op's, `tuning.pinned`), named by where it is defined."""
     if value is jax_config.config_ext.unset:
         return ("jax unset",)
-    if type(value) is object:
-        from tokamax._src.config import _DEFAULT
-
-        if value is _DEFAULT:
-            return ("tokamax default",)
+    if unconfigured(value):
+        return ("tokamax default",)
     if value is None or type(value) in (bool, int, float, str):
         return value
     if isinstance(value, enum.Enum):

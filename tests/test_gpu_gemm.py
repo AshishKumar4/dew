@@ -22,6 +22,7 @@ import test_gemm_tcgen05 as gemm_tcgen05
 import test_gemm_template as gemm_template
 import test_gemm_widths as gemm_widths
 import test_grouped_gemm as grouped_gemm
+import test_mosaic_rows as mosaic_rows
 import test_mosaic_toolkit as mosaic_toolkit
 import test_warpgroup_scan as warpgroup_scan
 from gpu_flow import Cell, cells_of, covering, in_parts, parted, run_cells
@@ -361,6 +362,11 @@ def _toolkit_cells() -> list[Cell]:
         Cell("two consumers exchange a block on named barriers",
              mosaic_toolkit.two_consumers_exchange_a_block_on_an_h100, "sm90",
              fault="an exchange's named barriers, a hang or a share read across steps"),
+        *(Cell(f"a row reduced over a CTA pair maps both halves by the whole row's total: {name}",
+               mosaic_rows.a_row_reduced_over_a_pair_maps_both_halves_by_the_whole_rows_total, name,
+               mosaic=True, at_run=EXACT_TANGENT,
+               fault="a pair's exchange through distributed shared memory: a hang, a half mapped by its sum")
+          for name in ("sm90", "sm100")),
         *(Cell(f"every warpgroup read lands its products: {path}",
                functools.partial(mosaic_toolkit.every_warpgroup_read_lands_its_products_on_an_h100, path),
                "sm90", fault="ptxas's fold of a read path's sign op (row 4346)")

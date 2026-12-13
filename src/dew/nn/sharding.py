@@ -172,8 +172,8 @@ def microbatches() -> int:
     return pipeline_stages() if schedule.count is None else schedule.count
 
 
-_STAGED: contextvars.ContextVar[tuple[tuple[str, ...], StackView] | None] = contextvars.ContextVar(
-    'pipeline_stage', default=None)
+_STAGED: contextvars.ContextVar[tuple[tuple[str, ...], StackView] | None] = _cache.outside_pricing(
+    contextvars.ContextVar('pipeline_stage', default=None))
 
 
 @contextlib.contextmanager
@@ -1589,9 +1589,11 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     return (*(None,) * stacked, *axes[len(axes) - (ndim - stacked):])
 
 
-_STORED_AT: contextvars.ContextVar[Suffix] = contextvars.ContextVar("stored_at", default=())
-_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = contextvars.ContextVar(
-    "scanned_runs", default=())
+# Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and name.
+_STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_pricing(
+    contextvars.ContextVar("stored_at", default=()))
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_pricing(
+    contextvars.ContextVar("scanned_runs", default=()))
 
 
 @contextlib.contextmanager

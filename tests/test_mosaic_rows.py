@@ -171,6 +171,19 @@ def test_a_whole_bfloat16_rows_norm_gradient_keeps_each_programs_partial():
     _check(normalized, args, (dx.astype(jnp.bfloat16), dw))
 
 
+def _totaled(x):
+    """Each row of `x` plus its total, and the totals: a forward row reduction (`rows.reduce_rows`) as a GPU
+    runs it."""
+    def terms(value, *, weight, statistic, mask):
+        return value, value
+
+    def finish(value, total):
+        return (value + total[:, None], None), total
+
+    y, _, stats = rows.reduce_rows((x,), terms, finish, name="total", interpret=False, dtypes=(x.dtype, None))
+    return y, stats
+
+
 @pytest.mark.parametrize("chip", ["sm90", "sm100"])
 def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
     """A forward reduction of rows too wide to stage in one CTA's shared memory runs on CTA pairs, each
@@ -182,26 +195,30 @@ def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
 
     from dew.nn.kernels.lowered import kernel_calls
 
-    def total(x):
-        def terms(value, *, weight, statistic, mask):
-            return value, value
-
-        def finish(value, total):
-            return (value + total[:, None], None), total
-
-        y, _, stats = rows.reduce_rows((x,), terms, finish, name="total", interpret=False,
-                                       dtypes=(x.dtype, None))
-        return y, stats
-
     shape = jax.ShapeDtypeStruct((4, 65536), jnp.float32)
     with generation.assumed(chip):
-        lowered = lowered_for(total, (shape,), chip)
-        closed = jax.make_jaxpr(total)(shape)
+        lowered = lowered_for(_totaled, (shape,), chip)
+        closed = jax.make_jaxpr(_totaled)(shape)
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
     kernels = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
     stored = {eqn.primitive.name for kernel in kernels for body in jcore.jaxprs_in_params(kernel.params)
               for eqn in programs.equations(body)}
     assert "async_store_smem" in stored
+
+
+def a_row_reduced_over_a_pair_maps_both_halves_by_the_whole_rows_total():
+    """On a GPU of CTA pairs (a GPU flow's cell, `test_gpu_gemm`), rows too wide for one CTA's shared memory
+    reduced over a pair map each CTA's half by the whole row's total and save that total: halves of
+    distinct sums, each half's map and the statistic checked against the whole row (interpreted, the
+    reduction runs on one CTA, so only a native run reaches the pair's exchange through distributed shared
+    memory)."""
+    x = np.random.default_rng(23).integers(-3, 4, (4, 65536)).astype(np.float32)
+    # Each row's right half offset by its own count: its halves' sums differ, row by row.
+    x[:, 32768:] += np.arange(1, 5, dtype=np.float32)[:, None]
+    whole = x.sum(1)
+    y, stats = jax.jit(_totaled)(jnp.asarray(x))
+    np.testing.assert_array_equal(np.asarray(y), x + whole[:, None])
+    np.testing.assert_array_equal(np.asarray(stats), whole)
 
 
 @pytest.mark.parametrize("width", [2560, 5120])
@@ -211,17 +228,8 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
     its lanes (row 16566 C1: Qwen's hidden widths on the row engine)."""
     from dew.nn.kernels.lowered import kernel_calls
 
-    def total(x):
-        def terms(value, *, weight, statistic, mask):
-            return value, value
-
-        def finish(value, total):
-            return (value + total[:, None], None), total
-
-        return rows.reduce_rows((x,), terms, finish, name="total", interpret=False, dtypes=(x.dtype, None))
-
     with generation.assumed("sm90"):
-        lowered = lowered_for(total, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
+        lowered = lowered_for(_totaled, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
 
 
