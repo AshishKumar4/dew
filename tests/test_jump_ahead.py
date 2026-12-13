@@ -268,21 +268,24 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     at four microbatches, not at two, where a remat that keeps its recurrence's scan and conv fits at two:
     its plan takes the remat at two microbatches, whose update its roofline reads as faster, each
     microbatch reading every expert's weights (`FitSearch.repriced`, row 16509), where the search, which
-    reads memory alone, took four microbatches recomputing nothing. An attention decoder plans as its climb
-    finds (`test_a_tight_start_compiles_second_a_place_that_fits`)."""
+    reads memory alone, took four microbatches recomputing nothing. Its kernels XLA's, which the pricing
+    reads as any program, to compile in a group's time."""
+    from dew.nn.kernels.generation import chosen
+
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
-    whole4, whole2, kept2 = (need_ahead(hybrid(ROOMY, remat, split), HYBRID_TEXT)
-                             for remat, split in ((None, 4), (None, 2), ("minimal_with_scan_and_conv", 2)))
-    room = max(whole4, kept2)
-    assert whole2 > room, (whole4, whole2, kept2)
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-    plan = planned(hybrid(room), HYBRID_TEXT)
+    with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
+        whole4, kept2 = (need_ahead(hybrid(ROOMY, remat, split), HYBRID_TEXT)
+                         for remat, split in ((None, 4), ("minimal_with_scan_and_conv", 2)))
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
+        plan = planned(hybrid(max(whole4, kept2)), HYBRID_TEXT)
     asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
+    # Recomputing nothing, the step misses at two microbatches.
+    assert (2, None, False) in asked, (whole4, kept2, asked)
     # The remat its record names, by name or by its lists, recomputes something and keeps the scan and conv.
     remat = plan["remat"]
     lists = ({"recompute": REMAT_POLICIES[remat].recompute, "save": REMAT_POLICIES[remat].save}
              if isinstance(remat, str) else remat)
-    assert plan["split"] == 2 and lists is not None, (room, asked)
+    assert plan["split"] == 2 and lists is not None, (whole4, kept2, asked)
     recurrence = {"scan", "conv"}
     assert (not recurrence & set(lists["recompute"]) if lists.get("recompute")
-            else recurrence <= set(lists["save"])), (room, asked)
+            else recurrence <= set(lists["save"])), (whole4, kept2, asked)
