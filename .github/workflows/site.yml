@@ -17,8 +17,11 @@ on:
   push:
     # Main as the hub's mirror pushes it, after a train publishes: a red site holds a deploy, never a train.
     branches: [ "main" ]
-    paths: &paths [ "site/**", "docs/**", "tutorials/**", "src/dew/**", "examples/**", "CONTRIBUTING.md", "pyproject.toml", ".github/workflows/site.yml",
-             ".github/actions/site/**" ]
+    # Beside the site's own sources, every file its generators check (gen_install: the README, constraints.txt,
+    # armada's setup and the pip it advises), which no train's lint checks (2026-12-13).
+    paths: &paths [ "site/**", "docs/**", "tutorials/**", "src/dew/**", "examples/**", "CONTRIBUTING.md", "pyproject.toml",
+             ".github/workflows/site.yml", ".github/actions/site/**", "README.md", "constraints.txt",
+             "tools/pip.txt", "tools/armada/setup.sh" ]
   pull_request:
     branches: [ "main" ]
     paths: *paths
