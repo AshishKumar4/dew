@@ -5,9 +5,12 @@ of the quantized product's derivative), else through the template's dense produc
 launch takes any of its products, else XLA's own program."""
 
 import collections
+import contextlib
+import contextvars
 import functools
+import itertools
 import math
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import NamedTuple
 
 import jax
@@ -122,6 +125,26 @@ def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bo
     return part and all(start % block == 0 and end % block == 0 for start, end in spans)
 
 
+_JOINED: contextvars.ContextVar[tuple[int, ...] | None] = contextvars.ContextVar("joined_columns",
+                                                                                  default=None)
+"""The widths of the projections whose kernels the product traced within `joined_columns` holds side by side,
+None outside one."""
+
+
+@contextlib.contextmanager
+def joined_columns(widths: Sequence[int]) -> Iterator[None]:
+    """Within the block, a recipe product of a matrix `widths` wide in all (`recipe_projection`) holds the
+    columns of projections that wide each, side by side (`dew.nn.joined`'s product of them): a recipe whose
+    scales each tensor takes whole (NVFP4's) quantizes each one's columns and cotangent as its own
+    (`nvfp4_projection`'s `spans`, row 16536); every other recipe's scales are its blocks', which no
+    projection's columns straddle (`joined._recipe_apart`)."""
+    token = _JOINED.set(tuple(widths))
+    try:
+        yield
+    finally:
+        _JOINED.reset(token)
+
+
 def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | None
                  ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """`columns(matrix)`, the columns a product keeps (`recipe_keeps`), and what the run's recipe takes of the
@@ -192,6 +215,9 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
     scaled = {name: jnp.asarray(scale, jnp.float32) for name, scale in (("tensor_scale", tensor_scale),
                                                                         ("weight_scale", weight_scale))
               if scale is not None}
+    if recipe.recipe == "nvfp4" and (spans := _JOINED.get()) is not None and sum(spans) == matrix.shape[-1]:
+        # Several projections' columns, each its own tensor's (`joined_columns`).
+        scaled["spans"] = spans
     if group_sizes is None and groups == 1:
         # A dense projection's rows its one group's, laid in whole blocks as `recipe_chain` lays them, one
         # block at least (an empty call's): the product at its own rows, its padding dropped.
@@ -657,7 +683,7 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
 
 def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                      tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
-                     interpret_on_cpu: bool = False) -> jax.Array:
+                     spans: tuple[int, ...] | None = None, interpret_on_cpu: bool = False) -> jax.Array:
     """Each group's rows of `x` (`[rows, depth]`) times its matrix of `w` (`[groups, depth, width]`, or one
     group's `[depth, width]`, `as_groups`) in the NVFP4 recipe (row 2513: E2M1 every tensor, an E4M3 scale
     every 16 of each product's contraction under a tensor scale): `x` and `w` quantized along the depth, their
@@ -668,13 +694,19 @@ def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
     `group_blocks[g]` whole 128-row blocks. `tensor_scale`, `x`'s tensor scale in place of its own (a
     delayed-scaling recipe's, row 12721); `weight_scale`, the matrices' in place of their own, where `w` is
     columns of a matrix the recipe scales whole (`kept_columns`, row 15047); the gradients' operands their
-    own, each exactly as known when it is quantized."""
+    own, each exactly as known when it is quantized. `spans`, where given, the widths of the projections
+    whose matrices `w`'s columns hold side by side (`joined_columns`, row 16536): each quantized as its own
+    matrix at its own tensor scale and its cotangent at its own, the forward one product of them all, each
+    span's columns scaled by its own after the sums, and its gradients each span's own (`_nvfp4_spanned`)."""
+    if spans is not None and weight_scale is not None:
+        raise ValueError("a matrix's columns joined as several projections' (`spans`) take each one's own "
+                         "tensor scale, not one of a whole matrix (`kept_columns`)")
     return _nvfp4_projection(x, w, group_blocks, tensor_scale, weight_scale, jnp.dtype(out_dtype),
-                             interpret_on_cpu)
+                             interpret_on_cpu, spans)
 
 
-def _nvfp4_value(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret):
-    return _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret)[0]
+def _nvfp4_value(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans):
+    return _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans)[0]
 
 
 def nvfp4_amax(x: jax.Array) -> jax.Array:
@@ -719,15 +751,48 @@ requantized operands. DeepSeek-V3's blockwise FP8, its operands E4M3 by 1 x 128 
 each product's contraction; NVFP4, E2M1 under an E4M3 scale every 16 of it and a tensor scale."""
 
 
-def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret):
+def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans=None):
     """The NVFP4 projection's value and its residuals: the operands and the tensor scales its quantization
-    took (`x`'s own where no delayed scale was given, `w`'s own where no whole matrix's was), which its
-    backward quantizes the same tensors at again, each scale one reduction of its tensor a step, not one a
-    quantization (row 14083)."""
+    took (`x`'s own where no delayed scale was given, `w`'s own where no whole matrix's was, each span's own
+    where `w` joins several, `_nvfp4_spanned`), which its backward quantizes the same tensors at again, each
+    scale one reduction of its tensor a step, not one a quantization (row 14083)."""
     rows = NvFp4Block.quantized(x, tensor_scale)
+    x_scale = rows.scale if tensor_scale is None else None
+    if spans is not None:
+        value, scales = _nvfp4_spanned(rows, as_groups(w), group_blocks, spans, out_dtype, interpret)
+        return value, (x, w, group_blocks, (x_scale, scales))
     matrices = NvFp4Block.quantized(as_groups(w), weight_scale, transpose=True)
     value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
-    return value, (x, w, group_blocks, (rows.scale if tensor_scale is None else None, matrices.scale))
+    return value, (x, w, group_blocks, (x_scale, matrices.scale))
+
+
+def _span_edges(spans: Sequence[int]) -> list[tuple[int, int]]:
+    """Each span's `[start, end)` columns, side by side in order (`nvfp4_projection`'s `spans`)."""
+    ends = list(itertools.accumulate(spans))
+    return list(zip([0, *ends[:-1]], ends, strict=True))
+
+
+def _nvfp4_spanned(rows: NvFp4Block, matrices: jax.Array, group_blocks: jax.Array, spans: Sequence[int],
+                   out_dtype, interpret: bool) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """The NVFP4 product of `rows` and several projections' matrices side by side (`[groups, depth,
+    width]`, `spans` their widths) as each apart takes its own: each span's columns quantized as its own
+    matrix, at its own tensor scale, their codes and block scales side by side one operand under a unit
+    tensor scale, so one product of them sums each column as apart sums it; then each column's sums times
+    the rows' tensor scale and its span's (`twice_scaled`, as `nvfp4_block_product` scales them), rounded
+    once to `out_dtype`. The product and each span's tensor scale."""
+    members = [NvFp4Block.quantized(matrices[..., start:end], transpose=True)
+               for start, end in _span_edges(spans)]
+    unit = jnp.float32(1)
+    joined = NvFp4Block(jnp.concatenate([member.codes for member in members], axis=-2),
+                        jnp.concatenate([member.scales for member in members], axis=-2), unit)
+    # The unit tensor scales leave each sum as it is (`twice_scaled` of ones); the spans' own scale each
+    # column after them, as each apart is scaled.
+    summed = nvfp4_block_product(NvFp4Block(rows.codes, rows.scales, unit), joined, group_blocks,
+                                 out_dtype=jnp.float32, interpret_on_cpu=interpret)
+    columns = jnp.concatenate([jnp.broadcast_to(member.scale, (end - start,))
+                               for member, (start, end) in zip(members, _span_edges(spans), strict=True)])
+    return (twice_scaled(summed, rows.scale, columns).astype(out_dtype),
+            tuple(member.scale for member in members))
 
 
 def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
@@ -737,6 +802,31 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     del out_dtype
     x, w, group_blocks, *held = residuals
     x_scale, w_scale = held[0] if held else (None, None)
+    d_x, d_w = _nvfp4_gradients(x, w, group_blocks, x_scale, w_scale, cotangent, interpret)
+    return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
+
+
+def _nvfp4_projection_backward(out_dtype, interpret, spans, residuals, cotangent):
+    """`nvfp4_projection`'s gradients: `_nvfp4_backward`'s, or where its matrix joins several projections'
+    (`spans`) each span's as apart (each its matrix's and its cotangent's own tensor scales), the input's
+    summed over them as a layer's autodiff sums its projections' (the last first), the matrix's side by
+    side."""
+    if spans is None:
+        return _nvfp4_backward(out_dtype, interpret, residuals, cotangent)
+    x, w, group_blocks, (x_scale, scales) = residuals
+    parts = [_nvfp4_gradients(x, w[..., start:end], group_blocks, x_scale, scale, cotangent[..., start:end],
+                              interpret)
+             for (start, end), scale in zip(_span_edges(spans), scales, strict=True)]
+    d_x = functools.reduce(jnp.add, [d_x for d_x, _ in reversed(parts)])
+    edges = _span_edges(spans)
+    d_w = jnp.concatenate([as_given(d_w, w[..., start:end])
+                           for (_, d_w), (start, end) in zip(parts, edges, strict=True)], axis=-1)
+    return (*with_gradients_formed(d_x, d_w), None, None, None)
+
+
+def _nvfp4_gradients(x, w, group_blocks, x_scale, w_scale, cotangent, interpret):
+    """The NVFP4 projection's input and matrix gradients (`_nvfp4_backward`'s, before they are formed): its
+    cotangent quantized at its own tensor scale, taken once for both its quantizations (row 14083)."""
     pulled = NvFp4Block.quantized(cotangent)
     d_x = nvfp4_block_product(pulled, NvFp4Block.quantized(as_groups(w), w_scale), group_blocks,
                               out_dtype=x.dtype, interpret_on_cpu=interpret)
@@ -760,14 +850,14 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
         summed = block_scaled_gradient(rows, cotangents, group_blocks, NVFP4_BLOCK_OP,
                                        interpret_on_cpu=interpret)
         d_w = twice_scaled(summed, rows.scale, cotangents.scale).astype(w.dtype)
-    return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
+    return d_x, d_w
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
 # scales constants of the step (a delayed recipe's, its history's; a whole matrix's), no gradient through
 # them.
 _nvfp4_projection = bind(
     Statement("test_a_recipe_projection_holds_every_reverse_order",
-              law=Reverse(_nvfp4_forward, _nvfp4_backward), nondiff_argnums=(5, 6)),
+              law=Reverse(_nvfp4_forward, _nvfp4_projection_backward), nondiff_argnums=(5, 6, 7)),
     Realization(_nvfp4_value, kind=Surrogate()))
 
 
