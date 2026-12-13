@@ -627,7 +627,8 @@ def test_a_consumer_reading_its_side_off_the_tile_keeps_the_programs_value(gener
         return x, w, u[:, :WIDTH].astype(jnp.float32)
 
     def fusing(x, w, r):
-        return _moved_columns(WIDTH, 64)(fused_gemm.fusible_gemm(x, w, sizes, interpret_on_cpu=True), r)
+        product = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True)
+        return _moved_columns(WIDTH, 64)(product, r)
 
     def unfused(x, w, r):
         return _moved_columns(WIDTH, 64).fun(gemm.gemm(x, w, sizes, out_dtype=jnp.float32), r)
