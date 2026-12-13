@@ -125,3 +125,23 @@ def split_exponentials(jaxpr: jcore.Jaxpr, emulated: int) -> jcore.Jaxpr:
             programs.with_equations(inner, eqns))
 
     return program(jaxpr)
+
+
+def splitting(fn, emulated: int):
+    """`fn` (a function of arrays and constants: a derived form's step) computing as it does, its tiles'
+    exponentials split (`split_exponentials`): traced at each call's own operands, which it reads as they
+    are, and run as split; `fn` itself where `emulated` is 0. A template wraps the form it calls, whose
+    exponential is bound within it."""
+    from dew.nn import programs
+
+    if emulated <= 0:
+        return fn
+
+    @functools.wraps(fn)
+    def split(*args):
+        arrays, fill = programs.holes(args, lambda leaf: isinstance(leaf, jax.Array))
+        closed, shape = jax.make_jaxpr(lambda *xs: fn(*fill(xs)), return_shape=True)(*arrays)
+        run = jcore.jaxpr_as_fun(type(closed)(split_exponentials(closed.jaxpr, emulated), closed.consts))
+        return jax.tree.unflatten(jax.tree.structure(shape), run(*arrays))
+
+    return split

@@ -1866,3 +1866,30 @@ def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
         wanted = exponentials.exp2_split(wanted - 1.0, emulated=32)
     np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(wanted))
     np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(jnp.exp2(jnp.exp2(column))))
+    split, _ = exponentials.splitting(body, 32)(jnp.asarray(tile), jnp.asarray(column))
+    np.testing.assert_array_equal(np.asarray(split), np.asarray(got[0]))
+
+
+def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
+    """`across.summed_across_pair` lowers for a B200's CTA pair: the partner's fp32 part stored into the
+    leader's shared memory through the cluster, the leader's barrier waited before it adds (row 16566: a
+    2-CTA backward's partial sums reaching one global add)."""
+    shape = (128,)
+
+    def body(out_ref):
+        def store(total):
+            out_ref[...] = total
+
+        def scoped(part, landed):
+            rank = jax.lax.axis_index("cluster").astype(jnp.float32)
+            value = jnp.full(shape, rank + 1.0, jnp.float32)
+            across.summed_across_pair(value, {"part": part, "landed": landed}, store)
+
+        pl.run_scoped(scoped, **across.pair_summing(shape))
+
+    summed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(2,),
+                          grid_names=("x",), cluster=(2,), cluster_names=("cluster",))
+    from dew.nn.kernels.lowered import kernel_calls
+
+    lowered = lowered_for(summed, (), "sm100")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
