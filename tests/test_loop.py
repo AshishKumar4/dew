@@ -1066,11 +1066,55 @@ def test_a_looped_blocks_pass_traces_its_like_layers_once_whatever_their_count()
     assert size(8, "plain") - size(2, "plain") > two, (two, eight)
     # The pass's state keys the outer trace alone: a kernel priced within it keeps its portable context.
     from dew import _records
-    from dew.nn.backbones.decoder_stages import LOOPED_BLOCK
+    from dew.nn.backbones.decoder_stages import LOOPED
     from dew.nn.kernels import options
 
-    with _records.scoped(LOOPED_BLOCK, value=True):
+    with _records.scoped(LOOPED, value=True):
         assert options.price_context() is not None
+
+
+@pytest.mark.parametrize("exits", [False, True], ids=["its last pass", "every pass's exit"])
+def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exits):
+    """A training step of a looped 3:1 hybrid (three gated delta nets, then full attention) over two residual
+    streams, its second layer an engram lookup's, its prelude and coda each the period repeated around a
+    block of one period whose passes read their residuals (`ResidualReads`, which a loop over streams takes):
+    the run naming no layer scan, each part runs its period's repeats as one scan
+    (`decoder_stages.scanned`), so its program holds as many equations at six repeats a part as at three,
+    where every layer unrolled grew it with them (row 16551: a 40-layer hybrid's step traced every layer of
+    every part); a run naming separate calls keeps them. The prelude's period runs past its two layers
+    before it, the engram's among them; its coda runs after its last pass, or after each pass's exit too
+    (`Loop.exits`)."""
+    from dew.nn.engram import Engram
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+    from dew.nn.protocols import EXITS
+
+    def size(repeats: int, scan: str | None = None) -> int:
+        part = 4 * repeats
+        lookup = Engram(layer_ids=(1,), num_embeddings=(), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
+                        head_dim=4, compressed_vocab_size=VOCAB)
+        reads = ResidualReads(4, TimeReads(3))
+        model = tiny(num_layers=2 * part + 4, dtype="float32", engram=lookup,
+                     hyper_connections=HyperConnections(hc_mult=2, head="weighted"),
+                     layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (2 * repeats + 1),
+                     kinds=DELTA_NETS,
+                     loop=Loop(2, layers=(part, part + 4), step_norm=False, rule=reads, exits=exits))
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+        rest = {name: value for name, value in tree.items() if name != "params"}
+
+        def loss(params, rest):
+            out = model.apply({**rest, "params": params}, ids, train=True,
+                              mutable=[EXITS] if exits else False)
+            return jnp.sum(out[0] if exits else out)
+
+        with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
+            return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"], rest).jaxpr))
+
+    three, six = size(3), size(6)
+    assert six - three < three / 10, (three, six)
+    assert size(4, "plain") - size(3, "plain") > three / 4, three
 
 
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])

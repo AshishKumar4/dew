@@ -173,10 +173,36 @@ def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_run
 
 def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy(
         tmp_path, monkeypatch):
-    """A heavy loop's quote selects the first jump. Only a measured fit can win."""
-    from dew.training.memory import Held, LiveProfile, gathered_rise, temporaries_factor
+    """A heavy loop's quote selects the first jump. Only a measured fit can win. Its passes traced apart
+    (`layer_scan='plain'`), where a pass's weights gathered again each pass leave the room a gathered copy
+    clears; the copy's rise is read off a scanned run's buffers as off its layers' own."""
+    from dew.nn.kernels import generation
+    from dew.training.memory import Held, LiveProfile, gathered_rise
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    with generation.chosen(layer_scan="plain"):
+        _tight_looped_start()
+    phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
+    for run in ("layers_1", "layers_1_2"):
+        profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope.replace('layers_1', run)}", (), scaled=False,
+                                         residual=False, trace=0, start=start, end=start + 2, buffer=index,
+                                         storage=index)
+                                    for index, (size, scope, start) in enumerate(phases)))
+        assert [gathered_rise(profile, span, copied, 200) for span, copied in (
+            ((1, 2), 500), ((1, 2), 900), ((5, 6), 900))] == [0, 400, 1100], run
+        assert gathered_rise(LiveProfile(profile.held[:2]), (1, 2), 500, 200) == 200, run
+    # A periodic run past the block names its period's layers from its own first: none of them the block's.
+    profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope.replace('layers_1', 'layers_2_9/layers_0')}", (),
+                                     scaled=False, residual=False, trace=0, start=start, end=start + 2,
+                                     buffer=index, storage=index)
+                                for index, (size, scope, start) in enumerate(phases)))
+    assert gathered_rise(profile, (0, 2), 900, 200) == 1100
+
+
+def _tight_looped_start():
+    """`test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy`'s plans."""
+    from dew.training.memory import temporaries_factor
+
     minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
     room = ROOMY - minimal["probes"][0]["headroom"]
     trainer, batch = looped_decoder(room, heavy=True)
@@ -196,13 +222,6 @@ def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_ho
     climbed = planned(*looped_decoder(room - 180 * 2 ** 20, heavy=True))
     asked = read(climbed)[-1]
     assert asked[1] and climbed.get("loop_gathered", False) is asked[0], read(climbed)
-    phases = ((1000, "jvp(f)/head", 0), (300, "jvp(f)/layers_1", 3), (300, "transpose(jvp(f))/layers_1", 6))
-    profile = LiveProfile(tuple(Held(size, f"jit(f)/{scope}", (), scaled=False, residual=False, trace=0,
-                                     start=start, end=start + 2, buffer=index, storage=index)
-                                for index, (size, scope, start) in enumerate(phases)))
-    assert [gathered_rise(profile, span, copied, 200) for span, copied in (((1, 2), 500), ((1, 2), 900),
-                                                                           ((5, 6), 900))] == [0, 400, 1100]
-    assert gathered_rise(LiveProfile(profile.held[:2]), (1, 2), 500, 200) == 200
 
 
 def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gather(tmp_path, monkeypatch):

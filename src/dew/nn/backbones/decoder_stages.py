@@ -10,6 +10,7 @@ import functools
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+import jax
 from flax import linen as nn
 
 from dew import _cache
@@ -39,21 +40,27 @@ if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
 
 
-LOOPED_BLOCK: contextvars.ContextVar[bool] = _cache.outside_pricing(
-    contextvars.ContextVar("looped_block", default=False))
-"""Whether the stack runs a loop's block for one of its passes (`looping._passed`), whose like layers it
-scans where the run names no layer scan (`scanned`): the outer trace's state, no kernel's price."""
+LOOPED: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("looped", default=False))
+"""Whether the stack runs a part of a looped decoder's walk (`looping._part`): its prelude, a pass of its
+block or its coda, whose like layers it scans where the run names no layer scan (`scanned`). The outer
+trace's state, no kernel's price."""
 
 
 def scanned() -> bool:
     """Ordinary stacks default to separate calls. A scan saves compilation work but can copy
-    residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped block's pass
-    scans its like layers unless the run names separate calls: each of its passes would trace, lower and
-    compile every layer again (row 16223)."""
+    residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped decoder's parts
+    scan their like layers unless the run names separate calls: each part, and each pass of its block again,
+    would trace, lower and compile every layer (rows 16223, 16551). Within a gathered loop's region
+    (`sharding.explicit_over`, its mesh's axes Explicit) its passes keep separate calls: a layer's leaves the
+    region reads where they lie are typed on the mesh outside it, whose rows no stack of the region's
+    joins."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
     named = kernel_named(Choice.LAYER_SCAN)
-    return named == "scanned" or (named is None and LOOPED_BLOCK.get())
+    if named is not None:
+        return named == "scanned"
+    return LOOPED.get() and not jax.sharding.get_abstract_mesh().explicit_axes
 
 
 def _frozen_staged(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]:

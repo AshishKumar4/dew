@@ -408,12 +408,12 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     no bank. The pass's layers read their providers' publications from a copy of `store` (the prelude's,
     which every pass enters with) and leave their own in it, one store across its message blocks, so a
     layer reads its provider's own pass's publication or the prelude's, never another pass's (row 12929)."""
-    from .decoder_stages import LOOPED_BLOCK
+    from .decoder_stages import LOOPED
 
     messages = module.loop.messages
     store = None if store is None else dict(store)
-    # The block's like layers one scan a pass where the run names no layer scan (`decoder_stages.scanned`).
-    with contextlib.nullcontext() if decode else _records.scoped(LOOPED_BLOCK, value=True):
+    # The block's like layers one scan a pass where the run names no layer scan (`_part`).
+    with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
         if messages is None:
@@ -709,8 +709,8 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, *
     view = PassView(exit_offset(loop, layers, step), end, layers - end)
 
     def pass_coda(module, x):
-        return module.stack(x, span=(end, layers), train=train, decode=decode,
-                            kv_store=None if store is None else dict(store), **inputs)
+        return _part(module, x, span=(end, layers), train=train, decode=decode,
+                     kv_store=None if store is None else dict(store), **inputs)
 
     coda = nn.map_variables(pass_coda, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                             trans_out_fn=view.outside, mutable=True)
@@ -759,6 +759,19 @@ def _entered(model, x, bank, injected, *, stop: bool, normed=None, theta=None):
     return _preamble(model, loop, x, injected, stop=stop, normed=normed, theta=theta), None
 
 
+def _part(model, x, *, decode: bool, **stack):
+    """`model.stack(x, decode=decode, **stack)`, one part of a looped decoder's walk (its prelude, a pass of a
+    block, its coda after the last pass or a pass's exit, a piece of a walk run piece by piece), its like
+    layers one scan and a period of unlike layers repeated (a hybrid's) one scan of its period where the run
+    names no layer scan (`decoder_stages.LOOPED`): unrolled, a looped decoder's step traced, lowered and
+    compiled every layer of every part, and of every pass again (rows 16223, 16551). Decode keeps its layers
+    apart."""
+    from .decoder_stages import LOOPED
+
+    with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
+        return model.stack(x, decode=decode, **stack)
+
+
 def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven | None = None,
              refining=None, piece: LoopPiece | None = None, **inputs):
     """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass
@@ -767,7 +780,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
 
     The walk publishes intermediate exits when requested. A refinement time
     known in advance asks the last pass to publish its field estimate too.
-    Queries that depend on the scored exits read the same matrices later."""
+    Queries that depend on the scored exits read the same matrices later. Each part runs as `_part`."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
@@ -802,7 +815,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     exited, stopped = [], None
     for index, (first, following) in enumerate(loop.schedule(layers)):
         if end < first:
-            x = model.stack(x, span=(end, first), train=train, decode=decode, kv_store=left, **inputs)
+            x = _part(model, x, span=(end, first), train=train, decode=decode, kv_store=left, **inputs)
         end = following
 
         def every_pass(module, x, inputs, prelude, passes, refining, span=(first, end), index=index):
@@ -839,8 +852,8 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if handing and at_block:
         x = handed_on(x)
     if end < layers:
-        x = model.stack(x, span=(end, layers), train=train, decode=decode,
-                        kv_store=None if left is None else dict(left), **inputs)
+        x = _part(model, x, span=(end, layers), train=train, decode=decode,
+                  kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
         _final_gate(model, model.exit_states(x), valid)
     if not handing or at_block:
@@ -912,7 +925,7 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
             start, store = schedule[piece.block - 1][1], held.store if held.left is None else dict(held.left)
             x = model.norm(held.x) if loop.reinject and driven is None else held.x
         if start < first:
-            x = model.stack(x, span=(start, first), train=False, decode=False, kv_store=store, **inputs)
+            x = _part(model, x, span=(start, first), train=False, decode=False, kv_store=store, **inputs)
         run = _Passes(model, train=False, decode=False, inputs=inputs, prelude=store, driven=driven,
                       refining=None, repeated=(first, end), block=piece.block)
         x, bank = run.opened(model, x)
@@ -928,8 +941,8 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     x = model.norm(held.x) if loop.reinject and driven is None else held.x
     if end < layers:
         left = held.store if held.left is None else held.left
-        x = model.stack(x, span=(end, layers), train=False, decode=False,
-                        kv_store=None if left is None else dict(left), **inputs)
+        x = _part(model, x, span=(end, layers), train=False, decode=False,
+                  kv_store=None if left is None else dict(left), **inputs)
     return x
 
 
@@ -1670,8 +1683,8 @@ class _Passes:
         layers = self.model.num_layers
         if end == layers:
             return x
-        return module.stack(x, span=(end, layers), train=self.train, decode=self.decode,
-                            kv_store=None if store is None else dict(store), **inputs)
+        return _part(module, x, span=(end, layers), train=self.train, decode=self.decode,
+                     kv_store=None if store is None else dict(store), **inputs)
 
     def given(self, inputs: dict, store) -> dict:
         """Each pass receives the same inputs and a private copy of any shared publications."""

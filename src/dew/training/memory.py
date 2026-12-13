@@ -1239,12 +1239,19 @@ def gathered_rise(profile: LiveProfile, span: tuple[int, int], copied: int, summ
     """What a sharded compile's peak (`profile`, XLA's buffer assignment) rises by where its looped block of
     layers `span` is read gathered once: its copy (`copied`) held from the block's first forward buffer to
     its last backward one and its partial sum (`summed`) over its backward, at the most held anywhere (a peak
-    may move into the loop). Where `gathered` names parameters' extents (`extent`), the block's buffers of
+    may move into the loop), the block's buffers those its layers' scopes or a scanned run's holding them
+    name. Where `gathered` names parameters' extents (`extent`), the block's buffers of
     one (each pass's gathered weights and unreduced gradient, which the copy and sum alias) are dropped: a
     bound below, for an ask its own compile measures. Whole where no buffer states the block, the partial
     sum whole where none of its backward does."""
-    layers = {f"layers_{index}" for index in range(*span)}
-    block = [buffer for buffer in profile.held if layers & set(buffer.op_name.split("/"))]
+    def within(op_name: str) -> bool:
+        # The stack's own scope of a buffer: its first naming layers, a layer's own or a scanned run's
+        # holding it (`layers_3_7`, `group_layers`), past which a periodic run's body names its period's
+        # layers from its own first (`PipelineStage`).
+        layers = next((run for scope in op_name.split("/") if (run := group_layers(scope)) is not None), None)
+        return layers is not None and layers.start < span[1] and span[0] < layers.stop
+
+    block = [buffer for buffer in profile.held if within(buffer.op_name)]
     forward = [buffer.start for buffer in block if forward_made(buffer.op_name)]
     if not forward:
         return copied + summed
