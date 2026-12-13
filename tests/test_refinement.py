@@ -168,7 +168,7 @@ def test_a_walk_of_several_streams_a_token_takes_the_terms_of_its_streams_folded
     numbered = {"documents": jnp.asarray(np.stack([halves(4, 7), halves(9, 12)])),
                 "segments": jnp.asarray(segments), "query_times": jnp.zeros((rows, 3))}
 
-    def terms(folded: bool, **laid) -> np.ndarray:
+    def terms(*, folded: bool, **laid) -> np.ndarray:
         def shaped(values: np.ndarray) -> jax.Array:
             return jnp.asarray(values.reshape(*values.shape[:-2], -1) if folded else values)
 
@@ -176,8 +176,8 @@ def test_a_walk_of_several_streams_a_token_takes_the_terms_of_its_streams_folded
         return np.asarray(refinement_terms(None, {"": walk}, step(rows), rows=rows, **laid))
 
     for laid in (numbered, {"real": real, "query_times": jnp.zeros(rows)}):
-        found = terms(False, **laid)
-        np.testing.assert_array_equal(found, terms(True, **laid))
+        found = terms(folded=False, **laid)
+        np.testing.assert_array_equal(found, terms(folded=True, **laid))
         assert np.all(np.isfinite(found)) and np.count_nonzero(found) == len(found)
 
 
