@@ -1509,7 +1509,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         hook_of, prologues_of, hooked, live, causal, parameters))
 
     if mask_fill is None:
-        out = ran() if hooked else _read_nothing(ran(), live)
+        out = ran()
     elif resolved == 'reference':
         out = ran(fill=mask_fill)
     else:
@@ -1569,8 +1569,12 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
             out = arms.call(query, key, value, bias=bias, sinks=sinks, implementation=implementation,
                             mask_fill=mask_fill, output=hook if takes else None, prologues=taken,
                             **arms.operands_of(extra))
-            # A row that sees no key reads nothing before the hook, which the template's zero row takes.
-            return out if hook is None or takes else _output_applied(_read_nothing(out, arms.live), hook)
+            # A row that sees no key reads nothing before the hook: the template's spans exclude it, its row
+            # zero in the launch (`KeySpans.excluded`); every other kernel's is zeroed here, a select whose
+            # transpose would pass over the whole cotangent again.
+            if mask_fill is None and implementation != 'template':
+                out = _read_nothing(out, arms.live)
+            return out if hook is None or takes else _output_applied(out, hook)
         return run
 
     split = primal_alone(kernel, query.dtype, query.shape[-1], arms.causal)
