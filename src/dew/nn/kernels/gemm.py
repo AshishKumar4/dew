@@ -162,17 +162,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
     kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
     caller found (`side_by_side`)."""
+    refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
+                beside, selected) if isinstance(rhs, PACKED_FORMATS) else ())
+    rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, PACKED_FORMATS):
-        # The parts a packed matrix's product refuses, read where one is given: a window it does not take is
-        # multiplied decoded (`_window_served`), on the path below.
-        refused = (transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
-                   beside, selected)
-        rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,),
-                             (*refused, gather, layer))
-        if isinstance(rhs, PACKED_FORMATS):
-            return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
-                                layer=layer, gather=gather, scatter=scatter,
-                                interpret_on_cpu=interpret_on_cpu)
+        return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
+                            layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
