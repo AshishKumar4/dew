@@ -43,7 +43,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
-- Other findings. [16568]
 
 ## Training and parallelism
 
@@ -85,7 +84,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16557, 16558, 16559]
+- The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16557, 16558, 16559, 16573]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 16547, 16549]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
