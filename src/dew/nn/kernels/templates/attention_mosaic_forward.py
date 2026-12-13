@@ -1252,32 +1252,72 @@ def _deferred_step(program: _Program, spec: algebra.Forward, scored: Callable, q
     (`mosaic.Turns`), issues both products in one turn so its partner's softmax overlaps them."""
     family, tiles = program.family, program.tiles
     (acc,), weights = accumulators, carry[-1]
-    issued_into = []  # the sums the step before's product was issued into (a value where interpreted)
+    step = _deferred_scored(family, scored, q, index, slots, (tiles.block_q, tiles.block_k), acc, weights,
+                            pingpong)
+    accumulate = _deferred_accumulate(family, step.taken, interpret, rescales=True)
+    keys = algebra.Keys(step.coords, step.logits, step.values, dot, family.accumulating(
+        mosaic.declared_into(program.products, "sums"), slots, accumulate), step.products, None)
+    state = algebra.plain_step(spec, algebra.imported((step.sums, *carry[:-1])), keys)
+    (weighed,) = step.taken
+    return (*algebra.exported(state)[1:], weighed), (state.acc,)
+
+
+class _DeferredStep(NamedTuple):
+    """A deferring step's logits issued beside the step before's weighted values (`_issued_deferred`): the
+    sums that product went into (a value where interpreted), the step's coordinates, logits and products,
+    its values' operand (the step before's read them, so the step's own reads their kind alone) and the
+    weights its accumulate narrows for the next step (`taken`, `_deferred_accumulate`)."""
+
+    sums: Any
+    coords: algebra.Coords
+    logits: jax.Array
+    products: Any
+    values: algebra.Operand
+    taken: list
+
+
+def _deferred_scored(family: mosaic.Family, scored: Callable, q, index, slots, tile: tuple[int, int], acc,
+                     weights, pingpong) -> _DeferredStep:
+    """A deferring step's logits (`scored`) issued beside the step before's weighted values from its carried
+    `weights`, inference's walk and an anchored training walk's alike."""
+    issued_into = []
 
     def issued():
-        sums, logits = _issued_deferred(family, q, slots, (tiles.block_q, tiles.block_k), acc, weights,
-                                        pingpong)
+        sums, logits = _issued_deferred(family, q, slots, tile, acc, weights, pingpong)
         issued_into.append(sums)
         return logits
 
     _, coords, logits, products = scored(index, slots, product=issued)
-    taken = []
+    shape = (tile[1], acc.shape[-1])
+    values = algebra.Operand(shape, weights.dtype, lambda: jax.ShapeDtypeStruct(shape, weights.dtype))
+    return _DeferredStep(issued_into[0], coords, logits, products, values, [])
+
+
+def _deferred_accumulate(family: mosaic.Family, taken: list, interpret: bool, *, rescales: bool) -> Callable:
+    """A deferring step's accumulate: its sums rescaled by the step's factor where the walk `rescales` (an
+    inference walk's; an anchored training walk's maximum is known before it), else its product retired
+    alone (`Family.settled`), and the step's narrowed weights `taken` for the next step's product."""
 
     def accumulate(sums, scale, parts, value):
         del value
-        if scale is None:
+        if scale is None or not rescales:
             family.settled()
         else:
             sums = family.rescaled_products(sums, scale, (), None, interpret)
         taken.extend(parts)
         return sums
 
-    unread = algebra.Operand((tiles.block_k, acc.shape[-1]), weights.dtype, lambda: None)
-    keys = algebra.Keys(coords, logits, unread, dot, family.accumulating(
-        mosaic.declared_into(program.products, "sums"), slots, accumulate), products, None)
-    state = algebra.plain_step(spec, algebra.imported((issued_into[0], *carry[:-1])), keys)
-    (weighed,) = taken
-    return (*algebra.exported(state)[1:], weighed), (state.acc,)
+    return accumulate
+
+
+def _deferred_drain(family: mosaic.Family) -> Callable:
+    """A deferring walk's drain: its last step's weighted values, from the weights it carries last and
+    `Slots.previous`'s values."""
+
+    def drain(slots, carry, accumulators) -> tuple:
+        return carry, (family.deferred_products(accumulators[0], carry[-1], slots.previous("values")),)
+
+    return drain
 
 
 def _issued_deferred(family: mosaic.Family, q, slots, tile: tuple[int, int], acc, weights, pingpong
@@ -1308,12 +1348,8 @@ def _inference(walk, step, start: algebra.Partial, unit, family: mosaic.Family, 
     `deferred_dtype`) beside them, zero at its start, its last step's products its drain's."""
     rows = (*algebra.exported(start)[1:], *(() if unit is None else (jnp.zeros_like(start.total),)),
             *(() if deferred_dtype is None else (family.full(tile, 0.0, deferred_dtype),)))
-
-    def drain(slots, carry, accumulators) -> tuple:
-        return carry, (family.deferred_products(accumulators[0], carry[-1], slots.previous("values")),)
-
     rows, (acc,) = walk(step, rows, ((tile[0], value_width),), initial=(start.acc,),
-                        drain=None if deferred_dtype is None else drain)
+                        drain=None if deferred_dtype is None else _deferred_drain(family))
     rows = rows if deferred_dtype is None else rows[:-1]
     held = rows if unit is None else rows[:-1]
     return algebra.imported((acc, *held)), None if unit is None else rows[-1]
@@ -1832,43 +1868,21 @@ def _deferred_trained(spec: algebra.Forward, family: mosaic.Family, state: algeb
     def step(index, slots, carry, accumulators):
         total, own, others_total, weights = carry
         (acc,) = accumulators
-        issued_into = []
-
-        def issued():
-            sums, logits = _issued_deferred(family, q, slots, tile, acc, weights, pingpong)
-            issued_into.append(sums)
-            return logits
-
-        _, coords, logits, products = scored(index, slots, product=issued)
-        taken = []
-
-        def accumulate(sums, scale, parts, value):
-            del scale, value
-            family.settled()
-            taken.extend(parts)
-            return sums
-
-        # Its values the step before's, read by the deferred product: the step's own reads their kind alone.
-        shape = (tiles.block_k, acc.shape[-1])
-        unread = algebra.Operand(shape, dtype, lambda: jax.ShapeDtypeStruct(shape, dtype))
-        keys = algebra.Keys(coords, logits, unread, family.registers_product, accumulate, products, None)
-        walked = algebra.Partial(issued_into[0], state.m, total, None)
+        deferred = _deferred_scored(family, scored, q, index, slots, tile, acc, weights, pingpong)
+        keys = algebra.Keys(deferred.coords, deferred.logits, deferred.values, family.registers_product,
+                            _deferred_accumulate(family, deferred.taken, interpret, rescales=False),
+                            deferred.products, None)
+        walked = algebra.Partial(deferred.sums, state.m, total, None)
         walked, _, own, others_total = algebra.anchored_step(spec, (walked, arg, own, others_total), keys)
-        (weighed,) = taken
+        (weighed,) = deferred.taken
         return (walked.total, own, others_total, weighed), (walked.acc,)
 
-    def drain(slots, carry, accumulators):
-        return carry, (family.deferred_products(accumulators[0], carry[-1], slots.previous("values")),)
-
-    def walked():
-        return walk_held(family, streams, ((step, *reach),),
-                         (state.total, own, others_total, family.full(tile, 0.0, dtype)), (state.acc.shape,),
-                         interpret, first=first, initial=(state.acc,), products=placed, deferred=("values",),
-                         drain=drain)
-
     def deferred_walk():
-        (total, rest, others, _), (acc,) = (walked() if not program.ahead
-                                            else family.ahead_scoped(tile, walked))
+        # A deferring program declares no products ahead (`_program_of`): its walk scopes none.
+        carried = (state.total, own, others_total, family.full(tile, 0.0, dtype))
+        (total, rest, others, _), (acc,) = walk_held(
+            family, streams, ((step, *reach),), carried, (state.acc.shape,), interpret, first=first,
+            initial=(state.acc,), products=placed, deferred=("values",), drain=_deferred_drain(family))
         return algebra.Partial(acc, state.m, total), (rest, others, arg.key)
 
     def unwalked():
