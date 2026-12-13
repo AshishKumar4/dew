@@ -603,6 +603,9 @@ class MosaicForward(_Mainloop[Tiles]):
             # A deferring walk holds two ring slots (the previous step's values beside the next step's keys):
             # a single-slot walk has no second stage to overlap.
             return config
+        if (ba.arguments.get("residuals") is Kept.SPLIT
+                and ba.arguments["value"].shape[-1] > DEFERRED_TRAINING_WIDTH):
+            return config
         deferring = dataclasses.replace(config, ahead=True)
         ahead = self._ahead(ba, deferring, target)
         registers = self.registers(ba, deferring, target=target) if ahead else None
@@ -1327,6 +1330,11 @@ class MosaicForward(_Mainloop[Tiles]):
                            f"state beside its blocks' reads to width {ROWS_HELD_WIDTH}")
         return None
 
+
+DEFERRED_TRAINING_WIDTH = 128
+"""The widest value width an anchored training walk defers its PV at (`MosaicForward._deferring`): an H100's
+width-256 training walk deferring on two consumers at 64 x 16 counted 291 registers against the 167 its
+proposal held, and stepped down to three consumers, which ptxas refused (C7602: 158 of 128)."""
 
 ROWS_HELD_WIDTH = 128
 """The widest value width at which `tcgen05.rows`' consumer holds a training, hooked or resumed walk's state
