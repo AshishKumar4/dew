@@ -1944,13 +1944,13 @@ class Trainer(Generic[Loss, Effects]):
         if isinstance(plan.checkpoint_every, datetime.timedelta):
             # The clock is read at the log interval, where the step is already waited on, so a pool's
             # processes agree on it there rather than gathering behind every step.
-            run.checkpoint_due = False
+            run.checkpoint_due = run.checkpoint_owed
             if logged:
                 elapsed = time.perf_counter() - run.last_checkpoint
                 due = elapsed >= plan.checkpoint_every.total_seconds()
-                run.checkpoint_due = agree_process_phase(None, phase="checkpoint clock", available=due) > 0
+                run.checkpoint_due |= agree_process_phase(None, phase="checkpoint clock", available=due) > 0
         else:
-            run.checkpoint_due = plan.falls(plan.checkpoint_every, current, counts)
+            run.checkpoint_due = run.checkpoint_owed or plan.falls(plan.checkpoint_every, current, counts)
         run.local_due = plan.falls(plan.local_every, current, counts)
         due = plan.due(current, counts)
         evaluation_due = bool(due) or plan.falls(plan.eval_every, current, counts)
@@ -1959,6 +1959,11 @@ class Trainer(Generic[Loss, Effects]):
         ending = plan.finished(current, real, interval.consumed) or (
             (evaluation_due or pausing) and run.ends_here(interval))
         paused = not ending and pausing
+        # A save its cadence fell on inside an update's window waits for the window to close, the window's
+        # gradient sum no checkpoint's; one a run ends or pauses on is written whole where it falls.
+        run.checkpoint_owed = run.checkpoint_due and not ending and not paused and occupied(
+            state.window, phase="checkpoint window") > 0
+        run.checkpoint_due &= not run.checkpoint_owed
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
         if saving and (evaluation_due or scored) and checkpoints is not None:

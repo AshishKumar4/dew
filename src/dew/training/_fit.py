@@ -457,6 +457,9 @@ class FitRun:
     evaluation: Evaluation | None = None
     last_checkpoint: float = 0.0
     checkpoint_due: bool = False
+    checkpoint_owed: bool = False
+    """Whether a save its cadence fell on inside an update's window waits for the window to close: a save
+    there holds the window's gradient sum, a trainable-size float32 tree (`without_empty_window`)."""
     local_due: bool = False
     """Whether the local checkpoint cadence falls on the run's latest step (`FitPlan.local_every`)."""
     clock: TokenClock = dataclasses.field(default_factory=TokenClock)
