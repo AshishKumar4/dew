@@ -238,15 +238,17 @@ def _next_token_windows(documents: Dataset, pack: Pack, *, cache: str | Cached |
     plan takes the pack's place. `lm` and `sft`'s conversations cut into pieces prepare text
     through it."""
     if pack.policy == "concat":
-        return _numbered(_cached(documents, cache), pack)._then(dataclasses.replace(pack, overlap=1))
+        return _cached(_numbered(documents, pack), cache)._then(dataclasses.replace(pack, overlap=1))
     pieces = documents.flat_map(text_steps.Chunks(pack.seq_len, fields=pack.fields, overlap=1))
-    return _numbered(_cached(pieces, cache), pack)._then(pack)
+    return _cached(_numbered(pieces, pack), cache)._then(pack)
 
 
 def _numbered(documents: Dataset, pack: Pack) -> Dataset:
     """`documents` each stamped with its source position as its id where `pack` numbers them
     (`Pack.numbered`, `document_ids`): a piece cut of a document shares the document's, however cached or
-    shuffled."""
+    shuffled. The stamp is the cached prefix's last step, so a generation published from the chain holds
+    the ids, and its pack follows the cache directly, a published plan standing in for it, as any read of
+    the chain through the generation reads it."""
     return documents.map_with_index(document_ids) if pack.numbered else documents
 
 
@@ -261,7 +263,7 @@ def _conversation_windows(rendered: Dataset, pack: Pack, *, long: Literal["trunc
     # A concatenating pack cuts conversations where its rows end, so its cuts overlap by one token too.
     pack = dataclasses.replace(pack, overlap=1) if pack.policy == "concat" else pack
     fitting = rendered.filter_map(fitted) if long == "drop" else rendered.map(fitted)
-    return _numbered(_cached(fitting, cache), pack)._then(pack)
+    return _cached(_numbered(fitting, pack), cache)._then(pack)
 
 
 def prompts(dataset: Dataset, tokenizer: str | SavedTokenizer, *, max_prompt_len: int, batch: int | None,
