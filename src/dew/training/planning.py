@@ -35,8 +35,16 @@ from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.placement import Layout, MeshSpec, Placement, device_bytes, explicit_axes, placed_bytes
-from dew.mesh import EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS, LayoutRefused
+from dew.distributed.placement import (
+    Layout,
+    MeshSpec,
+    Placement,
+    device_bytes,
+    explicit_axes,
+    parameter_axes,
+    placed_bytes,
+)
+from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
 from dew.nn.kernels.templates import compiling, report
@@ -559,11 +567,6 @@ RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DE
 """The values a recurrence's layers name for their backward (`dew.nn.residuals`): its scan, short conv, a
 delta rule's projections, decay, inverse and memory, an in-context memory's carry and chunks; recomputed, each
 replays its sequential scan or conv, which reads memory far more than it computes (`FitSearch.lighter`)."""
-
-
-WEIGHT_AXES = (EXPERT_AXIS, SEQUENCE_AXIS, TENSOR_AXIS)
-"""The axes beside FSDP a step's weights may be stored or split over (`dew.distributed.placement.STATE_AXES`,
-a tensor split), each gathered over its own link (`FitSearch.lighter`)."""
 
 
 def _recurrent_drops(rung: Rung) -> frozenset[str] | None:
@@ -1746,8 +1749,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fit's executable gathers them, `weight_gathers`, received over the run's FSDP link at its stated
         rate, `gather_rate`: (n - 1) / n of them on n devices), every process alike; the first that fits
         taken. A GPU's step alone is priced: on another device, one whose rates its target does not state,
-        or a mesh that gathers weights over other axes beside a stated FSDP link, the fit as it is (row
-        16509). Asked after a climb's fit and after the cold forecast's
+        or a mesh whose weights may split over other axes beside a stated FSDP link (`parameter_axes`), the
+        fit as it is (row 16509). Asked after a climb's fit and after the cold forecast's
         (`prospective`), each of which takes the lightest place it reads as fitting at its coarsest split,
         by what it predicts of memory alone."""
         from dew.nn.kernels.generation import device_target
@@ -1763,7 +1766,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         _, (candidate, executable, _), *_ = self.fits_at[self.rung()]
         fitted = update_seconds(candidate, split, target)
         # Its weights gathered over other axes too, an FSDP link's rate prices none of them.
-        mixed = self.gather_rate and any(self.mesh.shape.get(axis, 1) > 1 for axis in WEIGHT_AXES)
+        weights = parameter_axes(self.mesh.axis_names)
+        mixed = self.gather_rate and any(self.mesh.shape[axis] > 1 for axis in weights if axis != FSDP_AXIS)
         agreed = all(self.gather(fitted is not None and not mixed))
         if fitted is None or not agreed:
             return split
