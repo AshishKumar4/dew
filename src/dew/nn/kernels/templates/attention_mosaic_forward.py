@@ -96,6 +96,7 @@ from dew.nn.kernels.templates.attention_mosaic_trig import has_trig
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Side
 from dew.nn.kernels.templates.rings import Ref
+from dew.nn.kernels.templates.walks import Kept as KeptSums
 from dew.nn.precision import power2
 from dew.nn.programs import on_first_read
 
@@ -1583,7 +1584,7 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
             return tuple(_param(family, ref, kind_of(param), row, head, first, like, column=at, layout=layout)
                          for ref, param in zip(hooked.output, hooks.output.sides, strict=True))
 
-        if isinstance(state.acc, mosaic.Kept):
+        if isinstance(state.acc, KeptSums):
             maximum, denominator = algebra.finished_rows(spec, state, initial=False)
             total, factor = state.total, algebra.inverse(state.total)
             factor = family.stored_row(factor, row_smem)
