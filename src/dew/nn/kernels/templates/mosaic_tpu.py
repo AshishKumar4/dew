@@ -157,8 +157,8 @@ class _Copies:
     the slot is written again and every copy in flight before the launch's program ends (`settle`), so each
     started copy is awaited once."""
 
-    def __init__(self, staging: tuple, semaphores, state):
-        self.staging, self.semaphores, self.state = staging, semaphores, state
+    def __init__(self, staging: tuple, semaphores, state, zero: jax.Array):
+        self.staging, self.semaphores, self.state, self.zero = staging, semaphores, state, zero
         self.origins: dict[int, object] = {}
         for output in range(len(staging)):
             for column in range(3):
@@ -172,7 +172,7 @@ class _Copies:
         flight past the store where a wait can name `ref`'s array (`_origin`), else awaited at once."""
         staged = self.staging[output]
         slot = self.state[output, 2]
-        origin = _origin(ref, staged.shape[1:], staged.dtype)
+        origin = _origin(ref, staged.shape[1:], staged.dtype, self.zero)
 
         @pl.when(self.state[output, slot] == 1)
         def _():
@@ -200,17 +200,19 @@ class _Copies:
                     self.state[output, slot] = 0
 
 
-def _origin(ref, shape: tuple[int, ...], dtype):
+def _origin(ref, shape: tuple[int, ...], dtype, zero: jax.Array):
     """A view of the array `ref` indexes, at its origin, of a staged tile's `shape`: what a wait on a copy
-    into any window of it reads (its size), named outside the tile's trace. None where `ref` is not its
-    array indexed (a reshape or a bitcast of it), or the array holds no such view."""
+    into any window of it reads (its size), named outside the tile's trace, its leading axes at `zero`, a
+    traced index (a constant one made in the kernel's trace is an array the kernel captures, which a launch
+    refuses). None where `ref` is not its array indexed (a reshape or a bitcast of it), or the array holds
+    no such view."""
     base, transforms = ((ref.ref, ref.transforms) if isinstance(ref, state_types.TransformedRef)
                         else (ref, ()))
     if (any(not isinstance(each, indexing.NDIndexer) for each in transforms)
             or jnp.dtype(base.dtype) != jnp.dtype(dtype) or len(base.shape) < len(shape)
             or any(have < need for have, need in zip(base.shape[-len(shape):], shape, strict=True))):
         return None
-    return base.at[(*(0,) * (len(base.shape) - len(shape)), *(pl.ds(0, size) for size in shape))]
+    return base.at[(*(zero,) * (len(base.shape) - len(shape)), *(pl.ds(0, size) for size in shape))]
 
 
 def _refused_in_flight(verb: str) -> None:
@@ -649,7 +651,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             homes = allocated[len(staging_of):len(staging_of) + len(accumulators)]
             ahead, *copied = allocated[len(staging_of) + len(accumulators):]
             ahead[0], ahead[1] = 0, 0
-            copies = _Copies(staging, *copied) if copying else None
+            # The program's index less itself: a traced zero its copies' waits index by (`_origin`).
+            copies = _Copies(staging, *copied, zero=program - program) if copying else None
             store = stores.Stores(functools.partial(self._tile_stored, staging, copies, whole))
 
             def visit(turn, carry):
