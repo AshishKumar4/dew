@@ -692,6 +692,12 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 smem[...] = part.astype(smem.dtype)
             pltpu.sync_copy(smem, view)
 
+    def kept(self, parts, views, interpret: bool, *, smem) -> None:
+        # Stored whole by the program's one thread of control, each copy waited (`stored`), so its own later
+        # copies read it back: no thread of its own to order past them, as a GPU's warpgroup barrier does.
+        del interpret
+        self.stored(parts, views, smem=smem)
+
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
         # No atomic into HBM: the view read into VMEM, added to and written back, the launch's programs in
         # turn (`kernel`'s "arbitrary" grid), so no other program's add falls between.
