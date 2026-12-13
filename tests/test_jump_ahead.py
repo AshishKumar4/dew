@@ -125,10 +125,10 @@ def read(plan: dict) -> list[tuple[bool, bool]]:
 
 
 PLACES = {"own": None, **{name: REMAT_POLICIES[name] for name in (
-    "all_but_recurrence_memory", "minimal_with_mixer_normed_delta_proj_scan_and_conv", "save_dot_except_mlpwi",
-    "full")}}
-"""The places of the decoder ladder (`dew.nn.backbones.decoder_block.DECODER_REMAT`) whose steps this attention
-decoder tells apart, beside 'minimal''s, which
+    "all_but_recurrence_memory", "minimal_with_mixer_normed_delta_proj_scan_and_conv",
+    "save_dot_except_mlpwi", "full")}}
+"""The places of the decoder ladder (`dew.nn.backbones.decoder_block.DECODER_REMAT`) whose steps this
+attention decoder tells apart, beside 'minimal''s, which
 test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it searches roomy: the
 ladder's other places differ from these only in a mixer's own norm, a scan, a conv or a delta rule's
 projections, none of which this decoder runs, so each compiles one of these steps."""
