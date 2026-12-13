@@ -223,3 +223,17 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
     with generation.assumed("sm90"):
         lowered = lowered_for(total, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+
+
+def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
+    """`rows.whole_programs` states the programs at which the warpgroup's walk takes a reverse's rows, as
+    `reduce_rows` takes them: the most up to the count asked whose residues' rows are whole programs (4096
+    rows at up to 342 programs: 256), none where no warpgroup tile divides the width (row 16566 C1: a norm
+    choosing its warps by the engine's own statement of which walk runs)."""
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        found = (rows.whole_programs(target, True, 4096, 8320, 1, 342),
+                 rows.whole_programs(target, True, 4096, 8320, 3, 342),
+                 rows.whole_programs(target, True, 4096, 151, 1, 342),
+                 rows.whole_programs(target, False, 4096, 8192, 1, 342))
+    assert found == (256, None, None, None)

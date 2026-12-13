@@ -307,14 +307,17 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     threads = _warps() if warps is None else warps
     columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity // height))
     groups = pl.cdiv(size, height * period)
+    one_row = height == 1 and threads == _warps()
     if reverse:
         groups = min(groups, programs or (target.multiprocessors or 1))
+        # The most programs up to it at which the warpgroup's walk takes the rows, where any does.
+        groups = (whole_programs(target, mosaic, size, width, period, groups) if one_row else None) or groups
     count = groups * period
     trips = pl.cdiv(size, count * height)
     # A warpgroup's launch, where it holds the rows (one a program, whole programs) at the warps a caller
     # asks (another count a masked launch's: a spill's relief).
-    warpgroup = (warpgroups(target, mosaic) and height == 1 and size % count == 0
-                 and threads == _warps())
+    warpgroup = (one_row and size % count == 0
+                 and whole_programs(target, mosaic, size, width, period, groups) is not None)
     if warpgroup and width % columns:
         # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
         # warpgroup tiles where some divide it, the widest within the registers (2560: 512 x 5), so it
@@ -355,6 +358,18 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
 PAIRED_TILE = (64, 8)
 """The tile a row's sum crosses a CTA pair in (`across.total_across_pair`): a warpgroup's smallest tile in
 the product layout distributed shared memory stores move whole (64 rows of 8 fp32 columns, 2 KiB)."""
+
+
+def whole_programs(target, mosaic: bool, size: int, width: int, period: int, most: int) -> int | None:
+    """The most programs a residue of `period`, at most `most` and more than half of it, at which
+    `reduce_rows` walks `size` rows of `width` on the warpgroup, one row a program at the default warps: a
+    warpgroup launch on `target` (`warpgroups`), a tile of `scan.THREADS` columns times a power of two
+    dividing the width (`_dividing`), each residue's rows whole programs; None where it walks none. The one
+    statement of that walk's eligibility, which a caller choosing its warps reads (a norm's reverse)."""
+    if not (warpgroups(target, mosaic) and width % scan.THREADS == 0 and size % period == 0):
+        return None
+    rows = size // period
+    return next((groups for groups in range(most, most // 2, -1) if rows % groups == 0), None)
 
 
 def _dividing(width: int, most: int) -> int | None:
