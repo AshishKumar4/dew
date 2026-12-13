@@ -1914,6 +1914,12 @@ class Transport[Allocated, Opened](abc.ABC):
         TPU's VMEM, which its compiler tiles."""
         return swizzling.staged(shape, dtype, swizzle)
 
+    def landing_memory(self, shape: tuple[int, ...], dtype):
+        """A store's landing tile (`stored`'s `smem`) of `shape`, staged as any tile (`staged_memory`): where
+        the family awaits a store's copy left in flight by its tile (a TPU core's, `mosaic_tpu.VmemRings`),
+        one its program scope tracks."""
+        return self.staged_memory(shape, dtype)
+
     def meeting(self, consumers: int) -> plgpu.Barrier:
         """The scoped allocation two consumers `meet` at: two barriers of `consumers` arrivals each."""
         return plgpu.Barrier(num_arrivals=consumers, num_barriers=2)
