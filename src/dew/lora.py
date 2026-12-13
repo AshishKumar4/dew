@@ -115,6 +115,7 @@ from dew.nn.protocols import (
     ProjectionGroup,
     StagedStacks,
 )
+from dew.nn.numerics import recipe_takes
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, stored_paths
 from dew.quantization import (
     FROZEN_FP8,
@@ -967,11 +968,11 @@ class _Branch:
 
     def _fused(self, module: nn.Module, x: jax.Array, target: Target) -> jax.Array | None:
         """The site's adapted output as one template product (`low_rank.low_rank`, row 1304) where its
-        selector names it (`low_rank.LOW_RANK`: by name until a receipt qualifies it) and the site is a plain
-        dense layer it takes: initialized, its kernel a matrix, a product of its own (no quantizing product
-        class), no adapter set's rows, no dropout drawn on the branch; its operands promoted as the layer
-        promotes them, its bias added after. None everywhere else, where the base product and the update run
-        apart."""
+        selector takes it (`low_rank.LOW_RANK`: wherever the run's recipe takes none of it) and the site is a
+        plain dense layer it takes: initialized, its kernel a matrix, a product of its own (no quantizing
+        product class), no adapter set's rows, no dropout drawn on the branch; its operands promoted as the
+        layer promotes them, its bias added after. None everywhere else, where the base product and the
+        update run apart."""
         if (self.bound.names or not _plain_dense(module) or module.is_initializing()
                 or not module.has_variable("params", "kernel")):
             return None
@@ -984,7 +985,7 @@ class _Branch:
                 or module.dot_general_cls is not None
                 or module.dot_general not in (None, float32_dot_general)):
             return None
-        if selection.select(low_rank.LOW_RANK, None).kernel != "fused":
+        if selection.select(low_rank.LOW_RANK, recipe_takes(*kernel.shape)).kernel != "fused":
             return None
         a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None

@@ -21,15 +21,15 @@ from dew.nn.sharding import excess_axes, summed_to
 LOW_RANK_ROW = 'ledger 1304'
 """The adapted product's fused form (docs/design/kernel-templates.md, Appendix C row 26)."""
 
-LOW_RANK: selection.Op[None] = selection.Op(generation.Choice.LOW_RANK, (
+LOW_RANK: selection.Op[bool] = selection.Op(generation.Choice.LOW_RANK, (
     selection.Kernel('fused', (selection.Requirement(
-        'measured', lambda case: False, "no receipt yet has the fused form beat the base product and the "
-        "update apart", LOW_RANK_ROW, kind='measured'),)),
+        'recipe', lambda quantized: not quantized, "the run's low-precision recipe takes this projection: "
+        "its base product is the recipe's, the update apart", LOW_RANK_ROW),)),
     selection.Kernel('xla', (), generic=True)))
-"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`): one template product over the depth
-the rank extends (`low_rank`) where named (`generation.chosen(low_rank='fused')`), which passes the
-measured requirement no receipt has met yet; else its base product and its update apart, the adapter's own
-program."""
+"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`), its case whether the run's recipe
+takes the projection (`numerics.recipe_takes`): one template product over the depth the rank extends
+(`low_rank`), its rounding one product's, wherever the recipe takes none of it; else its base product and its
+update apart, the adapter's own program."""
 
 
 def low_rank(lhs: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array, scale,
