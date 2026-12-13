@@ -20,6 +20,9 @@ of its own, run through it in one process (`gpu_flow`), each cell its own file's
   par with its host's (test_models: a device whose compiler is not the host's, which a CPU lane is not).
 - The MoE router's fused kernel chooses and weighs on par with XLA's router, its gradients too, every cell
   of the GPU's generation (router_matrix).
+- A gathered loop's experts train over NCCL, each step on par with one GPU's (test_loop): over FSDP on two
+  GPUs each bank gathered once in bf16 and its gradient reduce-scattered once in fp32, an expert exchange's
+  ragged all-to-all on two, and on four an exchange of a copy gathered whole over the expert axis.
 """
 
 import functools
@@ -31,9 +34,10 @@ import test_decision_packing as decision_packing
 import test_hf_decoders as decoders
 import test_hf_modernbert as modernbert
 import test_kv_cache as kv_cache
+import test_loop as loop
 import test_models as models
 import test_rollout_servers as rollout
-from gpu_flow import BF16_PRODUCTS, Cell, cells_of, in_parts, parted, run_cells, when
+from gpu_flow import BF16_PRODUCTS, Cell, cells_of, in_parts, on_two_gpus, parted, run_cells, when
 
 from dew.nn.kernels.generation import bf16_dot_runs
 
@@ -104,6 +108,25 @@ def test_the_models_run_their_gpu_kernels_as_a_users_process_does():
           for fixture in ("qwen3-tiny", "llama-tiny")),
         Cell("ModernBERT's states in bf16 on its GPU kernels",
              modernbert.modernbert_states_in_bf16_on_the_gpu_kernels),
+    ])
+
+
+@pytest.mark.mesh(devices=2)
+def test_the_gpus_train_a_gathered_loops_experts_over_nccl():
+    """A gathered loop's experts over the GPUs' NCCL (`test_loop.gathered_experts_move_once`), each cell
+    skipped where this process sees fewer GPUs than it reads: FSDP's narrow gathers and their reduce-scatters
+    and an expert exchange's ragged all-to-all on two, an exchange of a whole copy on four."""
+    import jax
+
+    four = jax.default_backend() == "gpu" and jax.device_count() >= 4
+    run_cells([
+        Cell("a gathered loop's experts over FSDP on two GPUs",
+             on_two_gpus(functools.partial(loop.gathered_experts_move_once, {"fsdp": 2}, 2))),
+        Cell("an expert exchange on two GPUs",
+             on_two_gpus(functools.partial(loop.gathered_experts_move_once, {"expert": 2}, 2))),
+        Cell("a gathered loop's expert exchange on four GPUs",
+             when(four, "needs four GPUs",
+                  functools.partial(loop.gathered_experts_move_once, {"expert": 2, "fsdp": 2}, 4))),
     ])
 
 

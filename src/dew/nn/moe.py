@@ -84,7 +84,15 @@ from .precision import (
     softplus,
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
-from .sharding import automatic_axes, declared, gathered_whole, on_shards
+from .sharding import (
+    automatic_axes,
+    declared,
+    explicit_placement,
+    gathered_whole,
+    mapped_part,
+    on_shards,
+    resharded_as,
+)
 
 # 'softmax' normalizes a token's affinities over the experts (Mixtral,
 # Qwen3.5); 'sigmoid' scores each expert on its own (DeepSeek V3, GLM, Kimi,
@@ -1275,15 +1283,12 @@ _stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order",
                       Realization(_stored, kind=KernelGlue(), schedule=_formed))
 
 
-def _product_shards(matrix, spec, dtype):
-    """Only the operand bits travel. The product still sees a master matrix for differentiation."""
-    return gathered_whole(matrix.astype(dtype), spec).astype(matrix.dtype)
-
-
-_gather_bank = bind(
-    Statement("test_a_stored_expert_primal_holds_every_order", nondiff_argnums=(1, 2),
-              meaning=lambda matrix, spec, dtype: gathered_whole(matrix, spec)),
-    Realization(_product_shards, kind=KernelGlue()))
+def expert_bank(axes: LogicalAxes | None) -> bool:
+    """Whether a parameter of logical `axes` is an expert bank, `[experts, in, out]` (`EXPERT_AXES`, GPT
+    OSS's, value experts'): what an expert dispatch reads, each projection rounding it to the dispatch's
+    compute dtype as it reads it, so a gather of it moves that dtype's bits alone (`sharding.narrowly`);
+    its biases and a packed bank's scales keep their storage precision."""
+    return axes is not None and len(axes) == 3 and axes[0] == 'exp'
 
 
 def _dispatched[Parameters](
@@ -1330,22 +1335,17 @@ def _dispatched[Parameters](
     # binary reducer, and JAX wraps this one's add in a sharding constraint).
     if mesh.shape.get(STAGE_AXIS, 1) > 1 and STAGE_AXIS not in mesh.manual_axes:
         manual.add(STAGE_AXIS)
-    def spec(leaf: jax.Array, axes: LogicalAxes) -> P:
-        return kept_axes(logical_spec(axes, leaf.shape), manual.__contains__)
-
-    # A kernel read in place from a bank (`Layered`) holds its experts on its stack's second dimension.
-    stored, experts = [], []
-    for parameter, axes in zip(jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True):
-        if _layered(parameter):
-            stack = spec(parameter.stack, (None, *axes))
-            stored += [stack, P()]
-            experts.append(stack[1:])
-        else:
-            stored.append(spec(parameter, axes))
-            experts.append(stored[-1])
+    # Where every axis the map holds is Explicit, JAX's map takes an operand only as its type places it.
+    explicit = manual <= set(mesh.explicit_axes)
+    stored, experts = _parameter_specs(parameters, parameter_axes, manual, explicit=explicit)
     held = jax.tree.unflatten(jax.tree.structure(parameters), stored)
+    # Each leaf's narrowest read, a bank's the dispatch's compute dtype (`expert_bank`).
+    reads = [output_dtype if expert_bank(axes) else None for axes in parameter_axes]
     if exchanging:
-        if any(not entry or EXPERT_AXIS not in mesh_axes(entry[0]) for entry in experts):
+        # A device projects its own experts: a bank split over the expert axis as it is, or one held whole
+        # with its sum over that axis still to take (a gathered loop's copy) read at its own experts.
+        if not all(EXPERT_AXIS in {*mesh_axes(entry.partitions[0] if entry.partitions else None),
+                                   *entry.reduced} for entry in experts):
             raise LayoutRefused("exchange dispatch holds each device's own experts, so every "
                              "expert parameter splits its expert dimension over the expert "
                              f"axis; the rule table places them {stored}")
@@ -1358,41 +1358,79 @@ def _dispatched[Parameters](
     # whole, and the routing's counts its groups' sizes (`expert_dispatch`'s `sizes`).
     whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
     counted = sizes if not exchanging and whole else None
-
-    def gathered(parameter, spec):
-        if _layered(parameter):
-            spec = P(*spec.stack[1:])
-        if exchanging:
-            # The expert axis owns complete local experts. Only their other axes gather.
-            spec = kept_axes(spec, lambda axis: axis != EXPERT_AXIS)
-        if not spec_axes(spec):
-            return parameter
-        if _layered(parameter):
-            parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
-        # An unpacked matrix is rounded to the product dtype by every projection.
-        # Biases and packed scales keep their storage precision. The transpose
-        # reduces and scatters the master gradient before any rounding.
-        if (parameter.ndim == 3 and parameter.dtype == jnp.float32
-                and output_dtype in (jnp.bfloat16, jnp.float16)):
-            return _gather_bank(parameter, spec, output_dtype)
-        return gathered_whole(parameter, spec)
+    read = functools.partial(_read_parameter, own_experts=num_experts // shards if exchanging else None)
 
     def body(x, indices, parameters, input_weights, sizes):
-        projected, observed = inner(x, indices, jax.tree.map(gathered, parameters, held, is_leaf=_layered),
-                                    input_weights, **({} if sizes is None else {"sizes": sizes}))
+        specs = jax.tree.leaves(held, is_leaf=lambda entry: isinstance(entry, (P, Layered)))
+        leaves = jax.tree.leaves(parameters, is_leaf=_layered)
+        projected, observed = inner(
+            x, indices, jax.tree.unflatten(jax.tree.structure(parameters, is_leaf=_layered),
+                                           [read(*leaf) for leaf in zip(leaves, specs, reads, strict=True)]),
+            input_weights, **({} if sizes is None else {"sizes": sizes}))
         # The largest magnitudes over every device's rows, each stage's its own (a pipeline's stages run
         # other layers).
         return projected, jax.lax.pmax(observed, tuple(sorted(manual - {STAGE_AXIS})))
 
+    weighted, counts = None if input_weights is None else routing, None if counted is None else P()
+    if explicit:
+        # The rows resharded to their specs where their types place them otherwise (`sharding.resharded_as`,
+        # as `manual_map` places its own); the parameters' specs are their types' already.
+        x, indices, input_weights, counted = (
+            resharded_as(spec, operand) for spec, operand in zip(
+                (tokens, routing, weighted, counts), (x, indices, input_weights, counted), strict=True))
     # The kernels carry no manual-axis type, so this map does not check them;
     # MaxText hosts its gmm the same way.
     projected, observed = jax.shard_map(
-        body, mesh=mesh, axis_names=manual,
-        in_specs=(tokens, routing, held, None if input_weights is None else routing,
-                  None if counted is None else P()),
-        out_specs=(P(*routing, None), P()), check_vma=False)(
-            x, indices, parameters, input_weights, counted)
+        body, mesh=mesh, axis_names=manual, in_specs=(tokens, routing, held, weighted, counts),
+        out_specs=(P(*routing, None), P()), check_vma=False)(x, indices, parameters, input_weights, counted)
     return projected[:rows], observed
+
+
+def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: set[str], *,
+                     explicit: bool) -> tuple[list[P], list[P]]:
+    """An expert dispatch's parameters' specs in its map over the `manual` axes, each leaf's in the order
+    of `jax.tree.leaves(parameters)` (a `Layered` kernel's stack's and its layer's), and each parameter's
+    experts' (a `Layered` stack's past its layers' dimension, where it holds them). A leaf typed over the
+    map's Explicit axes (`explicit`) enters it as its type places it: a looped block's gathered copy
+    (`sharding.gathered_over`) whole, its sum over the axes its passes read it across still to take, so no
+    pass gathers it again and its gradient leaves each pass a partial sum, reduce-scattered once after the
+    loop. Any other as the rule table places it, the partitioner placing it so."""
+    def spec(leaf: jax.Array, axes: LogicalAxes) -> P:
+        placed = explicit_placement(jax.typeof(leaf)) if explicit and isinstance(leaf, jax.Array) else None
+        return mapped_part(logical_spec(axes, leaf.shape) if placed is None else placed.spec, manual)
+
+    stored, experts = [], []
+    for parameter, axes in zip(jax.tree.leaves(parameters, is_leaf=_layered), parameter_axes, strict=True):
+        if _layered(parameter):
+            stack = spec(parameter.stack, (None, *axes))
+            stored += [stack, P()]
+            experts.append(stack.update(partitions=stack.partitions[1:]))
+        else:
+            stored.append(spec(parameter, axes))
+            experts.append(stored[-1])
+    return stored, experts
+
+
+def _read_parameter(parameter, spec, dtype: Dtype | None, *, own_experts: int | None):
+    """A parameter leaf of an expert dispatch as its projections read it on a device of its map, its spec
+    there `spec` (a `Layered` kernel's its stack's and its layer's): gathered whole along each axis the spec
+    splits, a bank's in its readers' `dtype` (`sharding.narrowly`), whose transpose reduces and scatters the
+    master gradient before any rounding. An exchange's (`own_experts`, the experts each device holds) at
+    this device's experts, which the expert axis gathers none of: a copy held whole over that axis, its sum
+    over it still to take, read at them."""
+    if _layered(parameter):
+        spec = spec.stack.update(partitions=spec.stack.partitions[1:])
+    # A copy held whole over the expert axis read at this device's experts, as many as `own`.
+    own = own_experts if own_experts is not None and EXPERT_AXIS in spec.reduced else None
+    if own_experts is not None:
+        spec = kept_axes(spec, lambda axis: axis != EXPERT_AXIS)
+    if not spec_axes(spec) and own is None:
+        return parameter
+    if _layered(parameter):
+        parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
+    if own is not None:
+        parameter = jax.lax.dynamic_slice_in_dim(parameter, jax.lax.axis_index(EXPERT_AXIS) * own, own)
+    return gathered_whole(parameter, spec, dtype)
 
 
 def _sorted_locally[Parameters](
