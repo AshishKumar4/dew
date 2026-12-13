@@ -2046,10 +2046,9 @@ class Transport[Allocated, Opened](abc.ABC):
         count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots' publish
         barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
         `turn_barriers`') and its address words (`resources.Scope.addresses`); none else where its
-        accumulators live in registers, nor where its partials move as its threads' loads and stores
-        (`exchanged`: `RingFamily`'s bulk exchange scopes its barriers); a claiming launch's claims
-        (`claimed`, `persist`'s) where its family claims."""
-        del rewrites, exchanged, claimed  # no tile claimed but a claiming family's (`claims_tiles`)
+        accumulators live in registers, nor its partials moved by its threads (`exchanged`: `RingFamily`'s
+        bulk exchange scopes its barriers), nor claims (`claimed`) but a claiming family's."""
+        del rewrites, exchanged, claimed
         self.pingponged(pingpong)
         return ((self.turn_barriers(consumers, named=True),) if pingpong else ()), 0
 
