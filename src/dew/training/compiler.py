@@ -1282,11 +1282,13 @@ class StepCompiler[L, E](Ladder[L, E]):
         return dataclasses.replace(stepping, loss_shape=loss_shape)
 
     def _search_start(self, state: TrainState, batch: Batch, candidates: Sequence[int], mesh: Mesh,
-                      settings: StepSettings) -> tuple[Path | None, dict[str, JSON], JSON]:
+                      settings: StepSettings
+                      ) -> tuple[Path | None, dict[str, JSON], JSON, Path | str | None, tuple]:
         """Where the step's search starts: the plan compiled ahead, else this process's own search of the
         step, else the rung record its key keeps (`recorded_rung`, read only where neither is held), each a
-        measured split reused only under the policy that measured it; with where that record is kept and its
-        key, which the search's rung is kept under (`keep_rung`)."""
+        measured split reused only under the policy that measured it (`search_policy`); with where that record
+        is kept and its key, which the search's rung is kept under (`keep_rung`), the start's source and the
+        policy."""
         policy = search_policy()
         ahead = None if self.ahead is None else self.ahead.plan
         searched = self._plan_of(batch) if ahead is None else None
@@ -1303,7 +1305,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
             source = "this process's search of the step"
         _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
-        return record_path, key, recorded
+        return record_path, key, recorded, source, policy
 
     def _planned(self, stepping: Stepping, state: TrainState, batch: Batch,
                  mesh: Mesh, schedule: Schedule, resumed: JSON, trials: Trials | None,
@@ -1325,7 +1327,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                 stepping.settings, ns_group=ns_group, gathered=gathered, loop_gathered=loop_gathered))
             return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
 
-        record_path, key, recorded = self._search_start(state, batch, candidates, mesh, settings)
+        record_path, key, recorded, source, policy = self._search_start(state, batch, candidates, mesh,
+                                                                         settings)
         before = self.current()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
