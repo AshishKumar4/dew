@@ -400,7 +400,7 @@ class MxFp8:
             return cls._arithmetic(x, transpose=transpose, live=live)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
-        kind = derivative_kinds.Quantized("mxfp8", formats_of.MXFP8.depth, transpose)
+        kind = derivative_kinds.Quantized("mxfp8", formats_of.MXFP8.depth, transpose, masked=live is not None)
         return marked(kind, quantize)(jnp.asarray(x), live)
 
     @classmethod
@@ -605,7 +605,8 @@ class NvFp4Block:
             return cls(values.astype(jnp.float4_e2m1fn), scales, scale)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
-        kind = derivative_kinds.Quantized("nvfp4", formats_of.NVFP4.depth, transpose)
+        kind = derivative_kinds.Quantized("nvfp4", formats_of.NVFP4.depth, transpose,
+                                          scaled=tensor_scale is not None, masked=live is not None)
         return marked(kind, quantize)(jnp.asarray(x), tensor_scale, live)
 
     @classmethod

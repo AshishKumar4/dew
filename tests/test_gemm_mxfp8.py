@@ -150,23 +150,27 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
     """`formats.MxFp8.quantized` and `NvFp4Block.quantized` trace as one stated span
     (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
-    `[rows, columns]` product's quantizing epilogue where its blocks lie along the columns, and refuses
-    transposed or of another shape."""
+    `[rows, columns]` product's quantizing epilogue where its blocks lie along the columns (NVFP4's at a
+    supplied tensor scale), its stored forms ones a dense tcgen05 launch stores; and refuses a transposed, a
+    live-masked or a self-scaled NVFP4 quantize, or one of another shape."""
     from dew.nn import derivative_kinds
     from dew.nn.kernels.templates.gemm import quantized
 
     x = jnp.asarray(np.random.default_rng(353).standard_normal((64, 128)), jnp.bfloat16)
+    given = jnp.float32(0.5)
 
-    def stated(fn):
-        return [eqn for eqn in jax.make_jaxpr(fn)(x).jaxpr.eqns
-                if eqn.primitive is derivative_kinds.marked_call_p]
+    def stage(fn, shape=(64, 128)):
+        (equation,) = [eqn for eqn in jax.make_jaxpr(fn)(x).jaxpr.eqns
+                       if eqn.primitive is derivative_kinds.marked_call_p]
+        return quantized.quantize_stage(equation, shape)
 
-    nvfp4_codes = quantized.Form(2, packed=True)
-    for fn, recipe, block, codes in ((formats.MxFp8.quantized, "mxfp8", 32, None),
-                                     (formats.NvFp4Block.quantized, "nvfp4", 16, nvfp4_codes)):
-        (equation,) = stated(fn)
-        assert quantized.quantize_stage(equation, (64, 128)) == quantized.QuantizeStage(
-            recipe, block, (codes, quantized.Form(block)))
-        assert quantized.quantize_stage(equation, (128, 64)) is None
-        (transposed,) = stated(functools.partial(fn, transpose=True))
-        assert quantized.quantize_stage(transposed, (64, 128)) is None
+    tile = tiling.Tiles(128, 128, 128, 2, 1, family="tcgen05")
+    supplied = functools.partial(formats.NvFp4Block.quantized, tensor_scale=given)
+    for fn, recipe, block in ((formats.MxFp8.quantized, "mxfp8", 32), (supplied, "nvfp4", 16)):
+        taken = stage(fn)
+        assert taken is not None and (taken.recipe, taken.block) == (recipe, block), taken
+        assert quantized.forms_refusal((None, *taken.forms), tile, dense=True) is None, taken
+        assert stage(fn, (128, 64)) is None
+        assert stage(functools.partial(fn, transpose=True)) is None
+        assert stage(functools.partial(fn, live=jnp.int32(32))) is None
+    assert stage(formats.NvFp4Block.quantized) is None
