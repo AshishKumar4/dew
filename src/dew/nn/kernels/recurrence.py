@@ -31,9 +31,9 @@ from dew.nn.activations import logistic, silu
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.norms import OutputNorm, output_normed
-from dew.nn.precision import accurate_exp, at_least_fp32, l2norm, softplus, stochastic_bf16
+from dew.nn.precision import accurate_exp, at_least_fp32, fp32_sum, l2norm, softplus, stochastic_bf16
 
-from ..sharding import explicit_spec, grouped_heads, manual_map
+from ..sharding import grouped_heads, manual_map, placed_like
 from . import short_conv
 
 if TYPE_CHECKING:
@@ -610,13 +610,8 @@ def _skip_forward(skip, value):
 def _skip_backward(saved, operands, grad, live):
     del operands
     skip, value = saved
-    # Rows an Explicit axis splits contract into `D`'s own placement, which JAX cannot infer from a
-    # contraction over a split dimension (a data-parallel layout's hybrid, test_parallelism_matrix).
-    placed = explicit_spec(value)
-    stated = (None if placed is None
-              else jax.sharding.NamedSharding(placed.mesh, jax.typeof(skip).sharding.spec))
-    leading = 'abcdefg'[:value.ndim - 2]
-    summed = jnp.einsum(f'{leading}hv,{leading}hv->h', grad, value, out_sharding=stated)
+    # Placed as `D` is where an Explicit axis splits the rows it sums (a data-parallel layout's hybrid).
+    summed = placed_like(fp32_sum(grad * value, (*range(value.ndim - 2), value.ndim - 1)), skip)
     # `D`'s gradient formed in its dtype before the value's cotangent leaves (row 6027).
     d_value, d_skip = with_gradients_formed((grad * skip[:, None]).astype(value.dtype),
                                             summed.astype(skip.dtype))
@@ -626,12 +621,12 @@ def _skip_backward(saved, operands, grad, live):
 _skip = bind(Statement("test_the_decode_step_holds_every_order", meaning=_skip_product),
              Realization(_skip_product, forward=_skip_forward, pulled=_skip_backward))
 """`D v` (`_skip_product`) bound by its meaning (`derivatives.bind`), its first-order reverse its own
-(`_skip_backward`), forward mode and every higher order the product's: its gradient in `D` summing every
-token's and value's product as a product (at JAX's configured precision) rather than one reduction over
-them all: XLA:CPU's reduction, without YNNPACK's fusions, summed a chunked call's `B S Dv` products in turn,
-2.1 times the token-by-token recurrence's distance from float64 (Mamba2's rated decay,
-test_recurrence_stability after the gate compiled both arms without them). A custom VJP alone refused
-`jax.jvp` through a decode step's reference."""
+(`_skip_backward`), forward mode and every higher order the product's: its gradient in `D` a bias's, every
+token's and value's product summed by the backend's reduction (`precision.fp32_sum`), a CPU's in float64
+where Dew's tests widen its arithmetic, rather than XLA:CPU's reduction or a contraction of them in fp32,
+whose roundings grow with the tokens summed (Mamba2's rated decay, test_recurrence_stability; a MIMO call
+through the TPU route, test_ssd_kernel's turned calls). A custom VJP alone refused `jax.jvp` through a
+decode step's reference."""
 
 
 def normed(hooks: Hooks, out, given: dict, work, *, dtype=None, axes=None):
