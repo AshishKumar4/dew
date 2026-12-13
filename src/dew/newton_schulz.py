@@ -363,9 +363,9 @@ def _joined(mine: Sequence[jax.Array], spec: jax.sharding.PartitionSpec, axes: t
     joined = mine[0] if len(mine) == 1 else jnp.concatenate(mine, axis=1)
     padded = _padded(joined, within)
     shared = padded.reshape(joined.shape[0], within, -1, *joined.shape[2:])
-    own = solved if not axes else jax.shard_map(solved, in_specs=spec, out_specs=spec,
-                                                axis_names=set(axes), check_vma=False)
-    done = own(shared).reshape(padded.shape)
+    iterate = solved if not axes else jax.shard_map(solved, in_specs=spec, out_specs=spec,
+                                                    axis_names=set(axes), check_vma=False)
+    done = iterate(shared).reshape(padded.shape)
     return done if padded is joined else done[:, :joined.shape[1]]
 
 
