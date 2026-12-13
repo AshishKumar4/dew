@@ -201,13 +201,16 @@ class Candidate:
 
 
 class Relowered:
-    """Remember the replacement candidate when a spilled kernel forces relowering."""
+    """Remember a spill's relowered candidate, the one it replaces let go (its kernels' modules: GBs)."""
 
     def __init__(self, lower: Callable[[], Candidate]):
         self.lower, self.last = lower, None
 
     def __call__(self) -> jax.stages.Lowered:
-        self.last = self.lower()
+        from dew.training._candidates import forget_unplanned
+
+        replaced, self.last = self.last, self.lower()
+        forget_unplanned([] if replaced is None else [replaced.lowered], self.last.lowered)
         return self.last.lowered
 
     def candidate(self, compiled: Candidate) -> Candidate:
@@ -762,9 +765,8 @@ class Planned:
         feedback-directed `fdo_profile`, which JAX shares across a pool's processes under AutoPGLE), and held
         to the fit check the plan passed: a schedule the profile guides may keep more alive at once, and one
         that no longer fits is refused. It compiles through the kernel templates' reports (`report.compiled`),
-        the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`). An empty profile, of a
-        backend XLA profiles none of, leaves the executable as it is. The plan given up holds the executable
-        it replaces, which goes with it and its program (`released`)."""
+        the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`). An empty profile (a
+        backend XLA profiles none of) leaves the executable as it is."""
         if not profile:
             return dataclasses.replace(self, profiled=(runs, 0))
         relowered = Relowered(relower)
@@ -1284,7 +1286,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             jax.stages.Compiled | None]:
         """Compile or load a candidate. Admission includes its sampled step and any separate commit.
         Return the actual lowering and executable after spill handling, along with the measured program."""
-        from dew.training._candidates import forget_unplanned, keeping_last
+        from dew.training._candidates import forget_unplanned
 
         options = self.compiled_options(candidate)
         taken, ahead = self.ahead is not None, self.ahead
@@ -1306,13 +1308,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             early = None if candidate.sampled is None or missed else candidate.sampled()
             firsts = compiling.attempts([(candidate.lowered, options)]
                                      + ([] if early is None else [(early, options)]))
-            relower, first = Relowered(lambda: self.relowering(split)), candidate
-            # Each step a spill relowered but the last let go (`keeping_last`), the first too where relowered.
-            executable = keeping_last(lambda: compiled_if_it_fits(first.lowered, options, self.refusals,
-                                                                  relower=relower, first=firsts[0]),
-                                      lambda _: relower.candidate(first).program)
-            relowered, candidate = relower, relower.candidate(first)
-            forget_unplanned([] if candidate is first else [first.lowered], None)
+            relowered, first = Relowered(lambda: self.relowering(split)), candidate
+            executable = compiled_if_it_fits(candidate.lowered, options, self.refusals, relower=relowered,
+                                             first=firsts[0])
+            candidate = relowered.candidate(first)  # A spill's first lowering let go, its later Relowered's.
+            forget_unplanned([] if candidate is first else [first.lowered], candidate.lowered)
         fit, headroom, admitted = self.fitting(executable, candidate, options)
         judged = executable
         # Its lowering's own key, derived again only where a spill relowered it.
