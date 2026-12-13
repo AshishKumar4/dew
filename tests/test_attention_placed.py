@@ -9,11 +9,12 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
-from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _pinned, _sd
+from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _gated_output, _pinned, _sd
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
+from dew.nn.kernels.templates.hooks import Hook
 
 pytestmark = pytest.mark.kernel
 
@@ -292,6 +293,104 @@ def test_the_forward_on_tcgen05s_rows_streams_values_its_keys_columns_as_handed_
 
 
 @INTERPRETS
+def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interpreted():
+    """A training forward under a softcap keeping its output rows (`Kept.OUTPUT`), the gated models' training
+    walk whose gate the route applies past it, and its anchored training walk (`Kept.SPLIT`, its peaks found
+    on its relaunch family's walk), an inference forward storing an fp32 output, one under an
+    output gate taking each block of columns as it leaves tensor memory, and one starting from its sinks'
+    valueless state, over keys and where a consumer's rows see none (its sums no product's, zeros), each
+    on `tcgen05.rows`, hold Check 1 against the reference under the interpreter."""
+    shape, kv = (1, 256, 2, 64), (1, 256, 1, 64)
+    spans = template.spans(shape[1], shape[1], shape[0], causal=True)
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    sunk = template.Hooks(initial=template.sinks(jnp.linspace(-1.0, 1.0, shape[2]), shape[0], shape[1],
+                                                 shape[3]))
+    unwalked = template.KeySpans(
+        start=jnp.zeros((1, 256), jnp.int32), query_ids=None, key_ids=None, keys=256,
+        end=jnp.concatenate([jnp.zeros((1, 128), jnp.int32), jnp.full((1, 128), 128, jnp.int32)], axis=1))
+
+    def draw(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 4)
+        return tuple(jax.random.normal(stream, size, jnp.float32).astype(jnp.bfloat16)
+                     for stream, size in zip(streams, (shape, kv, kv, shape), strict=True))
+
+    def ours(q, k, v, gate):
+        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: ROWS_TILES}):
+            trained = attention_mosaic.forward(q, k, v, spans, capped, residuals=template.Kept.OUTPUT,
+                                               interpret=True)[0]
+            wide = attention_mosaic.forward(q, k, v, spans, None, interpret=True, out_dtype="float32")
+            anchored = attention_mosaic.forward(q, k, v, spans, capped, residuals=template.Kept.SPLIT,
+                                                interpret=True)[0]
+            walked = {"trained": trained, "wide": wide, "anchored": anchored,
+                      "gated": attention_mosaic.forward(q, k, v, spans, _gated_output(gate), interpret=True),
+                      "sunk": attention_mosaic.forward(q, k, v, spans, sunk, interpret=True)}
+        # Its first consumer's rows see no key: its walk of no step stores its sink's zeros.
+        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: ROWS_PAIR_TILES}):
+            unwalked_out = attention_mosaic.forward(q, k, v, unwalked, sunk, interpret=True)
+        return {**walked, "sunk-unwalked": unwalked_out}
+
+    def reference(q, k, v, gate):
+        # The fp32 output's truth the reference's own at the inputs' width (float64 for the truth's).
+        return {"trained": template.reference(q, k, v, spans, capped),
+                "anchored": template.reference(q, k, v, spans, capped),
+                "wide": template.reference(q, k, v, spans),
+                "gated": template.reference(q, k, v, spans, _gated_output(gate)),
+                "sunk": template.reference(q, k, v, spans, sunk),
+                "sunk-unwalked": template.reference(q, k, v, unwalked, sunk)}
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows hooked and sunk forwards",
+                    seeds=SEEDS)
+
+
+@INTERPRETS
+def test_a_ragged_training_walk_on_tcgen05s_rows_finds_a_maximum_in_its_last_keys_interpreted():
+    """A capped anchored training walk on `tcgen05.rows` over 192 keys, its walk on 64-key tiles and its peaks
+    on a 128-key relaunch tile (a completed config's own, kept), finds each row's maximum in its last 64 keys:
+    the call padded to both tiles' multiple, Check 1 against the reference."""
+    shape, kv = (1, 128, 2, 64), (1, 192, 1, 64)
+    spans = template.spans(shape[1], kv[1], shape[0])
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    pin = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows", relaunch_family="tcgen05.chunks",
+                                 relaunch_q=64, relaunch_k=128, relaunch_consumers=1)
+
+    def draw(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 3)
+        q, k, v = (jax.random.normal(stream, size, jnp.float32)
+                   for stream, size in zip(streams, (shape, kv, kv), strict=True))
+        # Each row's largest logits in the keys past the relaunch's first tile.
+        k = k.at[:, 160:].multiply(4.0)
+        return tuple(array.astype(jnp.bfloat16) for array in (q, k, v))
+
+    def ours(q, k, v):
+        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: pin}):
+            return attention_mosaic.forward(q, k, v, spans, capped, residuals=template.Kept.SPLIT,
+                                            interpret=True)[0]
+
+    assert_as_exact(jax.jit(ours), jax.jit(lambda q, k, v: template.reference(q, k, v, spans, capped)), draw,
+                    "tcgen05.rows ragged anchored walk", seeds=SEEDS)
+
+
+def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
+    """A B200's 16-bit forward at width 32, whose step its special-function units bound past its products,
+    splits each step's exponentials with the fp32 lanes (`attention_mosaic_launch.emulated_unit`,
+    `exponentials.split_launch`: FlashAttention 4's mix): a kernel takes 2^x of fewer columns of a logit tile
+    than either of its walks' key tiles on those units."""
+    spans = template.spans(1024, 1024, 1, causal=True)
+    q, k = _sd(1, 1024, 4, 32, dtype=jnp.bfloat16), _sd(1, 1024, 2, 32, dtype=jnp.bfloat16)
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        tiles = op.derived(op.bind(*args, residuals=template.Kept.NONE, interpret=False), target)
+        traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
+    assert tiles is not None
+    walked = {tiles.block_k, tiles.relaunch.block_k}
+    widths = {programs.shape_of(eqn.invars[0])[-1] for eqn in programs.equations(traced.jaxpr)
+              if eqn.primitive is jax.lax.exp2_p and len(programs.shape_of(eqn.invars[0])) == 2}
+    assert widths - walked, (widths, walked)
+
+
+@INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
     """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
     holds Check 1."""
@@ -365,6 +464,35 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     threads, arrivals = programs(backward, query, key, query, residuals, threads=3)
     assert explore(threads, arrivals) > 0
+
+
+@COMPILES_ON_CPU
+def test_a_gated_sunk_or_anchored_forward_on_tcgen05s_rows_compiles_spill_free_on_a_b200():
+    """`tcgen05.rows` forwards under an output gate, its sides read in the layout its sums leave tensor memory
+    in, from sinks' valueless state, and its anchored training walk, its peaks on its relaunch family's walk,
+    compile spill-free on a B200."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    spans = template.spans(256, 256, 1, causal=True)
+    query, key = (jax.ShapeDtypeStruct((1, 256, heads, 64), jnp.bfloat16) for heads in (2, 1))
+    sunk = template.Hooks(initial=template.sinks(jnp.linspace(-1.0, 1.0, 2), 1, 256, 64))
+
+    def gated(q, k, v, gate):
+        return attention_mosaic.forward(q, k, v, spans, _gated_output(gate))
+
+    def sunken(q, k, v):
+        return attention_mosaic.forward(q, k, v, spans, sunk)
+
+    def anchored(q, k, v):
+        return attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.SPLIT)
+
+    cases = [KernelCase("gated", lambda: (gated, (query, key, key, query))),
+             KernelCase("sunk", lambda: (sunken, (query, key, key))),
+             KernelCase("anchored", lambda: (anchored, (query, key, key)))]
+    with generation.assumed("sm100"), _pinned(forward=ROWS_TILES):
+        found = compile_mosaic_kernels(cases, "sm100")
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
 @COMPILES_ON_CPU

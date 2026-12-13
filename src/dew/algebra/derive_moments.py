@@ -579,5 +579,4 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
         registered(unreduced(Vec[i64](*map(i64, to)), i64(axis)), jax.lax.broadcast_in_dim_p,
                    {"shape": to, "broadcast_dimensions": tuple(p for p in range(len(to)) if p != axis),
                     "sharding": None})
-    if facts:
-        graph.register(*facts)
+    _bind.register(graph, *facts)

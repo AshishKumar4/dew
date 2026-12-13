@@ -1790,8 +1790,9 @@ def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_roundi
     and a bfloat16 rounding over fp32's (a softmax's weights, read in 16 bits), exactly 0 at -127 and below
     and infinity at 128, as the hardware's flushing exponential does; the counter prices the emulated columns
     as no special-function work; and the split derived for a B200's softmax row, whose exponentials bound it,
-    moves whole column groups, none where the lanes are already the busier unit or a TPU states no rate
-    (row 16566: FlashAttention 4's MUFU and FMA mix)."""
+    moves whole column groups, none where the lanes are already the busier unit, a B300's twice-as-fast
+    exponentials stay below its products, or a TPU states no rate (row 16566: FlashAttention 4's MUFU and FMA
+    mix)."""
     from reference_error import assert_within_roundings
 
     from dew.nn.kernels.templates import cost, exponentials, operation_work
@@ -1816,6 +1817,11 @@ def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_roundi
     derived = exponentials.emulated_columns(b200, 128, other=softmax, unit=16)
     assert 0 < derived < 128 and derived % 16 == 0
     assert exponentials.emulated_columns(b200, 128, other=cost.Work(operations=64), unit=16) == 0
+    # A step whose products take 448 flops a logit: a B200's exponentials still bound it, a B300's, twice as
+    # fast, do not.
+    products = cost.Work(flops=448, operations=2)
+    assert 0 < exponentials.emulated_columns(b200, 128, other=products, unit=16) < 128
+    assert exponentials.emulated_columns(generation.gpu_target("sm103"), 128, other=products, unit=16) == 0
     assert exponentials.emulated_columns(generation.gpu_target("v5e"), 128, other=softmax, unit=16) == 0
 
 
@@ -1852,7 +1858,7 @@ def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
 
     shapes = (jax.ShapeDtypeStruct((8, 128), jnp.float32), jax.ShapeDtypeStruct((8, 1), jnp.float32))
     closed = jax.make_jaxpr(body)(*shapes)
-    split = exponentials.split_exponentials(closed.jaxpr, 32)
+    split = exponentials.split_exponentials(closed.jaxpr, lambda columns: 32 if columns >= 32 else 0)
     exponentials_bound = [programs.shape_of(eqn.invars[0]) for eqn in programs.equations(split)
                           if eqn.primitive is jax.lax.exp2_p]
     assert sorted(exponentials_bound) == [(8, 1), (8, 96)], exponentials_bound
@@ -1873,28 +1879,47 @@ def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
         np.testing.assert_array_equal(np.asarray(each), np.asarray(wanted))
 
 
-def test_a_launchs_kernel_binds_its_body_with_its_tiles_exponentials_split():
-    """`exponentials.split_launch` binds a built kernel with its body's exponential split, the body traced
-    once, as `mosaic.kernel` builds every launch (row 16566: a derived softmax's exponential, bound inside
-    the form a template calls)."""
+def test_a_launch_splits_its_steps_exponentials_at_the_columns_its_step_derives():
+    """`exponentials.split_launch` binds a built kernel with its walk's exponentials split at whole column
+    groups, as many as its own step's count derives (`derived_split`): a B200 step its exponentials bound
+    moves some of a tile's columns onto the lanes, not all, its body traced once, as `mosaic.kernel` builds
+    every launch; a walk of its peaks alone, whose step takes no exponential, leaves the exponential it takes
+    after its walk whole (row 16566: FlashAttention 4's split, derived from the launch's own body)."""
     from jax.extend import core as jcore
 
-    from dew.nn.kernels.templates import exponentials
+    from dew.nn.kernels.templates import exponentials, mosaic
 
     traced = []
 
-    def body(x_ref, o_ref):
-        traced.append(None)
-        o_ref[...] = jnp.exp2(x_ref[...])
+    def walking(exponentiated: bool):
+        def body(x_ref, steps_ref, o_ref):
+            traced.append(None)
+            x = x_ref[...]
+
+            def step(index, carried):
+                shifted = x - mosaic.step_index(index).astype(jnp.float32)
+                return carried + jnp.exp2(shifted) if exponentiated else jnp.maximum(carried, shifted)
+
+            # A walk its data decides the trips of, each step marked: what a count reads as one.
+            walked = jax.lax.fori_loop(0, steps_ref[0], step, jnp.zeros_like(x))
+            o_ref[...] = walked if exponentiated else jnp.exp2(walked)
+        return body
 
     tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
-    launch = exponentials.split_launch(plgpu.kernel(body, out_type=tile), 32)
-    closed = jax.make_jaxpr(launch)(tile)
-    kernels = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
-    bodies = [inner for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)]
-    bound = [programs.shape_of(eqn.invars[0]) for inner in bodies for eqn in programs.equations(inner)
-             if eqn.primitive is jax.lax.exp2_p]
-    assert (bound, len(traced)) == ([(64, 96)], 1)
+
+    def bound(exponentiated: bool) -> list:
+        launch = exponentials.split_launch(plgpu.kernel(walking(exponentiated), out_type=tile), 16)
+        with generation.assumed("sm100"):
+            closed = jax.make_jaxpr(launch)(tile, jax.ShapeDtypeStruct((1,), jnp.int32))
+        kernels = [eqn for eqn in programs.equations(closed.jaxpr)
+                   if eqn.primitive in programs.NATIVE_KERNELS]
+        bodies = [inner for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)]
+        return [programs.shape_of(eqn.invars[0]) for inner in bodies for eqn in programs.equations(inner)
+                if eqn.primitive is jax.lax.exp2_p]
+
+    ((rows, kept),) = bound(exponentiated=True)
+    assert (rows, len(traced)) == (64, 1) and 0 < kept < 128 and kept % 16 == 0, (rows, kept, traced)
+    assert bound(exponentiated=False) == [(64, 128)]
 
 
 def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
@@ -2157,3 +2182,21 @@ def test_a_bodys_residues_walk_a_callee_shared_at_every_level_once_a_level():
         nested = level(nested)
     closed = jax.make_jaxpr(nested)(jnp.int32(0))
     assert provenance.congruences(closed.jaxpr)[closed.jaxpr.outvars[0]] == (0, 2)
+
+
+def test_a_tcgen05_family_turned_to_a_count_is_one_family_a_count_and_refuses_row_tiled_scale_slots():
+    """`Tcgen05Rings.turned`: one accumulator turn or two, each count one family however often asked (a cache
+    keyed by a family hits), turned back to its own count the family itself, any other count none; a
+    block-scale slot of two tiles of rows (a 256-column pair product's matrix scales) takes more than all of
+    tensor memory, so no tile is derived whose scale slots its tensor-memory refs cannot slice."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    pair = mosaic_sm100.PAIR
+    one = pair.turned(1)
+    assert (one.turns, one is pair.turned(1), one.turned(2) is pair, pair.turned(2) is pair,
+            pair.turned(3)) == (1, True, True, True, None)
+    with generation.assumed("sm100"):
+        columns = generation.gpu_target().tmem_columns
+        scales = jnp.float8_e8m0fnu
+        assert one.stream_tensor_columns({"rows": ((1, 4, 32, 16), scales)}, 5) <= columns
+        assert one.stream_tensor_columns({"matrix": ((2, 4, 32, 16), scales)}, 5) > columns

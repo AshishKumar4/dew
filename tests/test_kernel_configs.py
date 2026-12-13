@@ -705,17 +705,6 @@ print(json.dumps(results))
 """
 
 
-@pytest.fixture(scope="module")
-def build_verdicts(request):
-    """Share the compiler and its raw artifacts across just the requested verdicts."""
-    modes = []
-    for item in request.session.items:
-        if "build_verdicts" in getattr(item, "fixturenames", ()):
-            case = getattr(item, "callspec", None)
-            modes.append("together" if case is None else case.params["mode"])
-    return fresh(BUILD_VERDICTS, *modes)
-
-
 def _refused_launches(run):
     return [certified for certified in run["certifications"]
             if any(verdict for *_, verdict in certified["kernels"].values())]
@@ -724,16 +713,22 @@ def _refused_launches(run):
 
 @COMPILES_ON_CPU
 @lowers("sm90")
-def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced(build_verdicts):
-    """Compare both builds with and without trace reuse, then force a different verdict on the second."""
-    out = build_verdicts["together"]
-    traced, alike, planted = out
+def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced():
+    """Both builds with and without trace reuse, then a different verdict forced on the second; and a gate's
+    second-build calls each take their first-build pair's program untraced while every verdict before held,
+    where once a call's verdicts differ from its pair's (a refusal its pair held, or a spill the second
+    build's program lacks), that call and every one after it traces: every mode in one compiler session."""
+    verdicts = fresh(BUILD_VERDICTS, "together", "plain", "planted", "first spills")
+    traced, alike, planted = verdicts["together"]
+    out = verdicts["together"]
     assert (traced["traced"], alike["traced"], planted["traced"]) == (2, 1, 2), out
     assert traced["same"] and traced["lowered"] == traced["first"], traced
     assert {key: value for key, value in alike.items() if key != "traced"} == {
         key: value for key, value in traced.items() if key != "traced"}, (alike, traced)
     refused = _refused_launches(planted)
     assert refused and not planted["same"] and planted["lowered"] != planted["first"], planted
+    for mode in ("plain", "planted", "first spills"):
+        _second_build_holds(mode, *verdicts[mode])
 
 
 def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down(tmp_path, monkeypatch):
@@ -929,14 +924,7 @@ def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
     assert reread["route"]["collectives"] == [["all-reduce", ["data"]]], reread
 
 
-@COMPILES_ON_CPU
-@lowers("sm90")
-@pytest.mark.parametrize("mode", ["plain", "planted", "first spills"])
-def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_held(mode, build_verdicts):
-    """A gate's second-build calls each take their first-build pair's program untraced while every verdict
-    before held; once a call's verdicts differ from its pair's (a refusal its pair held, or a spill the second
-    build's program lacks), that call and every one after it traces."""
-    first0, first1, second0, second1 = build_verdicts[mode]
+def _second_build_holds(mode: str, first0, first1, second0, second1) -> None:
     assert (first0["traced"], first1["traced"]) == (1, 1), (first0, first1)
     if mode == "plain":
         assert (second0["traced"], second1["traced"]) == (0, 0) and second0["same"] and second1["same"]

@@ -175,7 +175,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
 
     # A launch's operands stay in HBM (`VmemRings.kernel`), which a core reads only through a copy; a VMEM ref
     # (a stage's slot, a staged side tile) is read where it lies (`_read`).
-    def rows_of(self, ref) -> jax.Array:
+    def rows_of(self, ref, layout=None) -> jax.Array:
+        del layout  # a core holds no register layout
         return _read(ref)
 
     def columns_of(self, ref) -> jax.Array:
