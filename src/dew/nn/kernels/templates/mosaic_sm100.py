@@ -324,24 +324,21 @@ class PairedRing(CommittedRing):
 
     topology: Topology = PAIRED
 
-    def load(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
-        del ahead  # A pair's rows are a tile's own, read by no table (`rings.reads_ahead`).
-        # A step chosen among sources (`rings.Chosen`: matrices side by side) copies the chosen one's block,
-        # which both CTAs choose alike (their column tile's), one copy a CTA as any step's.
-        chosen = view if isinstance(view, rings.Chosen) else rings.Chosen(0, (view,))
-        slot = rings.opaque(turn.slot)
-        pl.when(turn.counter >= self.stages)(lambda: plgpu.barrier_wait(
-            self.consumed.at[slot], phase=turn.rotation - 1))
-        for index, tile in enumerate(chosen.tiles):
-            ref, copied = self._copied(tile, view)
-            pl.when(chosen.which == index)(functools.partial(
-                plgpu.copy_gmem_to_smem, ref, self.smem.at[slot], self.full.at[slot], **copied))
+    def copy(self, slot, view) -> None:
+        """A step's block copied into `slot` over the pair (`_copied`), freed as any ring's slot is
+        (`rings.Ring.load`); a step chosen among sources (`rings.Chosen`: matrices side by side) the chosen
+        one's, which both CTAs choose alike (their column tile's), as any ring dispatches it."""
+        if isinstance(view, rings.Chosen):
+            super().copy(slot, view)
+            return
+        ref, copied = self._copied(view)
+        plgpu.copy_gmem_to_smem(ref, self.smem.at[slot], self.full.at[slot], **copied)
 
-    def _copied(self, tile, view) -> tuple:
+    def _copied(self, tile) -> tuple:
         """A step's tile's source and its copy's partition over the pair: the pair's block, each CTA its half
         (`Topology.copied`)."""
         if not isinstance(tile, rings.Split):
-            raise ValueError(f"a pair's step is the pair's block (`rings.Paired` indices), not {view}")
+            raise ValueError(f"a pair's step is the pair's block (`rings.Paired` indices), not {tile}")
         return tile.ref, self.topology.copied(tile.along)
 
     def release(self, turn: rings.Turn) -> None:
@@ -424,10 +421,10 @@ class PairedScaleRing(PairedRing, ScaleRing):
     filled on both CTAs by the leader's collective copies (`Tcgen05Issuer.scaled_products`; JAX's
     `tcgen05.async_copy_scales_smem_to_tmem` and its collective block-scaled MMA tests)."""
 
-    def _copied(self, tile, view) -> tuple:
+    def _copied(self, tile) -> tuple:
         # The matrix's scales, a block of no pair's indices: each CTA loads it whole (`Topology.replicated`).
         if isinstance(tile, rings.Split):
-            return super()._copied(tile, view)
+            return super()._copied(tile)
         return tile, self.topology.replicated()
 
 
