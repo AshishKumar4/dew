@@ -500,9 +500,11 @@ def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | No
 
 
 def _rows_share(given: Batch) -> float:
-    """The share of a microbatch's rows a device holds, its batch's leading leaf as placed (`given`)."""
-    leaf = next(iter(jax.tree.leaves(given)), None)
-    if leaf is None or not leaf.shape or getattr(leaf, "sharding", None) is None:
+    """The share of a microbatch's rows a device holds, as its batch's first placed leaf of rows (`given`) is
+    split: a scalar beside them, an examples clock's window flag, holds none."""
+    leaf = next((leaf for leaf in jax.tree.leaves(given)
+                 if getattr(leaf, "shape", ()) and getattr(leaf, "sharding", None) is not None), None)
+    if leaf is None:
         return 1.0
     return leaf.sharding.shard_shape(leaf.shape)[0] / leaf.shape[0]
 

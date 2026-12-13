@@ -53,7 +53,6 @@ from dew.nn.protocols import (
     HEAD_SCOPE,
     WHOLE_LOGITS,
     Looped,
-    RecomputeStatement,
 )
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -546,21 +545,13 @@ class Ladder[LossT, EffectsT]:
         self.gathered, self.loop_gathered = rung.gathered, rung.loop_gathered
 
 
-def _stated(rung: Rung) -> RecomputeStatement | None:
-    """What `rung`'s model recomputes (`keeping.stated`)."""
-    return keeping.stated(rung.modules)
-
-
 def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
     """The seconds an update of `candidate`'s step at `split` microbatches takes a device at most
-    (`roofline`, at the device's share of its rows, `Candidate.share`, its weights read whole): its
-    microbatch's program each, its commit's once where it commits apart (`Candidate.commit`); None where
-    `target` prices neither. A commit in each microbatch's program, a conditional's branch, is priced in
-    each, which weighs only against more microbatches."""
-    weights = sum(math.prod(leaf.shape) * leaf.dtype.itemsize
-                  for leaf in jax.tree.leaves(candidate.prepared.variables.get("params", {})))
-    program = None if candidate.program is None else roofline(candidate.program, target, candidate.share,
-                                                              weights)
+    (`roofline`, at the device's share of its rows, `Candidate.share`): its microbatch's program each, its
+    commit's once where it commits apart (`Candidate.commit`); None where `target` prices neither. A commit
+    in each microbatch's program, a conditional's branch, is priced in each, which weighs only against more
+    microbatches."""
+    program = None if candidate.program is None else roofline(candidate.program, target, candidate.share)
     commit = None if candidate.commit is None else roofline(candidate.commit(), target, candidate.share)
     if program is None or (candidate.commit is not None and commit is None):
         return None
@@ -587,7 +578,7 @@ def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[
     none (`COPIES_SCOPE`; the copies themselves are arguments, `priced`'s bank). None where `rung` changes
     what no buffer's name tells: a remat no statement names, another tile or fusion of a tiled head, XLA's
     other options or another stacks' group."""
-    said = None if rung.modules == start.modules else _stated(rung)
+    said = None if rung.modules == start.modules else keeping.stated(rung.modules)
     tiles = start.tile is None and rung.tile is not None
     if ((said is None and rung.modules != start.modules) or rung.xla_defaults != start.xla_defaults
             or rung.ns_group != start.ns_group or (rung.narrow and not start.narrow)
@@ -630,7 +621,7 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
     if kept is None:
         return None
     keeps, recomputed = kept
-    said = _stated(rung)
+    said = keeping.stated(rung.modules)
     # Each value once, however many recomputed buffers its maker reads: made where its forward last reads the
     # first of them, held as long as that buffer was.
     made: dict[tuple[int, str], tuple[Held, Fused, bool]] = {}
@@ -1567,7 +1558,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         rungs = [start, *self.recomputing(start, start.narrow, start.ns_group)]
         offers = []
         for at, rung in enumerate(rungs):
-            if (policy := _stated(rung)) is None:
+            if (policy := keeping.stated(rung.modules)) is None:
                 continue
             held = sum(size for name, (size, _) in named.items()
                        if not policy.drops(policy.scope, (name,)))
@@ -1584,7 +1575,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Try the cold trace forecast or the saved start, then use each miss's buffer assignment.
         A failed forecast leaves the original ladder intact."""
         start = self.rung_now()
-        if cold and not self.remat_set and not self.loop_gathered and _stated(start) is not None:
+        stated = keeping.stated(start.modules)
+        if cold and not self.remat_set and not self.loop_gathered and stated is not None:
             picked = self.prospective(start, candidates)
             if picked is not None:
                 rung, index = picked
@@ -1676,7 +1668,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if rung in self.asked:
                 continue
             split = ask(rung, "the step does not fit the devices; compiling it again recomputing more at %s")
-            if split is None and rung == read and missed is not None and (said := _stated(rung)) is not None:
+            said = keeping.stated(rung.modules)
+            if split is None and rung == read and missed is not None and said is not None:
                 self.moved(named[-1], None, missed[1].frees(said.drops), missed[0])
             if split is None:
                 split = parted(rung)
@@ -1765,7 +1758,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # Its lowering's work recorded as its probe's, which its compile reads on (`initial`).
             measured = _ProbeCosts(), Recorded()
             with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
-                self.lowered[key] = self.lowering(split)
+                lowered = self.lowering(split)
+                if lowered.commit is not None:  # Its commit lowered once, priced and compiled alike.
+                    commit = lowered.commit()
+                    lowered = dataclasses.replace(lowered, commit=lambda: commit)
+                self.lowered[key] = lowered
         seconds = update_seconds(self.lowered[key], split, priced.target)
         cost = None if seconds is None else seconds + split * priced.gathered
         if not all(self.gather(cost is not None and cost < priced.seconds)):
@@ -2404,7 +2401,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.jump["why"] = "asked already"
             return None
         _log.info("the start's schedule reads as fitting the place recomputing %s, its head's tile %s, %s "
-                  "narrow copies, at %d microbatches: %s", _stated(jump), jump.tile,
+                  "narrow copies, at %d microbatches: %s", keeping.stated(jump.modules), jump.tile,
                   "with" if jump.narrow else "without", candidates[index],
                   json.dumps(self.jump, sort_keys=True))
         return Jump(jump, index, frees, short)
@@ -2413,7 +2410,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                      ) -> tuple[list[Rung], Rung | None]:
         """Start with the lightest remat whose named drops cover the measured deficit on every rank.
         Use the original order if any rank lacks evidence. A miss still leaves lighter rungs available."""
-        stated = [_stated(rung) for rung in rungs]
+        stated = [keeping.stated(rung.modules) for rung in rungs]
         dropped = ([] if missed is None or None in stated
                    else [missed[1].frees(said.drops) for said in stated if said is not None])
         local = next((at for at, freed in enumerate(dropped) if missed is not None and freed >= missed[0]),
