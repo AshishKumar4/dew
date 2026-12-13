@@ -586,11 +586,12 @@ class MosaicForward(_Mainloop[Tiles]):
         if config.mode is not None:
             config = dataclasses.replace(config, mode=None)
         args = ba.arguments
+        family = bundle_of(config, args["query"].dtype, target=target)
+        # A training walk defers its PV as an inference walk does (`_deferred_trained`), its mode none.
+        config = self._deferring(ba, family, config, target)
         if args.get("residuals") is Kept.SPLIT:
             return config
-        family = bundle_of(config, args["query"].dtype, target=target)
         in_place = self.rewalks_in_place(family, config, args["query"], args["value"], target)
-        config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
     def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: targets.GpuTarget) -> Tiles:

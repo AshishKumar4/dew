@@ -1830,9 +1830,17 @@ def _deferred_trained(spec: algebra.Forward, family: mosaic.Family, state: algeb
                          interpret, first=first, initial=(state.acc,), products=placed, deferred=("values",),
                          drain=drain)
 
-    (total, own, others_total, _), (acc,) = (walked() if not program.ahead
-                                             else family.ahead_scoped(tile, walked))
-    return algebra.Partial(acc, state.m, total), (own, others_total, arg.key)
+    def deferred_walk():
+        (total, rest, others, _), (acc,) = (walked() if not program.ahead
+                                            else family.ahead_scoped(tile, walked))
+        return algebra.Partial(acc, state.m, total), (rest, others, arg.key)
+
+    def unwalked():
+        return algebra.Partial(state.acc, state.m, state.total), (own, others_total, arg.key)
+
+    lo, hi = reach
+    # An empty walk owns no previous value slot to drain: its anchored state as it is (`_consumer`'s).
+    return jax.lax.cond(lo < hi, deferred_walk, unwalked)
 
 
 def _peak_consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored: Callable, q_smem,

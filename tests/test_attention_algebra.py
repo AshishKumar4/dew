@@ -47,11 +47,9 @@ def test_a_fast_walks_maximum_lags_a_tile_by_up_to_its_threshold():
     rows, keys, width = 2, 8, 4
     spec = algebra.Forward("full", keys, ids=False, scale=0.5, natural=False)
     assert spec.base2 and spec.lag == algebra.LAG
-    # Logits whose folded values (`Forward.factor`, the walk's exponent units) pass the row's maximum by less
-    # than the lag in the first row and by more in the second.
-    factor = np.float32(spec.factor)
-    moved = (np.float32(algebra.LAG - 1) / factor, np.float32(algebra.LAG + 4) / factor)
-    logits = jnp.zeros((rows, keys), jnp.float32).at[0, 3].set(moved[0]).at[1, 5].set(moved[1])
+    # Folded logits (the walk's exponent units, as a mainloop hands them with no raw products) passing the
+    # row's maximum by less than the lag in the first row and by more in the second.
+    logits = jnp.zeros((rows, keys), jnp.float32).at[0, 3].set(algebra.LAG - 1).at[1, 5].set(algebra.LAG + 4)
     values = jax.random.normal(jax.random.key(0), (keys, width), jnp.float32)
     coords = algebra.Coords(jnp.arange(rows)[:, None], jnp.arange(keys)[None, :])
     operand = algebra.Operand(values.shape, values.dtype, lambda: values)
@@ -62,7 +60,7 @@ def test_a_fast_walks_maximum_lags_a_tile_by_up_to_its_threshold():
 
     state = algebra.plain_step(spec, algebra.Partial(acc, peak, total),
                                algebra.Keys(coords, logits, operand, dot))
-    np.testing.assert_array_equal(np.asarray(state.m), [0.0, moved[1] * factor])
+    np.testing.assert_array_equal(np.asarray(state.m), [0.0, algebra.LAG + 4])
 
 
 def test_a_resumed_state_carried_far_is_as_exact_as_the_references():

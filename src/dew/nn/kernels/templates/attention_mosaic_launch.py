@@ -471,10 +471,6 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                              query_in, key, value, *leaves)
 
 
-SOFTMAX_WORK = costs.Work(operations=3, conversions=0.5)
-"""A logit's work in a forward step beside its exponential: its scaled difference from the row's maximum, its
-part of that maximum and of the row's sum, and half a conversion of its weight to 16 bits (two a pack)."""
-
 EMULATED_UNIT = 16
 """The columns of a step's logits whose exponentials move onto the fp32 lanes together: a whole column group
 of every family's accumulator layout."""
@@ -482,13 +478,40 @@ of every family's accumulator layout."""
 
 def emulated_exponentials(spec: algebra.Forward, tiles: Tiles, dtype, parts: int) -> int:
     """The columns of each step's logits whose exponentials a launch emulates on the fp32 lanes
-    (`exponentials.emulated_columns`, FlashAttention 4's mix): a fast form's base-2 walk over 16-bit operands
-    alone, whose weights its products read in 16 bits; an accurate form, fp32 operands and their parts keep
-    the special-function units' exponential."""
+    (`exponentials.emulated_columns`, FlashAttention 4's mix), beside a logit's share of the step's other
+    work (`softmax_work`): a fast form's base-2 walk over 16-bit operands alone, whose weights its products
+    read in 16 bits; an accurate form, fp32 operands and their parts keep the special-function units'."""
     if not (spec.approximate and spec.base2 and parts == 1 and jnp.dtype(dtype).itemsize == 2):
         return 0
-    return exponentials.emulated_columns(generation.gpu_target(), tiles.block_k, other=SOFTMAX_WORK,
-                                         unit=EMULATED_UNIT)
+    target = generation.gpu_target()
+    other = softmax_work(spec, tiles.block_q, tiles.block_k, dtype, target)
+    return exponentials.emulated_columns(target, tiles.block_k, unit=EMULATED_UNIT, other=other)
+
+
+@functools.cache
+def softmax_work(spec: algebra.Forward, rows: int, columns: int, dtype, target) -> costs.Work:
+    """A logit's share of a forward step's work beside its exponentials and products: the step's derived
+    softmax (`algebra.plain_step`, its sums the mainloop's) traced over a `rows` by `columns` tile, each
+    equation priced as the counter prices a kernel's (`operation_work`), its exponentials and products
+    aside."""
+    from dew.nn.kernels.templates import operation_work
+    from dew.nn.programs import equations
+
+    def step(logits, values, peak, total, acc):
+        coords = algebra.Coords(jnp.arange(rows)[:, None], jnp.arange(columns)[None, :])
+        operand = algebra.Operand(values.shape, values.dtype, lambda: values)
+        keys = algebra.Keys(coords, logits, operand, jnp.matmul, lambda sums, *_: sums)
+        return algebra.plain_step(spec, algebra.Partial(acc, peak, total), keys)
+
+    traced = jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, kind) for shape, kind in (
+        ((rows, columns), jnp.float32), ((columns, 16), dtype), ((rows,), jnp.float32),
+        ((rows,), jnp.float32), ((rows, 16), jnp.float32))))
+    priced = sum((operation_work.operation_work(eqn.primitive, [each.aval for each in eqn.invars],
+                                                [each.aval for each in eqn.outvars], eqn.params, target,
+                                                forms=operation_work.APPROXIMATE_FORMS)
+                  for eqn in equations(traced.jaxpr)
+                  if eqn.primitive not in (lax.exp2_p, lax.exp_p, lax.dot_general_p)), costs.Work())
+    return costs.repeated(priced, 1.0 / (rows * columns))
 
 def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,
                          training: bool, certified: bool, decides: bool, flags: bool, splits: int,

@@ -102,9 +102,10 @@ class Forward:
         """How far the fast form's walked maximum lags a tile's in its exponential's units (`LAG` binades,
         FlashAttention 4's rescale threshold): most steps then rescale nothing, their factor exactly one,
         and the weights reach at most `2^LAG`; none for the accurate form, a dropping, scaled or rounded
-        walk, whose weights' bounds read them at most one."""
+        walk, whose weights' bounds read them at most one, nor a raw fold's, whose maximum is in raw
+        products' units, not binades."""
         if (self.natural or not self.approximate or self.dropped != 1.0 or self.headroom or self.scaled
-                or self.rounds is not None):
+                or self.rounds is not None or self.raw):
             return None
         return LAG if self.base2 else float(np.float32(LAG * np.log(2.0)))
 
@@ -477,9 +478,10 @@ def _slice_stats(load_stats: Callable[[int | jax.Array], tuple], c) -> tuple:
 
 def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, Forward]:
     """Select rows past the fold guard, ignoring padded queries even when an empty row
-    otherwise signals overflow below the fp32 range.
+    otherwise signals overflow below the fp32 range. A lagging maximum (`Forward.lag`) sits at most its lag
+    below its row's: the guard reads it that much sooner.
     """
-    walked = reached(maxima, unseen=spec.form == "spans") >= FOLD_REACH
+    walked = reached(maxima, unseen=spec.form == "spans") >= FOLD_REACH - (spec.lag or 0.0)
     if spec.queries is not None:
         rows = jax.lax.broadcasted_iota(jnp.int32, maxima.shape, maxima.ndim - 1) if rows is None else rows
         walked = walked & (rows < spec.queries)

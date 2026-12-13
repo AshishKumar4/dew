@@ -118,7 +118,8 @@ def test_a_deferring_training_forward_is_on_par_interpreted():
 
 @INTERPRETS
 def test_a_packed_forwards_tile_walking_no_key_is_zero_interpreted():
-    """Row 13687: trailing all-padding query tile under deferred schedule writes finite zeros."""
+    """Row 13687: trailing all-padding query tile under deferred schedule writes finite zeros, its inference
+    walk's and its anchored training walk's, whose empty walk drains nothing."""
     tokens, padded = 256, 64
     ids = jnp.concatenate([jnp.repeat(jnp.arange(1, 3, dtype=jnp.int32), 96),
                            jnp.zeros(padded, jnp.int32)])[None]
@@ -128,13 +129,18 @@ def test_a_packed_forwards_tile_walking_no_key_is_zero_interpreted():
 
     def packed(q, k, v):
         with _device(interpret=True), _pinned(tiles):
-            return attention_mosaic.forward(q, k, v, spans, interpret=True)
+            return {"inference": attention_mosaic.forward(q, k, v, spans, interpret=True),
+                    "training": attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT,
+                                                         interpret=True)[0]}
 
     def held(out, _inputs):
-        assert np.isfinite(out).all() and not np.asarray(out)[..., tokens - padded:, :, :].any()
+        for walked in out.values():
+            assert np.isfinite(walked).all() and not np.asarray(walked)[..., tokens - padded:, :, :].any()
 
-    assert_as_exact(jax.jit(packed), jax.jit(lambda q, k, v: template.reference(q, k, v, spans)),
-                    draw, "packed deferred PV", seeds=SEEDS, held=held)
+    def reference(q, k, v):
+        return dict.fromkeys(("inference", "training"), template.reference(q, k, v, spans))
+
+    assert_as_exact(jax.jit(packed), jax.jit(reference), draw, "packed deferred PV", seeds=SEEDS, held=held)
 
 
 @COMPILES_ON_CPU
@@ -154,6 +160,10 @@ def test_deferred_derivation_and_rewalk_invariants():
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
         cfg = op.derived(ba, target)
         assert isinstance(cfg, attention_mosaic.Tiles) and cfg.ahead is True, cfg
+        # Its anchored training walk derives the deferral too, unpinned (`MosaicForward._with_mode`).
+        trained = op.bind(*args, residuals=template.Kept.SPLIT, interpret=False)
+        trained_cfg = op.derived(trained, target)
+        assert isinstance(trained_cfg, attention_mosaic.Tiles) and trained_cfg.ahead is True, trained_cfg
         fam = attention_mosaic.bundle_of(cfg, q256.dtype, target=target)
         assert fwd.ring_stages(fam, cfg, tokens) == 2 and not fwd.pairs_turns(fam, cfg)
         assert fwd.pairs_turns(fam, dataclasses.replace(cfg, turns=True))
