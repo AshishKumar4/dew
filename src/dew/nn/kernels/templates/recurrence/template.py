@@ -1348,12 +1348,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         if dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
             return False
         family = bundle(target, dtype)
-        if family is None or target.tensor_rate("16bit") is None:
+        if family is None or not mainloop.multiplies(family, dtype) or target.tensor_rate("16bit") is None:
             return False
         # A decay a head's, a token's or a head's constant (rank 3 or 1), every form; a key dimension's
         # (rank 4) where its refusal passes.
         if arguments["g"].ndim == 4 and mainloop.per_key_refusal(
-                dtype, family, rounded=arguments.get("rounded", False)) is not None:
+                dtype, rounded=arguments.get("rounded", False)) is not None:
             return False
         # A readout apart from a group of tokens' writes (`mainloop.Call.apart`) the template forms where
         # every chunk it derives holds whole groups: its chunks are its role's rows times a power of two

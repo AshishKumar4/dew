@@ -15,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import after_walk, handoffs, mosaic, resources, rings, swizzling
+from dew.nn.kernels.templates import after_walk, corrections, handoffs, mosaic, resources, rings, swizzling
 from dew.nn.kernels.templates.mosaic_sm100 import (
     STORED,
     TMEM,
@@ -111,17 +111,10 @@ class Tcgen05Placed(Tcgen05Rings):
         del width
         return True
 
-    def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
-        # Its consumer warpgroups, then its last warpgroup's warps: the producer's loads and the issuer's
-        # products (`mosaic.Family.scheduled`'s `issuer`).
-        return handoffs.Schedule((handoffs.Role("consumer", consumers),
-                                  handoffs.Role("producer", warp=True, weight=0),
-                                  handoffs.Role("issuer", warp=True, weight=0)), floor=producer)
-
     def corrects(self, consumers: int, tmem_columns: int, tmem_limit: int) -> bool:
-        """Whether this launch places its sums' rescales on a dedicated `CORRECTION` warpgroup: derived from
-        `consumers == 1` and the rounded TMEM allocation already capping residency to 1 CTA/SM against
-        `tmem_limit`, so joining `CORRECTION` costs zero residency."""
+        """Whether this launch places its sums' rescales on a dedicated warpgroup (`corrections.CORRECTION`):
+        derived from `consumers == 1` and the rounded TMEM allocation already capping residency to 1 CTA/SM
+        against `tmem_limit`, so joining it costs zero residency."""
         if not (self.rescales_kept and consumers == 1 and 0 < tmem_columns <= tmem_limit):
             return False
         return tmem_limit // resources.tensor_memory_allocated(tmem_columns) <= 1
@@ -164,8 +157,7 @@ class Tcgen05Placed(Tcgen05Rings):
         cols = resources.tensor_memory_columns(held)
         limit = (tmem_limit if tmem_limit is not None else generation.gpu_target().tmem_columns) or 0
         if self.corrects(consumers, cols, limit):
-            scratch["factor_ready"] = self.signals(2).scratch()
-            scratch[FACTORS] = plgpu.SMEM((2, rows), jnp.float32)
+            scratch[FACTORS] = corrections.factors(rows).scratch()
         return scratch
 
     def product_columns(self, products: tuple | None) -> int:
@@ -180,8 +172,7 @@ class Tcgen05Placed(Tcgen05Rings):
         # memory.
         barriers = tuple(barrier for name in ("scored", "weighed", "summed")
                          if name in scratch for barrier in scratch[name])
-        extra = tuple(scratch[name] for name in ("factor_ready", FACTORS) if name in scratch)
-        return (*barriers, *extra)
+        return (*barriers, *scratch.get(FACTORS, ()))
 
     def product_addresses(self, products: tuple | None) -> int:
         return 0 if products is None else resources.TMEM_ADDRESS_BYTES
@@ -193,10 +184,9 @@ class Tcgen05Placed(Tcgen05Rings):
         return (self.signals(2).opened(found["scored"][role]), self.signals(2).opened(found["weighed"][role]),
                 self.signals(2).opened(found["summed"][role]))
 
-    def _correction_signals(self) -> tuple[Signal, rings.Ref]:
-        """The correction warpgroup's factor hand-off (`product_scratch`'s `factor_ready`, `FACTORS`)."""
-        found = self._scoped()
-        return self.signals(2).opened(found["factor_ready"]), found[FACTORS]
+    def _factors(self) -> handoffs.AsyncRef:
+        """The correction warpgroup's factor hand-off (`product_scratch`'s `FACTORS`)."""
+        return corrections.factors(self.rows).opened(*self._scoped()[FACTORS])
 
     def _turns(self, name: str, consumer: int | None = None) -> tuple[Accumulator, ...]:
         """A consumer's two turns of the `name` tiles (`product_scratch`'s `LOGITS`, or the `WEIGHTS` over
@@ -237,21 +227,17 @@ class Tcgen05Placed(Tcgen05Rings):
                 if slots.first or not adds:
                     weighed.published(weighed.turn(slots.n))
                     return acc
-                factor_ready, factors = self._correction_signals()
-                factor_slot = 1 - slots.turn
-                factor_turn = factor_ready.turn(slots.n - 1)
+                # The step before's factor turn, its buffer the other of the step's weights' turn.
                 factor = (self.full((self.rows,), 1.0) if scale is None or scale.factor is None
                           else scale.factor)
-                factors.at[factor_slot][...] = factor
-                plgpu.commit_smem()
-                factor_ready.published(factor_turn)
+                self._factors().put(rings.Turn(slots.n - 1, 1 - slots.turn, (slots.n - 1) // 2), factor)
                 return acc
             if scale is not None and adds and not slots.first:
                 # A pass over the sums in tensor memory only where the step moves some row's (`Taken.moves`):
                 # most steps of a long row move none (one warpgroup vote, `bar.red.or.pred`).
                 def rescaled():
                     summed.wait(summed.turn(slots.n - 1))
-                    _rescaled(self, acc, scale)
+                    corrections.rescaled(self, acc, scale)
 
                 pl.when(after_walk.stepwise(scale.moves))(rescaled)
             weighed.published(weighed.turn(slots.n))
@@ -301,28 +287,32 @@ class Tcgen05Placed(Tcgen05Rings):
                  rings.Loop(last, 0, jnp.where((count > 0) & (count % 2 == 0), 1, 0)))
         carry, kept = self.accumulated(loops, start, shapes, interpret, initial)
         _, _, summed = self._signals()
-        # Its last two steps' weighted values, each turn's last phase observed in order.
+        # Its last two steps' weighted values, each turn's last phase observed in order; and the correction
+        # warpgroup's give-backs of the last factors it put (a factor a step past the first).
         for back in (2, 1):
             pl.when(count >= back)(lambda back=back: summed.wait(summed.turn(count - back)))
+        if FACTORS in self._scoped():
+            self._factors().drain(jnp.maximum(count - 1, 0))
         return carry, kept
 
     def correcting(self, lo, hi, value_width: int) -> None:
-        """The correction warpgroup's walk of steps `lo + 1` to `hi`: awaits each step's rescale factor from
-        the softmax warpgroup (`factor_ready`), rescales `SUMS` in tensor memory once the previous step's
-        weighted values are done (`summed`) where any row's factor differs from 1, and publishes `weighed`
-        to the issuer. Factor-slot reuse is retired by `summed(n - 2)` on the consumer."""
+        """The correction warpgroup's walk of steps `lo + 1` to `hi`: takes each step's rescale factor from
+        the softmax warpgroup (`corrections.factors`, given back once read, which the softmax drains past its
+        walk), rescales `SUMS` in tensor memory once the previous step's weighted values are done (`summed`)
+        where any row's factor differs from 1, and publishes `weighed` to the issuer."""
         count = hi - lo
         _, weighed, summed = self._signals(0)
-        factor_ready, factors = self._correction_signals()
+        factors = self._factors()
         sums = Accumulator(self._scoped()[SUMS][0], (self.rows, value_width))
 
         def step(n, factor_slot: int):
-            factor_ready.wait(factor_ready.turn(n - 1))
-            factor = plgpu.load(factors.at[factor_slot], layout=self.native_row, optimized=False)
+            turn = rings.Turn(n - 1, factor_slot, (n - 1) // 2)
+            factor = plgpu.load(factors.get(turn), layout=self.native_row, optimized=False)
+            factors.release(turn)
 
             def rescaled():
                 summed.wait(summed.turn(n - 1))
-                _rescaled(self, sums, lambda acc: acc * factor[:, None])
+                corrections.rescaled(self, sums, lambda acc: acc * factor[:, None])
 
             pl.when(after_walk.stepwise(jnp.any(factor != 1.0)))(rescaled)
             weighed.published(weighed.turn(n))
@@ -452,27 +442,10 @@ class Tcgen05Placed(Tcgen05Rings):
         return None
 
 
-RESCALED_COLUMNS = 32
-"""The sums' columns a consumer of tcgen05's rows takes by a factor at once in tensor memory (a row's 32 a
-thread, beside its step's logits and weights)."""
-
 LOGITS, WEIGHTS, SUMS, QUERY, FACTORS = "logits", "weights", "sums", "query", "factors"
 """The scratch of tcgen05's rows' products (`Tcgen05Placed.product_scratch`): the logits' two accumulators,
 the weights' two tiles, the sums kept across the walk, the optional query tile in tensor memory, and the
 correction warpgroup's rescale-factor staging; a declared product's by its accumulator (`placed_products`)."""
-
-CORRECTION = handoffs.Role("correction", 1, weight=0.5)
-"""The correction warpgroup role of tcgen05's rows (`Tcgen05Placed.correcting`, row 5368): rescales kept
-sums in tensor memory off the softmax warpgroup's critical path."""
-
-
-def correction_roles(family: mosaic.Family, consumers: int, tmem_columns: int,
-                     tmem_limit: int) -> tuple[tuple[handoffs.Role, int], ...]:
-    """The joined correction warpgroup role for `family` derived from `consumers`, `tmem_columns` and
-    `tmem_limit` (rows 5368, 9788), or empty."""
-    return ((CORRECTION, 1),) if (isinstance(family, Tcgen05Placed)
-                                  and family.corrects(consumers, tmem_columns, tmem_limit)) else ()
-
 
 def placed_products(products: Sequence[mosaic.Product]) -> tuple[mosaic.Product, mosaic.Product]:
     """The two products of a walk tcgen05's rows place (`Tcgen05Placed.issuing`), FlashAttention 4's: the
@@ -486,13 +459,6 @@ def placed_products(products: Sequence[mosaic.Product]) -> tuple[mosaic.Product,
         raise ValueError(f"tcgen05's rows place a walk's logits issued ahead into {LOGITS!r} and its "
                          f"weighted values onto its {SUMS!r} alone, not {products}")
     return ahead[0], given[0]
-
-
-def _rescaled(family: Tcgen05Placed, acc: Accumulator, scale: Callable[[jax.Array], jax.Array]) -> None:
-    """The sums `acc` taken by `scale` in place in tensor memory, a block of `RESCALED_COLUMNS` at a time
-    (a narrower sums' whole)."""
-    for column in range(0, acc.shape[1], RESCALED_COLUMNS):
-        family.update(acc, scale, first=column, columns=min(RESCALED_COLUMNS, acc.shape[1] - column))
 
 
 def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[rings.Loop, ...]:
@@ -794,8 +760,9 @@ class Tcgen05Walked(Tcgen05Placed):
             @pl.when(hi <= lo)
             def _():
                 for sums in kept:
-                    for column in range(0, sums.acc.shape[1], RESCALED_COLUMNS):
-                        zeros = jnp.zeros((self.rows, min(RESCALED_COLUMNS, sums.acc.shape[1] - column)))
+                    width = sums.acc.shape[1]
+                    for column in range(0, width, corrections.RESCALED_COLUMNS):
+                        zeros = jnp.zeros((self.rows, min(corrections.RESCALED_COLUMNS, width - column)))
                         self.write(sums.acc, plgpu.layout_cast(zeros, TMEM), first=column)
                 plgpu.commit_tmem()
 

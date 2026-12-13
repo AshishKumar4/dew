@@ -63,6 +63,7 @@ from dew.nn.kernels.templates import (
     compiling,
     cost as unit_cost,
     mosaic,
+    mosaic_sm100,
     outputs,
     rings,
     stores,
@@ -1468,11 +1469,10 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
 
         # An MX product's scale tiles at step j (`PairedScaleRing`): its rows' split as its rows are, each CTA
         # its own 128-row tile's, and its matrix's the pair's column tiles', each CTA loading them all.
-        scale_views = {} if mx_gmems is None else {
-            'a_scales': (mx_gmems[0].at[pl.ds(group.block_start // 128, pair_rows.size // 128)],
-                         lambda j: rings.Paired((0, first + j, 0, 0), 0)),
-            'b_scales': (mx_gmems[1].at[group.matrix, pl.ds(column_tile * (columns // 128), columns // 128)],
-                         lambda j: (0, first + j, 0, 0))}
+        scale_views = {} if mx_gmems is None else mosaic_sm100.block_scale_views(
+            mx_gmems[0].at[pl.ds(group.block_start // 128, pair_rows.size // 128)],
+            mx_gmems[1].at[group.matrix, pl.ds(column_tile * (columns // 128), columns // 128)],
+            lambda j: first + j, paired=True)
         # Matrices side by side (`BesideRefs`): the column tile's own matrix's block of the pair's columns,
         # chosen as the pair's rings load it (`rings.Among`), each CTA its half of the chosen block.
         return {**{name: (gmem.at[pair_rows], lambda j: rings.Paired((0, first + j), 0))
@@ -1528,11 +1528,10 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         # An MX product's scale tiles at step j: its rows' 128-row tiles from the tile's (whole tiles: a
         # group's rows are whole 128s) and its matrix's at the tile's columns.
         row_scales, matrix_scales = mx_gmems
-        matrices['a_scales'] = (row_scales.at[pl.ds(row_start // 128, tiles.block_m // 128)],
-                                lambda j: (0, first + j, 0, 0))
-        matrices['b_scales'] = (matrix_scales.at[group.matrix, pl.ds(column_tile * (tiles.block_n // 128),
-                                                                tiles.block_n // 128)],
-                                lambda j: (0, first + j, 0, 0))
+        matrices |= mosaic_sm100.block_scale_views(
+            row_scales.at[pl.ds(row_start // 128, tiles.block_m // 128)],
+            matrix_scales.at[group.matrix, pl.ds(column_tile * (tiles.block_n // 128), tiles.block_n // 128)],
+            lambda j: first + j)
     # A side operand by group at the tile's group (`axes.at_group`), its groups' axis indexed away.
     return {**rows_views, **matrices,
             **{f'side_{i}': (prologue_gmems[i].at[axes.placed(side_axes, {'rows': rows} | axes.at_group(

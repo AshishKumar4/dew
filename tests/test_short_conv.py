@@ -26,7 +26,7 @@ pytestmark = pytest.mark.kernel
 
 
 DELTA = ((128, 128), (128, 128), (128, None))
-"""A delta rule's pieces at a warpgroup's widths (`templates.recurrence.conv.fits`): queries and keys of one
+"""A delta rule's pieces at a warpgroup's widths (`templates.recurrence.conv.takes`): queries and keys of one
 128-wide head each, l2-normalised, and values."""
 
 
@@ -141,6 +141,8 @@ CONV_SHAPES = [
     # A plain piece between normalised ones: the recompute reads the normalised ones where they lie.
     ((2, 19), ((128, 128), (256, None), (128, 128)), 3, True, True, False),
     ((2, 9), ((128, None),), 2, True, False, False),
+    # Normalised heads of 64 channels, each summed by a warp's threads at two channels a thread.
+    ((2, 19), ((256, 64), (256, 64), (256, None)), 3, True, True, False),
     # Qwen4's per-layer embedding's dilated conv, ten taps, over documents shorter than its window.
     ((2, 37), ((256, None),), 10, False, False, True),
 ]
@@ -293,8 +295,9 @@ def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
     """A conv's taps the kernels take as a thread's registers hold its backward walk's turn of a token
     (`short_conv.CONV`'s 'taps'): Qwen4's per-layer embedding's dilated conv, four taps three tokens apart
     (ten wide, 8,192 bf16 channels), which XLA's conv took on a B300 where the kernels unrolled two to eight
-    taps, its forward and backward compiled for a B300 (compile-only) without a spill; and 64 taps, whose
-    walk no thread holds, refused for its taps alone."""
+    taps, its forward and backward compiled for a B300 (compile-only) without a spill; 20 taps, whose walk a
+    thread holds at one channel a thread where two passed its registers; and 64 taps, whose walk no thread
+    holds at any layout, refused for its taps alone."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -306,6 +309,7 @@ def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
     kernel = short_conv.CONV.kernel("mosaic_gpu")
     with generation.assumed("sm103", interpreted=True):
         assert kernel.refused(case(10)) is None
+        assert kernel.refused(case(20)) is None
         refusal = kernel.refused(case(64))
     assert refusal is not None and refusal.code == "taps", refusal
 

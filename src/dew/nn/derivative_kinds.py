@@ -74,7 +74,7 @@ def stated_operation(equation) -> Callable | None:
 class Ordered(Protected):
     """A protected span whose value is its operands as they are and whose derivative orders their cotangents
     alone (`dew.nn.derivatives.formed_together`): a reader of a program follows a value through it as
-    through a call of the identity (`dew.nn.derivatives.formed_outputs`). Compared and hashed by its own key,
+    through a call of the identity (`dew.nn.programs.formed_outputs`). Compared and hashed by its own key,
     apart from every protected span compared by `Protected.key` (and from `dew.algebra.forms.WalkLaw`, which
     compares by its own fields, its class among them), so no trace of one stands for the other."""
 
@@ -168,8 +168,24 @@ class Rare:
     work, as a rare call's scaled launch states none; inlined, it lowers to its value."""
 
 
+@dataclasses.dataclass(frozen=True)
+class Quantized:
+    """A block-scaled quantization's region (`dew.nn.kernels.formats`' `MxFp8.quantized`,
+    `NvFp4Block.quantized`), whichever route its selector takes: its operand's `format` codes ('mxfp8',
+    'nvfp4') and their scales, one each `block` values along its last axis or, `transposed`, along its rows
+    (the codes in contraction order), its outputs the codes, then the scales (then NVFP4's tensor scale), its
+    operands the values, then a supplied tensor scale where `scaled`, then a live-row bound where `masked`. A
+    fusion pass takes it as a product's quantizing epilogue (`templates.gemm.quantized.quantize_stage`);
+    inlined, it lowers to its body."""
+    format: str
+    block: int
+    transposed: bool
+    scaled: bool = False
+    masked: bool = False
+
+
 type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued
-             | Activation | Rare)
+             | Activation | Rare | Quantized)
 """What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
 
 

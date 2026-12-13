@@ -20,7 +20,7 @@ from low_precision_support import grouped_truth, nvfp4, routed
 from dew.algebra import bits
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
-from dew.nn.kernels import formats, gemm, generation, grouped_quantized, projections, tuning
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quantize, projections, tuning
 from dew.nn.kernels.templates import axes, bundles, cost, report
 from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, pricing, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -960,6 +960,12 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     with generation.assumed("sm90"), generation.chosen(nvfp4_quantize="pallas"), generation.routes() as found:
         jax.eval_shape(lambda x: quantize(x, own.scale), x)
     assert [(each.choice, each.kernel) for each in found] == [("nvfp4_quantize", "pallas")], found
+    # Unnamed, the launch wherever the products it feeds run block-scaled (`mx_quantize.takes_launch`).
+    for gpu in ("sm90", "sm100"):
+        with generation.assumed(gpu), generation.routes() as found:
+            jax.eval_shape(lambda x: quantize(x, own.scale), x)
+        assert [(each.choice, each.kernel) for each in found] == [
+            ("nvfp4_quantize", "pallas" if mx_quantize.takes_launch(gpu) else "xla")], (gpu, found)
 
 
 def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:

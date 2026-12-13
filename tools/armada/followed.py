@@ -228,6 +228,8 @@ def read(event: str, args: tuple, root: str) -> str | None:
     name = os.path.abspath(os.fsdecode(path if path is not None else "."))
     if event == "open" and name == f"{root}pyproject.toml" and configuring():
         return None
+    if (installed := metadata_of(name)) is not None:
+        return installed
     # A cgroup's CPU quota or memory limit read: the run keys the limit that binds it (host.py's `limit`).
     cgroup = os.environ.get("DEW_CGROUP_ROOT", "/sys/fs/cgroup")
     if os.path.basename(name) in LIMITS and name.startswith(cgroup.rstrip(os.sep) + os.sep):
@@ -238,6 +240,22 @@ def read(event: str, args: tuple, root: str) -> str | None:
 
 PYTEST_CONFIG = f"{os.sep}_pytest{os.sep}config{os.sep}"
 """Where pytest reads its configuration (`configuring`)."""
+
+
+def metadata_of(name: str) -> str | None:
+    """The installed distribution (`DIST`) whose metadata file `name` is (a .dist-info's METADATA, an egg's
+    PKG-INFO), or None: importlib.metadata's `version` and `metadata` read it with no import of the
+    distribution's modules, and a run that reads a version depends on it as one that imports it does
+    (2026-12-13: a read of `version('einops')` keyed no pin of it)."""
+    # Its folder is the name, escaped (no "-" in it), then "-" and the version, if any (PEP 427, 376).
+    folder, _, file = name.rpartition(os.sep)
+    if file not in ("METADATA", "PKG-INFO") or "site-packages" not in folder:
+        return None
+    held = os.path.basename(folder)
+    for suffix in (".dist-info", ".egg-info"):
+        if held.endswith(suffix):
+            return DIST + normalized(held.removesuffix(suffix).partition("-")[0])
+    return None
 
 
 def configuring() -> bool:

@@ -21,6 +21,7 @@ of mamba_ssm's kernels (`dew.nn.kernels.mamba_ssd`) on such a GPU, or on a TPU's
 (`dew.nn.kernels.ssd`) (`SCAN`). `chunk` picks one per call and applies the hooks around it.
 """
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -65,8 +66,9 @@ from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_al
 from .chunked_launch import Forked, place_tokens, take_tokens, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
-from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
+from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, decided, forced, select, selected
 from .ssd import (
+    MIN_CHUNK,
     forked_rotations,
     forked_tables,
     rated_tpu_scan,
@@ -361,12 +363,18 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
         firsts = forked.firsts
         max_segments = firsts.shape[1]
     readout = hooks.reads == 'after' and not hooks.own_weight
-    if hooks.reads == "before" and forced(Choice.GATED_DELTA_RULE) == "mosaic_gpu":
-        # Only a named template until its entering-state readout is qualified natively.
-        out, final = _read_entering(hooks, given, (query, key, value, g, beta, state, starts, firsts), forked,
-                                    scale=scale, chunk_size=chunk_size, work=work,
-                                    max_segments=max_segments, dtype=dtype)
-        return recurrence.normed(hooks, out, given, work, dtype=dtype, axes=HEADS), final
+    named = forced(Choice.GATED_DELTA_RULE)
+    if hooks.reads == "before" and (named == "mosaic_gpu" or (named is None and _template_device()[1])):
+        # The entering state's read as the template's after-update walk over the laid identity updates
+        # where its plan takes that walk's forward (or the template is named); the portable math's own
+        # read before the update where another kernel would walk them, over half the tokens. Off a GPU
+        # no automatic template walks it, and nothing is laid for one.
+        with contextlib.suppress(_Untaken):
+            out, final = _read_entering(hooks, given, (query, key, value, g, beta, state, starts, firsts),
+                                        forked, scale=scale, chunk_size=chunk_size, work=work,
+                                        max_segments=max_segments, dtype=dtype,
+                                        only=None if named else "mosaic_gpu")
+            return recurrence.normed(hooks, out, given, work, dtype=dtype, axes=HEADS), final
     # A readout apart from its token's own write (Mamba-3's) the template forms under a decay a head or none
     # without the delta rule (`mainloop.Call.apart`); any other the portable math takes, as the decayed
     # query's read of the state entering the token, `(g q)^T S`, exactly the state after the update less
@@ -388,13 +396,20 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     return recurrence.normed(hooks, out, given, work, dtype=dtype, axes=HEADS), final
 
 
-def _read_entering(hooks, given, laid, forked, *, scale, chunk_size, work, max_segments, dtype):
+class _Untaken(Exception):
+    """A walk's forward that the kernel `_on_kernels` was asked for (`only`) does not take: its caller runs
+    the call another way. Raised before anything launches."""
+
+
+def _read_entering(hooks, given, laid, forked, *, scale, chunk_size, work, max_segments, dtype,
+                   only: str | None = None):
     """Read before each update with the ordinary after-update walk.
     A document starts with an identity update. Query i reads the preceding update's
     output, so the first query reads the memory that the walk just loaded, including
     any added slot and entry write. The last update is still the one stored. No extra
     memory slot is needed. The identity's decay and write and its incoming gradients
-    have no token operand.
+    have no token operand. `_Untaken` where `only` names a kernel the walk's forward
+    is not given (`_on_kernels`).
     """
     query, key, value, g, beta, state, starts, firsts = laid
     length, heads = value.shape[1:3]
@@ -437,7 +452,7 @@ def _read_entering(hooks, given, laid, forked, *, scale, chunk_size, work, max_s
     wide = hooks.skip or hooks.own_weight or hooks.output is not None
     out, final = _on_kernels(core, given, delayed, forked, erase=(None, None), max_segments=max_segments,
                              scale=scale, chunk_size=chunk_size, work=work, dtype=work if wide else dtype,
-                             readout=True, apart=0, normed=None)
+                             readout=True, apart=0, normed=None, only=only)
     out = take_tokens(out, slots) if slots is not None else out[:, :-1]
     values = read["value"][0]
     if hooks.own_weight:
@@ -450,7 +465,7 @@ def _read_entering(hooks, given, laid, forked, *, scale, chunk_size, work, max_s
 
 def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, erase: tuple, max_segments,
                 scale, chunk_size: int, work, dtype, readout: bool, apart: int,
-                normed: norms.OutputNorm | None, stride: int = 1):
+                normed: norms.OutputNorm | None, stride: int = 1, only: str | None = None):
     """`chunk`'s recurrence on the kernel the delta rule's selector gives each product (`GATED_DELTA`), over
     its `laid` operands `(query, key, value, g, beta, state, starts, firsts)`: the forms its kernels do not
     run hand over to the portable math there, reported as the call's route. A kernel's output unrounded, as
@@ -461,7 +476,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     `normed` (`hooks.output`), the output leaves through it (`_normed`) in `dtype`, else in `work`. Where a
     call's token is `stride` laid updates (`_laid`), every kernel returns its tokens' outputs alone, each its
     last update's: the portable math reads those alone (`xla_mainloop`'s `readout_stride`, an unforked,
-    unturned call's), every other kernel reads every update and drops the rest."""
+    unturned call's), every other kernel reads every update and drops the rest. `_Untaken` where `only`
+    names a kernel the forward is not given, asked unreported before anything launches."""
     query, key, value, g, beta, state, starts, firsts = laid
     erase_left, correction = erase
     operand = jnp.result_type(query, key, value)
@@ -486,16 +502,22 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     forms = {"max_segments": max_segments, "scale": scale, "rounded": rounded, "values_gated": values_gated,
              "unit_pairs": unit_pairs, "decay_bound": decay_bound}
 
+    def case_of(product: str, *, decayed: bool = True, **fused) -> PortCase:
+        return port_case(query, key, value, g, beta, state, starts, **forms,
+                         wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
+                         forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
+                         decay_grad=decayed, unit_write=values_gated, skip=None if hooks.delta else skip,
+                         firsts=firsts, readout=readout, apart=apart, turns=hooks.turns,
+                         turn=given.get('turn'), transition=transition, reads=reads,
+                         chunk_size=chunk_size, **fused)
+
     def product_kernel(product: str, *, decayed: bool = True, **fused) -> str:
         # A forward's or a training's epilogue in the template's output launch (`fused`: its norm, gate and
         # weight), asked unreported: the call's route is its own product's.
-        return port_kernel(query, key, value, g, beta, state, starts, **forms,
-                           wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
-                           forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
-                           decay_grad=decayed, unit_write=values_gated, skip=None if hooks.delta else skip,
-                           firsts=firsts, readout=readout, apart=apart, turns=hooks.turns,
-                           turn=given.get('turn'), transition=transition, reads=reads,
-                           chunk_size=chunk_size, report=not fused, **fused)
+        case = case_of(product, decayed=decayed, **fused)
+        return selected(GATED_DELTA, case).name if fused else select(GATED_DELTA, case).kernel
+
+    taken = _decided_forward(case_of, only)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
             erase_left, *walked, decayed: bool = True, **fused):
@@ -552,14 +574,31 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     walked = () if forked is None else forked.walked
     kernel_of = GATED_DELTA.bound(product_kernel)
     if normed is None:
+        chosen = kernel_of if taken is None else functools.partial(_forward_as, taken, kernel_of)
         # The skip's `D` (operand 5) is the call's parameter.
-        return _per_product(kernel_of, run, *operands, *walked, parameters=(5,), decay=3)
+        return _per_product(chosen, run, *operands, *walked, parameters=(5,), decay=3)
     # The norm in the launch where no kernel is named for it: a call naming its gated norm's kernel
     # (`dew.kernels.use(rms_norm=...)`) runs that kernel after the launches.
     fuses = (not hooks.skip and given.get('turn') is None and dtype == operand and narrow
              and forced(Choice.RMS_NORM) is None)
     return _normed(hooks, normed, kernel_of, run, product_kernel, operands, walked, given['z'],
                    given['weight'], work=work, dtype=dtype, fuses=fuses)
+
+
+def _decided_forward(case_of: Callable[..., "PortCase"], only: str | None) -> str | None:
+    """The forward's kernel of a call asked for one kernel's (`_on_kernels`' `only`), decided once unreported
+    and published where it is that kernel, else `_Untaken`; None where no kernel was asked for."""
+    if only is None:
+        return None
+    route = decided(GATED_DELTA, case_of('forward'))
+    if route.kernel != only:
+        raise _Untaken(only)
+    return generation.published(route).kernel
+
+
+def _forward_as(forward: str, kernel_of: Callable[..., str], product: str, **held) -> str:
+    """`kernel_of(product)`, the forward's kernel `forward`, decided already (`_decided_forward`)."""
+    return forward if product == 'forward' else kernel_of(product, **held)
 
 
 def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[..., str], run,
@@ -582,9 +621,7 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
 
     # The forward's kernel chosen once, its route reported once, whichever rule traces it.
     forward = kernel_of('forward')
-
-    def chosen(product: str, **held) -> str:
-        return forward if product == 'forward' else kernel_of(product, **held)
+    chosen = functools.partial(_forward_as, forward, kernel_of)
 
     def apart(operands, walked, gate, weight):
         out, final = _per_product(chosen, run, *operands, *walked, parameters=parameters, decay=decay)
@@ -596,15 +633,13 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
         except KernelRefused:
             return False
 
-    alike = varying(gate, weight) <= varying(*(operands[index] for index in recurrent))
-    if not (fuses and alike and fits()):
+    # Only the template's forward fuses the norm: another forward's route plans no fused call.
+    if not (fuses and forward == 'mosaic_gpu'
+            and varying(gate, weight) <= varying(*(operands[index] for index in recurrent)) and fits()):
         return apart(operands, walked, gate, weight)
 
     def alone(operands, walked, gate, weight):
-        if forward == 'mosaic_gpu':
-            return run(forward, *operands, *walked, normed=norm, gate=gate, weight=weight)
-        out, final = run(forward, *operands, *walked)
-        return through(out, gate, weight), final
+        return run(forward, *operands, *walked, normed=norm, gate=gate, weight=weight)
 
     # The fused launch bound to its meaning, the launches then the norm apart (`derivatives.bind`): every
     # order, forward mode among them, differentiates `apart`, whose value a differentiated call takes too,
@@ -1035,8 +1070,11 @@ TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "no TPU backend: off a TPU the Pallas scan interprets where a call names it",
                 row=INHERENT, kind='measured'),
     Requirement('geometry', lambda case: case.tpu_geometry,
-                "the TPU Pallas scan takes power-of-two widths and a chunk >= 64 within its VMEM budget",
+                "the TPU Pallas scan takes power-of-two widths and a chunk within its VMEM budget",
                 row=INHERENT),
+    Requirement('chunk', lambda case: case.chunk_size >= MIN_CHUNK,
+                lambda case: f"a chunk of {case.chunk_size}, shorter than the {MIN_CHUNK} the TPU's scan is "
+                             "preferred at", row=INHERENT, kind='measured'),
     Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
                 "a dot algorithm the run declares that narrows the scan's fp32 products, which the TPU's "
                 "scan takes whole (`ssd._mm`, HIGHEST)", row=INHERENT, kind='handoff'),
@@ -1451,19 +1489,32 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
                 Realization(lambda operands, h: walking(operands, h)[0], forward=walking, pulled=adjoint))
 
 
-def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
-                scale: float | None = None, wide: bool = False, bound: float | None = None,
-                product: str = 'forward', report: bool = True, delta: bool = True, decayed: bool = True,
-                decay_grad: bool = True, unit_write: bool = False, forked: Forked | None = None, skip=None,
-                rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
-                values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
-                turns: int = 0, turn=None, transition: bool = False, reads=None,
-                normed: norms.OutputNorm | None = None, gate=None, weight=None,
-                chunk_size: int = recurrence.CHUNK_SIZE) -> str:
-    """The kernel `GATED_DELTA` gives a call for `product` ('forward', 'training'), of form `delta`/`decayed`
+def _template_device() -> tuple[str | None, str | None]:
+    """The GPU the run places its arrays on and its instruction family, which the template's automatic route
+    needs (`TEMPLATE_SUPPORTS`' 'device'), `(None, None)` off a GPU."""
+    device = generation.device_generation() if generation.backend() == 'gpu' else None
+    return device, None if device is None else targets.family(device)
+
+
+def port_kernel(*args, report: bool = True, **kwargs) -> str:
+    """The kernel `GATED_DELTA` gives a call (`port_case`'s), reported unless `not report`. A named kernel
+    insists on it except where the rule's kernels hand off the form to the portable math."""
+    case = port_case(*args, **kwargs)
+    return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
+
+
+def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
+              scale: float | None = None, wide: bool = False, bound: float | None = None,
+              product: str = 'forward', delta: bool = True, decayed: bool = True,
+              decay_grad: bool = True, unit_write: bool = False, forked: Forked | None = None, skip=None,
+              rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
+              values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
+              turns: int = 0, turn=None, transition: bool = False, reads=None,
+              normed: norms.OutputNorm | None = None, gate=None, weight=None,
+              chunk_size: int = recurrence.CHUNK_SIZE) -> PortCase:
+    """The case `GATED_DELTA` reads of a call for `product` ('forward', 'training'), of form `delta`/`decayed`
     with `decay_grad` stating whether a gradient reaches the decay (`mainloop.Call.decayed`), bound to the
-    template's implementations (`template_bind`) on the target (`generation`'s), reported unless `not report`.
-    A named kernel insists on it except where the rule's kernels hand off the form to the portable math."""
+    template's implementations (`template_bind`) on the target (`generation`'s)."""
     dtype = jnp.dtype(jnp.result_type(query, key, value))
     rounded = chunk_rounding(delta, dtype) if rounded is None else rounded
     call, shards = None, (None, key, value)
@@ -1484,15 +1535,14 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
         # The port's case reads the call's own key heads a shard, as an unturned call's are laid (a turned
         # launch's are a value head's each).
         (shard_key,) = shard_shapes((key,), (_shard_specs(value.shape, key.shape[2], g.ndim)[0],))
-    device = generation.device_generation() if generation.backend() == 'gpu' else None
-    family = None if device is None else targets.family(device)
+    device, family = _template_device()
     tpu_widths = (scan_widths(value.shape[-1]), scan_widths(key.shape[-1]))
     tpu_tables = (0 if forked is None or state is None
                   else forked_tables(state.shape[1], forked.held, forked.entry, product))
     tpu_rotations = forked_rotations(forked, turns)
     tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
                                tables=tpu_tables, rotations=tpu_rotations)
-    case = PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
+    return PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     extent=Extent(shard_value.shape[0], shard_value.shape[1],
                                   starts is not None or firsts is not None),
@@ -1500,7 +1550,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
                     decayed=decayed, per_key=g.ndim == 4, forked=forked is not None, readout=readout,
                     apart=apart, turns=turns, transition=transition, reads=reads is not None,
                     tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size)
-    return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
+
 
 def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None) -> tuple:
     """A turned call's operands as its launch binds them, `(query, key, forked)` as shapes: its queries and
@@ -2026,8 +2076,9 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                 out, final = _ssd_ported(wide_x, beta, rate, wide_B, wide_C, skip, wide_state, chunk_size,
                                          starts)
             else:
+                # Its geometry checked where the selector took it (`scan_kernel`, forked tables and all).
                 out, final = rated_tpu_scan(wide_x, beta, rate, wide_B, wide_C, skip, wide_state, chunk_size,
-                                            starts, scan_case(x, B, chunk_size, padded=True).tpu, work, table,
+                                            starts, generation.backend(), work, table,
                                             0 if documents is None else documents.held)
             return out[..., :head_dim].astype(output_dtype), jnp.swapaxes(
                 final[..., :head_dim, :state_size].astype(work), -1, -2)
@@ -2074,8 +2125,11 @@ class ScanCase:
     turns: int = 0
 
 
+SCAN_VARYING: Requirement[ScanCase] = Requirement('varying', lambda case: not case.varying, _VARYING,
+                                                  row='ledger 822')
+
 SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
-    Requirement('varying', lambda case: not case.varying, _VARYING, row='ledger 822'),
+    SCAN_VARYING,
     Requirement('float64', lambda case: case.dtype != jnp.float64,
                 "float64 operands, whose scan is the reference math itself", row=INHERENT),
     Requirement('widths', lambda case: all(width >= 16 and width & (width - 1) == 0 for width in case.widths),
@@ -2100,6 +2154,9 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
                 lambda case: "the TPU's Pallas scan takes a float32 scan on a TPU over power-of-two widths "
                              "and a chunk its program holds, not head width {}, state {} and chunk {}"
                              .format(*case.widths), row=INHERENT),
+    Requirement('chunk', lambda case: case.widths[2] >= MIN_CHUNK,
+                lambda case: f"a chunk of {case.widths[2]}, shorter than the {MIN_CHUNK} the TPU's scan is "
+                             "preferred at", row=INHERENT, kind='measured'),
     # The scan widens its operands first (`ssd.rated_tpu_scan`'s `work`): its products are fp32's.
     Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
                 "a dot algorithm the run declares that narrows the scan's fp32 products, which the TPU's "
@@ -2122,8 +2179,7 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
         widths = (scan_widths(widths[0]), scan_widths(widths[1]), chunk_size)
-    device = generation.device_generation() if generation.backend() == 'gpu' else None
-    family = None if device is None else targets.family(device)
+    _, family = _template_device()
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
            if generation.backend() == 'tpu' else None)
     return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu, call=call,
@@ -2195,15 +2251,16 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
 SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
-SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (*SSD_SUPPORTS[:3], *TEMPLATE_SUPPORTS)),
+SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (SCAN_VARYING, *TEMPLATE_SUPPORTS)),
                                SSD_PORT, Kernel('tpu', TPU_SCAN_SUPPORTS),
                                Kernel('xla', (), generic=True)))
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
-GPUs or cells): the recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`, under the port's trace and
-placement), Dew's port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`) on any GPU Dew's Triton kernels run on,
-the TPU's Pallas scan where its tiling covers the geometry, else the portable math, which a GPU that names
-no kernel would otherwise reach at tens of times the port's step. The template precedes the port because
-it trained and ran forward faster than the port on every GPU and shape timed against it. It trains the
+GPUs or cells): the recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`: its own dtypes, widths
+and chunks, none of the port's Triton blocks), Dew's port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`) on
+any GPU Dew's Triton kernels run on, the TPU's Pallas scan where its tiling covers the geometry, else the
+portable math, which a GPU that names no kernel would otherwise reach at tens of times the port's step.
+The template precedes the port because it trained and ran forward faster than the port on every GPU and
+shape timed against it. It trains the
 rated scan's bf16 calls under either forms, its intermediates in fp32's three parts under the accurate ones,
 and an fp32 call under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the
 accurate ones it does not, by its refusal: at the default precision the port then trains it, its products
@@ -2287,9 +2344,13 @@ SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
                              f"({_selective().STAGED}) no whole number of a bulk copy's {copies.ROW_BYTES} "
                              "bytes, which its streams copy unpadded",
                 row='ledger 1300'),
-    Requirement('tokens', lambda case: case.length >= _selective().CHUNK,
-                lambda case: f"{case.length} tokens, fewer than a chunk of {_selective().CHUNK}: a decode "
-                             "step's scan, the portable math's own steps", row=INHERENT, kind='handoff'),
+    Requirement('tokens', lambda case: case.length > 0, "a scan of no tokens", row=INHERENT, kind='handoff'),
+    # The template pads a shorter call with neutral steps (`selective`'s forward and backward); whether it
+    # outruns the portable math there is unmeasured, so a named call takes it.
+    Requirement('chunk', lambda case: case.length >= _selective().CHUNK,
+                lambda case: f"{case.length} tokens, fewer than a chunk of {_selective().CHUNK}, whose "
+                             "padded launch no measurement prefers to the portable math", row=INHERENT,
+                kind='measured'),
     # The template forms its state and products in fp32 whatever its operands' storage.
     Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
                 "a dot algorithm the run declares that narrows the scan's products, which the template takes "
@@ -2300,8 +2361,9 @@ SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
 )
 """What the template's selective scan (`templates.recurrence.selective`) needs of a call: no caller's
 `shard_map` that checks varying axes, a GPU of a family its bundles cover, 16-bit or fp32 operands, whole
-blocks of channels, at most `SELECTIVE_STATES` states, a chunk's tokens at least (a decode step hands off
-to the portable math), and the run's fast forms. Off Hopper too, where it outruns the portable scan in
+blocks of channels, at most `SELECTIVE_STATES` states, a token at least (a call shorter than a chunk, a
+decode step's, the portable math's unless the template is named: its padded launch unmeasured against it),
+and the run's fast forms. Off Hopper too, where it outruns the portable scan in
 every cell, forward and training."""
 
 SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (Kernel('mosaic_gpu', SELECTIVE_SUPPORTS),

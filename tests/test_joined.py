@@ -194,8 +194,9 @@ def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_flo
     output and every gradient, from float64 (check 1). A join whose product the recipe would quantize
     otherwise than the gates apart runs them apart (`joined._recipe_apart`): MXFP8 takes their 32-wide join
     and neither 16-wide gate (train 928 F1: joined, MXFP8 took the gates' product on the GPUs whose cells
-    join them), NVFP4 takes all three but scales each tensor whole; where the recipe takes neither (the
-    blockwise recipe's 128-wide blocks), they join, one dot fewer."""
+    join them). NVFP4 takes all three and joins them, one recipe product fewer, each gate's columns and
+    cotangent at its own tensor scale (`projections.joined_columns`, row 16536); where the recipe takes
+    neither (the blockwise recipe's 128-wide blocks), they join, one dot fewer."""
     from dew.nn.numerics import NUMERICS_PRESETS, projection_role
 
     numerics = next(each for each in NUMERICS_PRESETS.values()
@@ -217,7 +218,8 @@ def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_flo
         apart = dots(under(layer.apply), params, x), recipe_products(recipe, under(layer.apply), params, x)
     with row_joins("delta_gates"):
         joined = dots(under(layer.apply), params, x), recipe_products(recipe, under(layer.apply), params, x)
-    assert joined == ((apart[0] - 1, apart[1]) if recipe == "blockwise_fp8" else apart), (apart, joined)
+    fewer = {"blockwise_fp8": (1, 0), "mxfp8": (0, 0), "nvfp4": (0, 1)}[recipe]
+    assert joined == (apart[0] - fewer[0], apart[1] - fewer[1]), (apart, joined)
     assert_joined_as_exact("delta_gates", under(with_gradients(layer.apply)), draw,
                            with_gradients(layer.clone(dtype=jnp.float64).apply),
                            f"the delta net's gates joined under {recipe}",
@@ -346,14 +348,19 @@ def test_an_attention_layers_query_key_and_value_side_by_side_are_as_exact_as_ap
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 
-@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8", "nvfp4"])
-def test_an_attention_layers_query_key_and_value_under_a_recipe_are_one_product_as_exact_as_apart(recipe):
+@pytest.mark.parametrize("recipe", [
+    "blockwise_fp8", "mxfp8",
+    # NVFP4's emulated quantization of every arm's products and gradients, as the delta gates' cell's: its
+    # draws run in armada's map tasks.
+    pytest.param("nvfp4", id="nvfp4", marks=pytest.mark.check1_shards(seeds=8, per_task=8))])
+def test_an_attention_layers_query_key_and_value_under_a_recipe_are_one_product_as_exact_as_apart(recipe,
+                                                                                                  request):
     """Under a recipe whose scales are its blocks' alone and which takes an attention layer's query, key and
     value projections alike (256, 128 and 128 wide, whole blocks of the blockwise recipe's 128 and MXFP8's
     32), they are one recipe product of their kernels side by side (`joined.concatenated_dense`), their input
     quantized once: two products fewer than apart, and its output and every gradient on par with apart from
-    float64 (check 1). NVFP4, whose tensor scales are each tensor's own, runs them apart
-    (`joined._recipe_apart`)."""
+    float64 (check 1). NVFP4's, whose tensor scales are each tensor's own, quantizes each one's columns and
+    cotangent at its own (`projections.joined_columns`, row 16536)."""
     from dew.nn.numerics import NUMERICS_PRESETS, projection_role
 
     numerics = next(each for each in NUMERICS_PRESETS.values()
@@ -374,12 +381,12 @@ def test_an_attention_layers_query_key_and_value_under_a_recipe_are_one_product_
     with row_joins("qkv", joins=False):
         apart = recipe_products(recipe, under(layer.apply), params, x)
     joined = recipe_products(recipe, under(layer.apply), params, x)
-    assert joined == apart - (0 if recipe == "nvfp4" else 2), (apart, joined)
-    if recipe == "nvfp4":
-        return
+    assert joined == apart - 2, (apart, joined)
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
     assert_joined_as_exact("qkv", under(with_gradients(layer.apply)), draw, with_gradients(wide.apply),
-                           f"query, key and value as one {recipe} product", seeds=JOINED_SEEDS["qkv", False])
+                           f"query, key and value as one {recipe} product",
+                           seeds=marked_seeds(request) if request.node.get_closest_marker("check1_shards")
+                           else JOINED_SEEDS["qkv", False])
 
 
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])

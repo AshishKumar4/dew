@@ -105,7 +105,7 @@ For parameter-efficient runs, forward/backward work is assembled separately:
 state terms. Frozen weights still perform a forward and an input-gradient
 product; trainable weights additionally perform their weight-gradient product.
 A frozen `in * out` dense layer with trainable rank-r LoRA factors therefore costs
-`4 * in * out + 6 * r * (in + out)` per token (`nn.flops.dense_training_flops`).
+`4 * in * out + 6 * r * (in + out)` per token (`nn.flops.frozen_training_flops`).
 `Objective.training_flops` is the named training-work assembly point; it is not
 `Objective.model_flops`, which counts only the forward. For adapted causal
 decoders, the model declares its learned-matrix contribution and each native

@@ -245,7 +245,7 @@ def shared_component_5(p0, p1, p2, p5, p11, p12, p15, p3, p4, p6, p7, p8, p10, p
     v15 = lax.convert_element_type_p.bind(p12, new_dtype=p6, weak_type=False, sharding=None)
     v16 = _generated.bound(
         lax.dot_general_p, v14, v15, dimension_numbers=(((1,), (0,)), ((), ())),
-        precision=(lax.Precision.HIGHEST, lax.Precision.HIGHEST), preferred_element_type=p6,
+        precision=(lax.Precision.DEFAULT, lax.Precision.DEFAULT), preferred_element_type=p6,
         out_sharding=None)
     v17 = _generated.bound(lax.eq_p, v16, np.array(float.fromhex('0x0.0p+0'), dtype=p5.dtype))
     v18 = _generated.bound(lax.and_p, p11, v17)

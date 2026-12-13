@@ -980,19 +980,23 @@ UNROLLED_SEEDS = 8
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads"])
+@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads", "residual reads over mixed storage"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
-    """Check memory and gradient parity for the unrolled and scanned passes."""
+    """Check memory and gradient parity for the unrolled and scanned passes. A residual-read loop's scanned
+    step runs its first pass's sub-block as one scan of its four layers, as its later passes run the three
+    past their first (row 16546), its carry entering as its first layer promotes it: over a bf16 embedding
+    table and fp32 layers of no dtype of their own, fp32 from the first layer on."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
     from dew.lora import LoRA
+    from dew.nn.programs import equations
     from dew.telemetry.instrumentation import hlo_instructions
 
-    reads = form == "residual reads"
+    reads, mixed = form.startswith("residual reads"), form.endswith("mixed storage")
     loop = (Loop(3, step_norm=False, rule=ResidualReads(4, TimeReads(3)), sampler="spread")
             if reads else Loop(3, layers=(1, 3)))
-    plain = tiny(num_layers=4, loop=loop, dtype="float32")
+    plain = tiny(num_layers=4, loop=loop, dtype=None if mixed else "float32")
     if form == "adapted":
         plain = LoRA(rank=2, modules=("q_proj",)).apply(
             plain, plain.init(jax.random.key(0), jnp.zeros((8, 16), jnp.int32)), key=0).model
@@ -1001,6 +1005,11 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
 
     def draw(seed):
         variables, ids, cotangent = given(seed)
+        if mixed:
+            params = variables["params"]
+            embedding = params["embed_tokens"]["embedding"].astype(jnp.bfloat16)
+            table = {**params["embed_tokens"], "embedding": embedding}
+            variables = {**variables, "params": {**params, "embed_tokens": table}}
         return moved_reads(variables, seed) if reads else variables, ids, cotangent
 
     training = _logits_and_gradients(plain)
@@ -1010,6 +1019,11 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
                and any("looped/while" in traced for traced in instruction.traced)]
     assert not stacked, stacked[:3]
     evaluated = scanning(training) if reads else training
+    if reads:
+        program = jax.make_jaxpr(evaluated)(*draw(0)).jaxpr
+        lengths = {equation.params["length"] for equation in equations(program)
+                   if equation.primitive is jax.lax.scan_p}
+        assert {3, 4} <= lengths, lengths
     assert_as_exact(evaluated, dew_path(_logits_and_gradients(plain, train=False)), draw,
                     f"training and inference passes, {form}",
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
@@ -1316,8 +1330,9 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
 
 
 def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
-    """A bf16 step over fp32 parameters in a gathered block, a layer of experts and a layer of a dense
-    feed-forward, on `devices` devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
+    """A bf16 step over fp32 parameters in a gathered block, a layer of experts reading the keys and values
+    the layer before the block published (row 16568) and a layer of a dense feed-forward, on `devices`
+    devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
     gathers each matrix every read of which computes it in bf16 once, in bf16 (each bank, each attention and
     dense feed-forward kernel), and reduce-scatters its gradient once, in fp32, every pass's partial sum
     added first, and the router's fp32 kernel, which its gate reads in fp32, moves in fp32
@@ -1337,7 +1352,8 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
         # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
         # arms.
         return tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
-                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)))
+                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)),
+                    kv_shared_layers=(1,))
 
     stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}")
     if axes.get("fsdp", 1) == 1:

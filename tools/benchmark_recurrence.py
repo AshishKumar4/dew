@@ -421,8 +421,10 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
         for part, compiled, given_args in parts:
             try:
                 with device_time() as device:
-                    measured = [device.seconds(compiled, *given_args) for _ in range(warmup + repeats)]
-                row[part] = 1e3 * statistics.fmean(measured[warmup:])
+                    measured = [device.kernels(compiled, *given_args) for _ in range(warmup + repeats)]
+                kept = [_named(call) for call in measured[warmup:]]
+                row[part] = statistics.fmean(sum(call.values()) for call in kept)
+                row[part.replace('_ms', '_kernels')] = _by_kernel(kept)
             except (jax.errors.JaxRuntimeError, ValueError) as error:
                 # A TPU's out-of-memory a ValueError of the runtime's status (OpusLittleFish-2's v5e run of
                 # 11-29), the shape's row failed, not the process: any other ValueError a defect raised.
@@ -483,7 +485,7 @@ def torch_arm(name: str, shape: Shape, arm: str, warmup: int, repeats: int) -> d
             for _ in range(warmup):
                 fn()
             torch.cuda.synchronize()
-            row[part] = _kernel_milliseconds(torch, fn, repeats)
+            row[part], row[part.replace('_ms', '_kernels')] = _kernel_milliseconds(torch, fn, repeats)
         except torch.OutOfMemoryError as error:
             row[part], row['error'] = None, _failure(error)
             torch.cuda.empty_cache()
@@ -602,10 +604,10 @@ def _fla_gated_case(shape: Shape, given: dict, bf16) -> tuple:
     return leaves, run, (given['do'].to(bf16), given['dfinal'])
 
 
-def _kernel_milliseconds(torch, fn, repeats: int) -> float:
+def _kernel_milliseconds(torch, fn, repeats: int) -> tuple[float, dict[str, float]]:
     """A call of `fn`'s mean device milliseconds over `repeats` synchronized calls under one capture, their
     CUDA kernels summed as torch's profiler reads them (CUPTI's, as the JAX arms' are), no host dispatch
-    among them: a capture a call lost events."""
+    among them: a capture a call lost events; and each kernel's share of it (`_by_kernel`)."""
     from torch.profiler import ProfilerActivity, profile
 
     with profile(activities=[ProfilerActivity.CUDA]) as profiled:
@@ -615,8 +617,31 @@ def _kernel_milliseconds(torch, fn, repeats: int) -> float:
     events = profiled.events()
     if events is None:
         raise RuntimeError("the profiler's capture held no events")
-    return sum(event.device_time for event in events
-               if event.device_type == torch.autograd.DeviceType.CUDA) / 1e3 / repeats
+    totals: dict[str, float] = {}
+    for event in events:
+        if event.device_type == torch.autograd.DeviceType.CUDA:
+            totals[event.name] = totals.get(event.name, 0.0) + event.device_time / 1e3
+    return sum(totals.values()) / repeats, _by_kernel([totals], repeats)
+
+
+def _named(call) -> dict[str, float]:
+    """A JAX call's kernels (`DeviceTime.kernels`) by name, a name it launches more than once summed."""
+    named: dict[str, float] = {}
+    for kernel in call:
+        named[kernel.name] = named.get(kernel.name, 0.0) + kernel.milliseconds
+    return named
+
+
+def _by_kernel(calls: list[dict[str, float]], count: int | None = None) -> dict[str, float]:
+    """Each kernel's mean milliseconds a call, the slowest first: `calls` each a capture's kernels by name
+    (a name a call launches more than once summed), over `count` calls (each capture one where None), so a
+    launch's gap to its reference's reads off the row."""
+    totals: dict[str, float] = {}
+    for call in calls:
+        for name, milliseconds in call.items():
+            totals[name] = totals.get(name, 0.0) + milliseconds
+    count = len(calls) if count is None else count
+    return {name: total / count for name, total in sorted(totals.items(), key=lambda item: -item[1])}
 
 
 def markdown(rows: list[dict], sha: str) -> list[str]:

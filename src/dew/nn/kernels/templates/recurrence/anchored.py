@@ -17,7 +17,6 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import recurrence_algebra as algebra
 from dew.nn.kernels.templates import mosaic, operands
@@ -105,8 +104,8 @@ def step(call: Call, rows: Sequence[Callable[[], jax.Array]], key: jax.Array, li
         if summed is None:
             return tuple(band + more for band, more in zip(bands, found, strict=True))
         for o, more in enumerate(found):
-            plgpu.store(summed.at[o], call.family.tile_of(summed.at[o]) + more, optimized=False)
-        mosaic.synced(call.interpret)
+            call.family.written(summed.at[o], call.family.tile_of(summed.at[o]) + more, optimized=False)
+        mosaic.synced(call.whole_tiles)
         return bands
 
     return lax.cond(jnp.max(flags) > 0.0, exact, anchored, bands)

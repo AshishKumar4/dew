@@ -272,6 +272,27 @@ def test_the_template_is_as_exact_as_its_reference_interpreted(route):
         the_template_is_as_exact_as_its_reference("interpreted", packed=False)
 
 
+def test_a_scan_shorter_than_a_chunk_is_the_templates_where_a_call_names_it():
+    """A selective scan of fewer tokens than a chunk (`selective.CHUNK`, a decode step's): the automatic
+    route's the portable math, the template's padded launch unmeasured against it (`SELECTIVE`'s 'chunk', a
+    measured preference), a call naming the template its launch, which pads the chunk with neutral steps;
+    a scan of no tokens none's."""
+    kernel = recurrence_chunk.SELECTIVE.kernel("mosaic_gpu")
+    f32, bf16 = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)
+
+    def case(length):
+        return recurrence_chunk.SelectiveCase(varying=False, dtype=bf16, state_dtypes=(f32, f32),
+                                              length=length, channels=256, states=16, fast=True,
+                                              family=targets.family("sm90"))
+
+    with generation.assumed("sm90", interpreted=True):
+        preferred = kernel.refused(case(selective.CHUNK - 1))
+        assert preferred is not None and preferred.code == "chunk", preferred
+        assert kernel.refused(case(selective.CHUNK - 1), forced=True) is None
+        empty = kernel.refused(case(0), forced=True)
+    assert empty is not None and empty.code == "tokens", empty
+
+
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_the_template_is_as_exact_as_its_reference_over_packed_documents_interpreted(route):

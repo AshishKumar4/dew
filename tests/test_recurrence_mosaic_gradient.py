@@ -101,6 +101,22 @@ def test_a_bf16_gradient_under_a_decay_a_key_dimension_is_as_exact_as_its_refere
     forward's memories kept."""
 
 
+@pytest.mark.check1_shards(seeds=128, per_task=32)
+def test_kimi_delta_attention_trains_on_a_tpu_cores_bundle_as_exactly_as_its_reference():
+    """`the_mosaic_gradient_is_as_exact_as_its_reference` under a decay a key dimension in bf16 on a TPU
+    core's bundle (`mosaic_tpu.MXU`, a v5e's facts), Pallas TPU's interpreter off a TPU: its intra, own pairs'
+    and key backward's launches their whole-tile forms (`Call.whole_tiles`), its own blocks each head's apart
+    (`intra.own_shape`), held to recorded fla-core's. The template takes the call and its gradient there, so
+    neither is a refusal's check."""
+    case, dtype = 'a decay a key dimension', jnp.bfloat16
+    with generation.assumed('v5e', interpreted=True):
+        with jax.default_device(jax.devices("cpu")[0]):
+            (sample,) = jax.device_get(draw(dtype, 0, **geometry(case, dtype, 'kept')))
+        hooks = case_hooks(case)
+        assert formed('fast', trained)(sample, hooks), "the template refuses the TPU core's gradient"
+        the_mosaic_gradient_is_as_exact_as_its_reference(case, dtype, 'kept')
+
+
 @pytest.mark.check1_shards(seeds=128, per_task=16)
 @interpreted_gradient('a decay a key dimension', 'fp32', 'kept')
 def test_an_fp32_gradient_under_a_decay_a_key_dimension_is_as_exact_as_its_reference():

@@ -343,8 +343,11 @@ def test_a_biased_layer_takes_the_recipes_product_and_rounds_once_after_its_bias
 
 @pytest.mark.parametrize("recipe", RECIPE_NUMERICS)
 def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
-    """`joined.joins` for a `GatedMLP`'s gate and up: joined, NVFP4's one tensor scale for both kernels
-    rounded every gate code to zero; a compile-only A100 joins them where no recipe runs."""
+    """`joined.joins` for a `GatedMLP`'s gate and up, a 2^24 up beside unit gate weights: joined, one NVFP4
+    tensor scale for both kernels rounded every gate code to zero (train 1731); each one's own
+    (`projections.joined_columns`, row 16536) leaves the joined product the projections' apart, and under
+    NVFP4, whose gradients are each one's own, every gradient too, one program's. A compile-only A100 joins
+    them where no recipe runs."""
     from dew.nn.joined import joined_dense, joins
     from dew.nn.kernels.generation import Choice
 
@@ -361,11 +364,75 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     x = jnp.ones((128, 128), jnp.bfloat16)
     params = {"params": {"gate": {"kernel": jnp.ones((128, 128), jnp.float32)},
                          "up": {"kernel": jnp.full((128, 128), 2.0 ** 24, jnp.float32)}}}
+    def gradients(params, x):
+        # Each arm's gradient of one cotangent, its rows apart in sign and size.
+        cotangent = jnp.linspace(-2.0, 3.0, 128 * 2 * 128, dtype=jnp.float32).reshape(128, 2, 128)
+        return [jax.grad(lambda params, x, at=at: jnp.sum(Pair().apply(params, x)[at] * cotangent),
+                         argnums=(0, 1))(params, x) for at in (0, 1)]
+
     with (generation.assumed("sm80"), generation.chosen(gate_up="joined"),
           generation.run_precision(RECIPE_NUMERICS[recipe]), projection_role("mlp")):
         apart, taken = jax.jit(Pair().apply)(params, x)
+        held, joined = jax.jit(gradients)(params, x) if recipe == "nvfp4" else (None, None)
     np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(apart, np.float32))
     np.testing.assert_array_equal(np.asarray(taken[:, 0], np.float32), 128.0)
+    for apart_leaf, joined_leaf in zip(jax.tree.leaves(held), jax.tree.leaves(joined), strict=True):
+        np.testing.assert_array_equal(np.asarray(joined_leaf, np.float32), np.asarray(apart_leaf, np.float32))
+
+
+class _GateUp(nn.Module):
+    """A gate and up 128 wide computing in `dtype` over one input: one product of them where `joined` asks
+    and `joined.joins` takes them, else each its own call."""
+
+    dtype: jnp.dtype
+    joined: bool
+
+    @nn.compact
+    def __call__(self, x):
+        from dew.nn.joined import joined_dense, joins
+        from dew.nn.kernels.generation import Choice
+
+        projections = [Dense(128, dtype=self.dtype, use_bias=False, name=name) for name in ("gate", "up")]
+        if self.joined and joins(projections, Choice.GATE_UP, x):
+            return joined_dense(x, projections, axis=-2)
+        return jnp.stack([projection(x) for projection in projections], axis=-2)
+
+
+def test_projections_joined_over_a_narrowing_cast_sum_their_input_gradients_as_apart():
+    """fp32 rows into a gate and up computing in fp16 under NVFP4, asked joined (`joined.joins`): each
+    call's input cotangent, 40,960 at every entry, is widened back to fp32 before they sum, 81,920, where
+    one product of them would sum them in fp16, to its infinity; the joined arm's input gradient is the
+    apart arm's, bit for bit, every entry finite."""
+    x = jnp.full((128, 256), 0.25, jnp.float32)
+    params = {"params": {name: {"kernel": jnp.full((256, 128), 320.0, jnp.float32)}
+                         for name in ("gate", "up")}}
+    with (generation.assumed("sm80"), generation.chosen(gate_up="joined"),
+          generation.run_precision(RECIPE_NUMERICS["nvfp4"]), projection_role("mlp")):
+        apart, joined = (jax.jit(jax.grad(lambda x, arm=arm: jnp.sum(
+            jnp.asarray(_GateUp(jnp.float16, joined=arm).apply(params, x), jnp.float32))))(x)
+            for arm in (False, True))
+    np.testing.assert_array_equal(np.asarray(joined), np.asarray(apart))
+    assert np.isfinite(np.asarray(apart)).all()
+
+
+def test_projections_under_delayed_nvfp4_read_and_record_each_ones_history_joined_or_not():
+    """Under delayed-scaling NVFP4 each projection quantizes its rows at its own amax history's scale and
+    records their largest magnitude in it (row 12721), which one product of them reads none of: a gate and
+    up asked joined (`joined.joins`) compute and record what they do apart, bit for bit."""
+    x = jnp.asarray(np.random.default_rng(16536).normal(size=(128, 128)), jnp.bfloat16)
+    with (generation.assumed("sm80"), generation.chosen(gate_up="joined"),
+          generation.run_precision(_delayed_nvfp4()), projection_role("mlp")):
+        drawn = _GateUp(jnp.bfloat16, joined=False).init(jax.random.key(0), x)
+        # Histories far above the rows' own largest magnitude, so their scale is not the rows' own.
+        variables = {"params": drawn["params"],
+                     NVFP4_HISTORY: jax.tree.map(lambda history: jnp.full_like(history, 64.0),
+                                                 drawn[NVFP4_HISTORY])}
+        (apart, apart_sown), (joined, joined_sown) = (
+            jax.jit(functools.partial(_GateUp(jnp.bfloat16, joined=arm).apply, mutable=[NVFP4_AMAX]))(
+                variables, x)
+            for arm in (False, True))
+    np.testing.assert_array_equal(np.asarray(joined, np.float32), np.asarray(apart, np.float32))
+    jax.tree.map(np.testing.assert_array_equal, joined_sown, apart_sown)
 
 
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])

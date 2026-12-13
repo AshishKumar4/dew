@@ -18,6 +18,7 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_mosaic_forward as fwd,
     axes,
+    corrections,
     handoffs,
     mosaic,
     persistent as persisting,
@@ -419,7 +420,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                  tmem_columns=tmem_columns))
     tmem = family.product_columns(products) if scopes_products(family) else 0
     tmem_limit = (tmem_columns if tmem_columns is not None else generation.gpu_target().tmem_columns) or 0
-    joined = placed_mod.correction_roles(family, consumers, tmem, tmem_limit)
+    joined = corrections.joined(family, consumers, tmem, tmem_limit)
     # Segment causal forwards when loop bounds fit registers (skip multi-consumer collective walks_scoped).
     segmented = (not (consumers > 1 and family.walks_scoped)
                  and (not family.budgets_registers or (registers is not None and registers
