@@ -1486,9 +1486,12 @@ class Trainer(Generic[Loss, Effects]):
         from dew.held_updates import holds_back
         saved = durable = None
         if checkpoints is not None and self._continued(run, checkpoints) is not None:
-            # A step read from the local tier alone is not yet the persistent store's: its end saves it there.
-            persisted = agreed_same("persisted checkpoint", lambda: current in checkpoints.committed())
-            saved, durable = current, current if persisted else None
+            saved = durable = current
+            # A step resumed from the local tier alone is not yet the persistent store's: its end saves it
+            # there (a state handed to the run is saved by no such rule).
+            if run.resumed is not None and not agreed_same("persisted checkpoint",
+                                                           lambda: current in checkpoints.committed()):
+                durable = None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
                                  kept_paths=leaf_paths(checked(abstract)), skips_nonfinite=skip,
@@ -2172,9 +2175,9 @@ class Trainer(Generic[Loss, Effects]):
             run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
         # A step resumed from its local copy alone saved persistently writes that copy again as one save with
         # it, the scores published for it either tier's.
-        local = run.last_local_saved != current and (
-            run.local_due or (persistent and interval.resumable == current and interval.last_saved != current
-                              and checkpoints.local_directory is not None))
+        promoted = (persistent and interval.resumable == current and interval.last_saved != current
+                    and checkpoints.local_directory is not None and run.last_local_saved != current)
+        local = promoted or (run.local_due and run.last_local_saved != current)
         if not persistent and scores and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
                                run.stop_control)
@@ -2183,7 +2186,7 @@ class Trainer(Generic[Loss, Effects]):
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,
-                local=local, persistent=persistent,
+                local=local, persistent=persistent, promoted=promoted,
                 provisional=not final and plan.evaluates,
                 weights_only=persistent and not run.checkpoint_due and not run.stopped and not full
                 and not (final and plan.checkpoint_final) and bool(winners)

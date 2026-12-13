@@ -112,7 +112,8 @@ def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_
     copy written again with it as one save: a local copy is its host's disk's, which a replaced host loses,
     and the run read the step it resumed as saved there, writing nothing; and the scores its end's
     validation publishes for the persistent save (a plateau's count) are the local copy's too, so a resume
-    continues alike with its disk or without it."""
+    continues alike with its disk or without it. A state handed to a run whose data ends at once promotes
+    none of its directory's steps, and its local copy stays."""
     from dew.training.budget import Plateau
 
     class Two(Counting):
@@ -124,6 +125,9 @@ def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_
     first = local_trainer(tmp_path)
     first.fit(dataset(), steps=2, log_every=100, checkpoint_every=10, checkpoint_final=False)
     assert first.checkpoints.latest == 2 and first.checkpoints.committed() == []
+    handed = local_trainer(tmp_path)
+    handed.fit(dataset(lambda: iter(())), state=handed.initial_state(), steps=4, log_every=100)
+    assert handed.checkpoints.latest == 2 and handed.checkpoints.committed() == []
     local_trainer(tmp_path).fit(dataset(Two, val_batches()), steps=4, log_every=100, checkpoint_every=10,
                                 stop=Plateau("val/loss", evals=1))
     durable = Checkpoints(str(tmp_path / "run"))

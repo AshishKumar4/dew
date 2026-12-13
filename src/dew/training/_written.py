@@ -51,9 +51,11 @@ def saved_checkpoint[L, E](
     provisional: bool = False,
     persistent: bool = True,
     local: bool = False,
+    promoted: bool = False,
 ) -> float:
     """Hold prefetch once for a step's writes. Both tiers use the same gathered cursor,
-    rollout and checked state unless the persistent write keeps only weights."""
+    rollout and checked state unless the persistent write keeps only weights. A step `promoted`, one the
+    local tier alone holds, lands persistently before its local copy is replaced (`save_local` deletes it)."""
     began = time.perf_counter()
     trainer._display.status("writing a checkpoint" if persistent else "writing a local checkpoint")
     metadata = dict(scores or {})
@@ -83,6 +85,8 @@ def saved_checkpoint[L, E](
             trainer._report(CheckpointRequested(checkpoints.directory), step, write)
             interval.saved(step, resumable=not weights_only)
         if local:
+            if promoted:
+                checkpoints.wait()
             event = CheckpointRequested(str(checkpoints.local_directory), local=True)
             trainer._report(event, step,
                             functools.partial(checkpoints.save_local, step, _save=paired, **envelope))
