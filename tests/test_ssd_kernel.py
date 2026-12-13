@@ -55,8 +55,7 @@ from ssd_support import ssd_orbit, stepwise_scan
 
 from dew.algebra.scan import RESET_DECAY
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
-from dew.nn.kernels.recurrence_chunk import ssd_operands
-from dew.nn.kernels.ssd import _chunk_scan
+from dew.nn.kernels.ssd import _chunk_scan, ssd_operands
 
 pytestmark = pytest.mark.kernel
 

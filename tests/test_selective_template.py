@@ -54,10 +54,10 @@ a GPU tier part's prepare states it as the node's GPU runs it (`generation_suppo
 
 
 STATES = 4 if INTERPRETED else 16
-"""The states a least-width case takes (`SHAPES`): natively Mamba's sixteen; interpreted four, the fewest whose
-rows the forward's bulk copies take whole, each state a thread's own loop step as sixteen are, the same code
-(the interpreter walks a state loop a callback an access: 229 of a forked cell's 379 cold CPU-s at sixteen, a
-CPU profile)."""
+"""The states a least-width case takes (`SHAPES`): natively Mamba's sixteen; interpreted four, the fewest
+whose rows the forward's bulk copies take whole, each state a thread's own loop step as sixteen are, the same
+code (the interpreter walks a state loop a callback an access: 229 of a forked cell's 379 cold CPU-s at
+sixteen, a CPU profile)."""
 
 SHAPES = {"interpreted": (1, 70, 256, STATES), "planned": (1, 512, 128, 4),
           "falcon-mamba-7b": (2, 2048, 8192, 16)}
