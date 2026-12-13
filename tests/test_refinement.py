@@ -628,13 +628,20 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False, sibli
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
-@pytest.mark.parametrize("share", [0., 0.25])
-def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(share):
+@pytest.mark.parametrize(("share", "streams"), [(0., 1), (0.25, 1), (0.25, 4)])
+def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(share, streams):
+    """A sampled walk's loss is its passes' cross entropies at their weights plus the term of its endpoints,
+    its query deferred to the walk's chord or its shortcut's halves, memory lanes beside: none at one pass.
+    A hyper-connected decoder's four streams a token are walked, chosen and queried as its tokens (row
+    16547)."""
     from dew.batch import LOOP_PASSES
+    from dew.nn.hyper_connections import HyperConnections
 
     loop = Loop(4, horizon=6, step_norm=False, sampler="spread",
                 rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2))
     model = decoder(loop)
+    if streams > 1:
+        model = model.clone(hyper_connections=HyperConnections(hc_mult=streams))
     refining = LMObjective(model, 6, refinement=RefinementLoss(0.5, target="endpoints"),
                            pass_weights={"first": share}, token_accuracy=False)
     variables = moved_reads(refining.init(jax.random.key(0)), 7)
