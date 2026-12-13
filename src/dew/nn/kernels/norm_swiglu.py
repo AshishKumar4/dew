@@ -762,13 +762,17 @@ def _realized(forward, backward) -> Realization:
     reverse reads saved (`forward(*operands)`), its first-order reverse mode the kernel's own
     (`backward(saved, operands, cotangents)`, `_typed`'s: one cotangent an operand, None for a None operand)
     at the operands' leaves a reverse pass differentiates (`live`), every higher order XLA's of the call's
-    meaning."""
+    meaning. Its value is its primal too, where no derivative is taken: the span declared with its statement
+    (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue)."""
     def pulled(saved, operands, cotangents, live):
         leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents), operands,
                                                         strict=True) if operand is not None]
         return tuple(leaves[index] for index in live)
 
-    return Realization(lambda *operands: forward(*operands)[0], launch=True, forward=forward, pulled=pulled)
+    def value(*operands):
+        return forward(*operands)[0]
+
+    return Realization(value, launch=True, forward=forward, pulled=pulled, primal=value)
 
 
 class _Norm(NamedTuple):
@@ -965,15 +969,54 @@ def _widened(scale):
     return None if scale is None else scale.astype(at_least_fp32(scale.dtype))
 
 
-def _stored(portable, norm: _Norm, at: int):
-    """`portable` given the weight in its stored dtype: a sharded call may have widened it before
-    the map so the transpose can sum its weight partials before rounding."""
-    def stated(*operands):
-        weight = operands[at]
-        stored = None if weight is None else weight.astype(norm.stored)
-        return portable(*operands[:at], stored, *operands[at + 1:])
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Stored:
+    """A fused norm's meaning (its launch's `Statement.meaning`): `portable` given the weight, its `at`th
+    operand, in its stored dtype (a sharded call may have widened it before the map so the transpose can sum
+    its weight partials before rounding); `gated` where a gate is its second operand. Read as the norm it
+    states by a product's prologue (`norm_stage`)."""
+    portable: Callable
+    norm: _Norm
+    at: int
+    gated: bool = False
 
-    return stated
+    def __call__(self, *operands):
+        weight = operands[self.at]
+        stored = None if weight is None else weight.astype(self.norm.stored)
+        return self.portable(*operands[:self.at], stored, *operands[self.at + 1:])
+
+
+class NormStage(NamedTuple):
+    """A fused RMS norm's launch as a product's prologue stage (`norm_stage`): its meaning, XLA's arithmetic
+    of the norm, as a closed program over the launch's operands (`program`), the normed rows its `rows`th
+    output (a seam's second, after its stream)."""
+    program: core.Jaxpr
+    rows: int
+
+
+def norm_stage(equation, shape: tuple[int, ...]) -> NormStage | None:
+    """The prologue stage a fused RMS norm's launch is to a product whose rows are `shape` (`[rows, depth]`):
+    `equation` its value's span, declared with its statement (`derivative_kinds.KernelGlue.declared`, a
+    bound launch's), of a plain norm or a seam's (`rms_norm`, `stream_rms_norm`; no gate) whose rows are
+    `shape`'s; its meaning a program a product's prologue splits as a written norm's (`fused_gemm._split`: the
+    rows' statistic in XLA, their scaling on each loaded tile), its derivative the launch's own. None for any
+    other equation."""
+    from dew.nn.derivative_kinds import marked_call_p
+
+    kind = equation.params.get("kind") if equation.primitive is marked_call_p else None
+    if not isinstance(kind, KernelGlue) or kind.declared is None or kind.layout is None:
+        return None
+    layout, meaning = kind.layout, kind.declared.meaning
+    if not isinstance(meaning, _Stored) or meaning.gated or len(shape) != 2:
+        return None
+    rows, given = meaning.at - 1, programs.shape_of(equation.invars[0])
+    # Its rows those of the product's, every axis but the features' read as one (a `[batch, tokens, features]`
+    # stream's normed into a projection's rows).
+    if (len(given) < 2 or (math.prod(given[:-1]), given[-1]) != tuple(shape) or rows >= len(equation.outvars)
+            or programs.shape_of(equation.outvars[rows]) != given):
+        return None
+    operands = [jax.ShapeDtypeStruct(var.aval.shape, var.aval.dtype) for var in equation.invars]
+    return NormStage(jax.make_jaxpr(lambda *arrays: layout(meaning, *arrays))(*operands), rows)
 
 
 def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *,
@@ -1010,7 +1053,7 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
         return dstream, dstream.astype(operands[1].dtype), dscale
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_stored(portable, norm, 2)),
+                           meaning=_Stored(portable, norm, 2)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, (x, branch, scale), (False, False, True))
 
@@ -1064,7 +1107,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale):
         return (dx, dscale) if gate is None else (dx, dgate, dscale)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_stored(portable, norm, len(operands) - 1)),
+                           meaning=_Stored(portable, norm, len(operands) - 1, gated=gate is not None)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,))
 

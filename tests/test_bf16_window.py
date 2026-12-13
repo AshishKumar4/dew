@@ -175,6 +175,20 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
                                       err_msg=kernel)
 
 
+def test_a_window_product_runs_its_launch_unnamed_where_no_receipt_measured_it_behind():
+    """`gemm.window_product`'s selector (`window.WINDOW`) at 128 output columns: the template's launch on an
+    H100, where no receipt measured it, and XLA's decoded dot on an A100, whose receipt measured the launch
+    behind (row 13647)."""
+    weights = _two_steps()
+    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1))
+    rows = jax.ShapeDtypeStruct((64, weights.shape[0]), jnp.bfloat16)
+    for gpu, kernel in (("sm90", "mosaic"), ("sm80", "xla")):
+        with generation.assumed(gpu), generation.routes() as seen:
+            jax.eval_shape(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32), rows)
+        taken = [route.kernel for route in seen if route.choice == generation.Choice.GROUPED_MATMUL]
+        assert taken == [kernel], (gpu, seen)
+
+
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     """`Bf16Window.columns`, each column's groups, bases and escapes its own; row 15047: a width of no

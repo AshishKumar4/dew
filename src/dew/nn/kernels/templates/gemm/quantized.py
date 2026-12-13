@@ -220,16 +220,22 @@ class QuantizedRows:
     (`hooks.column_local`) where `activation` is none or declared so: its blocks whole at every read-out a
     launch takes (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or
     64). `scale_vectors_after`: the sides from which on two fp32 row vectors scale the sums first
-    (`gemm.nvfp4_block_finished`'s tensor scales)."""
+    (`gemm.nvfp4_block_finished`'s tensor scales). `held`, where given, makes the activation's outputs the
+    call's own (a fused region's consumer ending in a stated quantize, `fused_gemm.Quantizing`): its first
+    `held` returned as they are, its next the rows quantized in their place, any after it as they are, and
+    no rounded product among them."""
 
     activation: Callable | None = None
     out_dtype: Any = jnp.bfloat16
     recipe: str = "blockwise_fp8"
     scale_vectors_after: int | None = None
+    held: int | None = None
 
     def __post_init__(self):
         if jnp.dtype(self.out_dtype).itemsize > 4:
             raise ValueError(f"a quantizing epilogue reads fp32 at most, not {jnp.dtype(self.out_dtype)}")
+        if self.held is not None and self.activation is None:
+            raise ValueError("a quantizing epilogue's held outputs are its activation's")
 
     @property
     def unit(self) -> int:
@@ -247,8 +253,15 @@ class QuantizedRows:
             first, second, *rest = [jax.lax.broadcast_in_dim(s, acc.shape, (0,)) for s in sides[n:]]
             acc, sides = twice_scaled(acc, first, second), (*sides[:n], *rest)
         held, scale = (sides[:-1], sides[-1:]) if self.tensor_scaled else (sides, ())
+        codec = _ROWS_CODECS[self.recipe][0]
+        if self.held is not None and self.activation is not None:
+            with _rounding_as_traced():
+                outs = self.activation(*held, acc.astype(self.out_dtype))
+            outs = outs if isinstance(outs, tuple) else (outs,)
+            return (*outs[:self.held], *codec(outs[self.held].astype(jnp.float32), *scale),
+                    *outs[self.held + 1:])
         rounded, next_rows = _activated(acc, held, self.activation, self.out_dtype)
-        return rounded, *_ROWS_CODECS[self.recipe][0](next_rows, *scale)
+        return rounded, *codec(next_rows, *scale)
 
     def fragment(self, rows, columns, inputs):
         """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""
@@ -284,6 +297,15 @@ _ROWS_CODECS: dict[str, tuple[Callable, int]] = {
 (E4M3 codes, fp32 power-of-two scales a 1 x 128 tile, `projections.rows_quantized`'s), MXFP8 (E4M3 codes,
 E8M0 scale bytes every 32, `formats.MxFp8.quantized`'s) and NVFP4 (E2M1 codes, E4M3 scale bytes every 16
 at a tensor scale, `formats.NvFp4Block.quantized`'s)."""
+
+
+def rows_forms(recipe: str) -> tuple[Form | None, Form]:
+    """How a launch stores a recipe's rows its codec quantizes (`_ROWS_CODECS`, `Hooks.out_forms`): its codes
+    a tile, NVFP4's two a byte (`Form.packed`), then its block scales one a row each block of the codec's
+    columns, transposed, as the next block-scaled product reads them. The one statement a recipe chain's
+    epilogue (`projections`) and a fused quantizing stage (`quantize_stage`) store by."""
+    codes = Form(2, packed=True) if recipe == "nvfp4" else None
+    return codes, Form(_ROWS_CODECS[recipe][1], transposed=True)
 
 
 def _activated(acc: jax.Array, sides: tuple, activation, out_dtype) -> tuple[jax.Array, jax.Array]:
@@ -361,6 +383,33 @@ class QuantizeStage(NamedTuple):
     block: int
     forms: tuple[Form | None, ...]
 
+    @property
+    def scaled(self) -> bool:
+        """Whether it reads a supplied tensor scale, a side one a row (`QuantizedRows.tensor_scaled`'s)."""
+        return self.recipe == "nvfp4"
+
+    def rows(self, consumer: Callable, held: int, out_dtype) -> QuantizedRows:
+        """The epilogue running `consumer(*sides, product)` (the product in `out_dtype`), its outputs the
+        call's others (`held` of them) then the values this stage quantizes, and the recipe's codec on those
+        values (`QuantizedRows`: bitwise the stated quantize's, its codes then block scales, each a byte
+        broadcast across its block, which the stage's `forms` store), at a supplied tensor scale, the last
+        side, where it reads one."""
+        return QuantizedRows(consumer, out_dtype, self.recipe, held=held)
+
+    def outputs(self, codes: jax.Array, scales: jax.Array, *scale: jax.Array) -> list[jax.Array]:
+        """The stated quantize's own outputs (`formats.MxFp8`'s or `NvFp4Block`'s leaves) from what a launch
+        stored in its `forms`: the codes' bytes as their float codes, two a byte unpacked, and the scales,
+        stored transposed, in the quantize's layout; NVFP4's supplied tensor scale its third."""
+        from dew.nn.kernels.formats import MxFp8, NvFp4Block
+
+        if self.recipe == "mxfp8":
+            stated = MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
+                           jax.lax.bitcast_convert_type(scales.T, jnp.float8_e8m0fnu))
+        else:
+            stated = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn),
+                                       *scale)
+        return jax.tree.leaves(stated)
+
 
 def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
     """The quantizing epilogue stage a stated block-scaled quantize (`derivative_kinds.Quantized`:
@@ -377,10 +426,10 @@ def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
             or (kind.format == "nvfp4") != kind.scaled):
         return None
     values, *scales = (getattr(var.aval, "shape", None) for var in equation.invars)
-    if values != tuple(shape) or len(shape) != 2 or shape[1] % kind.block or scales != [()] * kind.scaled:
+    if (values != tuple(shape) or len(shape) != 2 or kind.block != _ROWS_CODECS[kind.format][1]
+            or shape[1] % kind.block or scales != [()] * kind.scaled):
         return None
-    codes = Form(2, packed=True) if kind.format == "nvfp4" else None
-    return QuantizeStage(kind.format, kind.block, (codes, Form(kind.block, transposed=True)))
+    return QuantizeStage(kind.format, kind.block, rows_forms(kind.format))
 
 
 def forms_of(out_forms: tuple | None, dtypes: tuple) -> tuple:
@@ -599,14 +648,14 @@ def output_bytes(dtypes: tuple, out_forms) -> float:
     return stored_bytes(dtypes, forms_of(out_forms, tuple(jnp.dtype(dtype) for dtype in dtypes)))
 
 
-def stored_bytes(dtypes: tuple, forms: tuple) -> float:
+def stored_bytes(dtypes: tuple, forms: tuple | None) -> float:
     """The bytes a call's outputs store an element of its output: each dtype's over its form's divisor
     (a packed output's two codes a byte, a reduced one's a value a block), none where a form is None."""
     return sum(jnp.dtype(dtype).itemsize / (1 if form is None else form.divisor)
                for dtype, form in zip(dtypes, forms or (None,) * len(dtypes), strict=True))
 
 
-def stored_all(outs, forms: tuple):
+def stored_all(outs, forms: tuple | None):
     """A call's outputs each as its form stores it (`stored`), the outputs as they are where none states
     one: a several-output call's alone (`forms_of`)."""
     if not forms:
