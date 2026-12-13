@@ -138,8 +138,7 @@ def _in_last_frame(local, starts, documents):
     else:
         firsts = jnp.asarray(documents[0], jnp.int32)
         beyond = rows_like(jnp.full((batch, 1), length, jnp.int32), firsts)
-        following = jnp.concatenate([firsts[:, 1:], beyond],
-                                    axis=1)
+        following = jnp.concatenate([firsts[:, 1:], beyond], axis=1)
         ending = jnp.clip(following - 1, 0, length - 1)
     owned = tuple(-gather_positions(part, ending) for part in local)
     return scan.rotation(*relative), scan.rotation(*owned)
@@ -528,7 +527,8 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     # documents, a pair of a later one took its decays as a difference of the earlier ones' (PaTH's row
     # 7609: a first document's -2^30 rounded the next one's to nothing). A token whose decay vanishes cuts
     # a head's as a document's start does (`scan.vanished`).
-    begins = rows_like(jnp.zeros((batch, length), bool), query) if starts is None else jnp.asarray(starts, bool)
+    begins = (rows_like(jnp.zeros((batch, length), bool), query) if starts is None
+              else jnp.asarray(starts, bool))
     g, cut = scan.vanished(jnp.asarray(g, work))
     cut = cut | begins[..., None]
     cut_laid = laid(cut)
