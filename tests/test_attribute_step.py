@@ -1,10 +1,7 @@
 """tools/attribute_step.py: where a profiled step's device time goes, by part and kind.
 
-The rows here are a Qwen3.5-0.8B training step's own, on an A100: XProf's hlo_stats
-rows and the optimized HLO they ran, cut to the instructions each case reads. A kind is read
-from the op, never from its operands' names, which its expression also holds: FlashAttention's
-backward takes an operand called `%input_concatenate_fusion.8` and is attention, not a layout
-move, and a weight-gradient GEMM traced at `up_proj/transpose` is a GEMM.
+A profile can attribute one operation through the XProf table, another only through
+its kernels. Exercise both sources with the HLO each capture needs.
 """
 
 import json
@@ -26,61 +23,15 @@ computation it calls defined."""
 
 MODULE = """HloModule jit_step
 
-""" + ADD + """
-%fused_multiply_transpose.8 (param_0: f32[8,16,3072], param_1: f32[8,16,48,64]) -> f32[8,16,3072] {
-  %param_1 = f32[8,16,48,64]{3,2,1,0} parameter(1)
-  %exp.178 = f32[8,16,48,64]{3,2,1,0} exponential(%param_1)
-  %transpose.12 = f32[8,48,64,16]{3,2,1,0} transpose(%exp.178), dimensions={0,2,3,1}
-  %param_0 = f32[8,16,3072]{2,1,0} parameter(0)
-  ROOT %multiply.3 = f32[8,16,3072]{2,1,0} multiply(%param_0, %param_0)
-}
-
-%fused_convert.83 (param_0.1: f32[8,3072,8,256]) -> bf16[8,3072,8,256] {
-  %param_0.1 = f32[8,3072,8,256]{3,2,1,0} parameter(0)
-  ROOT %convert.4 = bf16[8,3072,8,256]{3,2,1,0} convert(%param_0.1)
-}
-
-%fused_reduce.89 (param_0.2: f32[8,16,3072]) -> f32[8,16] {
-  %param_0.2 = f32[8,16,3072]{2,1,0} parameter(0)
-  %constant.1 = f32[] constant(0)
-  ROOT %reduce.7 = f32[8,16]{1,0} reduce(%param_0.2, %constant.1), dimensions={2}, to_apply=%add
+ENTRY %main.1 {
+  %p0 = bf16[8,3072,8,256]{3,2,1,0} parameter(0)
+  %bitcast.remat.237 = bf16[1024,4096]{1,0} parameter(1)
+  %bitcast.2097.0 = bf16[4096,3584]{1,0} parameter(2)
+  %custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call(%bitcast.remat.237, \
+%bitcast.2097.0), custom_call_target="__cublas$lt$matmul"
+  ROOT %copy.5 = bf16[8,3072,8,256]{2,3,1,0} copy(%p0)
 }
 """
-ENTRY = [
-    "  %p0 = bf16[8,3072,8,256]{3,2,1,0} parameter(0)",
-    "  %a = f32[8,16,3072]{2,1,0} parameter(1)",
-    "  %b = f32[8,16,48,64]{3,2,1,0} parameter(2)",
-    "  %c = f32[8,16,3072]{2,1,0} parameter(3)",
-    "  %input_concatenate_fusion.8 = bf16[8,3072,8,256]{3,2,1,0} parameter(4)",
-    "  %bitcast.13109.0 = bf16[8,16,2800,64]{3,2,1,0} parameter(5)",
-    "  %bitcast.13113.0 = bf16[8,16,2800,64]{3,2,1,0} parameter(6)",
-    "  %bitcast.478.0 = f32[6144,64,128]{2,1,0} parameter(7)",
-    "  %bitcast.remat.237 = bf16[1024,4096]{1,0} parameter(8)",
-    "  %bitcast.2097.0 = bf16[4096,3584]{1,0} parameter(9)",
-    "  %loop_convert_fusion.83 = bf16[8,3072,8,256]{3,2,1,0} fusion(%p0), kind=kLoop, "
-    "calls=%fused_convert.83",
-    "  %ffi_call.114 = (bf16[8,3072,8,256]{3,2,1,0}, bf16[8,3072,8,256]{3,2,1,0}) custom-call("
-    "%loop_convert_fusion.83, %input_concatenate_fusion.8), custom_call_target=\"dew_flash_mha_bwd\", "
-    "api_version=API_VERSION_TYPED_FFI",
-    "  %dot_product_attention_bwd.144 = (bf16[8,16,2800,64]{3,1,2,0}, u8[0]{0}) custom-call("
-    "%bitcast.13109.0, %bitcast.13113.0), custom_call_target=\"__cudnn$fmhaSoftmaxBackward\"",
-    "  %pallas_call.525 = (f32[6144,64,128]{2,1,0}) custom-call(%bitcast.478.0), "
-    "custom_call_target=\"__gpu$xla.gpu.triton\"",
-    "  %custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call(%bitcast.remat.237, "
-    "%bitcast.2097.0), custom_call_target=\"__cublas$lt$matmul\"",
-    "  %input_multiply_transpose_fusion.8 = f32[8,16,3072]{2,1,0} fusion(%a, %b), kind=kInput, "
-    "calls=%fused_multiply_transpose.8",
-    "  %input_reduce_fusion.89 = f32[8,16]{1,0} fusion(%c), kind=kInput, calls=%fused_reduce.89",
-    "  ROOT %copy.5 = bf16[8,3072,8,256]{2,3,1,0} copy(%p0)",
-]
-MODULE += "ENTRY %main.1 {\n" + "\n".join(ENTRY) + "\n}\n"
-
-
-def row(name, expression, framework, category="custom-call"):
-    """An hlo_stats row as XProf writes it, its expression cut where XProf cuts it."""
-    return {"hlo_op_name": name, "hlo_op_expression": expression[:400], "tf_op_name": framework,
-            "category": category}
-
 
 TRACED = ('metadata={op_name="jit(step)/transpose(jvp(MultimodalTransformer.hidden_states))/'
           'language_model.hidden_states/layers_3/input_layernorm/OP" '
@@ -113,16 +64,14 @@ COLUMNS = ["program_id", "category", "hlo_op_name", "hlo_op_expression", "tf_op_
 """XProf's hlo_stats columns every capture here reports, in its order."""
 
 
-def captured(tmp_path, cells, peak: float, extra: tuple[str, ...] = ()):
-    """A capture's reports under `tmp_path`/profile, as XProf writes them: `cells`, rows of `COLUMNS` and
-    then the `extra` columns, and a roofline of `peak` GFLOP/s. Returns the reports directory."""
+def captured(tmp_path, cells, peak: float = 1e6):
+    """Write or replace the XProf tables without changing the kernel timeline."""
     reports = tmp_path / "profile" / "capture-a" / "reports"
-    reports.mkdir(parents=True)
+    reports.mkdir(parents=True, exist_ok=True)
     (reports / "hlo_stats.json").write_text(json.dumps([{
-        "cols": [{"id": name} for name in (*COLUMNS, *extra)],
+        "cols": [{"id": name} for name in COLUMNS],
         "rows": [{"c": [{"v": value} for value in values]} for values in cells]}]))
     (reports / "roofline_model.json").write_text(json.dumps({"p": {"peak_flop_rate": peak}}))
-    return reports
 
 
 def traced(tmp_path, kernels):
@@ -154,32 +103,38 @@ def traced(tmp_path, kernels):
     (run / "host.xplane.pb").write_bytes(ProfileData.text_proto_to_serialized_xspace(text))
 
 
-def dumped(tmp_path, name: str, text: str):
-    """An XLA dump directory under `tmp_path` holding one optimized module `name`."""
-    dump = tmp_path / "hlo"
-    dump.mkdir()
-    (dump / name).write_text(text)
-    return dump
+BENCHMARK = {"model_flops_per_step": 2.5e11, "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}
+GEMM = "%custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call()"
 
 
-def attributed(tmp_path, dump, *arguments: str) -> dict:
-    """The attribution's time section, the tool run as a person runs it on the capture and `dump`, with
-    `arguments`."""
+def attributed(tmp_path, module=None, *, program=15, entry=None) -> dict:
+    """Run the tool against a capture and any matching module and benchmark entry."""
     out = tmp_path / "attribution.json"
-    assert attribute.main(["--trace", str(tmp_path / "profile"), "--hlo", str(dump), "--out", str(out),
-                           *arguments]) == 0
+    command = ["--trace", str(tmp_path / "profile"), "--out", str(out)]
+    if module is not None:
+        dump = tmp_path / "hlo"
+        dump.mkdir(exist_ok=True)
+        (dump / f"module_{program:04d}.jit_step.sm_8.0_gpu_after_optimizations.txt").write_text(module)
+        command.extend(("--hlo", str(dump)))
+    if entry is not None:
+        path = tmp_path / "entry.json"
+        path.write_text(json.dumps(entry))
+        command.extend(("--entry", str(path)))
+    assert attribute.main(command) == 0
     return json.loads(out.read_text())["time"]
 
 
-def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
-    """A multi-output fusion carries no op_name of its own (otherwise counted as "other"): its part
-    and direction come from the ops fused inside it."""
+def nameless(tmp_path, module=NAMELESS, source=""):
     fusion = ("%input_reduce_fusion.4 = (f32[8,3072]{1,0}, f32[8,3072,1024]{2,1,0}) "
               "fusion(f32[8,3072,1024]{2,1,0} %p0)")
-    captured(tmp_path, [("15", "input fusion", "input_reduce_fusion.4", fusion, "", "1", 2000.0, "")],
+    captured(tmp_path, [("15", "input fusion", "input_reduce_fusion.4", fusion, "", "1", 2000.0, source)],
              311869.0)
-    time = attributed(tmp_path, dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt",
-                                       NAMELESS))
+    return attributed(tmp_path, module)
+
+
+def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
+    """A multi-output fusion takes the part and direction of the operators it fuses."""
+    time = nameless(tmp_path)
     assert time["by_part_kind_ms"] == {"norm": {"reduce": 2.0}}
     assert time["by_part_ms"] == {"norm": {"backward": 2.0}}
     # Its name and source its fused ops', so the op is found in the model's code from the split alone.
@@ -191,15 +146,10 @@ def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
 def test_a_nameless_fusions_name_and_frame_are_one_fused_ops_together(tmp_path):
     """The name and frame a nameless fusion is reported by are one of its fused ops' together, whatever
     frame XProf's row states beside them (another op's), each whole where it holds a space."""
-    fusion = ("%input_reduce_fusion.4 = (f32[8,3072]{1,0}, f32[8,3072,1024]{2,1,0}) "
-              "fusion(f32[8,3072,1024]{2,1,0} %p0)")
     elsewhere = "<div class='source-info' title='/root/dew/src/dew/nn/mlp.py:7'>mlp.py:7</div>"
-    captured(tmp_path, [("15", "input fusion", "input_reduce_fusion.4", fusion, "", "1", 2000.0,
-                         elsewhere)], 311869.0)
     spaced = NAMELESS.replace("input_layernorm/", "gate mixer/").replace("/root/dew/",
                                                                          "/root/my project/dew/")
-    time = attributed(tmp_path, dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt",
-                                       spaced))
+    time = nameless(tmp_path, spaced, elsewhere)
     [record] = time["top_ops"]
     assert record["framework"].endswith("layers_3/gate mixer/mul"), record
     assert record["source"] == "dew/nn/attention.py:292", record
@@ -241,8 +191,7 @@ def test_a_fusion_that_reads_optimizer_state_is_the_optimizers(tmp_path):
     captured(tmp_path, [("3", "loop fusion", "loop_convert_fusion.7", fusion,
                          "jit(step)/convert_element_type", "1", 3000.0, "src/dew/training/narrow.py:94")],
              311869.0)
-    time = attributed(tmp_path, dumped(tmp_path, "module_0003.jit_step.sm_8.0_gpu_after_optimizations.txt",
-                                       UPDATE))
+    time = attributed(tmp_path, UPDATE, program=3)
     assert time["by_part_kind_ms"] == {"optimizer": {"elementwise": 3.0}}
     # A capture with no accelerator timeline (no trace here) says so: its device time is unknown, not 0.
     assert time["device_busy_ms_per_step"] is None and time["op_self_time_ms_per_step"] == 3.0
@@ -256,19 +205,11 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
     captured(tmp_path, [("15", "custom-call", "custom-call.1", gemm, "jit(step)/dot_general", "1", 1000.0,
                          "")], 3742430.0)
     traced(tmp_path, [("Stream #14(Compute)", "cublas_gemm", 0, 1, 15)])
-    entry = tmp_path / "entry.json"
-    entry.write_text(json.dumps({"model_flops_per_step": 2.5e11,
-                                 "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}))
-    out = tmp_path / "attribution.json"
-    command = ["--trace", str(tmp_path / "profile"), "--out", str(out), "--entry", str(entry)]
-    assert attribute.main(command) == 0
-    time = json.loads(out.read_text())["time"]
+    time = attributed(tmp_path, entry=BENCHMARK)
     assert time["peak_gflops"] == 500e3
     assert time["mfu_bf16_of_device_time"] == time["mfu_mixed_of_device_time"] == 0.5
     assert time["bf16_equiv_throughput_tflops"] == 250.0
-    entry.write_text(json.dumps({"model_flops_per_step": 2.5e11}))
-    assert attribute.main(command) == 0
-    time = json.loads(out.read_text())["time"]
+    time = attributed(tmp_path, entry={"model_flops_per_step": 2.5e11})
     assert time["xprof_peak_gflops"] == 3742430.0
     assert (time["peak_gflops"], time["mfu_bf16_of_device_time"], time["mfu_mixed_of_device_time"],
             time["gemm_lost_ms"], time["gemm_fraction_of_peak"]) == (None, None, None, None, None)
@@ -284,20 +225,14 @@ def test_the_step_program_is_the_one_the_device_timeline_spent_most_on(tmp_path)
     step = ("15", "custom-call", "custom-call.1", gemm, "jit(step)/dot_general", "1", 400.0, "")
     bookkeeping = ("99", "fusion", "fusion.1", "%fusion.1 = f32[] fusion()", "jit(bookkeep)/add", "1", 900.0,
                    "")
-    out, command = tmp_path / "attribution.json", ["--trace", str(tmp_path / "profile")]
-    captured(tmp_path, [step, bookkeeping], 1e6)
+    captured(tmp_path, [step, bookkeeping])
     traced(tmp_path, [("Stream #14(Compute)", "cublas_gemm", 0, 3, 15),
                       ("Stream #14(Compute)", "add", 3, 3.1, 99)])
-    assert attribute.main([*command, "--out", str(out)]) == 0
-    time = json.loads(out.read_text())["time"]
+    time = attributed(tmp_path)
     assert time["step_program"] == "15" and time["device_busy_ms_per_step"] == 3.0, time
     assert time["by_kind_ms"], time
-    for report in (tmp_path / "profile" / "capture-a" / "reports").iterdir():
-        report.unlink()
-    (tmp_path / "profile" / "capture-a" / "reports").rmdir()
-    captured(tmp_path, [bookkeeping], 1e6)
-    assert attribute.main([*command, "--out", str(out)]) == 0
-    time = json.loads(out.read_text())["time"]
+    captured(tmp_path, [bookkeeping])
+    time = attributed(tmp_path)
     assert time["step_program"] == "15" and time["by_kind_ms"] == {"unattributed": 3.0}, time
     assert (time["gemm_fraction_of_peak"], time["gemm_lost_ms"]) == (None, None), time
 
@@ -315,14 +250,9 @@ def test_a_step_xprofs_table_holds_no_row_of_is_split_from_its_own_kernels(tmp_p
                       ("Stream #14(Compute)", "loop_add", 2, 2.5, 15, "fusion.999"),
                       ("Stream #14(Compute)", "memset", 2.5, 2.75, 15),
                       ("Stream #14(Compute)", "gemm_kernel", 3, 3.1, 99, "custom-call.1589")])
-    gemm = "%custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call()"
-    captured(tmp_path, [("99", "custom-call", "custom-call.1589", gemm, "jit(bookkeep)/dot_general", "10",
-                         900.0, "")], 1e6)
-    entry = tmp_path / "entry.json"
-    entry.write_text(json.dumps({"model_flops_per_step": 2.5e11,
-                                 "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}))
-    dump = dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt", MODULE)
-    time = attributed(tmp_path, dump, "--entry", str(entry))
+    captured(tmp_path, [("99", "custom-call", "custom-call.1589", GEMM, "jit(bookkeep)/dot_general", "10",
+                         900.0, "")])
+    time = attributed(tmp_path, MODULE, entry=BENCHMARK)
     assert time["step_program"] == "15" and time["by_kind_ms"] == {"gemm": 2.0, "unattributed": 0.75}, time
     assert time["op_self_time_ms_per_step"] == 2.75, time
     [gemm_op] = [record for record in time["top_ops"] if record["kind"] == "gemm"]
@@ -337,26 +267,18 @@ def test_a_step_xprofs_table_holds_some_ops_of_is_split_with_its_other_ops_kerne
     command buffers in part), the other's time is its kernels', so the split is the step's whole, and what
     reads the GEMMs whole (their loss, fraction of peak, FP8 share) is unknown: the table's one GEMM is no
     reading of all of them (row 15831). A table holding every op the kernels name keeps its own reading."""
-    gemm = "%custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call()"
-    reported = ("15", "custom-call", "custom-call.1589", gemm, "jit(step)/dot_general", "10", 2000.0, "")
+    reported = ("15", "custom-call", "custom-call.1589", GEMM, "jit(step)/dot_general", "10", 2000.0, "")
     traced(tmp_path, [("Stream #14(Compute)", "gemm_kernel", 0, 2, 15, "custom-call.1589"),
                       ("Stream #14(Compute)", "loop_add", 2, 2.5, 15, "fusion.999")])
-    reports = captured(tmp_path, [reported], 1e6)
-    entry = tmp_path / "entry.json"
-    entry.write_text(json.dumps({"model_flops_per_step": 2.5e11,
-                                 "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}))
-    dump = dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt", MODULE)
-    time = attributed(tmp_path, dump, "--entry", str(entry))
+    captured(tmp_path, [reported])
+    time = attributed(tmp_path, MODULE, entry=BENCHMARK)
     assert time["by_kind_ms"] == {"gemm": 2.0, "unattributed": 0.5}, time
     assert (time["gemm_fraction_of_peak"], time["gemm_lost_ms"], time["fp8_gemm_flops_per_step"],
             time["mfu_mixed_of_device_time"]) == (None, None, None, None), time
-    for report in reports.iterdir():
-        report.unlink()
-    reports.rmdir()
     added = ("15", "loop fusion", "fusion.999", "%fusion.999 = f32[] fusion()", "jit(step)/add", "10", 500.0,
              "")
-    captured(tmp_path, [reported, added], 1e6)
-    time = attributed(tmp_path, dump, "--entry", str(entry))
+    captured(tmp_path, [reported, added])
+    time = attributed(tmp_path, MODULE, entry=BENCHMARK)
     assert time["gemm_fraction_of_peak"] is not None and time["fp8_gemm_flops_per_step"] is not None, time
 
 
