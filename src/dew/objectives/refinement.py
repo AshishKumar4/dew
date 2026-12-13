@@ -442,8 +442,8 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             owned = owners(rows, documents, segments)
         if real is not None:
             owned = jnp.where(real, owned, -1)
-        # A token's streams past its tokens (a hyper-connected decoder's `[rows, S, M, D]`) are its own, summed
-        # with its width.
+        # A token's streams past its tokens (a hyper-connected decoder's `[rows, S, M, D]`) are its own,
+        # summed with its width.
         flat = (walk.first.shape[0], rows, math.prod(tokens), -1)
         site_model = sites.get(site, model)
         first: FieldPoint = walk.first
