@@ -13,6 +13,7 @@ import logging
 import re
 import threading
 import time
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -215,6 +216,10 @@ autotune cache in UPDATE mode, and an empty autotune results dump, while every d
 picked the same algorithms and ran bit for bit (jaxlib 0.12, UB-PICKS2-a100, 11-19). A jaxlib that stores
 them (row 8527) retires `at_run_time`'s refusal."""
 
+_CONVOLVING: weakref.WeakKeyDictionary[jax.stages.Compiled, bool] = weakref.WeakKeyDictionary()
+"""Whether each GPU program Dew compiled (`xla_compiled`) holds a convolution, as its StableHLO states it
+(`_requirements`): what `left_at_run` reads of a program beyond what XLA serializes to read."""
+
 
 def at_run_time(lowered: jax.stages.Lowered) -> bool:
     """Whether `lowered`, compiled for its target, leaves a choice to run time that its device's own compile
@@ -231,12 +236,17 @@ def left_at_run(compiled: jax.stages.Compiled) -> bool:
     config's `algo_id` -1), as every compile without the GPU leaves it (`DEVICELESS_CONVOLUTION_PICKS`):
     an executable compiled ahead that its load must not take (`dew.training.ahead.AheadOfTime.at_run`),
     each module's instructions read through XLA's own schema (`dew.telemetry.hlo.instructions`) and a call's
-    kind by the one table of custom call targets (`instrumentation.custom_call_kind`)."""
-    from dew.telemetry import hlo
+    kind by the one table of custom call targets (`instrumentation.custom_call_kind`). A program beyond what
+    XLA serializes to read (`hlo.compiled_modules`) is read by its StableHLO as Dew's compile read it
+    (`_CONVOLVING`), and one Dew did not compile is taken to leave one where its compile had no GPU."""
     from dew.telemetry.instrumentation import custom_call_kind
 
-    executable = compiled.runtime_executable()
-    for module in [] if executable is None else executable.hlo_modules():
+    modules = hlo.compiled_modules(compiled)
+    if modules is None:
+        placed = jax.tree.leaves(compiled.output_shardings)
+        return (not DEVICELESS_CONVOLUTION_PICKS and _CONVOLVING.get(compiled, True) and bool(placed)
+                and deviceless(next(iter(placed[0].device_set))))
+    for module in modules:
         for read in hlo.instructions(module):
             proto = read.proto
             if read.opcode != "custom-call" or custom_call_kind(proto.custom_call_target) != "convolution":
@@ -365,11 +375,14 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     def compile() -> jax.stages.Compiled:
         try:
             with _COMPILE_SLOTS.held(background=background), _IN_FLIGHT.compiling(lowered, compiled_with):
-                return lowered.compile(_applied(lowered, compiled_with))
+                compiled = lowered.compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, str(error)):
                 raise Untuned(str(error), lowered) from error
             raise
+        if devices is not None:
+            _CONVOLVING[compiled] = _requirements(lowered).convolution
+        return compiled
 
     held = _COMPILED_ONCE.get()
     return compile() if held is None else held.compiled(held.key(lowered, compiled_with), compile)
@@ -682,11 +695,13 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
     layout's copy, a collective resharding it, an output over its parameter), and a launch reading before its
     wait may run beside the launch writing it. An engine stating its weights settled checks its compiled step
     so before it runs it."""
-    runtime = compiled.runtime_executable()
-    if runtime is None:
-        raise SettledWritten("a compile of no executable states no program to check its settled reads in")
-    (module,) = runtime.hlo_modules()
-    proto: Any = hlo.message_class("xla.HloModuleProto").FromString(module.as_serialized_hlo_module_proto())
+    modules = hlo.compiled_modules(compiled)
+    if not modules:
+        raise SettledWritten("a compile of no executable states no program to check its settled reads in"
+                             if modules is not None else "the compiled program is beyond the 2 GiB XLA "
+                             "serializes, so its settled reads cannot be read to check")
+    (module,) = modules
+    proto: Any = hlo.module_proto(module)
     instructions = {each.id: each for computation in proto.computations for each in computation.instructions}
     within = {each.id: computation.id
               for computation in proto.computations for each in computation.instructions}

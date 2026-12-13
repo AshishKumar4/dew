@@ -14,12 +14,17 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     """The mesh a captured launch (`capture`) is replayed on: the one its abstract values are placed on, as
     the trace's concrete mesh (`jax.set_mesh`) or its target run (`targeting`) holds it, else as compile-only
     GPUs of `device`'s generation do (a trace under an abstract mesh alone, `jax.sharding.use_abstract_mesh`),
-    `device` itself for a mesh of one; `device` alone for a launch placed on no mesh. None where its values
-    are placed on meshes of two shapes."""
+    `device` itself for a mesh of one; `device` alone for a launch placed on no mesh. Each axis is of the
+    type its values were placed under (`Explicit` where values of the shape are placed on both an `Explicit`
+    and an `Auto` mesh), whatever the mesh held types it. None where its values are placed on meshes of two
+    shapes."""
     from jax._src import mesh as mesh_lib
+    from jax.sharding import AxisType
 
-    placed = {tuple(aval.sharding.mesh.shape.items()): aval.sharding.mesh for aval in _avals(closed)
-              if getattr(aval, "sharding", None) is not None and not aval.sharding.mesh.empty}
+    meshes = [aval.sharding.mesh for aval in _avals(closed)
+              if getattr(aval, "sharding", None) is not None and not aval.sharding.mesh.empty]
+    placed = {tuple(mesh.shape.items()): mesh
+              for mesh in sorted(meshes, key=lambda mesh: mesh.axis_types.count(AxisType.Explicit))}
     if not placed:
         return jax.sharding.Mesh([device], ("launch",))
     if len(placed) > 1:
@@ -28,13 +33,16 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     held = (mesh_lib.get_concrete_mesh(), report._TARGETED.get())
     found = next((mesh for mesh in held if mesh is not None and not mesh.empty
                   and tuple(mesh.shape.items()) == shape), None)
+    # A shard_map's axes are manual within it alone: the replay's own shard_map makes them so again, over
+    # axes of the mesh held's type, or `Auto`.
+    unmapped = (AxisType.Auto,) * len(abstract.axis_types) if found is None else found.axis_types
+    kinds = tuple(given if kind == AxisType.Manual else kind
+                  for kind, given in zip(abstract.axis_types, unmapped, strict=True))
     if found is not None:
-        return found
+        return found if found.axis_types == kinds else jax.sharding.Mesh(
+            found.devices, found.axis_names, axis_types=kinds)
     devices = ([device] if abstract.size == 1 else
                generation.compile_only_gpus(generation.device_target(device).generation, abstract.size))
-    # A shard_map's axes are manual within it alone: the replay's own shard_map makes them so again.
-    kinds = tuple(jax.sharding.AxisType.Auto if kind == jax.sharding.AxisType.Manual else kind
-                  for kind in abstract.axis_types)
     return jax.sharding.Mesh(np.array(devices).reshape(abstract.axis_sizes), abstract.axis_names,
                              axis_types=kinds)
 

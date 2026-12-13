@@ -29,13 +29,18 @@ import functools
 import importlib
 import importlib.resources
 import itertools
+import logging
 import re
 from collections.abc import Iterator, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+import jax
+
 if TYPE_CHECKING:
     from google.protobuf.descriptor_pool import DescriptorPool
     from google.protobuf.message import Message
+
+_log = logging.getLogger(__name__)
 
 XLA_COMMIT = "97b8433b3ed82b78b742f751d2c7f510e5d78d25"
 """The openxla/xla commit whose xla/xla_data.proto, xla/service/metrics.proto and xla/service/hlo.proto
@@ -264,6 +269,34 @@ def scheduled(module: HloModule | bytes) -> dict[str, tuple[str, ...]]:
              for computation in proto.computations}
     return {named[number][0]: tuple(named[number][1][each] for each in sequence.instruction_ids)
             for number, sequence in proto.schedule.sequences.items() if number in named}
+
+
+_BEYOND_SERIALIZATION = "supported protobuff size of 2 GiB"
+"""What XLA's PJRT C API says, as a `RESOURCE_EXHAUSTED` error, of an executable's optimized program beyond
+the 2 GiB protobuf serializes (`PJRT_Executable_OptimizedProgram`, spelt as XLA spells it)."""
+
+
+def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule] | None:
+    """The optimized HLO modules of `compiled`'s executable, none where its compile holds no executable;
+    None where its program is beyond the 2 GiB protobuf serializes, which a PJRT plugin's client (a GPU's,
+    a TPU's) copies each module through: a large model's step, which no reader of its module reads."""
+    executable = compiled.runtime_executable()
+    if executable is None:
+        return []
+    try:
+        return executable.hlo_modules()
+    except jax.errors.JaxRuntimeError as error:
+        if _BEYOND_SERIALIZATION not in str(error):
+            raise
+        _unread_module()
+        return None
+
+
+@functools.cache
+def _unread_module() -> None:
+    """Says, once a process, that a compiled program's module is beyond what XLA serializes to read."""
+    _log.warning("a compiled program is beyond the 2 GiB XLA serializes its module in: its live buffers, "
+                 "collectives and kernels' reads go unread from its module")
 
 
 def module_proto(module: HloModule | bytes) -> Message:
