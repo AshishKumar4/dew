@@ -34,6 +34,7 @@ from dew.nn.kernels.templates import (
     block_reads,
     bodies,
     emission,
+    exponentials,
     handoffs,
     inline_forms,
     outputs,
@@ -81,10 +82,12 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
            model_flops: int | None = None, prefetched: Callable | None = None,
-           model: resources.RegisterModel | None = None, roles: bool = False) -> Callable:
+           model: resources.RegisterModel | None = None, roles: bool = False, emulated: int = 0) -> Callable:
     """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
     axis even at size one. A single consumer using the lane-level pipeline has no such axis
-    (`warpgroups=None`). Only native launches need the compiler's cost and register model."""
+    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated`, a
+    launch config's (so its name carries it), the columns of each fp32 tile's exponential its body emulates
+    on the lanes (`exponentials.split_launch`, `emulated_columns`)."""
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
@@ -96,6 +99,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
                             cost_estimate=emission.built_with(cost), **axes)
+    built = exponentials.split_launch(built, emulated)
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,

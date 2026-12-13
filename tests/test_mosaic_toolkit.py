@@ -1866,8 +1866,29 @@ def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
         wanted = exponentials.exp2_split(wanted - 1.0, emulated=32)
     np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(wanted))
     np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(jnp.exp2(jnp.exp2(column))))
-    split, _ = exponentials.splitting(body, 32)(jnp.asarray(tile), jnp.asarray(column))
-    np.testing.assert_array_equal(np.asarray(split), np.asarray(got[0]))
+
+
+def test_a_launchs_kernel_binds_its_body_with_its_tiles_exponentials_split():
+    """`exponentials.split_launch` binds a built kernel with its body's exponential split, the body traced
+    once, as `mosaic.kernel` builds every launch (row 16566: a derived softmax's exponential, bound inside
+    the form a template calls)."""
+    from jax.extend import core as jcore
+
+    from dew.nn.kernels.templates import exponentials
+
+    traced = []
+
+    def body(x_ref, o_ref):
+        traced.append(None)
+        o_ref[...] = jnp.exp2(x_ref[...])
+
+    tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    launch = exponentials.split_launch(plgpu.kernel(body, out_type=tile), 32)
+    closed = jax.make_jaxpr(launch)(tile)
+    kernels = [eqn for eqn in closed.jaxpr.eqns if eqn.primitive in programs.NATIVE_KERNELS]
+    bound = [eqn.invars[0].aval.shape for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)
+             for eqn in programs.equations(inner) if eqn.primitive is jax.lax.exp2_p]
+    assert (bound, len(traced)) == ([(64, 96)], 1)
 
 
 def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():

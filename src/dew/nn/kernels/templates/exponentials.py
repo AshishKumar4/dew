@@ -14,8 +14,9 @@ import jax.numpy as jnp
 from jax import lax
 from jax.extend import core as jcore
 
+from dew.nn import programs
 from dew.nn.kernels import targets
-from dew.nn.kernels.templates import cost, operation_work
+from dew.nn.kernels.templates import cost, operation_work, report
 
 POLY_EX2 = (1.0, 0.695146143436431884765625, 0.227564394474029541015625, 0.077119089663028717041015625)
 """2^f on [0, 1] as a cubic in f, lowest power first: Sollya's `fpminimax(2^x, 3, [|single...|], [0;1],
@@ -98,8 +99,6 @@ def split_exponentials(jaxpr: jcore.Jaxpr, emulated: int) -> jcore.Jaxpr:
     or in any program it runs (a loop's, a branch's), split as `exp2_split` splits it, in place of the
     exponential a form it was traced from binds directly (the derived softmax's); `jaxpr` itself where
     `emulated` is 0 or no exponential is split."""
-    from dew.nn import programs
-
     if emulated <= 0:
         return jaxpr
 
@@ -127,21 +126,27 @@ def split_exponentials(jaxpr: jcore.Jaxpr, emulated: int) -> jcore.Jaxpr:
     return program(jaxpr)
 
 
-def splitting(fn, emulated: int):
-    """`fn` (a function of arrays and constants: a derived form's step) computing as it does, its tiles'
-    exponentials split (`split_exponentials`): traced at each call's own operands, which it reads as they
-    are, and run as split; `fn` itself where `emulated` is 0. A template wraps the form it calls, whose
-    exponential is bound within it."""
-    from dew.nn import programs
 
+def split_launch(launch, emulated: int):
+    """`launch` (a built kernel's call) binding its kernel with the exponentials of its body's tiles split
+    (`split_exponentials`): the call traced once at its operands, as binding it traces its body, and its
+    kernel bound with that body rewritten, no part of it traced again (a body's products and arrivals issued
+    once, its Python state touched once); `launch` itself where `emulated` is 0. `mosaic.kernel` builds every
+    launch through it, so a derived form's own exponential splits where no call site reaches it."""
     if emulated <= 0:
-        return fn
+        return launch
 
-    @functools.wraps(fn)
-    def split(*args):
-        arrays, fill = programs.holes(args, lambda leaf: isinstance(leaf, jax.Array))
-        closed, shape = jax.make_jaxpr(lambda *xs: fn(*fill(xs)), return_shape=True)(*arrays)
-        run = jcore.jaxpr_as_fun(type(closed)(split_exponentials(closed.jaxpr, emulated), closed.consts))
-        return jax.tree.unflatten(jax.tree.structure(shape), run(*arrays))
+    def bodies_split(eqn):
+        if eqn.primitive not in programs.NATIVE_KERNELS:
+            return None
+        return eqn.replace(params=programs.with_bodies(
+            eqn.params, functools.partial(split_exponentials, emulated=emulated)))
+
+    @functools.wraps(launch)
+    def split(*operands):
+        closed, shape = jax.make_jaxpr(launch, return_shape=True)(*operands)
+        rewritten = type(closed)(report.rewrite_calls(closed.jaxpr, bodies_split), closed.consts)
+        return jax.tree.unflatten(jax.tree.structure(shape), jcore.jaxpr_as_fun(rewritten)(
+            *jax.tree.leaves(operands)))
 
     return split
