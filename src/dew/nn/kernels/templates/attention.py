@@ -1416,16 +1416,9 @@ LOG2E = 1.4426950408889634
 LN2 = math.log(2)
 NATURAL = False
 ACCURATE = False
-FP32_BLOCK = 16
-
-
-def blocked(depth: int) -> bool:
-    blocks = depth // FP32_BLOCK
-    return depth % FP32_BLOCK == 0 and blocks >= 2 and not blocks & (blocks - 1)
-
-
 def _product(a, b, *, interpret: bool, rows: bool):
-    """The dot and its paired row reduction share the declared precision and the depth split."""
+    """The dot and its paired row reduction at the declared precision, each over its whole depth in one
+    product, its terms summed as the product sums them."""
     rhs = b.ndim - 1 if rows else 0
     if interpret:
         from dew.nn.kernels.templates import product
@@ -1435,16 +1428,8 @@ def _product(a, b, *, interpret: bool, rows: bool):
         declared = product.declared(products_dtype(a, b), None, outputs=(jnp.float32,))
         return product.interpreted(declared, a, b, (((a.ndim - 1,), (rhs,)), (batch, batch)))
     from dew.algebra.error import triton_dot
-    from dew.nn.precision import issued_total
 
-    def dot(x, y):
-        return jnp.sum(x * y, axis=-1) if rows else triton_dot(x, y, ieee=True)
-
-    if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
-        return dot(a, b)
-    blocks = a.shape[-1] // FP32_BLOCK
-    return issued_total(dot(x, y) for x, y in zip(jnp.split(a, blocks, axis=-1),
-                                                  jnp.split(b, blocks, axis=rhs), strict=True))
+    return jnp.sum(a * b, axis=-1) if rows else triton_dot(a, b, ieee=True)
 
 
 def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:

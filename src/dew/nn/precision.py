@@ -1878,7 +1878,7 @@ def issued_total(partials: Iterable[jax.Array], *, scale_exponent: int = 0) -> j
     no scale), starts its carry at zero, rounds products in, and states its tangent; this is the issued
     partials' own order (TwoSum on the first pair, so a lone carry keeps its sign), in range by its scale,
     with no tangent of its own, as a Pallas kernel body or a Triton dot's blocks sum (the recurrence
-    template's compensated value blocks, attention's fp32 dot blocks)."""
+    template's compensated value blocks)."""
     def scaled(value, exponent: int):  # A weak scalar: each partial keeps its dtype; none at exponent zero.
         return value if exponent == 0 else value * 2.0 ** exponent
 

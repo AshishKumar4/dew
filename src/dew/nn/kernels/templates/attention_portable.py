@@ -192,7 +192,7 @@ def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Arr
     headroom = hooks.rounds is None and algebra.headroom(value.dtype)
     spec = algebra.Forward(spans.form, spans.keys, call.query_ids is not None, scale, hooks.score.fn,
                            natural, headroom, hooks.initial is not None,
-                           compensated=algebra.compensates(value.dtype), prescale=power, rounds=hooks.rounds,
+                           prescale=power, rounds=hooks.rounds,
                            dropped=1.0 if hooks.drop is None else hooks.drop.bound,
                            units=sums_units(hooks.drop, headroom=headroom,
                                             initial=hooks.initial is not None),

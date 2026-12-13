@@ -39,7 +39,6 @@ from dew.nn.kernels.templates.attention import (
     Split,
     band_origins_of,
     block_map,
-    blocked,
     by_power,
     interpreted_dot,
     kernel_dot,
@@ -355,8 +354,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         # `algebra.SCALED_WALK`).
         headroom = scaled and algebra.headroom(value.dtype)
         spec = algebra.Forward(self.form, keys if self.keys is None else self.keys, ids, scale,
-                               self.score_mod, self.natural, headroom, initial,
-                               compensated=algebra.compensates(value.dtype), prescale=power,
+                               self.score_mod, self.natural, headroom, initial, prescale=power,
                                largest=self.largest, narrowed=algebra.narrowed_of(stored),
                                excluded=self.excluded)
         kernel = functools.partial(
@@ -448,18 +446,16 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         return Staging(elements * size + extra, whole)
 
     def registers(self, ba: tokamax.BoundArguments, config: Tiles) -> int:
-        """Live fp32 words a thread holds across the walk: weighted values `[block_q, Dv]` (doubled when
-        compensated), materialized `weights @ V` product (tripled when fp32 `blocked(block_k)` runs
-        `_compensated_blocks`), logits and weights `[block_q, block_k]`, resident query `[block_q, D]`,
-        streamed fp32 key/value tiles, plus split-sum and scaled-walk live tiles."""
+        """Live fp32 words a thread holds across the walk: weighted values `[block_q, Dv]`, materialized
+        `weights @ V` product (one dot over the tile's keys, `kernel_dot`), logits and weights
+        `[block_q, block_k]`, resident query `[block_q, D]`, streamed fp32 key/value tiles, plus split-sum and
+        scaled-walk live tiles."""
         rows, keys = config.block_q, config.block_k
         query, value = ba.arguments["query"], ba.arguments["value"]
         width, value_width = query.shape[-1], value.shape[-1]
         size = jnp.dtype(query.dtype).itemsize
         fp32 = size == 4
-        sums = 2 if algebra.compensates(value.dtype) else 1
-        product = 3 if fp32 and blocked(keys) else 1
-        words = (sums + product) * rows * value_width + 2 * rows * keys + (rows * width * size) // 4
+        words = 2 * rows * value_width + 2 * rows * keys + (rows * width * size) // 4
         if fp32:
             words += keys * (width + value_width)
         if _kept(ba.arguments.get("residuals")) is Kept.SPLIT:
@@ -802,18 +798,15 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles) -> int:
         """The larger of the two launches' live fp32 words a thread across the walk: gradient accumulators,
         three score/weight/cotangent tiles, resident operands (`q`/`dO` in dQ, `k`/`v` in dKV), streamed
-        operand tiles, and materialized `kernel_dot` products (tripled when fp32 `blocked`)."""
+        operand tiles, and materialized `kernel_dot` products."""
         rows, keys = config.block_q, config.block_k
         query, value = ba.arguments["query"], ba.arguments["value"]
         width, value_width = query.shape[-1], value.shape[-1]
         tile = 3 * rows * keys
         if jnp.dtype(query.dtype) == jnp.float32:
-            dq_prod = 3 if blocked(keys) else 1
-            dkv_prod = 3 if blocked(rows) else 1
-            dq_words = (rows * (2 * width + value_width) + keys * (width + value_width)
-                        + dq_prod * rows * width + tile)
+            dq_words = rows * (3 * width + value_width) + keys * (width + value_width) + tile
             dkv_words = (3 * keys * (width + value_width) + rows * (width + value_width)
-                         + dkv_prod * keys * max(width, value_width) + tile)
+                         + keys * max(width, value_width) + tile)
         else:
             dq_words = 2 * rows * width + (rows + keys) * (width + value_width) // 2 + tile
             dkv_words = 3 * keys * (width + value_width) // 2 + tile
@@ -837,8 +830,6 @@ def _backward_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target:
     if dq:
         if staged.fp32 or (not staged.warpgroup and rows < value_width):
             elements += tiled
-        if staged.fp32 and blocked(width) and blocked(keys):
-            elements += keys * width  # Restaged along the keys for the dQ product.
         if fp16:
             elements += tiled
         if staged.tensor_memory:
