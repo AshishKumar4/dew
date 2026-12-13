@@ -53,8 +53,10 @@ TPU_LANES = 128
 VMEM (`_whole`, carry) is padded to multiples of `(TPU_SUBLANES, TPU_LANES)`."""
 
 MIN_CHUNK = 64
-"""The shortest chunk the kernel is chosen for: an admission heuristic, not a
-measured crossover (no TPU timing below 64 is on record). The intra-chunk term
+"""The shortest chunk the automatic route prefers the kernel at (the selector's
+measured preference, `recurrence_chunk`'s TPU kernels' 'chunk'; a call naming
+the kernel runs it shorter): not a measured crossover (no TPU timing below 64
+is on record). The intra-chunk term
 is `C` times the carry's work, so a short chunk's program spends more of itself
 on its own state recurrence than on the products it exists for. Re-time on a
 v5e and a v6e before changing it."""
@@ -108,22 +110,22 @@ def forked_rotations(forked, turns: int) -> int:
 
 def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: str, *,
                     dtype: DTypeLike, tables: int = 0, rotations: int = 0) -> bool:
-    """Return whether the SSD kernel is chosen for this geometry and the scan's `dtype`.
+    """Return whether the SSD kernel runs this geometry and the scan's `dtype`.
 
     The kernel needs a tpu backend, a float32 scan (a wider scan takes the
-    XLA path in its own dtype), a chunk of at least `MIN_CHUNK`, three
-    power-of-two widths so that Mosaic's tiling wastes no lanes, and its blocks
-    (including any forked `tables` whole `[P, N]` slices and `rotations` whole
-    `[1, N]` slices) within `TPU_PROGRAM_WORDS`: both admission heuristics. A
-    GPU's route is the selector's (`recurrence_chunk.SCAN`).
+    XLA path in its own dtype), three power-of-two widths so that Mosaic's
+    tiling wastes no lanes, and its blocks (including any forked `tables` whole
+    `[P, N]` slices and `rotations` whole `[1, N]` slices) within
+    `TPU_PROGRAM_WORDS`. Whether its chunk is long enough to prefer it
+    (`MIN_CHUNK`) is the selector's measured preference, not this. A GPU's
+    route is the selector's (`recurrence_chunk.SCAN`).
     """
     if backend != 'tpu' or jnp.dtype(dtype) != jnp.float32:
         return False
     widths = (chunk_size, head_dim, state_size)
     if any(width < MIN_WIDTH or width & (width - 1) for width in widths):
         return False
-    return (chunk_size >= MIN_CHUNK
-            and _program_words(*widths, tables=tables, rotations=rotations) <= TPU_PROGRAM_WORDS)
+    return _program_words(*widths, tables=tables, rotations=rotations) <= TPU_PROGRAM_WORDS
 
 
 def ssd_kernel_platform(chunk_size: int, head_dim: int, state_size: int, *,
@@ -137,7 +139,7 @@ def ssd_kernel_platform(chunk_size: int, head_dim: int, state_size: int, *,
                                       tables=tables, rotations=rotations) else None
 
 
-def _segment_sums(a, below, above):
+def _segment_sums(a, below, above, *, flags: bool = False):
     """`out[i, j] = sum_{j < k <= i} a[k]`, `segment_sum` (the XLA path's
     spelling) as the matmul `(below * a) @ above`.
 
@@ -146,10 +148,15 @@ def _segment_sums(a, below, above):
     whole accumulated magnitude to cancellation, and `exp` turns that into a
     relative error on every decay. Measured over tests/fixtures/mamba2, the
     difference form sits 3.3e-05 from the XLA path where this sits 1.9e-06.
+    `flags` 0/1 terms (a chunk's cut tokens, which their consumers count to
+    zero or not) take one bf16 pass: each product exact in bf16, their sums
+    (at most a chunk's tokens) exact in fp32.
     """
+    spread = jnp.where(below, a[None, :], 0.0)
+    if flags:
+        return spread, jnp.matmul(spread, above.astype(spread.dtype), precision=jax.lax.Precision.DEFAULT)
     # Segment sums multiply `A dt` by a 0/1 matrix: a bf16 or tf32 pass would round the exponent itself,
     # which `exp` then carries into every decay the chunk applies.
-    spread = jnp.where(below, a[None, :], 0.0)
     return spread, _mm(spread, above.astype(spread.dtype))
 
 
@@ -229,7 +236,7 @@ def _chunk_weights(a, *, apart: int):
     cut_f = is_cut.astype(a.dtype)
     a_live = jnp.where(is_cut, 0.0, a)
     spread, segments = _segment_sums(a_live, below, above)
-    cut_spread, seg_cuts = _segment_sums(cut_f, below, above)
+    cut_spread, seg_cuts = _segment_sums(cut_f, below, above, flags=True)
 
     pair_live = mask & (seg_cuts == 0.0)
     decay = jnp.where(pair_live, accurate_exp(jnp.where(pair_live, segments, 0.0)), 0.0)

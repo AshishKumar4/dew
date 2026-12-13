@@ -1,13 +1,14 @@
 """The short causal conv of the recurrent mixers on Mosaic GPU (`short_conv.conv`'s kernels): a program a
-row, a block of `TOKENS` tokens and a warpgroup's `scan.THREADS` channels of a piece, each thread one channel
-walking its tokens in order, each token's window read at the conv's K shifts (their overlap in L1).
+row, a block of `TOKENS` tokens and a warpgroup's channels of a piece (`lanes`), each thread a vector of
+channels walking its tokens in order, each token's window read at the conv's K shifts (their overlap in L1).
 
 The forward reads each token's channels once and writes each output once; a normalised piece (a delta rule's
-queries and keys, one head a program, `scan.THREADS` wide) sums its head's squares across the warpgroup a
-token (`scan.summed`). The backward walks its tokens from the block's last, and the K-1 past it which the
-next block owns, carrying the pre-activation gradients of the K-1 tokens after a token, so each token's conv,
-activation and their gradients are computed once and its input's gradient written once; each program sums its
-own tokens' tap and bias gradients, which XLA adds. It walks a stage of tokens at a time (`STAGES`), each
+queries and keys) sums its head's squares a token across the warpgroup at a channel a thread (`scan.summed`)
+or across a power-of-two group of a warp's threads at most (`scan.grouped_summed`). The backward walks its
+tokens from the block's last, and the K-1 past it which the next block owns, carrying the pre-activation
+gradients of the K-1 tokens after a token, so each token's conv, activation and their gradients are computed
+once and its input's gradient written once; each program sums its own tokens' tap and bias gradients, which
+XLA adds. It walks a stage of tokens at a time (`STAGES`), each
 stage's inputs and output gradients copied into shared memory while the stage before walks, where the family
 copies asynchronously, as many programs a multiprocessor at once as its registers and shared memory hold
 (`_planned`). A normalised piece's program first walks each stage forward, as the forward does,
@@ -87,7 +88,7 @@ def backward_unrolled(lanes_: int, count: int, *, registers: int, normed: bool =
                  if (2 * unrolled + walk + flight) * value + scalars <= registers), None)
 
 
-def lanes(parts, dtype) -> int:
+def lanes(parts, dtype, taps: int | None = None) -> int:
     """The channels a program of a conv of `parts` (`(width, head)` each) of `dtype` takes, a vector of
     `lanes // THREADS` a thread: the narrowest whose warp's transfer fills an L1 line (`scan.LINE`: two
     16-bit channels, one fp32), the most programs a conv's channels give whose warps still read whole lines,
@@ -96,14 +97,56 @@ def lanes(parts, dtype) -> int:
     (`scan.summed`), so a normalised 16-bit head of 128 channels takes four a thread. Timed on Qwen3.5-27B's
     conv, one unnormalised piece of 10,240 channels: there two 16-bit channels a thread were faster forward
     and backward on an A100 and a GH200 than eight (a 128-bit transfer), four between, and one 16-bit
-    channel a thread, half a line a warp, put a GH200's conv training step behind the Triton conv's."""
+    channel a thread, half a line a warp, put a GH200's conv training step behind the Triton conv's. Given the
+    conv's `taps`, the first of those whose backward walk holds a turn of one token within a thread's
+    registers (`backward_unrolled`: a wider vector's channels a register more each), so a long conv takes a
+    narrower vector where its preferred one's walk passes them (20 taps of 512 channels: 292 registers at two
+    16-bit channels a thread, 171 at one); forward and backward read the one layout."""
+    found = next(_layouts(parts, dtype, taps), None)
+    if found is None:
+        raise ValueError(f"no program's channels take the conv's pieces {parts} at {taps} taps")
+    return found
+
+
+def takes(parts, dtype, taps: int | None = None) -> bool:
+    """Whether a conv of `parts` (`(width, head)` each) of `dtype` has a program layout (`lanes`), its
+    backward walk's turn held in a thread's registers at `taps` where given."""
+    return next(_layouts(parts, dtype, taps), None) is not None
+
+
+def _layouts(parts, dtype, taps: int | None):
+    """`lanes`' layouts in its order of preference, each a program's channels."""
     filling = max(1, scan.LINE // (scan.WARP * jnp.dtype(dtype).itemsize))
+    normed = any(head is not None for _, head in parts)
     for vector in sorted((8, 4, 2, 1), key=lambda vector: (vector < filling, abs(vector - filling))):
         span = scan.THREADS * vector
-        if all(width % span == 0 and (head is None or vector == 1 or head // vector <= scan.WARP)
-               for width, head in parts):
-            return span
-    raise ValueError(f"no program's channels divide the conv's pieces {parts}")
+        if not all(width % span == 0 and _head_summed(head, vector) for width, head in parts):
+            continue
+        if taps is None or backward_unrolled(span, taps, registers=_thread_registers(),
+                                             normed=normed) is not None:
+            yield span
+
+
+def _head_summed(head: int | None, vector: int) -> bool:
+    """Whether a normalised head sums at `vector` channels a thread: none to sum; one channel a thread, the
+    warpgroup's 128 (`scan.summed`); else a power-of-two group of at most a warp's threads, `head // vector`
+    (`scan.grouped_summed`, `_group`)."""
+    if head is None:
+        return True
+    if vector == 1:
+        return head == scan.THREADS
+    group = head // vector
+    return head % vector == 0 and group & (group - 1) == 0 and group <= scan.WARP
+
+
+def _thread_registers() -> int:
+    """A thread's registers on the device a conv's launches issue for: the interpreted target's where they
+    are interpreted (`mainloop.issued`)."""
+    from dew.nn.kernels.templates.recurrence import mainloop
+
+    _, interpreted = mainloop.issued(jnp.float32)
+    target = generation.interpreted_target() if interpreted else generation.gpu_target()
+    return target.multiprocessor.thread_registers
 
 
 def _group(head: int | None, lanes_: int) -> int | None:
@@ -111,13 +154,6 @@ def _group(head: int | None, lanes_: int) -> int | None:
     thread)."""
     vector = lanes_ // scan.THREADS
     return None if head is None or vector == 1 else head // vector
-
-
-def fits(width: int, head: int | None) -> bool:
-    """Whether a piece of `width` channels steps here: whole warpgroups of them, a normalised piece's head
-    one (its row sum the warpgroup's)."""
-    return width % scan.THREADS == 0 and head in (None, scan.THREADS)
-
 
 
 def _kept(kept, value: jax.Array) -> jax.Array:
@@ -286,7 +322,7 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     Mosaic calls to one's four). A launch a piece, a decode token's conv took three launches against the
     Triton conv's one, and slower."""
     rows, length, _ = x.shape
-    count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype)
+    count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype, taps.shape[1])
     operands = [x, taps, bias, valid, documents]
 
     def walk(piece: _Piece, out_ref, exchanged, head: int | None):
@@ -494,7 +530,7 @@ def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activ
     step at Qwen3.5-0.8B's widths."""
     rows, length, channels = x.shape
     dtype = jnp.result_type(*dys)
-    lanes_ = lanes(parts, x.dtype)
+    lanes_ = lanes(parts, x.dtype, taps.shape[1])
     normed = any(head is not None for _, head in parts)
     target = generation.interpreted_target() if interpret else generation.gpu_target()
     unrolled, staged, staging, resident = _planned(x, dtype, taps.shape[1], lanes_, family, target,
@@ -569,7 +605,7 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
     multiprocessor, its walk emitted once. Lowered once a configuration (`tuning.lowered_once`), as a model's
     layers' identical convs share it."""
     rows, length, channels = x.shape
-    count, lanes_ = taps.shape[1], lanes(parts, x.dtype)
+    count, lanes_ = taps.shape[1], lanes(parts, x.dtype, taps.shape[1])
     normed = any(head is not None for _, head in parts)
     blocks = pl.cdiv(length, tokens)
     operands = [x, taps, bias, valid, documents]

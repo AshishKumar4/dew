@@ -416,7 +416,7 @@ def test_the_short_conv_holds_every_order(edge):
     products near float32's ends. Two rows, which a mesh's data axis splits as the layer launches the kernels
     per shard of its rows (`linear._per_row_shard`)."""
     def draw(seed, scale):
-        # A warpgroup's channels, the kernels' block (`templates.recurrence.conv.fits`).
+        # A warpgroup's channels, the kernels' block (`templates.recurrence.conv.takes`).
         x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 4), (128,))
         primals = (x * scale, taps, bias * scale)
         drawn = normal_draw(2678 + 4096 * seed, x.shape, taps.shape, bias.shape)

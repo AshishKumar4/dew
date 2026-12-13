@@ -885,6 +885,33 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
     assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "tpu", "training": "tpu"}
 
 
+def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
+    """A rated scan whose chunk is shorter than `ssd.MIN_CHUNK` on a v5e: the automatic route XLA's, the TPU
+    scan's chunk a measured preference (`recurrence_chunk.SCAN`'s 'chunk'), a call naming the TPU scan its
+    launch."""
+    from dew.nn.kernels.recurrence_chunk import scan_kernel
+    from dew.nn.kernels.ssd import MIN_CHUNK
+
+    length, width = 2 * MIN_CHUNK, 16
+    shapes = (*(jax.ShapeDtypeStruct((1, length, 1, width), jnp.float32),) * 3,
+              *(jax.ShapeDtypeStruct((1, length, 1), jnp.float32),) * 2)
+
+    def route(**named) -> str:
+        routed = []
+
+        def probe(q, k, v, g, beta):
+            with generation.chosen(**named):
+                routed.append(scan_kernel(q, k, v, g, beta, chunk_size=MIN_CHUNK // 2))
+            return jnp.zeros(())
+
+        with generation.assumed("v5e"):
+            jax.eval_shape(probe, *shapes)
+        return routed[0]
+
+    assert route() == "xla"
+    assert route(ssd="tpu") == "tpu"
+
+
 def test_tpu_forked_padded_document_with_nonfinite_entry_has_zero_gradient():
     """A forked TPU scan with a padded document slot (`firsts == length`) carrying an infinite unused entry
     weight beside finite nonzero keys and values produces finite outputs and exact zero gradients on the

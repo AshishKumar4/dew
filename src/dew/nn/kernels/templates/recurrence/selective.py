@@ -619,7 +619,10 @@ def blocked_forward(x, dt, b, c, parameters, state, resets, scan: Scan, ranges=N
             channel = first + i
             flagged = functools.reduce(jnp.logical_or,
                                        [flags_ref[row, channel, k] != 0 for k in range(blocks)])
-            pl.when(flagged)(functools.partial(walk, channel))
+            # Priced, the flag reads alone: a walk again only for a flagged channel, none at a well-scaled
+            # call, which the price leaves uncounted.
+            if not scan.priced:
+                pl.when(flagged)(functools.partial(walk, channel))
             return carry
 
         lax.fori_loop(0, repaired, checked, None)
@@ -634,14 +637,14 @@ def blocked_forward(x, dt, b, c, parameters, state, resets, scan: Scan, ranges=N
             x, dt, b, c, parameters, state, resets, *((ranges,) if ranges is not None else ()))
     if not scan.native_io:
         return (*outs, None) if scan.entered else (*outs, None, None)
-    if scan.priced:
-        return tuple(outs) if scan.entered else (outs[0], outs[1], None, None)
-    # The flagged channels walked again in place; an ordinary call's repair reads its flags alone.
+    # The flagged channels walked again in place; an ordinary call's repair reads its flags alone, a launch
+    # every native call issues, so the split's price (`Selective._split`) counts it, a step a channel checked.
     refs = tuple(jax.new_ref(v) for v in outs)
     mosaic.kernel(functools.partial(entry, repair=True), out_type=(), grid=(rows, channels // repaired),
                   grid_names=("rows", "channels"), warpgroups=1, interpret=interpret, family=scan.family.name,
                   compiled=mosaic.compiler_params(approx_math=scan.approx_math, resident=1),
-                  name="selective_repair", scratch=forward_scratch(states))(
+                  name="selective_repair", scratch=forward_scratch(states),
+                  cost=Stated(rows * channels) if scan.priced else None)(
                       x, dt, b, c, parameters, state, resets, *refs)
     outs = tuple(jax.freeze(v) for v in refs)
     return outs if scan.entered else (outs[0], outs[1], None, None)
