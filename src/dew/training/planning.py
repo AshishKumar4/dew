@@ -1725,9 +1725,20 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         from dew.nn.kernels.generation import device_target
         from dew.training._candidates import step_weights
 
-        device = self.mesh.devices.flat[0]
-        others = [each for each in candidates if each != split and not self.ruled_out(each)]
-        if device.platform != "gpu" or not others:
+        fit, device = self.rung_now(), self.mesh.devices.flat[0]
+        coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
+        finer = [each for each in candidates if each > split and not self.ruled_out(each)]
+        if device.platform != "gpu" or (coarse is None and not finer):
+            return split
+        places = [start, *self.recomputing(start, self.narrow, self.ns_group)]
+        # The ladder is read from the start, the search put back at the fit it prices against.
+        self.at(fit)
+        at = next((at for at, place in enumerate(places) if place.modules == keeping.unkept(fit.modules)), 0)
+        heavier = [] if coarse is None else places[at + 1:]
+        dropped = keeping.recurrent_drops(fit.modules)
+        lighter = [place for place in places[:at] if finer and dropped
+                   and (kept := keeping.recurrent_drops(place.modules)) is not None and kept < dropped]
+        if not heavier and not lighter:
             return split
         target = device_target(device)
         _, (candidate, executable, _), *_ = self.fits_at[self.rung()]
@@ -1742,13 +1753,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         gathered = 0.0 if gathers is None or not self.gather_rate else (
             sum(gathers.values()) * (fsdp - 1) / fsdp / self.gather_rate)
         priced = Priced(target, split, fitted + split * gathered, gathered)
-        fit = self.rung_now()
-        places = [start, *self.recomputing(start, self.narrow, self.ns_group)]
-        # The ladder is read from the start, the search put back at the fit it prices against.
-        self.at(fit)
-        at = next((at for at, place in enumerate(places) if place.modules == keeping.unkept(fit.modules)), 0)
-        taken = self.coarser(candidates, places[at + 1:], split, named, priced)
-        return taken if taken is not None else self.lighter(candidates, places[:at], split, named, priced)
+        taken = None if coarse is None else self.coarser(coarse, heavier, split, named, priced)
+        return taken if taken is not None else self.lighter(finer, lighter, split, named, priced)
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates
@@ -1765,20 +1771,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   "%d, %.3g s", priced.split, priced.seconds, self.rung(), split, cost)
         return True
 
-    def coarser(self, candidates: Sequence[int], heavier: Sequence[Rung], split: int, named: list[str],
+    def coarser(self, coarse: int, heavier: Sequence[Rung], split: int, named: list[str],
                 priced: Priced) -> int | None:
-        """The next coarser split than the fit's at a heavier remat, at the fit's head and options: from the
-        one its miss there reads as fitting (`by_shortfall`: the lightest whose named drops cover the
-        shortfall), each heavier in turn while it updates faster (`cheaper`); the first that fits taken, None
-        where none is read, priced so or fits."""
+        """`coarse`, the next coarser split than the fit's, at a `heavier` remat, at the fit's head and
+        options: from the one its miss there reads as fitting (`by_shortfall`: the lightest whose named drops
+        cover the shortfall), each heavier in turn while it updates faster (`cheaper`); the first that fits
+        taken, None where none is read, priced so or fits."""
         fit = self.rung_now()
-        coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
-        miss = None if coarse is None else self.misses.get((self.rung(), coarse))
-        live = None if coarse is None else self.live.get((self.rung(), coarse))
+        miss, live = self.misses.get((self.rung(), coarse)), self.live.get((self.rung(), coarse))
         missed = None if miss is None or live is None else (miss.shortfall // self.factor, live)
         rungs = [dataclasses.replace(fit, modules=place.modules) for place in heavier]
         _, read = self.by_shortfall(rungs, missed)
-        if read is None or coarse is None:
+        if read is None:
             return None
         for place in rungs[rungs.index(read):]:
             self.at(place)
@@ -1792,19 +1796,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.at(fit)
         return None
 
-    def lighter(self, candidates: Sequence[int], lighter: Sequence[Rung], split: int, named: list[str],
+    def lighter(self, finer: Sequence[int], lighter: Sequence[Rung], split: int, named: list[str],
                 priced: Priced) -> int:
-        """The fit's split, or a finer one at a lighter remat that keeps more of a recurrence's values the fit
-        recomputes (`keeping.RECURRENT`), whose replay reads memory more than it computes: each, lightest
-        first, at the fit's head and options, over the finer splits from the coarsest, each miss's forecast
-        naming the next (`after`), while it updates faster (`cheaper`); the first that fits taken."""
+        """The fit's split, or one of the `finer` at a `lighter` remat, each keeping more of a recurrence's
+        values the fit recomputes (`keeping.RECURRENT`), whose replay reads memory more than it computes:
+        each, lightest first, at the fit's head and options, over the finer splits from the coarsest, each
+        miss's forecast naming the next (`after`), while it updates faster (`cheaper`); the first that fits
+        taken."""
         fit = self.rung_now()
-        dropped = keeping.recurrent_drops(fit.modules)
-        finer = [each for each in candidates if each > split and not self.ruled_out(each)]
         for place in (dataclasses.replace(fit, modules=place.modules) for place in lighter):
-            kept = keeping.recurrent_drops(place.modules)
-            if not dropped or not finer or kept is None or not kept < dropped:
-                continue
             self.at(place)
             index: int | None = 0
             while index is not None and self.cheaper(finer[index], priced):

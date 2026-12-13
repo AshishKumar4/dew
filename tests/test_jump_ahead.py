@@ -270,8 +270,6 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     microbatch reading every expert's weights (`FitSearch.repriced`, row 16509), where the search, which
     reads memory alone, took four microbatches recomputing nothing. An attention decoder plans as its climb
     finds (`test_a_tight_start_compiles_second_a_place_that_fits`)."""
-    from dew.nn.backbones.decoder_block import remat_record
-
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     whole4, whole2, kept2 = (need_ahead(hybrid(ROOMY, remat, split), HYBRID_TEXT)
                              for remat, split in ((None, 4), (None, 2), ("minimal_with_scan_and_conv", 2)))
@@ -279,6 +277,12 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     assert whole2 > room, (whole4, whole2, kept2)
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
     plan = planned(hybrid(room), HYBRID_TEXT)
-    replaying = [remat_record(REMAT_POLICIES[name]) for name in ("minimal", "save_dot_except_mlpwi", "full")]
     asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
-    assert plan["split"] == 2 and plan["remat"] is not None and plan["remat"] not in replaying, (room, asked)
+    # The remat its record names, by name or by its lists, recomputes something and keeps the scan and conv.
+    remat = plan["remat"]
+    lists = ({"recompute": REMAT_POLICIES[remat].recompute, "save": REMAT_POLICIES[remat].save}
+             if isinstance(remat, str) else remat)
+    assert plan["split"] == 2 and lists is not None, (room, asked)
+    recurrence = {"scan", "conv"}
+    assert (not recurrence & set(lists["recompute"]) if lists.get("recompute")
+            else recurrence <= set(lists["save"])), (room, asked)
