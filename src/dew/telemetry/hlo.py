@@ -293,7 +293,8 @@ def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | N
     arguments as one tuple (a TPU's call of many), which the map does not count."""
     try:
         return _serialized(compiled, compiled.entry_arguments)
-    except ValueError:  # Its entry parameters are not its tokens, kept arguments and mutable arrays.
+    except ValueError as unmapped:  # Its entry parameters are not its tokens, kept arguments and mutables.
+        _log.debug("a program's entry parameters map to none of its arguments: %s", unmapped)
         return None
 
 
