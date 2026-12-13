@@ -478,6 +478,28 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(widths):
 
 
 @INTERPRETS
+def test_a_fast_fused_backward_past_the_folds_reach_is_the_four_statistic_forms_interpreted():
+    """Logits of 11 * 2^31 (each query's first column 11/8 * 2^18, each key's 2^19, the call's scale 1/8),
+    alike over 128 keys: the folded form's normalizer rounds `s k - L` by up to 2^10, an overflowing or
+    vanishing weight, so the fast fused backward takes the 4-statistic launch (`beyond_fold`), whose weights
+    are exactly 2^-7: dV of V = 0 under a cotangent of ones is exactly 2, a key's weight summed over 128
+    queries of each of the two query heads its key head serves."""
+    tokens = 128
+    q = jnp.zeros((1, tokens, 2, 64), jnp.bfloat16).at[..., 0].set(11 / 8 * 2.0 ** 18)
+    k = jnp.zeros((1, tokens, 1, 64), jnp.bfloat16).at[..., 0].set(2.0 ** 19)
+    dout = jnp.ones_like(q)
+    spans = template.spans(tokens, tokens, 1)
+    pin = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
+    with generation.assumed("sm90", interpreted=True), _pinned(backward=pin):
+        _, *saved = attention_mosaic.forward(q, k, k * 0, spans, None, residuals=template.Kept.SPLIT,
+                                             interpret=True)
+        grads = attention_mosaic.backward(q, k, k * 0, spans, None, dout, residuals=tuple(saved),
+                                          accurate=False, interpret=True)
+    value = np.asarray(grads.value, np.float32)
+    assert (value == 2).all(), value[0, :, 0, 0]
+
+
+@INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
     """Prescaled fast fused backward, sm90/sm80 shared-keys & strip-width parity, sm120 single TMA issuer,
     and row 15721 one-slot cp.async refill ordering."""

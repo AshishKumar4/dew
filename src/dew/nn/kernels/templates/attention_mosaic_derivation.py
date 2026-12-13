@@ -33,6 +33,7 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.attention import Kept, Kind
 from dew.nn.kernels.templates.attention_mosaic_fused import dq_summed
 from dew.nn.kernels.templates.attention_mosaic_program import (
+    PAST_REACH,
     BackwardTiles,
     Tiles,
     TileWalk,
@@ -455,8 +456,11 @@ def backward_price_work(
     def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
         if not (found := _trace_priced(hookless, ba, operands, config, target)):
             return None
-        return tuple((assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
-                      *_metrics(kernel, launch, target)) for kernel, launch in found)
+        # A launch past the folded form's reach runs where its call's rows pass it alone (`PAST_REACH`).
+        named = [(assembled.kernel_of(kernel.params.get("name") or "")[0], kernel, launch)
+                 for kernel, launch in found]
+        return tuple((name.startswith(dq_prefix), *_metrics(kernel, launch, target))
+                     for name, kernel, launch in named if not name.endswith(PAST_REACH))
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)
 

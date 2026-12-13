@@ -2135,6 +2135,11 @@ def value_columns(padded: int, columns: int | None) -> int:
     return min(columns, padded) if columns else padded
 
 
+PAST_REACH = "_past_reach"
+"""The suffix of a launch's name that runs only where its call's rows pass the folded form's reach
+(`attention_mosaic_fused._fused_launch`'s 4-statistic launch beside the folded one): a rare launch, which a
+price of the call's launches leaves out (`attention_mosaic_derivation.backward_price_work`)."""
+
 STATISTICS = MappingProxyType({"peak": jnp.float32, "total": jnp.float32, "anchor": jnp.float32,
                                "delta": jnp.float32, "chosen": jnp.int32})
 """The per-query statistics a dK/dV step reads (`attention_mosaic_scores._scores`' `peak`, `total`, `anchor`,
@@ -2147,11 +2152,13 @@ STATISTICS_STREAM_ORDER: tuple[str, ...] = tuple(dict.fromkeys(("peak", "total",
 the fused backward launch streams the hottest rows before `anchor` and `chosen`."""
 
 
-def streamed_statistics_order(count: int | None = None, *, anchored: bool = True) -> tuple[str, ...]:
+def streamed_statistics_order(count: int | None = None, *, anchored: bool = True,
+                              folded: bool = False) -> tuple[str, ...]:
     """The first `count` (or all) per-query statistics streamed in priority order, excluding `chosen` when
-    `not anchored`."""
-    names = (STATISTICS_STREAM_ORDER if anchored
-             else tuple(name for name in STATISTICS_STREAM_ORDER if name != "chosen"))
+    `not anchored`; a folded walk's (`_Backward.folded`) the two it reads, its normalizer in `peak`'s place
+    and its centre in `anchor`'s."""
+    order = ("peak", "anchor", "chosen") if folded else STATISTICS_STREAM_ORDER
+    names = order if anchored else tuple(name for name in order if name != "chosen")
     return names if count is None else names[:count]
 
 

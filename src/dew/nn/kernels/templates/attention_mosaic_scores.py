@@ -24,11 +24,13 @@ from dew.nn.kernels.templates import (
     resources,
     rings,
 )
-from dew.nn.kernels.templates.attention import DQ_GRADS, Draw, Kind, by_power
+from dew.nn.kernels.templates.attention import DQ_GRADS, LOG2E, Draw, Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import (
     derived_cotangents,
     derived_from_weights,
     derived_weights,
+    folded_cotangents,
+    folded_weights,
 )
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
@@ -93,6 +95,14 @@ def uses_anchor_key(family: mosaic.Family, dropped: bool) -> bool:
     return dropped or family.copies_tiled_rows
 
 
+def folds(family: mosaic.Family, dtype, *, accurate: bool, dropped: bool, hooked: bool) -> bool:
+    """Whether a fused backward takes the folded fast form (`_Backward.folded`,
+    `attention_backward_algebra.folded_rows`): a fast bf16 call of no hook, dropout or anchor key whose
+    consumers issue their own products."""
+    return not (accurate or dropped or hooked or jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16)
+                or family.places_on_role or uses_anchor_key(family, dropped))
+
+
 @dataclasses.dataclass(frozen=True)
 class _Backward:
     """Static choices for a Mosaic GPU backward launch."""
@@ -114,6 +124,9 @@ class _Backward:
     overlapped: bool = True
     inverted: bool = False
     prescaled_queries: bool = False
+    folded: bool = False
+    """The folded fast form (`attention_backward_algebra.folded_rows`): its rows' `peak` the log2 normalizer
+    `L` and `anchor` the centre `D`, `total` and `delta` unread."""
 
     def registers(self, *, dq: bool) -> int | None:
         if self.registered is None or not self.program.family.budgets_registers:
@@ -193,11 +206,24 @@ def _read(value):
     return value() if isinstance(value, functools.partial) else value
 
 
+def splits_scores(family: mosaic.Family, *, accurate: bool, dropped: bool, hooked: bool) -> bool:
+    """Whether a compiled walk of `family`'s whose consumers' scores are their own (`_Backward.overlapped`)
+    splits `_scores` into overlapped `_score_weights` + `_score_cotangents`."""
+    return (family.products_overlap and not family.operands_in_registers and not accurate and not dropped
+            and not hooked)
+
+
 def _splits_scores(walk: _Backward) -> bool:
     """Whether to split `_scores` into overlapped `_score_weights` + `_score_cotangents`."""
-    family = walk.program.family
-    return (walk.overlapped and family.products_overlap and not family.operands_in_registers
-            and not walk.interpret and not walk.accurate and not walk.dropped and not walk.kinds)
+    return walk.overlapped and not walk.interpret and splits_scores(
+        walk.program.family, accurate=walk.accurate, dropped=walk.dropped, hooked=bool(walk.kinds))
+
+
+def _read_rows(walk: _Backward, rows: tuple) -> tuple:
+    """Each row statistic of `rows` (`STATISTICS`' order) its walk reads, read once; the folded form's
+    normalizer and centre alone (`_Backward.folded`: its total, delta and anchor key never read)."""
+    read = (0, 2) if walk.folded else range(len(rows))
+    return tuple(_read(row) if index in read else row for index, row in enumerate(rows))
 
 
 def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
@@ -213,7 +239,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     score_products = (lambda acc: family.products(acc, q_slot, held),
                       lambda acc: family.products(acc, _read(do_slot), values_t))
     if not family.operands_in_registers:
-        rows = tuple(_read(row) for row in rows)
+        rows = _read_rows(walk, rows)
         if not walk.scaled:
             # Read ahead of the products; when queries prescale in registers (`scaled`), defer until after
             # `S` so document bounds/ids do not stay live beside the register query operand.
@@ -263,12 +289,14 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             def pull_cotangents(*, is_masked: bool):
                 coords_now = _read(tile_coords)
                 sn = algebra.seen(walk.spec, coords_now, weights) if is_masked else None
-                return gradient.pulled(_score_cotangents(coords_now, weights, dp, rows[2], rows[3], sn),
+                return gradient.pulled(_score_cotangents(coords_now, weights, dp, rows[2], rows[3], sn,
+                                                         folded=walk.folded),
                                        slopes, sn, ())[0]
             cotangents = lax.cond(whole, functools.partial(pull_cotangents, is_masked=False),
                                   functools.partial(pull_cotangents, is_masked=True))
         else:
-            cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen)
+            cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen,
+                                           folded=walk.folded)
             cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
     else:
         if walk.scaled:
@@ -288,7 +316,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
         if masked is None:
             # Read rows ahead of `lax.cond`: `rings.Slots` caches its first read, so reading inside one
             # branch would leak that branch's tracer into the other branch.
-            rows = tuple(_read(row) for row in rows)
+            rows = _read_rows(walk, rows)
             exponentials, weights, cotangents = lax.cond(whole, functools.partial(scores, is_masked=False),
                                                          functools.partial(scores, is_masked=True))
         else:
@@ -322,7 +350,13 @@ def _score_logits(walk: _Backward, coords: algebra.Coords, params: tuple, s, *, 
 def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, peak, total, *,
                    masked: bool):
     """First half of `_scores`: mask, hooked logits + slopes, and derived unnormalized and normalized weights
-    from `s`, `peak`, and `total` (runnable while `dP` is in flight)."""
+    from `s`, `peak`, and `total` (runnable while `dP` is in flight); the folded form's from `s` and its
+    rows' normalizer (`peak`'s place) alone, the call's scale in the multiplier."""
+    if walk.folded:
+        seen = algebra.seen(walk.spec, coords, s) if masked else None
+        weights = folded_weights(s, _read(peak), seen, multiplier=walk.scale * LOG2E,
+                                 keys_first=bool(coords.keys_first))
+        return weights, weights, None, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     exponentials, weights = derived_weights(
         keys_first=bool(coords.keys_first), how=walk.how, accurate=walk.accurate,
@@ -330,9 +364,12 @@ def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, pe
     return exponentials, weights, slopes, seen
 
 
-def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen, *, at_anchor=None):
+def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen, *, at_anchor=None,
+                      folded: bool = False):
     """Second half of `_scores` for undropped fast-form walks: derived score cotangents from normalized
-    `weights` and `dp`."""
+    `weights` and `dp`; the folded form's about its rows' centre (`anchor`'s place) alone."""
+    if folded:
+        return folded_cotangents(weights, dp, _read(anchor), seen, keys_first=bool(coords.keys_first))
     tiles = {"weights": weights, "products": dp, "anchor": _read(anchor), "delta": _read(delta)}
     if seen is not None:
         tiles["seen"] = seen
@@ -353,7 +390,8 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
         # when they are the very same inner product. Other keys keep their normal subtraction order.
         at_anchor = (coords.k_pos == coords.queries(_read(chosen), coords.k_pos)
                      if uses_anchor_key(walk.program.family, walk.dropped) else None)
-        cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen, at_anchor=at_anchor)
+        cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen, at_anchor=at_anchor,
+                                       folded=walk.folded)
         return exponentials, weights, cotangents, slopes, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     # A dropping anchor's centre can survive where its tile's product rounds to zero before the multiplier

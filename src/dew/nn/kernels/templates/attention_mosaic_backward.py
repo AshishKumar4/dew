@@ -4,6 +4,7 @@ import dataclasses
 import functools
 from collections.abc import Callable
 
+import jax
 import jax.numpy as jnp
 
 from dew.nn.float_bits import stored_zero
@@ -24,6 +25,7 @@ from dew.nn.kernels.templates.attention import (
     by_power,
     interpreted_rows,
 )
+from dew.nn.kernels.templates.attention_backward_algebra import beyond_fold, folded_rows
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_launch
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_launch
 from dew.nn.kernels.templates.attention_mosaic_dq import _dq_launch, dq_sums
@@ -45,7 +47,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     score_places,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
-from dew.nn.kernels.templates.attention_mosaic_scores import _Backward
+from dew.nn.kernels.templates.attention_mosaic_scores import _Backward, folds
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import correctly_rounded_divide
 
@@ -74,6 +76,19 @@ def _row_stats(walk: _Backward, peak, total):
     if walk.program.family.places_on_role:
         return peak, total, walk
     return *_prepared_rows(peak, total, accurate=walk.accurate), dataclasses.replace(walk, inverted=True)
+
+
+def _folded_rows(walk: _Backward, dtype, peak, total, anchor, delta
+                 ) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+    """A fused launch's folded fast form's rows `(normalizer, centre, far)` (`folded_rows`, `beyond_fold`)
+    where its walk takes the form (`folds`), else None."""
+    if not folds(walk.program.family, dtype, accurate=walk.accurate, dropped=walk.dropped,
+                 hooked=bool(walk.kinds) or walk.spec.score_mod is not None):
+        return None
+    factor = walk.how.factor
+    peak_scale = 1.0 if factor is None else factor
+    normalizer, centre = folded_rows(peak, total, anchor, delta, peak_scale=peak_scale)
+    return normalizer, centre, beyond_fold(peak, total, peak_scale=peak_scale)
 
 
 def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, score_params, peak0, total0,
@@ -131,14 +146,20 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
             dq, dk, dv = _dkv_launch(query, key, value, dout, row_peak, inv_total, anchor, delta, chosen,
                                      dkv_spans, score_params, drop, scaled, walk=dkv_walk)
         else:
-            row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
             prescaled_q = not accurate and MIN_FUSED_PRESCALE <= prescale < 1.0
             fused_query = scaled if prescaled_q else query
-            fused_walk = dataclasses.replace(fused_walk, prescaled_queries=prescaled_q)
-            dq, dk, dv = (_coop_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
-                                       chosen, spans, walk=fused_walk) if tiles.shared_keys else
-                          _fused_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
-                                        chosen, spans, drop, walk=fused_walk))
+            if tiles.shared_keys:
+                row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
+                fused_walk = dataclasses.replace(fused_walk, prescaled_queries=prescaled_q)
+                dq, dk, dv = _coop_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
+                                          chosen, spans, walk=fused_walk)
+            else:
+                row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
+                fused_walk = dataclasses.replace(fused_walk, prescaled_queries=prescaled_q)
+                # The folded fast form where its walk takes it, the 4-statistic form's launch past its reach.
+                folded = _folded_rows(fused_walk, query.dtype, maximum, forward_total, anchor, delta)
+                dq, dk, dv = _fused_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
+                                           chosen, spans, drop, folded, walk=fused_walk)
         mass = (jnp.ones_like(delta) if anchor_value is None
                 else gradient.split_mass(own, others_total, forward_total, shift))
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).

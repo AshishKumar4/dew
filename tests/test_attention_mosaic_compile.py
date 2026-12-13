@@ -1010,6 +1010,30 @@ def test_an_h100s_fused_backward_awaits_no_reduce_between_a_steps_dq_chunks():
         assert all(second == first + 1 for first, second in pairs), held
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("width", [64, 128])
+def test_an_h100s_fused_backward_weighs_each_score_by_one_fused_multiply_add(width):
+    """An H100's derived fused dK/dV (bf16, B2 S8192 H8 causal training) takes the folded fast form beside
+    the 4-statistic form's launch for rows past its reach: each score's weight `exp2(s k - L)` an FFMA before
+    its exponential (the call's scale and `log2(e)` in `k`, the row's normalizer `L`), where the 4-statistic
+    form's subtract, multiply and reciprocal took none."""
+    shape = _sd(2, 8192, 8, width)
+    step = _training_attention(template.spans(8192, 8192, 2, causal=True))
+    with generation.assumed("sm90"), report.refusals():
+        compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
+    kernels = [binary.kernel.split("__")[0] for binary, _ in
+               assembled.carried_entries(assembled.executable_thunks(compiled))]
+    assert sorted(name for name in kernels if name.startswith("attention_d")) == [
+        "attention_dkv_fused", "attention_dkv_fused_past_reach"], kernels
+    listings = [sass.sass_listing(elf) or "" for binary, elf in
+                assembled.carried_entries(assembled.executable_thunks(compiled))
+                if binary.kernel.split("__")[0] == "attention_dkv_fused"]
+    assert listings
+    for listing in listings:
+        exponentials = listing.count("MUFU.EX2")
+        assert exponentials and listing.count(" FFMA") >= exponentials, (exponentials, listing.count(" FFMA"))
+
+
 @lowers("sm90")
 def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic_ops):
     """Rows 5279, 14034: row-indexed split training lowers on sm90; padded full/causal fused backward lowers
