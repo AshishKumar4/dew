@@ -58,8 +58,7 @@ def test_a_host_leaf_is_read_once_a_distinct_shard_however_many_devices_hold_it(
     """A host leaf placed a device shard at a time (`dew.distributed.host.place_leaf`, a mapped checkpoint's
     leaf as a load reads it) reads each distinct shard once, put on every device holding it: replicated over
     eight devices one read, split four ways four, eight ways eight, never a read a device (row 16550)."""
-    from jax.sharding import NamedSharding
-    from jax.sharding import PartitionSpec as P
+    from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.distributed.host import place_leaf
 

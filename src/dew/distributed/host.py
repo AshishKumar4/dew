@@ -379,10 +379,10 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
         # put on every device holding it (a replicated leaf's one read for all
         # of them), then let go before the next is read.
         indices = target.addressable_devices_indices_map(value.shape)
-        holders: dict[tuple[slice, ...], list[jax.Device]] = {}
+        holders = defaultdict(list)
         for device, index in indices.items():
-            holders.setdefault(index, []).append(device)
-        shards: dict[jax.Device, jax.Array] = {}
+            holders[index].append(device)
+        shards = {}
         for index, devices in holders.items():
             read = value.read(index)
             for device in devices:
