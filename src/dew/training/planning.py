@@ -36,7 +36,7 @@ from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, MeshSpec, Placement, device_bytes, explicit_axes, placed_bytes
-from dew.mesh import FSDP_AXIS, LayoutRefused
+from dew.mesh import EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
 from dew.nn.kernels.templates import compiling, report
@@ -559,6 +559,11 @@ RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DE
 """The values a recurrence's layers name for their backward (`dew.nn.residuals`): its scan, short conv, a
 delta rule's projections, decay, inverse and memory, an in-context memory's carry and chunks; recomputed, each
 replays its sequential scan or conv, which reads memory far more than it computes (`FitSearch.lighter`)."""
+
+
+WEIGHT_AXES = (EXPERT_AXIS, SEQUENCE_AXIS, TENSOR_AXIS)
+"""The axes beside FSDP a step's weights may be stored or split over (`dew.distributed.placement.STATE_AXES`,
+a tensor split), each gathered over its own link (`FitSearch.lighter`)."""
 
 
 def _recurrent_drops(rung: Rung) -> frozenset[str] | None:
@@ -1740,8 +1745,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         below the fit's (`update_seconds`, beside the weights each microbatch more gathers whole, as the
         fit's executable gathers them, `weight_gathers`, received over the run's FSDP link at its stated
         rate, `gather_rate`: (n - 1) / n of them on n devices), every process alike; the first that fits
-        taken. A GPU's step alone is priced: on another device, or one whose rates its target does not
-        state, the fit as it is (row 16509). Asked after a climb's fit and after the cold forecast's
+        taken. A GPU's step alone is priced: on another device, one whose rates its target does not state,
+        or a mesh that gathers weights over other axes beside a stated FSDP link, the fit as it is (row
+        16509). Asked after a climb's fit and after the cold forecast's
         (`prospective`), each of which takes the lightest place it reads as fitting at its coarsest split,
         by what it predicts of memory alone."""
         from dew.nn.kernels.generation import device_target
@@ -1756,16 +1762,17 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         target = device_target(device)
         _, (candidate, executable, _), *_ = self.fits_at[self.rung()]
         fitted = update_seconds(candidate, split, target)
-        if fitted is None or not all(self.gather(fitted is not None)):
+        # Its weights gathered over other axes too, an FSDP link's rate prices none of them.
+        mixed = self.gather_rate and any(self.mesh.shape.get(axis, 1) > 1 for axis in WEIGHT_AXES)
+        agreed = all(self.gather(fitted is not None and not mixed))
+        if fitted is None or not agreed:
             return split
         gathers = None if not self.gather_rate else weight_gathers(executable, step_weights(executable))
         fsdp = self.mesh.shape.get(FSDP_AXIS, 1)
         gathered = 0.0 if gathers is None or not self.gather_rate else (
             sum(gathers.values()) * (fsdp - 1) / fsdp / self.gather_rate)
         stands = keeping.unkept(fit.modules)
-        places = [start, *(rungs[0] for rungs in self.ladder(start, self.narrow, self.ns_group,
-                                                              remat_set=self.remat_set,
-                                                              defaults=(start.xla_defaults,)))]
+        places = [start, *self.recomputing(start, self.narrow, self.ns_group)]
         below = next((at for at, place in enumerate(places) if place.modules == stands), 0)
         lighter = [dataclasses.replace(fit, modules=place.modules) for place in places[:below]
                    if (kept := _recurrent_drops(place)) is not None and kept < dropped]
