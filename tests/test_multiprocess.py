@@ -765,11 +765,10 @@ def shard_of(position: str) -> int:
     return int(re.search(r"shard_index=(\d+)", json.loads(position)["sampler"]).group(1))
 
 
-def saved_pool(directory, flags, *, program="fit", environment=None):
+def saved_pool(directory, flags, *, program="fit"):
     """Write the common three-step source for each destination topology."""
     run = directory / "run"
-    reports = run_pool(program, directory / "out", 2, run_dir=run, steps=POOL_STEPS, **flags,
-                       **({"environment": environment} if environment else {}))
+    reports = run_pool(program, directory / "out", 2, run_dir=run, steps=POOL_STEPS, **flags)
     return run, reports
 
 
@@ -975,8 +974,10 @@ def packed_checkpoint(tmp_path_factory):
     directory = tmp_path_factory.mktemp("packed-checkpoint")
     corpus = document_corpus(directory / "corpus", 48, length=PACKED_SEQ_LEN)
     flags = {"name": "packed", "tokens": corpus.train, "seq_len": PACKED_SEQ_LEN, "fsdp_size": 1}
-    saved, reports = saved_pool(directory, flags, program="packed_fit",
-                                environment={"DEW_RUNG_RECORDS": str(directory / "rungs")})
+    # Its rungs recorded apart, as the shared pool reads this process's Dew settings each run.
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setenv("DEW_RUNG_RECORDS", str(directory / "rungs"))
+        saved, reports = saved_pool(directory, flags, program="packed_fit")
     global_position(reports)
     # Packing runs once over all documents, before partitioning the windows.
     from dew.data import presets
@@ -1005,7 +1006,7 @@ def test_a_packed_pool_position_resumes_on_another_process_count(tmp_path, packe
 
 @pytest.mark.distributed
 @pytest.mark.shared_setup("packed_checkpoint")
-def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, packed_checkpoint):
+def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, monkeypatch, packed_checkpoint):
     """A packed run's windows agree across process counts and a later pool starts at the saved remat."""
     from dew.training.rungs import keep_rung
 
@@ -1017,8 +1018,8 @@ def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, packed_chec
     for path in rungs.glob("*.json"):
         saved = json.loads(path.read_text())
         keep_rung(tmp_path / path.name, saved["key"], {**saved["rung"], "remat": "minimal"})
-    warm = run_pool("packed_fit", tmp_path / "again", 2, run_dir=tmp_path / "fresh-run",
-                    environment={"DEW_RUNG_RECORDS": str(tmp_path)}, **flags)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    warm = run_pool("packed_fit", tmp_path / "again", 2, run_dir=tmp_path / "fresh-run", **flags)
     for before, after in zip(pool, warm, strict=True):
         assert after["first"] == "minimal" and before["dataset_state"] == after["dataset_state"]
         assert before["windows"] == after["windows"]
