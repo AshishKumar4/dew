@@ -975,19 +975,30 @@ def _read_none(anchor, zero: jax.Array) -> jax.Array:
     return jax.lax.reduce_sum(typed, tuple(range(jnp.ndim(anchor) + 1)))
 
 
-def row_shards[R](local: Callable[..., R], *operands) -> R:
-    """`local(*operands)`, a map of a call's rows each to a row of its own (every operand's leading axis and
-    its result's its rows), on each shard of the rows where an Explicit axis splits an operand's
-    (`manual_map`): its sorts, searches, gathers, scatters and iotas then read their own rows' entries alone,
-    where JAX's Explicit types would ask each to place its operands alike; `local(*operands)` where no
-    Explicit axis splits them."""
-    rows = next((placed.spec[0] for leaf in jax.tree.leaves(operands)
-                 if isinstance(leaf, jax.Array) and (placed := explicit_spec(leaf)) is not None
-                 and placed.spec[0] is not None), None)
+def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
+    """`local(*operands, *whole)`, a map of a call's rows each to a row of its own (every operand's leading
+    axis and its result's its rows) beside arrays every row reads `whole`, on each shard of the rows where an
+    Explicit axis splits an operand's (`manual_map`): its sorts, searches, gathers, scatters and iotas then
+    read their own rows' entries alone, where JAX's Explicit types would ask each to place its operands
+    alike; `local(*operands, *whole)` where no Explicit axis splits them. Each operand's leaf is placed on
+    the rows first, one its type places on no Explicit mesh among them (which `manual_map` would leave as it
+    lies) and one of a single row the call's rows share broadcast to them; `whole` on every shard."""
+    leaves = [leaf for leaf in jax.tree.leaves(operands) if isinstance(leaf, jax.Array)]
+    rows = next((placed.spec[0] for leaf in leaves
+                 if (placed := explicit_spec(leaf)) is not None and placed.spec[0] is not None), None)
     if rows is None:
-        return local(*operands)
-    spec = jax.sharding.PartitionSpec(rows)
-    return manual_map(local, (spec,) * len(operands), spec)(*operands)
+        return local(*operands, *whole)
+    spec, every = jax.sharding.PartitionSpec(rows), jax.sharding.PartitionSpec()
+    batch = max(leaf.shape[0] for leaf in leaves)
+
+    def on_rows(leaf):
+        if not isinstance(leaf, jax.Array):
+            return leaf
+        return jax.sharding.reshard(jnp.broadcast_to(leaf, (batch, *leaf.shape[1:])), spec)
+
+    operands = jax.tree.map(on_rows, operands)
+    whole = tuple(jax.sharding.reshard(array, every) for array in whole)
+    return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
 
 
 def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
