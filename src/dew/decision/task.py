@@ -2124,7 +2124,6 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         count of its length. Refused where no window of its length fits."""
         from dew._devices import stated_share
         from dew.decision.walking import admitted_shares
-        from dew.distributed.placement import allocation
 
         weights_mesh = mesh = mesh_of(variables)
         if mesh is None:
@@ -2140,7 +2139,6 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return [self._widths[key] for key in keys], ()
         scoring.before_admission()
         warmed = set()
-        _, weights = allocation(variables)  # As XLA counts them among a pass's arguments.
         pending = {key: text for key, text in zip(keys, texts, strict=True) if key not in self._widths}
         while pending:
             if (room := self._tokens.get(mesh)) is not None:
@@ -2151,7 +2149,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                           confidence_exit=self.confidence_exit, depths=self.depths)
                         for text in pending.values()]
             with contextlib.nullcontext() if weights_mesh is None else jax.set_mesh(weights_mesh):
-                shares = admitted_shares(mesh, attempts, weights)
+                shares = admitted_shares(mesh, attempts)
             for (key, text), share in zip(list(pending.items()), shares, strict=True):
                 shape = text.shape
                 if share is not None and share >= 1:
@@ -2160,12 +2158,15 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                     del pending[key]
                     continue
                 if share is not None:
-                    rows = min(math.floor(shape.rows * share), shape.rows - 1)
-                    held = rows * shape.length
-                    if rows < 1:
+                    # Its devices run its windows padded to a multiple of theirs (`RowPlan`), a pass's least
+                    # one window; each sizing runs fewer, the least tried before it is refused.
+                    least, count = (RowPlan.over(weights_mesh, rows).count for rows in (1, shape.rows))
+                    if count <= least:
                         raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
-                                          f"memory than its devices hold: {shape.rows} windows' compile "
-                                          f"reads room for {shape.rows * share:.2f}")
+                                          f"memory than its devices hold: its compile reads room for "
+                                          f"{share:.0%} of it")
+                    rows = min(max(math.floor(count * share) // least * least, 1), count - least)
+                    held = rows * shape.length
                     _log.warning("a scoring pass of %d windows of %d tokens needs more memory than its "
                                  "devices hold; by its compile's memory it holds %d, and every pass on its "
                                  "devices at most %d tokens", shape.rows, shape.length, rows, held)
