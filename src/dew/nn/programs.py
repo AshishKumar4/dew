@@ -41,6 +41,7 @@ from jax.core import ShapedArray, Tracer
 from jax.extend.backend import backends
 
 from dew._devices import _lowering_target
+from dew.nn.derivative_kinds import Ordered, marked_call_p
 
 
 def holes[Tree, Leaf](tree: Tree, selected: Callable[[Leaf], bool] | Sequence[bool],
@@ -722,7 +723,7 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
     constant or carry of one iteration alone; it moves only as a stack of layers is built (`_STACKING`),
     neither its elements repeated nor joined with any value but another of `invars` read alike; no
     per-shard map reads it; and a custom derivative's operand is followed out of the output its rule
-    returns it at (`derivatives.formed_outputs`), never into its primal, whose cotangent is the rule's."""
+    returns it at (`formed_outputs`), never into its primal, whose cotangent is the rule's."""
     indexed = readers
 
     def grown(held: frozenset, out: jcore.Var) -> frozenset:
@@ -772,8 +773,6 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
                 for out in moved:
                     found |= reads(body, out, grown(held, out))
             elif alone and own_derivative(equation.primitive):
-                from dew.nn.derivatives import formed_outputs
-
                 position = formed_outputs(equation).get(positions[0])
                 returned = None if position is None else equation.outvars[position]
                 found |= {None} if returned is None else reads(body, returned, grown(held, returned))
@@ -816,6 +815,35 @@ def _moved_whole(equation: jcore.JaxprEqn, held: frozenset, readers: Mapping) ->
             operand in held and _read_once(readers, operand) for operand in operands):
         return False
     return sum(sizes[:len(operands)]) == sum(sizes[len(operands):])
+
+
+def formed_outputs(equation: jcore.JaxprEqn) -> dict[int, int]:
+    """The outputs tied to each operand, empty for an ordinary call."""
+    body = called(equation) if own_derivative(equation.primitive) else None
+    return {} if body is None else _formed_outputs(body)
+
+
+@jax_util.weakref_lru_cache
+def _formed_outputs(body: jcore.Jaxpr) -> dict[int, int]:
+    """Map a layer tie's operands to the surviving results of its custom derivative.
+
+    JAX keeps every input to a custom JVP for its tangent rule. Dead-code elimination can drop
+    arbitrary primal results and the corresponding inputs of the inner ordered span.
+    """
+    if len(body.eqns) != 1:
+        return {}
+    span, = body.eqns
+    if span.primitive is not marked_call_p or not isinstance(span.params["kind"], Ordered):
+        return {}
+    inner = called(span)
+    if inner is None:
+        return {}
+    inputs = dict(zip(inner.invars, span.invars, strict=True))
+    returned = {out: inputs[value] for out, value in zip(span.outvars, inner.outvars, strict=True)
+                if isinstance(value, jcore.Var) and value in inputs}
+    positions = {returned[value]: index for index, value in enumerate(body.outvars)
+                 if isinstance(value, jcore.Var) and value in returned}
+    return {index: positions[var] for index, var in enumerate(body.invars) if var in positions}
 
 
 def _read_once(readers: Mapping, var: jcore.Var) -> bool:
