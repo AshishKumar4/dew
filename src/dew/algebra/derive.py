@@ -1375,8 +1375,7 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
         extent = _bind.shape_vec(region.shape(term))
         facts.extend(_bind.sets(rules.shape, Term.state(place, side), to=extent) for side in sides)
     facts.extend(_lift_facts(graph, region, reductions, bound))
-    if facts:
-        graph.register(*facts)
+    _bind.register(graph, *facts)
     if moments and any(_holds(graph, summed(ref(reduction))) and not _holds(graph, local_of(ref(reduction)))
                        and graph.lookup_function_value(anchored(ref(reduction))) is None
                        for reduction in reductions):
@@ -1461,8 +1460,7 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
             facts.append(holds(zero, literal))
     if moments:
         facts.extend(derive_moments.moment_facts(region, bound))
-    if facts:
-        graph.register(*facts)
+    _bind.register(graph, *facts)
     return bound
 
 
@@ -1520,12 +1518,12 @@ def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Schedu
             raise Refused(f"{name}: an equation outside the language over a walked value")
         if not all(_holds(graph, local(term)) and _holds(graph, unwalked(term)) for term in inputs):
             raise Refused(f"{name}: an equation outside the language over a value a walked reduction gave")
-        facts = [fact(bound.get(terms.key(leaf), leaf))
+        facts = [_bind.holds(fact, bound.get(terms.key(leaf), leaf))
                  for index in opaque.outputs
                  for leaf in (Term.leaf(i64(index)),)
                  for fact in (local, unwalked)]
         if facts:
-            graph.register(*facts)
+            _bind.register(graph, *facts)
             graph.run(walking.saturate())
 
 
@@ -1621,8 +1619,7 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
             facts.append(set_(floor_of(Term.literal(i64(literal)))).to(i64(classes[value.item()])))
     facts.extend(set_(at_least(Term.state(i64(index), i64(side)))).to(i64(classes[floor]))
                  for index, floor in held.items() for side in (0, 1))
-    if facts:
-        graph.register(*facts)
+    _bind.register(graph, *facts)
     return tuple(held.get(index) for index in range(len(reductions)))
 
 
