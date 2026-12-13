@@ -76,7 +76,7 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-FORMAT = 5
+FORMAT = 6
 """The entries' layout and key, in every key: an entry of another is never read."""
 
 CONSTRUCTORS: Mapping[str, Callable] = {
@@ -153,12 +153,24 @@ def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Seque
     with terms.unsized():
         digest, opaques = terms.jaxpr_digest(closed, in_process=False)
         code = _code.code_digest("dew.algebra.derive", within=DERIVING)
-        stated = None if indexed is None else terms.plain_key((list(closed.consts), indexed[0], list(sets),
-                                                               tuple(parts), *versions(), code))
+        if indexed is None:
+            stated = None
+        else:
+            table, outputs, opaque, shaped, params = indexed[0]
+            stated = terms.plain_key((list(closed.consts), written_digest(table, outputs, opaque), shaped,
+                                      params, list(sets), tuple(parts), *versions(), code))
     if opaques or stated is None:
         _log.info("a derivation not keyed: a program or part held by identity")
         return None
     return hashlib.blake2b(repr((FORMAT, digest, stated)).encode(), digest_size=20).hexdigest()
+
+
+def written_digest(*written: list) -> str:
+    """The digest of a region's terms as the store writes them (`inventory`'s table, its outputs' and opaque
+    inputs' indices: lists of names, integers and hex texts), which a key holds in their place (`key`,
+    `dew.algebra.derive._shape_of`): their structural key walked every element at every lookup, a stored
+    hit's most."""
+    return hashlib.blake2b(json.dumps(written, separators=(",", ":")).encode(), digest_size=20).hexdigest()
 
 
 @functools.cache

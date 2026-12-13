@@ -511,10 +511,15 @@ print(json.dumps(written))
 
 @pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
 def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_path):
-    """A fresh process reads both contexts' prices separately, including with x64 on."""
+    """A fresh process reads both contexts' prices separately, including with x64 on; a target unlike
+    another in any of its facts (its L2's partitions among them) keys a price of its own."""
+    import dataclasses
     import json
 
     from process_support import fresh
+
+    from dew.algebra import fusion_prices
+    from dew.nn.kernels.targets import TARGETS
 
     contexts = [{}] if x64 else [{}, {"grouped_matmul": "mosaic"}]
     first, second = (fresh(RESTARTED, json.dumps(contexts), cache_dir=tmp_path / "cache", platforms="cpu",
@@ -525,6 +530,9 @@ def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_pat
     if not x64:
         plain, naming = first.values()
         assert plain["calls"] != naming["calls"], first
+        h100 = TARGETS["sm90"]
+        other = dataclasses.replace(h100, l2_partitions=(h100.l2_partitions or 1) + 1)
+        assert fusion_prices._target(h100) != fusion_prices._target(other)
 
 
 def attended(query, key, value):
@@ -750,22 +758,31 @@ def one_float32_term(x, w, a):
     return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
 
 
-@pytest.mark.parametrize(("doubled", "shape", "listed"), [(False, (512, 768, 1024), False),
-                         (True, (12288, 4096, 4096), True), (False, (12288, 4096, 4096), False)])
-def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled, shape, listed):
-    """An XLA epilogue leaves a bare product to price (row 15741), an A/B candidate where a
-    receipt timed its bare product."""
+def converted(x, w, *, transposed: bool = False):
+    """A product summed into float32 and cast to bfloat16: a bf16-out product (its receipt's); against its
+    matrix `transposed`, an input gradient's."""
+    return jax.lax.dot_general(x, w, (((1,), (int(transposed),)), ((), ())),
+                               preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+
+converted_gradient = functools.partial(converted, transposed=True)
+
+
+@pytest.mark.parametrize(("program", "operands", "outcome"), [
+    (converted, ((8192, 4096), (4096, 28672)), "fused"),
+    (converted_gradient, ((4096, 4096), (2560, 4096)), "listed"),
+    (converted_gradient, ((4096, 8192), (2560, 8192)), "apart")])
+def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(program, operands, outcome):
+    """An XLA epilogue leaves a bare product to price (row 15741). At sm90's lagging cells, which a measured
+    cell gives XLA's dot: a forward whose receipt times the template within `fusion.BEHIND` of it (1.099x,
+    its fp32 sum cast to bf16 read as the bf16-out receipt's) and whose fused price at that ratio is the less
+    is the template's, its launch named so; an input gradient further behind (1.208x) is the whole step's
+    A/B to decide, listed; one whose fused price at its ratio (1.163x) is no less stays apart."""
     from dew.algebra import fusion, fusion_prices
     from dew.nn.kernels import tuning
 
-    def converted(x, w):
-        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
-                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
-
-    rows, depth, width = shape
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    traced = jax.make_jaxpr(doubled_product if doubled else converted)(shaped((rows, depth)),
-                                                                        shaped((depth, width))).jaxpr
+    traced = jax.make_jaxpr(program)(*map(shaped, operands)).jaxpr
     index = fusion.Index(traced)
 
     def fewer(**named):
@@ -778,20 +795,23 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(doubled,
     assert decision.analysis is not None and decision.analysis.launch.kernel == "xla", decision
     assert [variant.places for variant in variants] == [(region.product,)], variants
     assert fewer(grouped_matmul="xla")[2] == []
-    assert not decision.taken and (decision.candidate is not None) == listed, decision
+    assert decision.taken == (outcome == "fused"), decision
+    assert (decision.candidate is not None) == (outcome != "apart"), decision
     with generation.assumed("sm90"), generation.routes() as found:
         fusion.fused_program(traced)
         restored = fusion_prices._restored(tuning.decoded(tuning.encoded((tuple(decision), ()))), region)
     assert restored == decision, (restored, decision)
-    assert [route.refusal.code for route in found if route.refusal].count("step_ab") == listed, found
+    assert [route.refusal.code for route in found if route.refusal].count("step_ab") == (outcome == "listed")
+    fused = [route.kernel for route in found if route.choice == "gemm_epilogue"]
+    assert ("fused" in fused) == (outcome == "fused"), found
 
 
-@pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",
+@pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "where", "kept apart", "uncontracted",
                                         "protected"])
 def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
-    """Jitted SiLU, GELU with tanh and Dew's logistic fuse as epilogues (row
-    15741); a SiLU kept apart past lowering, one under a no-contraction directive, and a protected span with a
-    rule of its own each end the region."""
+    """Jitted SiLU, GELU with tanh, Dew's logistic and `jnp.where`'s call (its fill laid out to the values'
+    shape) fuse as epilogues (row 15741); a SiLU kept apart past lowering, one under a no-contraction
+    directive, and a protected span with a rule of its own each end the region."""
     from jax.experimental.xla_metadata import set_xla_metadata
 
     from dew.nn import activations
@@ -812,7 +832,7 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
                "dew logistic": activations.logistic, "kept apart": sigmoid_times,
                "uncontracted": jax.jit(uncontracted),
                "protected": declared_tangent(Protected(computes=logistic_value), logistic_value, no_tangent),
-               }[activation]
+               "where": lambda value: jnp.where(value > 0, value, 0.0)}[activation]
 
     def activated(x, w):
         product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
@@ -820,10 +840,60 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
 
     x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
-        jax.jit(algebra.rewritten(activated, kernels=True)).trace(x, w)
+        traced = jax.jit(algebra.rewritten(activated, kernels=True)).trace(x, w)
     fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
-    assert fused == (activation in ("silu", "gelu", "dew logistic")), [(route.choice, route.kernel)
+    # The whole epilogue joins the launch: no call of it stays outside (its select a stage, not a call).
+    assert not [eqn for eqn in traced.jaxpr.jaxpr.eqns if eqn.params.get("name") == "_where"]
+    assert fused == (activation in ("silu", "gelu", "dew logistic", "where")), [(route.choice, route.kernel)
                                                                         for route in found]
+
+
+def masked_rows(x, w, rows):
+    """A product whose `jnp.where` reads a row mask made outside it."""
+    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return jnp.where(rows[:, None], product, 0.0).astype(jnp.bfloat16)
+
+
+def signed(x, w, rows):
+    """A product's bfloat16 value and its sign mask, the mask read past it."""
+    del rows
+    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return (product * 2.0).astype(jnp.bfloat16), product > 0
+
+
+def named_mask(x, w, rows):
+    """A product's `jnp.where` reading a sign mask made of it under a remat name."""
+    from jax.ad_checkpoint import checkpoint_name
+
+    del rows
+    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return jnp.where(checkpoint_name(product > 0, "mask"), product, 0.0).astype(jnp.bfloat16)
+
+
+def bits_product(x, w, rows):
+    """A product JAX traces into bools."""
+    del rows
+    return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.bool_)
+
+
+@pytest.mark.parametrize("layer", [masked_rows, signed, named_mask, bits_product],
+                         ids=lambda layer: layer.__name__)
+@lowers("sm90")
+def test_a_mask_crosses_no_launch_and_its_program_lowers(layer):
+    """A bool array crosses no launch's boundary, which Mosaic GPU moves whole bytes across: a product's
+    `jnp.where` reading a row mask made outside it ends its region before it, a sign mask read past the
+    region or named (a name's value the launch hands out) stays outside it while the rest of its epilogue
+    fuses, and a product made into bools is no region; each program lowers for an H100."""
+    from kernel_compile import lowered_for
+
+    shapes = (jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.bool_))
+    with generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
+        lowered_for(jax.jit(algebra.rewritten(layer, kernels=True)), shapes, "sm90")
+    launched = any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in found)
+    assert launched == (layer is not bits_product), found
+    fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
+    assert fused == (layer is signed), found
 
 
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():

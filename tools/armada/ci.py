@@ -189,12 +189,12 @@ kept_token, kept_tasks, kept_of = run_keys.kept_token, run_keys.kept_tasks, run_
 # The test cache's records (records.py), by the names this file and its tests read them.
 (store, record_key, green_key, main_key, baseline_key, epoch_key, Unread, UNREAD, epoch, begun, standing,
  recorded, record_of, written, listed, CACHE_PREFIX, RECORD_TRIES, epochs_of, EPOCH_SECONDS, MAINLINE,
- mainline, merge_base, given_mainline) = (
+ mainline, merge_base, given_mainline, red_key, last_green_key) = (
     records.store, records.record_key, records.green_key, records.main_key, records.baseline_key,
     records.epoch_key, records.Unread, records.UNREAD, records.epoch, records.begun, records.standing,
     records.recorded, records.record_of, records.written, records.listed, records.CACHE_PREFIX,
     records.RECORD_TRIES, records.epochs_of, records.EPOCH_SECONDS, records.MAINLINE, records.mainline,
-    records.merge_base, records.given_mainline)
+    records.merge_base, records.given_mainline, records.red_key, records.last_green_key)
 # run_keys.py's names the land queue's tools read from this module (red_rows.py's and suspect_items.py's
 # `sites`, `site_task`), and the constants this file's code reads by name; every other reader reads
 # run_keys.py's names there.

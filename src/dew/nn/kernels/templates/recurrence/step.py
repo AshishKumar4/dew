@@ -82,14 +82,8 @@ def step_registers() -> int:
 
 
 def _resident(halves: int, target: targets.GpuTarget) -> int:
-    """The programs of `halves` warpgroups a multiprocessor of `target` holds at once at the step's
-    registers (`step_registers`, the shared planner's `resources.RegisterModel`), which its compile caps a
-    thread's registers at (`mosaic.compiler_params`' `resident`)."""
-    held, registers = target.multiprocessor, step_registers()
-    most = min(held.resident_blocks, held.resident_threads // (halves * scan.THREADS))
-    model = resources.RegisterModel(registers, held.thread_registers, halves, most, held.register_step, 0,
-                                    target=target)
-    return model.resident(registers)
+    """The step's resident programs at one or two warpgroups, with no producer."""
+    return resources.thread_programs(target, halves * scan.THREADS, step_registers())
 
 
 def _plan(key_width: int, programs: int, target: targets.GpuTarget) -> tuple[int, int]:

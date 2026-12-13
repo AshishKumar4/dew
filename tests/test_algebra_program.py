@@ -332,8 +332,9 @@ def test_a_region_no_rule_may_fire_in_is_recorded_unpriced():
 
 def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypatch):
     """A program no rule's left side reads, in its body or a scan's, is kept as traced, unrecorded (row 3279),
-    and each body it leaves is kept in the derivation store for a process holding none of its closings, its
-    write a stored `miss` (in the process's whole count too, past the scope) and its read a `hit`."""
+    and each body it leaves is kept in the derivation store for a process holding none of its closings
+    wherever it keeps its other records (each test's own in the suite), its write a stored `miss` (in the
+    process's whole count too, past the scope) and its read a `hit`."""
     from jax.extend.core import Primitive
 
     def stepped(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
@@ -344,7 +345,7 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
     total = records.stored(process=True).get("miss", 0)
     with report.refusals():
         before = jax.make_jaxpr(stepped)(x)
-        after = jax.make_jaxpr(algebra.rewritten(stepped))(x)
+        after = jax.make_jaxpr(algebra.rewritten(stepped, kernels=True))(x)
         assert report.rewrites() == ()
         wrote = report.stored().get("miss", 0)
     # The scope's writes stay in the process's whole count after the scope drops its own.
@@ -353,8 +354,10 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
                                   np.asarray(jax.core.eval_jaxpr(before.jaxpr, before.consts, x)[0]))
     kept = len(os.listdir(tmp_path / stored.AS_WRITTEN))
     program._STRUCTURAL_CLOSED.clear()
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "elsewhere"))
     counted = dict(report.stored())
-    jax.make_jaxpr(algebra.rewritten(lambda x: stepped(x, lambda c, r: (jnp.tanh(c + r), c * 2.0))))(x)
+    jax.make_jaxpr(algebra.rewritten(lambda x: stepped(x, lambda c, r: (jnp.tanh(c + r), c * 2.0)),
+                                     kernels=True))(x)
     reread = list(program._STRUCTURAL_CLOSED.values())
     hits = report.stored().get("hit", 0) - counted.get("hit", 0)
 

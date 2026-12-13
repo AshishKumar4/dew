@@ -1,7 +1,7 @@
 """The templates' Mosaic GPU resources, one owner for every template (attention, GEMM, recurrence): what a
 program asks of a multiprocessor and what a family's registers and shared memory hold. A program's shared
 memory, from its allocations by lifetime (`Scope`, `shared_bytes`, `allocated`); a consumer's registers over
-its live set (`live_registers`, `tile_registers`) and the budgets its roles run at (`consumer_registers`,
+its live set (`live_registers`, `tile_registers`) and the budgets its roles run at (`raised_registers`,
 `producer_floor`); the capacity those give a derivation (`held_area`, `held_rows`, `program_shared`); and
 the derivation's shared steps (`deepest`, `band`). Compiled kernels' own reports are the authority over these
 estimates (`report`)."""
@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
 
 import jax
 import jax.numpy as jnp
+from jax._src.pallas.mosaic_gpu import core as plgpu_core
+from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation, targets
@@ -126,7 +128,7 @@ class Residents(ByLaunch):
         return self.held({launch: programs - 1 for launch, programs in planned.items()})
 
 
-THREADS = 128
+THREADS = mgpu_utils.WARPGROUP_SIZE
 """The threads of a role: a warpgroup's, each family's compute and producer roles alike."""
 
 COPIED_REGISTERS = 32
@@ -142,12 +144,12 @@ def copied_rows(columns: int, dtype) -> int:
     return 1 << max(0, rows.bit_length() - 1)
 
 
-SMEM_ALIGNMENT = 1024
+SMEM_ALIGNMENT = plgpu_core.SMEM_ALIGNMENT
 """The bytes each shared-memory allocation of a Mosaic GPU kernel starts at a multiple of (its lowering's
 `SMEM_ALIGNMENT`)."""
 
 
-BARRIER_BYTES = 8
+BARRIER_BYTES = mgpu_utils.MBARRIER_BYTES
 """A barrier's shared memory."""
 
 TMEM_ADDRESS_BYTES = 4
@@ -169,6 +171,12 @@ def largest_live_set(*phases):
     return max(phases, key=_register_words)
 
 
+def peak_registers(carried: float, *phases: float, overhead: int) -> int:
+    """Distribute the warpgroup's 32-bit words over its threads, rounding the live
+    total once. Each thread also holds its own scalar and control registers."""
+    return overhead + math.ceil((carried + max(phases, default=0.0)) / THREADS)
+
+
 def live_registers(family: "Family", carried, *phases, addressed=()) -> int:
     """The registers a consumer thread of `family` holds over a live set: the tiles it carries across its
     walk (`carried`, each `(rows, columns, dtype)`: its accumulators, a running statistic) and the largest
@@ -178,9 +186,8 @@ def live_registers(family: "Family", carried, *phases, addressed=()) -> int:
     `Family.scalar_registers`) and the issuer's product state (`Family.product_control`).
     The one register estimate every Mosaic template's launches state (`base.Template.registers`), which
     a legal config holds within a thread's budget (`base.Template.legal`)."""
-    phase = max((_register_words(tiles) for tiles in phases), default=0.0)
-    return (family.scalar_registers(addressed) + family.product_control
-            + int(-(-(_register_words(carried) + phase) // THREADS)))
+    return peak_registers(_register_words(carried), *map(_register_words, phases),
+                          overhead=family.scalar_registers(addressed) + family.product_control)
 
 
 class Stored(Protocol):
@@ -333,28 +340,26 @@ def program_shared(block: int, programs: int) -> int:
     return (block + reserved) // programs - reserved
 
 
+@functools.lru_cache(maxsize=256)
+def _tensor_columns(groups) -> int:
+    """Mosaic's physical columns. Union members alias but each group's allocations are aligned apart."""
+    from jax._src.pallas.mosaic_gpu import lowering
+
+    if len(groups) == 1 and len(groups[0]) == 1:
+        size = lowering._tmem_cols_for_ref(groups[0][0].get_ref_aval())
+        return plgpu_core.align_to(size, plgpu_core.TMEM_COL_ALIGNMENT)
+    union = plgpu.RefUnion(*groups)
+    return lowering._tmem_ref_union_layout(union.get_ref_aval())[0]
+
+
 def tensor_memory_columns(allocations) -> int:
-    """The columns of tensor memory a launch's `allocations` take where one scope holds them (a tree of its
-    scratch's `plgpu.TMEM`s and their unions), as Pallas counts them for the kernel's one allocation (its
-    lowering's `_tmem_cols_for_ref`, each aligned, and `_tmem_ref_union_layout`): each ref its layout's
-    columns for its shape (16-bit elements two to a column, 4-bit eight, a block-scale ring's rows past 128
-    its own columns), its leading axes laid side by side, aligned to `TMEM_COL_ALIGNMENT`; a `plgpu.RefUnion`
-    its widest group's, the groups aliasing one another (a union is a leaf of its tree: JAX
-    0.12.2.post17 flattens none)."""
-    from jax._src.pallas.mosaic_gpu import core as plgpu_core
+    """Physical tensor memory for a scope, keyed by the refs in each allocation group in order."""
+    def groups(ref):
+        if isinstance(ref, plgpu.RefUnion):
+            return tuple(tuple(jax.tree.leaves(group)) for group in ref.refs)
+        return ((ref,),)
 
-    def held(ref) -> int:
-        shape = tuple(ref.shape)
-        if len(shape) > 2:
-            shape = (shape[-2], math.prod(shape[:-2]) * shape[-1])
-        columns = ref.layout.cols_in_shape(shape, itemsize_bits(ref.dtype))
-        return plgpu_core.align_to(columns, plgpu_core.TMEM_COL_ALIGNMENT)
-
-    def taken(tree) -> int:
-        return sum(max(map(taken, leaf.refs), default=0) if isinstance(leaf, plgpu.RefUnion) else held(leaf)
-                   for leaf in jax.tree.leaves(tree, is_leaf=lambda x: isinstance(x, plgpu.RefUnion)))
-
-    return taken(allocations)
+    return sum(_tensor_columns(groups(ref)) for ref in jax.tree.leaves(allocations))
 
 
 def tensor_memory_allocated(columns: int) -> int:
@@ -432,16 +437,6 @@ def band(multiprocessors: int, rows: int, columns: int, column_tiles: int, *, ro
     spanning = programs / max(row_tiles, 1)
     wide = max(1, min(int(max(balanced, spanning)), column_tiles))
     return 1 << (wide.bit_length() - 1)
-
-
-RAISES_HONORED = True
-"""Whether the GPU's compile of a Mosaic GPU kernel honors its warpgroups' register raises (setmaxnreg): Dew's
-JAX build from 0.12.0.1.post43 compiles each kernel whole in its PJRT plugin (Mosaic GPU's nvJitLink off,
-jax-ml/jax f365a65e3a, issue 42094), so a raise holds; post42's stock PJRT compiled relocatably, where ptxas
-ignores it (the raised D256 forward spilled). Under post44 a program launches with its raises' pool: a
-one-consumer launch raised to the whole multiprocessor's share held one program where it had held two
-(Nemotron-H 30B's SSD query/key launch, measured slower at one), so a raise is its residency's share
-(`raised_registers`)."""
 
 
 def entry_registers(warpgroups: int, programs: int = 1) -> int:
@@ -536,26 +531,6 @@ def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
             pool -= ceiling * THREADS
             del raised[index]
     return tuple(held.get(index, floor) for index in range(len(weights)))
-
-
-def consumer_registers(consumers: int, programs: int = 1, producer: int | None = None,
-                       joined: JoinedShares = ()) -> int:
-    """The registers a thread of each of `consumers` consumer warpgroups holds, `programs` programs a
-    multiprocessor, beside a producer lowered to `producer` (`producer_floor` where None) and the `joined`
-    roles: its raise (`raised_registers`) where the GPU's compile honors it (`RAISES_HONORED`), its
-    program's entry's otherwise."""
-    return (raised_registers(consumers, programs, producer, joined) if RAISES_HONORED
-            else entry_registers(consumers + joined_warpgroups(joined) + 1, programs))
-
-
-def producer_registers(consumers: int, programs: int = 1, producer: int | None = None,
-                       joined: JoinedShares = ()) -> int:
-    """The registers a thread of a program's producer beside `consumers` consumer warpgroups and the `joined`
-    roles holds, `programs` programs a multiprocessor: what it lowers to, `producer` (`producer_floor` where
-    None), where the GPU's compile honors the program's raises, its entry's otherwise."""
-    lowered = producer_floor() if producer is None else producer
-    return (lowered if RAISES_HONORED
-            else entry_registers(consumers + joined_warpgroups(joined) + 1, programs))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -683,8 +658,14 @@ def resident_warpgroups() -> int:
     """The most programs of one warpgroup a multiprocessor holds at once: its resident threads' warpgroups
     within its resident blocks (`Multiprocessor.resident_threads`, `resident_blocks`: sixteen on sm80 to
     sm100, twelve on sm86, sm89 and sm120), the bound `register_programs` searches from."""
-    held = facts()
-    return min(held.resident_threads // THREADS, held.resident_blocks)
+    return thread_programs(generation.gpu_target(), THREADS, 0)
+
+
+def _producer_registers(groups: int, raised: int, producer: int | None) -> int:
+    """No producer takes a share when every warpgroup is a consumer or a joined role."""
+    if groups <= raised:
+        return 0
+    return producer_floor() if producer is None else producer
 
 
 def register_programs(family: "Family", consumers: int, registers: int | None = None,
@@ -696,9 +677,7 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     groups = family.warpgroups(consumers, joined=joined)
     shares = family.joined_shares(joined)
     need = family.registers(consumers, producer=producer, joined=joined) if registers is None else registers
-    floor = 0
-    if groups > consumers + joined_warpgroups(shares):
-        floor = producer_floor() if producer is None else producer
+    floor = _producer_registers(groups, consumers + joined_warpgroups(shares), producer)
     held = _register_allocation(need, consumers, floor, family.register_step, shares)
     most = resident_warpgroups() // groups
     if held:
@@ -752,25 +731,14 @@ class RegisterModel:
 
         return counted
 
-    def resident(self, registers: int, *, honored: bool = RAISES_HONORED) -> int:
-        """Residency at this consumer allocation, bounded by the launch's other resources."""
-        producer = self.producer if (honored and self.moves) or not self.producer else registers
-        allocated = _register_allocation(registers, self.consumers, producer, self.step, self.joined)
-        return min(self.most, self.target.multiprocessor.registers // allocated) if allocated else self.most
-
-    def cap(self, programs: int, *, honored: bool = RAISES_HONORED) -> int:
-        """The consumer cap that leaves room for `programs` copies of this launch: the registers the launch
-        gives a consumer thread there, its raise (`raised_registers`) where the compile honors raises and
-        the program moves them (`moves`), its program's entry share otherwise (`entry_registers`, every
-        warpgroup's alike), and without a producer its consumers' share. A cap of the multiprocessor's share
-        less the producer's passed a kernel past its launch's raise (one consumer at three programs). On its
-        own GPU (`target`)."""
+    def cap(self, programs: int) -> int:
+        """A consumer's cap at this residency on the launch's GPU. The compiler
+        assembles a whole PTX module, so role-specific register transfers apply."""
         with generation.as_target(self.target):
-            if not self.producer:
-                return entry_registers(self.consumers + joined_warpgroups(self.joined), programs)
-            if honored and self.moves:
+            if self.producer and self.moves:
                 return raised_registers(self.consumers, programs, self.producer, self.joined)
-            return entry_registers(self.consumers + joined_warpgroups(self.joined) + 1, programs)
+            groups = self.consumers + joined_warpgroups(self.joined) + bool(self.producer)
+            return entry_registers(groups, programs)
 
     def record(self) -> dict:
         """The model's numeric facts (the compile gate's record of a launch's stated models); its live family
@@ -783,7 +751,7 @@ def stated_producer(registers: int | None, warpgroups: int, consumers: int, prog
     """The registers a producer lowers to where each of its program's `consumers` consumer warpgroups holds
     its stated `registers` a thread (a program of `warpgroups` warpgroups, `programs` of it a multiprocessor):
     the most of setmaxnreg's steps below the program's entry share that leaves the consumers that many
-    (`consumer_registers`), the rest of the pool the producer's; None where none above the least does, or the
+    (`raised_registers`), the rest of the pool the producer's; None where none above the least does, or the
     registers are unstated. A launch spilling at the least takes it before its top: a consumer may spill at a
     higher step where a lower one holds, and a producer at the least where a higher step holds. Not before
     the least: a statement short of what ptxas holds spills at its share where the least holds."""
@@ -792,7 +760,7 @@ def stated_producer(registers: int | None, warpgroups: int, consumers: int, prog
     steps = facts().raises()
     producer = steps.below(entry_registers(warpgroups, programs))
     while producer > steps.lowest:
-        if consumer_registers(consumers, programs, producer) >= registers:
+        if raised_registers(consumers, programs, producer) >= registers:
             return producer
         producer -= steps.step
     return None
@@ -849,7 +817,7 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
             moves = False
         elif moves is None:
             moves = moves_registers(live, groups, raised, programs)
-        floor = producer_registers(consumers, producer=producer, joined=shares) if groups > raised else 0
+        floor = _producer_registers(groups, raised, producer)
         budget = family.registers(consumers, producer=producer, joined=joined)
         return RegisterModel(live, budget, consumers, most, family.register_step, floor, shared, family,
                              target=target, moves=moves, joined=shares,

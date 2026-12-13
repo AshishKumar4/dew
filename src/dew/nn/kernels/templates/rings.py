@@ -489,16 +489,9 @@ class Turn:
 
 
 def opaque(slot) -> jax.Array:
-    """A ring's `slot` (a Python int where a walk unrolls its steps, traced otherwise) as a value the compiler
-    cannot see through (an optimization barrier), so every address a slot makes, a barrier's and an operand
-    tile's, is formed where it is used. A slot the compiler knows (a constant, an unrolled rotation's) has
-    them formed once, ahead of the persistent loop, and held in registers for the whole kernel, its epilogue
-    too: 5 to 6 more registers live over most of a 128 x 256 forward than with a traced slot (33 against 28
-    at one multiprocessor, 38 against 32 at a cluster's pair), beside an accumulator's 128 and the packed
-    rows' 64 in an epilogue that has 168 (the GPU's compile ignores `setmaxnreg`,
-    `resources.RAISES_HONORED`). It spilled 148 bytes at the one, 2428 at the pair (K40-RING2). The
-    barrier costs the addresses' arithmetic back, 2.4 instructions an HGMMA of a dense 128 x 256 mainloop's
-    10.4 (8.1 with constant slots)."""
+    """Form the barrier and tile addresses for this slot where the walk uses them.
+    An unrolled rotation supplies constant slots. Without the barrier, hoisting their
+    addresses out of the loop keeps registers live through the epilogue and can spill."""
     return lax.optimization_barrier(jnp.asarray(slot, jnp.int32))
 
 

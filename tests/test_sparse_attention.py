@@ -225,3 +225,31 @@ def test_a_querys_empty_selection_slots_leave_the_next_querys_keys_alone():
     expected = np.asarray([[1, 0, 0, 0], [0, 1, 0, 0], [0, 1, 1, 0], [0, 1, 1, 0]], bool)
     np.testing.assert_array_equal(np.asarray(jax.jit(selection_mask, static_argnums=1)(indices, 4))[0],
                                   expected)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_its_rows():
+    """`selected_runs` of a selection whose rows an Explicit axis splits (a gathered loop's step, row 16548),
+    with each query's own run and without: each row's runs, sorted, a repeat and an empty run after the
+    rest, are the runs of the same rows unplaced, bit for bit, split as the selection is; its sorts' iotas
+    were asked to be placed as the selection is."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.sparse_selection import selected_runs
+
+    rng = np.random.default_rng(16548)
+    rows, queries, entries, blocks = 4, 6, 3, 5
+    selected = rng.integers(-1, blocks, (rows, queries, entries)).astype(np.int32)
+    bounds = np.stack([np.arange(blocks) * 2, np.arange(blocks) * 2 + 3], axis=-1).astype(np.int32)
+    own = np.broadcast_to(np.stack([np.arange(queries), np.arange(queries) + 1], axis=-1),
+                          (rows, queries, 2)).astype(np.int32)
+    mesh = jax.make_mesh((2,), ("data",), (AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec("data"))
+    for given in (None, own):
+        alone = selected_runs(jnp.asarray(selected), jnp.asarray(bounds),
+                              own=None if given is None else jnp.asarray(given))
+        with jax.set_mesh(mesh):
+            runs = jax.jit(lambda chosen, mine: selected_runs(chosen, jnp.asarray(bounds), own=mine))(
+                jax.device_put(selected, split), None if given is None else jax.device_put(given, split))
+        np.testing.assert_array_equal(np.asarray(runs), np.asarray(alone))
+        assert runs.sharding.is_equivalent_to(split, runs.ndim)
