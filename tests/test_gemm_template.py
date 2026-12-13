@@ -530,7 +530,11 @@ def _balanced_gradient(rows: int, depth: int, width: int, out_dtype, generation_
         call = gradient.bind(spec((rows, depth)), spec((rows, width)), jax.ShapeDtypeStruct((1,), jnp.int32),
                              interpret=False, out_dtype=jnp.dtype(out_dtype).name, dense=True,
                              exact_sums=exact)
-        tile = gradient.derived(call, target) if tile is None else tile
+        if tile is None:
+            # Its derived tile unswapped: where the derivation weighs a swapped tile cheaper (one wave and a
+            # transpose), the tile its balanced tail runs at is the unswapped one it weighed it against.
+            tile = gradient.derived(call, target)
+            tile = gradient._split_tile(call, target) if tile.swapped else tile
         assert gradient.legal(call, tile, target) and gradient.balanced(call, tile, target), tile
 
     def dew(x, w, dy):
@@ -572,25 +576,6 @@ def test_a_balanced_tails_partials_are_an_output_its_launch_writes_whole():
     ((_, (partials, _)),) = found
     assert partials.dtype == np.float32 and partials.ndim == 5, partials.shape
     assert not unwritten(found), unwritten(found)
-
-
-def a_dense_products_exact_sums_survive_one_row_tile():
-    """Named Triton launch (a dense cell runs XLA's dot unnamed), one group of the ragged kernel's
-    (`grouped_triton.Gmm._fwd`): per-step IEEE adds, not a tensor core's truncating sums."""
-    draw = _dense_draw(64, 4096, 128)
-
-    def dew(x, w):
-        return gemm.gemm(x, w, None, out_dtype=jnp.float32, precision="highest")
-
-    def xla(x, w):
-        return jnp.dot(x, w, precision="highest", preferred_element_type=jnp.float32)
-
-    def truth(x, w):
-        return jnp.dot(x.astype(jnp.float64), w.astype(jnp.float64))
-
-    with generation.chosen(grouped_matmul="triton"):
-        assert_as_exact(jax.jit(dew), jax.jit(xla), draw, "dense exact sums, one row tile", seeds=SEEDS,
-                        truth_fn=truth)
 
 
 def silu_residual(prod, b, r, dtype=jnp.bfloat16):

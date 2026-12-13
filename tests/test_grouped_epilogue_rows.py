@@ -13,16 +13,9 @@ OPERANDS = ("accumulator", "expanded group side", "shared side", "unrouted tail"
 """What an epilogue reads of the product: its accumulator, a side by group or shared, and the rows past
 every group's."""
 
-EPILOGUE_CELLS = [(target, route, operand) for i, operand in enumerate(OPERANDS)
-                  for target, route in ((("sm90", "mosaic"), ("sm80", "triton")) if i % 2 == 0
-                                        else (("sm90", "triton"), ("sm80", "mosaic")))]
-"""Each operand twice, on each GPU and each route, the GPUs' routes by turns: every pair of a GPU, a route and
-an operand meets in some cell (a covering of their pairs), 10 cells where their product took 20."""
-
-
-@pytest.mark.parametrize(("target", "route", "operand"), EPILOGUE_CELLS,
-                         ids=["-".join(cell) for cell in EPILOGUE_CELLS])
-def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(target, route, operand):
+@pytest.mark.parametrize("target", ["sm90", "sm80"])
+@pytest.mark.parametrize("operand", OPERANDS)
+def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(operand, target):
     # Group 1 starts within the first row tile; the 73rd row is outside both groups, not padding in
     # a compiler tile. Its product is zero but the epilogue and its side's derivative still exist. On an
     # A100 too, whose launches plan an epilogue's reduction scratch on a tile: a whole-output epilogue is
@@ -72,7 +65,7 @@ def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(target, route
 
     cot = jnp.zeros((m, 64), jnp.float32).at[-1].set((jnp.arange(64) % 3) - 1)
     want, grad = jax.vjp(reference, x, weights, factor)
-    with generation.assumed(target), generation.chosen(grouped_matmul=route):
+    with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"):
         out, back = jax.vjp(routed, x, weights, factor)
         gradients = back(cot)
     np.testing.assert_array_equal(out, want)
@@ -81,7 +74,7 @@ def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(target, route
 
 
 def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
-    """An exact pin taken for a bare grouped call's Triton launch, illegal on a Hopper (16-row tiles), never
+    """An exact pin taken for a bare grouped call's template launch, illegal on a Hopper (64 stages), never
     reaches the same call with an epilogue no fragment computes (`a + a[:1]`), which hands its whole output
     to XLA (row 15324: bound with no epilogue, it read the bare call's key and raised `Unpinnable`)."""
     import dataclasses
@@ -95,10 +88,10 @@ def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
     def run(x, w, **hooked):
         return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True, **hooked)
 
-    with generation.assumed('sm90'), generation.chosen(grouped_matmul='triton'):
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
         with tuning.seen() as emitted:
             jax.jit(run)(x, w)
-        pins = {tuning._launch_key(obs.keyed): dataclasses.replace(obs.config, block_m=16) for obs in emitted}
+        pins = {tuning._launch_key(obs.keyed): dataclasses.replace(obs.config, stages=64) for obs in emitted}
         assert pins
         with tuning.pinned(pins):
             got = jax.jit(lambda x, w: run(x, w, epilogue=Hook(lambda a: a + a[:1])))(x, w)

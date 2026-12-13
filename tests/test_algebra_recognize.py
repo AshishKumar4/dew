@@ -633,8 +633,10 @@ def test_a_plain_programs_norms_run_the_kernel_dews_own_call_takes(form):
     program, own, sizes = NORM_FORMS[form]
     shapes = [jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes]
     with generation.assumed("sm90"):
-        _compare_routes(("rms_norm", "swiglu"), jax.jit(program), dew.jit(program), jax.jit(own), shapes)
-    _norm_gradients(form, program, sizes, 43, recognized=True)
+        taken = _compare_routes(("rms_norm", "swiglu"), jax.jit(program), dew.jit(program), jax.jit(own),
+                                shapes)
+    # Written where Dew's own call takes a kernel (a residual seam's stays XLA's, as its own call does).
+    _norm_gradients(form, program, sizes, 43, recognized=bool(taken))
 
 
 def _norm_gradients(name, program, sizes, seed, *, recognized=False):

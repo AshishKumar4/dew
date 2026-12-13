@@ -742,7 +742,9 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
     if added is not None and index.jaxpr.eqns[added].primitive is jax.lax.add_p:
         summands = tuple(atom for atom in index.jaxpr.eqns[added].invars if isinstance(atom, jcore.Var))
         if len(summands) == 2 and all(aval(atom).shape == aval(row).shape for atom in summands):
-            streams.insert(0, summands)
+            # A residual seam is the stream form's alone, routed as Dew's own seam routes it: never the plain
+            # norm of its sum, which the seam's own call does not take.
+            streams = [summands]
     # (offset, after_cast, weight_first): the weight folded into the inverse first (Flax's) takes no cast.
     choices: list[tuple[bool, ...]] = [(False, False, False)] if weight is None else [
         choice for choice in itertools.product((False, True), repeat=3) if not (choice[1] and choice[2])]

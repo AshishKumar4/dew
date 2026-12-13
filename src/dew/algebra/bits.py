@@ -1061,8 +1061,8 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     rounded to nearest even. `_scale_ceiling` corrects a candidate one step low alone; a NaN never
     reaches it (the peak masks it), and an infinite peak clips to 448, never to NaN."""
     quotient = nvfp4_quotient(blocks.dtype)
-    # The scalar scale correctly rounded at fp32 (`nvfp4_tensor_scale`'s), a truth's at its own width.
-    wider = None if blocks.dtype == jnp.float32 else quotient
+    # The scalar scale correctly rounded at fp32 (`nvfp4_tensor_scale`'s), a float64 truth's at its own width.
+    wider = quotient if blocks.dtype == jnp.float64 else None
     tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), wider) if tensor is None
               else nvfp4_given_scale(tensor))
     quotients = quotient(blocks, tensor) if over is None else over(blocks, tensor)

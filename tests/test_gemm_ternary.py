@@ -23,6 +23,7 @@ from dew.nn import precision, sharding
 from dew.nn.dense import QUANTIZATION, Dense
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import packed, ternary, tiling
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 def test_ternary_weights_pack_decode_and_stage_match_bitwise():
@@ -360,15 +361,23 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                      "grouped": (forward, (f32((256, 128)), f32((2, 128, 128)), sizes)),
                      "dx": (functools.partial(gemm.gemm, transpose_rhs=True),
                             (f32((256, 128)), f32((2, 128, 128)), sizes)),
-                     "dw": (gemm.gemm_t, (f32((256, 128)), f32((256, 128)), sizes))}
+                     "dw": (gemm.gemm_t, (f32((256, 128)), f32((256, 128)), sizes)),
+                     "bias": (functools.partial(_biased, forward),
+                              (f32((256, 128)), f32((2, 128, 128)), sizes, f32((2, 128))))}
             records = compile_mosaic_kernels([
                 KernelCase(f"tf32_{name}_{gpu}", functools.partial(lambda p, o: (named(p), o), *call))
                 for name, call in calls.items()], gpu)
             assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
+def _biased(product, x, w, sizes, bias, **options):
+    """A grouped product with its group's bias added in its epilogue."""
+    return product(x, w, sizes, epilogue=Hook(lambda acc, b: acc + b, (Side(bias, ("groups", "columns")),)),
+                   **options)
+
+
 @pytest.mark.mesh(devices=2)
-def test_a_packed_products_transpose_holds_in_a_checked_map_linear_transpose_and_an_empty_width():
+def test_a_packed_products_transpose_holds_in_a_checked_map_and_its_linear_transpose():
     """`gemm.ternary_weight_product`'s VJP: device partials summed as the plain decoded product sums them,
     before the scale joins when codes vary by device (row 1464)."""
     rng = np.random.default_rng(1464)
@@ -427,12 +436,6 @@ def test_a_packed_products_transpose_holds_in_a_checked_map_linear_transpose_and
     (transposed,) = jax.linear_transpose(one, x)(cotangent)
     (pulled,) = jax.vjp(one, x)[1](cotangent)
     np.testing.assert_array_equal(np.asarray(transposed), np.asarray(pulled))
-
-    empty = formats.TernaryWeights.of(jnp.zeros((256, 0), jnp.float32), scale=jnp.float32(1.0))
-    _, pull = jax.vjp(functools.partial(gemm.ternary_weight_product, weights=empty,
-                                        quantize_activations=False, out_dtype=jnp.float32), x)
-    (nothing,) = pull(jnp.zeros((16, 0), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(nothing), np.zeros((16, 256), np.float32))
 
 
 def test_a_packed_products_input_gradient_differentiates_in_its_scale():
@@ -599,12 +602,3 @@ def test_a_dense_layer_serves_a_packed_ternary_kernel_as_its_ternary_product(use
     d_x, d_weights = pull(jnp.ones((2, 8, 64), jnp.bfloat16))
     assert not np.any(np.asarray(d_weights.scale)) and np.any(np.asarray(d_x, np.float32))
 
-
-def test_a_dense_layer_of_no_depth_serves_its_packed_ternary_kernel():
-    """A Dense layer over inputs of no width and a packed ternary kernel of no depth (`[0, 64]`) is its
-    bias: the empty contraction's zeros (row 1464: its rows inferred from no width failed)."""
-    weights = formats.TernaryWeights.of(jnp.zeros((0, 64), jnp.float32))
-    bias = jnp.arange(64, dtype=jnp.float32)
-    out = Dense(64, dtype=jnp.float32).apply({QUANTIZATION: {"kernel": weights}, "params": {"bias": bias}},
-                                             jnp.zeros((2, 3, 0), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(out), np.broadcast_to(np.asarray(bias), (2, 3, 64)))

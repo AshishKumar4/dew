@@ -101,8 +101,9 @@ def _truth(case: dict[str, str]):
 
 def _spec(case: dict[str, str]) -> tuple:
     """The shapes and dtypes of `case`'s operands then its cotangent, abstract: the rows, a residual branch or
-    a gate beside them where the form has one, an fp32 weight where it has one, a packed projection's pair
-    axis for the packed product; the stream's cotangent is a pair, one for the stream and one for its norm."""
+    a gate beside them where the form has one (an fp32 stream's branch bf16, a `residual_in_fp32` model's
+    block output), an fp32 weight where it has one, a packed projection's pair axis for the packed product;
+    the stream's cotangent is a pair, one for the stream and one for its norm."""
     dtype, width = jnp.dtype(case["dtype"]), WIDTHS[case["width"]]
     rows = jax.ShapeDtypeStruct((*LEAD, width), dtype)
     scale = jax.ShapeDtypeStruct((width,), jnp.float32)
@@ -110,11 +111,16 @@ def _spec(case: dict[str, str]) -> tuple:
         case "plain":
             return rows, scale, rows
         case "stream":
-            return rows, rows, scale, (rows, rows)
+            branch = rows if dtype != jnp.float32 else jax.ShapeDtypeStruct(rows.shape, jnp.bfloat16)
+            return rows, branch, scale, (rows, rows)
         case "gated":
             return rows, rows, scale, rows
         case "apart":
-            return rows, rows, rows
+            # Mixed operands, their product promoted: an fp32 gate's up bf16, an fp16 gate's up fp32 (its
+            # up's gradient the forward's rounded SiLU coefficient's).
+            mixed = {jnp.dtype(jnp.float32): jnp.bfloat16, jnp.dtype(jnp.float16): jnp.float32}
+            up = jax.ShapeDtypeStruct(rows.shape, mixed[dtype]) if dtype in mixed else rows
+            return rows, up, jax.ShapeDtypeStruct(rows.shape, jnp.result_type(dtype, up.dtype))
     return jax.ShapeDtypeStruct((*LEAD, 2, width), dtype), rows
 
 

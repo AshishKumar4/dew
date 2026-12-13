@@ -12,9 +12,6 @@ from arm_forms import without_ynn
 from reference_error import ahead_arm, as_given, assert_as_exact
 from truths_ahead import UNPREPARED, compiled_truths
 
-from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates.hooks import Hook
-
 
 def noised(scale: float, noise: str, own: float = 0.0):
     """An arm of `noised_draw`'s: the value plus `scale` times the draw's noise named `noise` ("mine",
@@ -112,27 +109,32 @@ def test_the_arms_arithmetic_is_that_of_where_their_calls_are_placed():
 
 
 def test_an_arm_whose_launch_takes_a_local_hook_runs_from_its_store(tmp_path):
-    """An arm whose launch takes a hook no module holds (a lambda epilogue, which the launch its prepare's
-    trace took holds, `tuning.Seen.held`) prepares into its store and runs from it, computing what it does
-    outside a part, nothing unprepared: its held record keeps the hook by its name (`truths_ahead.HeldName`),
-    which its run never calls (rows 9584, 9600: a held launch refused the store, its arms compiled nothing
-    ahead)."""
+    """An arm whose launch takes a hook no module holds (a lambda epilogue of the fused norm, which the launch
+    its prepare's trace took holds, `tuning.Seen.held`) prepares into its store and runs from it, computing
+    what it does outside a part, nothing unprepared: its held record keeps the hook by its name
+    (`truths_ahead.HeldName`), which its run never calls (rows 9584, 9600: a held launch refused the store,
+    its arms compiled nothing ahead)."""
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.norms import rms_normalized
 
-    sizes = np.asarray([128, 128], np.int32)
-    rng = np.random.default_rng(9584)
-    x = rng.standard_normal((256, 128)).astype(np.float32)
-    w = rng.standard_normal((2, 128, 64)).astype(np.float32)
+    x = np.random.default_rng(9584).standard_normal((64, 128)).astype(np.float32)
+    scale = np.linspace(0.5, 1.5, 128, dtype=np.float32)
 
-    def doubled(x, w):
-        return gemm.gemm(x.astype(jnp.bfloat16), w.astype(jnp.bfloat16), jnp.asarray(sizes),
-                         epilogue=Hook(lambda acc: acc * 2), out_dtype=jnp.float32, interpret_on_cpu=True)
+    def doubled(x, scale):
+        def portable(x, scale):
+            return rms_normalized(x, scale, 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
+                                  fp32_statistics=True, implementation="xla") * 2
 
-    with generation.assumed("sm80"), generation.chosen(grouped_matmul="triton"):
-        expected = np.asarray(ahead_arm(doubled, "a doubled product")(x, w))
-        with compiled_truths(tmp_path, prepare=True, stamp="hooked"):
-            ahead_arm(doubled, "a doubled product, stored")(x, w)
-        with compiled_truths(tmp_path, prepare=False, stamp="hooked"):
-            found = np.asarray(ahead_arm(doubled, "a doubled product, stored")(x, w))
+        return norm_swiglu.rms_norm(x, scale, 1e-6, x.dtype, offset=False, after_cast=False,
+                                    portable=portable, epilogue=lambda y: y * 2)
+
+    # On a CPU the fused norm's launch interprets, as Pallas Triton runs it there (no callbacks).
+    expected = np.asarray(ahead_arm(doubled, "a doubled norm")(x, scale))
+    with compiled_truths(tmp_path, prepare=True, stamp="hooked"), tuning.seen() as launched:
+        ahead_arm(doubled, "a doubled norm, stored")(x, scale)
+    assert any(isinstance(each.op, norm_swiglu.RmsForward) for each in launched), launched
+    with compiled_truths(tmp_path, prepare=False, stamp="hooked"):
+        found = np.asarray(ahead_arm(doubled, "a doubled norm, stored")(x, scale))
     assert not (tmp_path / UNPREPARED).exists(), (tmp_path / UNPREPARED).read_text()
     np.testing.assert_array_equal(found, expected)
 

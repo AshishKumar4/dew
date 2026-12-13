@@ -1982,8 +1982,8 @@ def head_product(subscripts: str, hidden: jax.Array, head: jax.Array,
         return bf16_product(subscripts, hidden, head)
     wide = at_least_fp32(hidden.dtype)
     # The logits feed the loss's logsumexp and the sampler (`exact_float32`, as `head_dot_general`'s).
-    from dew.nn.kernels import head_product  # Through its selector (`head_product.HEAD`, row 14390).
-    return head_product.routed(subscripts, hidden.astype(wide), head, exact_float32(precision))
+    return float32_einsum(subscripts, hidden.astype(wide), head, precision=exact_float32(precision),
+                          preferred_element_type=wide)
 
 
 def bf16_product(subscripts: str, hidden: jax.Array, head: jax.Array) -> jax.Array:

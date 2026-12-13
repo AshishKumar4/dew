@@ -60,7 +60,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "gemm": {
         "generation": ("sm90", "sm80", "v5e"),
-        "kernel": ("mosaic", "triton", "cutlass"),
+        "kernel": ("mosaic", "cutlass"),
         "form": ("dense", "grouped"),
         "matrix": ("n-major", "k-major"),
         "hook": ("plain", "bias", "row-scale", "paired"),
@@ -88,11 +88,6 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "linear_ce": {
         "generation": ("sm90", "sm80"),
         "bias": ("none", "bias"),
-    },
-    "head": {
-        "generation": ("sm90", "sm80"),
-        "rows": ("1", "8", "32"),
-        "layout": ("vocab-major", "depth-major"),
     },
     "syrk": {
         "generation": ("sm90", "sm80"),
@@ -243,7 +238,7 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
         (5404, ("sm80", "dense", "gqa-16-8", "softcap", "float32", "128", "template")),
     ),
     "gemm": (
-        (5406, ("sm80", "triton", "grouped", "n-major", "row-scale", "float16")),
+        (5406, ("sm80", "mosaic", "grouped", "n-major", "row-scale", "float16")),
     ),
     "fused_gemm": (
         (5416, ("sm90", "both", "silu-residual", "bfloat16")),
@@ -291,7 +286,6 @@ CELLS: dict[str, tuple[str, str]] = {
     "blockwise_fp8": ("blockwise_matrix", "a_blockwise_fp8_product_is_on_par"),
     "mxfp8": ("mx_matrix", "an_mxfp8_product_is_on_par"),
     "linear_ce": ("linear_ce_matrix", "a_linear_ce_loss_is_on_par"),
-    "head": ("head_matrix", "a_heads_logits_are_on_par"),
     "syrk": ("syrk_matrix", "a_symmetric_product_is_on_par"),
     "recurrence": ("recurrence_matrix", "a_recurrences_training_step_is_on_par"),
     "recurrence_tpu": ("recurrence_matrix", "a_recurrences_training_step_on_a_tpu_is_on_par"),

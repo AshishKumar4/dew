@@ -9,7 +9,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -137,6 +137,13 @@ def _warps():
     return scan.THREADS // _target().multiprocessor.warp_threads
 
 
+def _warpgroups(target, mosaic: bool) -> bool:
+    """Whether a whole tile may launch on `target`'s Mosaic warpgroups (`_warpgroup`): the caller's hooks
+    lower there (`mosaic`, the caller's own admission of them) and the target has a Mosaic family. Else the
+    masked Triton launch takes it."""
+    return mosaic and bundles.of(target.generation, jnp.bfloat16, scoped=True) is not None
+
+
 def block_shape(block: int) -> tuple[int, int]:
     """Fit whole scale groups on either axis. A tile has a contiguous row per warp."""
     target = _target()
@@ -145,6 +152,15 @@ def block_shape(block: int) -> tuple[int, int]:
     return max(block, min(warp, _capacity(target, 2) // width)), width
 
 
+@overload
+def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
+               code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
+               tile: tuple[int, int] | None = None, warps: int | None = None) -> jax.Array: ...
+@overload
+def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
+               code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
+               tile: tuple[int, int] | None = None,
+               warps: int | None = None) -> tuple[jax.Array, jax.Array]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
                tile: tuple[int, int] | None = None, warps: int | None = None):
@@ -206,25 +222,27 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
 
 def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[int, ...],
               output_parts: tuple[int, ...], dtypes: tuple, interpret: bool, block: int | None = None,
-              warps: int | None = None):
+              warps: int | None = None, mosaic: bool = True):
     """Map corresponding column ranges, splitting packed operands before and packing after the hook.
     `parts` and `output_parts` count equal-width ranges in each matrix. Index the original 2-D
-    views so the lowering widens row strides for matrices past four GiB."""
+    views so the lowering widens row strides for matrices past four GiB. `mosaic`, whether the hook
+    lowers on Mosaic GPU (`_warpgroups`)."""
     inputs = tuple(varied_alike(operands))
     rows, packed = inputs[0].shape
     width = packed // parts[0]
     if any(a.shape != (rows, width * count) for a, count in zip(inputs, parts, strict=True)):
         raise ValueError("pointwise operands need the same rows and logical width")
     live = sum(parts) + sum(output_parts)
-    elements = _capacity(_target(), live) if block is None else block
+    target = _target()
+    elements = _capacity(target, live) if block is None else block
     columns = min(elements, pl.next_power_of_2(width))
     height = 1 if block is None and width % scan.THREADS == 0 else elements // columns
     threads = _warps() if warps is None else warps
     grid = (pl.cdiv(rows, height), pl.cdiv(width, columns))
     # A whole contiguous tile needs no masks. For a tail both reads and writes
     # need masking, including the last column of every packed range.
-    direct = (not (rows % height or width % columns) and height == 1 and columns % scan.THREADS == 0
-              and threads == _warps())
+    direct = (_warpgroups(target, mosaic) and not (rows % height or width % columns) and height == 1
+              and columns % scan.THREADS == 0 and threads == _warps())
     m, n = outputs.axis(inputs[0], 0), outputs.axis(inputs[0], 1)
     out_type = tuple(outputs.output(dtype, m, n.sized(width * count))
                      for count, dtype in zip(output_parts, dtypes, strict=True))
@@ -263,13 +281,14 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[i
 
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
                 interpret: bool, weight=None, statistics=None, row_block: int | None = None,
-                warps: int | None = None, programs: int | None = None):
+                warps: int | None = None, programs: int | None = None, mosaic: bool = True):
     """Reduce each row and map the result back over its columns.
 
     For each tile, terms(*operands, weight=..., statistic=..., mask=...) returns the fp32
     summands and a carry. finish(carry, sums) returns the row outputs followed by one saved
     statistic per row, or in reverse the weight-gradient contributions. Each reverse program
-    owns one residue of a periodic weight and writes one row of fp32 partials.
+    owns one residue of a periodic weight and writes one row of fp32 partials. `mosaic`, whether the hooks
+    lower on Mosaic GPU (`_warpgroups`).
     """
     *arrays, weight, statistics = varied_alike((*operands, weight, statistics))
     x = arrays[0]
@@ -288,8 +307,8 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         groups = min(groups, programs or (target.multiprocessors or 1))
     count = groups * period
     trips = pl.cdiv(size, count * height)
-    direct = (height == 1 and size % count == 0 and width % columns == 0 and columns % scan.THREADS == 0
-              and threads == _warps())
+    direct = (_warpgroups(target, mosaic) and height == 1 and size % count == 0 and width % columns == 0
+              and columns % scan.THREADS == 0 and threads == _warps())
     m, n = outputs.axis(x, 0), outputs.axis(x, 1)
     side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
             None if reverse else outputs.output(jnp.float32, m))

@@ -1,19 +1,25 @@
 """MXFP8 projection arithmetic, device selection and epilogue identity."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import mx_matrix
+import numpy as np
 import pytest
 from blockwise_matrix import step_operands
+from generation_support import INTERPRETS
 from reference_error import assert_as_exact, with_gradients
 
 import dew
-from dew.nn.kernels import formats, gemm, generation, projections, selection
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, projections, selection, tuning
+from dew.nn.kernels.templates.gemm import tiling
 from dew.nn.numerics import DTYPE_PRESETS, MXFP8, NVFP4, LowPrecision, Numerics, projection_role
 
 
-def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
-    """Use the recipe's dense entry so both padding and the per-device row count affect dispatch."""
+def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
+    """The recipe's dense entry, its padding and per-device row count deciding its tiles: each product the
+    template plans, every row count's, the template's unnamed, and a gated MLP's chain's alike."""
     def train(x, w, g):
         y, pull = jax.vjp(lambda x, w: projections.recipe_projection(x, w, out_dtype=x.dtype), x, w)
         return y, pull(g)
@@ -21,18 +27,16 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
     mesh = jax.sharding.AbstractMesh((2,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,))
     with generation.assumed("sm103"), jax.sharding.use_abstract_mesh(mesh), projection_role("mlp"):
         for preset, choice in ((MXFP8, generation.Choice.MXFP8), (NVFP4, generation.Choice.NVFP4_BLOCK)):
-            for rows, expected in ((12288, "mosaic"), (8192, "mosaic"), (4096, "xla")):
+            for rows in (12288, 8192, 4096):
                 with generation.run_precision(preset), generation.routes() as routes:
                     operands = ((rows * 2, 2560), (2560, 9216), (rows * 2, 9216))
                     jax.eval_shape(train, *(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in operands))
                 taken = [(r.kernel, r.forced) for r in routes if r.choice == choice]
-                # The forward's and input gradient's cells measured; the one-group kernel gradient, its
-                # product over the tokens, at a cell no receipt timed: NVFP4's in XLA, MXFP8's apart, its
-                # operands dequantized in one launch apiece and contracted by `gemm_t`.
-                tail = [("xla", None)] if choice == generation.Choice.NVFP4_BLOCK else []
-                assert taken == [(expected, None)] * 2 + tail, (preset, rows, taken)
-        # A gated MLP's chain at a measured cell, whose up epilogue no receipt names: its three products on
-        # their measured routes, as apart; MXFP8's hidden activation quantized by the measured launch.
+                # The forward, its input gradient and the one-group kernel gradient (its product over the
+                # tokens) each planned, so each the template's, unnamed.
+                assert taken == [("mosaic", None)] * 3, (preset, rows, taken)
+        # A gated MLP's chain: its products the template's, its up epilogue too; MXFP8's rows and matrices
+        # quantized by the quantizing launch.
         shapes = ((24576, 2560), (2560, 9216), (2560, 9216), (9216, 2560))
         delayed = Numerics(DTYPE_PRESETS["bf16-mixed"],
                            low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
@@ -42,10 +46,25 @@ def test_mxfp8_training_selects_both_measured_orientations_on_blackwell_ultra():
                 jax.eval_shape(lambda x, gate, up, down, scales=scales: projections.recipe_chain(
                     x, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=x.dtype, gate=gate,
                     tensor_scales=scales), *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
-            assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 3, (choice, routes)
-            # MXFP8's five quantizations (the rows, three matrices and the hidden activation) the launch's.
+            assert {r.kernel for r in routes if r.choice == choice} == {"mosaic"}, (choice, routes)
             quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
-            assert scales or (len(quantized) >= 5 and set(quantized) == {"pallas"}), routes
+            assert scales or (len(quantized) >= 4 and set(quantized) == {"pallas"}), routes
+    # A mixture of experts' grouped projection: its kernel gradient over each group's tokens the template's
+    # grouped launch (`MosaicMxTgmm`), unnamed and unsplit, a long reduction over two output tiles too.
+    for sizes, (rows, depth, width) in (([32, 0, 64], (12288, 2560, 9216)), ([32, 32], (8192, 128, 128))):
+        blocks = jnp.asarray(sizes, jnp.int32)
+        def trained(x, w, g, blocks=blocks):
+            project = functools.partial(projections.mxfp8_projection, group_blocks=blocks, out_dtype=x.dtype)
+            return jax.vjp(project, x, w)[1](g)
+
+        shapes = ((rows, depth), (len(sizes), depth, width), (rows, width))
+        with (generation.assumed("sm103"), projection_role("mlp"), generation.routes() as routes,
+              tuning.seen() as seen):
+            jax.eval_shape(trained, *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
+        gradients = [each.config for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)
+                     and isinstance(each.config, tiling.Tiles)]
+        assert gradients and all(config.splits == 1 for config in gradients), seen
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
@@ -71,80 +90,54 @@ def test_an_mxfp8_projections_training_step_is_on_par(blocks):
                     truth_fn=with_gradients(mx_matrix.recipe_truth(blocks)))
 
 
-def test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed():
-    """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s cells (`grouped_cells`): a measured projection's two orientations
-    the template's; other rows, groups or width, a gather, a dense walk or a finishing epilogue XLA's, which
-    `dew.jit`'s algebra pass, rewriting a recipe's body, keeps XLA's (no grouped launch of its product)."""
-    from dew.nn.kernels.grouped_cells import BlockScaled
-    from dew.nn.kernels.templates.gemm import tiling
-    timed, tile = BlockScaled(8192, 2560, 9216, 1), tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
-    others = (timed._replace(rows=4096), timed._replace(width=4096), timed._replace(groups=2),
-              timed._replace(gathered=True), timed._replace(dense=True), timed._replace(epilogue=("finish",)))
+def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_tile():
+    """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s preference: on a Blackwell every call it plans a tile for the
+    template's, one it plans none for XLA's. `dew.jit`'s algebra pass, rewriting a recipe's body, keeps the
+    template's launch."""
+    tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
 
-    def kernel(op, gpu, cell, planned=tile):
+    def kernel(op, gpu, planned):
         with generation.assumed(gpu):
-            return selection.select(op, gemm.ScaledCase(lambda: planned, cell)).kernel
+            return selection.select(op, gemm.ScaledCase(lambda: planned)).kernel
 
     for op in (gemm.MXFP8, gemm.NVFP4_BLOCK_OP):
-        assert kernel(op, "sm103", timed) == kernel(op, "sm103", BlockScaled(8192, 9216, 2560, 1)) == "mosaic"
-        assert {kernel(op, "sm100", timed), kernel(op, "sm103", timed, None),
-                *(kernel(op, "sm103", cell) for cell in others)} == {"xla"}, op
+        assert [kernel(op, gpu, planned) for gpu in ("sm100", "sm103") for planned in (tile, None)] == [
+            "mosaic", "xla"] * 2, op
     blocks, shapes = jnp.asarray([96], jnp.int32), ((12288, 2560), (2560, 1024))
     with generation.assumed("sm103"), generation.routes() as routes:
         dew.jit(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype)).trace(
             *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     assert {(route.choice, route.kernel) for route in routes if route.choice in (
-        gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL)} == {(gemm.MXFP8.choice, "xla")}, routes
+        gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL)} == {(gemm.MXFP8.choice, "mosaic")}, routes
 
 
-def test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program():
-    """Match epilogues by computation, including nested constants and side shapes."""
-    lhs = formats.NvFp4Block.quantized(jnp.ones((128, 256), jnp.float32))
-    matrices = formats.NvFp4Block.quantized(jnp.ones((1, 128, 256), jnp.float32))
+@INTERPRETS
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_product(recipe):
+    """`gemm.block_scaled_gradient` interpreted as a B200's (`grouped_quantized.MosaicMxTgmm`; its native
+    run a Blackwell's): each group's tokens signed powers of two, one or two by each 32-token block and each
+    128-feature tile independently, so a group's, a step's or a column tile's scales read wrongly move the
+    sums, every sum exact; one group empty; its kernel gradient bitwise the decoded values' product in XLA."""
+    blocks = jnp.asarray([1, 0, 2], jnp.int32)
+    rng = np.random.default_rng(16507)
 
-    def scale(transform=lambda values: values):
-        return lambda acc, factors: transform(acc * factors[:, None]).astype(jnp.bfloat16)
+    def operand(width):
+        tokens = rng.integers(0, 2, (384 // 32, 1)).repeat(32, axis=0)
+        tiles = rng.integers(0, 2, (1, width // 128)).repeat(128, axis=1)
+        return jnp.asarray(rng.integers(-1, 2, (384, width)) * np.exp2(tokens + tiles), jnp.float32)
 
-    def cell(**options):
-        return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((128,), jnp.float32),),
-                                      dtypes=(jnp.dtype(jnp.bfloat16),), **options)
+    x, dy = operand(256), operand(256)
+    op, quantized = {"mxfp8": (gemm.MXFP8, lambda v: formats.MxFp8.quantized(v, transpose=True)),
+                     "nvfp4": (gemm.NVFP4_BLOCK_OP, lambda v: formats.NvFp4Block.quantized(v, transpose=True))
+                     }[recipe]
+    lhs, rhs = quantized(x), quantized(dy)
 
-    def shifted(by):
-        offset = jnp.full((128,), by, jnp.float32)
-        return lambda acc, scale: (acc * scale[:, None] + offset[None, :]).astype(jnp.bfloat16)
+    def gradient(kernel):
+        with generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}), tuning.seen() as seen:
+            out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(lhs, rhs, blocks, op,
+                                                                     interpret_on_cpu=True))(lhs, rhs)
+        return np.asarray(out), [type(each.op) for each in seen]
 
-    def nested(by):
-        offset = jnp.full((128,), by, jnp.float32)
-
-        @jax.jit
-        def shift(acc):
-            return acc + offset[None, :]
-        return lambda acc, scale: (shift(acc) * scale[:, None]).astype(jnp.bfloat16)
-
-    def row_summed(acc, side):
-        return (acc + jnp.sum(side, axis=1)[:, None]).astype(jnp.bfloat16)
-
-    def summed(columns):
-        return gemm.block_scaled_cell(lhs, matrices, sides=(jnp.ones((128, columns), jnp.float32),),
-                                      dtypes=(jnp.dtype(jnp.bfloat16),), dense=True, epilogue=row_summed)
-
-    dense = cell(dense=True, epilogue=scale())
-    assert cell(dense=True, epilogue=scale()) == dense
-    assert cell(dense=True, epilogue=shifted(1.0)) == cell(dense=True, epilogue=shifted(1.0))
-    assert cell(dense=True, epilogue=nested(1.0)) == cell(dense=True, epilogue=nested(1.0))
-    assert cell(dense=True, epilogue=nested(1.0)) != cell(dense=True, epilogue=nested(2.0))
-    assert summed(32) != summed(64)
-    assert len({dense, cell(dense=False, epilogue=scale()), cell(dense=True, epilogue=scale(jax.nn.relu)),
-                cell(dense=True, epilogue=scale(jnp.transpose)), cell(dense=True),
-                cell(dense=True, epilogue=shifted(1.0)), cell(dense=True, epilogue=shifted(2.0))}) == 7
-
-    cells = []
-
-    def closing(outer):
-        def doubled(acc, scale):
-            return (acc * scale[:, None] * outer).astype(jnp.bfloat16)
-        cells.append(cell(dense=True, epilogue=doubled))
-        return outer
-
-    jax.make_jaxpr(closing)(jnp.float32(2))
-    assert cells == [None]
+    (native, launched), (decoded, _) = gradient("mosaic"), gradient("xla")
+    assert grouped_quantized.MosaicMxTgmm in launched, launched
+    np.testing.assert_array_equal(native, decoded)

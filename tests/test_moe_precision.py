@@ -113,9 +113,8 @@ def every_tile_of_the_grouped_kernels_holds_the_float64_gate(kernel, width, feat
     empty and one of a single row: the output and both gradients of a bf16
     projection over an fp32 master hold check 1 against XLA's ragged dot,
     from float64 sums of the same bf16 operands, over the site's draws.
-    Triton's widths are ragged against its tiles, which mask them; Mosaic's
-    divide by every tile width it derives (64 to 256, and a pair's 256
-    rows), which it needs."""
+    Its widths divide by every tile width it derives (64 to 256, and a
+    pair's 256 rows), which it needs."""
     gate = _tile_gate(kernel, width, features)
     with kernel_choices(grouped_matmul=kernel.name):
         configs = each_config(kernel, _tile_gate_arm('pallas'), *gate.draw(0))

@@ -3,7 +3,7 @@
 - `[B, M, K] @ [K, N]` folds into one dense product of `[B * M, K] @ [K, N]` rows.
 - `[B, M, K] @ [B, K, N]` (or `[M, K] @ [B, K, N]`) folds into one grouped product with `group_sizes=[M] * B`.
 - Unfoldable cases preserve named batched dispatch (`cutlass`, `xla`), raise `selection.KernelRefused` when a
-  non-batchable Pallas kernel (`mosaic`, `triton`) is explicitly forced, and vmap `portable_fn` under auto."""
+  non-batchable Pallas kernel (`mosaic`) is explicitly forced, and vmap `portable_fn` under auto."""
 
 from __future__ import annotations
 
@@ -62,25 +62,22 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
 
 
 def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, args: tuple, *,
-                   interpret_on_cpu: bool = False, element_fn: Callable | None = None, named: bool = False,
-                   dense: bool = True):
+                   element_fn: Callable | None = None, named: bool = False, dense: bool = True):
     """Execute an unfoldable vmapped GEMM preserving named dispatch:
-    - Named `cutlass` / `xla` and native (non-interpreted) `triton` run through `dispatch_fn` so CUTLASS FFI
-      sequential batching (row 4389), Triton `pallas_call` batching, and route selection stay active
-      (raising `KernelRefused` when the named route refuses the call).
-    - Non-batchable forced kernels (`mosaic`, or CPU-interpreted `triton`) run the named kernel once a batch
+    - Named `cutlass` / `xla` run through `dispatch_fn` so CUTLASS FFI sequential batching (row 4389) and
+      route selection stay active (raising `KernelRefused` when the named route refuses the call).
+    - Non-batchable forced kernels (`mosaic`) run the named kernel once a batch
       element (`lax.map` of `element_fn`, the batched call itself where given, so an enclosing vmap batches
       each element's call by this rule again: a nested vmap over a side alone), as the unmapped calls run,
       never silently XLA's; a call whose route was selected for it (`named`) likewise, its route kept
       before any kernel the context names (as `grouped_matmul.launched` ranks them), and a grouped call
       (not `dense`), whose ragged dot JAX does not batch over one operand alone.
     - Auto selection (`forced is None`) maps `portable_fn` cleanly."""
-    from dew.nn.kernels import generation, selection, xla_products
+    from dew.nn.kernels import generation, selection
 
     in_axes = jax.tree.map(lambda batched: 0 if batched else None, tuple(in_batched))
     chosen = selection.forced(generation.Choice.GROUPED_MATMUL)
-    native_triton = chosen == 'triton' and not xla_products.interpreted(interpret_on_cpu)
-    batchable = dense and not named and (chosen in ('cutlass', 'xla') or native_triton)
+    batchable = dense and not named and chosen in ('cutlass', 'xla')
     if batchable:
         mapped = jax.vmap(dispatch_fn, in_axes=in_axes)(*args)
     elif chosen is not None or named or not dense:
@@ -101,8 +98,7 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
 
 
 def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
-                 interpret_on_cpu: bool = False, hooks: tuple = (None, (), None, ()),
-                 named: bool = False) -> Callable:
+                 hooks: tuple = (None, (), None, ()), named: bool = False) -> Callable:
     """Wrap `_gemm`'s dispatched call with `custom_vmap` so a dense `vmap` folds into one dense or grouped
     GEMM launch (row 6104) where its `hooks` (prologue and its sides' axes, epilogue and its sides' axes) may
     be called at the folded rows (`_folded_hook`); any other runs unfolded, its hooks at each call's own
@@ -139,14 +135,14 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
                 flat_out = run_gemm(lhs_flat, rhs_in, sizes_in, before, after, dense=not rhs_b)
                 batched_out = jax.tree.map(lambda y: y.reshape(axis_size, rows_each, *y.shape[1:]), flat_out)
                 return batched_out, jax.tree.map(lambda _: True, batched_out)
-        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, interpret_on_cpu=interpret_on_cpu,
-                              element_fn=dispatched, named=named, dense=dense)
+        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, named=named,
+                              dense=dense)
 
     return lambda *args: _with_committed(dispatched, *args)
 
 
 def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Callable, *, dense: bool,
-                   interpret_on_cpu: bool = False, prologue: tuple = (None, ())) -> Callable:
+                   prologue: tuple = (None, ())) -> Callable:
     """Wrap `_gemm_t`'s dispatched call with `custom_vmap` so vmapped dense kernel gradients fold into one
     grouped `gemm_t` launch (row 6104) where its `prologue` (and its sides' axes) may be called at the
     folded rows (`_folded_hook`, `batched_gemm`'s rule); unfolded otherwise."""
@@ -169,7 +165,6 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
                 rhs_flat = _broadcast_rows(rhs, axis_size, rows_each, bool(rhs_b))
                 sizes_in = jnp.full((axis_size,), rows_each, jnp.int32)
                 return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before, dense=False)[:, None, :, :], True
-        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, interpret_on_cpu=interpret_on_cpu,
-                              element_fn=dispatched, dense=dense)
+        return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, dense=dense)
 
     return lambda *args: _with_committed(dispatched, *args)

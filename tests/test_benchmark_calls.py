@@ -317,7 +317,7 @@ def test_a_projection_benchmark_names_a_grouped_matmul_kernel_and_runs_it(monkey
         parse = tool.argparse.ArgumentParser()
         parse.add_argument("--kernel", type=tool.kernel_name)
         named = {kernel.name for kernel in grouped_matmul.GROUPED.kernels}
-        assert named >= {"mosaic", "triton", "cutlass", "xla"}
+        assert named >= {"mosaic", "cutlass", "xla"}
         for name in ("auto", "mosaic", "cutlass", "xla"):
             assert parse.parse_args(["--kernel", name]).kernel == name
         with pytest.raises(SystemExit):

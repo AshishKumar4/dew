@@ -1,5 +1,5 @@
-"""Dew: a grouped product's launches' shared base (`_GroupedLaunch`): its tile, interpretation and
-stage facts, and the sizes it benchmarks, for `grouped_matmul`'s launches."""
+"""Dew: a grouped product's launches' shared base (`_GroupedLaunch`): its interpretation, its outputs'
+sides, and the sizes it benchmarks, for `grouped_matmul`'s launches."""
 
 from __future__ import annotations
 
@@ -19,20 +19,8 @@ from dew.nn.kernels.templates.gemm import tiling
 
 from . import tuning
 from .templates import base
-from .templates.axes import held as held_axes
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.hooks import TRACED_TILE
-
-
-@dataclasses.dataclass(frozen=True)
-class Tile:
-    """One Triton launch's output tile, its depth step, and its warps and pipeline stages."""
-    block_m: int
-    block_n: int
-    block_k: int
-    warps: int
-    stages: int
-
 
 INTERPRETED = plgpu.InterpretGPUParams(out_of_bounds_reads="uninitialized")
 """How a CPU interprets the template's launches on a GPU family: a read past an operand's rows, which a TMA
@@ -41,20 +29,16 @@ the interpreter shows both. A TPU core's interprets them as a TPU runs them, its
 (`mosaic_tpu.VmemRings.kernel`)."""
 
 
-MOST_STAGES = 8
-"""The deepest pipeline a Triton tile's derivation tries: past it a block of any GPU holds no 16-row step's
-stages at the narrowest output tile."""
-
-EXACT_STEP = 64
-"""The most of the contraction one step of a launch with `exact_sums` takes: the tensor cores truncate
-each add within a step's MMA chain, and exact sums promote only between steps."""
+def _product_sides(ba) -> tuple[int, int]:
+    """A product's output: its tokens by its kernel's width."""
+    kernel = ba.arguments['kernel']
+    return ba.arguments['tokens'].shape[0], kernel.shape[1 if ba.arguments['trans_rhs'] else 2]
 
 
-def _side_tile_bytes(operands, axes_of, extents: dict) -> int:
-    """The bytes of one tile of each side operand at the block `extents` per launch axis, one group's of an
-    operand by group (`axes.held`)."""
-    return sum(math.prod(extents[axis] for axis in held_axes(axes)) * jnp.dtype(operand.dtype).itemsize
-               for operand, axes in zip(operands, axes_of, strict=True))
+def _gradient_sides(ba) -> tuple[int, int]:
+    """A kernel gradient's output: its tokens' width (its depth) by its cotangent's, the tokens the
+    contraction."""
+    return ba.arguments['tokens'].shape[1], ba.arguments['cotangent'].shape[1]
 
 
 def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array:
@@ -138,7 +122,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             epilogue_dtypes=hooks.epilogue_dtypes or (() if hooks.epilogue is None else (
                 'float32', *named(*ba.arguments.get('epilogue_operands', ())))),
             accumulators=1 if ba.arguments.get('paired') is None else 2)
-        if self.name in ('mosaic', 'triton') and (stated.prologue is not None or stated.epilogue is not None):
+        if self.name == 'mosaic' and (stated.prologue is not None or stated.epilogue is not None):
             from .templates.gemm.locality import bound
             # Its epilogue bound too, a grouped call's alike (row 15311): eligibility, derivation, tuning and
             # emission all read the restricted program it emits, a handed-off call's its whole one.
@@ -184,7 +168,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         that states no sides."""
 
         sides = self.output_sides(ba)
-        if not ba.arguments.get('dense') or not isinstance(config, Tile | tiling.Tiles) or sides is None:
+        if not ba.arguments.get('dense') or not isinstance(config, tiling.Tiles) or sides is None:
             return None
         rows, width = sides
         grid = whole(rows, config.block_m) * whole(width, config.block_n)
@@ -205,8 +189,8 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         return super().pinned(ba, exact=exact)
 
     def output_sides(self, ba) -> tuple[int, int] | None:
-        """The rows and columns of a dense call's output its tiles cover (`padded`): a product's (`Gmm`,
-        `MosaicGmm`) and a kernel gradient's (`Tgmm`, `MosaicTgmm`) each their own; None here."""
+        """The rows and columns of a dense call's output its tiles cover (`padded`): a product's
+        (`MosaicGmm`) and a kernel gradient's (`MosaicTgmm`) each their own; None here."""
         return None
 
     def prepared(self, name: str, value):

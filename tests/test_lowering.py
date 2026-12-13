@@ -40,7 +40,6 @@ def _doubled(x):
 
 
 FAMILIES = {
-    ('grouped_matmul', 'pallas'): ("experts", {"pallas_triton_ragged_dot", "tgmm_ragged_dot"}),
     ('rms_norm', 'pallas'): ("step", {"rms_norm_forward", "rms_norm_backward"}),
     ('swiglu', 'pallas'): ("step", {"swiglu_forward", "swiglu_backward"}),
     ('gated_delta_rule', 'fla'): ("step", {"recurrence_cumulated", "fla_kkt_solve", "fla_recompute_w_u",
@@ -201,26 +200,28 @@ def _expert_layer_step(rows: int):
     return loss, (variables, x)
 
 
-def _norm_step(rows: int):
-    """A residual stream's fused RMSNorm over `[2, rows / 2, 256]`, its scale replicated."""
+def _norm_step(rows: int, width: int = 256, epilogue=None):
+    """A residual stream's fused RMSNorm over `[2, rows / 2, width]`, its scale replicated, `epilogue` after
+    it where given."""
     from dew.nn.kernels import norm_swiglu
 
     def portable(x, scale):
         wide = x.astype(jnp.float32)
-        return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale
+        return (normed if epilogue is None else epilogue(normed)).astype(x.dtype)
 
     def loss(x, scale):
         y = norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False, after_cast=False,
-                                 portable=portable,
+                                 portable=portable, epilogue=epilogue,
                                  axes=("activation_batch", "activation_length", "activation_embed"))
         return y.astype(jnp.float32).sum()
 
-    return loss, (jax.ShapeDtypeStruct((2, rows // 2, 256), jnp.bfloat16),
-                  jax.ShapeDtypeStruct((256,), jnp.float32))
+    return loss, (jax.ShapeDtypeStruct((2, rows // 2, width), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((width,), jnp.float32))
 
 
-def _swiglu_step(rows: int):
-    """A feed-forward's fused SiLU product over `[2, rows / 2, 512]`."""
+def _swiglu_step(rows: int, width: int = 512):
+    """A feed-forward's fused SiLU product over `[2, rows / 2, width]`."""
     from dew.nn.kernels import norm_swiglu
 
     def loss(gate, up):
@@ -231,7 +232,7 @@ def _swiglu_step(rows: int):
                                axes=("activation_batch", "activation_length", "activation_mlp"))
         return y.astype(jnp.float32).sum()
 
-    shaped = jax.ShapeDtypeStruct((2, rows // 2, 512), jnp.bfloat16)
+    shaped = jax.ShapeDtypeStruct((2, rows // 2, width), jnp.bfloat16)
     return loss, (shaped, shaped)
 
 
@@ -399,6 +400,31 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation_name)
     with assumed(generation_name), jax.sharding.use_abstract_mesh(mesh), chosen(selective_scan="mosaic_gpu"):
         return tuning.tune(lower)
+
+
+@pytest.mark.parametrize("step", [lambda rows: _norm_step(rows, 2048), lambda rows: _swiglu_step(rows, 2048)],
+                         ids=["norm", "swiglu"])
+def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
+    """Two same-shape layers of a fused row op, forward and backward, lowered for an H100 at a width whose
+    tiles are whole, Mosaic GPU's warpgroups launching them: as many as one layer's, which both layers call
+    (`tuning.lowered_once`)."""
+    loss, args = step(384)
+
+    def launched(layers: int) -> list:
+        def stacked(*operands):
+            return sum(loss(*(operand * (layer + 1) for operand in operands)) for layer in range(layers))
+        return _kernel_launches(stacked, args, "sm90", 1, ("rms_norm", "swiglu"))[0]
+
+    one = launched(1)
+    assert any(call.kind == "mosaic_gpu" for call in one) and len(launched(2)) == len(one)
+
+
+def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():
+    """A norm with ELU after it, its forward and its reverse lowered for an H100 inside a step's gradient: the
+    reverse launch's trace runs within the step's own backward pass, where a pullback of the activation
+    did not trace."""
+    loss, args = _norm_step(384, 2048, jax.nn.elu)
+    assert _kernel_launches(loss, args, "sm90", 1, ("rms_norm",))[0]
 
 
 def test_two_mamba_layers_lower_the_template_scans_launches_once():

@@ -22883,12 +22883,7 @@ null,
 null,
 539439104
 ],
-"tests/test_gemm_mxfp8.py::test_a_block_scaled_products_cell_is_its_launch_walk_and_its_epilogues_program": [
-0.932,
-null,
-1089101824
-],
-"tests/test_gemm_mxfp8.py::test_a_block_scaled_products_receipt_cell_runs_the_template_unnamed": [
+"tests/test_gemm_mxfp8.py::test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_tile": [
 0.006,
 null,
 1089101824
@@ -25604,11 +25599,6 @@ null,
 4.886,
 2.323,
 1423917056
-],
-"tests/test_head_product.py::test_the_heads_fp32_branch_launches_only_where_chosen_over_a_bf16_table": [
-3.054,
-null,
-3463008256
 ],
 "tests/test_held_steps.py::test_a_fit_meeting_shape_after_shape_holds_no_step_past_its_budget": [
 0.001,
@@ -29736,36 +29726,6 @@ null,
 null,
 2987925504
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[head-a heads logits are on par: sm80-1-depth-major-combination114]": [
-0.025,
-null,
-2277384192
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[head-a heads logits are on par: sm80-32-depth-major-combination116]": [
-0.035,
-null,
-2987925504
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[head-a heads logits are on par: sm80-8-vocab-major-combination115]": [
-0.032,
-null,
-2667438080
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[head-a heads logits are on par: sm90-1-vocab-major-combination111]": [
-0.04,
-null,
-2667438080
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[head-a heads logits are on par: sm90-32-vocab-major-combination113]": [
-0.035,
-null,
-2987925504
-],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[head-a heads logits are on par: sm90-8-depth-major-combination112]": [
-0.028,
-null,
-2667438080
-],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[join-a joined layers training step is on par: sm80-delta_gates-none-none-plain-bfloat16-combination120]": [
 2.714,
 null,
@@ -30403,11 +30363,6 @@ null,
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[gemm]": [
 21.633,
-null,
-2277384192
-],
-"tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[head]": [
-0.006,
 null,
 2277384192
 ],

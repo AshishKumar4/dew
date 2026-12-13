@@ -17,8 +17,7 @@ import jax.numpy as jnp
 from dew.nn.kernels.templates import axes
 
 from . import generation, targets
-from .grouped_launch import INTERPRETED, _GroupedLaunch, walked_rows
-from .grouped_triton import _gradient_sides, _product_sides
+from .grouped_launch import INTERPRETED, _gradient_sides, _GroupedLaunch, _product_sides, walked_rows
 from .templates import copies
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -98,12 +97,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     """The depths its stage takes where its stage is its own (a packed matrix's decode,
     `MosaicPackedGmm`); None: its family's (`mosaic.Family.depths`)."""
 
-    def eligible(self, ba, target) -> bool:
-        return self.eligible_tile(ba, target) is not None
-
     def eligible_tile(self, ba, target) -> tiling.Tiles | None:
         """The tile the launch takes the call at on `target` (`derived`), None where it takes no tile or the
-        call is none it can run: what `eligible` asks, derived once for a caller that reads the tile too."""
+        call is none it can run (`_capable`): what `eligible` asks, derived once."""
         return self.derived(ba, target) if self._capable(ba, target) else None
 
     def _capable(self, ba, target) -> bool:
@@ -414,7 +410,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _tf32(self, ba, dtype, family: mosaic.Family) -> bool:
         """Whether an fp32 TF32 call runs here (`product.declared` at DEFAULT precision, `takes_tf32`,
-        row 3428): plain unscaled unhooked call on a family that rounds each fp32 operand to TF32 to nearest
+        row 3428): an unscaled call of no prologue (its epilogue, a bias's, reading the fp32 sums as a
+        16-bit call's does) on a family that rounds each fp32 operand to TF32 to nearest
         first (`rounds_tf32`: mma.sync's), as XLA's TF32 product does, never one that reads it unrounded
         (warpgroup MMA, tcgen05: a device of theirs runs the call on its mma.sync bundle, `_groups`, row
         13735); non-transposing TF32 families require K-major B (`trans_rhs=True`, not `STAGED_ROWS`), while
@@ -422,7 +419,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         k_major = not self.STAGED_ROWS and self._matrix_transposed(ba)
         return (jnp.dtype(dtype) == jnp.float32 and family.takes_tf32 and family.rounds_tf32
                 and not ba.arguments.get('exact_sums') and not self._scaled
-                and ba.arguments['hooks'] == NO_HOOKS and ba.arguments.get('paired') is None
+                and ba.arguments['hooks'].prologue is None and ba.arguments.get('paired') is None
                 and (family.transposes_tf32 or k_major))
 
     def _families(self, ba, target) -> tuple[mosaic.Family, ...]:
@@ -457,13 +454,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         rows where its producer gathers them beside the matrix's whole loads (`Transport.gathers_rows`,
         `gathers_alone`); a prologue over a side tile where its kernels lower one (`takes_prologue_tiles`); a
         paired product where it takes a pair (`takes_pairs`); a step that prepares its operands (a prologue's
-        rewrite, a consumer's own share of the rows' stage, an exactly summed step's product
+        rewrite, a consumer's own share of the rows' stage, which a rows-contiguous kernel gradient's whole
+        steps of one group never need, an exactly summed step's product
         apart, but where its persistent walk sums the windows itself, `sums_in_persist`, or rewrites the
         stage in a role of its own, `rewrites_in_persist`) where its consumers issue their products."""
         dtype = ba.arguments['tokens'].dtype
         summed = bool(ba.arguments.get('exact_sums'))
         prepared = ((ba.arguments['hooks'].prologue is not None and not self._prologue_rewritten(ba, family))
-                    or (self.STAGED_ROWS and not self.unstaged(ba) and not self.rewritten(ba, family))
+                    or (self.STAGED_ROWS and not self.K_MAJOR and not self.unstaged(ba)
+                        and not self.rewritten(ba, family))
                     or (summed and not family.sums_in_persist))
         # Gathered/scattered rows (`gmm_call`'s `gather`/`scatter`) require a ring family's gather/scatter.
         gathered = ba.arguments.get('gather') is not None
@@ -1178,8 +1177,9 @@ depth]` derived 384 x 32 x 32 at three stages, behind the other layout's 128 x 3
 
 @dataclasses.dataclass(frozen=True)
 class MosaicGmm(_Mosaic):
-    """`Gmm` through the template's mainloop (`mosaic_gpu.gmm`) on a GPU family's bundle or a TPU core's,
-    exact sums too: an FP8 product's running sum promoted into fp32 every step (`product_modes.eight`)."""
+    """A grouped product (`grouped_matmul.gmm_call`'s) through the template's mainloop (`mosaic_gpu.gmm`)
+    on a GPU family's bundle or a TPU core's, exact sums too: an FP8 product's running sum promoted into fp32
+    every step (`product_modes.eight`)."""
 
     STORES_FORMS: ClassVar[bool] = True
     HANDED_EPILOGUE: ClassVar[bool] = True
@@ -1857,7 +1857,8 @@ class MosaicGmm(_Mosaic):
 
 @dataclasses.dataclass(frozen=True)
 class MosaicTgmm(_Mosaic):
-    """`Tgmm` through the template's mainloop (`mosaic_tgmm.tgmm`) on a GPU family's bundle or a TPU core's:
+    """A kernel gradient (`grouped_matmul.tgmm_call`'s) through the template's mainloop
+    (`mosaic_tgmm.tgmm`) on a GPU family's bundle or a TPU core's:
     `block_m` x `block_n` tiles of each group's gradient, its rows `block_k` at a time."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')
@@ -1868,6 +1869,9 @@ class MosaicTgmm(_Mosaic):
 
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True
+    BLOCK_SCALED: ClassVar[bool] = False
+    """Whether its rows-contiguous operands' block scales stream beside its rings (`MosaicMxTgmm`); a
+    rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
 
     def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
         """A kernel gradient's tile stores its group's gradient whole, from row 0: no group's row."""
@@ -1881,7 +1885,8 @@ class MosaicTgmm(_Mosaic):
             config, family, lhs_dtype=ba.arguments['tokens'].dtype,
             rhs_dtype=ba.arguments['cotangent'].dtype, prologue_axes=ba.arguments['hooks'].prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
-            out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR, step_scaled=self.K_MAJOR,
+            out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR,
+            step_scaled=self.K_MAJOR and not self.BLOCK_SCALED, block_scaled=self.BLOCK_SCALED,
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
@@ -2057,12 +2062,12 @@ class MosaicTgmm(_Mosaic):
     def _split_tile(self, ba, target, admits: Callable | None = None) -> tiling.Tiles | None:
         """The derived tile for `ba` at `target` (of those `admits` takes, where given), split across depth
         where unsplit underfills a wave and the single-pass split walk (`pricing.best_splits`) prices
-        cheaper."""
+        cheaper; a rows-contiguous call's never (`mosaic_tgmm.tgmm`: its whole steps of a group unsplit)."""
         from .templates.gemm import pricing
 
         tile = self._derived(ba, target, admits)
-        # Cotangents side by side run unsplit (`beside.refusal`).
-        if (tile is None or ba.arguments.get('beside') or self.balanced(ba, tile, target)
+        # Cotangents side by side run unsplit (`beside.refusal`), as a rows-contiguous call does.
+        if (tile is None or self.K_MAJOR or ba.arguments.get('beside') or self.balanced(ba, tile, target)
                 or self._splits(ba, tile, target) == 1):
             return tile
         partials, d = self._partials(ba), ba.arguments['tokens'].dtype

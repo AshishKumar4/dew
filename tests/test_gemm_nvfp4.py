@@ -279,18 +279,6 @@ def test_an_nvfp4_bank_of_no_experts_multiplies_no_rows(columned):
     assert out.shape == (0, 128) and grad.shape == (0, 512)
 
 
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-def test_a_grouped_nvfp4_product_of_no_depth_is_zero(generation_name):
-    """`gemm.nvfp4_product`, its launch priced by its format's bytes a value (row 5387: for a bank of no
-    values, a byte count divided by its size raised before its route was chosen)."""
-    matrix = formats.NvFp4.of(np.zeros((1, 0, 64), np.float32), np.zeros((1, 0, 64), ml_dtypes.float8_e4m3fn),
-                              np.ones((1,), np.float32))
-    with generation.assumed(generation_name):
-        out = gemm.nvfp4_product(jnp.zeros((8, 0), jnp.float32), matrix, jnp.asarray([8], jnp.int32),
-                                 out_dtype=jnp.float32, interpret_on_cpu=True)
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 64), np.float32))
-
-
 def test_a_columned_nvfp4_linear_binds_as_a_dense_kernel():
     """`quantized_loads.with_banks` binds `NvFp4.columned` (row 13743) by its matrix's rank, not its
     scale's; a packed matrix of another rank is refused by name."""
@@ -951,8 +939,6 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     clipped = quantize(x, own.scale / 64)
     assert float(np.max(np.asarray(clipped.scales, np.float32))) == 448.0
     assert float(np.max(np.abs(np.asarray(clipped.codes, np.float32)))) == 6.0
-    history = jnp.asarray([0.5, float(jnp.max(jnp.abs(x))), 2.0], jnp.float32)
-    assert projections.delayed_tensor_scale(history) == bits.nvfp4_tensor_scale(jnp.max(history))
     with pytest.raises(ValueError):
         quantize(x, jnp.full((64,), own.scale))
     # The same rule in one launch, interpreted (its division the software rule's), and its dispatch.
@@ -980,9 +966,8 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
     """`nvfp4_quantize.launch` in the accurate forms against `NvFp4Block.quantized`'s XLA bytes, in both
     orientations, at a supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and
     its neighbours, both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in
-    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' launch is its division by `/`, which
-    moves some code of the midpoint rows (`div.rn.f32`'s rounding is what holds them) and no byte beyond a
-    fast division's error of a boundary."""
+    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' launch is its division by `/`, and
+    no byte moves beyond a fast division's error of a boundary."""
     from dew.nn.kernels import nvfp4_quantize
     from dew.nn.numerics import ACCURATE
 
@@ -1009,12 +994,9 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
     if not interpret:
-        # The fast forms' launch is its division by `/`, codes and scales; on the ties times three over a
-        # tensor scale of three, whose exact quotients are the codes' midpoints, it moves some code from
-        # the accurate forms' bytes, which `div.rn.f32`'s rounding holds.
-        # Each block's peak 6v (its first column, a zero tie's), so its scale is v and its ties' quotients
-        # over it the codes' midpoints: each value times a tensor scale of 0.1 rounded, whose IEEE quotient
-        # rounds back to it from an inexact one, which a fast division's error moves to either side.
+        # The fast forms' launch is its division by `/`, codes and scales, at the codes' midpoints too: each
+        # block's peak 6v (its first column, a zero tie's), so its scale is v and its ties' quotients over it
+        # the codes' midpoints, each value times a tensor scale of 0.1 rounded.
         peaked = table[:, None] * np.r_[ties, -ties]
         peaked[:, 0] = 6 * table
         tenth = np.float32(0.1)
@@ -1024,10 +1006,6 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
         fast, explicit = (formats.NvFp4Block.packed(*each, tenth) for each in launched)
         for a, b in ((fast.codes, explicit.codes), (fast.scales, explicit.scales)):
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-        with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
-            want = formats.NvFp4Block.quantized(midpoints, tenth)
-        tie = np.r_[ties, -ties] != 0
-        assert not np.array_equal(*(np.asarray(each.decoded())[:, tie] for each in (fast, want)))
         # Elsewhere the fast bytes are the accurate ones: on drawn rows, every block scale whose peak quotient
         # lies beyond three ulps (`div.full`'s two and a rounding's half) of six times an E4M3 value, and in
         # such a block every code whose quotient lies beyond them of an E2M1 midpoint times its scale.

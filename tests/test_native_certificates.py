@@ -3,7 +3,7 @@ each native kernel's output held element by element to the exact products of its
 compiles it, never to another implementation's error. Link 1: the grouped GEMM template's plain forward and
 input gradient, each a sum of exact 16-bit products a tensor core accumulates in fp32 by truncating adds and
 rounds once to its output (`native_dot_holds`). Link 2: the rest of the template's native launches, Mosaic
-GPU's and Triton's, and the vendored CUTLASS grouped GEMM's products on Hopper (the dew-cutlass wheel's, row
+GPU's, and the vendored CUTLASS grouped GEMM's products on Hopper (the dew-cutlass wheel's, row
 2084 (a)): the kernel gradient; fp32 operands at the default precision, whose products are of their TF32
 values (`tf32_operand`); and the exact sums a precision above the default declares for an fp32 output, held a
 depth step at a time (`promoted_step_holds`), each step's output the launch's own on its operands zeroed from
@@ -73,7 +73,7 @@ from native_certificates import (
 from op_certificates import BFLOAT16, FLOAT16, FLOAT32, TFLOAT32, Format, tf32_operand, truncated
 from reference_error import ahead_arm
 
-from dew.nn.kernels import gemm, generation, grouped_matmul, grouped_triton, tuning
+from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates.recurrence import mainloop
 
 pytestmark = pytest.mark.gpu(reason="a native kernel, certified on the GPU that compiles it")
@@ -99,23 +99,22 @@ def launches(*pairs) -> list[tuple[str, str]]:
     return list(pairs)
 
 
-PLAIN = launches(*((kernel, name) for kernel in ("mosaic", "triton") for name in ("sm80", "sm90")))
+PLAIN = launches(("mosaic", "sm80"), ("mosaic", "sm90"))
 """The template's native launches of 16-bit products on the lanes' GPUs, each forced (`generation.chosen`),
 refusing rather than falling back to another route."""
-TRITON = launches(("triton", "sm80"), ("triton", "sm90"))
-"""The launches of fp32 operands, Triton's alone (Mosaic GPU's take 16-bit ones), and of a forward's exact
-sums (Mosaic GPU's forward takes none)."""
-EXACT = launches(("mosaic", "sm90"), ("triton", "sm80"), ("triton", "sm90"))
-"""The launches of a kernel gradient's exact sums: Triton's, and Mosaic GPU's on Hopper alone (Ampere's
-bundle counts no running sum in its registers, `mosaic.Family.counts_sums`, so it refuses them)."""
+TF32 = PLAIN
+"""The launches of fp32 operands, TF32 products on each lane GPU's mma.sync bundle (`rounds_tf32`; a Hopper's
+warpgroup MMA reads them unrounded, so its call runs there too)."""
+EXACT = launches(("mosaic", "sm90"))
+"""The launches of a kernel gradient's exact sums: Mosaic GPU's on Hopper alone (Ampere's bundle counts no
+running sum in its registers, `mosaic.Family.counts_sums`, so it refuses them)."""
 CUTLASS = launches(("cutlass", "sm90"))
 """The vendored CUTLASS grouped GEMM's launch (`grouped_cutlass.CutlassGmm`, the dew-cutlass wheel's): bf16
 operands on Hopper, its one tile, no exact sums or steps of its own, so its products' cell alone (row 2084
 (a)); a GPU whose installed wheel holds no sm90 kernels refuses it."""
-GRADIENTS = {"mosaic": grouped_matmul.MosaicTgmm, "triton": grouped_triton.Tgmm}
+GRADIENTS = {"mosaic": grouped_matmul.MosaicTgmm}
 """Each kernel's kernel-gradient launch."""
-STEP_WIDTH = {grouped_matmul.MosaicTgmm: "block_k", grouped_triton.Tgmm: "block_m",
-              grouped_triton.Gmm: "block_k"}
+STEP_WIDTH = {grouped_matmul.MosaicTgmm: "block_k"}
 """The selected launch tile's contraction axis, in rows for a kernel gradient and columns for a forward."""
 
 
@@ -253,9 +252,9 @@ def assert_products_certify(x, w, dy, read, fmt: Format, made: tuple, label) -> 
 
 
 def depth_step(launch: type, fn, *operands) -> tuple[int, int]:
-    """The observed exact-sums launch's step width and the alignment of its first step. Triton starts
-    at each group's own first row. Mosaic rounds that row down to the family's copy origin, not to a
-    whole step: the ordinary bf16 Hopper TGMM here has an 8-row origin and a 64-row contraction."""
+    """The observed exact-sums launch's step width and the alignment of its first step: Mosaic rounds each
+    group's first row down to the family's copy origin, not to a whole step (the ordinary bf16 Hopper TGMM
+    here has an 8-row origin and a 64-row contraction)."""
     from dew.nn.kernels.templates.gemm import pricing, row_tiles
     from dew.nn.kernels.templates.gemm.boundaries import step_origin
 
@@ -265,11 +264,9 @@ def depth_step(launch: type, fn, *operands) -> tuple[int, int]:
     tile = observed.config
     width = getattr(tile, STEP_WIDTH[launch])
     assert width >= 16 and width & (width - 1) == 0 and getattr(tile, "splits", 1) == 1, tile
-    if isinstance(observed.op, grouped_matmul.MosaicTgmm):
-        dtype = operands[0].dtype
-        family = pricing.family_of(tile, dtype)
-        return width, step_origin(family, row_tiles.row_unit(family, dtype), width, whole=False)
-    return width, 1
+    dtype = operands[0].dtype
+    family = pricing.family_of(tile, dtype)
+    return width, step_origin(family, row_tiles.row_unit(family, dtype), width, whole=False)
 
 
 def steps_of(sizes, width: int, origin: int) -> list[list[slice]]:
@@ -346,21 +343,6 @@ def apart_from(states, steps, products_of, fault_ends) -> list[list[np.ndarray]]
         fault_ends(before, group, j, step)))
 
 
-def forward_states(x, w, steps) -> list[np.ndarray]:
-    """The native fp32 forward of `x` and `w` with exact sums after each depth step of `steps` (`states_of`,
-    one group's, of the whole depth)."""
-    def run(rows):
-        return forward_of(rows, w, SIZES, jnp.float32, precision="highest")[None]
-
-    return states_of(run, x, steps)
-
-
-def forward_witnessed(states, x, w, steps) -> list:
-    """The step witness (`witnessed`) of the native forward's `states` (`forward_states`) of `x` and `w`,
-    against the exact products of each depth step's columns."""
-    return witnessed(states, steps, lambda _, step: forward_products(x[step], w[:, step[1]], SIZES))
-
-
 def flat(lists, first: int = 0) -> np.ndarray:
     """[group][step] arrays as one, each group's from its step `first` on."""
     return np.concatenate([step.ravel() for taken in lists for step in taken[first:]])
@@ -424,24 +406,6 @@ def the_kernel_gradients_exact_sums_certify_natively_a_step_at_a_time(kernel, ge
                 for rows in (x, scaled(x, steps, 1, FALL))]
         for seed, rows, dy, states in made:
             assert everywhere(witnessed(states, steps, stepped_products(rows, dy))), seed
-
-
-def the_forwards_exact_sums_certify_natively_a_depth_step_at_a_time(kernel, generation_name, signed):
-    """Triton's forward takes exact sums too: each native fp32 output after each depth step (64 of the depth)
-    is the IEEE sum of the one before and the step's own partial, on draws at one scale and falling past the
-    first step."""
-    def forward(x, w):
-        return gemm.gemm(x, w, jnp.asarray(SIZES, jnp.int32), out_dtype=jnp.float32, precision="highest")
-
-    with generation.assumed(generation_name), generation.chosen(grouped_matmul=kernel):
-        width, _ = depth_step(grouped_triton.Gmm, forward, jax.ShapeDtypeStruct((ROWS, DEPTH), jnp.bfloat16),
-                              jax.ShapeDtypeStruct((len(SIZES), DEPTH, WIDTH), jnp.bfloat16))
-        steps = [[np.s_[:, at:at + width] for at in range(0, DEPTH, width)]]
-        made = [(seed, rows, w, forward_states(rows, w, steps))
-                for seed in range(SEEDS) for x, w, _ in [draw(seed, signed)]
-                for rows in (x, scaled(x, steps, 1, FALL))]
-        for seed, rows, w, states in made:
-            assert everywhere(forward_witnessed(states, rows, w, steps)), seed
 
 
 def the_kernel_gradients_certificate_refuses_a_lost_block_and_a_misrouted_row(kernel, generation_name):
@@ -579,9 +543,7 @@ def the_native_certificate_refuses_a_lost_block_a_misrouted_row_and_a_narrow_par
 
 
 SUBNORMAL_CELLS = [
-    (jnp.float16, "triton", "sm80"), (jnp.float16, "triton", "sm90"), (jnp.float16, "mosaic", "sm90"),
-    (jnp.bfloat16, "mosaic", "sm80"), (jnp.bfloat16, "mosaic", "sm90"),
-    (jnp.bfloat16, "triton", "sm80"), (jnp.bfloat16, "triton", "sm90")]
+    (jnp.float16, "mosaic", "sm90"), (jnp.bfloat16, "mosaic", "sm80"), (jnp.bfloat16, "mosaic", "sm90")]
 """The template's launches of 16-bit products by dtype on the lanes' GPUs (Mosaic GPU's mma.sync bundle takes
 no fp16)."""
 
@@ -810,12 +772,11 @@ SIGNS = {True: "gaussian", False: "same sign"}
 
 def cell(check, *args) -> Cell:
     """`check` on `args` as one cell of the flow, labelled by its name and arguments, run under the
-    generation among them (`gpu_flow.Cell`), its kernels Mosaic GPU's but where it forces Triton's (every
-    other check certifies the Mosaic GPU template's)."""
+    generation among them (`gpu_flow.Cell`), its kernels Mosaic GPU's."""
     shown = [SIGNS[arg] if isinstance(arg, bool) else getattr(arg, "__name__", str(arg)) for arg in args]
     generation = next((arg for arg in args if arg in RECURRENCE_GENERATIONS), None)
     return Cell(f"{check.__name__.replace('_', ' ')}: {' '.join(shown)}", functools.partial(check, *args),
-                generation, mosaic="triton" not in args)
+                generation, mosaic=True)
 
 
 def signed_cells(check, kernel: str, generation_name: str) -> list[Cell]:
@@ -828,7 +789,7 @@ FLOWS = {
         *(cell(the_grouped_gemm_templates_products_certify_natively, k, g, s)
           for k, g in (*PLAIN, *CUTLASS) for s in SIGNED),
         *(cell(fp32_operands_certify_natively_as_products_of_their_tf32_values, k, g, s)
-          for k, g in TRITON for s in SIGNED)],
+          for k, g in TF32 for s in SIGNED)],
     "gemm exact zeros": lambda: [
         cell(a_depth_step_of_exact_zeros_leaves_the_native_accumulator_bit_identical, k, g)
         for k, g in EXACT],
@@ -837,16 +798,13 @@ FLOWS = {
     **{f"gemm exact kernel gradients {k} {g}": functools.partial(
         signed_cells, the_kernel_gradients_exact_sums_certify_natively_a_step_at_a_time, k, g)
        for k, g in EXACT},
-    **{f"gemm exact forwards {k} {g}": functools.partial(
-        signed_cells, the_forwards_exact_sums_certify_natively_a_depth_step_at_a_time, k, g)
-       for k, g in TRITON},
     "gemm faults": lambda: [
         *(cell(the_kernel_gradients_certificate_refuses_a_lost_block_and_a_misrouted_row, k, g)
           for k, g in PLAIN),
         *(cell(the_step_witness_refuses_a_truncating_add_a_lost_block_and_a_misrouted_row, k, g)
           for k, g in EXACT),
         *(cell(the_tf32_certificate_refuses_bf16_products_and_a_truncated_read, k, g, s)
-          for k, g in TRITON for s in SIGNED),
+          for k, g in TF32 for s in SIGNED),
         *(cell(the_native_certificate_refuses_a_lost_block_a_misrouted_row_and_a_narrow_partial, g)
           for g in GENERATIONS),
         *(cell(subnormal_operands_certify_natively_at_their_formats_least_normal, d, k, g)
