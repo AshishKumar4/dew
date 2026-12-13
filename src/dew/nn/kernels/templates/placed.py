@@ -442,7 +442,7 @@ class Tcgen05Placed(Tcgen05Rings):
                 for part in range(0, min(stage, acc.shape[1] - column), read):
                     value = self.read(acc, first=column + part, columns=read)
                     if kept.scale is not None:
-                        value = kept.scale(value)
+                        value = kept.scale(value, column + part)
                     smem[:, pl.ds(part, read)] = value.astype(dtype)
                 plgpu.commit_smem()
                 whole = stage >= acc.shape[1]

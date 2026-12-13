@@ -1567,9 +1567,15 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
             factor = family.stored_row(factor, row_smem)
             if interpret:
                 total = family.stored_row(total, row_smem)
-            def ratio(block: jax.Array) -> jax.Array:
+            def ratio(block: jax.Array, column: int) -> jax.Array:
                 taken = algebra.quotient(lambda held: held * factor[:, None], block, total, held=spec.largest)
-                return jnp.where(factor[:, None] != 0, taken, 0.0)
+                taken = jnp.where(factor[:, None] != 0, taken, 0.0)
+                if hooks.output.fn is None:
+                    return taken
+                # An output hook entry by entry (its launch's legality) on each block as its sums leave.
+                hook = (hooks.output.fn if program.block_plan is None
+                        else program.block_plan.replay(hooks.output.fn, block.shape))
+                return hook(taken, *map(kept_value, out_params(taken, column)))
 
             kept = state.acc.scaled(ratio)
             out_stage(lambda stage: family.stored((kept,), (out_view,), smem=stage))
@@ -1664,10 +1670,16 @@ def _consumer_walk(program: _Program, family: mosaic.Family, streams, walking, r
 def _started(program: _Program, spec: algebra.Forward, hooked: _Hooked, rows: tuple, value_width: int, *,
              training: bool) -> tuple[algebra.Partial, bool]:
     family, block_q = program.family, program.tiles.block_q
-    merged = hooked.initial is not None and not training
-    start = (_initial(family, spec, hooked, rows) if hooked.initial is not None and not merged
-             else _empty(family, (block_q, value_width), scaled=spec.headroom))
-    return start, merged
+    # A role-placed walk's sums start empty in its issuer's memory (`Issuer.accumulated`), its initial state
+    # valueless (sinks, its admission's): its walk starts from the state's rows, none merged past it.
+    merged = hooked.initial is not None and not training and not family.places_on_role
+    if hooked.initial is None or merged:
+        return _empty(family, (block_q, value_width), scaled=spec.headroom), merged
+    if family.places_on_role:
+        m0, total0, _ = hooked.initial
+        return algebra.resumed(spec, family.rows_of(m0.at[rows]), family.rows_of(total0.at[rows]),
+                               family.zeros((block_q, value_width))), merged
+    return _initial(family, spec, hooked, rows), merged
 
 
 def _parted_products(family: mosaic.Family, acc, scale, weights: jax.Array, values: operands.Parts,

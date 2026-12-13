@@ -652,6 +652,12 @@ class MosaicForward(_Mainloop[Tiles]):
         # because `staged_bytes` calls `_products` -> `product_scratch`, which requires `ahead=True`.
         if family.places_on_role and not self._ahead(ba, config, target):
             return False
+        # Its sums leave tensor memory a block of columns at a time (`placed`'s `stored`), an output hook
+        # taking each block as it leaves: one acting entry by entry.
+        hooked_width = _width(ba.arguments["value"].shape[-1], family, query.dtype)
+        if family.places_on_role and self.output_mod is not None and not forward_block_plan(
+                (config.block_q, hooked_width), config.columns, self.out_dtype, self._output).pointwise:
+            return False
         # A borrowed-key walk releases its key slot in the same step as its value read.
         if self.reads_key_slot(family) and self._ahead(ba, config, target):
             return False
@@ -1299,18 +1305,18 @@ class MosaicForward(_Mainloop[Tiles]):
                         ) -> Refusal | None:
         """Refusal reason for role-placed (`tcgen05.rows`) forwards: its consumer hands its issuer a step's
         weights alone, the values' tiles the issuer's, so no walk whose weights read a value tile (a dropping,
-        scaled, bounded or rounded one) or split sums, and its sums stay in tensor memory, so no initial state
-        merged into them nor output hook read from them; a score hook, kept output rows and an fp32 output its
-        own."""
+        scaled, bounded or rounded one) or split sums, and its sums start empty in tensor memory, so no
+        initial state holding values (sinks' valueless one its walk starts from); a score hook, an output hook
+        (entry by entry, its launch's legality), kept output rows and an fp32 output its own."""
         arguments = ba.arguments
-        value = arguments["value"]
-        given = (arguments.get("initial"), hooks.drop, arguments.get("table"), arguments.get("sources"),
-                 arguments.get("scales"), hooks.output.fn, self.query_mod)
+        value, initial = arguments["value"], arguments.get("initial")
+        given = (None if initial is None or initial.valueless else initial, hooks.drop,
+                 arguments.get("table"), arguments.get("sources"), arguments.get("scales"), self.query_mod)
         walked = (self.scaled or self.bounded or self.masked or self.subtracted or self.splits > 1
                   or self.rounds is not None or arguments.get("residuals") is Kept.SPLIT)
         if any(each is not None for each in given) or walked or self.parts > 1:
             return Refusal('hooks', f"{family.name}'s consumer gives its issuer a step's weights alone, its "
-                           "sums in tensor memory: no initial state, output hook, query prologue, dropout, "
+                           "sums in tensor memory: no initial state holding values, query prologue, dropout, "
                            "cache, scaled, bounded, rounded or split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
