@@ -589,12 +589,17 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         that last wrote them are the role's to await first (a signal their commit arrives at)."""
         self.write(acc, fn(self.read(acc, first=first, columns=columns, layout=layout)), first=first)
 
-    def tensor_memory(self, shape: tuple[int, int], dtype=jnp.float32):
+    def tensor_memory(self, shape: tuple[int, int], dtype=jnp.float32, layout=None):
         """A scoped allocation of a tile of `shape` in tensor memory (`pl.run_scoped`'s), 16-bit elements two
-        to a column; `Accumulator(ref, shape, dtype=dtype)` once scoped. Over a pair (`topology`) allocated
-        together on both CTAs, as every tensor-memory allocation of a kernel whose products span the pair is:
-        a kernel's tcgen05 instructions take one `.cta_group` (PTX ISA), so Mosaic GPU allocates its tensor
-        memory all one way."""
+        to a column, in `layout` (a `plgpu.TMEMLayout` made for its columns, the accumulator's where None: a
+        pair's 64-row product takes `TMEMLayout.M64_COLLECTIVE_LAYOUT(columns)`, read in
+        `Layout.TCGEN05_M64_COLLECTIVE(columns)`); `Accumulator(ref, shape, dtype=dtype)` once scoped. Over a
+        pair (`topology`) allocated together on both CTAs, as every tensor-memory allocation of a kernel whose
+        products span the pair is: a kernel's tcgen05 instructions take one `.cta_group` (PTX ISA), so Mosaic
+        GPU allocates its tensor memory all one way."""
+        if layout is not None:
+            # A layout states its packing itself (Mosaic GPU refuses both).
+            return plgpu.TMEM(shape, dtype, layout=layout, collective=self.topology.paired)
         return plgpu.TMEM(shape, dtype, packed=jnp.dtype(dtype).itemsize < 4, collective=self.topology.paired)
 
     def signals(self, count: int = 1, *, by_products: bool = True) -> "Signals":

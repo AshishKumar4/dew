@@ -617,6 +617,20 @@ def _load(self: _Interpreter, equation, values) -> list:
     return self.emit("copy", destination, leader)
 
 
+def _peer_store(self: _Interpreter, equation, values) -> list:
+    """A store into a CTA's shared memory across the cluster (`plgpu.async_store_smem`, st.async: its
+    arrival expecting its bytes on the destination CTA's barrier at issue, its bytes landing in that CTA's
+    slot later, as a load's land on its own CTA's: `_load`), the CTA its `cluster_idx`."""
+    params = equation.params
+    trees = [params["ref_transforms_treedef"], params["barrier_transforms_treedef"]]
+    leaves = values[4:]
+    destination = _slot(values[1], trees[0], leaves[:trees[0].num_leaves])
+    barrier = _slot(values[2], trees[1], leaves[trees[0].num_leaves:])
+    cta = int(np.asarray(_governing(values[3], "a peer store's CTA")))
+    (into,), (landing,) = (self.across(each, range(cta, cta + 1)) for each in (destination, barrier))
+    return self.emit("load", into, landing)
+
+
 def _store(self: _Interpreter, equation, values) -> list:
     """A TMA store, its argument whether it commits its thread's open store group (`commit_group`: a group of
     it and every store before it no commit closed)."""
@@ -749,7 +763,7 @@ SYNC: dict[str, Callable] = {
     "tcgen05_mma": _tcgen05_product, "tcgen05_commit_arrive": _tcgen05_commit,
     "async_copy_smem_to_tmem": _tmem_copy, "async_store_tmem": _access("tmem_store", 2),
     "async_load": _access("tmem_load", 1),
-    "copy_gmem_to_smem": _load, "copy_smem_to_gmem": _store,
+    "copy_gmem_to_smem": _load, "copy_smem_to_gmem": _store, "async_store_smem": _peer_store,
     "get": _access("read", 1), "load": _access("read", 1), "swap": _access("write", 2),
     "store": _access("write", 2),
     "wgmma": _product, "wgmma_ref": _wgmma_product,

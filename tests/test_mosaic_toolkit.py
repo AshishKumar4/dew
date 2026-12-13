@@ -2180,6 +2180,104 @@ def test_a_pairs_parts_total_on_both_of_its_ctas():
     assert (leader.fixed.shared_bytes >= tile, partner.fixed.shared_bytes >= tile) == (True, True)
 
 
+def _peer_exchange(fault: str | None = None):
+    """A CTA pair's kernel exchanging halves through `handoffs.PeerBuffers` over two turns of one slot: each
+    CTA's warpgroup gives its part of its own CTA's slot and the same part of its peer's (`given`) and states
+    its slot filled (`filled`), and the leader's collective products read both CTAs' slots (`get`), their
+    commit giving them back on both (`release`). A `fault`: each CTA giving its slot back itself ("local"),
+    or the leader's products reading on its own slot's fill alone ("unfilled")."""
+    from dew.nn.kernels.templates import handoffs, rings
+
+    buffers = handoffs.PeerBuffers(1, (2, 64, 64), jnp.bfloat16)
+    left = plgpu.SMEM((128, 64), jnp.bfloat16, transforms=swizzling.swizzle_transforms(jnp.bfloat16, 128))
+
+    def body(out_gmem):
+        def scoped(slots, full, empty, ready, lhs, acc):
+            peers = buffers.opened(slots, full, empty, ready)
+            cta = jax.lax.axis_index(rings.CLUSTER)
+            lhs[...] = jnp.zeros(lhs.shape, lhs.dtype)
+            plgpu.commit_smem()
+            for counter in range(2):
+                turn = peers.turn(counter)
+                peers.given(turn, jnp.full((64, 64), counter + 1, jnp.bfloat16),
+                            jnp.full((64, 64), counter + 3, jnp.bfloat16), at=(cta,), peer_index=1 - cta)
+                if fault != "unfilled":
+                    peers.filled(turn)
+
+                @pl.when(cta == 0)
+                def _(turn=turn, counter=counter):
+                    if fault == "unfilled":
+                        plgpu.barrier_wait(full.at[turn.slot], phase=turn.rotation)
+                    slot = slots.at[turn.slot] if fault == "unfilled" else peers.get(turn)
+                    for part in range(2):
+                        plgpu.tcgen05_mma(acc, lhs, slot.at[part], accumulate=bool(counter or part),
+                                          collective_axis=rings.CLUSTER)
+                    if fault != "local":
+                        peers.release(turn)
+
+                if fault == "local":
+                    handoffs.AsyncRef.release(peers, turn)
+            peers.drain(2)
+
+            @pl.when(cta == 0)
+            def _():
+                plgpu.copy_smem_to_gmem(slots.at[0], out_gmem)
+                plgpu.wait_smem_to_gmem(0)
+
+        pl.run_scoped(scoped, *buffers.scratch(), left, plgpu.TMEM((128, 128), jnp.float32, collective=True))
+
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, 64, 64), jnp.bfloat16), grid=(1,),
+                        grid_names=("x",), cluster=(2,), cluster_names=(rings.CLUSTER,),
+                        compiler_params=mosaic.compiler_params())
+
+
+def test_a_pairs_peer_buffers_are_read_whole_and_rewritten_once_the_leaders_products_read_them():
+    """`handoffs.PeerBuffers` over two turns of one slot: each CTA of a pair writes its part of its own slot
+    and stores the same part into its peer's (`async_store_smem`, its bytes on the peer's barrier), states
+    its slot filled on the leader's barrier, and the leader's collective products read both CTAs' slots,
+    their commit giving them back on both, so neither CTA rewrites a slot a product reads, whichever runs
+    ahead, in every interleaving (a 2-CTA backward's dS, each CTA's query half of both CTAs' slots); each
+    CTA giving its slot back itself, or the leader reading on its own slot's fill alone, races the
+    products' reads. It lowers for a B200, as does a pair's 64-row accumulator in its own layout
+    (`Tcgen05Issuer.tensor_memory`'s `layout`: a 2-CTA backward's dQᵀ)."""
+    from ring_protocol import Violation, explore, programs
+
+    with on_the_host():
+        threads, arrivals = programs(_peer_exchange(), threads=1, cluster=2)
+        assert explore(threads, arrivals) > 0
+        for fault in ("local", "unfilled"):
+            threads, arrivals = programs(_peer_exchange(fault), threads=1, cluster=2)
+            with pytest.raises(Violation):
+                explore(threads, arrivals)
+    _lowers_alone(_peer_exchange(), "sm100")
+    _lowers_alone(_m64_collective_round_trip(), "sm100")
+
+
+def _m64_collective_round_trip():
+    """A pair's kernel storing a 64-row tile into tensor memory in the 64-row collective layout
+    (`mosaic_sm100.PAIR.tensor_memory`'s `layout`) and reading it back out to its output."""
+    from dew.nn.kernels.templates import mosaic_sm100, rings
+
+    shape = (64, 64)
+
+    def body(out_gmem):
+        def scoped(tmem, stage):
+            plgpu.async_store_tmem(tmem, plgpu.layout_cast(jnp.zeros(shape, jnp.float32),
+                                                           plgpu.Layout.TCGEN05_M64_COLLECTIVE(64)))
+            plgpu.commit_tmem()
+            stage[...] = plgpu.async_load_tmem(tmem, layout=plgpu.Layout.TCGEN05_M64_COLLECTIVE(64))
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(stage, out_gmem.at[jax.lax.axis_index(rings.CLUSTER)])
+            plgpu.wait_smem_to_gmem(0)
+
+        pl.run_scoped(scoped, mosaic_sm100.PAIR.tensor_memory(
+            shape, layout=plgpu.TMEMLayout.M64_COLLECTIVE_LAYOUT(64)), plgpu.SMEM(shape, jnp.float32))
+
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, *shape), jnp.float32), grid=(1,),
+                        grid_names=("x",), cluster=(2,), cluster_names=(rings.CLUSTER,),
+                        compiler_params=mosaic.compiler_params())
+
+
 def test_a_signal_over_a_pair_completes_once_both_ctas_arrive():
     """`mosaic_sm100.Signals` over a CTA pair (`topology`) is the cluster's barrier, which each CTA's role
     arrives at and the leader waits on: it lowers for a B200 (row 16566: a 2-CTA backward's hand-offs, its
