@@ -344,7 +344,7 @@ class Mixture:
         bounds each expert's slots by the tokens of the row routed before (`moe.capacity_positions`), and a
         window of forks holds other rows' tokens before a branch's and its prefix once for every branch.
         Each token's own routing reads nothing else, so every other mixture computes forks exactly."""
-        if self.routing_block is not None:
+        if self._routes_by_block:
             return "block routing chooses a block's experts from every token in it, which a fork splits"
         if self.capacity_factor is not None:
             return ("a capacity counts the row's tokens routed before each, which a window of forks "
@@ -357,12 +357,20 @@ class Mixture:
         named."""
         return resolved_dispatch(self.dispatch, self.experts, shards)
 
+    @property
+    def _routes_by_block(self) -> bool:
+        """Whether a token's experts depend on the other tokens of its block: blocks of several tokens,
+        each limiting its tokens to fewer than every expert. A block of one token, or one keeping every
+        expert, routes each token as its own."""
+        return (self.routing_block is not None and self.block_experts is not None and self.routing_block > 1
+                and self.block_experts < self.experts)
+
     def generation_refusal(self) -> str | None:
         """Why a generation loop cannot run the layers this mixture builds, or None: block routing, which a
         cached decode step cannot reproduce. Either dispatch generates, the exchange under the mesh its
         experts sit on (its rows' keys folded on it, row 13493; jax-ml/jax#40907 fixed in Dew's pinned JAX
         build)."""
-        if self.routing_block is not None:
+        if self._routes_by_block:
             return ("block routing chooses each block's experts from every token in it, which a cached "
                     "decode step, holding one token of its block, cannot: the step's routing would differ "
                     "from the full forward's. Generate by refining whole sequences (dew.diffusion.discrete) "
@@ -387,7 +395,7 @@ class Mixture:
             ignored = [name for name in ('score_function', 'norm_topk_prob', 'scaling', 'groups',
                                          'groups_per_token', 'group_score', 'bias', 'bias_in_weights',
                                          'routing_block', 'block_experts', 'scale_inputs',
-                                         'parallel', 'expert_features', 'shared_features', 'hash_layers',
+                                         'parallel', 'shared_features', 'hash_layers',
                                          'latent_features', 'latent_norm', 'media_bias',
                                          'weight_sum_epsilon', 'weight_sum_min', 'router_softcap',
                                          'excluded_group_score')

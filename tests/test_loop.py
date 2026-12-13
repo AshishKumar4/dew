@@ -1219,6 +1219,55 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     assert not holds_copies({GATHERED_COPY: {"v": copy}}, {}, {"w": copy})
 
 
+def test_an_uncached_count_of_passes_under_a_shared_cache_runs_as_without_it():
+    """A shared cache is a cached call's: an uncached call given a count of passes runs them under one as it
+    does under a cache a pass, which neither keeps."""
+    plain = tiny(num_layers=3, loop=Loop(3, layers=(1, 3)))
+    variables, ids = drawn(plain)(0)
+    counted = [jax.jit(functools.partial(model.apply, loop_passes=jnp.int32(2)))(variables, ids)
+               for model in (plain, plain.clone(loop=Loop(3, layers=(1, 3), shared_cache=True)))]
+    assert jnp.array_equal(counted[0].argmax(-1), counted[1].argmax(-1))
+
+
+@pytest.mark.parametrize("loop", [
+    lambda cut: Loop(2, blocks=((0, 1), (1, 3)), backprop_steps=cut),
+    lambda cut: Loop(3, step_norm=False, sampler="euler", rule=ResidualReads(1, TimeReads(3)),
+                     backprop_steps=cut),
+], ids=["several blocks", "a walk's steps"])
+def test_a_cut_of_no_pass_runs_where_a_loop_cuts_none(loop):
+    """`backprop_steps` of every pass cuts no gradient, so a loop over several blocks and one whose
+    evaluations are steps of one walk, which cut none, take it: one program's gradient of their logits is
+    the loop's without it, which no pass cuts."""
+    plain = tiny(num_layers=3, loop=loop(None))
+    cut = plain.clone(loop=loop(plain.loop.steps))
+    variables, ids = drawn(plain)(0)
+
+    def summed(variables, model):
+        logits = model.apply(variables, ids)
+        assert isinstance(logits, jax.Array)
+        return logits.sum()
+
+    def gradients(variables):
+        return [jax.grad(summed)(variables, model) for model in (plain, cut)]
+
+    held, taken = jax.jit(gradients)(variables)
+    assert any(jnp.any(leaf != 0) for leaf in jax.tree.leaves(held))
+    assert all(jax.tree.leaves(jax.tree.map(jnp.array_equal, held, taken)))
+
+
+def test_a_loop_passing_messages_runs_after_the_streams_of_the_layers_before_it():
+    """Hyper-connections over the layers before a loop passing messages end before its block, which carries
+    one stream: the loop runs (`decoder_fields._messaged_blocks` refuses streams over its blocks)."""
+    from dew.nn.cross_pass import CrossPass
+    from dew.nn.hyper_connections import HyperConnections
+
+    model = tiny(num_layers=4, loop=Loop(3, layers=(2, 4), step_norm=False,
+                                         messages=CrossPass(block_size=2, rank=4)),
+                 hyper_connections=HyperConnections(hc_mult=2, hc_layers=(0, 2)))
+    variables, ids = drawn(model)(0)
+    assert jnp.isfinite(jax.jit(model.apply)(variables, ids)).all()
+
+
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("axes", [{"fsdp": 8}, {"expert": 2, "fsdp": 4}], ids=["fsdp", "expert exchange"])
 def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes):

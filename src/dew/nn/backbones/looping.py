@@ -921,9 +921,10 @@ def _refuse_count(model, *, decode: bool) -> None:
     if loop.euler:
         raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
                          "which fewer passes given per call would leave short of the block's output")
-    if decode or loop.shared_cache or loop.exit_threshold is not None or loop.blocks is not None:
-        raise ValueError("a loop runs a count of passes given per call in training alone, over one block: "
-                         "not in decode, under a shared cache, an exit threshold or several blocks")
+    # A shared cache is a cached call's: an uncached call's passes keep none.
+    if decode or loop.exit_threshold is not None or loop.blocks is not None:
+        raise ValueError("a loop runs a count of passes given per call uncached, over one block: not in "
+                         "decode, under an exit threshold or several blocks")
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")

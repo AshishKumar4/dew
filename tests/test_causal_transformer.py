@@ -277,6 +277,85 @@ def test_a_hybrid_stack_decodes_as_it_scores_in_parallel(rng):
     assert not jnp.array_equal(kept, reset)
 
 
+def decodes_as_it_scores(model, rng) -> None:
+    """`model` drawn at `rng` decodes twelve tokens after a prefill of four choosing what its forward scores
+    over them at once."""
+    ids = tokens(rng)
+    params = nn.unbox(model.init(rng, ids))
+    full = jax.jit(model.apply)(params, ids)
+    decoded = decode_logits(model, params, ids[:, :4], ids[:, 4:])
+    assert jnp.array_equal(full[:, 3:].argmax(-1), decoded.argmax(-1))
+
+
+@pytest.mark.parametrize(("routing_block", "block_experts"), [(1, 2), (4, 4)],
+                         ids=["blocks of one token", "every expert a block's"])
+def test_block_routing_choosing_for_each_token_alone_generates_and_forks(rng, routing_block, block_experts):
+    """Block routing over blocks of one token, or keeping every expert for each block, routes each token as
+    its own, so a generation loop and a call over forks run it (`Mixture.generation_refusal`,
+    `Mixture.fork_refusal`), its decode choosing what its forward scores."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, mixture=Mixture(
+        experts=4, top_k=2, routing_block=routing_block, block_experts=block_experts))
+    assert model.generation_refusal() is None and model.fork_refusal() is None
+    decodes_as_it_scores(model, rng)
+
+
+def test_gpt_oss_experts_are_as_wide_as_their_expert_features(rng):
+    """gpt-oss's experts (`mlp='swigluoai'`) are `expert_features` wide where it is given, as wide as the
+    dense width otherwise: experts 24 wide beside a dense width of 64 hold the parameters of experts at a
+    dense width of 24."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    def shapes(**fields):
+        model = CausalTransformer(vocab_size=VOCAB, **{**TINY_DECODER, "mlp": "swigluoai", **fields})
+        return jax.tree.map(jnp.shape, nn.unbox(jax.eval_shape(model.init, rng, tokens(rng))))
+
+    assert shapes(mixture=Mixture(experts=4, top_k=2, expert_features=24)) == shapes(
+        mlp_features=24, mixture=Mixture(experts=4, top_k=2))
+
+
+def test_a_residual_multiplier_scales_gpt_oss_experts_as_every_sublayer(rng):
+    """lm-engine's residual multiplier scales gpt-oss's experts' output as it does every sublayer's before
+    it joins the residual: at zero the logits read none of the layers' parameters, the experts' among
+    them."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, mlp="swigluoai", residual_multiplier=0.0,
+                              mixture=Mixture(experts=4, top_k=2))
+    ids = tokens(rng)
+    params = nn.unbox(model.init(rng, ids))
+    moved = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: leaf + 1 if "layers_" in jax.tree_util.keystr(path) else leaf, params)
+    apply = jax.jit(model.apply)
+    assert jnp.array_equal(apply(params, ids), apply(moved, ids))
+
+
+def test_a_decoder_whose_kinds_name_every_layers_heads_runs_whatever_its_default_heads(rng):
+    """The model's own head counts are the default a layer kind names its own in place of: where every
+    layer's kind names its own, a default that groups no heads evenly is no layer's."""
+    from dew.nn.backbones.layer_plan import LayerKind
+
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=3,
+                              kinds={"full_attention": LayerKind(num_kv_heads=2)})
+    decodes_as_it_scores(model, rng)
+
+
+def test_a_mixer_no_layer_builds_refuses_no_generation(rng):
+    """A decoder's own mixer that every layer's kind replaces is no layer's: InfLLM-V2's uncached selection
+    (`BlockSparseAttentionMixer`), which a generation loop refuses, leaves a decoder of attention layers
+    generating, its decode choosing what its forward scores."""
+    from dew.nn.backbones.layer_plan import LayerKind
+    from dew.nn.block_sparse import BlockSparseAttentionMixer
+    from dew.nn.mixers.attention import AttentionMixer
+
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER,
+                              mixer=BlockSparseAttentionMixer(selection="infllm"),
+                              kinds={"full_attention": LayerKind(mixer=AttentionMixer())})
+    assert model.generation_refusal() is None
+    decodes_as_it_scores(model, rng)
+
+
 # --- packed batches -------------------------------------------------------
 
 def packed_pair(rng, first=6, second=6):

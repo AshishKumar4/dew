@@ -538,10 +538,11 @@ class OpenAICompletion:
         if unmatched:
             raise ValueError(f"remote text completion cannot implement {unmatched} as Dew does; "
                              "an OpenAI-compatible server strips stop strings from the text")
-        if self.provider == "openai" and (
-            sampling.top_k is not None or sampling.min_p != 0 or sampling.eos_token_ids is not None
-            or sampling.repetition_penalty != 1.0
-        ):
+        # The controls its draws run (`Sampling.active`): a greedy request (temperature 0) takes its argmax,
+        # which no top-k or min-p truncation moves; EOS ids and a repetition penalty move it.
+        engine_only = ("eos_token_ids", "repetition_penalty",
+                       *(() if sampling.temperature == 0 else ("top_k", "min_p")))
+        if self.provider == "openai" and sampling.active(engine_only):
             raise ValueError("top-k, min-p, repetition-penalty and EOS-token controls require "
                              f"{_ENGINE_ONLY}")
         # Presence and frequency penalties are OpenAI's own, which Dew's follow.

@@ -7,6 +7,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from .decoder_predictions import prediction_kind
+
 if TYPE_CHECKING:
     from ..mixer_base import MixerBase, MixerContext
     from .causal_transformer import CausalTransformer
@@ -44,14 +46,17 @@ def _convolved(decoder: CausalTransformer, why: str) -> str | None:
 
 def generation(decoder: CausalTransformer) -> str | None:
     """Why a generation loop cannot continue the decoder's rows, or None
-    (`dew.nn.protocols.Generating`): its sparse layers' mixture, or a mixer it
-    names (`declared_mixers`: a layer kind's, a prediction depth's or the
-    drafter's), that refuses it (`Mixture.generation_refusal`,
-    `MixerBase.generation_refusal`)."""
+    (`dew.nn.protocols.Generating`): its sparse layers' mixture, or a mixer one of its layers builds (a
+    trunk layer's, then a prediction depth's or the drafter's, the model's own where its kind names none),
+    that refuses it (`Mixture.generation_refusal`, `MixerBase.generation_refusal`). A mixer no layer builds
+    refuses nothing."""
     refusal = None if decoder.mixture is None else decoder.mixture.generation_refusal()
-    for mixer in decoder.declared_mixers:
-        refusal = refusal or mixer.generation_refusal()
-    return refusal
+    depths = [*([prediction_kind(decoder, decoder.per_layer_types)] if decoder.num_nextn_predict_layers
+                else []), *([] if decoder.dspark is None else [decoder.dspark.layer_type])]
+    return refusal or _layer(decoder, lambda mixer, _: mixer.generation_refusal()) or next(
+        (why for kind in depths
+         if (why := (decoder.kind_of(kind).mixer or decoder.layer_mixer).generation_refusal()) is not None),
+        None)
 
 
 def split_prefill(decoder: CausalTransformer) -> str | None:
