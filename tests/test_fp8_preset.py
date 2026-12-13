@@ -380,6 +380,36 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
         np.testing.assert_array_equal(np.asarray(joined_leaf, np.float32), np.asarray(apart_leaf, np.float32))
 
 
+def test_projections_joined_over_a_narrowing_cast_sum_their_input_gradients_as_apart():
+    """fp32 rows into a gate and up computing in fp16 under NVFP4, asked joined (`joined.joins`): each
+    call's input cotangent, 40,960 at every entry, is widened back to fp32 before they sum, 81,920, where
+    one product of them would sum them in fp16, to its infinity; the joined arm's input gradient is the
+    apart arm's, bit for bit, every entry finite."""
+    from dew.nn.joined import joined_dense, joins
+    from dew.nn.kernels.generation import Choice
+
+    class Arm(nn.Module):
+        joined: bool
+
+        @nn.compact
+        def __call__(self, x):
+            projections = [Dense(128, dtype=jnp.float16, use_bias=False, name=name)
+                           for name in ("gate", "up")]
+            if self.joined and joins(projections, Choice.GATE_UP, x):
+                return joined_dense(x, projections, axis=-2)
+            return jnp.stack([projection(x) for projection in projections], axis=-2)
+
+    x = jnp.full((128, 256), 0.25, jnp.float32)
+    params = {"params": {name: {"kernel": jnp.full((256, 128), 320.0, jnp.float32)}
+                         for name in ("gate", "up")}}
+    with (generation.assumed("sm80"), generation.chosen(gate_up="joined"),
+          generation.run_precision(RECIPE_NUMERICS["nvfp4"]), projection_role("mlp")):
+        apart, joined = (jax.jit(jax.grad(lambda x, arm=arm: jnp.sum(
+            Arm(joined=arm).apply(params, x).astype(jnp.float32))))(x) for arm in (False, True))
+    np.testing.assert_array_equal(np.asarray(joined), np.asarray(apart))
+    assert np.isfinite(np.asarray(apart)).all()
+
+
 def test_projections_under_delayed_nvfp4_read_and_record_each_ones_history_joined_or_not():
     """Under delayed-scaling NVFP4 each projection quantizes its rows at its own amax history's scale and
     records their largest magnitude in it (row 12721), which one product of them reads none of: a gate and
