@@ -199,10 +199,8 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
         _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, evaluated=pieces[-1][1])
     except Inconclusive:
         deferred = _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
-        if len({str(payload.get("host")) for _, _, payload in pieces}) < 2:
-            raise
         classes = _by_class(label, len(verdict.labels), pieces)
-        if not all(_passes_alone(host, drawn, held, verdict, refused)
+        if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused)
                                        for host, (drawn, held) in classes.items()):
             raise
         logger.info("%s: undecided pooled over host classes %s, each passing alone", label, sorted(classes))
@@ -246,10 +244,12 @@ def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Call
     """Site `label`'s draws by the host class its map tasks ran on (`map_judge.host_class`), from the pool's
     `pieces` (`pooled_units`, read once), each class's joined in seed order and read from its first as
     seed 0 on (`drawn_for(index)(start, stop)`, as `_pooled_draws`'), refused (PoolRefused) past the draws
-    the class holds, beside that count."""
+    the class holds, beside that count; none where the pool holds one class, whose draws are the pool's."""
     classes: dict[str, list] = {}
     for _, _, payload in pieces:
         classes.setdefault(str(payload.get("host")), []).append(payload)
+    if len(classes) < 2:
+        return {}
 
     def read(host: str, payloads: list):
         joined = [functools.reduce(_Draws.joined, (payload["draws"][index] for payload in payloads))

@@ -621,11 +621,11 @@ def _ynn_decided(label: str, arms, inputs) -> None:
     one, which only YNNPACK's fusion runs: attention's XLA backward over a single key), every paired arm
     of the site takes the fusions, logged in its stages' lines (`_logged`), reported (`SWITCHED`) and named in
     its findings (`_with_mode`). One the fusions refuse too raises, and so does a refusal of the options
-    themselves (`_ynn_option_held`, probed where a compile without them is refused). An arm running Dew's own programs through Dew's
-    seam (`dew_programs`) compiles at its call, without them, as does a window loop's arm, whose program
-    takes each window's slices and not the draw (`over_windows`). An arm compiled ahead runs that program on
-    draws of its signature (`_Paired.ahead`), compiled once. Off XLA:CPU, which alone has the fusions,
-    nothing is compiled ahead: the arms run as they compile."""
+    themselves (`_ynn_option_held`, probed where a compile without them is refused). An arm running Dew's
+    own programs through Dew's seam (`dew_programs`) compiles at its call, without them, as does a window
+    loop's arm, whose program takes each window's slices and not the draw (`over_windows`). An arm compiled
+    ahead runs that program on draws of its signature (`_Paired.ahead`), compiled once. Off XLA:CPU, which
+    alone has the fusions, nothing is compiled ahead: the arms run as they compile."""
     pairings = {arm.pairing for arm in _paired_arms(arms)}
     if not pairings or all(pairing.decided for pairing in pairings):
         return
