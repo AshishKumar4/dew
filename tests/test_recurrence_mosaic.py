@@ -870,6 +870,39 @@ def test_a_states_walk_keeping_its_memory_in_tensor_memory_lowers_on_a_blackwell
     assert not spills(found), spills(found)
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
+                                    pytest.param('sm103', marks=lowers('sm103')),
+                                    'sm120'])
+def test_a_calls_persistent_launches_claiming_their_tiles_lower_on_a_blackwell(target):
+    """The gated delta rule's training step at tiles whose persistent launches claim their tiles as they run
+    (`Tiles.claims`: `RingFamily.persist`'s `claimed`, the cluster launch control's, a program a tile)
+    compiled ahead for a B200 and a B300 (`kernel_compile.compile_mosaic_kernels`, compile-only): every launch
+    lowers within its shared memory and registers, spilling none, a claiming producer at its floor
+    (`persistent.CLAIMING_REGISTERS`). On a consumer Blackwell, whose fed rings load on no producer of their
+    own to claim tiles, the pin is refused (`Call.claimed`), not left waiting on claims none publishes."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures, spills
+
+    shaped = jax.ShapeDtypeStruct
+    operands = (shaped((1, 256, 2, 128), jnp.bfloat16), shaped((1, 256, 2, 128), jnp.bfloat16),
+                shaped((1, 256, 4, 128), jnp.bfloat16), shaped((1, 256, 4), jnp.float32),
+                shaped((1, 256, 4), jnp.bfloat16))
+    tiles = mainloop.Tiles(32, 1, chunk=64, claims=True)
+
+    def step(*given):
+        return mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum()
+
+    trained = jax.grad(step, argnums=(0, 1, 2, 3, 4))
+    if target == 'sm120':
+        with generation.assumed(target), pytest.raises(NotImplementedError):
+            jax.eval_shape(trained, *operands)
+        return
+    found = compile_mosaic_kernels([KernelCase('claiming', lambda: (trained, operands))], target)
+    assert not failures(found), failures(found)
+    assert not spills(found), spills(found)
+
+
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
 def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():

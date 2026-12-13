@@ -156,6 +156,12 @@ def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: 
     return ended
 
 
+CLAIMING_REGISTERS = 48
+"""The registers a claiming launch's producer warpgroup lowers to at least (`claiming`): beside its loads it
+holds the launch control's loop, the claims' hand-off and the tile it claimed, past what setmaxnreg's least
+holds where its fixed order's loads alone fit (a B200's recurrence solve spilled there)."""
+
+
 def claims(ndim: int) -> handoffs.Buffers:
     """The hand-off a launch's scheduler gives its roles the tiles it claims through (`claiming`, `claimed`):
     two buffers of a grid index each, its `ndim` places int32."""
@@ -250,13 +256,14 @@ class Order:
 
 
 def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
-             store: Callable, index, walking: Callable, *, axis: str,
-             turns: Turns | None = None) -> tuple[jax.Array, ...]:
+             store: Callable, index, walking: Callable, *, axis: str, turns: Turns | None = None,
+             claims=None) -> tuple[jax.Array, ...]:
     """Consumer role `index`'s tiles of a persistent kernel (`tiled`'s), issued and finished in turn
     (`Family.persist`'s `issue` and `finish`): each tile's accumulators `issue(index, tile, walk,
     active=...)`, `walk` its steps' (`walking(counter, scheduled, done)`, a `PersistentWalk` built where the
     tile is visited) where it streams any, a walk of none (`unwalked`) where not, then `finish(index, tile,
-    accs, store, active=...)`. Returns the counter and the turn past the last tile (`tiled`'s).
+    accs, store, active=...)`, in a fixed order or, given `claims`, as the launch's scheduler claims them
+    (`Order`). Returns the counter and the turn past the last tile (`tiled`'s).
 
     With `turns` (`mosaic.Turns`, consumer `index`'s: ping-pong, `persist`'s `pingpong`), each tile is its
     owner's alone, the active tiles' turn counted (`done`) alternating between the two consumers, so each
@@ -294,7 +301,7 @@ def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: 
         pl.when(active & mine)(owned)
         pl.when(~active & mine)(lambda: run(unwalked(family), active=False))
 
-    counter, done = tiled(tiles, schedule, visit, axis=axis)
+    counter, done = Order(tiles, schedule, axis, claims).walked(visit)
     if turns is not None:
         turns.end(done % 2)
     return counter, done
