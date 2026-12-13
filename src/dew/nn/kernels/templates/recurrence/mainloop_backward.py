@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     lowered_once,
     masks,
     named,
+    plain_memory,
     prefix_reader,
     product_fragments,
     product_results,
@@ -1455,11 +1456,12 @@ def _score_stage(call: Call, vq: int) -> tuple:
 
 
 def _query_key_staging(call: Call) -> tuple:
-    """`_query_key`'s queries' and keys' sums over a key head's value heads, fp32, a plain shared tile each,
-    held across its steps (`_gradient_stored`): staging of their own, as a launch's landing tiles are its
-    stores' in turn, which a family whose stores finish when they return keys by shape (`_landing_keys`:
-    the two sums one tile there, each value head's 'dk' landing on its 'dq')."""
-    return (swizzling.plain((call.chunk, call.block), jnp.float32),) * 2
+    """`_query_key`'s queries' and keys' sums over a key head's value heads, fp32, a plain tile each in the
+    memory its family stages tiles in (`plain_memory`: a GPU's shared memory, a TPU core's VMEM), held
+    across its steps (`_gradient_stored`): staging of their own, as a launch's landing tiles are its stores'
+    in turn, which a family whose stores finish when they return keys by shape (`_landing_keys`: the two
+    sums one tile there, each value head's 'dk' landing on its 'dq')."""
+    return (plain_memory(call.family, (call.chunk, call.block), jnp.float32),) * 2
 
 
 def _query_key_holds(call: Call, vq: int, vb: int) -> bool:
