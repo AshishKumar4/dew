@@ -517,14 +517,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         case = case_of(product, decayed=decayed, **fused)
         return selected(GATED_DELTA, case).name if fused else select(GATED_DELTA, case).kernel
 
-    # Asked for one kernel's forward (`only`): decided unreported, published where it takes it, and read again
-    # by the products' choice rather than decided twice.
-    taken: str | None = None
-    if only is not None:
-        route = decided(GATED_DELTA, case_of('forward'))
-        if route.kernel != only:
-            raise _Untaken(only)
-        taken = generation.published(route).kernel
+    taken = _decided_forward(case_of, only)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
             erase_left, *walked, decayed: bool = True, **fused):
@@ -581,9 +574,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     walked = () if forked is None else forked.walked
     kernel_of = GATED_DELTA.bound(product_kernel)
     if normed is None:
-        def chosen(product: str, **held) -> str:
-            return taken if taken is not None and product == 'forward' else kernel_of(product, **held)
-
+        chosen = kernel_of if taken is None else functools.partial(_forward_as, taken, kernel_of)
         # The skip's `D` (operand 5) is the call's parameter.
         return _per_product(chosen, run, *operands, *walked, parameters=(5,), decay=3)
     # The norm in the launch where no kernel is named for it: a call naming its gated norm's kernel
@@ -592,6 +583,22 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
              and forced(Choice.RMS_NORM) is None)
     return _normed(hooks, normed, kernel_of, run, product_kernel, operands, walked, given['z'],
                    given['weight'], work=work, dtype=dtype, fuses=fuses)
+
+
+def _decided_forward(case_of: Callable[..., PortCase], only: str | None) -> str | None:
+    """The forward's kernel of a call asked for one kernel's (`_on_kernels`' `only`), decided once unreported
+    and published where it is that kernel, else `_Untaken`; None where no kernel was asked for."""
+    if only is None:
+        return None
+    route = decided(GATED_DELTA, case_of('forward'))
+    if route.kernel != only:
+        raise _Untaken(only)
+    return generation.published(route).kernel
+
+
+def _forward_as(forward: str, kernel_of: Callable[..., str], product: str, **held) -> str:
+    """`kernel_of(product)`, the forward's kernel `forward`, decided already (`_decided_forward`)."""
+    return forward if product == 'forward' else kernel_of(product, **held)
 
 
 def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[..., str], run,
