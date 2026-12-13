@@ -617,17 +617,18 @@ def test_a_gated_delta_net_split_over_the_sequence_runs_each_devices_own_slice()
     halo too, beside its slice's summary (the rule's write from zero, its transfer chained in XLA,
     `recurrence_chunk.transferred`), where the rule ran the whole sequence on
     every device before (row 1437); and its collectives are the halo's and the summaries' gathers alone, no
-    activation reduced (`recurrence_chunk.entering_memory`, `linear.sequence_conv`)."""
-    def kernels(operations: list[Operation]) -> list[tuple]:
-        return [(target, operands) for name, target, operands, _ in operations
-                if name == "stablehlo.custom_call"]
+    activation reduced (`recurrence_chunk.entering_memory`, `linear.sequence_conv`). Its projections (the
+    GEMM's) run on XLA's mesh, not a map's."""
+    def kernels(lowered: jax.stages.Lowered) -> list[tuple]:
+        # The layer's own launches, each the arrays it reads (`_own_launches`).
+        return [call.signature[0] for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"])]
 
-    operations = _operations(_split_delta_forward(384, 2))
-    calls, local = kernels(operations), kernels(_operations(_split_delta_forward(192, 1)))
-    convolved = [(target, (((1, 195, 512), dtype), *rest)) for target, ((shape, dtype), *rest) in local
-                 if shape == (1, 192, 512)]
+    sharded = _split_delta_forward(384, 2)
+    operations = _operations(sharded)
+    calls, local = kernels(sharded), kernels(_split_delta_forward(192, 1))
+    convolved = [(((1, 195, 512), dtype), *rest) for (shape, dtype), *rest in local if shape == (1, 192, 512)]
     assert convolved and all(call in calls for call in convolved), (calls, local)
-    assert all(call in calls for call in local if call[1][0][0] != (1, 192, 512)), (calls, local)
+    assert all(call in calls for call in local if call[0][0] != (1, 192, 512)), (calls, local)
     collectives = {_collective(name) for name, *_ in operations if _collective(name)}
     assert collectives <= {"all-gather", "collective-permute"}, collectives
 
