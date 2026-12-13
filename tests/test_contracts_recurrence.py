@@ -44,7 +44,7 @@ from dew.nn.kernels import (
 from dew.nn.kernels.templates.recurrence import turned
 from dew.nn.linear import causal_conv1d
 from dew.nn.mixers.mamba2 import chunk_ssd
-from dew.nn.programs import equations, high_expansion
+from dew.nn.programs import equations, high_expansion, scan_counts
 from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
@@ -824,7 +824,7 @@ def test_a_walk_traced_for_a_gpu_steps_a_short_walks_tokens_in_turn_and_holds_ev
             # The walk's own loop, within the linear map its expansion runs (`generation.linear_map`): a scan
             # over its tokens carrying its states, not a map over stacked values.
             return any((equation.primitive is jax.lax.scan_p and equation.params["length"] == length
-                        and equation.params["num_carry"] > 0)
+                        and scan_counts(equation)[1] > 0)
                        or ((expansion := high_expansion(equation)) is not None and walked(expansion))
                        for equation in equations(jaxpr))
 
