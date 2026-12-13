@@ -298,14 +298,17 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
                     and (kept["depends"] == recorded_set
                          or ci.run_keys.cache_key(common, name, split, kept["depends"], reading) == key)):
                 return kept, each
-        # The last green run on these shared inputs, where the last run, a red, executed another set:
-        # it stands where every red since it ran on inputs some part of which differs here (`outlasts`).
-        last = ci.recorded(ci.last_green_key(python, place, each, common), token)
-        if (usable_record(last, placed=placed, inline=inline) and isinstance(last.get("key"), str)
-                and last["key"] != key
-                and _valid_green(last, place, last["key"], current, placed=placed, inline=inline,
+        # The last green run on these shared inputs, where the last run, a red, executed another set: named
+        # by its key alone (`last_green_key`), read where every green is (`green_key`), and standing where
+        # every red since it ran on inputs some part of which differs here (`outlasts`).
+        hint = ci.recorded(ci.last_green_key(python, place, each, common), token)
+        last_key = hint.get("key") if isinstance(hint, dict) else None
+        last = (ci.recorded(ci.green_key(python, place, each, last_key), token)
+                if isinstance(last_key, str) and last_key != key else None)
+        if (usable_record(last, placed=placed, inline=inline, why=why, epoch=current)
+                and _valid_green(last, place, last_key, current, placed=placed, inline=inline,
                                  lookup=(each, token, reading))
-                and ci.run_keys.cache_key(common, name, split, last["depends"], reading) == last["key"]):
+                and ci.run_keys.cache_key(common, name, split, last["depends"], reading) == last_key):
             return last, each
         # A direct-main gate has no result of its own yet. Its last graded ancestor is the lookup hint;
         # the epoch, executed inputs and key still decide the hit. Prepare baselines keep their own mainline.
@@ -342,17 +345,19 @@ def _valid_green(record, place: str, key: str, epoch: str | None, *, placed: boo
             and usable_record(record, placed=placed, inline=inline) and record.get("key") == key
             and record["row"].get("name") == place and record["row"].get("exitCode") == 0
             and (ci.standing(record, epoch)
-                 or (lookup is not None and outlasts(record, epoch, place, *lookup))))
+                 or (lookup is not None and outlasts(record, epoch, place, *lookup, placed=placed))))
 
 
 def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
-             reading: "Reading | None") -> bool:
+             reading: "Reading | None", *, placed: bool) -> bool:
     """Whether green `record` of row `place`, recorded in an earlier epoch than `epoch`, still stands:
     each red that began an epoch since (`records.Epoch.reds`) ran on inputs some part of which differs
     here, as that red kept them (`records.red_key`), so none of them ran on what this green ran on. A red
     of another tree's change (a train's breaking head) never revokes main's green, where a red on these
     inputs, whatever path it took (a flaky test's early exit), a red that kept nothing, or one past the
-    chain, still does."""
+    chain, still does. Unplaced (the planner, a kept task), a limit read here is no destination's
+    (`deferred_limits`): a red differing only there ran on these inputs as far as can be known, and
+    revokes."""
     since, reds = record.get("epoch"), getattr(epoch, "reds", ())
     if not isinstance(since, str) or not reds:
         return False
@@ -363,6 +368,7 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
     else:
         return False
     python, name, split = ci.parsed_row(place)
+    unknown = set() if placed else deferred_limits()
     for red in after:
         kept = ci.recorded(ci.red_key(python, place, held, red), token)
         if (not isinstance(kept, dict) or not isinstance(kept.get("depends"), list)
@@ -372,7 +378,7 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
             now = ci.run_keys.part_digests(ci.run_keys.key_parts(name, split, kept["depends"], reading))
         except (OSError, ValueError):
             return False
-        if not ci.run_keys.changed_parts(kept["parts"], now):
+        if not set(ci.run_keys.changed_parts(kept["parts"], now)) - unknown:
             return False
     return True
 

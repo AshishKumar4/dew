@@ -823,7 +823,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
         kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
         if kept_green and key is not None:
-            written(records.last_green_key(python, row_["name"], held, common), token, body, until=until)
+            # Its key alone: the green itself is read where every green is (`green_key`), validated there.
+            written(records.last_green_key(python, row_["name"], held, common), token,
+                    json.dumps({"key": key}).encode(), until=until)
         if key is not None and row_["name"] not in unnamed:
             if due(row_):
                 if kept_green and not baselined(python, row_["name"], held, row_, green=key):

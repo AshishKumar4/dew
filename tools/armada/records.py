@@ -71,9 +71,10 @@ def record_key(python: str, row_name: str, held: str, inputs: str | None = None)
 
 
 def last_green_key(python: str, row_name: str, held: str, inputs: str) -> str:
-    """Where the last green run of `row_name` on class `held` on shared inputs `inputs` is recorded:
-    what a lookup keys these inputs by where the last run, a red, executed another set (planning.py's
-    `green_record`), so a green a red of another tree's change outlasts is found here (`outlasts`)."""
+    """Where the key of the last green run of `row_name` on class `held` on shared inputs `inputs` is
+    kept, the run itself kept at its key alone (`green_key`): what a lookup keys these inputs by where the
+    last run, a red, executed another set (planning.py's `green_record`), so a green a red of another
+    tree's change outlasts is found (`outlasts`)."""
     return f"{CACHE_PREFIX}-last-green/{inputs[:16]}/{python}/{row_place(row_name, held)}"
 
 

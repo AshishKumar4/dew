@@ -329,11 +329,53 @@ def test_a_green_outlasts_a_red_of_another_trees_change_and_falls_to_one_on_its_
     assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
     stored.update(evidence)
     assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+    # The last green, named by its key alone, is read where every green is: gone from there, or of
+    # another row there, nothing stands in for it.
+    [hint] = [json.loads(body) for key, body in stored.items()
+              if "-last-green/" in key and "test_a.py" in key]
+    [green] = [key for key in stored if "-last-green/" not in key and key.endswith("/" + hint["key"])]
+    kept = stored.pop(green)
+    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    stored[green] = json.dumps({**json.loads(kept),
+                                "row": {**json.loads(kept)["row"], "name": "3.12:tests/test_b.py"}}).encode()
+    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    stored[green] = kept
+    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
     # A red on these very inputs, by its own path: it revokes.
     monkeypatch.setenv("FAIL", "1")
     assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
     monkeypatch.delenv("FAIL")
     assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+
+
+def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplaced(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A green that read no limit, then a red on the same checkout whose failing path read the memory limit:
+    unplaced (the planner, a kept task), the limit read is no destination's, so the red differing from here
+    only there ran on these inputs as far as is known and revokes the green; the task, placed, reads its own
+    limit, and there the red, under another, ran on other inputs."""
+    file = "tests/test_mem_flaky.py"
+    out, cgroup = cached_cgroup_checkout(
+        ci, tmp_path, monkeypatch, cache_worker,
+        {"test_mem_flaky.py": "import os\nfrom pathlib import Path\n"
+                              "def test_flaky():\n"
+                              "    if os.environ.get('FAIL'):\n"
+                              "        limit = Path(os.environ['DEW_CGROUP_ROOT']) / 'memory.max'\n"
+                              "        assert not limit.read_bytes()\n"},
+        cgroup={"memory.max": "max\n"},
+    )
+    assert cgroup is not None
+    ci.task("3.12", [file], "", out, 120)
+    common = ci.shared("3.12")
+    assert ci.reusable("3.12", [(file, "")], common, {})
+    monkeypatch.setenv("FAIL", "1")
+    ci.task("3.12", [file], "", out, 120, cache="off")
+    [red] = json.loads(out.read_text())["rows"]
+    assert red["exitCode"] != 0
+    monkeypatch.delenv("FAIL")
+    (cgroup / "memory.max").write_text("4294967296\n")
+    assert not ci.reusable("3.12", [(file, "")], common, {})
+    assert ci.reused("3.12", file, "", common) is not None
 
 
 def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse(
