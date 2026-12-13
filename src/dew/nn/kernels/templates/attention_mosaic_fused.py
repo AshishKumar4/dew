@@ -525,11 +525,14 @@ class _FusedProgram(NamedTuple):
 def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout | None, *, walk: _Backward,
                    gated: bool, rounded: bool) -> _FusedProgram:
     """The queries-first fused backward's launch at `walk` (`_fused_launch`): `gated`, its whole program on
-    a device predicate after its operands (`active != 0`), writing dK/dV in place into one ref, a leading axis
-    of the two (`fused_called`); `rounded`, dK/dV typed where they fit."""
+    a device predicate after its operands (`active != 0`), on a device writing dK/dV in place into one ref, a
+    leading axis of the two (`fused_called`); `rounded`, dK/dV typed where they fit."""
     batch, queries, heads, width = query.shape
     keys_padded, kv_heads = key.shape[1], key.shape[2]
     program, consumers = walk.program, walk.consumers
+    # Interpreted, each consumer adds into its own dQ copy, a leading axis as long as dK/dV's stacked pair:
+    # the two refs one shape and dtype where its keys are as many as its queries (`mosaic.checked`).
+    in_place = gated and not walk.interpret
     family = program.family
     summed = dq_summed(family, consumers)
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
@@ -559,7 +562,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
     def body(*refs, streams, after=None):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
         (spans_of, drop_of), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves) + gated:]
-        if grouped or gated:
+        if grouped or in_place:
             dq_ref, dkv_ref, *refs = refs
             dk_ref, dv_ref = stacked.views([dkv_ref], groups)
         else:
@@ -634,7 +637,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
             run()
     launch, dq_shape, kv_type = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
                                              grid_names=grid_names, grouped=grouped, typed=plan.typed,
-                                             shared=plan.shared, in_place=gated)
+                                             shared=plan.shared, in_place=in_place)
     return _FusedProgram(launch, dq_shape, kv_type, plan.typed, shapes, groups)
 
 
@@ -660,18 +663,27 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
 
     if folded is None:
         runs = ((plain.launch, operands((peak, total, anchor, delta))),)
+        chosen = None
     else:
         normalizer, centre, far = folded
-        # Its dK/dV typed as the 4-statistic launch's, the two writing one call's outputs.
-        fold = _fused_program(query, key, value, dout, spans, drop,
-                              walk=dataclasses.replace(walk, folded=True), gated=True,
-                              rounded=walk.rounded and plain.typed)
+        fold_walk = dataclasses.replace(walk, folded=True)
+        fold = _fused_program(query, key, value, dout, spans, drop, walk=fold_walk, gated=True,
+                              rounded=walk.rounded)
+        if fold.typed != plain.typed:
+            # One call's dK/dV, of one dtype: the launch that would type them stores them in fp32 too.
+            if plain.typed:
+                plain = _fused_program(query, key, value, dout, spans, drop, walk=walk, gated=True,
+                                       rounded=False)
+            else:
+                fold = _fused_program(query, key, value, dout, spans, drop, walk=fold_walk, gated=True,
+                                      rounded=False)
         beyond = far.astype(jnp.int32)[None]
         runs = ((fold.launch, operands((normalizer, normalizer, centre, centre), 1 - beyond)),
                 (plain.launch, operands((peak, total, anchor, delta), beyond)))
+        chosen = far if walk.interpret else None
     dq, dk, dv = fused_called(runs, (plain.shapes, plain.groups),
                               copies=walk.consumers if walk.interpret else 1, grouped=heads != kv_heads,
-                              dq_shape=plain.dq_shape, kv_type=plain.kv_type)
+                              dq_shape=plain.dq_shape, kv_type=plain.kv_type, chosen=chosen)
     return (head_unlayout(family, dq, heads), head_unlayout(family, dk, kv_heads),
             head_unlayout(family, dv, kv_heads))
 
@@ -813,11 +825,13 @@ def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q
 
 
 def fused_called(runs: Sequence[tuple[Callable, tuple]], grads: tuple, *, copies: int | None, grouped: bool,
-                 dq_shape: tuple, kv_type: tuple = ()) -> tuple[jax.Array, jax.Array, jax.Array]:
+                 dq_shape: tuple, kv_type: tuple = (), chosen: jax.Array | None = None
+                 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run each launch of `runs` (`(launch, operands)`) in turn into one call's outputs, its own zeros:
     consumers writing disjoint dQ columns need no copy axis. Two launches (each gated on its own device
     predicate, `_fused_launch`) write ungrouped dK/dV in place, one ref of `kv_type`'s (one shape and dtype)
-    a leading axis of the two (`stacked`)."""
+    a leading axis of the two (`stacked`); interpreted (`chosen`, whether the second runs), each returns
+    its own, the one that ran chosen."""
     operands = runs[0][1]
     shape = dq_shape if copies is None else (copies, *dq_shape)
     dq = jax.new_ref(launches.filled(shape, jnp.float32, *operands[:4]))
@@ -827,6 +841,9 @@ def fused_called(runs: Sequence[tuple[Callable, tuple]], grads: tuple, *, copies
         for launch, ran in runs:
             launch(*ran, dq, *dkv)
         dk, dv = stacked.read(dkv, groups)
+    elif chosen is not None:
+        (first, second) = (launch(*ran, dq) for launch, ran in runs)
+        dk, dv = (jnp.where(chosen, late, early) for early, late in zip(first, second, strict=True))
     elif len(runs) > 1:
         out = kv_type[0]
         dkv = jax.new_ref(launches.filled((len(kv_type), *out.shape), out.dtype, *operands[:4]))

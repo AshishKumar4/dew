@@ -748,6 +748,12 @@ def test_the_backward_is_on_par_interpreted():
     _check_backward("full", SHAPES["interpreted"], (("sm90", "default"), ("sm80", "default")), interpret=True)
     _check_backward("causal", SHAPES["interpreted"], (("sm90", "fused-keys-first"),),
                          interpret=True, width=64)
+    # Each key head its own query head's on the fused launches (the folded form's beside the 4-statistic
+    # form's): dQ's interpreted copies as many as dK/dV's pair, and a step whose 4-statistic launch would
+    # type dK/dV where the folded one's could not.
+    for tokens, block_q in ((128, 64), (256, 128)):
+        cfg = attention_mosaic.BackwardTiles(block_q, 64, 2, 2, fused=True, family=WGMMA)
+        _check_backward("causal", (1, tokens, 2, 2), (("sm90", cfg),), interpret=True, width=64)
     # Multi-consumer dK/dV over partial key block (192 keys).
     cfg = attention_mosaic.BackwardTiles(64, 64, 2, 1, dkv_family=WGMMA, dkv_consumers=2, family=WGMMA)
     _check_backward("full", (1, 192, 2, 1), (("sm90", cfg),), interpret=True, width=64)
