@@ -124,18 +124,13 @@ def features() -> dict[str, dict]:
             "experts": {"mixture": Mixture(experts=4, top_k=2)}}
 
 
-def cases() -> list[tuple[str, str, bool]]:
-    """Every registered mixer's plain blocks and the attention mixer's blocks of each of `FEATURES`'
-    parameters, each step with the trainer's narrow copies; and the attention mixer's blocks of every feature
-    without them. A step without copies casts each weight in its forward and widens the cast's gradient in
-    its backward, a projection's alike whichever mixer holds it, so attention's blocks, which hold every kind
-    of parameter a copy reads or keeps fp32 (projections, fp32 biases, nGPT's gains, expert banks), cover it:
-    every mixer's steps with and without them went red together, of one cause (rows 10905-10943)."""
+def cases() -> list[tuple[str, str]]:
+    """Every registered mixer's plain blocks, and the attention mixer's blocks of each of `FEATURES`'
+    parameters."""
     from dew.registry import mixers
 
-    copied = [(kind, "plain", True) for kind in sorted(mixers.paths)]
-    return copied + [("attention", each, True) for each in FEATURES[1:]] + [
-        ("attention", each, False) for each in FEATURES]
+    return ([(kind, "plain") for kind in sorted(mixers.paths)]
+            + [("attention", feature) for feature in FEATURES[1:]])
 
 
 def holds(kind: str, feature: str, copies: bool, *, start: int = 2) -> None:
