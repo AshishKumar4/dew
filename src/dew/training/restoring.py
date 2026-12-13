@@ -9,16 +9,17 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
-import numpy as np
+from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._records import JSON
 from dew.checkpoints import Checkpoints
+from dew.checkpoints._step_records import WINDOW_FROM
 from dew.data.dataset import DataPartition
 from dew.data.plan import PlanChanged, environment_changes
 from dew.distributed.placement import placed_shapes
 from dew.held_updates import input_held
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING
-from dew.state import TrainState
+from dew.state import TrainState, started_fields
 from dew.training.startup import refuse_other_computation
 
 if TYPE_CHECKING:
@@ -55,8 +56,8 @@ def array_read[L, E](trainer: Trainer[L, E], start: Start, abstract: TrainState,
     """Bind a restore to its admitted template. A fit has already read the position on the caller."""
     checkpoints, step = trainer.checkpoints, start.resume
     assert checkpoints is not None and step is not None
-    placed = trainer._configured(placed_shapes(abstract, start.shardings))
-    template = unknown_started(waiting_restored(placed))
+    template = replay_start(trainer, step, waiting_restored(trainer._configured(placed_shapes(abstract,
+                                                                                         start.shardings))))
     refuse_lost_reference(template, checkpoints, step)
     share = DataPartition.of(trainer.device_mesh) if positioned else None
     return functools.partial(trainer._staging.restore, checkpoints, template, step, share)
@@ -80,8 +81,9 @@ def resume_shape[L, E](trainer: Trainer[L, E], start: Start) -> None:
 
     checkpoints, step = trainer.checkpoints, start.resume
     assert checkpoints is not None and step is not None
-    # The checkpoint drops empty windows. A saved one already holds part of an update.
-    window = start.abstract.window is not None
+    # The checkpoint drops empty windows. A saved one already holds part of an update, as one holding its
+    # update's start does (`replay_start`), whose replay steps at its split.
+    window = start.abstract.window is not None or WINDOW_FROM in checkpoints.control(step)
     trainer._shape = resumed_stepping(
         trainer._stepping(), checkpoints.window_size(step), held=window, pools=window,
         replicas=start.abstract.inner is not None and step > 0).shape
@@ -99,24 +101,25 @@ def waiting_restored(template: TrainState) -> TrainState:
     return dataclasses.replace(template, variables={**template.variables, NVFP4_PENDING: nothing})
 
 
-def unknown_started(template: TrainState) -> TrainState:
-    """`template` with its window's start (`Accumulation.started`, `dew.state.unknown_start`), which no
-    checkpoint holds, made as an unknown one, placed: its step below 0, the rest zeros, which the restore
-    keeps (a leaf the template holds concretely where the checkpoint lacks it, `Checkpoints.restore`), so a
-    save inside the window writes it whole (`dew.training._written.window_started`)."""
-    window = template.window
-    if window is None or window.started is None:
+def replay_start[L, E](trainer: Trainer[L, E], step: int, template: TrainState) -> TrainState:
+    """`template` with the start of the update a save inside one holds (`TrainState.began`, its control's
+    `WINDOW_FROM`), laid out as `template`'s fields, its collections placed as the state's and the rest
+    replicated, which the resume rolls back to (`dew.state.rolled_back`); as it is for any other save."""
+    checkpoints = trainer.checkpoints
+    assert checkpoints is not None
+    if WINDOW_FROM not in checkpoints.control(step):
         return template
+    stored = checkpoints.stored(step).get("began") or {}
+    replicated = NamedSharding(trainer.state_mesh, PartitionSpec())
 
-    def made(leaf, fill):
-        if not isinstance(leaf, jax.ShapeDtypeStruct):
-            return leaf
-        return jax.device_put(np.full(leaf.shape, fill, leaf.dtype), leaf.sharding)
+    def placed(leaf, sharding=replicated):
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding)
 
-    started = window.started
-    unknown = jax.tree.map(lambda leaf: made(leaf, 0), dataclasses.replace(started, step=None))
-    unknown = dataclasses.replace(unknown, step=made(started.step, -1))
-    return template.with_window(dataclasses.replace(window, started=unknown))
+    began = started_fields(template, (stored.get("mutable") or {}).keys())
+    held = dataclasses.replace(jax.tree.map(placed, dataclasses.replace(began, mutable=None)),
+                               mutable=None if began.mutable is None else jax.tree.map(
+                                   lambda leaf: placed(leaf, leaf.sharding), began.mutable))
+    return dataclasses.replace(template, began=held)
 
 
 def refuse_lost_reference(template: TrainState, checkpoints: Checkpoints, step: int | str) -> None:

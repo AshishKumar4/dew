@@ -124,13 +124,15 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
 def window_started(run: FitRun, state: TrainState, position: _position.Place, interval: Interval
                    ) -> tuple[TrainState, _position.Place, dict[str, int]]:
     """`state`, its data `position` and the clocks a checkpoint keeps (`Interval.token_control`) as a save
-    inside an update writes them: as they stood where the update began (`Accumulation.started`, and the
-    place the run noted at that step, `FitRun.places`), with no window, whose steps its resume replays to
-    the step saved (`WINDOW_FROM`), and so no gradient sum, a trainable-size float32 tree, beside the state
-    (a lab's 175 GB step wrote 291 GB, its retention running its disk out). As they are where its window is
-    empty, or where the update's start is not known or not replayable: a window an earlier save wrote whole
-    (`WindowStart.step` below 0), DiLoCo's groups' windows, an optimizer holding updates back (its sum in its
-    own state), a stream that states no position or an update begun before the fit (no place noted)."""
+    inside an update writes them: the state as it stands, a reader of its model's reads it so, with no window
+    but the fields its microbatches advanced as its first found them (`TrainState.began`), and the data and
+    clocks as they stood where the update began (`FitRun.places`), from which its resume replays the update's
+    steps to the step saved (`WINDOW_FROM`, `dew.state.rolled_back`): no gradient sum, a trainable-size
+    float32 tree, beside the state (a lab's 175 GB step wrote 291 GB, its retention running its disk out).
+    As they are where its window is empty, or where the update's start is not known or not replayable: a
+    window an earlier save wrote whole (`WindowStart.step` below 0), DiLoCo's groups' windows, an optimizer
+    holding updates back (its sum in its own state), a stream that states no position or an update begun
+    before the fit (no place noted)."""
     window, clocks = state.window, interval.token_control
     if (window is None or window.started is None or state.inner is not None or holds_back(state.opt_state)
             or not occupied(window, phase="checkpoint window")):
@@ -141,12 +143,7 @@ def window_started(run: FitRun, state: TrainState, position: _position.Place, in
     if step < 0 or place is None or place[0] is None:
         return state, position, clocks
     at, consumed, microbatches = place
-    held = dataclasses.replace(
-        state, step=began.step, microstep=began.microstep, accumulation=None,
-        consumed=state.consumed if began.consumed is None else began.consumed,
-        scale=state.scale if began.scale is None else began.scale,
-        deferred=state.deferred if began.deferred is None else began.deferred,
-        variables={**state.variables, **(began.mutable or {})})
+    held = dataclasses.replace(state, accumulation=None, began=began)
     # The committed clocks a commit alone moves stand as they are; those each step moves, as they began.
     moved = {CONSUMED_EXAMPLES: consumed} if CONSUMED_EXAMPLES in clocks else {}
     if microbatches is not None:

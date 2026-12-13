@@ -101,7 +101,15 @@ from dew.optim_schedules import (
 )
 from dew.registry import Unrecordable
 from dew.scores import Summary
-from dew.state import MODEL_STATE, TrainState, apart, drawn_in, occupied, together, unknown_start
+from dew.state import (
+    MODEL_STATE,
+    TrainState,
+    apart,
+    drawn_in,
+    occupied,
+    rolled_back,
+    together,
+)
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
@@ -872,8 +880,8 @@ class Trainer(Generic[Loss, Effects]):
         # A fit has already chosen its step and admitted the cursor.
         step = known.step if known is not None else resumed_step(self, resume)
         if checkpoints is not None and step is not None:
-            held = unknown_start(checkpoints.accumulation_template(step), abstract)
-            abstract = self._staging.state(abstract.with_window(held), self._staging.staged_shapes)
+            abstract = self._staging.state(abstract.with_window(checkpoints.accumulation_template(step)),
+                                          self._staging.staged_shapes)
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
                      validation.device_bytes, kept=stated is not None)
@@ -1401,7 +1409,9 @@ class Trainer(Generic[Loss, Effects]):
         if run.replays_to is not None and run.restarted is not None:
             raise ValueError(f"the save of step {run.replays_to} holds the start of an update, whose steps "
                              "its resume replays over the batches the run read, and its data started again")
-        run.placed(interval, position, self.accumulation)
+        noted = (lambda: None) if self.checkpoints is None else (
+            lambda: run.placed(interval, position, self.accumulation))
+        noted()
         while not plan.ended(run.current, run.clock.read, interval.consumed):
             # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
             self._scheduled(plan, run)
@@ -1465,7 +1475,7 @@ class Trainer(Generic[Loss, Effects]):
                 self._display.step(run.current)
                 counted_step(interval, run, self.objective.row_tokens, batch, device, flops, loss,
                              finite, committed, aux)
-                run.placed(interval, position, self.accumulation)
+                noted()
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
@@ -1694,6 +1704,10 @@ class Trainer(Generic[Loss, Effects]):
         # Refused before the stream opens and the start's program begins to compile: what branches read is
         # the optimizer state's structure.
         check_branches(bool(plan.branches) or pending, plan.suites, settable=settable_rates(rated(abstract)))
+        if run.replays_to is not None and not pending and plan.ended(run.replays_to, interval.real_tokens,
+                                                                      interval.consumed):
+            # A run its save inside an update completes: its state stands as saved, nothing replayed.
+            current, run.replays_to = run.replays_to, None
         continuing = pending or not plan.ended(current, interval.real_tokens, interval.consumed)
         complete = (not continuing and checkpoints is not None
                     and self._continued(run, checkpoints) is not None)
@@ -1748,6 +1762,9 @@ class Trainer(Generic[Loss, Effects]):
                 self._shape = staged(self._shape, stages_of(opened))
         with run.startup.phase("place", "placing the state"):
             state, shardings = placed(begun)
+            # A save inside an update: the update's start where the run replays it, else the state as saved.
+            state = (rolled_back(state) if run.replays_to is not None
+                     else dataclasses.replace(state, began=None))
         if begun is not None:
             run.startup.overlapped = begun.taken.is_set()
         if int(state.step) != current:
@@ -1966,7 +1983,7 @@ class Trainer(Generic[Loss, Effects]):
         retimed(self, plan, run, position)
         record, aux = taken_record(aux)
         aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
-        if run.replaying(current, lambda: interval.take(current, loss, aux, accepted, copied(state), {}, {})):
+        if run.replaying(current, lambda: interval.replayed(current, loss, aux, accepted, copied(state))):
             return False, state, position
         if record is not None:
             self.records.append(record)

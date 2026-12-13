@@ -83,7 +83,7 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
     # Only statistics need a trace. All replay trees reserve one slot for each prior microbatch.
     stats_window = jax.eval_shape(statistics)
     # The state as the window's first microbatch finds it, which a save inside the window writes.
-    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype), started_fields(state))
+    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype), started_fields(state, aux.variables))
     pending = stats_window.replace(
         gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
         replayed_statistics=None if shared else buffer(stats_window.batch_statistics), started=started)

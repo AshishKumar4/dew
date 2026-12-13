@@ -576,7 +576,7 @@ class FitRun:
     """The last rung whose scoring programs were prepared."""
     validation_shapes: dict[str, list[Batch]] | None = None
 
-    def replaying(self, current: int, taken: Callable[[], object]) -> bool:
+    def replaying(self, current: int, taken: Callable[[], None]) -> bool:
         """Whether the run's step `current` is one a resume from a save inside an update replays
         (`replays_to`): what the run logged, recorded, scored and saved at it stands, so its loop does none of
         it again, the interval the replay ran taken unlogged (`taken`) where it reaches the step saved."""
@@ -591,8 +591,7 @@ class FitRun:
         """Note where the run's current step leaves its data and clocks (`places`), the latest `steps` kept:
         an update's, beside the one it began after."""
         self.places[self.current] = (position, interval.consumed, interval.microbatches)
-        for step in [step for step in self.places if step < self.current - steps]:
-            del self.places[step]
+        self.places.pop(self.current - steps - 1, None)
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
         warm = self.startup.warm

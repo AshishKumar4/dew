@@ -49,13 +49,6 @@ SEQUENCE = 32
 BATCH = 8
 
 
-def mid_accumulation(state) -> bool:
-    """Whether a restored state sits between the two micro-steps of an
-    update, holding the first one's gradient."""
-    return (int(state.microstep) % 2 == 1 and state.accumulation is not None
-            and state.accumulation.mass is not None and float(state.accumulation.mass) > 0)
-
-
 def write_reference(path: Path, source, variables, probe, step) -> None:
     """The fp32 loss of the probe batch and each source tensor's gradient,
     from the model at its reference attention, with fp32 matmuls on any
@@ -148,7 +141,10 @@ def run(directory: Path, mode: str) -> None:
         fit()
         raise AssertionError("the run ended before interruption")
     before, _, before_position = trainer.place()
-    assert mode != "resumed" or mid_accumulation(before), "the resume lost the accumulated gradient"
+    # A save inside an update holds the state, no window (no gradient sum), and the update's start beside it,
+    # from which its resume replays the update (`dew.training._written.window_started`).
+    assert mode != "resumed" or (before.window is None and before.began is not None), \
+        "the save inside the update held its window, or not its start"
     stream = data.train(DataPartition.of(trainer.device_mesh))
     assert isinstance(stream, GlobalStream), "the token loader has no global-position stream"
     try:
