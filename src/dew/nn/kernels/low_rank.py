@@ -26,10 +26,12 @@ LOW_RANK_ROW = 'ledger 1304'
 @dataclasses.dataclass(frozen=True)
 class LowRankCase:
     """An adapted projection as its selector reads it: whether the run's recipe takes it
-    (`projections.recipe_takes`), and its operands' dtype as the layer promotes them."""
+    (`projections.recipe_takes`), its operands' dtype as the layer promotes them, and whether every device
+    reads them whole (`launched_whole`)."""
 
     quantized: bool
     dtype: jnp.dtype
+    whole: bool = True
 
 
 LOW_RANK: selection.Op[LowRankCase] = selection.Op(generation.Choice.LOW_RANK, (
@@ -43,6 +45,11 @@ LOW_RANK: selection.Op[LowRankCase] = selection.Op(generation.Choice.LOW_RANK, (
             "an fp16 adapter's: the fused form rounds its scaled rank projection to fp16 before B, where a "
             "large x·A overflows and B's zeros make NaN; apart the update stays the adapter's", LOW_RANK_ROW,
             kind='measured'),
+        selection.Requirement(
+            'sharding', lambda case: case.whole,
+            "a mesh axis or its operands' placement splits them (an Explicit axis over a contracted depth): "
+            "the base product and the update apart partition them, which one joined product reads whole",
+            LOW_RANK_ROW),
         selection.Requirement(
             'recipe', lambda case: not case.quantized,
             "the run's low-precision recipe takes this projection: its base product is the recipe's, the "

@@ -94,6 +94,7 @@ from dew.nn.flops import (
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
+from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import accumulated, at_least_fp32, biased, exact_float32, float32_dot_general
 from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
 from dew.nn.protocols import (
@@ -990,8 +991,8 @@ class _Branch:
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
         # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
         dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
-        if selection.select(low_rank.LOW_RANK, low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype)
-                            ).kernel != "fused":
+        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, launched_whole(x, kernel, a, b, bias))
+        if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
             return None
         x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
         rows = x.reshape(-1, x.shape[-1])
