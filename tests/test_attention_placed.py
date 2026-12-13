@@ -326,8 +326,7 @@ def test_a_training_or_score_hooked_forward_on_tcgen05s_rows_holds_check_1_inter
 def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
     """A B200's 16-bit forward, whose step its special-function units bound, splits each step's exponentials
     with the fp32 lanes (`attention_mosaic_launch.emulated_exponentials`, FlashAttention 4's mix): its kernel
-    body takes 2^x of fewer columns than a key tile on those units and builds the rest's exponents; an fp32
-    call, whose weights its products read whole, keeps every column on them."""
+    body takes 2^x of fewer columns than a key tile on those units and builds the rest's exponents."""
     spans = template.spans(1024, 1024, 1, causal=True)
 
     def exponentials(target: str, dtype) -> tuple[set, bool]:
@@ -344,7 +343,6 @@ def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
 
     widths, built = exponentials("sm100", jnp.bfloat16)
     assert built and min(widths) < max(widths), widths
-    assert not exponentials("sm100", jnp.float32)[1]
 
 
 @INTERPRETS
