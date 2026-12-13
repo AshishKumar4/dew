@@ -34,15 +34,14 @@ from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import recurrence, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import (
     _CHUNK,
+    BLOCKED_CHUNK,
     ChunkSpan,
     Sequences,
     Span,
     Tiles,
-    _aligned,
     _chunk_of,
     _flat,
     _gates,
-    _headed,
     _Launch,
     _picks,
     _row,
@@ -182,26 +181,19 @@ class KktSolve(_Launch):
              chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int, sub: int, interpret: bool,
              config: Tiles,
              return_residuals: bool = False):
-        spans = Sequences(chunk_spans, sequence_spans)
-        bk = config.bk
-        batch, length, key_heads, width = k.shape
-        value_heads = beta.shape[2]
-        group = value_heads // key_heads
-        tokens = batch * length
-        aligned = _aligned(spans, batch, length, chunk)
-        gated = pl.BlockSpec((tokens, None), lambda i_t, h: (0, h))
+        geometry = laid(k, beta, chunk_spans, sequence_spans, chunk)
+        gated = geometry.gates()
         solved = triton_call(
             config, interpret,
-            functools.partial(_kkt_solve_kernel, chunk=chunk, aligned=aligned, sub=sub, bk=min(bk, width),
-                              exact=interpret),
-            grid=(spans.chunks.shape[0], value_heads),
-            in_specs=[_CHUNK, pl.BlockSpec((tokens, None, width), lambda i_t, h: (0, h // group, 0)), gated,
-                      gated, gated],
-            out_specs=pl.BlockSpec((tokens, None, chunk), lambda i_t, h: (0, h, 0)),
-            out_shape=jax.ShapeDtypeStruct((tokens, value_heads, chunk), k.dtype),
+            functools.partial(_kkt_solve_kernel, chunk=chunk, aligned=geometry.aligned, sub=sub,
+                              bk=min(config.bk, geometry.width), exact=interpret),
+            grid=(geometry.spans.chunks.shape[0], geometry.value_heads),
+            in_specs=[_CHUNK, geometry.keys(), gated, gated, gated],
+            out_specs=geometry.headed(chunk),
+            out_shape=jax.ShapeDtypeStruct((geometry.tokens, geometry.value_heads, chunk), k.dtype),
             name="fla_kkt_solve",
-        )(spans.chunks, *_flat(k, g, beta, g_lo))
-        return (solved.reshape(batch, length, value_heads, chunk)), None
+        )(geometry.spans.chunks, *_flat(k, g, beta, g_lo))
+        return solved.reshape(*k.shape[:2], geometry.value_heads, chunk), None
 
 
 _KKT_SOLVE = KktSolve()
@@ -255,19 +247,15 @@ class RecomputeWU(_Launch):
              g_lo: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
              interpret: bool, config: Tiles, return_residuals: bool = False):
         bk, bv = config.bk, config.bv
-        spans, batch, length, _, width, value_heads, columns, group, tokens, aligned = laid(
-            k, v, chunk_spans, sequence_spans, chunk)
-
-        headed = functools.partial(_headed, tokens)
-
-        gate = pl.BlockSpec((tokens, None), lambda i_t, h: (0, h))
+        geometry = laid(k, v, chunk_spans, sequence_spans, chunk)
+        spans, batch, length, _, width, value_heads, columns, _, tokens, aligned = geometry
+        headed, gate = geometry.headed, geometry.gates()
         w, u = triton_call(
             config, interpret,
             functools.partial(_w_u_kernel, chunk=chunk, aligned=aligned, bk=min(bk, width),
                               bv=min(bv, columns), exact=interpret),
             grid=(spans.chunks.shape[0], value_heads),
-            in_specs=[_CHUNK, pl.BlockSpec((tokens, None, width), lambda i_t, h: (0, h // group, 0)),
-                      headed(columns), gate, headed(chunk), gate, gate],
+            in_specs=[_CHUNK, geometry.keys(), headed(columns), gate, headed(chunk), gate, gate],
             out_specs=[headed(width), headed(columns)],
             out_shape=[jax.ShapeDtypeStruct((tokens, value_heads, width), k.dtype),
                        jax.ShapeDtypeStruct((tokens, value_heads, columns), v.dtype)],
@@ -611,18 +599,15 @@ class ChunkBwdDvLocal(_Launch):
              chunk_spans: jax.Array, sequence_spans: jax.Array, *, scale: float, chunk: int, interpret: bool,
              config: Tiles, return_residuals: bool = False):
         bk, bv = config.bk, config.bv
-        spans, _, _, _, width, value_heads, columns, group, tokens, aligned = laid(
-            q, do, chunk_spans, sequence_spans, chunk)
-        keys = pl.BlockSpec((tokens, None, width), lambda i_t, h: (0, h // group, 0))
-        values = pl.BlockSpec((tokens, None, columns), lambda i_t, h: (0, h, 0))
+        geometry = laid(q, do, chunk_spans, sequence_spans, chunk)
+        spans, _, _, _, width, value_heads, columns, _, tokens, aligned = geometry
+        keys, values, gate = geometry.keys(), geometry.headed(columns), geometry.gates()
         dv = triton_call(
             config, interpret,
             functools.partial(_dv_local_kernel, chunk=chunk, aligned=aligned, scale=scale, bk=min(bk, width),
-                              bv=min(bv, columns),
-                              exact=interpret),
+                              bv=min(bv, columns), exact=interpret),
             grid=(spans.chunks.shape[0], value_heads),
-            in_specs=[_CHUNK, keys, keys, pl.BlockSpec((tokens, None), lambda i_t, h: (0, h)), values,
-                      pl.BlockSpec((tokens, None), lambda i_t, h: (0, h))],
+            in_specs=[_CHUNK, keys, keys, gate, values, gate],
             out_specs=values,
             out_shape=jax.ShapeDtypeStruct((tokens, value_heads, columns), do.dtype),
             name="fla_chunk_bwd_dv_local",
@@ -932,13 +917,9 @@ class PrepareWyReprBwd(_Launch):
              after: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
              interpret: bool, config: Tiles, return_residuals: bool = False):
         bk, bv = config.bk, config.bv
-        spans, batch, length, key_heads, width, value_heads, columns, group, tokens, aligned = laid(
-            k, v, chunk_spans, sequence_spans, chunk)
-
-        headed = functools.partial(_headed, tokens)
-
-        gate = pl.BlockSpec((tokens, None), lambda i_t, h: (0, h))
-        keys = pl.BlockSpec((tokens, None, width), lambda i_t, h: (0, h // group, 0))
+        geometry = laid(k, v, chunk_spans, sequence_spans, chunk)
+        spans, batch, length, key_heads, width, value_heads, columns, group, tokens, aligned = geometry
+        headed, gate, keys = geometry.headed, geometry.gates(), geometry.keys()
         earlier = () if dk is None else (dk,)
         parts, dv, db, dg = triton_call(
             config, interpret,
@@ -1028,24 +1009,16 @@ class ChunkFwdO(_Launch):
     def _fwd(self, q: jax.Array, k: jax.Array, v: jax.Array, h: jax.Array, g: jax.Array,
              g_lo: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, scale: float,
              chunk: int, interpret: bool, config: Tiles, wide: bool = False, return_residuals: bool = False):
-        spans = Sequences(chunk_spans, sequence_spans)
         bk, bv = config.bk, config.bv
-        batch, length, key_heads, width = q.shape
-        value_heads, columns = v.shape[2], v.shape[3]
-        group = value_heads // key_heads
-        tokens = batch * length
-        aligned = _aligned(spans, batch, length, chunk)
-        keyed = pl.BlockSpec((tokens, None, width), lambda i_v, i_t, i_h: (0, i_h // group, 0))
-        valued = pl.BlockSpec((tokens, None, bv), lambda i_v, i_t, i_h: (0, i_h, i_v))
-        gated = pl.BlockSpec((tokens, None), lambda i_v, i_t, i_h: (0, i_h))
+        geometry = laid(q, v, chunk_spans, sequence_spans, chunk)
+        spans, _, _, _, width, value_heads, columns, _, tokens, aligned = geometry
+        keyed, valued, gated = geometry.keys(blocked=True), geometry.values(bv), geometry.gates(blocked=True)
         out = triton_call(
             config, interpret,
             functools.partial(_o_kernel, chunk=chunk, aligned=aligned, scale=scale, bk=min(bk, width),
                               exact=interpret),
             grid=(columns // bv, spans.chunks.shape[0], value_heads),
-            in_specs=[pl.BlockSpec((None, 4), lambda i_v, i_t, i_h: (i_t, 0)), keyed, keyed, valued,
-                      pl.BlockSpec((h.shape[0], None, width, bv), lambda i_v, i_t, i_h: (0, i_h, 0, i_v)),
-                      gated, gated],
+            in_specs=[BLOCKED_CHUNK, keyed, keyed, valued, geometry.memories(h.shape[0], bv), gated, gated],
             out_specs=valued,
             out_shape=jax.ShapeDtypeStruct((tokens, value_heads, columns), jnp.float32 if wide else v.dtype),
             name="fla_chunk_fwd_o",
