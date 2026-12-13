@@ -1,6 +1,7 @@
 """The grouped GEMM template's kernels: Pallas Mosaic GPU (`mosaic_gpu`, its kernel gradient's `mosaic_tgmm`)
 and TPU (`mosaic_tpu`), with the padding they lay their operands out in."""
 
+import functools
 import math
 from collections.abc import Sequence
 
@@ -68,12 +69,47 @@ def rows_permuted(x: jax.Array, permutation: jax.Array, axis: int = 0) -> jax.Ar
 
 
 def rows_gathered_wide(x: jax.Array, rows: jax.Array) -> jax.Array:
-    """`x`'s rows at `rows` (`x[rows]`), gathered through its wide form (exactly: at least fp32), so the
-    transpose sums the cotangents of every place a row is read at wide and rounds once: a token's routes
-    (`gemm`'s portable gather, the expert exchange's, row 12396)."""
+    """`x`'s rows at `rows` (`x[rows]`), whose transpose sums the cotangents of every place a row is read at
+    wide (at least fp32) and rounds once: a token's routes (`gemm`'s portable gather, the expert exchange's,
+    row 12396). Its value gathers the rows as they are, no wide copy of `x` made (`_wide_rows`); a wide `x`'s
+    gather is its own."""
     from dew.nn.precision import at_least_fp32
 
-    return x.astype(at_least_fp32(x.dtype))[rows].astype(x.dtype)
+    if jnp.dtype(at_least_fp32(x.dtype)) == jnp.dtype(x.dtype):
+        return x[rows]
+    return _wide_rows()(x, rows)
+
+
+@functools.cache
+def _wide_rows():
+    """`rows_gathered_wide`'s gather of narrow rows bound with its reverse (`bind`'s stated reverse): the
+    rows as they are, their meaning the gather of `x` widened (exact either way), and their cotangents
+    summed into each row in at least fp32 and rounded once, JAX's own transpose of that widened gather."""
+    from dew.nn.derivatives import Realization, Statement, bind
+    from dew.nn.precision import at_least_fp32
+
+    def meaning(x, rows):
+        return x.astype(at_least_fp32(x.dtype))[rows].astype(x.dtype)
+
+    def value(x, rows):
+        return x[rows]
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        x, rows = operands
+        wide = at_least_fp32(x.dtype)
+
+        def cotangent_of(index: int):
+            if index == 1:
+                return jax.custom_derivatives.zero_from_primal(rows)
+            held = jax.ShapeDtypeStruct.like(x).update(dtype=wide)
+            (summed,) = jax.linear_transpose(lambda wide_x: wide_x[rows], held)(cotangent.astype(wide))
+            return summed.astype(x.dtype)
+
+        return tuple(cotangent_of(index) for index in live)
+
+    return bind(Statement("test_rows_gathered_wide_holds_every_order", meaning=meaning),
+                Realization(value, pulled=pulled))
 
 
 def scattered(outs, scatter: jax.Array | None):
