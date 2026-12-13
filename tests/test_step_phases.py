@@ -236,47 +236,19 @@ def test_phases_that_read_a_corpus_alone_continue_it_across_their_boundary(read_
     assert first + second == KEPT[:len(first) + len(second)]
 
 
-def read_each_its_own(corpus, read_as: str = "streamed") -> None:
-    """Two phases on the step clock, the first two steps reading `corpus(1)` and the next two `corpus(2)`
-    (ids 1000 and 2000 on), read `read_as` (streamed, or in one global order: indexed, or held in memory,
-    whose staged phases read the rows the read made of each store): each phase its own records, the
-    second's from its own start, where one cursor or one tally for both continued past the records the
-    first phase read."""
-    loader = compile(phases(DataPhase(corpus(1), Steps(2)), DataPhase(corpus(2))), read=read_as,
-                     loading=READ)
-    batches, stream = read(loader, 4)
-    assert isinstance(stream, Closeable)
-    stream.close()
-    assert {id_ // 1000 for ids, phase in batches[:2] for id_ in ids} == {1}
-    assert {id_ // 1000 for ids, phase in batches[2:] for id_ in ids} == {2}
-    assert batches[2][0][0] == 2000
-
-
-def test_phases_reading_two_unnamed_grain_corpora_of_one_length_read_each_its_own():
-    """Two phases on the step clock each reading its own unnamed Grain corpus, of one length and alike in
-    every stated field, read streamed: each phase its own records, the two no shared corpus (row 14119:
-    keyed alike by their fingerprints, the second read as continuing the first and refused)."""
+def _unnamed_grain(tag: int):
     import grain.python as grain
 
     from dew.data import from_grain
 
-    def corpus(tag: int):
-        held = [{"id": np.int32(1000 * tag + index), "length": np.int32(4)} for index in range(48)]
-        return from_grain(grain.MapDataset.source(held)).map(Tokens()).repeat().batch(tokens=64)
-
-    read_each_its_own(corpus)
+    held = [{"id": np.int32(1000 * tag + index), "length": np.int32(4)} for index in range(48)]
+    return from_grain(grain.MapDataset.source(held)).map(Tokens()).repeat().batch(tokens=64)
 
 
-@pytest.mark.parametrize("read_as", ["streamed", "indexed", "memory"])
-def test_phases_reading_two_unnamed_torch_corpora_of_one_class_read_each_its_own(read_as):
-    """Two phases on the step clock each reading its own unnamed torch dataset, of one class and length and
-    alike in every stated field, their descriptions alike (an unnamed store's is its type's), read streamed
-    or in one global order, indexed or held in memory: each phase its own records, the two no shared corpus
-    (train 1490's P-F7: read as one corpus by their descriptions, the second phase continuing the first's;
-    train 1504's F5: the global order's tally by description)."""
+@functools.cache
+def _torch_rows() -> type:
+    """One torch dataset class, both phases' corpora its instances."""
     import torch
-
-    from dew.data import from_torch
 
     class Rows(torch.utils.data.Dataset):
         def __init__(self, first: int):
@@ -288,10 +260,34 @@ def test_phases_reading_two_unnamed_torch_corpora_of_one_class_read_each_its_own
         def __getitem__(self, index):
             return {"id": np.int32(self.first + index), "length": np.int32(4)}
 
-    def corpus(tag: int):
-        return from_torch(Rows(1000 * tag)).map(Tokens()).repeat().batch(tokens=64)
+    return Rows
 
-    read_each_its_own(corpus, read_as)
+
+def _unnamed_torch(tag: int):
+    from dew.data import from_torch
+
+    return from_torch(_torch_rows()(1000 * tag)).map(Tokens()).repeat().batch(tokens=64)
+
+
+@pytest.mark.parametrize(("corpus", "read_as"), [(_unnamed_grain, "streamed"), (_unnamed_torch, "streamed"),
+                                                 (_unnamed_torch, "indexed"), (_unnamed_torch, "memory")],
+                         ids=["grain", "torch-streamed", "torch-indexed", "torch-memory"])
+def test_phases_reading_two_unnamed_corpora_alike_in_every_stated_field_read_each_its_own(corpus, read_as):
+    """Two phases on the step clock, the first two steps reading one unnamed corpus and the next two another
+    (ids 1000 and 2000 on), alike in every stated field, a Grain one of one length or a torch dataset of one
+    class whose descriptions are alike (an unnamed store's is its type's), read streamed or in one global
+    order, indexed or held in memory: each phase its own records, the second's from its own start, where one
+    cursor or one tally for both continued past the first's (row 14119: keyed alike by their fingerprints;
+    train 1490's P-F7: read as one corpus by their descriptions; train 1504's F5: the global order's tally
+    by description)."""
+    loader = compile(phases(DataPhase(corpus(1), Steps(2)), DataPhase(corpus(2))), read=read_as,
+                     loading=READ)
+    batches, stream = read(loader, 4)
+    assert isinstance(stream, Closeable)
+    stream.close()
+    assert {id_ // 1000 for ids, phase in batches[:2] for id_ in ids} == {1}
+    assert {id_ // 1000 for ids, phase in batches[2:] for id_ in ids} == {2}
+    assert batches[2][0][0] == 2000
 
 
 @pytest.mark.parametrize(("before", "fingerprinted"), [(0, False), (1, False), (0, True)],
