@@ -1861,11 +1861,16 @@ def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
     from jax.extend import core as jcore
 
     got = jcore.jaxpr_as_fun(type(closed)(split, closed.consts))(tile, column)
-    wanted = tile
-    for _ in range(2):
-        wanted = exponentials.exp2_split(wanted - 1.0, emulated=32)
-    np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(wanted))
-    np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(jnp.exp2(jnp.exp2(column))))
+
+    def split_body(tile, column):
+        def step(_, carry):
+            tile, column = carry
+            return exponentials.exp2_split(tile - 1.0, emulated=32), jnp.exp2(column)
+        return jax.lax.fori_loop(0, 2, step, (tile, column))
+
+    # The loop compiles whole either way, so its arithmetic is the same instructions.
+    for each, wanted in zip(got, split_body(tile, column), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(wanted))
 
 
 def test_a_launchs_kernel_binds_its_body_with_its_tiles_exponentials_split():
@@ -1885,7 +1890,7 @@ def test_a_launchs_kernel_binds_its_body_with_its_tiles_exponentials_split():
     tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
     launch = exponentials.split_launch(plgpu.kernel(body, out_type=tile), 32)
     closed = jax.make_jaxpr(launch)(tile)
-    kernels = [eqn for eqn in closed.jaxpr.eqns if eqn.primitive in programs.NATIVE_KERNELS]
+    kernels = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
     bodies = [inner for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)]
     bound = [programs.shape_of(eqn.invars[0]) for inner in bodies for eqn in programs.equations(inner)
              if eqn.primitive is jax.lax.exp2_p]
@@ -1896,7 +1901,7 @@ def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
     """`across.summed_across_pair` lowers for a B200's CTA pair: the partner's fp32 part stored into the
     leader's shared memory through the cluster, the leader's barrier waited before it adds (row 16566: a
     2-CTA backward's partial sums reaching one global add)."""
-    shape = (128,)
+    shape = (64, 128)
 
     def body(out_gmem):
         def scoped(out_smem, **scratch):
@@ -1907,7 +1912,8 @@ def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
                 plgpu.wait_smem_to_gmem(0)
 
             rank = jax.lax.axis_index("cluster").astype(jnp.float32)
-            across.summed_across_pair(jnp.full(shape, 1.0, jnp.float32) * (rank + 1.0), scratch, store)
+            part = plgpu.layout_cast(jnp.full(shape, 1.0, jnp.float32), plgpu.Layout.WGMMA) * (rank + 1.0)
+            across.summed_across_pair(part, scratch, store)
 
         pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_summing(shape))
 
