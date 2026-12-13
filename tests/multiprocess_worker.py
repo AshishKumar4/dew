@@ -467,14 +467,16 @@ def mode_steps(args) -> dict:
     assert checkpoints is not None
     restored = checkpoints.latest
     state, _, _ = trainer.place()
-    rows = BATCH // args.processes
-    images = global_images()[args.process_id * rows:(args.process_id + 1) * rows]
-    batch = shard_batch(trainer.device_mesh, {"image": images})
-    compiled = trainer.compile(state, batch)
     losses = []
-    for _ in range(args.steps):
-        state, loss, _, _, _, _ = compiled(state, batch)
-        losses.append(float(as_numpy(loss)))
+    if args.steps:
+        # A restore alone (no steps) reads no batch and compiles no step.
+        rows = BATCH // args.processes
+        images = global_images()[args.process_id * rows:(args.process_id + 1) * rows]
+        batch = shard_batch(trainer.device_mesh, {"image": images})
+        compiled = trainer.compile(state, batch)
+        for _ in range(args.steps):
+            state, loss, _, _, _, _ = compiled(state, batch)
+            losses.append(float(as_numpy(loss)))
     if args.save and args.steps:
         checkpoints.save(int(as_numpy(state.step)), state, None)
         checkpoints.wait()
@@ -793,33 +795,59 @@ def mode_fp8_sites(args) -> dict:
     return {"unsupported": unsupported, "missing": missing, "after": after}
 
 
-def mode_profile_failure(args) -> dict:
-    """A scheduled profile window whose directory is a file, which rank 0 makes.
-
-    Rank 0 makes it a file before either starts, so no rank's capture
-    starts; every rank trains on with no window (a profile never ends a run)
-    and the pool reaches the next barrier."""
+def _profiled_fit(args, profile_dir: Path, phase: str, observe=None) -> dict:
+    """A run of `args.steps` steps under a profile window writing to `profile_dir`, observed by `observe`
+    where given, and the pool's barrier after it: its failure, the step it reached, this rank's capture
+    manifests and the ranks the barrier met."""
     from dew._coordination import agree_process_phase
     from dew.training import ProfileWindow
 
-    profile_dir = Path(args.profile_dir)
-    if args.process_id == 0:
-        profile_dir.parent.mkdir(parents=True, exist_ok=True)
-        profile_dir.write_text("occupied")  # a file where the capture must mkdir
     loader = indexed_loader(args.records, BATCH // args.processes)
     trainer = Trainer(make_objective(), optax.adam(1e-3), key=jax.random.key(0),
                       advanced=TrainerAdvanced(profile=ProfileWindow(str(profile_dir), steps=2, warmup=0)))
     error, step = None, None
     try:
         step = int(trainer.fit(Loader(lambda partition: iter(loader), None, batch=BATCH, records=None),
-                               steps=args.steps, log_every=1).step)
+                               steps=args.steps, log_every=1,
+                               **({} if observe is None else {"observe": observe})).step)
     except BaseException as failure:
         error = failure
     manifests = len(list((profile_dir / f"process-{args.process_id}").glob("capture-*/manifest.json")))
-    recovered = agree_process_phase(None, phase="after profiling failure")
+    recovered = agree_process_phase(None, phase=phase)
     return {"failed": None if error is None else
             f"{type(error).__name__}: {error} | {'; '.join(getattr(error, '__notes__', ()))}",
             "step": step, "manifests": manifests, "recovered": recovered}
+
+
+def mode_profile_failures(args) -> dict:
+    """A profile window failing on a rank, two ways, one fit after the other on one pool (a profile never ends
+    a run). `start`: its directory a file, which rank 0 makes before either starts, so no rank's capture
+    starts and every rank trains on with no window. `stop`: rank 0's capture directory replaced by a file
+    while the window traces (by an observer, which runs at each step on the loop), so its trace cannot be
+    written as the window stops, a directory under a file being one no user can make, root included, while
+    rank 1's stop starts its export; the run's cleanup waits for that export
+    (`dew.telemetry.profile.exported`), so its manifest is written as the fit returns."""
+    import shutil
+
+    from dew.training import Observe
+
+    start, stop = Path(args.profile_dir) / "start", Path(args.profile_dir) / "stop"
+    if args.process_id == 0:
+        start.parent.mkdir(parents=True, exist_ok=True)
+        start.write_text("occupied")  # a file where the capture must mkdir
+
+    def locked(state) -> int:
+        # On rank 0, the window's capture a file in its directory's place, at the window's first step,
+        # before it stops.
+        if jax.process_index() == 0:
+            for capture in (stop / "process-0").glob("capture-*"):
+                if capture.is_dir():
+                    shutil.rmtree(capture)
+                    capture.write_bytes(b"")
+        return 0
+
+    return {"start": _profiled_fit(args, start, "after profiling failure"),
+            "stop": _profiled_fit(args, stop, "after the profile stop failure", Observe(1, locked))}
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -2234,7 +2262,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "evaluation_replicas": mode_evaluation_replicas,
          "evaluation_kept": mode_evaluation_kept,
          "evaluation_clocks": mode_evaluation_clocks,
-         "profile_failure": mode_profile_failure, "pool_refusals": mode_pool_refusals,
+         "profile_failures": mode_profile_failures, "pool_refusals": mode_pool_refusals,
          "local_made": mode_local_made, "local_made_lost": functools.partial(mode_local_made, lost=True),
          "fp8_sites": mode_fp8_sites}
 

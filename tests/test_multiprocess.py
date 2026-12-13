@@ -62,7 +62,6 @@ BLOCK_AFTER = 5
 RECORDS = worker.BATCH * 16
 AVERAGING = Path(__file__).with_name("averaging_worker.py")
 """The worker of the pools that average runs."""
-PROFILE_STOP = Path(__file__).with_name("profile_stop_worker.py")
 """The worker of the pools whose profile window one rank cannot stop."""
 EXAMPLES_CLOCK = Path(__file__).with_name("examples_clock_worker.py")
 """The worker of the pools that run on the examples clock."""
@@ -224,26 +223,16 @@ def test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("deal", ["order", "shards"])
-def test_a_pool_bounded_in_examples_trains_its_bound_once_however_its_read_deals_it(tmp_path, deal):
-    """Two processes bounded to CLOCKED examples of ten records, read in one global order, or as physical
-    shards of 3, 3, 3 and 1 rows each share reads its own (records each share reads its own of, an
-    objective making one to three rows of each: the run that never paused of
+def test_a_pool_bounded_in_examples_trains_its_bound_once_however_its_read_deals_it(tmp_path):
+    """Two processes bounded to CLOCKED examples of ten records, read as physical shards of 3, 3, 3 and 1 rows
+    each share reads its own (records each share reads its own of, an objective making one to three rows of
+    each: the run that never paused of
     `test_a_pool_paused_inside_its_uneven_tail_resumes_to_the_run_that_never_paused`), where a pool once
-    refused a bound in examples (row 2538).
-    Dealt, the shares run out at steps apart, each reading on with a batch of the pool's emptied until
-    both have, on the examples clock; in one order, the pool plans its steps as one process of two devices
-    does and trains its batches, to its parameters. Either way it trains its bound once
-    (`assert_trained_once`)."""
-    # The pool and, read in one order, its one process of two devices side by side (`run_pools`).
-    alone = [clocked(tmp_path / "alone", 1, devices=2, deal=deal)] if deal == "order" else []
-    reports, *ran = run_pools(clocked(tmp_path / "pool", 2, deal=deal), *alone)
-    assert_trained_once(reports, clocked=deal != "order")
-    for one in ran:
-        assert reports[0]["counts"] == one[0]["counts"]
-        for index in range(2):
-            assert_same_parameters(dumped_params(tmp_path / "pool" / f"process{index}.json"),
-                                   dumped_params(tmp_path / "alone" / "process0.json"))
+    refused a bound in examples (row 2538): dealt, the shares run out at steps apart, each reading on with a
+    batch of the pool's emptied until both have, on the examples clock, and it trains its bound once
+    (`assert_trained_once`). Read in one global order, the pool plans its steps as one process of two
+    devices does (`test_a_pools_cooldown_across_its_uneven_tail_reads_its_shares_as_its_run_does`)."""
+    assert_trained_once(clocked_pool(tmp_path / "pool", 2, deal="shards"))
 
 
 @pytest.mark.distributed
@@ -278,7 +267,7 @@ def test_a_pools_cooldown_across_its_uneven_tail_reads_its_shares_as_its_run_doe
     ends to the step its last one's does, across the steps its shares end apart at: the branch's reads are
     the pool's (a share that ran out stepping emptied), so it runs to its end on every process and scores
     once, and the run reads on after it and trains its bound once (`assert_trained_once`). A pool planned
-    in one order cools as one process of two devices does, to the bit."""
+    in one order cools and trains as one process of two devices does, to the bit."""
     reports, planned, alone = run_pools(
         clocked(tmp_path / "pool", 2, deal="records", cooldown=True),
         clocked(tmp_path / "planned", 2, deal="order", cooldown=True),
@@ -287,8 +276,14 @@ def test_a_pools_cooldown_across_its_uneven_tail_reads_its_shares_as_its_run_doe
     assert_trained_once(reports)
     assert len(reports[0]["cooled"]) == 1 and np.isfinite(reports[0]["cooled"]).all()
     # The same programs over the same rows, a sum of two devices' parts in either order: one SPMD program
-    # over one two-device mesh, whichever processes hold its devices (row 3177).
+    # over one two-device mesh, whichever processes hold its devices (row 3177). Read in one global order,
+    # the pool trains its bound once with no clock, as its one process does, to its counts and parameters.
     assert len(planned[0]["cooled"]) == 1 and planned[0]["cooled"] == alone[0]["cooled"]
+    assert_trained_once(planned, clocked=False)
+    assert planned[0]["counts"] == alone[0]["counts"]
+    for index in range(2):
+        assert_same_parameters(dumped_params(tmp_path / "planned" / f"process{index}.json"),
+                               dumped_params(tmp_path / "alone" / "process0.json"))
 
 
 @pytest.mark.distributed
@@ -1851,23 +1846,23 @@ def test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests(tmp_pa
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize(("mode", "script", "manifests"), [
-    pytest.param("profile_failure", None, [0, 0], id="start"),
-    pytest.param("profile_stop_failure", PROFILE_STOP, [0, 1], id="stop")])
-def test_a_profile_window_that_fails_on_a_rank_ends_no_run_and_waits_for_its_peers_exports(
-        tmp_path, mode, script, manifests):
+def test_a_profile_window_that_fails_on_a_rank_ends_no_run_and_waits_for_its_peers_exports(tmp_path):
     """A profile never ends a run (a two-node run's capture refused by CUPTI ended it): a capture that cannot
     start, its directory a file, starts on no rank, leaving none open; one rank 0 cannot write as the window
     stops, while rank 1's stop starts its export, stops on every rank, each rank's cleanup waiting for the
     exports it started, so rank 1's manifest is written and none runs on as the fit returns (row 2767's
-    review). Both train every step and reach the barrier after, rather than hang in a collective. The
-    capture's export reads XProf, the optional profile extra, as installed."""
+    review). Both train every step and reach the barrier after, rather than hang in a collective, one fit
+    after the other on one pool (`mode_profile_failures`). The capture's export reads XProf, the optional
+    profile extra, as installed."""
     pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
-    reports = run_pool(mode, tmp_path / "pool", 2, **({"script": script} if script else {}), devices=2,
-                       timeout=300, steps=4, profile_dir=str(tmp_path / "pool" / "trace"))
-    assert [(report["failed"], report["step"]) for report in reports] == [(None, 4)] * 2, reports
-    assert [report["manifests"] for report in reports] == manifests
-    assert all(report["recovered"] == 2 for report in reports)
+    reports = run_pool("profile_failures", tmp_path / "pool", 2, devices=2, timeout=300, steps=4,
+                       profile_dir=str(tmp_path / "pool" / "trace"))
+    for window, manifests in (("start", [0, 0]), ("stop", [0, 1])):
+        ran = [report[window] for report in reports]
+        assert [(each["failed"], each["step"]) for each in ran] == [(None, 4)] * 2, (window, ran)
+        assert [each["manifests"] for each in ran] == manifests, window
+        assert all(each["recovered"] == 2 for each in ran), window
+
 
 @pytest.mark.distributed
 def test_a_pools_reads_after_its_first_agree_nothing_where_no_share_can_run_out_alone(tmp_path):

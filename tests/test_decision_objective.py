@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import optax
 import pytest
-from decision_support import decision_rows
+from decision_support import INTENT, TICKETS as EXAMPLES, decision_rows
 from model_support import attending
 
 from dew.checkpoints import Checkpoints
@@ -37,12 +37,6 @@ RULES = [LogLoss(), Brier(), Spherical(), RankedProbability()]
 TOKENIZER = ByteTokenizer()
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 LAYOUT = SegmentLayout.state_first_row(max_len=96, head_max_len=48, option_tokens=8)
-INTENT = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
-EXAMPLES = [Example(state, {"team": INTENT}, {"team": label})
-            for state, label in (("charged twice", "billing"), ("site is down", "technical"),
-                                 ("how much is pro", "sales"), ("refund please", "billing"),
-                                 ("error 500", "technical"), ("upgrade cost", "sales"),
-                                 ("double charge", "billing"), ("cannot log in", "technical"))]
 
 
 @attending("xla")
