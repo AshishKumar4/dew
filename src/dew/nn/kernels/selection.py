@@ -77,16 +77,20 @@ class Requirement[C]:
         return self.analysis(case) is None
 
     def check(self, case: C) -> Refusal | None:
-        """The refusal `case` gets, under the requirement's row and kind, or None when it holds."""
+        """The refusal `case` gets, under the requirement's kind and its row where the analysis's refusal
+        names none (one it forwards from another op's kernel names that kernel's), or None when it holds."""
         found = self.analysis(case)
-        return None if found is None else dataclasses.replace(found, row=self.row, kind=self.kind)
+        return None if found is None else dataclasses.replace(found, row=found.row or self.row,
+                                                              kind=self.kind)
 
 
 def analysed[C](code: str, analysis: Callable[[C], Refusal | None], row: str,
                 kind: str = 'capability') -> Requirement[C]:
     """The requirement an analysis decides: it reports the analysis's own refusal, its code and detail, under
-    its row and kind. A function, not a method of `Requirement`: its case in a return position would make the
-    requirement's case invariant, and a requirement of a protocol's case would no longer serve its ops'."""
+    its kind and its row where the analysis's refusal names none (one it forwards from another op's kernel
+    names that kernel's). A function, not a method of `Requirement`: its case in a return position would
+    make the requirement's case invariant, and a requirement of a protocol's case would no longer serve its
+    ops'."""
     return Requirement(code, row=row, kind=kind, analysis=analysis)
 
 
