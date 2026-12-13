@@ -200,6 +200,22 @@ def test_a_grouped_query_in_its_own_layout_reaches_the_template():
             assert route.kernel == "template", (gen, route)
 
 
+def test_a_decode_step_its_packed_walk_refuses_takes_the_regular_forwards_admission():
+    """A decode step whose packed walk's launch refuses its operands (keys and values of two dtypes, or fp32
+    parts an A100's copies load whole) lowers through the regular forward's admission, its plan none."""
+    from dew.nn.kernels.generation import assumed, gpu_mesh
+    from dew.nn.kernels.templates import attention as template, attention_route
+
+    spans = template.spans(1, 4096, 2)
+    mesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
+    for dtypes in ((jnp.bfloat16, jnp.bfloat16, jnp.float32), (jnp.float32,) * 3):
+        shapes = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in
+                  zip(((2, 1, 32, 64), (2, 4096, 8, 64), (2, 4096, 8, 64)), dtypes, strict=True)]
+        with assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
+            jax.jit(lambda q, k, v: attention_route.attend(q, k, v, spans, natural=False)).trace(
+                *shapes).lower(lowering_platforms=("cuda",))
+
+
 def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kernel_would_run():
     """Reference-only softmax/precision options fall back cleanly from decode kernel with key starts."""
     from dew.nn.kernels.generation import assumed

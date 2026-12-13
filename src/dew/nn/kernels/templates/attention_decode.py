@@ -142,6 +142,10 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         bind = functools.partial(_stream_op, query, key, value, scale=scale, table=table, sources=sources,
                                  scales=scales, chosen=WALKS[walk], in_key=in_key)
         op, ba = bind(spans, hooks, partial=defer_output)
+        # A walk its launch refuses (operands of mixed dtypes, a family loading no fp32 parts) plans nothing,
+        # its caller admitting the step another way (`attention_route._planned`, the paged selector).
+        if op._family(ba, target) is None:
+            return None
         # A config its caller chooses (a pin or opted-in tuning picks) is retiled, never priced over.
         chosen_by_caller = op.pinned(ba) is not None or tuning.reads_picks()
         # Certify the one-slice config only where the plan takes it (`single`), avoiding compiling an unused
