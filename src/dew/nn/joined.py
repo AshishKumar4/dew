@@ -206,12 +206,14 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *
 class JoinCase:
     """The projections of one input as the join's selector reads them (`joins`): their `Projections`,
     whether they agree in width, bias, dtype, precision, promotion and product (`uniform`: the join takes the
-    first's product for all), and whether their product is float32 or wider (`wide`, as the first's call
-    promotes its input and kernel, `dense._promoted`)."""
+    first's product for all), whether their product is float32 or wider (`wide`, as the first's call
+    promotes its input and kernel, `dense._promoted`), and whether their calls take the input as it is
+    (`kept`: no cast narrows it, `BesideCase.kept`'s rule)."""
 
     projections: Projections
     uniform: bool
     wide: bool = False
+    kept: bool = True
 
 
 JOIN_SUPPORTS: tuple[Requirement[JoinCase], ...] = (
@@ -224,6 +226,9 @@ JOIN_SUPPORTS: tuple[Requirement[JoinCase], ...] = (
                 "GEMM's width chooses: one GEMM of the joined widths sums each column otherwise than its "
                 "projection's own call, which a 16-bit product's rounding covers and a float32 one's error "
                 "shows (row 15868)", row=INHERENT, kind='handoff'),
+    Requirement('kept', lambda case: case.kept,
+                "the projections' calls cast their input, each one's cotangent widened back before they sum, "
+                "where one product's are summed in the cast's dtype", row=INHERENT, kind='handoff'),
 )
 """What one GEMM needs to stand in for the projections' own calls (`projection_requirements`), and their
 agreement in what one GEMM's columns share."""
@@ -232,7 +237,7 @@ agreement in what one GEMM's columns share."""
 def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStruct) -> JoinCase:
     """The `JoinCase` of `projections` over their input `x`."""
     found = projections_of(projections)
-    wide = False
+    wide, kept = False, True
     # Projections not all plain Denses no join takes (the `dense` requirement): their product's width is moot.
     if found.leaves is not None and plain_denses(projections):
         first = projections[0]
@@ -244,7 +249,10 @@ def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStr
 
         rows, promoted = jax.eval_shape(operands, x, found.leaves.kernels[0], found.leaves.stored[0])
         wide = jnp.result_type(rows.dtype, promoted.dtype).itemsize >= 4
-    return JoinCase(projections=found, uniform=_agree(projections, widths=True), wide=wide)
+        # A cast of the input (fp32 rows into fp16 projections) widens each call's input cotangent back
+        # before they sum, where one product sums them in fp16: two partials of 40,960 its infinity.
+        kept = rows.dtype == x.dtype
+    return JoinCase(projections=found, uniform=_agree(projections, widths=True), wide=wide, kept=kept)
 
 
 def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
