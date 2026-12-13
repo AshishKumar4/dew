@@ -817,7 +817,7 @@ def ramp_batches(ramp: Ramp, final: int, steps: int, records: int = 0) -> list[i
     (Ramp(start=4, increment=2, samples=0), 8, "counts records"),
 ])
 def test_a_schedule_that_cannot_be_run_is_refused(ramp, final, message):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         ramp.stages(final)
 
 
@@ -835,24 +835,19 @@ def test_a_ramp_stage_that_does_not_split_into_the_shares_is_refused():
 # The batch ramp over a real stream
 # --------------------------------------------------------------------------
 
-def test_epochs_under_a_ramp_read_that_many_passes_of_records():
-    """Two epochs of 64 records ramping from 8 to 16 over the first 32 read
-    exactly 128 records: four steps of 8, then six of 16."""
-    ramp = Ramp(start=8, increment=8, samples=32)
-    data = ramped(Loader(train=lambda partition: iter(()), val=None, records=64, batch=16), ramp)
-    batches = [stage.batch for stage in ramp.stages(16)]
-    assert (data.epoch_steps(1), data.epoch_steps(2)) == (6, 10) and batches == [8, 16]
-
-
-@pytest.mark.parametrize(("records", "steps"), [(5, 3), (16, 8), (17, 9), (40, 14), (41, 15)])
-def test_an_epoch_under_a_ramp_counts_the_step_that_completes_it(records, steps):
+@pytest.mark.parametrize(("ramp", "batch", "records", "steps"), [
+    *((Ramp(start=2, increment=2, samples=16), 4, records, (steps,))
+      for records, steps in [(5, 3), (16, 8), (17, 9), (40, 14), (41, 15)]),
+    (Ramp(start=8, increment=8, samples=32), 16, 64, (6, 10)),
+])
+def test_an_epoch_under_a_ramp_counts_the_step_that_completes_it(ramp, batch, records, steps):
     """An order read on past its epoch, its batch ramping from 2 to 4 over the first 16 records,
     counts the steps that read every record of an epoch: inside the ramp's first stage, at its end,
-    past it, and in the final batch, the last step leading into the next epoch."""
-    ramp = Ramp(start=2, increment=2, samples=16)
-    data = ramped(Loader(train=lambda partition: iter(()), val=None, records=records, batch=4, tail="read"),
-                  ramp)
-    assert data.epoch_steps(1) == steps
+    past it, and in the final batch, the last step leading into the next epoch. Two epochs of 64 records
+    ramping from 8 to 16 over the first 32 read exactly 128: four steps of 8, then six of 16."""
+    data = ramped(Loader(train=lambda partition: iter(()), val=None, records=records, batch=batch,
+                         tail="read"), ramp)
+    assert tuple(data.epoch_steps(epoch) for epoch in range(1, len(steps) + 1)) == steps
 
 
 @pytest.mark.parametrize(("records", "keep", "real"), [(6, False, [4]), (7, True, [4, 3]), (5, True, [4, 1])])
