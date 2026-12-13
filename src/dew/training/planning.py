@@ -770,11 +770,10 @@ class Planned:
 
         relowered = Relowered(relower)
         # Whole, never stopped at the limit the plan's compile read before its profile ran (`unlimited`): the
-        # fit check below judges it, its runnable binary alone handed on; each step a spill relowered but the
-        # last let go (`keeping_last`).
+        # fit check below judges it, its runnable binary alone handed on; each step a spill relowered let go,
+        # the plan holding its last to its admission (`keeping_last`).
         executable = keeping_last(lambda: guided_compile(self.candidate.lowered, unlimited(self.options),
-                                                         profile, relowered),
-                                  lambda _: relowered.candidate(self.candidate).program)
+                                                         profile, relowered), lambda _: None)
         candidate = relowered.candidate(self.candidate)
         room = dataclasses.replace(self, executable=executable).fits(mesh, candidate.held)
         if not room.fit:
@@ -1119,7 +1118,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         for key in self.holding - stepped:
             self.executables.pop(key, None)
         self.holding &= stepped
-        forget_unplanned([each.program for each in self.lowered.values() if each.program is not None], None)
+        forget_unplanned([each.program for each in self.lowered.values() if each.program is not None])
 
     def past_selective(self) -> bool:
         """Whether a "selective" run's climb has put a module at the top of its ladder (`remat_topped`), its
@@ -1319,7 +1318,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                                       lambda _: relower.candidate(first).program)
             relowered, candidate = relower, relower.candidate(first)
             if candidate is not first:  # Its first lowering let go too.
-                forget_unplanned([first.lowered], None)
+                forget_unplanned([first.lowered])
         fit, headroom, admitted = self.fitting(executable, candidate, options)
         judged = executable
         # Its lowering's own key, derived again only where a spill relowered it.
@@ -1358,7 +1357,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 # commit's alone (row 15740).
                 self.whole.add((split, self.rung()))
                 self.commit = None
-                forget_unplanned([candidate.lowered], None)  # Its step whole another program, this let go.
+                forget_unplanned([candidate.lowered])  # Its step whole another program, this let go.
                 retry = self.measured(split, self.lowering(split))
                 retried = dataclasses.replace(retry[3], compile_seconds=time.perf_counter() - began)
                 return *retry[:3], retried, retry[4]
@@ -1472,7 +1471,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return True
         from dew.training._candidates import forget_unplanned
 
-        forget_unplanned([candidate.lowered], None)  # A miss's MLIR holds each kernel's module: GBs.
+        forget_unplanned([candidate.lowered])  # A miss's MLIR holds each kernel's module: GBs.
         self.lowered[key] = candidate = dataclasses.replace(candidate, program=None, commit=None)
         self.held_alone(split, candidate)
         if self.resumed is not None:
