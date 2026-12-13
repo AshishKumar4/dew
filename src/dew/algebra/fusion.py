@@ -617,12 +617,11 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
     (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
     by a bfloat16 of 2^16 cast to float16 is infinite)."""
     primitive = equation.primitive
-    if primitive not in PRODUCTS:
+    if primitive not in PRODUCTS or not forms.of_arrays(equation):
         return None
-    dtypes = {var.aval.dtype for var in equation.invars[:2] if isinstance(var.aval, ShapedArray)}
+    dtypes = {forms.aval(var).dtype for var in equation.invars[:2]}
     if len(dtypes) != 1 or not all(jnp.issubdtype(dtype, jnp.inexact) for dtype in dtypes) or any(
-            isinstance(var.aval, ShapedArray) and not jnp.issubdtype(var.aval.dtype, jnp.inexact)
-            for var in equation.outvars):
+            not jnp.issubdtype(forms.aval(var).dtype, jnp.inexact) for var in equation.outvars):
         return None
     if primitive is jax.lax.dot_general_p:
         (left, right), batch = equation.params["dimension_numbers"]
@@ -724,9 +723,14 @@ def _placeable(aval: ShapedArray, rows: tuple[int, ...]) -> bool:
 
 
 def _lays(equation: jcore.JaxprEqn, rows: tuple[int, ...] | None) -> bool:
-    """Whether a region whose product holds its rows in the axes `rows` takes `equation` as a stage: always
-    for a matrix's rows (None); else where its replay over them flattened binds it (`_reads`) and every
-    value laid flat lies so as placed (`_placeable`), so a stage that does not stays outside."""
+    """Whether a region whose product holds its rows in the axes `rows` takes `equation` as a stage: never
+    one reading or making a value of no array type (`forms.of_arrays`: a ref's read or write, a token's),
+    which no launch replays; always another for a matrix's rows (None); else where its replay over them
+    flattened binds it (`_reads`) and every value laid flat lies so as placed (`_placeable`), so a stage
+    that does not stays outside. Every stage a region takes passes here (`_epilogued_region`'s, its
+    quantize's, `_quantizing`, `_prologue`'s, `_captured`'s)."""
+    if not forms.of_arrays(equation):
+        return False
     if rows is None:
         return True
     reads = _reads(equation, rows)
@@ -751,7 +755,7 @@ def _one_mesh(equation: jcore.JaxprEqn) -> bool:
     value typed on no mesh (an empty one, of no axes: a constant, a value made outside any mesh) binds under
     every mesh, so it splits no region."""
     arrays = [var for var in (*equation.invars, *equation.outvars)
-              if not isinstance(var, jcore.Literal) and isinstance(var.aval, ShapedArray)]
+              if not isinstance(var, jcore.Literal) and forms.is_array(var)]
     return len(forms.meshes_named(arrays)) <= 1
 
 
@@ -766,7 +770,7 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     if body is None or equation.effects or not _plain(equation) or not _one_mesh(equation):
         return False
     return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
-            and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
+            and all(map(forms.is_array, (*body.invars, *body.outvars)))
             and all(shape_of(var) == shape for var in equation.outvars)
             and all(_follows(shape_of(var), shape) for var in equation.invars))
 
@@ -1047,8 +1051,8 @@ def _bits(var: jcore.Var | jcore.Literal) -> bool:
     eight). A region's stage reading one from outside it, or making one read past it, is its boundary
     (`_epilogued_region`); a mask a stage makes of the product and reads within the region stays in its
     registers (`jnp.where(product > 0, ...)`'s)."""
-    return (isinstance(var, jcore.Var) and not isinstance(var, jcore.Literal)
-            and isinstance(var.aval, ShapedArray) and var.aval.dtype == jnp.bool_)
+    return (isinstance(var, jcore.Var) and not isinstance(var, jcore.Literal) and forms.is_array(var)
+            and forms.aval(var).dtype == jnp.bool_)
 
 
 def _epilogued_region(index: Index, start: int, form: Form, rows: tuple[int, ...] | None,
@@ -1110,8 +1114,9 @@ def _quantizing(equation: jcore.JaxprEqn, made: set[jcore.Var], shape: tuple[int
     outputs."""
     from dew.nn.kernels.templates.gemm.quantized import quantize_stage
 
-    return (rows is None and bool(equation.invars) and isinstance(source := equation.invars[0], jcore.Var)
-            and source in made and quantize_stage(equation, shape) is not None)
+    return (rows is None and _lays(equation, rows) and bool(equation.invars)
+            and isinstance(source := equation.invars[0], jcore.Var) and source in made
+            and quantize_stage(equation, shape) is not None)
 
 
 def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[int, ...]:
