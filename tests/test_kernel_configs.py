@@ -1167,7 +1167,7 @@ the tile each derives, the down projection's kernel gradient at the 1152 x 1280 
 v6e's scoped VMEM (row 14248), and the up projection's kernel gradient over four groups whose boundaries
 fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past
 its statement selected whole (row 14327); the up projection's kernel gradient on a v5e at 640 x 1024 x 1024,
-past XLA's default scoped VMEM (`targets.Architecture.kernel_vmem`); a 4096-wide square projection's forward
+past XLA's default scoped VMEM (`targets.GpuTarget.kernel_vmem`); a 4096-wide square projection's forward
 on a v5e, whose derived
 1024-deep tile held more than it stated, and its kernel gradient, whose left block the launch reads
 transposed (row 10152); a dense case's groups None."""
