@@ -30,15 +30,17 @@ SYRK_ROW = 'ledger 11941'
 
 @dataclasses.dataclass(eq=False)
 class SyrkCase:
-    """A symmetric Gram or polynomial product as `SYRK` reads it: operand/output dtypes, its launch's tile
-    (`plan`'s, `MosaicSyrk.eligible_tile`), derived once for its measured rule and its launch alike and only
-    once the requirements before them take the call, the measured rule (`admits`, given the tile's plan), and
+    """A symmetric Gram or polynomial product as `SYRK` reads it: operand/output dtypes, its launch's derived
+    tile (`plan`'s, `MosaicSyrk.derivable`), derived once for its measured rule and its launch alike and only
+    once the requirements before them take the call, the measured rule (`admits`, given the tile's plan), the
+    launch's hold of the tile (`hold`, `MosaicSyrk.holding`: certified only once the rule admits it), and
     trace flags (`no_x64`, `no_auto`, `precision_ok`)."""
 
     dtype: jnp.dtype
     out_dtype: jnp.dtype
     plan: Callable[[], Tiles | None]
     admits: Callable[[Callable[[], Tiles | None]], bool]
+    hold: Callable[[Tiles | None], Tiles | None]
     no_x64: bool = True
     no_auto: bool = True
     precision_ok: bool = True
@@ -73,7 +75,7 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
             "this product's generation, dtype and shape class (`syrk.measured`: whole-tile "
             "bf16 Grams and polynomials on sm80 and sm90)", SYRK_ROW, kind='measured'),
         selection.Requirement(
-            'launch', lambda case: case.tile is not None,
+            'launch', lambda case: case.hold(case.tile) is not None,
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
     selection.Kernel('xla', (), generic=True)))
 """Symmetric Gram/polynomial selector (`symmetric_gram`, `symmetric_polynomial`), its own choice (`syrk`, row
@@ -177,8 +179,9 @@ def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpo
                     and syrk_mod.measured(target, flat.shape, op_dtype, plan, transpose=transpose,
                                           out_dtype=out_dtype))
 
-        plan = functools.partial(syrk_mod.MOSAIC_SYRK.eligible_tile, bound, target)
-        case = SyrkCase(op_dtype, out_dtype, plan, admits, no_x64=not jax.config.jax_enable_x64,
+        plan = functools.partial(syrk_mod.MOSAIC_SYRK.derivable, bound, target)
+        hold = functools.partial(syrk_mod.MOSAIC_SYRK.holding, bound, target)
+        case = SyrkCase(op_dtype, out_dtype, plan, admits, hold, no_x64=not jax.config.jax_enable_x64,
                         no_auto=launched_whole(*launched), precision_ok=exact_products(precision, op_dtype))
         return selection.select(SYRK, case).kernel == 'mosaic'
 

@@ -660,7 +660,7 @@ rule (an A100's at 2560 x 9216, both orientations; a 1024 x 2560 Gram, short of 
 def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype,
              plan: Callable[[], Tiles | None], *, transpose: bool, out_dtype=None) -> bool:
     """Whether a symmetric product `(target, shape, transpose, dtype, out_dtype)`, a Gram or its polynomial,
-    at the tile its launch derives for it (`plan`'s, `MosaicSyrk.eligible_tile`, the one derivation its
+    at the tile its launch derives for it (`plan`'s, `MosaicSyrk.derivable`, the one derivation its
     selector and its launch read, asked only once the generation and dtypes qualify), is admitted by the
     derived whole-tile bf16 shape-class rule on measured generations (`MEASURED_GENERATIONS`, rows 11941,
     12163, 5972): whole square super-tile `m` and step `k`, filling at least one SM wave of upper-triangle

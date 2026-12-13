@@ -267,7 +267,16 @@ class TilesTemplate(base.Template[Tiles]):
         """The tile the launch takes the call at on `target` (`derived`), None where it takes none or the call
         is none it can run: what `eligible` asks, derived once for a caller that reads the tile too
         (`gemm._planned`)."""
+        return self.holding(ba, target, self.derivable(ba, target))
+
+    def derivable(self, ba, target) -> Tiles | None:
+        """The call's derived tile on `target` (`derived`) where the launch supports the call, None elsewhere:
+        nothing certified (`holding`)."""
         if not self._supports_ba(ba) or not self.tpu_budgeted(target):
             return None
-        tile = self.derived(ba, target)
+        return self.derived(ba, target)
+
+    def holding(self, ba, target, tile: Tiles | None) -> Tiles | None:
+        """`tile`, the call's derivation (`derivable`), where the launch runs it: on the launching device,
+        once the call certifies there (`holds`)."""
         return tile if tile is not None and (target != self.launch_target() or self.holds(ba)) else None
