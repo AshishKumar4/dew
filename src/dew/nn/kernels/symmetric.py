@@ -20,7 +20,6 @@ from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import at_least_fp32, exact_products
 from dew.nn.sharding import explicit_spec
 
-
 SYRK_ROW = 'ledger 11941'
 
 
