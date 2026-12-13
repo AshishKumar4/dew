@@ -1168,7 +1168,7 @@ def _shape_of(tile: _Tile, parts: Hashable) -> _Shape | None:
     summed = _summed(region)
     outside = [(each.equation.primitive.name, each.equation.params) for each in region.opaque]
     stated = terms.plain_key((
-        table, outputs, opaque, outside, shaped, params, coarse,
+        stored.written_digest(table, outputs, opaque), outside, shaped, params, coarse,
         [max(size - 1, 0).bit_length() if size in summed else None for size in held],
         sorted(range(len(held)), key=held.__getitem__), region.leaves, region.depth, region.equations,
         [stored.encoded_value(np.asarray(value)) for value in region.literals],
