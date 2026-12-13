@@ -16,7 +16,7 @@ from flax import linen as nn
 from dew import _cache
 from dew.mesh import LayoutRefused
 
-from ..attention_residuals import ReadBank
+from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
 from ..host_memory import on_host
 from ..hyper_connections import Carried
@@ -87,9 +87,12 @@ def _packed_rows(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]
 
 def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tuple[str, ...], first: int,
                end: int, span: tuple[int, int] | None, decode: bool, *,
-               reading: bool = False) -> tuple[StackView, StageSplit] | None:
-    """Select a resident, banked or periodic run, or leave the span unrolled."""
+               reading: bool = False, period: int | None = None) -> tuple[StackView, StageSplit] | None:
+    """Select a resident, banked or periodic run, or leave the span unrolled. A residual-read pass's span of
+    alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration."""
     whole = StageSplit(0, decoder.num_layers, 0)
+    if period is not None:
+        return StackView(((first, end - first),), periods=(period,)), whole
     if reading:
         view = StackView.planned(decoder.scan_keys, ((first, end),), periodic=True)
         return (view, whole) if view.repeats else None
@@ -213,7 +216,7 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                 return _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata,
                                prior_bank, store, initialize=True)
         return unrolled(x, first, end)
-    reading = isinstance(prior_bank, ReadBank) or spanned
+    reading = isinstance(prior_bank, ReadBank | SpanReads) or spanned
     if stages == 1 and not reading and not scanned():
         return unrolled(x, first, end)
     staged = stored_by_stage(decoder.variables)
@@ -227,7 +230,9 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
         # Allocate the cache as the store holds its banks. Existing per-layer entries stay separate.
         banked = (*banked, 'cache')
     if stages == 1:
-        if (chosen := _one_stage(decoder, staged, banked, first, end, span, decode, reading=reading)) is None:
+        period = prior_bank.period if isinstance(prior_bank, SpanReads) else None
+        if (chosen := _one_stage(decoder, staged, banked, first, end, span, decode, reading=reading,
+                                 period=period)) is None:
             return unrolled(x, first, end)
         view, split = chosen
     else:
@@ -237,11 +242,16 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
         view, split = pipelined(decoder, x, stages, decode=decode, banked=banked, span=span)
     # A read bank's carry left its span's first layer already (`looping._evaluated`); a scanned span's
     # enters as its caller hands it, promoted as its first layer promotes it.
-    dtype = (x.dtype if isinstance(prior_bank, ReadBank) and not isinstance(x, Carried)
+    reads = isinstance(prior_bank, ReadBank) or (isinstance(prior_bank, SpanReads)
+                                                  and prior_bank.parameters is not None)
+    dtype = (x.dtype if reads and not isinstance(x, Carried)
              else decoder.residual_dtype(x, train=train, decode=decode, per_layer_input=per_layer_input,
                                          attention_metadata=attention_metadata, first=first, kv_store=store))
     # A carried collapse stays fp32, as the reference keeps it.
     x = x._replace(streams=x.streams.astype(dtype)) if isinstance(x, Carried) else x.astype(dtype)
+    if isinstance(prior_bank, SpanReads):
+        # Its first sub-block opens at the stream its layers read, which the scan carries alike.
+        prior_bank = dataclasses.replace(prior_bank, state=dataclasses.replace(prior_bank.state, opened=x))
     x = unrolled(x, 0, split.prefix)
     x = _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata, prior_bank, store)
     return unrolled(x, decoder.num_layers - split.suffix, decoder.num_layers)

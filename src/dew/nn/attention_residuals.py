@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -351,6 +352,11 @@ def _bound_read(attended, operands):
                 Realization(attended, launch=True))(*operands)
 
 
+def _layer_rows(parameters, start: int, count: int):
+    """`count` layers' rows of stacked `parameters`, from their layer `start` (a bank's or a sub-block's)."""
+    return jax.tree.map(lambda table: table[start:start + count], parameters)
+
+
 @struct.dataclass
 class ReadBank:
     """A run of layers reading the same completed offsets and their own partial offset. The
@@ -372,12 +378,105 @@ class ReadBank:
                    sites[0].anchored, sites[0].norm_eps)
 
     def rows(self, first: int, count: int):
-        start = first - self.first
-        return jax.tree.map(lambda table: table[start:start + count], self.parameters)
+        return _layer_rows(self.parameters, first - self.first, count)
 
     def departure(self, state, parameters):
         read = functools.partial(_anchored, starts=self.starts, eps=self.eps)
         return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters))
+
+
+@struct.dataclass
+class SpanState:
+    """A scan over a residual-read pass's sub-blocks carries this beside the stream (`SpanReads`): the stream
+    its current sub-block opened at, each finished sub-block's offset as the stream holds it (`finished`
+    `[blocks, ...]`, a later evaluation's sources; None in a first pass, which reads none), each one's offset
+    in at least float32 (`written`, the pass's point), and the current sub-block's place."""
+
+    opened: jax.Array
+    finished: jax.Array | None
+    written: jax.Array
+    index: jax.Array
+
+    def closed(self, out: jax.Array) -> SpanState:
+        """The state past the sub-block that ends at `out`."""
+        index = self.index
+        written = jax.lax.dynamic_update_index_in_dim(
+            self.written, out.astype(self.written.dtype) - self.opened.astype(self.written.dtype), index, 0)
+        finished = None if self.finished is None else jax.lax.dynamic_update_index_in_dim(
+            self.finished, (out - self.opened).astype(self.finished.dtype), index, 0)
+        return SpanState(out, finished, written, index + 1)
+
+
+class SpanCarry(NamedTuple):
+    """The stream and its `SpanState`, what a scan over a residual-read pass's sub-blocks carries and returns
+    (`SpanReads`)."""
+
+    stream: jax.Array
+    state: SpanState
+
+
+@struct.dataclass
+class SpanReads:
+    """A residual-read pass whose sub-blocks repeat one period of layers, run as one scan of that period (the
+    stack's periodic run, `decoder_stack._scanned_runs`), each iteration a sub-block and its carry the stream
+    and its `SpanState`, so a pass traces one sub-block whatever its count. A first pass's records each
+    sub-block's offset and reads nothing (`parameters` None). A later evaluation's layers each read the
+    stream's `fixed` sources (the block's input, the last estimate's offsets, the memory's read), the pass's
+    finished sub-blocks and their own sub-block's partial offset, every site's sources padded to the last
+    sub-block's count and the ones it does not read masked (`PeriodReads`): `parameters` each layer's
+    query, bias padded to those slots, adapters, weights `ω` padded alike, and whether it reads a partial
+    offset (none at a sub-block's first layer), one row a layer from the span's `first`."""
+
+    fixed: tuple[jax.Array, ...]
+    weights: jax.Array | None
+    parameters: tuple[jax.Array, ...] | None
+    state: SpanState
+    first: int = struct.field(pytree_node=False)
+    period: int = struct.field(pytree_node=False)
+    eps: float = struct.field(pytree_node=False, default=0.0)
+
+    def rows(self, first: int, count: int):
+        assert self.parameters is not None, "a first pass's sub-blocks read nothing"
+        start = first - self.first
+        return jax.tree.map(lambda table: table[start:start + count], self.parameters)
+
+    def at(self, state: SpanState, parameters) -> PeriodReads | None:
+        """The reads of the sub-block `state` opens, its layers' rows `parameters`; None in a first pass."""
+        if self.parameters is None:
+            return None
+        assert state.finished is not None
+        slots = state.finished.shape[0] - 1
+        sources = (*self.fixed, *(state.finished[slot] for slot in range(slots)))
+        valid = jnp.concatenate([jnp.ones((len(self.fixed),), jnp.float32),
+                                 (jnp.arange(slots) < state.index).astype(jnp.float32)])
+        return PeriodReads(sources, state.opened, jnp.asarray(self.weights, jnp.float32), valid, parameters,
+                           0, self.eps)
+
+
+@struct.dataclass
+class PeriodReads:
+    """One sub-block's reads inside a scan over a pass's sub-blocks (`SpanReads.at`): its sources, the stream
+    it opened at, the reads' row weights, which sources but its partial offset it reads (`valid`, one where
+    it does, zero where not), and its
+    layers' rows (`SpanReads.parameters`' layout), one a layer from `first`."""
+
+    sources: tuple[jax.Array, ...]
+    opened: jax.Array
+    weights: jax.Array
+    valid: jax.Array
+    parameters: tuple[jax.Array, ...]
+    first: int = struct.field(pytree_node=False)
+    eps: float = struct.field(pytree_node=False)
+
+    def rows(self, first: int, count: int):
+        return _layer_rows(self.parameters, first - self.first, count)
+
+    def departure(self, state, parameters):
+        *tables, starts, partial = parameters
+        valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
+        read = functools.partial(_masked, eps=self.eps)
+        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, tuple(tables), starts,
+                                  valid))
 
 
 def shifted_input(state, departure):
@@ -451,13 +550,18 @@ def _anchored(values, at, parameters, *, starts, eps):
     return anchored_departure(values, starts, at, *parameters, norm_eps=eps)
 
 
+def _masked(values, at, parameters, starts, valid, *, eps):
+    """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
+    return anchored_departure(values, starts, at, *parameters, norm_eps=eps, valid=valid)
+
+
 def _read(read, values, parameters, **options):
     """A mixing site's read (`depth_attended`, `depth_rectified`) of its operands."""
     return read(values, *parameters, **options)
 
 
 def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapter_b=None, *,
-                       norm_eps: float) -> jax.Array:
+                       norm_eps: float, valid: jax.Array | None = None) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
     `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
     alike over its streams) the weight `starts` (`ω`), in at least float32:
@@ -467,7 +571,10 @@ def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapte
     `q` and `β` its `queries` `[rows, D]` and `bias` `[rows, n, D]` weighed by `at` `[..., rows]`. The softmax
     is taken over exactly its `n` sources, as each one's exponent over their mean (one at equal scores,
     exactly, where `n` times a softmax would round), less their stopped maximum. At a zero query and bias
-    every share is one and the departure exactly zero."""
+    every share is one and the departure exactly zero. `valid` `[n]`, where given, one at each source it reads
+    among `values` (a sub-block's read in a scan over its pass's sub-blocks, `PeriodReads`, its sources
+    padded to the last sub-block's count, each one it does not read zero and weighed zero): one it does not
+    read takes no share and is no term of the softmax, its mean over the ones it reads."""
     from .pass_rules import over_streams
 
     wide = at_least_fp32(values[0].dtype)
@@ -476,8 +583,14 @@ def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapte
     keys = [unweighted_rmsnorm(value, norm_eps, implementation='xla').astype(wide) for value in values]
     scale = jnp.asarray(queries.shape[-1] ** -0.5, wide)
     scores = jnp.stack([jnp.sum(key * query, axis=-1) for key in keys], axis=-1) * scale
+    if valid is not None:
+        scores = jnp.where(valid > 0, scores, -jnp.inf)
     shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
-    shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
+    if valid is None:
+        shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
+    else:
+        read = jnp.sum(valid.astype(wide))
+        shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
     departed = jnp.zeros(values[0].shape, wide)
     for index, (value, start) in enumerate(zip(values, starts, strict=True)):
         weight = jnp.asarray(start, wide) + jnp.einsum('...r,rd->...d', at, bias[:, index].astype(wide))

@@ -1117,6 +1117,56 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exi
     assert size(4, "plain") - size(3, "plain") > three / 4, three
 
 
+@attending("reference")
+def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_compute_them_apart():
+    """A training step of a loop whose passes read their residuals a sub-block at a time (`ResidualReads`
+    of four layers, adapted reads by time that shift the anchor, the last estimate weighed in), its block a
+    3:1 hybrid's period repeated, the run naming no layer scan: each pass runs its sub-blocks as one scan of
+    the period (`looping._spans`), its reads' sources padded and masked, so two more sub-blocks grow its
+    program by a tenth of what they grow it traced apart (`layer_scan='plain'`), its reads' added sources
+    alone (row 16551: a 40-layer hybrid's looped core traced every sub-block of every pass), and its logits
+    and gradients are what its passes compute with every sub-block traced apart (an inference pass's) as
+    close as float64 reads them."""
+    from test_residual_reads import moved_reads
+
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+
+    reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
+                          adapter_rank=2)
+
+    def model(blocks: int, dtype="float32"):
+        layers = 4 * (blocks + 1)
+        return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS,
+                    layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
+                    loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
+
+    def size(blocks: int, scan: str | None = None) -> int:
+        decoder = model(blocks)
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(decoder.init, jax.random.key(0), ids)
+
+        def loss(params):
+            return jnp.sum(decoder.apply({**tree, "params": params}, ids, train=True))
+
+        with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
+            return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr))
+
+    two, four = size(2), size(4)
+    apart = size(4, "plain") - size(2, "plain")
+    assert four - two < apart / 10, (two, four, apart)
+    looped = model(3)
+    given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
+
+    def draw(seed):
+        variables, ids, cotangent = given(seed)
+        return moved_reads(variables, seed), ids, cotangent
+
+    assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
+                    "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
+                    truth_fn=_logits_and_gradients(model(3, jnp.float64)))
+
+
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
 def test_a_training_step_traces_its_later_passes_once(form):
     """Inspect the same trace that counts the initial and repeated calls."""
@@ -1403,6 +1453,43 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
     layout = (tuple(axes.items()), devices)
     layouts_agree(run, lambda seed: (np.int32(seed),), label, layout, ((), 1))
     return trainer(*layout, wide=False)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
+    """A gathered loop's region whose caller hands it a copy of every matrix its passes sum (`GATHERED_COPY`,
+    as an accumulating split step's window does) reads each as handed and holds no reading of a pass traced
+    to learn how its passes compute them (`looping.read_dtypes`, its readings `looping._READS`, row 16599);
+    handed none, it holds the one reading of its pass. Rows of four, which no other step here reads, so no
+    reading held before stands in for this one's, split over the two devices."""
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones import looping
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.nn.sharding import placing
+    from dew.training import MeshSpec
+
+    model = tiny(loop=Loop(2, layers=(0, 2), gathered=True))
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
+    ids = tokens(jax.random.key(0), rows=4)
+    variables = unboxed(model.init(jax.random.key(1), ids))
+
+    def read(handed: bool) -> int:
+        def loss(params, other):
+            if handed:
+                other = {**other, GATHERED_COPY: looping.handed_copies(params, ("fsdp",), mesh,
+                                                                       model.summed_reads)}
+            return jnp.mean(model.apply({**other, "params": params}, ids, train=True))
+
+        held = set(looping._READS)
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            tree = jax.device_put(variables, layout.shardings(mesh, variables))
+            jax.jit(jax.grad(loss)).trace(tree.pop("params"), tree)
+        return len(set(looping._READS) - held)
+
+    assert read(handed=True) == 0
+    assert read(handed=False) == 1
 
 
 def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:

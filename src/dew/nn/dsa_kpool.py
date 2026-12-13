@@ -47,7 +47,7 @@ from .mla import INDEXER, IndexerFront, MultiHeadLatentAttention, latent_refusal
 from .norms import LayerNorm
 from .precision import at_least_fp32, float32_einsum
 from .residuals import ATTENTION_CONTEXT_RESIDUALS
-from .sharding import declared
+from .sharding import concatenated, declared, rows_read
 from .sparse_selection import top_k_selection
 
 
@@ -124,9 +124,8 @@ class KPoolIndexer(IndexerFront, nn.Module):
         keys = self.k_norm(self.wk(x))
         x, gate = promote_dtype(x, self.index_kpool_compress_gate, dtype=self.dtype)
         gate_scores = float32_einsum('bsh,dh->bsd', x, gate, precision=self.precision)
-        return jnp.concatenate(
-            [keys, gate_scores.astype(keys.dtype), valid.astype(keys.dtype)[..., None]], axis=-1
-        )
+        return concatenated([keys, gate_scores.astype(keys.dtype), valid.astype(keys.dtype)[..., None]],
+                            axis=-1)
 
     def _pools(self, packed, segments=None):
         """The pools of a packed state, `[B, P]` of them: their keys
@@ -211,10 +210,10 @@ class KPoolIndexer(IndexerFront, nn.Module):
         # ranking; a dropped pool is never a candidate, and a selected
         # non-candidate contributes no indices, so the selection is the same.
         chosen = top_k_selection(scores, candidates, self.top_k // self.kpool)
-        chosen_indices = pool_indices[jnp.arange(batch)[:, None, None], jnp.maximum(chosen, 0)]
+        chosen_indices = rows_read(pool_indices, (jnp.arange(batch)[:, None, None], jnp.maximum(chosen, 0)))
         tokens = jnp.where(chosen[..., None] >= 0, chosen_indices, -1).reshape(batch, length, -1)
         if self.always_select_tail and self.kpool > 1:
-            tokens = jnp.concatenate([tokens, self._tail(visible)], axis=-1)
+            tokens = concatenated([tokens, self._tail(visible)], axis=-1)
         # Token indices are int32, as the cache keeps a draft's selection (`selection_indices`), x64 or not.
         return tokens.astype(jnp.int32)
 

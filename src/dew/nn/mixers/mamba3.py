@@ -52,6 +52,7 @@ from dew.nn.norms import RMSNorm
 from dew.nn.precision import at_least_fp32, biased, float32_dot_general, softplus
 from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.scatter import gather_positions
+from dew.nn.sharding import rows_like
 
 CHUNK_SIZE = 64
 """mamba_ssm's Mamba-3 `chunk_size` for a single input and output."""
@@ -199,10 +200,15 @@ def _turned_chunk(x, dt, A, B, C, lam, turn, unturned, following, state, starts,
     # The op turns its state each token (`Hooks.turns`), a token's turn on its first rank's.
     hooks = dataclasses.replace(MAMBA3, ranks=rank, turns=turn.shape[-1])
     keys, queries = (_per_head(jnp.asarray(t, work), heads).astype(operand) for t in (B, C))
-    turns = _ranked(jnp.zeros((batch, length, rank, *turn.shape[2:]), work).at[:, :, 0].set(turn))
-    decay = jnp.zeros((batch, length, rank, heads), work).at[:, :, 0].set(unturned * jnp.asarray(A, work))
+    # The first rank's turns, decays and starts written into ranks the tokens' rows place as theirs are
+    # (`rows_like`): a whole buffer beside rows an Explicit axis splits is no place JAX writes them into.
+    ranked = rows_like(jnp.zeros((batch, length, rank, *turn.shape[2:]), work), turn)
+    turns = _ranked(ranked.at[:, :, 0].set(turn))
+    decay = rows_like(jnp.zeros((batch, length, rank, heads), work), dt).at[:, :, 0].set(
+        unturned * jnp.asarray(A, work))
     gate = jnp.broadcast_to((lam * dt + following)[:, :, None], decay.shape)
-    begins = None if starts is None else jnp.zeros((batch, length, rank), bool).at[:, :, 0].set(starts)
+    begins = None if starts is None else rows_like(jnp.zeros((batch, length, rank), bool), starts).at[
+        :, :, 0].set(starts)
     table = {}
     if forked is not None:
         loads, stores, held, entries = forked

@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from dew.batch import document_firsts
 
 from .scatter import gather_positions
+from .sharding import rows_put
 from .visibility import visible
 
 
@@ -254,7 +255,7 @@ def document_windows(segments, valid, rate: int) -> DocumentWindows:
     sources = jnp.take_along_axis(order, spans.reshape(batch, -1), axis=1).reshape(spans.shape)
     opened = jnp.take_along_axis(rank, picked, axis=1)
     # Each token's rank back at its place in the row.
-    ranks = jnp.zeros_like(rank).at[jnp.arange(batch)[:, None], order].set(rank)
+    ranks = rows_put(jnp.zeros_like(rank), (jnp.arange(batch)[:, None], order), rank)
     return DocumentWindows(sources, opened == 0, jnp.take_along_axis(opens, picked, axis=1),
                            jnp.take_along_axis(held, picked, axis=1), opened // rate, segments, ranks)
 
@@ -281,4 +282,4 @@ def document_means(values: jax.Array, segment_ids, valid) -> jax.Array:
     whole = jnp.take_along_axis(sums, last.reshape(batch, length, *(1,) * (values.ndim - 2)), axis=1)
     count = jnp.take_along_axis(counts, last, axis=1).reshape(weight.shape)
     means = whole / jnp.maximum(count, 1)
-    return jnp.zeros_like(means).at[jnp.arange(batch)[:, None], order].set(means)
+    return rows_put(jnp.zeros_like(means), (jnp.arange(batch)[:, None], order), means)

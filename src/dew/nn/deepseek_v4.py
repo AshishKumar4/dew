@@ -934,7 +934,10 @@ class DeepseekV4Attention(FakeQuantizing):
         """The heads' context `[B, S, H, head_dim]` through the grouped output projection: each head
         group's own `o_a_proj` block, then `o_b_proj` over them all."""
         batch, length = context.shape[:2]
-        grouped = jnp.moveaxis(context.reshape(batch, length, self.o_groups, -1), 2, 0)
+        # The heads joined before they are cut into groups: a reshape of the heads' axes straight into the
+        # groups' is no merge or split of whole axes, which JAX places where an Explicit axis splits the rows.
+        joined = context.reshape(batch, length, -1)
+        grouped = jnp.moveaxis(joined.reshape(batch, length, self.o_groups, -1), 2, 0)
         mixed = jnp.moveaxis(self.o_a_proj(grouped), 0, 2)
         return checkpoint_name(self.o_b_proj(mixed.reshape(batch, length, -1)), Residual.O_PROJ)
 

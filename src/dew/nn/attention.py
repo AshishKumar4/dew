@@ -98,7 +98,7 @@ from .precision import (
     sums_in_float64,
 )
 from .precision_values import asks_default_precision
-from .sharding import SCORES, sequence_shards, varying_like
+from .sharding import SCORES, concatenated, sequence_shards, varying_like
 from .visibility import window_sides
 
 if TYPE_CHECKING:
@@ -954,7 +954,7 @@ def sink_softmax(logits: jax.Array, sinks: jax.Array, dtype: DTypeLike | None = 
     (`sink_column`), evaluated at `dtype` when given. Reverse mode recomputes weights and forces the sink
     gradient before returning the logit cotangent so per-layer softmax weights do not stay live."""
     def portable(logits, sinks):
-        combined = jnp.concatenate((logits, sink_column(sinks, logits.shape)), axis=-1)
+        combined = concatenated((logits, sink_column(sinks, logits.shape)), axis=-1)
         if dtype is not None:
             combined = combined.astype(dtype)
         return jax.nn.softmax(combined, axis=-1)[..., :-1]
