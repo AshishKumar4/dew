@@ -150,8 +150,9 @@ def _pinned(cell: dict):
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.templates.gemm import tiling
 
+    block_m, block_n, block_k = cell["tile"]
     launch = grouped_matmul.MosaicTgmm if cell["product"] == "kernel_gradient" else grouped_matmul.MosaicGmm
-    return tuning.pinned({launch: tiling.Tiles(*cell["tile"], 2, 1, family="mxu")})
+    return tuning.pinned({launch: tiling.Tiles(block_m, block_n, block_k, 2, 1, family="mxu")})
 
 
 def fused(cell: dict, implementation: str) -> tuple:
