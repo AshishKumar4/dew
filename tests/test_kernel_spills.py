@@ -171,6 +171,7 @@ def recurrent_ahead(kind: str) -> dict:
     import hashlib
 
     from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
+    from test_certified_capture import lowering_events
     from token_support import token_rows
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -179,22 +180,7 @@ def recurrent_ahead(kind: str) -> dict:
     from dew.training import MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
-    events, modules, reused = [], [], []
-    lowering = threading.local()
-
-    def seen(event, *args, fun_name=None, **kwargs):
-        if event == "/dew/mosaic_gpu/lowerings/hit":
-            lowering.hit = True
-        elif event == "/jax/core/compile/jaxpr_to_mlir_module_duration":
-            # The worker's own later rungs can also reuse a lowering. Attribute each hit to
-            # the program whose module conversion just finished on this thread.
-            events.append(fun_name)
-            if getattr(lowering, "hit", False):
-                reused.append(fun_name)
-                lowering.hit = False
-
-    jax.monitoring.register_event_listener(seen)
-    jax.monitoring.register_event_duration_secs_listener(seen)
+    modules = []
     # The unpipelined entry recurses to install the provider's lowering inputs.
     # Count the actual module builder once per execution, including repeated builds of the same body.
     afresh = pallas_lowering.lower_jaxpr_to_module
@@ -214,7 +200,8 @@ def recurrent_ahead(kind: str) -> dict:
     trainer = Trainer(LMObjective(model, 4096), optax.adam(1e-3), key=jax.random.key(0),
                       mesh=MeshSpec().build(devices))
     # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's.
-    with chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"):
+    with (chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"),
+          lowering_events() as (events, reused, _)):
         compile_ahead(trainer, token_rows(64, 1, 4097))
     return {"events": events, "modules": modules, "reused": reused, "kind": devices[0].device_kind,
             "stored": [certification.stored for certification in report.certifications()]}
@@ -335,19 +322,18 @@ def test_a_program_runs_the_executable_its_calls_kernel_choice_traces():
     def attend(query):
         return scaled_dot_product_attention(query, query, query, causal=True)
 
-    run = program(attend)
-    ran: dict[str, list[jax.Array]] = {"fast": [], "accurate": []}
-    compiled: dict[str, list[int]] = {"fast": [], "accurate": []}
+    run, reference = program(attend), jax.jit(attend)
+    outputs = {}
     for form in ("fast", "accurate", "fast", "accurate"):
-        with generation.run_precision(Numerics(forms=form)), Compiles("attend") as compiles:
-            ran[form].append(run(query))
-        compiled[form].append(sum(found.kind == "compiled" for found in compiles.programs))
-    assert all(first >= 1 and again == 0 for first, again in compiled.values()), compiled
-    for form, outputs in ran.items():
         with generation.run_precision(Numerics(forms=form)):
-            expected = jax.jit(attend)(query)
-        for output in outputs:
-            np.testing.assert_array_equal(output, expected)
+            with Compiles("attend") as compiles:
+                actual = run(query)
+            if form not in outputs:
+                assert compiles.count
+                outputs[form] = reference(query)
+            else:
+                assert not compiles.count
+            np.testing.assert_array_equal(actual, outputs[form])
 
 
 @ALIKE_ON_EVERY_BACKEND
@@ -806,22 +792,21 @@ def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
 
 
 def _paired(launch):
-    """Give each relowering a fresh jit so that JAX sees the current refusal snapshot."""
     devices = _device("sm90")
-
-    def made():
-        def stepped(x, gate, up):
-            return paired_projection(launch, x, gate, up)
-        return stepped
-
-    return devices, made, paired_inputs(devices, ROWS, FEATURES, WIDTH, EXPERTS)
+    return (devices, functools.partial(paired_projection, launch),
+            paired_inputs(devices, ROWS, FEATURES, WIDTH, EXPERTS))
 
 
 def _paired_step(launch):
-    """A compile-only H100's mesh, and a lowering of one paired SwiGLU step through `launch` over it, traced
-    afresh at each call (a compile's `relower`)."""
-    devices, made, operands = _paired(launch)
-    return devices, lambda: jax.jit(made()).trace(*operands).lower()
+    """A fresh jit for each relowering so JAX sees the current refusal snapshot."""
+    devices, step, operands = _paired(launch)
+
+    def lower():
+        def stepped(x, gate, up):
+            return step(x, gate, up)
+        return jax.jit(stepped).lower(*operands)
+
+    return devices, lower
 
 
 @contextlib.contextmanager
@@ -982,8 +967,8 @@ def test_a_launch_whose_derivation_offers_its_refused_tile_again_traces_its_prog
     and its function traced once, its spill the program's one miss (row 5556); where it steps past it
     (`Uncounted`), its fresh trace takes the next tile; where it reads its refusal not (`Unread`), the
     refusal is kept and named once, a second program launching it traced once (row 16057)."""
-    devices, made, operands = _paired(launch)
-    stepped, traced = made(), []
+    devices, stepped, operands = _paired(launch)
+    traced = []
 
     def counted(x, gate, up):
         traced.append(1)
@@ -1026,24 +1011,24 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
         o_ref[...] = x_ref[...] + 1.0
 
     op = UncountedStepped()
-    devices, made, operands = _paired(op)
+    devices, step, operands = _paired(op)
     traced = []
 
     with tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store):
         with _on_an_h100(devices):
-            owned_program(made()).compiled(*operands)
+            owned_program(step).compiled(*operands)
             [(_, tile, _)] = report.refusal_snapshot()
-        _, pinned, _ = _paired(op.replace(config=tile))
+        pinned = functools.partial(paired_projection, op.replace(config=tile))
 
         def counted(x, gate, up):
             traced.append(1)
             # Given the tile first, its call launching it before the derived call reads its verdict; beside
             # them a Pallas call of no launch, which names none.
-            launched = pinned()(x, gate, up) if given else 0
+            launched = pinned(x, gate, up) if given else 0
             unlaunched = pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
                                         compiler_params=pltriton.CompilerParams(num_warps=1, num_stages=1))(
                 jnp.zeros((16, 128), jnp.float32))
-            return launched + made()(x, gate, up), unlaunched
+            return launched + step(x, gate, up), unlaunched
 
         with _on_an_h100(devices):
             if given:
