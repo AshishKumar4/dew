@@ -194,9 +194,9 @@ def test_a_lookup_reads_a_split_packed_banks_fields_by_the_bank_they_pack():
     from dew.nn.kernels.formats import NvFp4
     from dew.nn.sharding import boxed, boxed_axes, looked_up
 
-    declared_tree = {"params": {"experts": {"w": nn.Partitioned(jnp.zeros((4, 64, 32)),
+    declared_tree = {"params": {"experts": {"w": nn.Partitioned(jnp.zeros((2, 256, 64)),
                                                                 names=("exp", "embed", "mlp"))}}}
-    packed = {"params": {"experts": {"w": NvFp4.quantized(jnp.ones((4, 64, 32)))}}}
+    packed = {"params": {"experts": {"w": NvFp4.quantized(jnp.ones((2, 256, 64)))}}}
     fields = jax.tree_util.tree_leaves_with_path(packed)
     assert any(isinstance(path[-1], jax.tree_util.GetAttrKey) for path, _ in fields)
     with boxed(boxed_axes(declared_tree)):
