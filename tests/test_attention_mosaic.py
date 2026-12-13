@@ -492,6 +492,15 @@ def test_a_tpu_cores_forward_and_backward_are_on_par_under_a_score_hooks_paramet
 
 
 @INTERPRETS
+def test_a_tpu_cores_segmented_dq_walk_is_on_par_over_padded_full_tiles_interpreted():
+    """A v5e's dQ walk of a full call segments its steps (`reach(segments=True)`): two whole 128-key tiles,
+    then the padded third masked, and the padded last query block's all masked."""
+    tiles = attention_mosaic.BackwardTiles(128, 128, 2, 1, family="mxu", columns=1)
+    _check_spans("full", template.spans(320, 320, 1), (1, 320, 2, 1), interpret=True, backward=True,
+                 pins=(None, tiles), target=generation.gpu_target("v5e"), routed=False, seeds=16)
+
+
+@INTERPRETS
 @pytest.mark.parametrize("widths", [((64, 128), (32, 32)), ((80, 48), (192, 160))], ids=["pow2", "padded"])
 def test_the_backward_is_on_par_at_head_widths_interpreted(widths):
     """Derived backward across asymmetric, minimum, and padded non-power-of-two head widths on sm90+sm80."""

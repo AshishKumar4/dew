@@ -2,6 +2,7 @@
 walked over the key tiles it reads, its dQ, and the row sums `dq_finish` refines between the two launches."""
 
 import functools
+import operator
 
 import jax
 import jax.numpy as jnp
@@ -132,9 +133,11 @@ def _dq_step(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_o
                   else coords_of(k_first, read=walk.places_read(masked=masked_step)))
         exponentials, _, cotangents, slopes, seen = _scores(
             walk, coords, params, s, dp, peak, prior, anchor, delta, chosen, masked=masked_step)
-        terms, parts, keyed = gradient.dq_issued(sums, exponentials, cotangents, slopes, seen, k_slot.dtype,
-                                                prior, scale=walk.grad_scale, kinds=walk.kinds,
-                                                summed=walk.summed, accurate=walk.accurate, rows=True)
+        lanes = lane_partials(family)
+        terms, parts, keyed = gradient.dq_issued(
+            sums, exponentials, cotangents, slopes, seen, k_slot.dtype, prior, scale=walk.grad_scale,
+            kinds=walk.kinds, summed=walk.summed, accurate=walk.accurate, rows=True,
+            row_sum=gradient.row_summed if lanes is None else functools.partial(lanes_summed, lanes=lanes))
         row_sums = (terms.residual, terms.mass, terms.grads, terms.weighed, terms.keyed_mass,
                     terms.keyed_shift)
         return row_sums, parts, keyed
@@ -166,6 +169,24 @@ def _dq_step(walk: _Backward, operands: tuple, stats: tuple, coords_of, params_o
         keyed_acc = family.rescaled_products(keyed_accs[0], functools.partial(algebra.rescale, alpha=factor),
                                              keyed_parts, k_columns, walk.interpret)
     return rows, (dq_acc, keyed_acc)
+
+
+def lane_partials(family: mosaic.Family) -> int | None:
+    """The lanes a dQ walk's row sums (`gradient.DqSums.residual`, `mass`) stay apart over across its steps:
+    a TPU core's (a family budgeting no registers), its tile's blocks of whole lanes added on its vector
+    units each step (`lanes_summed`), their lanes summed once past the walk, where a sum across a tile's
+    lanes each step held its walk on its cross-lane unit; None elsewhere, each step's row summed whole."""
+    return None if family.budgets_registers else family.column_unit(jnp.float32)
+
+
+def lanes_summed(values: jax.Array, *, lanes: int) -> jax.Array:
+    """`values`' sums along their keys in `lanes` partials (`lane_partials`): their blocks of `lanes` keys
+    added in order."""
+    keys = values.shape[-1]
+    if keys % lanes:
+        raise ValueError(f"a tile of {keys} keys sums in no whole blocks of {lanes} lanes")
+    return functools.reduce(operator.add, (values[..., at:at + lanes] for at in range(0, keys, lanes)))
+
 
 QUERIES_FIRST = (mosaic.Product("keys", placed.SCORES, "queries", transposed=True, ahead=True),
                  mosaic.Product("values", placed.COTANGENTS, "douts", transposed=True, ahead=True),
@@ -247,7 +268,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                                first, index)
             stats = tuple(_rows(family, ref, row, head, first, block_q)
                           for ref in (peak_ref, prior_ref, anchor_ref, delta_ref, index_ref))
-            lo, hi, whole, run, tile = program.reach(first, spans_of, row)
+            lo, hi, whole, run, tile = program.reach(first, spans_of, row,
+                                                     segments=not family.budgets_registers)
             nothing = family.zeros((block_q,))
             operands = family.held(q_smem.at[index]), family.held(do_smem.at[index])
             base_coords = functools.partial(
@@ -263,7 +285,10 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                         _dq_step, relayed, operands, stats,
                         functools.partial(base_coords, shape=(block_q, block_k)),
                         params_of, whole, share, tile))
-            start = (nothing, nothing, (nothing,) * len(kinds), (nothing,) * len(kinds), nothing,
+            # The row sums its walk carries, a TPU core's in lane partials (`lane_partials`).
+            lanes = lane_partials(family)
+            summing = nothing if lanes is None else family.zeros((block_q, lanes))
+            start = (summing, summing, (nothing,) * len(kinds), (nothing,) * len(kinds), nothing,
                      nothing + gradient.NO_SHIFT)
             if family.budgets_registers:
                 run = None
@@ -274,6 +299,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                     ((block_q, share[1]),) * (2 if walk.accurate else 1),
                     walk.interpret, first=counted))
             dq, *keyed = accumulated
+            if lanes is not None:
+                residual, mass = residual.sum(axis=-1), mass.sum(axis=-1)
             rows = head_slice(family, row, head, pl.ds(first, block_q), dq_ref.dtype, width=dq.shape[1])
             written = [(dq, dq_ref.at[rows]),
                        *([] if keyed_ref is None else [(keyed[0], keyed_ref.at[rows])])]

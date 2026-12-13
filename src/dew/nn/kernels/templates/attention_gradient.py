@@ -316,9 +316,15 @@ def exponent_product(mantissa: jax.Array, exponent: jax.Array) -> jax.Array:
     return jnp.where(mantissa == 0, 0.0, power2(mantissa, exponent))
 
 
+def row_summed(values: jax.Array) -> jax.Array:
+    """A tile's sum along its keys (`dq_rows`' `row_sum`'s default): a row's."""
+    return values.sum(axis=-1)
+
+
 def dq_rows(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, seen: jax.Array | None, *,
-            kinds: tuple, summed: tuple) -> DqSums:
-    """Accumulate row sums of cotangents, weights, and HEAD/QUERY hook pullbacks into `sums`."""
+            kinds: tuple, summed: tuple, row_sum: Callable[[jax.Array], jax.Array] = row_summed) -> DqSums:
+    """Accumulate row sums of cotangents, weights, and HEAD/QUERY hook pullbacks into `sums`: the cotangents'
+    and the weights' by `row_sum` (a walk's own partial sums, `row_summed` a row's)."""
     def summed_rows(values: jax.Array, totals: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
         if slopes is None or not any(summed):
             return totals
@@ -328,7 +334,7 @@ def dq_rows(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, see
 
     grads = summed_rows(cotangents, sums.grads)
     weighed = summed_rows(weights, sums.weighed)
-    residual, mass = sums.residual + cotangents.sum(axis=-1), sums.mass + weights.sum(axis=-1)
+    residual, mass = sums.residual + row_sum(cotangents), sums.mass + row_sum(weights)
     return sums._replace(residual=residual, mass=mass, grads=grads, weighed=weighed)
 
 
@@ -343,9 +349,11 @@ def keyed_terms(sums: DqSums, weights: jax.Array, prior: jax.Array, *, scale: fl
 
 def dq_issued(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, seen: jax.Array | None, dtype,
               prior: jax.Array, *, scale: float, kinds: tuple, summed: tuple, accurate: bool,
-              rows: bool = False) -> tuple[DqSums, jax.Array, tuple[jax.Array | None, Parts] | None]:
-    """Update `DqSums` row fields and return scaled cotangents plus optional `(factor, keyed_parts)`."""
-    terms = dq_rows(sums, weights, cotangents, slopes, seen, kinds=kinds, summed=summed)
+              rows: bool = False, row_sum: Callable[[jax.Array], jax.Array] = row_summed
+              ) -> tuple[DqSums, jax.Array, tuple[jax.Array | None, Parts] | None]:
+    """Update `DqSums` row fields (`dq_rows`, by `row_sum`) and return scaled cotangents plus optional
+    `(factor, keyed_parts)`."""
+    terms = dq_rows(sums, weights, cotangents, slopes, seen, kinds=kinds, summed=summed, row_sum=row_sum)
     parts = (cotangents if slopes is None else where_seen(seen, cotangents * slopes[0], 0.0)) * scale
     if not accurate:
         return terms, parts, None

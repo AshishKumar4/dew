@@ -737,6 +737,16 @@ def _bits_seen(coords: Coords, bits: KeyBits, like: jax.Array) -> jax.Array:
     return (jnp.right_shift(word, offset & 31) & 1) != 0
 
 
+def at_key(coords: Coords, chosen: jax.Array) -> jax.Array:
+    """Whether each place's key is its query's `chosen` key: against the tile's key offsets past a start
+    every place shares (`Coords.key_start`, a scalar: a TPU core's tile), one subtraction a row; else
+    against its places."""
+    start, offsets = coords.key_start, coords.key_offsets
+    if start is not None and offsets is not None and jnp.ndim(start) == 0:
+        return offsets == coords.queries(chosen - start, offsets)
+    return coords.k_pos == coords.queries(chosen, coords.k_pos)
+
+
 def _keys_before(coords: Coords, bound) -> jax.Array:
     """Whether each key's place lies before `bound`: against its offsets past the row's start where the
     coordinates split its places (`Coords.key_start`), one subtraction a row."""
