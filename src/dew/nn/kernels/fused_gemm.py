@@ -1,14 +1,14 @@
 """The grouped GEMM template under `jax.experimental.pallas.fuser`: a call site's consumers of the
 product become the template's epilogue, and its left operand's producer the template's prologue.
 
-Inside a function `fuser.fuse` transforms, `fusible_gemm(lhs, rhs, group_sizes)` is `gemm.gemm`'s
-fp32 product, and whatever the function computes from it elementwise or by broadcasting (a bias, a scale,
-a residual, an activation, the final cast) runs in the kernel's epilogue on each accumulator tile, the
-arrays it reads loaded beside the tile:
+Inside a function `fuser.fuse` transforms, `product(lhs, rhs, group_sizes, out_dtype=jnp.float32)` is
+`gemm.gemm`'s fp32 product, and whatever the function computes from it elementwise or by broadcasting (a
+bias, a scale, a residual, an activation, the final cast) runs in the kernel's epilogue on each
+accumulator tile, the arrays it reads loaded beside the tile:
 
     @fuser.fuse
     def layer(x, w, group_sizes, bias):
-        return (fused.fusible_gemm(x, w, group_sizes) + bias).astype(jnp.bfloat16)
+        return (fused_gemm.product(x, w, group_sizes, out_dtype=jnp.float32) + bias).astype(jnp.bfloat16)
 
 The fuser hands the consumer over as one function of the product and the arrays it captured
 (`fuser.get_fusion_values`); `pull_block_spec` names the launch axes each captured array follows and
@@ -85,14 +85,6 @@ _MANUAL_CASTS = frozenset({pvary_p, reduced_vary_cast_p})
 
 AXES = ('rows', 'columns')
 """The epilogue's launch axes, in a tile's order."""
-
-
-def fusible_gemm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None, *,
-                 transpose_rhs: bool = False, interpret_on_cpu: bool = False) -> jax.Array:
-    """`gemm.gemm`'s fp32 product of each group's rows of `lhs` and its matrix of `rhs`, its consumers
-    fused into the epilogue under `fuser.fuse` (the module's docstring): `product` declared fp32."""
-    return product(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=jnp.float32,
-                   interpret_on_cpu=interpret_on_cpu)
 
 
 def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None, *,

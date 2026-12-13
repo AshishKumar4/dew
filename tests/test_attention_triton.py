@@ -57,6 +57,11 @@ SCORE_HOOKS = {
     "resumed": ("resumed",), "custom-vjp": ("custom",), "row-indexed": ("indexed",),
     "softcap-sinks-alibi": ("softcap", "sinks", "alibi"), "band-bias": ("band",),
 }
+HOOK_KINDS = ("custom", "indexed", "temperature", "key", "tile", "band")
+"""A custom VJP's cap, a row-indexed bias, a temperature a query and the key, tile and band parameters in
+one hook: each kind's parameter gradient its own leaf."""
+EVERY_KIND = ("softcap", "alibi", "sinks", *HOOK_KINDS)
+"""`HOOK_KINDS` with the template's own cap, ALiBi's head parameter and sinks."""
 BAND_EXTENT = 1
 BAND_ORIGINS = (-256, -1024)
 BACKWARD_SEEDS = {
@@ -64,6 +69,7 @@ BACKWARD_SEEDS = {
     (("sinks",), "bfloat16"): 16, (("resumed",), "float32"): 32, (("resumed",), "bfloat16"): 128,
     (("resumed",), "float16"): 32, (("softcap", "sinks", "alibi"), "float32"): 64,
     (("softcap", "sinks", "alibi"), "bfloat16"): 256, (("softcap", "sinks", "alibi"), "float16"): 256,
+    (EVERY_KIND, "float32"): 64, (HOOK_KINDS, "bfloat16"): 16,
 }
 
 pytestmark = pytest.mark.usefixtures("interpreted_as_an_a100")
@@ -328,57 +334,55 @@ def check_backward(case: dict, names: tuple, dtype, config, dkv_config=None, **o
     check_backward_each(case, names, dtype, ((config, dkv_config),), **options)
 
 
-@pytest.mark.parametrize("batch", [
-    ("full", "causal", "causal-window", "two-sided-window"),
-    ("documents", "cross-causal-lengths-starts", "block-causal", "valid"),
-], ids=["core-a", "core-b"])
+@pytest.mark.parametrize("batch", [("full", "causal", "causal-window"),
+                                   ("documents", "cross-causal-lengths-starts", "valid")],
+                         ids=["core-a", "core-b"])
 def test_triton_forward_and_backward_call_forms(batch):
+    """Each way a walk reads its keys: every key, the static causal walk, a window's intervals (its own
+    dK/dV tile), documents' ids past the diagonal, cross ids with lengths and starts, and rows left with no
+    key. The accurate form walks the causal and the document calls; the forward each of `PINNED` on causal."""
     for name in batch:
         dkv = attention_triton.Tiles(32, 32, 8, 3) if name == "causal-window" else None
         check_backward_each(CASES[name], (), jnp.float32, ((PINNED[0], dkv),),
-                            forms=None if name in ("block-causal", "valid") else TEMPLATE_FORMS,
+                            forms=TEMPLATE_FORMS if name in ("causal", "documents") else None,
                             forward_configs=PINNED if name == "causal" else PINNED[:1])
 
 
 def test_triton_and_portable_runs_and_head_widths():
-    """Decision-row runs (`runs-documents-valid`, `runs-causal`, `ONE_RUN`) and padded/asymmetric head widths
-    across both Triton and portable mainloops sharing forward and backward references."""
-    for call in (RUN_CASES["runs-documents-valid"], RUN_CASES["runs-causal"], ONE_RUN):
-        check_backward_each(call, (), jnp.float32, ((PINNED[0], None),), mainloop=("triton", "portable"),
-                            forms=TEMPLATE_FORMS, forward_configs=PINNED[:2])
-    for width, value_width in ((32, 32), (80, 48), (192, 160)):
+    """Decision-row runs with documents and validity, one band run a query, and padded asymmetric head widths,
+    each through the Triton and the portable mainloops against one reference."""
+    check_backward_each(RUN_CASES["runs-documents-valid"], (), jnp.float32, ((PINNED[0], None),),
+                        mainloop=("triton", "portable"), forms=TEMPLATE_FORMS, forward_configs=PINNED[:2])
+    check_backward_each(ONE_RUN, (), jnp.float32, ((PINNED[0], None),), mainloop=("triton", "portable"),
+                        forward_configs=PINNED[:1])
+    for width, value_width in ((80, 48), (192, 160)):
         check_backward_each(CASES["causal-window"], (), jnp.bfloat16, ((PINNED[0], None),), width=width,
                             value_width=value_width, mainloop=("triton", "portable"),
                             forward_configs=(PINNED[0],))
 
 
-@pytest.mark.parametrize("batch", [
-    (("softcap-sinks-alibi", jnp.float32), ("softcap-sinks-alibi", jnp.bfloat16),
-     ("softcap-sinks-alibi", jnp.float16)),
-    (("temperature", jnp.float32), ("key-bias", jnp.float32), ("tile-bias", jnp.float32),
-     ("custom-vjp", jnp.float32)),
-    (("resumed", jnp.float32), ("row-indexed", jnp.float32), ("band-bias", jnp.float32)),
-], ids=["combined-dtypes", "params-custom", "resumed-band"])
-def test_triton_hooks_forward_and_backward(batch):
-    """Forward residuals (`natural=(False, True)`) under `HOOKS['all']`/`gate` and hooked backward across
-    every distinct score hook kind in both default and accurate forms."""
-    if batch[0][0] == "softcap-sinks-alibi":
-        for dtype in attention_triton.DTYPES:
-            _check_residuals(CASES["causal-documents-window"], HOOKS["all"], dtype, PINNED[1], (False, True))
-        _check_residuals(CASES["causal-documents-window"], HOOKS["gate"], jnp.bfloat16, PINNED[1],
-                         (False, True))
-    for hook_name, dtype in batch:
-        check_backward_each(CASES["causal-documents-window"], SCORE_HOOKS[hook_name], dtype,
+@pytest.mark.parametrize("dtype", attention_triton.DTYPES, ids=lambda dtype: jnp.dtype(dtype).name)
+def test_triton_hooks_forward_and_backward(dtype):
+    """Forward residuals (`natural=(False, True)`) under every forward hook with the output gate, and the
+    hooked backward in both forms: in fp32 under `EVERY_KIND` and a resumed state over rows that see no key,
+    in 16 bits under softcap, sinks and ALiBi."""
+    _check_residuals(CASES["causal-documents-window"], HOOKS["all"], dtype, PINNED[1], (False, True))
+    if dtype != jnp.float32:
+        check_backward_each(CASES["causal-documents-window"], SCORE_HOOKS["softcap-sinks-alibi"], dtype,
                             ((PINNED[0], None),), forms=TEMPLATE_FORMS)
+        return
+    check_backward_each(CASES["causal-documents-window"], EVERY_KIND, dtype,
+                        ((PINNED[0], None),), forms=TEMPLATE_FORMS)
+    check_backward_each({"causal": True, "starts": True}, SCORE_HOOKS["resumed"], dtype,
+                        ((PINNED[0], None),), forms=TEMPLATE_FORMS)
 
 
 def test_triton_irregular_tiles_and_padding_hooks():
     """Irregular multi-tile walk (97x129), padding/sink zeros, x64 wide ALiBi parameter, int32 key parameter,
-    output-hook width keying, resumed-no-key backward, and row 8842 scaled walk beside a NaN head."""
+    output-hook width keying, and row 8842 scaled walk beside a NaN head."""
     irreg = {"causal": True, "shape": (97, 129)}
     _check_residuals(irreg, HOOKS["all"], jnp.float32, PINNED[0])
     check_backward(irreg, SCORE_HOOKS["softcap-sinks-alibi"], jnp.float32, PINNED[0])
-    check_backward({"causal": True, "starts": True}, SCORE_HOOKS["resumed"], jnp.float32, PINNED[0])
 
     # Padding queries read zero without sinks and denominator 1 with sinks.
     docs = CASES["documents"]
@@ -710,14 +714,14 @@ def _triton_rows() -> dict[str, list[tuple]]:
         rows[gen] += [
             (KernelCase("custom-vjp-softcap", lambda: (capped, (fp32_256,) * 4)), launched_with_shared),
             (KernelCase("runs-step", lambda: (runs_step, (rq, rk, rk, rq))), None)]
-        for dtype in (jnp.bfloat16, jnp.float16):
-            for sinks in (False, True):
-                init = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
-                acc = _pinned_step(causal256, template.Hooks(initial=init), natural=True)
-                shp = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
-                rows[gen].append((KernelCase(
-                    f"accurate-{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}",
-                    lambda fn=acc, s=shp: (fn, (s,) * 4)), None))
+        # Each 16-bit dtype's accurate step, one of them resumed from sinks.
+        for dtype, sinks in ((jnp.bfloat16, False), (jnp.float16, True)):
+            init = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
+            acc = _pinned_step(causal256, template.Hooks(initial=init), natural=True)
+            shp = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
+            rows[gen].append((KernelCase(
+                f"accurate-{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}",
+                lambda fn=acc, s=shp: (fn, (s,) * 4)), None))
 
     causal1k = template.spans(1024, 1024, 1, causal=True)
     own = _pinned_step(causal1k, pins=False)

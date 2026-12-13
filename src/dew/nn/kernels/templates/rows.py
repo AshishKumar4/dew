@@ -176,9 +176,11 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     if along % block:
         raise ValueError(f"extent {along} leaves a partial block of {block}")
     source = x.reshape(total, depth)
-    bound = jnp.reshape(jnp.asarray(period if live is None else live, jnp.int32), (1,))
+    # The rows of each period a load reads, where a caller states fewer than all: none read past them.
+    bound = () if live is None else (jnp.reshape(jnp.asarray(live, jnp.int32), (1,)),)
     scale = () if tensor is None else (jnp.asarray(tensor, jnp.float32).reshape(1),)
-    source, bound, *scale = varied_alike((source, bound, *scale))
+    source, *rest = varied_alike((source, *bound, *scale))
+    bound, scale = rest[:len(bound)], rest[len(bound):]
     shape = (*x.shape[:-2], depth, period) if transpose else x.shape
     across = math.prod(shape[:-1])
     if decoded:
@@ -187,14 +189,15 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         out_type = (jax.ShapeDtypeStruct((across, along // pack), code_dtype),
                    jax.ShapeDtypeStruct((across, along // block), jnp.uint8))
 
-    def entry(src, end, *refs):
+    def entry(src, *refs):
+        ends, refs = refs[:len(bound)], refs[len(bound):]
         extra = (refs[0][0],) if scale else ()
         outputs_ = refs[len(scale):]
         r, c = pl.program_id(0) * height, pl.program_id(1) * width
         rows, cols = r + jnp.arange(height), c + jnp.arange(width)
         at = rows[:, None], cols[None, :]
         inside = (at[0] < total) & (at[1] < depth)
-        valid = inside & ((at[0] % period) < end[0])
+        valid = inside if not ends else inside & ((at[0] % period) < ends[0][0])
         values = triton.load(src.at[at], mask=valid, other=0).astype(jnp.float32)
         value = transform(values.T if transpose else values, *extra)
         if decoded:
@@ -213,7 +216,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
             triton.store(dest.at[index], array, mask=mask)
 
     grid = pl.cdiv(total, height), pl.cdiv(depth, width)
-    mapped = _masked(entry, (source, bound, *scale), out_type, grid=grid, name=name,
+    mapped = _masked(entry, (source, *bound, *scale), out_type, grid=grid, name=name,
                      warps=_warps() if warps is None else warps, interpret=interpret)
     if decoded:
         return mapped[0].reshape(x.shape)

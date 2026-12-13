@@ -35,7 +35,7 @@ def programs(generation: str) -> dict:
         query = jax.ShapeDtypeStruct((1, 256, 8, 128), jnp.bfloat16)
         key = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
         found["attention"] = (attention, [query, key, key])
-    if generations.cutlass_built().get(generation) is not None:
+    if generations.cutlass_build(generations.gpu_target(generation)) is not None:
         rows, kernel = (jax.ShapeDtypeStruct(shape, jnp.bfloat16)
                         for shape in ((512, 256), (EXPERTS, 256, 256)))
         found["cutlass"] = (cutlass_projection, [rows, kernel])

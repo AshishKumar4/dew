@@ -198,11 +198,11 @@ def _reader(name: str, args: tuple) -> Callable | None:
     from dew.nn import precision
     from dew.nn.kernels.templates import base
 
-    for reader, arg in ((report.refusals_of, str), (generation.kernel_named, str),
-                        (precision.wide_cpu_arithmetic, None), (generation.cutlass_built, None),
-                        (generation.gpu_placed, None), *((setting, None) for setting in base.SETTINGS)):
-        arity = (arg is None and not args) or (arg is str and len(args) == 1 and isinstance(args[0], str))
-        if name == f"{reader.__module__}.{reader.__qualname__}" and arity:
+    for reader, kinds in ((report.refusals_of, (str,)), (generation.kernel_named, (str,)),
+                          (precision.wide_cpu_arithmetic, ()), (generation.cutlass_architecture, (int, int)),
+                          (generation.gpu_placed, ()), *((setting, ()) for setting in base.SETTINGS)):
+        typed = len(args) == len(kinds) and all(map(isinstance, args, kinds))
+        if name == f"{reader.__module__}.{reader.__qualname__}" and typed:
             return reader
     return None
 

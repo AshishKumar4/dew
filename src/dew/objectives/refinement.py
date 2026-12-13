@@ -353,11 +353,18 @@ def _ratios(errors: jax.Array, travels: jax.Array) -> jax.Array:
     return jnp.where(moved, errors / jnp.where(moved, travels, 1), 0)
 
 
+def _over(mask: jax.Array, like: jax.Array) -> jax.Array:
+    """`mask`, an entry each row's token (`[rows, *tokens]`), laid over `like`, a walk's values there
+    (`[blocks, rows, *tokens, ..., D]`: past the tokens, a hyper-connected decoder's streams a token, a
+    memory's lanes): one for the blocks, and one for each axis past the tokens."""
+    return mask.reshape(1, *mask.shape, *(1,) * (like.ndim - mask.ndim - 1))
+
+
 def _chosen_endpoint(chosen: jax.Array, owned: jax.Array, walk: Ends, first: FieldPoint, end: FieldPoint,
                      *, endpoints: bool) -> tuple[FieldPoint, jax.Array]:
     """Select a document's complete state; the last exit takes the continued teacher, as does filler."""
     halted = (owned >= 0) & (chosen == 0)
-    goal = jax.tree.map(lambda x, y: jnp.where(halted[None, ..., None], x, y), first, end)
+    goal = jax.tree.map(lambda x, y: jnp.where(_over(halted, x), x, y), first, end)
     if endpoints:
         return goal, halted
     if walk.estimates is None:
@@ -367,10 +374,10 @@ def _chosen_endpoint(chosen: jax.Array, owned: jax.Array, walk: Ends, first: Fie
         if walk.lanes_history is None:
             raise ValueError("selecting a pass's memory needs the lanes recorded at each exit")
         history = MemoryBank(walk.estimates, walk.lanes_history)
-    index = jnp.where(owned >= 0, chosen, len(walk.estimates))[None, ..., None]
+    index = jnp.where(owned >= 0, chosen, len(walk.estimates))
 
     def select(i, current):
-        return jax.tree.map(lambda h, c: jnp.where(index == i, h[i - 1], c), history, current)
+        return jax.tree.map(lambda h, c: jnp.where(_over(index, c) == i, h[i - 1], c), history, current)
 
     return jax.lax.fori_loop(1, len(walk.estimates), select, goal), halted
 
@@ -391,7 +398,7 @@ def _shortcut(walk: Ends, first: FieldPoint, target: FieldPoint, at: jax.Array, 
 
     def select(start, midpoint, end):
         chord = refined_point(start, end, at)
-        return jnp.where(before[None, ..., None], start, jnp.where(after[None, ..., None], midpoint, chord))
+        return jnp.where(_over(before, start), start, jnp.where(_over(after, start), midpoint, chord))
 
     point = select(bank_point(first), middle, bank_point(target))
     query_input: FieldPoint = point
@@ -399,7 +406,7 @@ def _shortcut(walk: Ends, first: FieldPoint, target: FieldPoint, at: jax.Array, 
         if walk.lanes_mid is None:
             raise ValueError("a shortcut walk with memory needs its midpoint lanes")
         query_input = MemoryBank(point, select(first.lanes, walk.lanes_mid, target.lanes))
-    return query_input, when, jnp.where(before[None, ..., None], middle, bank_point(target))
+    return query_input, when, jnp.where(_over(before, middle), middle, bank_point(target))
 
 
 def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *, rows: int,
@@ -423,7 +430,10 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
     sites = model.refined_sites() if need_sites and isinstance(model, QueriesSites) else {}
     sums: list[Sums] = []
     for site, walk in ends.items():
-        tokens = walk.anchor.shape[1:-1]
+        # A token's geometry, which the forward's real places or a numbered pack's segments state, else the
+        # stream's (`[rows, *tokens, D]`).
+        tokens = (real.shape[1:] if real is not None else segments.shape[1:] if segments is not None
+                  else walk.anchor.shape[1:-1])
         at = query_at(query_times, rows, tokens, documents, segments)
         if documents is None:
             owned = owners(rows, None, at)
@@ -432,7 +442,9 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             owned = owners(rows, documents, segments)
         if real is not None:
             owned = jnp.where(real, owned, -1)
-        flat = (walk.first.shape[0], rows, -1, walk.first.shape[-1])
+        # A token's streams past its tokens (a hyper-connected decoder's `[rows, S, M, D]`) are its own,
+        # summed with its width.
+        flat = (walk.first.shape[0], rows, math.prod(tokens), -1)
         site_model = sites.get(site, model)
         first: FieldPoint = walk.first
         end: FieldPoint = walk.last

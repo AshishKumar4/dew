@@ -143,9 +143,8 @@ DecisionObjective(Pretrained.load("Qwen/Qwen3-8B").adapt(LoRA(rank=256, modules=
 A looped backbone trains every pass count at once. `pass_weights={"first": 0.1}` weighs the first pass's answers at 0.1 and the last pass's at 0.9, a vector weighs each pass by its own share, and a pass of weight zero runs no exit, so its coda costs the step nothing. A loop whose layers read a time-indexed field (`ResidualReads(..., TimeReads(5, shortcut=True))`) also learns a full jump beside each iterative step, and `refinement=RefinementLoss(0.5, target="endpoints")` regresses the field toward whichever of the first and the last pass's states scores the lower loss on each document, which holds when each microbatch draws its own pass count:
 
 ```python
-from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.pass_rules import ResidualReads, TimeReads
-from dew.objectives.refinement import RefinementLoss
+from dew.nn.backbones import Loop, ResidualReads, TimeReads
+from dew.objectives import RefinementLoss
 from dew.optim import Muon
 from dew.training import SampledPasses, TrainerAdvanced
 

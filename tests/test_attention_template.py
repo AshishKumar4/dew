@@ -2,10 +2,12 @@
 contract, prologue side-width keying, `attention_products` SUM/Banded oracles, `windowed`, and GPU `_runs`."""
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from dew.batch import coordinates
 from dew.nn.attention_masks import alibi_slopes
@@ -123,7 +125,8 @@ def block_groups(keys: int = QUERIES) -> tuple[np.ndarray, np.ndarray]:
 
 
 def arguments(case: dict) -> dict:
-    ids = {"own": own_documents, "cross": cross_documents}
+    # "shared": one row of documents every row of the call reads.
+    ids = {"own": own_documents, "cross": cross_documents, "shared": lambda: own_documents()[:1]}
     kw = {name: value for name, value in case.items() if name in ("causal", "sliding_window", "chunk")}
     if "segment_ids" in case:
         kw["segment_ids"] = ids[case["segment_ids"]]()
@@ -309,3 +312,45 @@ def test_attention_products_sum_and_banded_match_exact_dyadic_oracle():
         np.testing.assert_array_equal(np.asarray(dk0)[0, :, 0, 0], (near * ds[None, :]).sum(0).astype(od))
         np.testing.assert_array_equal(np.asarray(dk1)[0, :, 0, 1], ((~near) * ds[None, :]).sum(0).astype(od))
         np.testing.assert_array_equal(np.asarray(dv)[0, :, 0, 0], np.ones((4,), od))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_calls_maps_of_its_keys_are_its_own_where_an_explicit_axis_splits_its_intervals_rows():
+    """Row 16548: a call's spans whose intervals an Explicit axis of two splits by rows while its documents'
+    ids lie whole (a sparse selection's runs beside a call's documents), over packed documents with key
+    validity, over runs of them, and over runs beside one row of ids the call's rows share, read their keys
+    (`reads`), walk their tiles (`block_map`: runs merged, readers, whole-document tiles) and mask them
+    (`dense`) as the unsplit call's with its ids a row apiece, bit for bit."""
+    rows = jax.sharding.PartitionSpec("data")
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+
+    def held_as_one(case: dict) -> None:
+        queries, keys = geometry(case)
+        called = arguments(case)
+        held = {name: value for name, value in called.items() if isinstance(value, (bool, int))}
+
+        def maps(placed, *, split: bool):
+            if split and "runs" in placed:
+                # A sparse selection's runs by rows, beside documents and validity that lie whole.
+                placed = {**placed, "runs": jax.sharding.reshard(placed["runs"], rows)}
+            spans = template.spans(queries, keys, ROWS, **held, **placed)
+            if split:
+                spans = dataclasses.replace(spans, start=jax.sharding.reshard(spans.start, rows),
+                                            end=jax.sharding.reshard(spans.end, rows))
+            else:
+                spans = dataclasses.replace(spans, **{name: jnp.broadcast_to(ids, (ROWS, *ids.shape[1:]))
+                                                      for name in ("query_ids", "key_ids")
+                                                      if (ids := getattr(spans, name)) is not None})
+            return template.reads(spans), template.block_map(spans, 32, 32), template.dense(spans)
+
+        placed = {name: value for name, value in called.items() if name not in held}
+        with jax.set_mesh(mesh):
+            found = jax.jit(functools.partial(maps, split=True))(placed)
+        expected = jax.jit(functools.partial(maps, split=False))(placed)
+        jax.tree.map(lambda got, want: np.testing.assert_array_equal(np.asarray(got), np.asarray(want)),
+                     found, expected)
+
+    shared = {"runs": True, "segment_ids": "shared"}
+    for case in (CASES["documents-causal-valid"], RUN_CASES["runs-documents-valid"], shared):
+        held_as_one(case)

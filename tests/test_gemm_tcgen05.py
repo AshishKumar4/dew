@@ -157,6 +157,25 @@ def _mx_gradient():
                       jax.ShapeDtypeStruct((8192, 768), jnp.bfloat16))
 
 
+def _mxfp8_pair():
+    """The 4B's up projection (12,288 rows of 2560 into 9216) as an MXFP8 product pinned on the pair, each CTA
+    128 rows and 64 of the pair's 128 columns: its rows' scales split between the CTAs, its matrix's whole in
+    each (`mosaic_sm100.PairedScaleRing`)."""
+    from dew.nn.kernels import formats, grouped_quantized
+
+    rows, depth, width = 12288, 2560, 9216
+    blocks = jnp.asarray([rows // 128], jnp.int32)
+    tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
+
+    def product(x, w):
+        with generation.chosen(mxfp8="mosaic"), tuning.pinned({grouped_quantized.MosaicMxGmm: tile}):
+            rows_, matrix = formats.MxFp8.quantized(x), formats.MxFp8.quantized(w[None], transpose=True)
+            return gemm.mxfp8_product(rows_, matrix, blocks, out_dtype=jnp.bfloat16)
+
+    return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
+
+
 def _rounded_gated(tile):
     from test_gemm_paired import swiglu
 
@@ -173,13 +192,15 @@ COMPILED = {
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
+    "mxfp8 projection, pair": ("sm100", _mxfp8_pair),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
 delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B
 attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
-(`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
-gradient's scale tiles streamed beside its rings."""
+(`PairedRing.copy` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
+gradient's scale tiles streamed beside its rings; an MXFP8 projection pinned on the pair, its scales copied to
+both CTAs' tensor memory by the leader (row 16506)."""
 
 
 @COMPILES_ON_CPU

@@ -1,11 +1,13 @@
 """A persistent kernel's tile loop (`mosaic.Family.persist`'s): its tiles spread over the launch's programs,
 each tile's schedule (`Scheduled`), the step its streams are at and the accumulator turn each tile takes
 counted across them (`tiled`), a consumer role's tiles issued and finished in turn (`consumed`), a tile's
-walk (`PersistentWalk`: its steps or segments, its once streams' slots) and a tile's walk of no steps
-(`unwalked`)."""
+walk (`PersistentWalk`: its steps or segments, its once streams' slots), a tile's walk of no steps
+(`unwalked`), and tiles claimed as the launch runs rather than spread ahead (`claimed`)."""
 
 from __future__ import annotations
 
+import functools
+import math
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -16,6 +18,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import derivative_kinds, derivatives
+from dew.nn.kernels.templates import rings
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.mosaic import Family, Turns
@@ -108,6 +111,64 @@ def unwalked(family: Family) -> PersistentWalk:
         return start, family.started(shapes, initial)
 
     return PersistentWalk(walk)
+
+
+def heaviest_first(schedule: Callable, tiles: tuple[int, ...], axis: int) -> Callable:
+    """`schedule` (a persistent kernel's, `Family.persist`'s) visiting the grid `tiles` as though `axis` were
+    its outermost axis, last index first: where a tile's work grows along that axis (a causal attention's
+    query blocks, each reading the keys before it), the tiles `tiled` hands each program in turn come
+    heaviest first, the longest-processing-time order that leaves the shortest tiles to the last wave's
+    tail. Every program of a cluster maps an index alike, so their tiles stay one."""
+    others = tiles[:axis] + tiles[axis + 1:]
+    rest = math.prod(others)
+
+    def ordered(index):
+        placed = zip(tiles, index, strict=True)
+        flat = functools.reduce(lambda total, place: total * place[0] + place[1], placed, 0)
+        inner, unfolded = flat % rest, []
+        for size in reversed(others):
+            unfolded.append(inner % size)
+            inner = inner // size
+        unfolded.reverse()
+        unfolded.insert(axis, tiles[axis] - 1 - flat // rest)
+        return schedule(tuple(unfolded))
+
+    return ordered
+
+
+def claims(warpgroups: int) -> dict:
+    """`claimed`'s allocations for `pl.run_scoped`, `warpgroups` the program's (each asks and reads every
+    claim): two answers of the cluster launch control (16 bytes each), the barrier each completes (the asking
+    warpgroups' arrivals, the first's with the answer's bytes) and the one its readers give it back at."""
+    return {'answers': plgpu.SMEM((2, 4), jnp.int32),
+            'answered': plgpu.Barrier(num_arrivals=warpgroups, num_barriers=2),
+            'read': plgpu.Barrier(num_arrivals=warpgroups, num_barriers=2)}
+
+
+def claimed(visit: Callable, grid_names: tuple, scratch: dict, *, collective_axes: tuple) -> None:
+    """A program's tiles claimed as it runs (a B200's cluster launch control): its own grid index, then each
+    index of a pending program it cancels (`plgpu.try_cluster_cancel`), asked while it visits the tile before
+    (`visit(index)`), until none is pending: a grid launched whole, each multiprocessor taking the next
+    pending tile as it frees, so tiles of unequal work balance with no order fixed ahead (`heaviest_first`'s).
+    Every warpgroup of a program asks together (`collective_axes`: the warpgroup axis and the cluster's, so
+    one request is issued) and reads the same answer, which it gives back once read (`claims`' `read`), so
+    the request two claims on finds its buffer free."""
+    answers, answered, read = scratch['answers'], scratch['answered'], scratch['read']
+
+    def claim(carry):
+        index, counter, _ = carry
+        turn = rings.Turn.of(counter, 2)
+        pl.when(counter >= 2)(lambda: plgpu.barrier_wait(read.at[turn.slot], phase=turn.rotation - 1))
+        plgpu.try_cluster_cancel(answers.at[turn.slot], answered.at[turn.slot],
+                                 collective_axes=collective_axes)
+        visit(index)
+        plgpu.barrier_wait(answered.at[turn.slot], phase=turn.rotation)
+        index, pending = plgpu.query_cluster_cancel(answers.at[turn.slot], grid_names=grid_names)
+        plgpu.barrier_arrive(read.at[turn.slot])
+        return tuple(index), counter + 1, pending
+
+    first = tuple(jax.lax.axis_index(name) for name in grid_names)
+    jax.lax.while_loop(lambda carry: carry[2], claim, (first, jnp.int32(0), jnp.ones((), jnp.bool_)))
 
 
 def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: str,

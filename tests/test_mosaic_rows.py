@@ -58,16 +58,21 @@ def test_a_padded_rows_first_two_choices_and_total_share_one_warpgroup():
     assert kernel.threads == 128
 
 
+@pytest.mark.parametrize("live", [37, None], ids=["bounded", "whole"])
 @pytest.mark.parametrize("transpose", [True, False])
-def test_a_block_transform_bounds_each_matrix_before_packing(transpose):
+def test_a_block_transform_bounds_each_matrix_before_packing(transpose, live):
+    """A block map reads each matrix's live rows alone, zeros past them, and every row where all are live,
+    then packs the hook's codes and scales (row 16562: a whole input still read and compared a bound per
+    load)."""
     def packed(x, scale):
         value = (x * scale).astype(jnp.uint8)
         pairs = value.reshape(value.shape[0], -1, 2).astype(jnp.uint32)
         shifts = jax.lax.broadcasted_iota(jnp.uint32, pairs.shape, 2) * jnp.uint32(4)
         return (pairs << shifts).sum(-1).astype(jnp.uint8), value.reshape(value.shape[0], -1, 16).max(-1)
 
-    def launch(x, live, scale, *, interpret):
-        settings = {"block": 16, "transpose": transpose, "interpret": interpret, "live": live}
+    def launch(x, scale, *, interpret):
+        settings = {"block": 16, "transpose": transpose, "interpret": interpret,
+                    "live": None if live is None else jnp.int32(live)}
         codes = rows.map_blocks(x, packed, name="codes", code_dtype=jnp.uint8, pack=2, tensor=scale,
                                 **settings)
         data = rows.map_blocks(x, lambda v: (2 * v).astype(jnp.bfloat16), name="values", decoded=True,
@@ -76,13 +81,14 @@ def test_a_block_transform_bounds_each_matrix_before_packing(transpose):
 
     x = np.random.default_rng(16).integers(0, 8, (2, 48, 160)).astype(np.float32)
     wanted = (x * 2).astype(np.uint8)
-    wanted[:, 37:] = 0
+    if live is not None:
+        wanted[:, live:] = 0
     data = wanted.astype(jnp.bfloat16)
     if transpose:
         wanted = wanted.swapaxes(-1, -2)
     codes = wanted[..., ::2] + 16 * wanted[..., 1::2]
     scales = wanted.reshape(*wanted.shape[:-1], -1, 16).max(-1)
-    _check(launch, (x, np.array(37, np.int32), np.array(2, np.float32)), (codes, scales, data), "sm103")
+    _check(launch, (x, np.array(2, np.float32)), (codes, scales, data), "sm103")
 
 
 def _split(x, dy, *, interpret=False):

@@ -50,10 +50,11 @@ from flax.core import lift, meta
 from flax.core.scope import DenyList
 from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import unflatten_dict
+from flax.typing import Dtype
 
 from dew import _cache
 from dew.batch import FROZEN, merge, part, sows_appended, thaw, unboxed
-from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
+from dew.mesh import FSDP_AXIS, LogicalAxes, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
 
 from ..attention_residuals import DepthAttention, ReadBank, shifted_input, unshifted_output
@@ -73,6 +74,7 @@ from ..pass_rules import (
     bank_point,
     evaluation_plan,
     latest_time,
+    over_streams,
     plan_steps,
     refuse_refined,
     theta_moved,
@@ -94,6 +96,7 @@ from ..protocols import (
 from ..sharding import (
     RESIDUAL,
     constrained,
+    declared_axes,
     explicit_over,
     gathered_over,
     handed_over,
@@ -497,7 +500,7 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     anchor = a.astype(stream)
     shifted_anchor = anchor
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
-        shifted_anchor = anchor + module.loop_shift(weights).astype(stream)
+        shifted_anchor = anchor + module.loop_shift(over_streams(weights, anchor.ndim)).astype(stream)
     # The weight the stream gives the point, as the stream's dtype holds it, as each read weighs it.
     held = jnp.asarray(np.asarray(reads.previous_weight, stream), stream)
     last = tuple(point[index].astype(stream) for index in range(point.shape[0]))
@@ -591,10 +594,11 @@ def token_times(tau, tokens: tuple[int, ...]) -> jax.Array:
 
 def refined_point(first: jax.Array, last: jax.Array, at: jax.Array) -> jax.Array:
     """Z_τ = (1 - τ) X + τ Y, between a walk's first pass's offsets `first` (X) and its last estimate's `last`
-    (Y), each `[blocks, B, *tokens, D]`, at the times `at` a token `[B, *tokens]`, both ends cut from the
-    gradient: the point a refined query evaluates the block's field at (`refined`)."""
+    (Y), each `[blocks, B, *tokens, D]` (`[blocks, B, *tokens, M, D]` a multi-stream residual's), at the times
+    `at` a token `[B, *tokens]`, both ends cut from the gradient: the point a refined query evaluates the
+    block's field at (`refined`)."""
     first, last = jax.lax.stop_gradient(first), jax.lax.stop_gradient(last)
-    tau = at.astype(first.dtype)[None, ..., None]
+    tau = at.astype(first.dtype).reshape(1, *at.shape, *(1,) * (first.ndim - 1 - at.ndim))
     return first + tau * (last - first)
 
 
@@ -1113,7 +1117,7 @@ def _block_reader(model, *, decode: bool):
     span = gathered_passes(model, model.variables, mesh)
     return None if span is None else functools.partial(
         _gathered_params, layout=layout, mesh=mesh, scope=('params', *model.scope.path),
-        loop=model.loop, span=span)
+        loop=model.loop, span=span, read_in=model.gathered_dtype)
 
 
 def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, gathered: Callable | None):
@@ -1148,9 +1152,16 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, g
 
 
 def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: tuple[str, ...], loop: Loop,
-                     span: tuple[int, int], axes: Collection[str]) -> dict:
+                     span: tuple[int, int],
+                     read_in: Callable[[tuple[str, ...], LogicalAxes | None], Dtype | None],
+                     axes: Collection[str]) -> dict:
     """Read the caller's copies where available, otherwise gather as the layout
-    places each leaf. Unbox without restoring the original shard's constraints."""
+    places each leaf. Unbox without restoring the original shard's constraints.
+    A matrix gathers in the dtype the decoder states its every reader computes it in (`read_in`, its
+    `LoopGathering.gathered_dtype` of its path and declared axes: its own mixture's expert banks), so only
+    those bits move and the copy is what they read, its gradient still summed and reduce-scattered in its
+    own (`sharding.gathered_over`); any other as it is stored, a router's fp32 kernel, which its gate reads
+    in fp32, among them. A handed copy is read as the caller made it: its gradient is its own."""
     handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
 
     def leaf(where, value):
@@ -1164,7 +1175,8 @@ def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: t
             return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
         if not gathered_reads(loop, span, path):
             return raw
-        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed)
+        read = read_in(path, declared_axes(keys, raw.ndim)) if summed else None
+        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed, dtype=read)
 
     params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
                                               is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
