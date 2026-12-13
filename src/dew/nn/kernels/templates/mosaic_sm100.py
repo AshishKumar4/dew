@@ -34,6 +34,7 @@ from dew import _records
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     bodies,
+    corrections,
     handoffs,
     mosaic,
     mosaic_sm90,
@@ -1287,7 +1288,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # of that width in turn; a narrower group is summed in turn, in its width's one accumulator.
         # The padded tile only where a product is narrower than `PADDED` (a forward at width 256 over 64-key
         # tiles takes none: 8 KB its two consumers' training program needs for its split sums' stage).
-        del tmem_limit
+        # Kept sums a correction warpgroup rescales (`corrects`, at the tensor memory all of it holds) take
+        # its hand-off of each step's factors, a row of the sums' each (`factors`).
         narrow = min((*widths, *ahead, *sums, *together), default=PADDED) < PADDED
         kept = all(self.keeps_sums(width) for width in sums)
         alone = tuple(width for width in together if width < PADDED)
@@ -1304,10 +1306,16 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         grouped = {width: tuple(tuple(accumulator_columns(self.rows, width) for _ in range(count))
                                 for _ in range(consumers))
                    for width, count in concurrent.items()}
+        tmem = {width: tuple(accumulator_columns(self.rows, width) for _ in range(consumers))
+                for width in widths}
+        factors = {}
+        if held and self.rescales_kept:
+            columns = resources.tensor_memory_columns((tmem, later["ahead"] if ahead else {}, held, grouped))
+            limit = (tmem_limit if tmem_limit is not None else generation.gpu_target().tmem_columns) or 0
+            if self.corrects(consumers, columns, limit):
+                factors = {"factors": corrections.factors(self.rows * len(held)).scratch()}
         return {**(later if ahead else {}), **({"sums": held, **settles} if held else {}),
-                **({"together": grouped} if grouped else {}),
-                "tmem": {width: tuple(accumulator_columns(self.rows, width) for _ in range(consumers))
-                         for width in widths},
+                **({"together": grouped} if grouped else {}), **factors, "tmem": tmem,
                 "padded": tuple(plgpu.SMEM((self.rows, PADDED), jnp.bfloat16,
                                            transforms=swizzling.swizzle_transforms(jnp.bfloat16, PADDED))
                                 for _ in range(consumers if narrow else 0)),
@@ -1327,7 +1335,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # Its accumulators are tensor memory: its padded right operands, its staged left operands and its
         # barriers are shared memory, as `product_scratch` allocates them.
         return (*scratch["padded"], *(tile for tiles in scratch["lefts"].values() for tile in tiles),
-                scratch["done"], *(scratch[name] for name in ("ahead_done", "settles") if name in scratch))
+                scratch["done"], *(scratch[name] for name in ("ahead_done", "settles") if name in scratch),
+                *scratch.get("factors", ()))
 
     issues_ahead = True
 
@@ -1432,6 +1441,33 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # padded accumulator's half-lane tile (`product_scratch`), so its initial value has no place there.
         return width >= PADDED
 
+    def corrects(self, consumers: int, tmem_columns: int, tmem_limit: int) -> bool:
+        # A walk's kept sums (`keeps_sums`) rescaled in place by the correction warpgroup where its family
+        # takes their rescales (`rescales_kept`: the recurrence's states walk, its decay a step's factor,
+        # `CHUNKS_RESCALED`) at no cost to its launch's residency (`corrections.takes_correction`).
+        return corrections.takes_correction(self, consumers, tmem_columns, tmem_limit)
+
+    def write(self, acc: Accumulator, value: jax.Array, *, first: int = 0) -> None:
+        """`value` into the tile's columns from `first` in tensor memory, from the WGMMA layout it was read
+        in: the whole half-lane tile stored, read first where `value` is part of it (its columns are no
+        column slice of the tile's tensor memory, `keeps_sums`), the rest of it as it lies. Awaits any
+        in-flight load of this thread before overwriting tensor memory."""
+        tmem = _tensor_memory(acc)
+        if first or value.shape[-1] != acc.shape[1]:
+            value = _spliced(_read(tmem), value, first)
+        plgpu.wait_load_tmem()
+        plgpu.async_store_tmem(tmem, value.astype(jnp.dtype(acc.dtype)))
+
+    def update(self, acc: Accumulator, fn: Callable[[jax.Array], jax.Array], *, first: int = 0,
+               columns: int | None = None) -> None:
+        """The tile's columns from `first` rewritten in place by `fn` (`corrections.rescaled`'s rescale of a
+        walk's kept sums by a step's factor), the whole tile read once its products are done, stored back
+        with those columns replaced and committed before a later product adds onto it (`_updated`), once
+        however many columns `fn` takes."""
+        count = acc.shape[1] - first if columns is None else columns
+        self._updated(acc, lambda whole: _spliced(whole, fn(*_columns(whole, first, first + count)), first),
+                      interpret=False)
+
     def read(self, acc: Accumulator | jax.Array, *, first: int = 0, columns: int | None = None,
              pending: int = 0) -> jax.Array:
         # Sums kept in tensor memory read once their products are done (`_awaited`).
@@ -1452,16 +1488,27 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # are they; else every one carried in registers.
         if not shapes or tuple(tile[0].shape[1] for tile in held) != tuple(columns for _, columns in shapes):
             return super().accumulated(segments, start, shapes, interpret, initial)
-        role = mosaic.ROLE.get()
-        accumulators = tuple(Accumulator(_addressed_here(tiles[role], axis=1), (rows, columns),
-                                         accumulate=True, awaited=True)
-                             for tiles, (rows, columns) in zip(held, shapes, strict=True))
+        accumulators = self.held_sums()
         initial = (None,) * len(shapes) if initial is None else initial
         for acc, value in zip(accumulators, initial, strict=True):
             plgpu.async_store_tmem(_tensor_memory(acc), self.zeros(acc.shape) if value is None else value)
         plgpu.commit_tmem()
         carry = rings.looped(segments, start, accumulators)
         return carry, tuple(_read(_tensor_memory(acc)) for acc in accumulators)
+
+    def held_sums(self, role: int | None = None) -> tuple[Accumulator, ...]:
+        """A role's walk sums kept in tensor memory (`product_scratch`'s `sums`, `accumulated`'s), the
+        building role's where None, each a whole accumulator whose products are done at each step's end (the
+        walk's settle): a consumer's sums as the correction warpgroup addresses them."""
+        role = mosaic.ROLE.get() if role is None else role
+        return tuple(Accumulator(_addressed_here(tiles[role], axis=1), (self.rows, tiles[role].shape[1]),
+                                 accumulate=True, awaited=True) for tiles in self._scoped().get("sums", ()))
+
+    def factors(self) -> handoffs.AsyncRef:
+        """The correction warpgroup's hand-off of each step's factors (`product_scratch`'s `factors`, where
+        its launch `corrects`): a row of the kept sums' each, the sums' rows in their order."""
+        scoped = self._scoped()
+        return corrections.factors(self.rows * len(scoped["sums"])).opened(*scoped["factors"])
 
     def _awaited(self, acc: Accumulator) -> Accumulator:
         """`acc` with every product issued into it done: committed and awaited, but where it is already
@@ -1645,6 +1692,21 @@ PADDED = 32
 """The fewest columns a 64-row tcgen05 product takes (`Tcgen05ChunksIssuer._padded`)."""
 
 
+def _spliced(whole: jax.Array, value: jax.Array, first: int) -> jax.Array:
+    """`whole`, a tile read from tensor memory, its columns from `first` replaced by `value`'s: only the
+    columns either side that exist sliced (Mosaic GPU lowers no zero-sized slice of a register array)."""
+    end = first + value.shape[-1]
+    pieces = [*_columns(whole, 0, first), value.astype(whole.dtype), *_columns(whole, end, whole.shape[1])]
+    return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=1)
+
+
+def _columns(tile: jax.Array, first: int, end: int) -> tuple[jax.Array, ...]:
+    """`tile`'s columns from `first` to `end`: the tile itself where they are all of it, none where none."""
+    if first >= end:
+        return ()
+    return (tile,) if (first, end) == (0, tile.shape[1]) else (tile[:, first:end],)
+
+
 def _left_key(depth: int, dtype) -> str:
     """A staged left operand's tile's name in a program's product scratch (`product_scratch`'s lefts)."""
     return f"{depth}:{jnp.dtype(dtype).name}"
@@ -1663,6 +1725,19 @@ def _addressed_here(ref, *, axis: int):
 
 CHUNKS = Tcgen05Chunks()
 """tcgen05's bundle for the recurrence's 64-row chunks."""
+
+
+class Tcgen05ChunksRescaled(Tcgen05Chunks):
+    """tcgen05's chunks whose walk's kept sums take a step's factor in their tensor memory (`rescales_kept`,
+    `update`), by a correction warpgroup where its launch's residency leaves it free (`corrects`): the
+    recurrence's states walk, its decay a step's factor."""
+
+    name = "tcgen05.chunks.rescaled"
+    rescales_kept = True
+
+
+CHUNKS_RESCALED = Tcgen05ChunksRescaled()
+"""tcgen05's chunks for a walk rescaling the sums it keeps (`Tcgen05ChunksRescaled`)."""
 
 _TOGETHER: contextvars.ContextVar[bool] = contextvars.ContextVar("summed_together", default=False)
 """Whether groups summed together are being issued (`Tcgen05ChunksIssuer.summed_together`): a product that

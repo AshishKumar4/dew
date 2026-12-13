@@ -1174,9 +1174,10 @@ def _chunk_operands(steps, seed):
                  for key, spec in zip(keys, _chunk_shapes(steps), strict=True))
 
 
-def _chunk_products(x, w, *, interpret, groups, issue=None, parts=1, scratch=(), keep=False):
+def _chunk_products(x, w, *, interpret, groups, issue=None, parts=1, scratch=(), keep=False, after=None):
     """Run tcgen05's shared product loop. Keep sums across steps, read single products immediately,
-    or stage several independent groups in one step and retire them together."""
+    or stage several independent groups in one step and retire them together; `after(family, sums)` on the
+    kept sums after each step's products."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     family = mosaic_sm100.CHUNKS
@@ -1206,8 +1207,11 @@ def _chunk_products(x, w, *, interpret, groups, issue=None, parts=1, scratch=(),
                     return tuple(read() for read in readers), accumulators
                 held, rhs = family.tile_of(slots["x0"]), slots["w0"]
                 if keep:
-                    return carry, (family.register_products(accumulators[0], (held,), rhs),
-                                   family.register_products(accumulators[1], (held * 2,), rhs))
+                    sums = (family.register_products(accumulators[0], (held,), rhs),
+                            family.register_products(accumulators[1], (held * 2,), rhs))
+                    if after is not None:
+                        after(family, sums)
+                    return carry, sums
                 out[0][...] = family.product(slots["x0"], rhs, shape)
                 out[1][...] = family.registers_product(held, rhs)
                 out[2][...] = family.register_products(jnp.ones(shape, jnp.float32), (held,), rhs)
@@ -1338,6 +1342,60 @@ def test_a_walks_sums_kept_in_tcgen05s_tensor_memory_are_its_products_onto_its_i
     product_ = np.asarray(x, np.float32) @ np.asarray(w, np.float32)
     np.testing.assert_array_equal(sums, 3 + product_)
     np.testing.assert_array_equal(twice, 5 + 2 * product_)
+
+
+@INTERPRETS
+def test_a_walks_sums_kept_in_tcgen05s_chunks_take_a_factor_in_place():
+    """tcgen05's chunks rescale a walk's sums kept in their tensor memory in place (`update`): one sum's block
+    of 32 columns doubled after each step's products, the rest of it and the other sum as they lie, exactly
+    (the recurrence's states walk, its decay a step's factor); and only chunks rescaling their kept sums
+    (`CHUNKS_RESCALED`) join the correction warpgroup, at one consumer whose tensor memory already holds its
+    multiprocessor to one CTA: attention's chunks, two consumers or a small allocation none; where they do,
+    their program's scratch holds its hand-off of each step's factors, a row of the sums' each, in its
+    shared memory (`factors`)."""
+    from dew.nn.kernels.templates import corrections, mosaic_sm100
+
+    def doubled(family, sums):
+        family.update(sums[0], lambda value: value * 2, first=32, columns=32)
+
+    x, w = _chunk_operands(3, 4)
+    sums, twice = map(np.asarray, _chunk_products(x, w, groups=2, interpret=INTERPRETED, keep=True,
+                                                   after=doubled))
+    x32, w32 = np.asarray(x, np.float32), np.asarray(w, np.float32)
+    product_ = x32 @ w32
+    # Each step's products added, then the block doubled: its initial value and each step's product doubled
+    # as many times as steps follow it, and once more.
+    expected = 3 + product_
+    block = np.full((x.shape[0], 32), 3.0, np.float32)
+    for step in range(3):
+        depth = slice(step * CHUNK_DEPTH, (step + 1) * CHUNK_DEPTH)
+        block = 2 * (block + (x32[:, depth] @ w32[depth])[:, 32:64])
+    expected[:, 32:64] = block
+    np.testing.assert_array_equal(sums, expected)
+    np.testing.assert_array_equal(twice, 5 + 2 * product_)
+    with generation.assumed("sm100"):
+        limit = generation.gpu_target().tmem_columns
+        joined = [corrections.joined(family, consumers, columns, limit)
+                  for family, consumers, columns in ((mosaic_sm100.CHUNKS_RESCALED, 1, limit // 2 + 1),
+                                                     (mosaic_sm100.CHUNKS, 1, limit // 2 + 1),
+                                                     (mosaic_sm100.CHUNKS_RESCALED, 2, limit),
+                                                     (mosaic_sm100.CHUNKS_RESCALED, 1, 32))]
+        planned = [(family.product_scratch(consumers, (64,), sums=(256, 256)), family)
+                   for family, consumers in ((mosaic_sm100.CHUNKS_RESCALED, 1), (mosaic_sm100.CHUNKS, 1),
+                                             (mosaic_sm100.CHUNKS_RESCALED, 2))]
+    assert joined == [((corrections.CORRECTION, 1),), (), (), ()], joined
+    held = [(scratch["factors"][0].shape, all(any(each is buffer for buffer in family.product_shared(scratch))
+                                              for each in scratch["factors"]))
+            for scratch, family in planned if "factors" in scratch]
+    assert held == [((2, 128), True)], held
+    # As a B200 lowers it: the tile read in the WGMMA layout, its pieces joined and stored back; and the whole
+    # tile rescaled at once, as `corrections.rescaled` takes a chunks family's (no zero-sized piece beside).
+    def halved(family, sums):
+        corrections.rescaled(family, sums[1], lambda value: value / 2)
+
+    for after in (doubled, halved):
+        lowered_for(functools.partial(_chunk_products, groups=2, keep=True, after=after, interpret=False),
+                    tuning.shapes((x, w)), "sm100")
 
 
 @INTERPRETS
@@ -2165,6 +2223,23 @@ def test_a_claiming_launchs_planned_shared_memory_is_what_its_persist_scopes():
     # Two claims of a grid index (int32), and two 16-byte answers, each array aligned, and eight barriers.
     alignment, barrier = resources.SMEM_ALIGNMENT, resources.BARRIER_BYTES
     assert planned[1] - planned[0] == 2 * alignment + 8 * barrier
+
+
+def test_a_bodys_residues_walk_a_callee_shared_at_every_level_once_a_level():
+    """`provenance.congruences` of a body whose every level calls one jitted body twice states its result's
+    residue (even, as its innermost body's product by two is), walking the shared callee once a level: 30
+    levels, which walked once a path are a billion walks (a launch count's analysis under a hook's nested
+    calls)."""
+    from dew.nn.kernels.templates import provenance
+
+    def level(inner):
+        return jax.jit(lambda x: inner(x) + inner(x))
+
+    nested = jax.jit(lambda x: x * 2)
+    for _ in range(30):
+        nested = level(nested)
+    closed = jax.make_jaxpr(nested)(jnp.int32(0))
+    assert provenance.congruences(closed.jaxpr)[closed.jaxpr.outvars[0]] == (0, 2)
 
 
 def test_a_tcgen05_family_turned_to_a_count_is_one_family_a_count_and_refuses_row_tiled_scale_slots():

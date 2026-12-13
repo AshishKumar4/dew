@@ -99,7 +99,8 @@ if TYPE_CHECKING:
 
 
 
-_UNBUILT: contextvars.ContextVar[bool] = contextvars.ContextVar('gemm_unbuilt', default=False)
+_UNBUILT: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar('gemm_unbuilt', default=False))
 """Whether the calls traced here are weighed, not built (`unbuilt`)."""
 
 

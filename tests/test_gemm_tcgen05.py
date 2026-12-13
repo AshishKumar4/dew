@@ -554,3 +554,32 @@ def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
                                                                                 tiling.Tiles)}
     assert (grouped_matmul.MosaicGmm, "tcgen05.pair") in side_by_side, side_by_side
     assert (grouped_matmul.MosaicTgmm, "tcgen05.pair") not in side_by_side, side_by_side
+
+
+def test_a_launch_walking_a_fixed_wave_of_programs_takes_no_claimed_tile():
+    """A claimed tile (`Tiles.claimed`) is taken only by a launch scheduling its claims through its grid and
+    `persist` (`mosaic_gpu.gmm`'s): a grouped forward's, as it takes the tile unclaimed; never a kernel
+    gradient's or a symmetric product's, each a fixed wave of programs (`mosaic_tgmm.tgmm`, `syrk.syrk`),
+    which took a claimed tile's budget and launched it unclaimed."""
+    from dew.nn.kernels.templates.gemm import syrk
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+    forward, gradient = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
+    taken = []
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        for op, bound in ((forward, forward.bind(bf16((4096, 4096)), bf16((1, 4096, 4096)), sizes,
+                                                 out_dtype="float32", trans_rhs=False, interpret=False)),
+                          # Dense, its rows' stage read as loaded: no stage a role rewrites, which a claim
+                          # refuses apart.
+                          (gradient, gradient.bind(bf16((4096, 4096)), bf16((4096, 4096)), sizes, (),
+                                                   out_dtype="float32", interpret=False, dense=True)),
+                          (syrk.MOSAIC_SYRK, syrk.MOSAIC_SYRK.bind(bf16((1, 4096, 4096)), None,
+                                                                  transpose=False, out_dtype="bfloat16",
+                                                                  interpret=False))):
+            tile = dataclasses.replace(op.derived(bound, target), cluster=1, splits=1, pingpong=False,
+                                       family="tcgen05")
+            taken.append((op.candidate(bound, tile, target),
+                          op.candidate(bound, dataclasses.replace(tile, claimed=True), target)))
+    assert taken == [(True, True), (True, False), (True, False)], taken

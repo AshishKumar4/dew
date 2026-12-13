@@ -128,6 +128,12 @@ class _Facts[Fact]:
         """Each loop's carries its trips agree on, by the loop and its entering carries (`_looped`)."""
         return {}
 
+    @functools.cached_property
+    def called(self) -> dict[Hashable, list]:
+        """Each call's outputs' facts, by its callee, its operands' facts and the layer it noted into
+        (`_nested`): the callee and layer alive while the analysis runs, which holds this."""
+        return {}
+
 
 class _Layouts(_Facts[fragments.FragmentedLayout]):
     """A value's register layout (`layouts`), its `elementwise` operations' and `reductions`' as a count
@@ -334,8 +340,16 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
                        (body, tuple(consts), len(xs)))
         return kept + [None] * (len(outs) - len(kept))
     if inner is not None:
-        # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one.
-        return _propagated(inner, given, found, facts)
+        # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one;
+        # in a value-keyed analysis (residues, not a call site's layouts) once a callee, operands' facts and
+        # layer, so a body several sites call at every level of a nest is walked once a level, not once a
+        # path (its values noted alike again, which joining keeps).
+        if isinstance(facts, _Layouts):
+            return _propagated(inner, given, found, facts)
+        called = (id(inner), tuple(given), id(found))
+        if (outs := facts.called.get(called)) is None:
+            outs = facts.called[called] = _propagated(inner, given, found, facts)
+        return list(outs)
     if primitive is lax.optimization_barrier_p:
         # Its operands themselves, one for one: the barrier orders, it holds each value as it is (its
         # lowering's, Mosaic GPU's), so a load's layout reaches the atomic add after it.

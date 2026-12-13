@@ -461,6 +461,8 @@ def called_name(name: str, equation) -> str:
     program, portable = kept_lowerings.hooked_program(body)
     final = _digest(f"{digest}|{program!r}")
     took = launch_name(kernel, final, index)
+    if not portable:
+        _log.debug("kernel %s calls a hook of a local program: kept by none", took)
     with _GUARD:
         first = _KERNELS.get(name)
         # An identity-only parameter cannot be kept across processes. Keep its canonical label
@@ -572,12 +574,39 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
             launch.kernels[kernel] = model
         if pending.hooked:
             pending.provisional.add(took)
+        if _KERNELS.get(took, stated) not in (stated, None):
+            _said_twice(took, pending.context)
+        elif _log.isEnabledFor(logging.DEBUG):
+            _FIRST_CONTEXTS.setdefault(took, pending.context)
         _KERNELS[took] = stated if _KERNELS.get(took, stated) == stated else None
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
         # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
         _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,
                                                       identity=identity if body is None else body))
     return took
+
+
+_FIRST_CONTEXTS: "dict[str, PriceContext | None]" = {}
+"""Each kernel's name's first context (`_Pending.context`), held where `_log` debugs alone (`_said_twice`)."""
+
+
+def _said_twice(took: str, context: "PriceContext | None") -> None:
+    """A kernel's name its launch gave from a second context, which no store keys from here on (its
+    lowerings and counts made afresh at each call), logged with the parts of the two contexts that differ."""
+    if not _log.isEnabledFor(logging.DEBUG):
+        return
+    first = _FIRST_CONTEXTS.get(took)
+    if first is None or context is None:
+        _log.debug("kernel %s named from two contexts, one unstated: kept by none", took)
+        return
+    # Each JAX state by its place and name (several share one: every user context's is "user_context"),
+    # each other part whole: the first's and this one's, where they differ.
+    pairs = [*((f"{at}:{name}", (before, after)) for at, ((name, before), (_, after))
+               in enumerate(zip(first.jax_states, context.jax_states, strict=False))),
+             *((field.name, (getattr(first, field.name), getattr(context, field.name)))
+               for field in dataclasses.fields(context) if field.name != "jax_states")]
+    _log.debug("kernel %s named from two contexts, kept by none: %s", took,
+               {name: pair for name, pair in pairs if pair[0] != pair[1]})
 
 
 def counted(took: str, model: "RegisterModel") -> None:

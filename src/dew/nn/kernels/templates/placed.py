@@ -72,6 +72,7 @@ class Tcgen05Placed(Tcgen05Rings):
     places_on_role = True
     issues_ahead = True
     rescales_kept = True
+    rescale_columns = corrections.RESCALED_COLUMNS
     rewalks = False
     consumers = 2
     product_control = Tcgen05ChunksIssuer.product_control
@@ -127,9 +128,7 @@ class Tcgen05Placed(Tcgen05Rings):
         """Whether this launch places its sums' rescales on a dedicated warpgroup (`corrections.CORRECTION`):
         derived from `consumers == 1` and the rounded TMEM allocation already capping residency to 1 CTA/SM
         against `tmem_limit`, so joining it costs zero residency."""
-        if not (self.rescales_kept and consumers == 1 and 0 < tmem_columns <= tmem_limit):
-            return False
-        return tmem_limit // resources.tensor_memory_allocated(tmem_columns) <= 1
+        return corrections.takes_correction(self, consumers, tmem_columns, tmem_limit)
 
     def walk_own[R](self, streams, views: dict, own: tuple, streamed: tuple, wg,
                     walk: Callable[..., R], *, between=None, counted=0, common: bool = False) -> R:

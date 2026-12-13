@@ -874,6 +874,11 @@ class Issuer[Accumulator](abc.ABC):
     inference walk's among them (tcgen05's rows, a row a lane, a block of its columns at a time); else only a
     walk whose sums take no factor keeps them (the training walk's split sums, tcgen05's chunks)."""
 
+    rescale_columns: int | None = None
+    """The kept sums' columns an in-place rescale takes at once (`corrections.rescaled`): a block where a
+    thread holds its rows' columns beside a step's other values (tcgen05's rows), None where the whole tile
+    is read and stored at once (tcgen05's chunks, whose tile's columns are no column slice of it)."""
+
     rewalks: bool = True
     """Whether its program takes the fold's masked natural rewalk in place (`algebra.walked_launches`'
     `in_place`, its outputs' rows written where a flag keeps them); else the rewalk runs on the device's

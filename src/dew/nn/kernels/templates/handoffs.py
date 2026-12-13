@@ -133,6 +133,12 @@ class AsyncRef:
     def release(self, turn: rings.Turn) -> None:
         plgpu.barrier_arrive(self.empty.at[turn.slot])
 
+    def given_back(self, turn: rings.Turn) -> None:
+        """The producing role's wait for `turn`'s buffer given back (`release`), where what it does next reads
+        what the reading role did before it gave it back (the recurrence's write product onto the sums its
+        correction warpgroup rescaled); a later `put` or `drain` waits on that phase done."""
+        plgpu.barrier_wait(self.empty.at[turn.slot], phase=turn.rotation)
+
     def drain(self, turns) -> None:
         """The producing role's wait, past its last of `turns` puts, for the give-backs no later put waited
         for (`rings.drained`), so every empty barrier ends at the phase its waiters saw and a later scope's
