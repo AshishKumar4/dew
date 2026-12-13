@@ -2138,15 +2138,15 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         def held(rows: int, length: int) -> int:
             return RowPlan.over(weights_mesh, rows).count * length
 
-        def kept(key, width: int | None) -> bool:
+        def kept(key, width: int) -> bool:
             # A width settled above its mesh's cap, but a pass of one device batch, is admitted again.
             room = self._tokens.get(mesh)
-            return width is not None and (room is None or width <= least
-                                          or held(width, key[1].length) <= room)
+            return room is None or width <= least or held(width, key[1].length) <= room
 
         scoring.before_admission()  # Past the pool's warm-up joined, every process reads its widths alike.
         # Each width read once: another thread's admission overwrites one, never takes one out.
-        chosen = {key: width for key in keys if kept(key, width := self._widths.get(key))}
+        chosen = {key: width for key in keys
+                  if (width := self._widths.get(key)) is not None and kept(key, width)}
         if len(chosen) == len(set(keys)):
             return [chosen[key] for key in keys], ()
         warmed = set()
