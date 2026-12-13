@@ -140,11 +140,12 @@ class Exponents:
     def raised(self, lane: Lane) -> Iv:
         """`algebra.raised(hi, lo)` at each position: the decay from the chunk's start; where the lane's
         decays are plain (`Lane.plain_decays`), exp2 of the prefix as one fp32 operand (`plain_decay`), its
-        limbs' sum rounded once where it has two."""
+        limbs' sum rounded once where it has two, at the lane's reach over a whole exponent
+        (`plain_reach`)."""
         if lane.plain_decays:
             summed = 0.0 if lane.rounded_prefix else 2.0 ** -24 * (np.abs(self.exact) + self.bound)
             spread = self.bound + summed
-            return exp2(outward(self.exact - spread, self.exact + spread), lane)
+            return exp2(outward(self.exact - spread, self.exact + spread), lane, plain=True)
         spread = self.bound + FRACTION
         return raised_exponent(outward(self.exact - spread, self.exact + spread), lane)
 
