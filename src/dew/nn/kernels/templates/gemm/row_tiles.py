@@ -174,8 +174,8 @@ def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, firs
     before = through - counts
     matrix = xp.minimum(group, lengths.shape[0] - 2) + first
     if xp is np:
-        return _owned(np.asarray(through), np.asarray(before), TileGroup(group, first_rows, starts, ends, matrix),
-                      tile, tiles)
+        groups = TileGroup(group, first_rows, starts, ends, matrix)
+        return _owned(np.asarray(through), np.asarray(before), groups, tile, tiles)
     slot = jnp.arange(tiles, dtype=np.int32)[:, None, None]
     owns = (before[None, None, :] <= slot) & (slot < through[None, None, :])
     column = jnp.arange(len(TileGroup._fields), dtype=np.int32)[None, :, None]
