@@ -621,9 +621,7 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
 
     # The forward's kernel chosen once, its route reported once, whichever rule traces it.
     forward = kernel_of('forward')
-
-    def chosen(product: str, **held) -> str:
-        return forward if product == 'forward' else kernel_of(product, **held)
+    chosen = functools.partial(_forward_as, forward, kernel_of)
 
     def apart(operands, walked, gate, weight):
         out, final = _per_product(chosen, run, *operands, *walked, parameters=parameters, decay=decay)
