@@ -350,6 +350,39 @@ class Form(NamedTuple):
                 f"narrowed={self.narrowed!r})")
 
 
+class QuantizeStage(NamedTuple):
+    """A product's quantizing epilogue stage (`quantize_stage`): its recipe ('mxfp8', 'nvfp4', a
+    `QuantizedRows`' own), its block, and its two stored outputs' forms in the stated quantize's order, the
+    codes then the scales (`Hooks.out_forms`: NVFP4's codes two a byte, the scales one a row a block stored
+    transposed, as a next block-scaled product reads them, transposed back to the quantize's layout after
+    the launch); NVFP4's supplied tensor scale, its third output, passes through, a side the stage reads."""
+
+    recipe: str
+    block: int
+    forms: tuple[Form | None, ...]
+
+
+def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
+    """The quantizing epilogue stage a stated block-scaled quantize (`derivative_kinds.Quantized`:
+    `formats.MxFp8.quantized`, `formats.NvFp4Block.quantized`) is to a product of `shape` (`[rows, columns]`):
+    its values the product's shape, its blocks along the product's columns, no live-row bound (a codec reads
+    every row), and NVFP4's tensor scale supplied (`QuantizedRows` reads it as a side; a scale of the values'
+    own reduces the whole tensor first). None for any other equation: a region's grammar asks it of the
+    equation after a product's epilogue (`dew.algebra.fusion`), the region ending there, its outputs the
+    stage's."""
+    from dew.nn import derivative_kinds
+
+    kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
+    if (not isinstance(kind, derivative_kinds.Quantized) or kind.transposed or kind.masked
+            or (kind.format == "nvfp4") != kind.scaled):
+        return None
+    values, *scales = (getattr(var.aval, "shape", None) for var in equation.invars)
+    if values != tuple(shape) or len(shape) != 2 or shape[1] % kind.block or scales != [()] * kind.scaled:
+        return None
+    codes = Form(2, packed=True) if kind.format == "nvfp4" else None
+    return QuantizeStage(kind.format, kind.block, (codes, Form(kind.block, transposed=True)))
+
+
 def forms_of(out_forms: tuple | None, dtypes: tuple) -> tuple:
     """Each of a call's outputs' form (`Hooks.out_forms`, each a `Form` or its fields' tuple), the outputs'
     `dtypes` its several outputs' (`out_dtypes`): None for a tile of its own; none stated, every output a
