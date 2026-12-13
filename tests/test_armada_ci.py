@@ -68,7 +68,7 @@ def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
         process.wait()
     # The waiting thread sleeps in the kernel, and the computing one used ten times its CPU at least: a
     # sleeping thread may be charged a clock tick (0.01 s) on a busy host, so no reading of its time is
-    # exactly none (train 805: 0.01 s against the computing thread's 1.0).
+    # exactly none (0.01 s against the computing thread's 1.0).
     waiting, spinning = threads[process.pid], threads[computing]
     assert (waiting.state, waiting.waits != "0") == ("S", True), waiting
     assert spinning.cpu >= 10 * max(waiting.cpu, 0.01), (spinning, waiting)

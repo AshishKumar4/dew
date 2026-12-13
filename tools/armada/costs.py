@@ -406,8 +406,8 @@ def slowest(timings: Mapping[str, float]) -> float:
     """How many times its measured seconds a site's map task takes on the slowest CPU class that served the
     sites' map tasks (`paces`); 1 where no class ran slower or none beside it. A task drawing past its
     mark's declared count fits `SITE_TARGETS` on that class (`Cost.cut`): placed there it is no longer than a
-    declared one on the common class (train 1598: the EPYC 7713s, 239 of its 5,151 tasks, took a median 1.98
-    times the 9684Xs' seconds)."""
+    declared one on the common class (the slowest class's tasks have taken about twice the fastest's
+    seconds)."""
     return max([1.0, *paces(timings).values()])
 
 
