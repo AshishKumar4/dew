@@ -500,6 +500,26 @@ def test_a_fast_fused_backward_past_the_folds_reach_is_the_four_statistic_forms_
 
 
 @INTERPRETS
+def test_an_mha_fused_pairs_fp32_gradients_are_its_typed_ones_interpreted():
+    """An MHA's fused pair (the folded launch beside the 4-statistic one) storing dK/dV in fp32
+    (`rounded=False`), its interpreted dQ a copy a consumer as many as dK/dV's pair: its dK/dV rounded to bf16
+    are the typed call's exactly, each the same sums rounded once."""
+    keys = jax.random.split(jax.random.key(0), 4)
+    q, k, v, dout = (0.5 * jax.random.normal(key, (1, 128, 2, 64), jnp.bfloat16) for key in keys)
+    spans = template.spans(128, 128, 1, causal=True)
+    pin = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
+    with generation.assumed("sm90", interpreted=True), _pinned(backward=pin):
+        _, *saved = attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.SPLIT,
+                                             interpret=True)
+        wide, typed = (attention_mosaic.backward(q, k, v, spans, None, dout, residuals=tuple(saved),
+                                                 accurate=False, interpret=True, rounded=rounded)
+                       for rounded in (False, True))
+    assert wide.key.dtype == jnp.float32
+    for name in ("key", "value"):
+        assert jnp.array_equal(getattr(wide, name).astype(jnp.bfloat16), getattr(typed, name)), name
+
+
+@INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
     """Prescaled fast fused backward, sm90/sm80 shared-keys & strip-width parity, sm120 single TMA issuer,
     and row 15721 one-slot cp.async refill ordering."""
