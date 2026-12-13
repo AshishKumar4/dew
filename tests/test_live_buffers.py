@@ -103,7 +103,7 @@ def test_a_program_beyond_what_xla_serializes_holds_no_module_to_read(monkeypatc
     assert [compiling.left_at_run(each) for each in (here, ahead, dews, tpus)] == [False, True, False, False]
     said.append((said[0][0], 13))  # the same words as an INTERNAL error: no program past serialization
     with pytest.raises(jax.errors.JaxRuntimeError):
-        hlo_module(here)
+        hlo_module(lowered(jax.devices()[0]).compile())  # One no read has found past it (each is tried once).
 
 
 

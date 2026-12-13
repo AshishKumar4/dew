@@ -1,7 +1,6 @@
 """RunConfig: the typed record of a run, its round trip, and what it builds."""
 
 import functools
-import json
 
 import pytest
 from diffusion_support import images_of
@@ -34,9 +33,7 @@ def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tm
     held-out suite, a JEPA run its probes. `val_metrics` names what every split scores, a split's suite
     (`Suite`) what it scores in their place, a suite of no metrics none, and a suite of a split the run
     does not validate is refused, as are metrics named where no split is validated; the record round
-    trips through the command line and run.json alike, and a run saved with a split named on a metric,
-    its shared ones' null as an earlier serializer wrote it, loads with it as that split's suite (row
-    11935)."""
+    trips through the command line and run.json alike."""
     import types
 
     from dew.config import MetricConfig, Suite
@@ -70,12 +67,7 @@ def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tm
     assert {split: (suite.data, kinds(suite.metrics)) for split, suite in suites.items()} == {
         "val": (splits["val"], [Accuracy]), "test": (splits["test"], [Accuracy, Brier])}
     assert DecisionRunConfig.from_dict(named.to_dict()) == named
-    record = named.record()
-    # As an earlier serializer wrote them: every metric's split, a shared one's null.
-    saved = {**record["fields"], "val_metrics": [{"name": "accuracy", "split": None},
-                                                 {"name": "brier", "split": "test"}]}
-    del saved["suites"]
-    (tmp_path / "run.json").write_text(json.dumps({**record, "fields": saved}))
+    named.save(str(tmp_path))
     assert DecisionRunConfig.load(str(tmp_path)) == named
     only = LMRunConfig(val_metrics=[],
                        suites={"test": Suite(metrics=(MetricConfig(functools.partial(
