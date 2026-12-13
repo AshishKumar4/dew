@@ -19,7 +19,8 @@ from jax.core import ShapedArray
 from dew.nn import programs
 from dew.nn.backbones.decoder_block import RematPolicy
 from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
-from dew.nn.residuals import RESIDUALS
+from dew.nn.protocols import StatesRecompute
+from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, RESIDUALS, Residual
 
 MICROBATCH_ROWS = "microbatch_rows"
 """The name the step gives each array of the microbatch it reads (`dew.training.distributed.microbatch`): the
@@ -528,3 +529,30 @@ def chosen(offered: Sequence[tuple[str, int, int]], room: int) -> list[tuple[str
             taken.append((name, held))
             used += held
     return taken
+
+
+@runtime_checkable
+class MarksResiduals(Protocol):
+    """A model that names the values its layers can mark for their backward (`dew.nn.residuals.Residual`)."""
+
+    def marked_residuals(self) -> frozenset[str]: ...
+
+
+RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_PROJ, *DELTA_RESIDUALS,
+                                       *MEMORY_RESIDUALS})
+"""The values a recurrence's layers name for their backward (`dew.nn.residuals`): its scan, short conv, a
+delta rule's projections, decay, inverse and memory, an in-context memory's carry and chunks; recomputed, each
+replays its sequential scan or conv, which reads memory far more than it computes (`FitSearch.lighter`)."""
+
+
+def recurrent_drops(modules: Sequence[nn.Module]) -> frozenset[str] | None:
+    """The recurrence's values (`RECURRENT`) `modules` mark that their remat recomputes, None where no one
+    statement says what they recompute (`StatesRecompute`)."""
+    stated = {module.recompute_statement() for module in modules if isinstance(module, StatesRecompute)}
+    if len(stated) != 1:
+        return None
+    (said,) = stated
+    marks: frozenset[str] = frozenset().union(*(module.marked_residuals() for module in modules
+                                                if isinstance(module, MarksResiduals)))
+    marked = RECURRENT & marks
+    return marked.intersection(said.recompute) if said.save is None else marked - said.save

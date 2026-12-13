@@ -20,7 +20,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import jax.extend.core as jcore
@@ -56,13 +56,12 @@ from dew.nn.protocols import (
     RecomputeStatement,
     StatesRecompute,
 )
-from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, Residual
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window
 from dew.telemetry.compiles import Costs, called_name, owning
-from dew.telemetry.instrumentation import compiled_memory, weight_gathers
+from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
 from dew.training.distributed import batch_divisor
@@ -555,44 +554,6 @@ def _stated(rung: Rung) -> RecomputeStatement | None:
     return next(iter(stated)) if len(stated) == 1 else None
 
 
-@runtime_checkable
-class MarksResiduals(Protocol):
-    """A model that names the values its layers can mark for their backward (`dew.nn.residuals.Residual`)."""
-
-    def marked_residuals(self) -> frozenset[str]: ...
-
-
-RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_PROJ, *DELTA_RESIDUALS,
-                                       *MEMORY_RESIDUALS})
-"""The values a recurrence's layers name for their backward (`dew.nn.residuals`): its scan, short conv, a
-delta rule's projections, decay, inverse and memory, an in-context memory's carry and chunks; recomputed, each
-replays its sequential scan or conv, which reads memory far more than it computes (`FitSearch.lighter`)."""
-
-
-def _recurrent_drops(rung: Rung) -> frozenset[str] | None:
-    """The recurrence's values (`RECURRENT`) its model marks that `rung` recomputes (`_stated`), None where
-    no one statement says what `rung` recomputes."""
-    said = _stated(rung)
-    if said is None:
-        return None
-    marks: frozenset[str] = frozenset().union(*(module.marked_residuals() for module in rung.modules
-                                                if isinstance(module, MarksResiduals)))
-    marked = RECURRENT & marks
-    return marked.intersection(said.recompute) if said.save is None else marked - said.save
-
-
-def roofline(program: jax.stages.Lowered, target: GpuTarget) -> float | None:
-    """The seconds one call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak and its
-    bytes over its memory's rate, as XLA's cost analysis counts them before it optimizes; None where `target`
-    states neither rate or the analysis counts nothing."""
-    peak, rate = target.bf16_peak, target.memory_rate
-    analysis = program.cost_analysis()
-    counted = analysis[0] if isinstance(analysis, list | tuple) else analysis
-    if not (peak and rate) or not counted:
-        return None
-    return max(float(counted.get("flops", 0.0)) / peak, float(counted.get("bytes accessed", 0.0)) / rate)
-
-
 def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
     """The seconds an update of `candidate`'s step at `split` microbatches takes at most (`roofline`): its
     microbatch's program each, its commit's once where it commits apart (`Candidate.commit`); None where
@@ -603,6 +564,17 @@ def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float
     if program is None or (candidate.commit is not None and commit is None):
         return None
     return split * program + (commit or 0.0)
+
+
+class Priced(NamedTuple):
+    """A fit's update as the search prices others against it (`FitSearch.repriced`): its device's `target`,
+    its `split`, its `seconds` (`update_seconds` with its weights' gathers) and the seconds each microbatch
+    gathers its weights in over a stated FSDP link (`gathered`, none unstated)."""
+
+    target: GpuTarget
+    split: int
+    seconds: float
+    gathered: float
 
 
 def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[Held], bool]] | None:
@@ -1619,7 +1591,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if (split := walked(candidates, index, self.fits_here,
                                     functools.partial(self.after, candidates), coarsest=0)) is not None:
                     self.asked = [rung]
-                    split = self.lighter(candidates, start, split, [])
+                    split = self.repriced(candidates, start, split, [])
                     return self.gathered_beside(self.rung_now(), split)
                 self.at(start)
         split, resumed = self.start_walked(candidates, first)
@@ -1629,14 +1601,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # gathered no place the climb reads, its name the sharded one's).
         self.asked = [start]
         if split is not None:
-            return self.gathered_beside(start, split)
+            split = self.repriced(candidates, start, split, [])
+            return self.gathered_beside(self.rung_now(), split)
         named = [self.rung()]
         try:
             if self.ruled_out(1):
                 raise _NoneFits
             split = self.climbed(candidates, start, resumed, named)
             if split is not None:
-                split = self.lighter(candidates, start, split, named)
+                split = self.repriced(candidates, start, split, named)
         except _NoneFits:
             split = None
         self.said(named)
@@ -1738,34 +1711,27 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 return split
         return self.untried(candidates, jumped, self.fits_here)
 
-    def lighter(self, candidates: Sequence[int], start: Rung, split: int, named: list[str]) -> int:
-        """The split the climb fit at (`split`, at the place it stands on), or a finer one at a lighter remat
-        where that is the faster update: a fit that recomputes a recurrence's values a lighter remat keeps
-        (`RECURRENT`), whose replay reads memory more than it computes, against more microbatches, which
-        read the weights again and gather them again. Each lighter remat of the start's ladder that keeps
-        more of them, one a remat, lightest first, at the fit's head, options and copies, over the finer
-        splits from the coarsest, each miss's forecast naming the next (`after`), while its update prices
-        below the fit's (`update_seconds`, beside the weights each microbatch more gathers whole, as the
-        fit's executable gathers them, `weight_gathers`, received over the run's FSDP link at its stated
-        rate, `gather_rate`: (n - 1) / n of them on n devices), every process alike; the first that fits
-        taken. A GPU's step alone is priced: on another device, one whose rates its target does not state,
-        or a mesh whose weights may split over other axes beside a stated FSDP link (`parameter_axes`), the
-        fit as it is (row 16509). Asked after a climb's fit and after the cold forecast's
-        (`prospective`), each of which takes the lightest place it reads as fitting at its coarsest split,
-        by what it predicts of memory alone."""
+    def repriced(self, candidates: Sequence[int], start: Rung, split: int, named: list[str]) -> int:
+        """The split the search fit at (`split`, at the place it stands on), or another place's where its
+        update is the faster (row 16509): the search takes the lightest remat that fits at its coarsest split,
+        by what it reads of memory alone, where fewer microbatches read and gather the weights fewer times and
+        more recompute more. A coarser split at the heavier remat its miss there reads as fitting
+        (`by_shortfall`), then finer splits at the lighter remats that keep a recurrence the fit replays
+        (`lighter`); each compiled only where its update's roofline is below the fit's (`Priced`), every
+        process alike, the first that fits taken. A GPU's step alone is priced: on another device, one whose
+        rates its target does not state, or a mesh whose weights split over other axes beside a stated FSDP
+        link (`parameter_axes`), the fit as it is. Asked after every search's fit, a start's walk's, the
+        cold forecast's (`prospective`) and a climb's."""
         from dew.nn.kernels.generation import device_target
         from dew.training._candidates import step_weights
 
-        fit = self.rung_now()
-        dropped = _recurrent_drops(fit)
-        finer = [each for each in candidates if each > split and not self.ruled_out(each)]
         device = self.mesh.devices.flat[0]
-        if not dropped or not finer or device.platform != "gpu":
+        others = [each for each in candidates if each != split and not self.ruled_out(each)]
+        if device.platform != "gpu" or not others:
             return split
         target = device_target(device)
         _, (candidate, executable, _), *_ = self.fits_at[self.rung()]
         fitted = update_seconds(candidate, split, target)
-        # Its weights gathered over other axes too, an FSDP link's rate prices none of them.
         weights = parameter_axes(self.mesh.axis_names)
         mixed = self.gather_rate and any(self.mesh.shape[axis] > 1 for axis in weights if axis != FSDP_AXIS)
         agreed = all(self.gather(fitted is not None and not mixed))
@@ -1775,30 +1741,71 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fsdp = self.mesh.shape.get(FSDP_AXIS, 1)
         gathered = 0.0 if gathers is None or not self.gather_rate else (
             sum(gathers.values()) * (fsdp - 1) / fsdp / self.gather_rate)
-        stands = keeping.unkept(fit.modules)
+        priced = Priced(target, split, fitted + split * gathered, gathered)
+        fit = self.rung_now()
         places = [start, *self.recomputing(start, self.narrow, self.ns_group)]
-        below = next((at for at, place in enumerate(places) if place.modules == stands), 0)
-        lighter = [dataclasses.replace(fit, modules=place.modules) for place in places[:below]
-                   if (kept := _recurrent_drops(place)) is not None and kept < dropped]
+        at = next((at for at, place in enumerate(places) if place.modules == keeping.unkept(fit.modules)), 0)
+        taken = self.coarser(candidates, places[at + 1:], split, named, priced)
+        return taken if taken is not None else self.lighter(candidates, places[:at], split, named, priced)
 
-        def cheaper(each: int) -> bool:
-            # Its update at `each` microbatches priced below the fit's on every process.
-            key = (each, self.rung())
-            if key not in self.lowered:
-                with handed(self.ahead):
-                    self.lowered[key] = self.lowering(each)
-            priced = update_seconds(self.lowered[key], each, target)
-            cost = None if priced is None else priced + (each - split) * gathered
-            if not all(self.gather(cost is not None and cost < fitted)):
-                return False
-            _log.info("the step fit recomputing %s at %d microbatches, priced %.3g s an update; compiling it "
-                      "at %s at %d, priced %.3g s", sorted(dropped), split, fitted, self.rung(), each, cost)
-            return True
+    def cheaper(self, split: int, priced: Priced) -> bool:
+        """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates
+        faster than the fit `priced` reads (`Priced`), every process alike."""
+        key = (split, self.rung())
+        if key not in self.lowered:
+            with handed(self.ahead):
+                self.lowered[key] = self.lowering(split)
+        seconds = update_seconds(self.lowered[key], split, priced.target)
+        cost = None if seconds is None else seconds + split * priced.gathered
+        if not all(self.gather(cost is not None and cost < priced.seconds)):
+            return False
+        _log.info("the step fit at %d microbatches updates in %.3g s by its roofline; compiling it at %s at "
+                  "%d, %.3g s", priced.split, priced.seconds, self.rung(), split, cost)
+        return True
 
-        for place in lighter:
+    def coarser(self, candidates: Sequence[int], heavier: Sequence[Rung], split: int, named: list[str],
+                priced: Priced) -> int | None:
+        """The next coarser split than the fit's at a heavier remat, at the fit's head and options: from the
+        one its miss there reads as fitting (`by_shortfall`: the lightest whose named drops cover the
+        shortfall), each heavier in turn while it updates faster (`cheaper`); the first that fits taken, None
+        where none is read, priced so or fits."""
+        fit = self.rung_now()
+        coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
+        miss = None if coarse is None else self.misses.get((self.rung(), coarse))
+        live = None if coarse is None else self.live.get((self.rung(), coarse))
+        missed = None if miss is None or live is None else (miss.shortfall // self.factor, live)
+        rungs = [dataclasses.replace(fit, modules=place.modules) for place in heavier]
+        _, read = self.by_shortfall(rungs, missed)
+        if read is None or coarse is None:
+            return None
+        for place in rungs[rungs.index(read):]:
+            self.at(place)
+            if not self.cheaper(coarse, priced):
+                break
+            if place not in self.asked:
+                self.asked.append(place)
+                named.append(self.rung())
+            if self.fits_here(coarse):
+                return coarse
+        self.at(fit)
+        return None
+
+    def lighter(self, candidates: Sequence[int], lighter: Sequence[Rung], split: int, named: list[str],
+                priced: Priced) -> int:
+        """The fit's split, or a finer one at a lighter remat that keeps more of a recurrence's values the fit
+        recomputes (`keeping.RECURRENT`), whose replay reads memory more than it computes: each, lightest
+        first, at the fit's head and options, over the finer splits from the coarsest, each miss's forecast
+        naming the next (`after`), while it updates faster (`cheaper`); the first that fits taken."""
+        fit = self.rung_now()
+        dropped = keeping.recurrent_drops(fit.modules)
+        finer = [each for each in candidates if each > split and not self.ruled_out(each)]
+        for place in (dataclasses.replace(fit, modules=place.modules) for place in lighter):
+            kept = keeping.recurrent_drops(place.modules)
+            if not dropped or not finer or kept is None or not kept < dropped:
+                continue
             self.at(place)
             index: int | None = 0
-            while index is not None and cheaper(finer[index]):
+            while index is not None and self.cheaper(finer[index], priced):
                 if place not in self.asked:
                     self.asked.append(place)
                     named.append(self.rung())

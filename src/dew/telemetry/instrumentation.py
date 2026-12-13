@@ -21,7 +21,7 @@ import re
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from typing import NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -33,6 +33,9 @@ from dew.telemetry.compiles import (
     count_compilation_cache as count_compilation_cache,
 )
 from dew.telemetry.trace import collective
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.targets import GpuTarget
 
 # A multiply-add is two FLOPs.
 _MAC = 2
@@ -1451,3 +1454,15 @@ def model_flops_utilization(
     if peak is None:
         return None
     return flops_per_step / step_time / peak
+
+
+def roofline(program: jax.stages.Lowered, target: "GpuTarget") -> float | None:
+    """The seconds one call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak and its
+    bytes over its memory's rate, as XLA's cost analysis counts them before it optimizes; None where `target`
+    states neither rate or the analysis counts nothing."""
+    peak, rate = target.bf16_peak, target.memory_rate
+    analysis = program.cost_analysis()
+    counted = analysis[0] if isinstance(analysis, list | tuple) else analysis
+    if not (peak and rate) or not counted:
+        return None
+    return max(float(counted.get("flops", 0.0)) / peak, float(counted.get("bytes accessed", 0.0)) / rate)
