@@ -652,18 +652,24 @@ MEASURED_GENERATIONS: frozenset[str] = frozenset({"sm80", "sm90"})
 XLA's batched dot on an A100 and a GH200, the Gram and the polynomial, across every stacked square and
 rectangular cell timed (the ragged 4 x 150 cells, no whole tile, slower)."""
 
+FP32_MEASURED: frozenset[str] = frozenset({"sm80"})
+"""Generations where a receipt timed the fp32-storing Gram ahead of XLA's dot too, by the same whole-tile wave
+rule (an A100's at 2560 x 9216, both orientations; a 1024 x 2560 Gram, short of a wave, behind it)."""
+
 
 def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype, *, transpose: bool,
              out_dtype=None, polynomial: bool = False) -> bool:
     """Whether a symmetric product `(target, shape, transpose, dtype, out_dtype)`, a Gram or its polynomial
     (`polynomial`: `shape` the square `[g, m, m]`), is admitted by the derived whole-tile bf16 shape-class
     rule on measured generations (`MEASURED_GENERATIONS`, rows 11941, 12163, 5972): whole square super-tile
-    `m` and step `k`, filling at least one SM wave of upper-triangle CTAs."""
+    `m` and step `k`, filling at least one SM wave of upper-triangle CTAs; bf16 stored, or fp32 where a
+    receipt timed it (`FP32_MEASURED`)."""
     if targets.tpu(target) or target.generation not in MEASURED_GENERATIONS:
         return False
     in_dtype = jnp.dtype(dtype)
     resolved_out = in_dtype if out_dtype is None else jnp.dtype(out_dtype)
-    if in_dtype != jnp.bfloat16 or resolved_out != jnp.bfloat16:
+    stored = (jnp.bfloat16, jnp.float32) if target.generation in FP32_MEASURED else (jnp.bfloat16,)
+    if in_dtype != jnp.bfloat16 or resolved_out not in stored:
         return False
     g, m, k = (shape[0], shape[2], shape[1]) if transpose else shape
     tile = derive_syrk((g, m, k), in_dtype, resolved_out, target, transpose=transpose, polynomial=polynomial)

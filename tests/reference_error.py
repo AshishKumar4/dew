@@ -147,7 +147,7 @@ from dew.parity import (
     PARITY,
     RECORDED_KINDS,
     RESOLUTION,
-    ROW_FACTOR,
+    ROW_FACTOR as ROW_FACTOR,
     SIZING_FROM,
     UPPER_TAIL,
     WRITTEN,
@@ -199,21 +199,6 @@ def ieee_fixture(path) -> dict[str, np.ndarray]:
     if recorded != "ieee":
         raise ValueError(f"{path} records {recorded!r} for its matmuls, not 'ieee'; regenerate it "
                          f"with IEEE matmuls")
-    return arrays
-
-
-def upstream_fixture(path) -> dict[str, np.ndarray]:
-    """The arrays of a port's upstream recording, refused unless its generator recorded the upstream at its
-    own default precision (`_dew_torch.precision.UPSTREAM_DEFAULT`): a port multiplies as its upstream does
-    at the default precision (fla's Triton dots an fp32 product as one TF32), so its reference is the
-    upstream's own arithmetic, like with like, never one a switch made IEEE (`ieee_fixture`'s, every other
-    reference's)."""
-    from _dew_torch.precision import UPSTREAM_DEFAULT
-
-    arrays, recorded = _stored_precision(path)
-    if not recorded.startswith(UPSTREAM_DEFAULT):
-        raise ValueError(f"{path} records {recorded!r} for its matmuls, not its upstream at its own default "
-                         "precision; regenerate it with no precision switch set")
     return arrays
 
 
@@ -2247,33 +2232,6 @@ def assert_as_exact_over_orders(dew, reference, label: str) -> None:
     assert within(mine, FACTOR * theirs), (
         f"{label}: dew is {mine:.3e} from float64 (rms over {ORDERS} orders), the reference "
         f"{theirs:.3e} (allowed {FACTOR} times it)")
-
-
-def assert_rows_as_exact_over_orders(dew, reference, label: str, sizes=None) -> None:
-    """Each row held over ORDERS rounding orders, beside `assert_as_exact_over_orders`'s global RMS:
-    `dew` and `reference` `[ORDERS, rows]` hold each order's distance of each row from float64, and
-    `sizes` `[rows]` each row's float64 size (its terms', `row_errors`), one where none is given. Each
-    row's RMS over the orders over its size, Dew's worst within ROW_FACTOR of the reference's worst,
-    as `rows_over` holds one draw."""
-    _assert_rows_over_orders(dew, np.asarray(reference, np.float64)[None], label, sizes)
-
-
-def _assert_rows_over_orders(dew, members, label: str, sizes=None) -> None:
-    """`assert_rows_as_exact_over_orders` against the worst of `members` `[members, ORDERS, rows]`
-    at each row."""
-    dew, members = np.asarray(dew, np.float64), np.asarray(members, np.float64)
-    assert members.shape[1:] == dew.shape and dew.shape[0] == ORDERS, (
-        f"{label}: {dew.shape} and {members.shape[1:]} rows over orders, the rule takes {ORDERS} orders")
-    sizes = np.ones(dew.shape[1]) if sizes is None else np.asarray(sizes, np.float64)
-    sized = sizes > 0
-    if not sized.any():
-        return  # every row is float64 zero: this rule sizes a row by its float64 value and holds none
-    mine = np.sqrt(np.mean(np.square(dew), axis=0))[sized] / sizes[sized]
-    theirs = np.max(np.sqrt(np.mean(np.square(members), axis=1)), axis=0)[sized] / sizes[sized]
-    worst, their_worst = float(np.max(mine)), float(np.max(theirs))
-    assert within(worst, ROW_FACTOR * their_worst), (
-        f"{label}: dew's worst row is {worst:.3e} from float64 (rms over {ORDERS} orders, over its size), "
-        f"the reference's {their_worst:.3e} (allowed {ROW_FACTOR:g} times it)")
 
 
 def assert_computes_the_oracle(reference_in_float64, truth, label: str, *, roundings: int) -> None:

@@ -893,10 +893,8 @@ def _decoder_layout(decoder: CausalTransformer) -> Mapping[str, object] | Unwrit
     except decoder_parts.ExportRefused as refusal:
         return Unwritable(str(refusal))
     family = hf_decoders.families()[str(written['model_type'])]
-    missing = decoder_parts.unrouted(family, decoder, _decoder_variables(decoder))
-    if missing:
-        return Unwritable(f"{', '.join('/'.join(path) for path in missing)} has no tensor in the "
-                          f"{family.export_model_type} layout")
+    if (missing := decoder_parts.unrouted(family, decoder, _decoder_variables(decoder))) is not None:
+        return Unwritable(missing)
     return written
 
 

@@ -165,9 +165,12 @@ def test_the_sparse_latent_kernel_holds_every_order():
 
 
 def test_parallax_holds_every_order():
-    """Parallax attention holds every derivative order across `EDGES`."""
-    shape = (1, 16, 2, 16)
-    spans = template.spans(16, 16, 1)
+    """Parallax attention holds every derivative order across `EDGES`, its keys over two walked tiles
+    (`attention_parallax.KEY_TILE`), the second partial."""
+    queries, keys = 16, attention_parallax.KEY_TILE + 32
+    shape, keyed = (1, queries, 2, 16), (1, keys, 2, 16)
+    shapes = (shape, shape, keyed, keyed, keyed)
+    spans = template.spans(queries, keys, 1)
 
     def plain_parallax(query, second, key, second_key, value):
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
@@ -177,8 +180,8 @@ def test_parallax_holds_every_order():
         return jnp.einsum("bhqk,bkhd->bqhd", weights * (1 + mean - seconds), value)
 
     def p_inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([13690, seed], *(shape,) * 5, scale=scale),
-                normal_draw([13691, seed], *(shape,) * 5, scale=scale),
+        return (normal_draw([13690, seed], *shapes, scale=scale),
+                normal_draw([13691, seed], *shapes, scale=scale),
                 normal_draw([13692, seed], shape)[0])
 
     def parallax(query, second, key, second_key, value):
@@ -262,52 +265,3 @@ def test_the_narrowing_settle_holds_every_order():
         assert_contract(clip, (cx * scale,), (cdir * scale,), ccot, f"head clip {edge}", plain_fn=plain_clip)
 
 
-def test_jax_nns_range_safe_form_holds_every_order():
-    """`reference_scores` holds every derivative order and matches unguarded `scored` bit-for-bit."""
-    from dew.nn.attention import reference_scores, scored
-
-    def plain_scores(query, key):
-        return jnp.einsum("bqd,bkd->bqk", query, key) * query.shape[-1] ** -0.5
-
-    def scores(query, key):
-        return reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True)
-
-    def score_inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([13731, seed], (1, 8, 16), (1, 8, 16), scale=scale),
-                normal_draw([13732, seed], (1, 8, 16), (1, 8, 16), scale=scale),
-                normal_draw([13733, seed], (1, 8, 8))[0])
-
-    for edge, scale in EDGES.items():
-        assert_drawn_contract(scores, score_inputs, scale, f"range-safe scores {edge}",
-                              truth_fn=plain_scores, plain_fn=plain_scores)
-
-    def unguarded(query, key):
-        return scored("bqd,bkd->bqk", query, key, precision=None, dtype=query.dtype, scale_logits=True,
-                      safe=False)
-
-    q, k = normal_draw([14102, 0], (1, 8, 32), (1, 8, 32))
-    dq, dk = normal_draw([14102, 1], (1, 8, 32), (1, 8, 32))
-    tq, tk = normal_draw([14102, 2], (1, 8, 32), (1, 8, 32))
-    (ct,) = normal_draw([14102, 3], (1, 8, 8))
-    assert bool(jnp.array_equal(
-        jax.jit(lambda a, b, da, db: jax.jvp(scores, (a, b), (da, db))[1])(q, k, dq, dk),
-        jax.jit(lambda a, b, da, db: jax.jvp(unguarded, (a, b), (da, db))[1])(q, k, dq, dk)))
-    assert bool(jnp.array_equal(
-        jax.jit(lambda a, b, da, db, ta, tb: jax.jvp(
-            lambda x, y: jax.jvp(scores, (x, y), (da, db))[1], (a, b), (ta, tb))[1])(q, k, dq, dk, tq, tk),
-        jax.jit(lambda a, b, da, db, ta, tb: jax.jvp(
-            lambda x, y: jax.jvp(unguarded, (x, y), (da, db))[1],
-            (a, b), (ta, tb))[1])(q, k, dq, dk, tq, tk)))
-    grad_safe = jax.jit(jax.grad(
-        lambda a, b: jnp.sum(jax.jvp(scores, (a, b), (dq, dk))[1] * ct), argnums=(0, 1)))(q, k)
-    grad_plain = jax.jit(jax.grad(
-        lambda a, b: jnp.sum(jax.jvp(unguarded, (a, b), (dq, dk))[1] * ct), argnums=(0, 1)))(q, k)
-    assert all(bool(jnp.array_equal(a, b)) for a, b in zip(grad_safe, grad_plain, strict=True))
-    zeros = jnp.zeros((1, 1, 16), jnp.float32)
-    eq, ek = jnp.full((1, 1, 16), 2.0 ** 125, jnp.float32), jnp.ones((1, 1, 16), jnp.float32)
-    edk = jnp.concatenate([jnp.full((1, 1, 1), -4.0, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
-                          axis=-1)
-    etq = jnp.concatenate([jnp.full((1, 1, 1), 2.0 ** 127, jnp.float32), jnp.zeros((1, 1, 15), jnp.float32)],
-                          axis=-1)
-    second = jax.jvp(lambda a, b: jax.jvp(scores, (a, b), (zeros, edk))[1], (eq, ek), (etq, zeros))[1]
-    assert bool(jnp.array_equal(second, jnp.full((1, 1, 1), -(2.0 ** 127), jnp.float32)))

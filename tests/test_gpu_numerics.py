@@ -41,7 +41,7 @@ import test_schedulers as schedulers_tests
 import test_view_buffers as view_buffers
 from gpu_flow import Cell, covering, isolated, run_cells, when
 
-from dew.nn.kernels import grouped_matmul, grouped_triton, norm_swiglu
+from dew.nn.kernels import grouped_matmul, norm_swiglu
 from dew.nn.kernels.generation import triton_runs
 from tools.weighting_reference import TABLES
 
@@ -64,14 +64,10 @@ site, its programs the CPU's, which a GPU tier part's prepare, choosing every ke
 def numerics_cells(tmp_path_factory) -> list[Cell]:
     """The GPU's own arithmetic and driver facts, its encoders' compiles and a Dense layer's float64 terms."""
     return [
-        Cell("the GPU divides fp32 to the nearest float",
-             precision_policy.the_gpu_divides_fp32_to_the_nearest_float, fault=OWN),
         Cell("a correctly rounded division is IEEE division's at its edges on a GPU",
              precision_policy.divides_as_ieee_division_at_its_edges, fault=OWN),
         Cell("a correctly rounded division is IEEE division's on a GPU dividing approximately",
              precision_policy.divides_as_ieee_division_on_an_approximate_divider, fault=OWN),
-        Cell("a power of two's scaling rounds a subnormal result once on a GPU",
-             precision_policy.power2_rounds_a_subnormal_result_once, fault=OWN),
         Cell("APG holds its projection on a GPU", guidance_tests.apg_holds_its_projection, fault=OWN),
         *(Cell(f"min-SNR's weights are its authors' on a GPU: {case}, {table}",
                functools.partial(schedulers_tests.min_snr_weights_are_the_authors, case, table), fault=OWN)
@@ -141,7 +137,6 @@ def grouped_cells(_) -> list[Cell]:
                    kernel, width, features)),
                generation, native={"kernel": kernel.__name__})
           for kernel, width, features, generation in (
-              (grouped_triton.Gmm, 192, 320, None), (grouped_triton.Tgmm, 192, 320, None),
               (grouped_matmul.MosaicGmm, 768, 768, "sm90"), (grouped_matmul.MosaicTgmm, 768, 768, "sm90"))),
         *projection_cells(),
     ]

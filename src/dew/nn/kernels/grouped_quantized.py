@@ -371,6 +371,52 @@ class MosaicStepScaledTgmm(MosaicTgmm):
                        _column_scale_registers(ba, config, target))
 
 
+class MosaicMxTgmm(MosaicTgmm):
+    """`MosaicTgmm` of a block-scaled recipe's grouped kernel gradient (`gemm.block_scaled_gradient`): FP8 or
+    E2M1 operands rows-contiguous, each block of 32 (MXFP8) or 16 (NVFP4) rows scaled in the products
+    (`mosaic_tgmm.tgmm`'s `mx_scales`, `mosaic.Issuer.scaled_products`) on a family whose products take block
+    scales (tcgen05's), its tiles whole 128s of depth and columns, a step a group's 128-row block (`STEPS`:
+    whole steps of each group, as `k_major` reads them), and no split, pair, hook or exact sums: as
+    `MosaicMxGmm`'s forward over each group's rows contracted."""
+
+    STEPS: ClassVar[tuple[int, ...] | None] = (SCALE_DEPTH,)  # whole steps of each group's 128-row blocks
+    K_MAJOR: ClassVar[bool] = True
+    BLOCK_SCALED: ClassVar[bool] = True
+
+    @property
+    def _scaled(self) -> bool:
+        return True
+
+    def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array, prologue_operands: tuple = (),
+             gather: tuple | None = None, beside: tuple = (), *, out_dtype: str, interpret: bool,
+             hooks: Hooks = NO_HOOKS, exact_sums: bool = False, dense: bool = False, mx_scales: tuple = (),
+             config: tiling.Tiles, return_residuals: bool = False, whole_steps: bool = False):
+        # Bound as a kernel gradient states its operands, rows first: the rows-contiguous codes' transposes,
+        # which XLA folds into the kernel's own operands, read back as they lie (`mosaic_tgmm.tgmm`'s
+        # `k_major`), as `MosaicStepScaledTgmm`'s; its block scales tiled as the products read them.
+        from .templates.gemm import mosaic_tgmm
+
+        del prologue_operands, gather, beside, hooks, exact_sums, return_residuals, whole_steps
+        target = generation.gpu_target()
+        bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret, dense=dense,
+                          mx_scales=mx_scales)
+        out = mosaic_tgmm.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
+                              multiprocessors=self._launched(config, interpret, target),
+                              interpret=INTERPRETED if interpret else False, dense=dense, k_major=True,
+                              mx_scales=tuple(mx_scales), **self._stated(bound, config, target))
+        return out, None
+
+    def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
+        # Its products scale each block in the instruction, summed by the tensor cores: no step promoted.
+        return (jnp.dtype(dtype) in family.block_formats and ba.arguments['hooks'] == NO_HOOKS
+                and not ba.arguments.get('exact_sums'))
+
+    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
+        whole = all(extent % 128 == 0 for extent in (config.block_m, config.block_n, config.block_k))
+        return (config.splits == 1 and config.cluster == 1 and not config.swapped and whole
+                and super().candidate(ba, config, target))
+
+
 def _column_scale_registers(ba, config: tiling.Tiles, target=None) -> int:
     """The registers a step-scaled walk holds beside the exact one's: a step's fp32 column scales in its
     accumulator's column layout (`Family.column_registers`)."""

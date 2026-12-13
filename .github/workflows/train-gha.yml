@@ -216,7 +216,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - uses: actions/cache/restore@v4
+      - id: restore-uv
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.UV_CACHE_DIR }}
@@ -234,13 +235,18 @@ jobs:
       - name: Install locked CPU environment
         env:
           SHARD_PYTHON: ${{ matrix.shard.python }}
+          UV_CACHE_HIT: ${{ steps.restore-uv.outputs.cache-hit }}
         shell: bash
         run: |
           set -euo pipefail
           default_py=$(tr -d '\n' < .python-version)
           py=${SHARD_PYTHON:-$default_py}
           # `collect-*` commands run `fetched_fixtures.py fetch --absent` themselves (tools/check_gates:17-18).
-          ARMADA_INSTALL_PYTHONS="$py" ARMADA_FIXTURES="skip" sh tools/armada/install.sh
+          install() { ARMADA_INSTALL_PYTHONS="$py" ARMADA_FIXTURES="skip" sh tools/armada/install.sh; }
+          # The lock's exact cache restored holds every wheel and interpreter the install needs: offline, no runner asks
+          # GitHub's release downloads again (trains 1741 and 1743: one shard of ~30 refused 403 while revalidating its
+          # cached wheels' URLs). Online where it is not, or where an offline install still lacks one.
+          if [ "$UV_CACHE_HIT" = true ] && UV_OFFLINE=1 install; then :; else rm -rf .venv .venv-*; install; fi
       - name: Run shard gates
         env:
           INPUT_BASE: ${{ inputs.base }}
@@ -571,7 +577,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - uses: actions/cache/restore@v4
+      - id: restore-uv
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.UV_CACHE_DIR }}
@@ -589,6 +596,7 @@ jobs:
         env:
           INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
           SHARD_ID: ${{ matrix.shard_id }}
+          UV_CACHE_HIT: ${{ steps.restore-uv.outputs.cache-hit }}
         shell: bash
         run: |
           set -euo pipefail
@@ -601,7 +609,9 @@ jobs:
           print(" ".join(pys))
           PY
           )
-          ARMADA_INSTALL_PYTHONS="$needed" ARMADA_FIXTURES=absent sh tools/armada/install.sh
+          install() { ARMADA_INSTALL_PYTHONS="$needed" ARMADA_FIXTURES=absent sh tools/armada/install.sh; }
+          # Offline on the lock's exact cache, as the lint shards install (their step says why); online otherwise.
+          if [ "$UV_CACHE_HIT" = true ] && UV_OFFLINE=1 install; then :; else rm -rf .venv .venv-*; install; fi
       - name: Run shard CPU tasks
         env:
           INPUT_SHA: ${{ inputs.sha }}

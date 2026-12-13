@@ -30,7 +30,7 @@ import jax.numpy as jnp
 
 from dew._records import ADDED
 from dew.batch import LOOP_PASSES, Coordinates, Variables
-from dew.nn.backbones.looping import initial_bank, refined_point, residual_reads
+from dew.nn.backbones.looping import initial_bank, refined_point, residual_reads, slot_values
 from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import REFINEMENT
@@ -82,6 +82,12 @@ class RefinementLoss:
     @property
     def targeted(self) -> bool:
         return self.target_passes is not None or self.target != "last"
+
+    @property
+    def reads_every_pass(self) -> bool:
+        """Whether its target reads each pass's scores (`target="best"`, the earliest least-loss pass), so a
+        loss beside it runs every pass's exit, whatever weight it gives one (`passes.exiting`)."""
+        return self.target == "best"
 
     @property
     def needs_fixed_count(self) -> bool:
@@ -248,12 +254,7 @@ def query_at(query_times: jax.Array, rows: int, tokens: tuple[int, ...], documen
     if documents is None:
         return jnp.broadcast_to(query_times.reshape(rows, *(1,) * len(tokens)), (rows, *tokens))
     assert segments is not None, "a numbered pack's documents come with each token's segment"
-    # Each token's of its row's few slots selected exactly, by a one-hot over them, not gathered: an index
-    # into a row read on every token, which a sharded batch's partitioner moves between devices as an
-    # all-to-all where a gather reads it.
-    slots = jnp.arange(query_times.shape[1], dtype=jnp.int32)
-    laid = query_times.reshape(rows, *(1,) * len(tokens), -1)
-    return jnp.sum(jnp.where(segments.astype(jnp.int32)[..., None] == slots, laid, 0), axis=-1)
+    return slot_values(query_times.reshape(rows, -1), segments)
 
 
 def token_documents(documents: jax.Array | None, laid: Coordinates | None

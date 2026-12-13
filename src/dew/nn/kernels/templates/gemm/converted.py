@@ -18,7 +18,7 @@ from dew.nn.derivatives import contracted, surrogate
 from dew.nn.kernels import gemm, generation, grouped_mosaic, selection, targets, xla_products
 from dew.nn.kernels.templates import axes, mosaic, resources
 from dew.nn.kernels.templates.gemm import launched_whole, tiling
-from dew.nn.precision import EXACT_FLOAT32
+from dew.nn.precision import exact_float32
 
 FP8_CODES_ROW = "ledger 8548"
 
@@ -178,7 +178,8 @@ def _tangent(primals, tangents, value, *, dtype, out_dtype) -> jax.Array:
     (_, matrix), (d_lhs, _) = primals, tangents
     rhs = jax.lax.bitcast_convert_type(matrix, dtype).astype(jnp.float32)
     return jax.lax.dot_general(d_lhs.astype(jnp.float32), rhs, (((1,), (1,)), ((), ())),
-                               precision=EXACT_FLOAT32, preferred_element_type=jnp.float32).astype(out_dtype)
+                               precision=exact_float32(None), preferred_element_type=jnp.float32
+                               ).astype(out_dtype)
 
 
 def _converted(lhs: jax.Array, rhs: jax.Array, interpret: bool) -> jax.Array | None:

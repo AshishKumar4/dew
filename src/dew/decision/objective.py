@@ -85,7 +85,7 @@ from dew.objectives.base import (
     joined,
     model_rngs,
 )
-from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, weighed
+from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, exits_weighed, weighed
 from dew.objectives.refinement import (
     RefinementLoss,
     mass_weighted,
@@ -256,13 +256,15 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                 + self._heads(model) * self._head_flops(model, batch) + self._input_head_flops(model, batch)
                 + self._encoder_flops(batch))
 
-    def _exits(self, model: DecisionModel) -> DecisionModel:
-        """`model` as the loss runs it: its backbone's every pass exiting where the loss weighs its passes
-        (`pass_weights`, `exit_entropy`), else as it is."""
+    def _exits(self, model: DecisionModel, *, every: bool = False) -> DecisionModel:
+        """`model` as the loss runs it: its backbone's passes exiting where the loss weighs them
+        (`exits_weighed`), else as it is; every pass where `every` (a validation's report of each)."""
         if self.exit_entropy is None and (self.pass_weights is None
                                           or self.pass_weights.of_model(model.backbone) is None):
             return model
-        return replace(model, backbone=exiting(model.backbone))
+        weighs = exits_weighed(self.pass_weights, every=every, exit_entropy=self.exit_entropy,
+                               refinement=self.refinement)
+        return replace(model, backbone=exiting(model.backbone, weighs))
 
     def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
         # The input loss shifts tokens and a context pass reads a different sequence.
@@ -287,7 +289,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     def _heads(self, model: DecisionModel) -> int:
         """How many passes' states the head reads: each pass's where the loss weighs them, else the last's."""
         exits = self._exits(model)
-        return model.backbone.loop.steps if exits is not model else 1
+        return exits.backbone.loop.exiting_passes + 1 if exits is not model else 1
 
     def _input_head_flops(self, model, batch: Batch, *, training: bool = False) -> float:
         """The vocabulary head's work on the rows' own next tokens (`input_terms`), each row's tokens after
@@ -782,12 +784,13 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                                           predict=False)
         return self.row_mean(losses, batch, weights=scored)
 
-    def _pass_logits(self, variables: Variables, inputs: DecisionInputs, **read) -> PassLogits:
-        """The option logits of each pass the loss weighs (`pass_weights`, `exit_entropy`), in order, its
-        last the model's own, else the model's alone (`DecisionModel.observed_logits`); every pass's
-        exit-gate logits where they are read, whether each earlier pass ran (`DecisionModel.pass_logits`);
-        and what the pass sowed."""
-        exits = self._exits(self.model)
+    def _pass_logits(self, variables: Variables, inputs: DecisionInputs, *, every: bool = False,
+                     **read) -> PassLogits:
+        """The option logits of each pass the loss weighs (`pass_weights`, `exit_entropy`), every pass's where
+        `every`, in order, its last the model's own, else the model's alone (`DecisionModel.observed_logits`);
+        every pass's exit-gate logits where they are read, whether each earlier pass ran
+        (`DecisionModel.pass_logits`); and what the pass sowed."""
+        exits = self._exits(self.model, every=every)
         if exits is self.model:
             logits, sown = self.model.observed_logits(variables, inputs, **read)
             return PassLogits((logits,), (), (), sown)
@@ -910,8 +913,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         if len(terms) == 1 or self._weights is None:
             return terms[-1]
         assert self.pass_weights is not None
-        return weighed(self.pass_weights.ran(ran, at_least_fp32(terms[-1].dtype)) if ran else self._weights,
-                       terms)
+        return weighed(self.pass_weights.ran(ran, at_least_fp32(terms[-1].dtype)) if ran else
+                       self.pass_weights.scored(len(self._weights), len(terms)), terms)
 
     def evaluate(self, params: Variables, batch: Batch, step: Step
                  ) -> Decisions | tuple[Decisions, PassReports]:
@@ -942,7 +945,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         where it weighs them (`PassReports`): its loss as the run's would be weighing it alone, and its
         decisions."""
         inputs = self._laid_out(batch)
-        passes, gates, _, _ = self._pass_logits(params, inputs)
+        passes, gates, _, _ = self._pass_logits(params, inputs, every=True)
         term = self.input_terms(params, inputs, batch, step) if self.input_lm else None
         charged = [self._charge(logits, inputs, batch) for logits in passes]
         loss = self._with_input_term(self._charged(charged, inputs, batch, gates)[0], term)
@@ -987,7 +990,8 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     @property
     def _passes(self):
         """Each scored pass's option logits (`_pass_logits`), one program."""
-        return self.program('pass logits', lambda variables, inputs: self._pass_logits(variables, inputs)[0])
+        return self.program('pass logits',
+                            lambda variables, inputs: self._pass_logits(variables, inputs, every=True)[0])
 
     @property
     def _fork_depth(self) -> int:

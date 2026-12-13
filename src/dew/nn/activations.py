@@ -38,7 +38,7 @@ from dew.algebra import tangents
 from . import derivative_kinds
 from .derivative_kinds import Protected
 from .derivatives import Realization, Statement, bind, bound_kind, contracted, marked
-from .precision import at_least_fp32, capped_logits, divided, logistic_value, rounded_to, softplus
+from .precision import at_least_fp32, capped_logits, logistic_value, rounded_to, softplus
 
 
 def gelu_exact(x: jax.Array) -> jax.Array:
@@ -149,7 +149,7 @@ GATE_ACTIVATIONS: dict[str, Activation] = {
     'sigmoid': logistic,
     'silu': silu,
     # torch's softplus at beta log 2, log(1 + exp(x log 2)) / log 2.
-    'softplus2': lambda gate: divided(softplus(gate * math.log(2)), math.log(2)),
+    'softplus2': lambda gate: softplus(gate * math.log(2)) / math.log(2),
     # torch's softplus in at least float32, Laguna's `F.softplus(g_proj(x).float())`, which the branch's
     # product casts back (modeling_laguna.py:410).
     'softplus': lambda gate: softplus(gate.astype(at_least_fp32(gate.dtype))),

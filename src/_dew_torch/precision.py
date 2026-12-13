@@ -208,7 +208,7 @@ def float64_twin[M: torch.nn.Module](model: M, build: Callable[[], M] | None = N
 UPSTREAM_DEFAULT = "upstream default"
 """What a port's upstream recording's precision record begins with (`recorded_matmuls`' after it): its
 generator ran the upstream at its own default precision, no switch set (testing.md: a port is held to its
-upstream); tests/reference_error.py's `upstream_fixture` reads it."""
+upstream)."""
 
 
 def recorded_matmuls(**solves) -> str:

@@ -416,10 +416,14 @@ def test_a_rank_whose_leaf_cannot_be_read_reports_at_the_gather_preflight():
     """Rank 1 has lost one of its shards (deleted, as a failed or donated
     computation leaves it). The gather's preflight finds it on rank 1 before
     either rank enters a gather computation, and both ranks end there with
-    rank 1's error rather than waiting in a collective rank 1 never joins."""
+    rank 1's error rather than waiting in a collective rank 1 never joins.
+    Rank 1 reports its error a second late, its program's own excepthook
+    first (an error tracker's upload, say): process 0, which holds the pool's
+    coordination service, leaves after it, so rank 1's coordination agent
+    does not end it before it has (train 1743: rank 0's error alone read)."""
     program = ("import dew.training.runtime as runtime\n"
                "runtime.prepare_process()\n"
-               "import jax, numpy as np\n"
+               "import sys, time, jax, numpy as np\n"
                "from jax.sharding import NamedSharding, PartitionSpec\n"
                "from dew import distributed as coordination\n"
                "from dew.training import MeshSpec\n"
@@ -429,6 +433,8 @@ def test_a_rank_whose_leaf_cannot_be_read_reports_at_the_gather_preflight():
                " lambda index: value[index]) for _ in range(2)]\n"
                "if jax.process_index() == 1:\n"
                "    tree[1].delete()\n"
+               "    pool_hook = sys.excepthook\n"
+               "    sys.excepthook = lambda *error: (time.sleep(1), pool_hook(*error))\n"
                "coordination.collective_host(tree, phase='t')\n")
     done = launch("--processes-per-host", "2", "--", sys.executable, "-c", program, devices=1, timeout=300)
     # Rank 1 ends with its own error, rank 0 with its peer's: neither waits in the gather.

@@ -74,7 +74,8 @@ def product_mode(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype,
     cores); else the
     operands': 16-bit operands' 16-bit mode, FP8 operands' 8-bit mode (`eight`), fp32 operands' on a TPU its
     matrix units' bfloat16 passes (`TPU_PASSES`, a pair of precisions at its higher's), elsewhere TF32 at the
-    default precision (the product declaration's, `declared`) and IEEE fp32 above it; any other operand's on
+    default precision (the product declaration's, `declared`) and at HIGH (XLA's GPU TF32, the fast forms'
+    `precision.exact_float32`), IEEE fp32 above it; any other operand's on
     the CUDA cores. The one rule an XLA product's work is priced by: a term's (`dew.algebra.cost.work`,
     through `operation_work.operation_work`) and a chunk form's (`dew.algebra.cost.product_work`); a TPU
     kernel body's product is its counter's own (`emission._Counting`), whose passes Mosaic TPU's lowering
@@ -96,6 +97,7 @@ def product_mode(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype,
     if dtypes == {jnp.dtype(jnp.float32)} and targets.tpu(target):
         named = precision_names(effective_precision(precision)) or {"DEFAULT"}
         return _MODES["16bit"], max(TPU_PASSES[name] for name in named)
-    if dtypes == {jnp.dtype(jnp.float32)} and asks_default_precision(precision, configured=True):
+    tf32 = precision_names(effective_precision(precision)) == {"HIGH"}
+    if dtypes == {jnp.dtype(jnp.float32)} and (tf32 or asks_default_precision(precision, configured=True)):
         return _MODES["tf32"], 1
     return _MODES["fp32"], 1

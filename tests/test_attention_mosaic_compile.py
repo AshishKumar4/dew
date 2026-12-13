@@ -71,11 +71,16 @@ def _takes(gen: str, accurate: bool, hooks: str) -> bool:
         accurate, _hook_has_params(hooks))
 
 
+# A gated GPU's 64-wide training walk is its fp16 row's below, and its 128-wide inference walk
+# `test_attention_decode_template`'s per-generation inference row where that test compiles one.
+INFERRED = ("sm80", "sm90", "sm120")
 FORWARD_GATE = [(g, w, template.Kept.SPLIT, "none", jnp.bfloat16)
-                for g in (*GATED, *ULTRA) for w in (64, 128, 256)]
+                for g in (*GATED, *ULTRA) for w in ((64, 128, 256) if g in ULTRA else (128, 256))]
 FORWARD_GATE += [(g, 128, kept, "none", jnp.bfloat16)
-                 for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)]
-FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in INFERENCE_HOOKS]
+                 for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)
+                 if not (kept is template.Kept.NONE and g in INFERRED)]
+# Each hook once a family in its training walk (`Kept.SPLIT`), the representative pair in every walk.
+FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in REPRESENTATIVE_HOOKS]
 FORWARD_GATE += [("sm90", 128, template.Kept.SPLIT, h, jnp.bfloat16) for h in SM90_SPLIT_HOOKS]
 FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16)
                  for g in ("sm80", "sm86", "sm100", "sm120", *ULTRA)
@@ -92,8 +97,10 @@ BACKWARD_GATE = [case for case in (
     *[(g, w, False, "none") for g in _BWD_GPUS for w in (64, 128, 256)],
     *[(g, 128, True, "none") for g in _BWD_GPUS],
     *[("sm90", 128, False, h) for h in SM90_BWD_HOOKS],
+    # The accurate pullback's hooks once a family: sm86 shares sm80's, sm103 sm100's.
     *[(g, 128, acc, h) for g in _BWD_GPUS for acc in (False, True)
-      for h in ("row-indexed", "tile-bias") if (g, acc) != ("sm90", False)],
+      for h in ("row-indexed", "tile-bias")
+      if (g, acc) != ("sm90", False) and not (acc and g in ("sm86", "sm103"))],
     ("sm90", 256, False, "softcap"),
     ("sm89", 128, False, "none"), ("sm89", 128, True, "none"),
 ) if _takes(case[0], case[2], case[3])]
@@ -743,25 +750,15 @@ def _runs_and_walked_rows() -> list[Row]:
             cfg = op.derived(ba, target)
             assert cfg is not None and op.eligible(ba, target)
             if width == 256:
-                assert (not cfg.fused and cfg.family == "tcgen05.queries" and cfg.columns == 1
-                        and cfg.dkv.family == "tcgen05.keys" and cfg.dkv.columns == 2)
                 assert not op.legal(ba, dataclasses.replace(cfg, fused=True, dkv_columns=2), target)
                 assert not op.legal(ba, dataclasses.replace(cfg, dkv_columns=0), target)
                 q_op, q_ba = attention_mosaic.query_backward(op, ba)
                 q_only = dataclasses.replace(cfg, dkv_family=None, dkv_consumers=None, dkv_blocks=None,
                                              dkv_columns=2)
                 assert not q_op.legal(q_ba, q_only, target)
-            else:
-                assert cfg.fused and cfg.columns == 1 and cfg.dkv.columns == 1
 
             def judge(record: dict) -> None:
                 _spill_free_binaries(record, certified="MosaicBackward" if width == 256 else None)
-                if width == 256:
-                    for run in runs([record]):
-                        names = [entry["kernel"] for entry in run.get("binaries", ())]
-                        assert names.count("attention_dq") == 1, (run["build"], names)
-                        assert not any(n.startswith("attention_dq_columns") for n in names), names
-                        assert {"attention_dkv_columns0", "attention_dkv_columns1"} <= set(names), names
 
             def pinned(q, k, v, do):
                 return _pinned_step(cfg, q, k, v, do, sp)

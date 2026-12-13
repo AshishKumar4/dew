@@ -258,14 +258,9 @@ def output_delta(out: jax.Array, dout: jax.Array, shift: jax.Array, *,
     """Each query's `D = rowsum(dO ⊙ O)` `[B, H, Q]` directly from `[B, Q, H, Dv]` output and cotangent,
     taking `out` beneath its head's `shift` `[B, H]` inside one fused reduction without materializing a
     transposed fp32 `output_split` buffer (`split_delta`)."""
-    o = out.astype(jnp.float32)
+    o = shifted(out.astype(jnp.float32), -shift[:, None, :, None])
     d = dout.astype(jnp.float32)
-
-    def dot(values):
-        return jnp.swapaxes(rows(read(values, d), d), 1, 2)
-
-    return jax.lax.cond(jnp.any(shift != 0), lambda: dot(shifted(o, -shift[:, None, :, None])),
-                        lambda: dot(o))
+    return jnp.swapaxes(rows(read(o, d), d), 1, 2)
 
 
 def split_mass(own: jax.Array, others_total: jax.Array, total: jax.Array, shift: jax.Array) -> jax.Array:

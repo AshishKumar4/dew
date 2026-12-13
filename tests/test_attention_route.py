@@ -301,6 +301,29 @@ def test_side_of_one_dense_bias_and_route_hooks_stats():
         jax.jit(with_gradients(rows_of)), draw4, "the route's softmax rows", seeds=FEWEST_SEEDS)
 
 
+def test_the_epilogue_takes_a_declared_entrywise_lowered_whole_sided_output_hook_alone():
+    """An inference call's epilogue applies a declared sigmoid gate in place of XLA (`epilogue_hook`); the
+    same gate undeclared, a declared gate shared over heads, a declared side's exponential Mosaic GPU does not
+    lower and a declared hook that is not entrywise stay in XLA past the fp32 output
+    (`attention_route._epilogue_takes`)."""
+    rows, width = (1, 8, 4), 96
+    gate = Side(jnp.zeros((*rows, width), jnp.bfloat16), template.Kind.OUTPUT)
+    shared = Side(jnp.zeros((1, 8, 1, width), jnp.bfloat16), template.Kind.OUTPUT)
+
+    def takes(fn, *sides, declared=True):
+        fn = attention_route.epilogue_hook(fn) if declared else fn
+        return attention_route._epilogue_takes(Hook(fn, sides), rows, width)
+
+    with generation.assumed("sm90"):
+        assert takes(lambda o, g: o * jax.nn.sigmoid(g), gate)
+        assert takes(lambda o: 1 / (o - 1))
+        assert not takes(lambda o, g: o * jax.nn.sigmoid(g), gate, declared=False)
+        assert not takes(lambda o, g: o * jax.nn.sigmoid(g), shared)
+        assert not takes(lambda o, g: o * jnp.expm1(g), gate)
+        # A hook its probe cannot trace declines rather than raises.
+        assert not takes(lambda o: (o.reshape(3, -1) * 2).reshape(o.shape))
+
+
 def test_output_hook_precision_and_cotangent_scaling_contracts():
     """Rows 15224/15326: output hook reads un-narrowed fp32 output and handles fp16 cotangents past max
     or small cotangents beside large ones in both fast and accurate forms."""
@@ -338,6 +361,13 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
         return zero, zero, v, gate, jax.random.normal(cotangent, shape, jnp.bfloat16)
 
     check(4, 4, hooked, bf16, "output hook reads fp32 mean")
+    # A bf16 call's fp32 cotangent past bf16's largest (2^127 through the hook's 1.998): its values' gradient
+    # a finite quarter of it.
+    top = jnp.zeros((1, 1, 1, 16), jnp.bfloat16)
+    check(1, 4, lambda: template.Hooks(output=Hook(lambda o: o * 1.998046875)),
+          lambda seed: (top, jnp.zeros((1, 4, 1, 16), jnp.bfloat16), jnp.zeros((1, 4, 1, 16), jnp.bfloat16),
+                        top.at[0, 0, 0, seed % 16].set(2.0 ** 127)),
+          "output hook bf16 cotangent past max")
     q = jnp.zeros((1, 1, 1, 16), jnp.float16)
 
     def fp16(seed, keys, first, do):

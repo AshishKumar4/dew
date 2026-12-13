@@ -55,18 +55,26 @@ if TYPE_CHECKING:
 # native mesh's, holds a parameter where the rules put one.
 UNSPLIT_AXES = (DILOCO_AXIS, DATA_AXIS, STAGE_AXIS)
 
+EXPERTS = "exp"
+"""The logical axis a mixture's expert banks declare their experts along (`dew.nn.moe`), which the rules
+place on the expert axis: each device holds its experts whole there, so that split is no stored share."""
 
-STATE_AXES = (FSDP_AXIS, SEQUENCE_AXIS)
+
+STATE_AXES = (EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS)
 """The axes whose devices compute their own share of one batch with the same
-weights, fsdp's rows and sequence's positions, and so each hold one share of
-the persistent state, as fully sharded data parallelism defines it. What the
-rules place on fsdp, `Layout` splits over both where together they divide it
-(`state_spec`): a sequence-parallel run then holds its parameters, optimizer
-moments, EMA and gradients in shares rather than whole on every device of a
-sequence, which torchtitan's FSDP mesh does over dp_shard and cp alike
-(`resolve_fsdp_mesh`). Leaves below `Layout.min_shard`, or that the pair
-cannot divide, keep their own placement. A step reads a weight split so as
-it reads an fsdp split."""
+weights, expert's and fsdp's rows and sequence's positions, in mesh order, and
+so each hold one share of the persistent state, as fully sharded data
+parallelism defines it. What the rules place on fsdp, `Layout` splits over
+fsdp and each of the others that does not split the leaf already, where
+together they divide it (`state_spec`): a sequence-parallel run then holds its
+parameters, optimizer moments, EMA and gradients in shares rather than whole
+on every device of a sequence, which torchtitan's FSDP mesh does over dp_shard
+and cp alike (`resolve_fsdp_mesh`), and an expert-parallel one holds a mixture's
+dense weights, embeddings and vocabulary in shares over its expert axis, whose
+experts it splits apart, as MaxText's rules store 'embed' over fsdp and expert
+together. Leaves below `Layout.min_shard`, or that the group cannot divide,
+keep their own placement. A step reads a weight split so as it reads an fsdp
+split."""
 
 
 def parameter_axes(names) -> tuple[str, ...]:
@@ -78,34 +86,36 @@ def parameter_axes(names) -> tuple[str, ...]:
 def state_spec(spec_on: Callable[[Mesh | AbstractMesh], P], mesh: Mesh | AbstractMesh) -> P:
     """The spec of a leaf of the persistent state on `mesh`, from `spec_on`, its spec on a mesh.
 
-    What `spec_on` places on fsdp splits over fsdp and sequence together
-    (`STATE_AXES`): the spec is read on `mesh` with the two as one fsdp axis
-    of both sizes, so the rules' divisibility and fallbacks judge the
-    group, and each fsdp entry then names both. Where the group divides no
-    dimension fsdp would take, the group's spec moves a split of another axis
-    (a vocabulary the group times tensor cannot divide), the rules place the
-    leaf on sequence already or sequence is Explicit, whose placement the
-    program's types carry and the partitioner does not choose, the spec is
-    `spec_on`'s on `mesh`."""
+    What `spec_on` places on fsdp splits over fsdp and each other state axis
+    (`STATE_AXES`: expert, sequence) above one that the leaf's spec does not
+    place already and that is not Explicit (whose placement the program's types
+    carry and the partitioner does not choose): an expert bank keeps its expert
+    split on its experts and joins only sequence. The spec is read on `mesh`
+    with the group as one fsdp axis of its sizes' product, so the rules'
+    divisibility and fallbacks judge the group, and each fsdp entry then names
+    the group, in mesh order. Where the group divides no dimension fsdp would
+    take, or its spec moves a split of another axis (a vocabulary the group
+    times tensor cannot divide), the spec is `spec_on`'s on `mesh`."""
     plain = spec_on(mesh)
-    sequence = mesh.shape.get(SEQUENCE_AXIS, 1)
-    if (sequence == 1 or SEQUENCE_AXIS in spec_axes(plain)
-            or SEQUENCE_AXIS in explicit_axes(mesh)):
+    joined = tuple(axis for axis in STATE_AXES if axis != FSDP_AXIS and mesh.shape.get(axis, 1) > 1
+                   and axis not in spec_axes(plain) and axis not in explicit_axes(mesh))
+    if not joined:
         return plain
     fsdp = mesh.shape.get(FSDP_AXIS, 1)
-    sizes = {**mesh.shape, SEQUENCE_AXIS: 1, FSDP_AXIS: fsdp * sequence}
+    sizes = {**mesh.shape, **dict.fromkeys(joined, 1),
+             FSDP_AXIS: fsdp * math.prod(mesh.shape[axis] for axis in joined)}
     added = () if FSDP_AXIS in mesh.axis_names else (FSDP_AXIS,)
     names = (*mesh.axis_names, *added)
     abstract = mesh.abstract_mesh if isinstance(mesh, Mesh) else mesh
     grouped = spec_on(abstract.update(axis_sizes=tuple(sizes[name] for name in names), axis_names=names,
                                       axis_types=(*mesh.axis_types, *(AxisType.Auto for _ in added))))
     def others(spec: P) -> list[MeshAxes]:
-        entries = list(kept_axes(spec, lambda axis: axis not in STATE_AXES))
+        entries = list(kept_axes(spec, lambda axis: axis != FSDP_AXIS and axis not in joined))
         return entries + [None] * (len(grouped) + len(plain) - len(entries))
 
     if FSDP_AXIS not in spec_axes(grouped) or others(grouped) != others(plain):
         return plain
-    group = (FSDP_AXIS,) * (fsdp > 1) + (SEQUENCE_AXIS,)
+    group = tuple(axis for axis in STATE_AXES if axis in joined or (axis == FSDP_AXIS and fsdp > 1))
 
     def held(entry: MeshAxes) -> MeshAxes:
         axes = tuple(name for axis in mesh_axes(entry) for name in (group if axis == FSDP_AXIS else (axis,)))
@@ -144,7 +154,9 @@ class MeshSpec:
     """Device counts for the mesh's sharding axes; the data axis takes the devices left over."""
     fsdp: int = 1
     expert: int = 1
-    """Devices the expert dimension of an MoE layer is split over."""
+    """Devices the expert dimension of an MoE layer is split over. They compute their own rows of every
+    other layer, so the persistent state splits over them with fsdp where they split no experts
+    (`STATE_AXES`)."""
     tensor: int = 1
     """Devices the mlp, head and vocabulary widths are split over, in addition
     to fsdp. 1 keeps every width on fsdp alone."""
@@ -437,8 +449,9 @@ class Layout:
     step constrains. An axis of size 1 splits nothing, so the same table serves
     every topology.
 
-    What the rules place on fsdp also splits over the sequence axis, whose
-    devices compute their own positions with the same weights (`STATE_AXES`).
+    What the rules place on fsdp also splits over the sequence and expert axes,
+    whose devices compute their own positions and rows with the same weights,
+    where they split the leaf no other way (`STATE_AXES`).
     `shardings` refuses rules that place a parameter on the data or stage
     axis. The data axis holds the batch's replicas, each with the whole
     state. The stage axis holds a pipeline's stages: the trainer keeps each
@@ -472,8 +485,9 @@ class Layout:
     parameter on the device, so the patterns are never silently ignored.
 
     `frozen_whole` keeps the frozen collection (`FROZEN`, a LoRA run's base)
-    whole over fsdp and sequence (`STATE_AXES`), split only over the other
-    axes the rules give it (a tensor split stays). A frozen leaf has no
+    whole over the axes it would be stored in shares over (`STATE_AXES`),
+    split only over the other axes the rules give it (a tensor split, an
+    expert bank's experts, stay). A frozen leaf has no
     gradient and no optimizer state, so a split over them saves only its
     memory, and the step gathers it whole forward and again backward.
     `check` counts no leaf it keeps whole, and a leaf `host_parameters` also
@@ -553,8 +567,8 @@ class Layout:
         whose path no module declares falls back to a shape heuristic,
         which splits its largest dimension that fsdp divides evenly over fsdp.
         So the axes of one model family can be declared at a time. Either
-        way, what lands on fsdp splits over the sequence axis too where the
-        two divide it (`state_spec`). A leaf below `min_shard` elements is
+        way, what lands on fsdp splits over the sequence and expert axes too
+        where the group divides it (`state_spec`). A leaf below `min_shard` elements is
         replicated either way.
 
         Flax metadata that a caller's own module attached is removed, because
@@ -583,21 +597,25 @@ class Layout:
     def _leaf_spec(self, mesh: Mesh | AbstractMesh, path, value) -> P:
         """`leaf_spec` under the declared axes in context: the axes the leaf's module declared, or the
         shape heuristic, a leaf below `min_shard` or on a mesh no parameter axis splits whole, what lands
-        on fsdp split over the sequence axis too where they divide it (`state_spec`), a frozen leaf whole
-        (`frozen_whole`); refused on the data or stage axis and on an Explicit axis."""
+        on fsdp split over the sequence and expert axes too where they divide it (`state_spec`), a frozen
+        leaf whole (`frozen_whole`); refused on the data or stage axis and on an Explicit axis."""
         sharded_devices = math.prod(mesh.shape[axis] for axis in parameter_axes(mesh.axis_names))
         axes = self._axes(path, value.ndim)
         size = int(np.prod(value.shape, dtype=np.int64))
         if axes is None:
-            spec = state_spec(lambda placed: parameter_spec(
-                value.shape, placed.shape.get(FSDP_AXIS, 1), self.min_shard), mesh)
+            def spec_on(placed):
+                return parameter_spec(value.shape, placed.shape.get(FSDP_AXIS, 1), self.min_shard)
         elif sharded_devices == 1 or size < self.min_shard:
-            spec = P()
+            def spec_on(placed):
+                return P()
         else:
-            spec = state_spec(lambda placed: logical_spec(axes, value.shape, rules=self.axis_rules,
-                                                          mesh=placed), mesh)
+            def spec_on(placed):
+                return logical_spec(axes, value.shape, rules=self.axis_rules, mesh=placed)
         if self._kept_whole(path):
-            spec = kept_axes(spec, lambda axis: axis not in STATE_AXES)
+            # Whole over the axes it would be stored in shares over; an expert bank's experts stay apart.
+            spec = kept_axes(spec_on(mesh), lambda axis: axis not in (FSDP_AXIS, SEQUENCE_AXIS))
+        else:
+            spec = state_spec(spec_on, mesh)
         placed = spec_axes(spec)
         if outside := sorted(placed & set(UNSPLIT_AXES)):
             raise ValueError(
@@ -683,11 +701,10 @@ class Layout:
         parameter axis this mesh splits. Smaller ones are replicated on
         purpose, so counting them would fail models that are merely small;
         one no rule splits over this mesh's axes is replicated by the mesh's
-        choice, as a data axis replicates every parameter, so an expert-only
-        mesh keeps a mixture's dense weights whole as data parallelism does.
-        The sequence axis splits only where it divides what the rules place
-        on fsdp (`state_spec`), so a leaf it cannot split is the rules' to
-        count, and a mesh of sequence alone refuses none.
+        choice, as a data axis replicates every parameter. The sequence and
+        expert axes split only where they divide what the rules place on fsdp
+        (`state_spec`), so a leaf they cannot split is the rules' to count,
+        and a mesh of sequence or expert alone refuses none.
 
         Raises `LayoutRefused` when the replicated fraction is above
         `tolerance`, naming the five largest replicated parameters, and
@@ -778,12 +795,20 @@ class Layout:
         shared: dict[Mesh, frozenset[int]] = {}
         # What the devices' own memory holds, leaf by leaf: its field, its devices, a device's bytes of it.
         held: list[tuple[str, frozenset[int], int]] = []
-        # The axes of `mesh` that split some variable.
+        flat = jax.tree_util.tree_flatten_with_path(state)[0]
+        # The axes of `mesh` that split some variable, a mixture's experts' own split on their dimension
+        # apart: each device holds its experts whole, which no step gathers (`dew.nn.moe`).
         split: set[str] = set()
-        for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]:
+        with boxed({**current_boxes(), **boxed_axes(state)}):
+            declared = [self._axes(path, leaf.ndim) or () for path, leaf in flat]
+        banks = {index: axes.index(EXPERTS) for index, axes in enumerate(declared) if EXPERTS in axes}
+        for index, (path, leaf) in enumerate(flat):
             sharding = leaf.sharding
             if sharding.mesh == mesh and _within_variables(path) is not None:
-                split |= spec_axes(sharding.spec)
+                entries = tuple(sharding.spec) + (None,) * (leaf.ndim - len(sharding.spec))
+                apart = mesh_axes(entries[banks[index]]) if index in banks else ()
+                split |= {axis for axis in spec_axes(sharding.spec)
+                          if not (axis == EXPERT_AXIS and axis in apart)}
             # A sharding that names no memory places in its devices' default, their own.
             kind = sharding.memory_kind or "device"
             shard = sharding.shard_shape(leaf.shape)
@@ -861,7 +886,7 @@ def _implied_collectives(mesh: Mesh, rows: tuple[str, ...], split: set[str]) -> 
             continue
         shares = axis in rows or axis == SEQUENCE_AXIS
         ops = ["all-reduce"] if shares or (axis in split and axis != STAGE_AXIS) else []
-        if shares and axis in split and axis != EXPERT_AXIS:
+        if shares and axis in split:
             ops += ["all-gather", "reduce-scatter"]
         if axis == STAGE_AXIS:
             ops.append("collective-permute")

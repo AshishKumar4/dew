@@ -11,10 +11,11 @@ from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
-def _as_xlas(route: str, function, *operands, pinned=None) -> None:
-    """`function`'s outputs on an H100 with its products on `route` (within `pinned`) exactly XLA's."""
+def _as_xlas(function, *operands, pinned=None) -> None:
+    """`function`'s outputs on an H100 with its products on the template's launches (within `pinned`) exactly
+    XLA's."""
     results = []
-    for name, within in ((route, pinned or contextlib.nullcontext()), ("xla", contextlib.nullcontext())):
+    for name, within in (("mosaic", pinned or contextlib.nullcontext()), ("xla", contextlib.nullcontext())):
         with generation.assumed("sm90"), generation.chosen(grouped_matmul=name), within:
             results.append(jax.jit(function)(*operands))
     for got, want in zip(*map(jax.tree.leaves, results), strict=True):
@@ -26,8 +27,7 @@ def _adds_its_rows_sum(a, b):
     return a + b.sum(0)
 
 
-@pytest.mark.parametrize("route", ["mosaic", "triton"])
-def test_a_declared_local_hook_reads_its_broadcast_side_at_its_own_shape(route):
+def test_a_declared_local_hook_reads_its_broadcast_side_at_its_own_shape():
     """`ColumnLocal(rows_local=True)`, row 15229: bound as it was, the side reached the epilogue spread
     across a tile's rows, each copy summed."""
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
@@ -40,7 +40,7 @@ def test_a_declared_local_hook_reads_its_broadcast_side_at_its_own_shape(route):
         epilogue = Hook(ColumnLocal(_adds_its_rows_sum, rows_local=True), (Side(bias, (None, "columns")),))
         return gemm.gemm(x, w, epilogue=epilogue, out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    _as_xlas(route, product, x, w, bias)
+    _as_xlas(product, x, w, bias)
 
 
 def _asserts_its_rows(a):
@@ -49,11 +49,10 @@ def _asserts_its_rows(a):
     return a + 1
 
 
-@pytest.mark.parametrize("route", ["mosaic", "triton"])
-def test_a_keyed_pin_never_traces_a_grouped_epilogue_at_a_tiles_rows(route):
+def test_a_keyed_pin_never_traces_a_grouped_epilogue_at_a_tiles_rows():
     """`tuning.pinned`, any pin: its lookup keys the launch before the epilogue is bound to a tile
     (row 15228: the key traced the epilogue at 16)."""
-    from dew.nn.kernels import grouped_triton, tuning
+    from dew.nn.kernels import grouped_matmul, tuning
 
     sizes = jnp.array([7, 65], jnp.int32)
     x = (jnp.arange(72 * 64).reshape(72, 64) % 3).astype(jnp.bfloat16)
@@ -63,7 +62,7 @@ def test_a_keyed_pin_never_traces_a_grouped_epilogue_at_a_tiles_rows(route):
         return gemm.gemm(x, w, sizes, epilogue=Hook(_asserts_its_rows), out_dtype=jnp.float32,
                          interpret_on_cpu=True)
 
-    _as_xlas(route, product, x, w, pinned=tuning.pinned({(grouped_triton.Gmm(), "elsewhere"): 0}))
+    _as_xlas(product, x, w, pinned=tuning.pinned({(grouped_matmul.MosaicGmm(), "elsewhere"): 0}))
 
 
 def _plus_first_row(v):
@@ -80,9 +79,8 @@ def _small_ints(shape, seed: int):
     return jnp.asarray(np.random.default_rng(seed).integers(-3, 4, shape), jnp.bfloat16)
 
 
-@pytest.mark.parametrize("route", ["mosaic", "triton"])
 @pytest.mark.parametrize("hooked", ["prologue", "epilogue"])
-def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked, route):
+def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked):
     """`gemm.gemm`'s hooks: a tile computing the hook at its own rows (its group's first row rounded down)
     gave other rows (row 13734)."""
     x, w = _small_ints((72, 64), 3), _small_ints((2, 64, 128), 4)
@@ -94,11 +92,10 @@ def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked, route):
                         **{hooked: Hook(_plus_first_row, ())})
         return jnp.sum(out * cotangent), out
 
-    _as_xlas(route, jax.value_and_grad(loss, argnums=(0, 1), has_aux=True), x, w)
+    _as_xlas(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True), x, w)
 
 
-@pytest.mark.parametrize("route", ["mosaic", "triton"])
-def test_a_dense_epilogue_reducing_across_its_columns_is_xlas_on_a_named_route(route):
+def test_a_dense_epilogue_reducing_across_its_columns_is_xlas_on_a_named_route():
     """`gemm.gemm`'s epilogue `acc - acc.max(axis=1)` seeing whole rows, where its column tiles each
     took their own largest (49152 of 73728 entries apart, row 15063)."""
     x, w = _small_ints((192, 64), 1), _small_ints((64, 384), 2)
@@ -108,4 +105,4 @@ def test_a_dense_epilogue_reducing_across_its_columns_is_xlas_on_a_named_route(r
         out = gemm.gemm(x, w, None, epilogue=Hook(_centred, ()), out_dtype=jnp.float32, interpret_on_cpu=True)
         return jnp.sum(out * cotangent), out
 
-    _as_xlas(route, jax.value_and_grad(loss, argnums=(0, 1), has_aux=True), x, w)
+    _as_xlas(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True), x, w)

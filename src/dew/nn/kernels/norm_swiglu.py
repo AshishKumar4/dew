@@ -16,7 +16,7 @@ summed the weight gradient. So the norm owns a pre-norm block's seam
 writes their sum beside the norm, and its reverse adds the stream's own
 cotangent to the norm's in the one pass. Each program keeps its
 weight-gradient sums in a register tile, elementwise, and XLA sums the
-programs' compensated pairs.
+programs' sums.
 
 At Qwen3.5-0.8B's shapes (4 x 3072 rows of 1024, bf16; the gated norm over 16
 heads of 128) the fused seam, gated norm and SwiGLU ran ahead of XLA's fusions
@@ -41,11 +41,8 @@ The fp32 activation/input-gradient tests hold relative differences below
 1e-5. Every output and gradient keeps the project's 2x-XLA float64 budget.
 Weight-gradient accumulation is separately judged by the exact float64 sum
 of the identical rounded factors, within XLA's sum error plus one final
-rounding, and at 24,576 rows within 2 ulp outright: every product is kept
-exactly as an fp32 pair and compensated (Neumaier) into its program's tile,
-the tile's rows meet pairwise with their roundings kept, and the programs'
-pairs meet by Knuth's TwoSum (an A100's earlier left fold was 4.91e-3 RMS
-from float64 at 24,576 rows against XLA's 1.22e-3). The bf16 tests compare
+rounding, at 24,576 rows too: each program's plain fp32 sums elementwise
+over its rows, the programs' sums met once. The bf16 tests compare
 outputs and every gradient against float64, not bitwise against XLA's
 differently rounded autodiff.
 """
@@ -61,7 +58,6 @@ import numpy as np
 from jax.core import ShapedArray
 from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import triton as plgpu
 from jax.extend import core
 
 from dew.mesh import logical_spec
@@ -76,31 +72,18 @@ from ..precision import (
     logistic_value,
     rms_weighted,
     rounded_to,
-    summed_total,
     twice_scaled,
-    two_product,
-    uncontracted,
 )
-from ..sharding import (
-    automatic_axes,
-    excess_axes,
-    explicit_spec,
-    manual_map,
-    on_shards,
-    summed_to,
-    varied_alike,
-)
+from ..sharding import automatic_axes, excess_axes, explicit_spec, manual_map, on_shards, summed_to
 from . import generation, tuning
 from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement, select
-from .templates import layout, outputs as kernel_outputs, report
+from .templates import layout, report
 
 IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 NARROW_WIDTH = 8192
 """The widest row the kernels hold in one register tile; a wider one walks its columns in steps (row 820)."""
-WIDE_COLUMNS = 4096
-"""A wide row's columns a step (`_rms_forward`, `_rms_backward`), within the tile a narrow row takes."""
 ROW_ELEMENTS = 2048
 """The heuristic forward's and reverse's register tile, in elements a program holds of a step's rows."""
 ROW_BLOCKS = 12
@@ -178,62 +161,6 @@ def _round(x, dtype, interpret: bool):
     return rounded_to(x, dtype) if interpret else x.astype(dtype).astype(x.dtype)
 
 
-def _neumaier_add(total, correction, value, *, interpret: bool) -> tuple[jax.Array, jax.Array]:
-    """Neumaier's fp32 sum: keep the lost low bits even under cancellation.
-
-    Explicit add/sub rounding protects the residual from compiler fusion
-    and cancellation rewrites. CPU interpretation uses optimizer barriers;
-    Triton uses round-to-nearest instructions, not a compiler-only option.
-    """
-    if not interpret:
-        shape = jax.ShapeDtypeStruct(total.shape, jnp.float32)
-        high = plgpu.elementwise_inline_asm(
-            "add.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=(total, value),
-            result_shape_dtypes=(shape,), pack=1)[0]
-        low = plgpu.elementwise_inline_asm(
-            """{
-            .reg .f32 a, b, e, f, s, c;
-            .reg .pred p;
-            add.rn.f32 s, $1, $3;
-            abs.f32 a, $1;
-            abs.f32 b, $3;
-            setp.ge.f32 p, a, b;
-            sub.rn.f32 e, $1, s;
-            add.rn.f32 e, e, $3;
-            sub.rn.f32 f, $3, s;
-            add.rn.f32 f, f, $1;
-            selp.f32 e, e, f, p;
-            add.rn.f32 c, $2, e;
-            mov.f32 $0, c;
-            }""", constraints="=f,f,f,f", args=(total, correction, value),
-            result_shape_dtypes=(shape,), pack=1)[0]
-        return high, low
-    (value,) = uncontracted(value)
-    (merged,) = uncontracted(total + value)
-    lost = jnp.where(jnp.abs(total) >= jnp.abs(value),
-                     (total - merged) + value, (value - merged) + total)
-    return merged, correction + lost
-
-
-def _product_parts(left, right, *, interpret: bool) -> tuple[jax.Array, jax.Array]:
-    """The rounded fp32 product and its lost bits, without a float64 dtype."""
-    if not interpret:
-        shape = jax.ShapeDtypeStruct(left.shape, jnp.float32)
-        high = plgpu.elementwise_inline_asm(
-            "mul.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=(left, right),
-            result_shape_dtypes=(shape,), pack=1)[0]
-        low = plgpu.elementwise_inline_asm(
-            """{
-            .reg .f32 e;
-            neg.f32 e, $3;
-            fma.rn.f32 e, $1, $2, e;
-            mov.f32 $0, e;
-            }""", constraints="=f,f,f,f", args=(left, right, high),
-            result_shape_dtypes=(shape,), pack=1)[0]
-        return high, low
-    return two_product(left, right, bit_split=True, rounding=lambda product: uncontracted(product)[0])
-
-
 def _selected[C](op: Op[C], case: C, implementation: str) -> str:
     """The kernel `op` runs for `case`, reported as the target's route (`selection.select`): the one a
     per-call `implementation` names, as the call's preference, a refused one handing the call to XLA
@@ -274,7 +201,7 @@ def _dtype_requirements[C: _Typed](name: str, case_type: type[C]) -> tuple[Requi
 
 def elementwise(function, shape: tuple[int, ...]) -> bool:
     """Whether `function`, applied to an fp32 array of the call's logical `shape`, maps each element alone, as
-    the kernels' rows apply it to a tile of a row's columns padded past its width (`_rms_forward`'s
+    the kernels' rows apply it to a tile of a row's columns padded past its width (`_forward_rows`'s
     epilogue, row 821), read off its graph traced at that shape (`_Logical`): every equation, nested ones
     too, reads and writes only that shape or scalars, each one entrywise (`templates.layout.entrywise`: what
     JAX states of its operation, or a scalar's broadcast) or a call or a conditional over programs so
@@ -344,6 +271,26 @@ class _Logical:
     def __call__(self, y: jax.Array) -> jax.Array:
         return bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=self.function),
                     Realization(self.function, kind=KernelGlue(), tile=LogicalShape(self.shape)))(y)
+
+
+
+@functools.lru_cache(maxsize=256)
+def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
+    """Whether a norm launch's `epilogue` (the launch's prepared hook of a `_Logical` activation), or with
+    `reverse` its derivative taken forward as the reverse launch takes it (`_reverse_terms`), lowers on the
+    target's Mosaic GPU warpgroups (`templates.hooks.lowers` at the activation's logical shape: the
+    interpreted target's where `interpret`, else the GPU's). Where not, the launch's whole tiles take
+    Triton's masked launch too (`rows.reduce_rows`' `mosaic`), whose rules `elementwise` admitted it by (an
+    ELU's `expm1`, which Triton lowers and Mosaic GPU does not)."""
+    from dew.nn.kernels.templates import hooks
+
+    if epilogue is None:
+        return True
+    logical = epilogue.source
+    target = generation.interpreted_target() if interpret else generation.gpu_target()
+    function = ((lambda y: jax.jvp(logical.function, (y,), (jnp.ones_like(y),))[1]) if reverse
+                else logical.function)
+    return hooks.lowers(function, (jax.ShapeDtypeStruct(logical.shape, jnp.float32),), target, None)
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: int) -> bool:
@@ -418,10 +365,10 @@ class NormCase:
     """A norm call as the norm selector reads it (`NORM`): the `dtypes` it reads and writes (its input,
     its output, its weight's and its gate's where it has them), its `width` (0 without a feature axis)
     and whether it is `empty`; whether its weight is a vector over the features (`scale_fits`), a
-    residual branch is the input's shape and dtype (`branch_fits`) and a gate its shape
+    residual branch is the input's shape and adds in its dtype (`branch_fits`) and a gate its shape
     (`gate_fits`), and its operands' mesh placement fits (`placed`); whether an activation the kernel does
-    not apply follows it (`activated`: none `elementwise`), its statistics are fp32's, a gated norm's
-    `activation` (None for a plain one) and its `form` (`GATED_FORMS`)."""
+    not apply follows it (`activated`: none `elementwise`), its statistics are fp32's and a gated norm's
+    `activation` (None for a plain one); every gated form (`GATED_FORMS`) the kernels take alike."""
     dtypes: tuple[np.dtype, ...]
     width: int
     empty: bool
@@ -432,17 +379,15 @@ class NormCase:
     activated: bool
     fp32_statistics: bool
     activation: str | None
-    form: str = 'gate after'
-
-    def __post_init__(self):
-        if self.form not in GATED_FORMS:
-            raise ValueError(f"a gated norm's form is one of {GATED_FORMS}, not {self.form!r}")
+    streamed: bool = False
+    """Whether a residual branch joins the rows (`stream_rms_norm`, the pre-norm seam)."""
 
     @property
     def received(self) -> bool:
         """Whether a receipt measured the fused norm faster or on par over rows like these (`NORM`): bf16 or
-        fp16 rows that fit the register tile (`NARROW_WIDTH`)."""
-        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH
+        fp16 rows that fit the register tile (`NARROW_WIDTH`), no branch joining them: the stream form ran
+        behind XLA's fusion of the add and the norm on an A100 and a B300, forward and training step alike."""
+        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH and not self.streamed
 
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
@@ -452,7 +397,7 @@ output's dtype. The kernel computes the first alone."""
 
 
 def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, fp32_statistics=True,
-              activation=None, form: str = 'gate after') -> NormCase:
+              activation=None) -> NormCase:
     """The `NormCase` of a norm over `x` and its weight `scale`, a residual `branch`, a `gate` and an
     activation after it (`epilogue`, None for none). A branch adds in `x`'s dtype, as the stream's own add
     does; a gate is read in fp32 whatever its float dtype, as the XLA arithmetic widens it."""
@@ -462,18 +407,20 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         width=x.shape[-1] if x.shape else 0, empty=not x.shape or x.size == 0,
         scale_fits=scale is None or scale.shape == x.shape[-1:] or (scale.ndim == 2 and x.ndim >= 2
                                                                     and scale.shape == x.shape[-2:]),
-        branch_fits=branch is None or (branch.shape == x.shape and branch.dtype == x.dtype),
+        # A branch no wider than the stream: its sum the stream's dtype, as an fp32 residual stream and a
+        # bf16 block output's (`residual_in_fp32`) is.
+        branch_fits=branch is None or (branch.shape == x.shape and jnp.result_type(x, branch) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
         # A periodic weight's rows keep each period of rows whole on a shard, its residues the weight's rows.
         placed=_placed((x, scale, branch, gate), _shard_spec(axes, x),
                        whole_last=1 if scale is None else max(1, scale.ndim)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
-        fp32_statistics=fp32_statistics, activation=activation, form=form)
+        fp32_statistics=fp32_statistics, activation=activation, streamed=branch is not None)
 
 
 NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
     Requirement('capability', lambda case: generation.cuda_at_least(8, 0),
-                "the norm's compensated backward uses CUDA PTX", row=INHERENT),
+                "the norm's kernels need a CUDA GPU of sm80 or later", row=INHERENT),
     Requirement('activation', lambda case: not case.activated,
                 "the norm is followed by an activation that is not elementwise or that Pallas's Triton "
                 "lowering does not take (`elementwise`), which the kernel cannot apply", row=INHERENT),
@@ -482,9 +429,6 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 row=INHERENT),
     Requirement('gate_activation', lambda case: case.activation in (None, 'silu', 'sigmoid'),
                 lambda case: f"the gated kernel gates by silu or sigmoid, not {case.activation!r}",
-                row=INHERENT),
-    Requirement('form', lambda case: case.form == 'gate after',
-                lambda case: f"the gated kernel gates after the norm and weighs wide, not {case.form!r}",
                 row=INHERENT),
     *_dtype_requirements('RMSNorm', NormCase),
     Requirement('empty', lambda case: not case.empty, "RMSNorm needs nonempty rows with a feature axis",
@@ -496,7 +440,8 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 "(`[groups, features]` over rows laid `[..., groups, features]`), not another broadcast",
                 row=INHERENT),
     Requirement('branch', lambda case: case.branch_fits,
-                "a residual branch must match the normalized input's shape and dtype", row=INHERENT),
+                "a residual branch must match the normalized input's shape and add in its dtype",
+                row=INHERENT),
     Requirement('gate', lambda case: case.gate_fits, "a gate must match the normalized input's shape",
                 row=INHERENT),
     Requirement('placement', lambda case: case.placed,
@@ -534,12 +479,10 @@ def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
     return _selected(NORM, case, implementation)
 
 
-def gated_rms_kernel(implementation: str, x, gate, scale, dtype, activation: str, *, axes=None,
-                     form: str = 'gate after') -> str:
-    """Resolve the gated RMSNorm (`gated_rms_norm`) of `form` (`GATED_FORMS`) through the norm's selector
-    (`NORM`); other gates and forms keep their XLA arithmetic."""
-    return _selected(NORM, norm_case(x, scale, dtype, axes, gate=gate, activation=activation, form=form),
-                     implementation)
+def gated_rms_kernel(implementation: str, x, gate, scale, dtype, activation: str, *, axes=None) -> str:
+    """Resolve the gated RMSNorm (`gated_rms_norm`), of any form (`GATED_FORMS`), through the norm's selector
+    (`NORM`); other gates keep their XLA arithmetic."""
+    return _selected(NORM, norm_case(x, scale, dtype, axes, gate=gate, activation=activation), implementation)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -556,9 +499,6 @@ SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
     Requirement('capability', lambda case: generation.triton_runs(),
                 "the SiLU product needs a Pallas Triton lowering", row=INHERENT),
     *_dtype_requirements('SwiGLU', SwigluCase),
-    Requirement('matching', lambda case: len(set(case.dtypes)) == 1,
-                lambda case: f"SwiGLU of {' and '.join(map(str, case.dtypes))} operands; the kernel reads "
-                             "one dtype, and XLA's product promotes mixed ones", row=INHERENT),
     Requirement('shape', lambda case: case.shape_fits,
                 "SwiGLU needs nonempty equal shapes, not broadcasting, or a packed [..., 2, H] gate and up",
                 row=INHERENT),
@@ -566,8 +506,8 @@ SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
                 "a mesh splits SwiGLU's operands by automatic axes the caller does not name",
                 row='ledger 822'),
 )
-"""The fused SiLU products' requirements: fp32 or bf16 operands of one shape, apart or packed, placed
-as the kernel reads them."""
+"""The fused SiLU products' requirements: fp32, bf16 or fp16 operands of one shape (mixed ones apart, their
+product promoted), apart or packed, placed as the kernel reads them."""
 
 
 FUSED_SWIGLU = Kernel[SwigluCase]('pallas', SWIGLU_SUPPORTS)
@@ -604,81 +544,67 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
     return _selected(SWIGLU, case, implementation)
 
 
-def _weight(scale_ref, columns, width: int, offset: bool, stored, interpret: bool, residue=None):
-    """The weight's `columns` in fp32: a vector weight's, or with `residue` (each row's place in a period of
-    rows, `[rows]`) a periodic weight's (`[period, width]`) row of each row's residue, `[rows, columns]`."""
-    if residue is None:
-        weight = plgpu.load(scale_ref.at[columns], mask=columns < width, other=0).astype(jnp.float32)
-    else:
-        weight = plgpu.load(scale_ref.at[residue[:, None], columns[None, :]], mask=(columns < width)[None, :],
-                            other=0).astype(jnp.float32)
-    # The offset adds in the stored weight's dtype, including a bf16 weight.
-    return _round(weight + 1.0, stored, interpret) if offset else weight
+@tuning.lowered_once(('row_block', 'warps', 'epsilon', 'dtype', 'offset', 'stored', 'after_cast',
+                      'inverse_rounded', 'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first',
+                      'rounded'))
+def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon: float, dtype, offset: bool,
+                  stored, after_cast: bool, inverse_rounded: bool, activation: str, weight_first: bool,
+                  epilogue, interpret: bool, gate_first: bool = False, rounded: bool = False) -> tuple:
+    """The norm's forward over `[rows, width]` as one row reduction (`rows.reduce_rows`): each row's sum of
+    squares of the rows it normalizes, then the normed rows, the stream `x + branch` where a branch joins, and
+    each row's mean square with epsilon, whose inverse root the norm multiplies by. Lowered once a
+    configuration (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
+    from dew.nn.kernels.templates import rows
 
+    width, out = x.shape[1], jnp.dtype(dtype)
 
-def _rms_forward(x_ref, branch_ref, scale_ref, gate_ref, y_ref, stream_ref, mean_square_ref, *,
-                 row_block: int, epsilon: float, offset: bool, stored, after_cast: bool,
-                 inverse_rounded: bool, activation: str, weight_first: bool, epilogue, interpret: bool):
-    rows, width = x_ref.shape
-    wide = width > NARROW_WIDTH
-    columns_a_step = WIDE_COLUMNS if wide else pl.next_power_of_2(width)
-    steps = pl.cdiv(width, columns_a_step)
-    row = pl.program_id(0) * row_block + jnp.arange(row_block)
-
-    def stream(c):
-        # A step's columns of the rows (a narrow row's every column): their places, mask and stream.
-        columns = c * columns_a_step + jnp.arange(columns_a_step)
-        at = (row[:, None], columns[None, :])
-        mask = (row[:, None] < rows) & (columns[None, :] < width)
-        x = plgpu.load(x_ref.at[at], mask=mask, other=0).astype(jnp.float32)
-        if branch_ref is not None:
+    def terms(x, branch, gate, *, weight, statistic, mask):
+        del statistic, mask
+        if branch is not None:
             # The residual sum rounds to the stream's dtype, as the block's own add does.
-            branch = plgpu.load(branch_ref.at[at], mask=mask, other=0)
-            x = _round(x + branch.astype(jnp.float32), stream_ref.dtype, interpret)
-        return columns, at, mask, x
+            x = _round(x + branch, stream_dtype, interpret)
+        stream = x
+        if gate_first:
+            # The gate first (`OutputNorm.gate_first`, Mamba-2's): the norm's rows the gated ones.
+            x = x * activation_and_slope(gate, activation)[0]
+        return jnp.square(x), (stream, x, gate, weight)
 
-    def squared(taken):
-        _, at, mask, x = taken
-        if stream_ref is not None:
-            plgpu.store(stream_ref.at[at], x.astype(stream_ref.dtype), mask=mask)
-        return jnp.sum(jnp.square(x), axis=1)
-
-    # The mean square as `rms_statistics` takes it, a wide row's summed a step of columns at a time; a
-    # narrow row's tile read once, for its sum and its norm.
-    whole = stream(0) if not wide else None
-    total = (jax.lax.fori_loop(0, steps, lambda c, total: total + squared(stream(c)),
-                               jnp.zeros((row_block,), jnp.float32)) if wide else squared(whole))
-    mean = total * (1.0 / width)
-    inverse = jax.lax.rsqrt(mean + epsilon)
-
-    def normed(c, carry):
-        columns, at, mask, x = whole if whole is not None else stream(c)
-        # A periodic weight (`[period, width]`): each row's own of its place in the period of rows.
-        weight = (None if scale_ref is None
-                  else _weight(scale_ref, columns, width, offset, stored, interpret)[None, :]
-                  if len(scale_ref.shape) == 1
-                  else _weight(scale_ref, columns, width, offset, stored, interpret,
-                               row % scale_ref.shape[0]))
-        gate = (None if gate_ref is None
-                else plgpu.load(gate_ref.at[at], mask=mask, other=0).astype(jnp.float32))
-        # The gate multiplies the weighted norm in fp32, before the one cast.
-        y = rms_weighted(x, _rounded_inverse(inverse, inverse_rounded, y_ref.dtype, interpret)[:, None],
-                         weight=weight,
-                         gate=None if gate is None else activation_and_slope(gate, activation)[0],
-                         rounded=functools.partial(_round, dtype=y_ref.dtype, interpret=interpret)
-                         if after_cast and weight is not None
-                         else None, weight_first=weight_first)
+    def finish(carry, total):
+        stream, x, gate, weight = carry
+        mean = total * (1.0 / width)
+        inverse = jax.lax.rsqrt(mean + epsilon)
+        if weight is not None:
+            weight = _offset(weight, offset, stored, interpret)[None, :]
+            # A rounded form's weight in the output's dtype, as the normalized rows it multiplies there.
+            weight = _round(weight, out, interpret) if rounded else weight
+        gate = None if gate_first else gate
+        # The gate multiplies the weighted norm in fp32, before the one cast; a rounded form's weighted norm
+        # rounds to the output's dtype first, as its product in that dtype does.
+        multiplier = _rounded_inverse(inverse, inverse_rounded, out, interpret)[:, None]
+        rounding = (functools.partial(_round, dtype=out, interpret=interpret)
+                    if (after_cast or rounded) and weight is not None else None)
+        y = rms_weighted(x, multiplier, weight=weight, rounded=rounding, weight_first=weight_first,
+                         gate=None if gate is None or rounded else activation_and_slope(gate, activation)[0])
+        if gate is not None and rounded:
+            y = _round(y, out, interpret) * activation_and_slope(gate, activation)[0]
         if epilogue is not None:
             # The activation after the norm, on its fp32 result before the one cast (`RMSNorm.activation`).
             y = epilogue(y)
-        plgpu.store(y_ref.at[at], y.astype(y_ref.dtype), mask=mask)
-        return carry
+        return (y, stream), mean + epsilon
 
-    if wide:
-        jax.lax.fori_loop(0, steps, normed, 0)
-    else:
-        normed(0, 0)
-    plgpu.store(mean_square_ref.at[row], mean + epsilon, mask=row < rows)
+    stream_dtype = x.dtype
+    y, stream, mean_square = rows.reduce_rows(
+        (x, branch, gate), terms, finish, name="rms_norm_forward",
+        dtypes=(out, None if branch is None else stream_dtype), interpret=interpret, weight=scale,
+        row_block=row_block, warps=warps,
+        mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret))
+    return y, stream, mean_square
+
+
+def _offset(weight, offset: bool, stored, interpret: bool):
+    """A weight row read in fp32 as the norm multiplies by it: the offset added in the stored weight's dtype
+    (a bf16 weight's too) where the model offsets it."""
+    return _round(weight + 1.0, stored, interpret) if offset else weight
 
 
 def _rounded_inverse(inverse, rounded: bool, dtype, interpret: bool):
@@ -696,37 +622,9 @@ def _rsqrt_slope(inverse, mean_square):
     return -0.5 * (inverse / mean_square)
 
 
-def _pairwise(values, *, interpret: bool) -> tuple[jax.Array, jax.Array]:
-    """A power-of-two tile's rows summed pairwise, each level's rounding
-    kept: the fp32 sum per column and the low bits it lost."""
-    lost = jnp.zeros_like(values)
-    while values.shape[0] > 1:
-        left, right = jnp.split(values, 2, axis=0)
-        left_lost, right_lost = jnp.split(lost, 2, axis=0)
-        values, lost = _neumaier_add(left, left_lost + right_lost, right, interpret=interpret)
-    return values.reshape(values.shape[1:]), lost.reshape(lost.shape[1:])
-
-
-class _Step(NamedTuple):
-    """A step of the reverse's columns of a tile of rows (`_rms_backward`): their places and mask, the
-    operands (`ds` the stream's own cotangent, None for none) and the reverse terms (`_reverse_terms`), `m`
-    the cotangent times the weight."""
-    columns: jax.Array
-    at: tuple
-    mask: jax.Array
-    x: jax.Array
-    ds: jax.Array | None
-    mean_square: jax.Array
-    inverse: jax.Array
-    multiplier: jax.Array
-    normalized: jax.Array
-    m: jax.Array
-    dy: jax.Array
-    dgate: jax.Array | None
-
-
 def _reverse_terms(x, dy, gate, mean_square, weight, mask, *, narrow, after_cast: bool, inverse_rounded: bool,
-                   activation: str, weight_first: bool, epilogue, weighted: bool, interpret: bool):
+                   activation: str, weight_first: bool, epilogue, weighted: bool, interpret: bool,
+                   rounded: bool = False):
     """A tile of rows' reverse terms before any row reduction: the multiplier the forward took (its
     inverse root, rounded where `inverse_rounded`), the normalized rows (rounded to `narrow` where
     `after_cast`), the cotangent past the epilogue and the gate, and the gate's own cotangent (None
@@ -743,31 +641,26 @@ def _reverse_terms(x, dy, gate, mean_square, weight, mask, *, narrow, after_cast
         product = rms_weighted(x, multiplier[:, None], weight=weight[None, :] if weighted else None,
                                rounded=functools.partial(_round, dtype=narrow, interpret=interpret)
                                if after_cast and weighted else None, weight_first=weight_first)
-        dy = jax.vjp(epilogue, product)[1](dy)[0]
+        # Its derivative forward (an `elementwise` activation's slope at each entry, times the cotangent):
+        # a reverse launch traces inside its step's own backward pass, where a nested pullback does not.
+        dy = dy * jax.jvp(epilogue, (product,), (jnp.ones_like(product),))[1]
         # A lane past the row's width read zeros, at which an activation's derivative may be no number
         # (zero times an infinite slope): its cotangent is zero, so no reduction reads it.
         dy = jnp.where(mask, dy, 0.0)
     dgate = None
     if gate is not None:
-        # The gate's cotangent reads the weighted norm; the norm's, the gated one.
+        # The gate's cotangent reads the weighted norm (a rounded form's rounded, as its forward gates it);
+        # the norm's, the gated one.
         activated, slope = activation_and_slope(gate, activation)
-        dgate = dy * (normalized * weight) * slope
+        weighted = normalized * weight
+        dgate = dy * (_round(weighted, narrow, interpret) if rounded else weighted) * slope
         dy = dy * activated
     return inverse, multiplier, normalized, dy, dgate
 
 
-def _reduced(m, x, inverse, narrow, inverse_rounded: bool, interpret: bool):
-    """A tile's share of its rows' reduction for the input's cotangent: `sum(m * x)` rounded per product
-    where `inverse_rounded` (`_input_cotangent`'s), else `sum(m * x * inverse)` (the normalized
-    form, so no product overflows, ledger 2692)."""
-    if inverse_rounded:
-        return jnp.sum(_round(m * x, narrow, interpret), axis=1)
-    return jnp.sum(m * (x * inverse[:, None]), axis=1)
-
-
 def _input_cotangent(m, x, multiplier, inverse, mean_square, reduced, narrow, width: int,
                      inverse_rounded: bool, interpret: bool):
-    """The input's cotangent of a tile of rows from their whole rows' `reduced` (`_reduced`'s sum):
+    """The input's cotangent of a tile of rows from their whole rows' `reduced` (`_reverse_rows`' sum):
     the direct product and the reduction's share. Where `inverse_rounded` (XLA's and torch's rounding of
     `x * inverse.astype(narrow)`), each rounds to `narrow` and the reduction's share rounds apart before the
     two join (the store rounds the join), so a rounding the inverse took recurs in both and cancels where
@@ -782,147 +675,63 @@ def _input_cotangent(m, x, multiplier, inverse, mean_square, reduced, narrow, wi
     return m * multiplier[:, None] + (2.0 * x) * correction[:, None]
 
 
-def _rms_backward(x_ref, scale_ref, gate_ref, mean_square_ref, dy_ref, stream_ref, dx_ref, dgate_ref,
-                  partial_ref, correction_ref, *, row_block: int, offset: bool, stored, after_cast: bool,
-                  inverse_rounded: bool, activation: str, weight_first: bool, epilogue, interpret: bool):
-    rows, width = x_ref.shape
-    wide = width > NARROW_WIDTH
-    columns_a_step = WIDE_COLUMNS if wide else pl.next_power_of_2(width)
-    steps = pl.cdiv(width, columns_a_step)
-    # A periodic weight's (`[period, width]`) programs each one residue's rows, every period-th, so each
-    # program's sums are its residue's weight row's partial; a vector weight's, every row.
-    period = 1 if scale_ref is None or len(scale_ref.shape) == 1 else scale_ref.shape[0]
-    groups = pl.num_programs(0) // period
-    group, residue = pl.program_id(0) // period, pl.program_id(0) % period
-    terms = functools.partial(_reverse_terms, narrow=dy_ref.dtype, after_cast=after_cast,
-                              inverse_rounded=inverse_rounded, activation=activation,
-                              weight_first=weight_first, epilogue=epilogue, weighted=scale_ref is not None,
-                              interpret=interpret)
+@tuning.lowered_once(('row_block', 'programs', 'warps', 'offset', 'stored', 'after_cast', 'inverse_rounded',
+                      'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first', 'rounded'))
+def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, programs: int, warps: int,
+                  offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
+                  weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
+                  rounded: bool = False) -> tuple:
+    """The norm's reverse over `[rows, width]` as one row reduction (`rows.reduce_rows`, at the forward's
+    mean squares): each row's reduction for its input's cotangent, then the input's cotangent with the
+    stream's own `ds` added in fp32, the gate's, and each program's partial sums of the weight's (a periodic
+    weight's program its residue's rows), plain fp32 sums. Lowered once a configuration, as the forward."""
+    from dew.nn.kernels.templates import rows
 
-    # A narrow row's weight read once a program, a wide row's a step at a time.
-    def vector(columns):
-        # The program's weight row: a vector weight's own, a periodic weight's row of its residue.
-        if len(scale_ref.shape) == 1:
-            return _weight(scale_ref, columns, width, offset, stored, interpret)
-        return _weight(scale_ref, columns, width, offset, stored, interpret,
-                       jnp.full((1,), residue, jnp.int32))[0]
+    width, narrow = x.shape[1], dy.dtype
+    reverse = functools.partial(_reverse_terms, narrow=narrow, after_cast=after_cast or rounded,
+                                inverse_rounded=inverse_rounded, activation=activation,
+                                weight_first=weight_first, epilogue=epilogue, weighted=scale is not None,
+                                interpret=interpret, rounded=rounded)
 
-    held = None if wide or scale_ref is None else vector(jnp.arange(columns_a_step))
+    def terms(x, gate, dy, ds, *, weight, statistic, mask):
+        if weight is None:
+            weight = jnp.ones(x.shape[-1:], jnp.float32)
+        else:
+            # A rounded form's weight in the output's dtype, as its forward multiplies by it.
+            weight = _offset(weight, offset, stored, interpret)
+            weight = _round(weight, narrow, interpret) if rounded else weight
+        first = None
+        if gate_first:
+            # The norm's rows the gated ones, as the forward took them; the gate's terms after the norm's.
+            activated, slope = activation_and_slope(gate, activation)
+            first, x, gate = (x, activated, slope), x * activated, None
+        inverse, multiplier, normalized, dy, dgate = reverse(x, dy, gate, statistic, weight, mask)
+        m = dy * weight
+        # The input cotangent's row reduction, a product a lane (`_input_cotangent`): `m * x` rounded where
+        # `inverse_rounded`, else `m * x * inverse` (normalized, so no product overflows: ledger 2692).
+        summands = (_round(m * x, narrow, interpret) if inverse_rounded else m * (x * inverse[:, None]))
+        return summands, (x, ds, statistic, inverse, multiplier, normalized, m, dy, dgate, first)
 
-    def step(row, start, *, stream: bool):
-        # A step's columns of the rows: their places, mask, operands and reverse terms; the stream's own
-        # cotangent where `stream`, issued with the rest before the row reduction waits on any of them.
-        columns = start + jnp.arange(columns_a_step)
-        at = (row[:, None], columns[None, :])
-        mask = (row[:, None] < rows) & (columns[None, :] < width)
+    def finish(carry, total):
+        x, ds, mean_square, inverse, multiplier, normalized, m, dy, dgate, first = carry
+        dx = _input_cotangent(m, x, multiplier, inverse, mean_square, total, narrow, width, inverse_rounded,
+                              interpret)
+        if first is not None:
+            # A gate-first norm's gated rows' cotangent, the input's times the activation and the gate's times
+            # the input and the activation's slope.
+            ungated, activated, slope = first
+            dx, dgate = dx * activated, dx * ungated * slope
+        if ds is not None:
+            # The stream's own cotangent joins in fp32, one rounding for the sum.
+            dx = dx + ds
+        return (dx, dgate), dy * normalized
 
-        def streamed(ref):
-            # Read once a pass and never again: first out of L2, so the weight and the partial sums stay.
-            return plgpu.load(ref.at[at], mask=mask, other=0, eviction_policy="evict_first")
-
-        weight = (jnp.ones((columns_a_step,), jnp.float32) if scale_ref is None else held if held is not None
-                  else vector(columns))
-        x, dy = streamed(x_ref).astype(jnp.float32), streamed(dy_ref).astype(jnp.float32)
-        ds = streamed(stream_ref) if stream and stream_ref is not None else None
-        gate = None if gate_ref is None else streamed(gate_ref).astype(jnp.float32)
-        mean_square = plgpu.load(mean_square_ref.at[row], mask=row < rows, other=1)
-        inverse, multiplier, normalized, dy, dgate = terms(x, dy, gate, mean_square, weight, mask)
-        return _Step(columns, at, mask, x, ds, mean_square, inverse, multiplier, normalized, dy * weight, dy,
-                     dgate)
-
-    def block(i, accumulated):
-        row = ((i * groups + group) * row_block + jnp.arange(row_block)) * period + residue
-
-        def reduction(c, total):
-            taken = step(row, c * columns_a_step, stream=False)
-            return total + _reduced(taken.m, taken.x, taken.inverse, dy_ref.dtype, inverse_rounded, interpret)
-
-        # A wide row's reduction over every step's columns before any step's cotangent reads it.
-        reduced = jax.lax.fori_loop(0, steps if wide else 0, reduction, jnp.zeros((row_block,), jnp.float32))
-
-        def columns_step(c, accumulated):
-            (columns, at, mask, x, ds, mean_square, inverse, multiplier, normalized, m, dy,
-             dgate) = step(row, c * columns_a_step, stream=True)
-            if dgate is not None:
-                plgpu.store(dgate_ref.at[at], dgate.astype(dgate_ref.dtype), mask=mask,
-                            eviction_policy="evict_first")
-            whole = reduced if wide else _reduced(m, x, inverse, dy_ref.dtype, inverse_rounded, interpret)
-            dx = _input_cotangent(m, x, multiplier, inverse, mean_square, whole, dy_ref.dtype, width,
-                                  inverse_rounded, interpret)
-            if ds is not None:
-                # The stream's own cotangent joins in fp32, one rounding for the sum.
-                dx = dx + ds.astype(jnp.float32)
-            plgpu.store(dx_ref.at[at], dx.astype(dx_ref.dtype), mask=mask, eviction_policy="evict_first")
-            if scale_ref is None:
-                return accumulated
-            # Every product exact as a pair, compensated (Neumaier) into the program's own sums:
-            # elementwise, nothing crosses threads until the tile's rows meet pairwise once.
-            product, low = _product_parts(dy, normalized, interpret=interpret)
-            if not wide:
-                total, kept = _neumaier_add(accumulated[0], accumulated[1], product, interpret=interpret)
-                return total, kept + low
-            # A wide row's sums are the program's partial row in memory, its own: each step's rows met
-            # pairwise, then added into it, compensated.
-            summed, lost = _pairwise(product, interpret=interpret)
-            place = (pl.program_id(0), columns)
-            total, kept = _neumaier_add(plgpu.load(partial_ref.at[place], mask=columns < width, other=0),
-                                        plgpu.load(correction_ref.at[place], mask=columns < width, other=0),
-                                        summed, interpret=interpret)
-            plgpu.store(partial_ref.at[place], total, mask=columns < width)
-            plgpu.store(correction_ref.at[place], kept + lost + jnp.sum(low, axis=0), mask=columns < width)
-            return accumulated
-
-        return jax.lax.fori_loop(0, steps, columns_step, accumulated)
-
-    shape = (row_block, columns_a_step)
-    if wide and partial_ref is not None:
-        def cleared(c, carry):
-            columns = c * columns_a_step + jnp.arange(columns_a_step)
-            for ref in (partial_ref, correction_ref):
-                plgpu.store(ref.at[pl.program_id(0), columns], jnp.zeros((columns_a_step,), jnp.float32),
-                            mask=columns < width)
-            return carry
-
-        jax.lax.fori_loop(0, steps, cleared, 0)
-    partial, correction = jax.lax.fori_loop(0, pl.cdiv(pl.cdiv(rows, period), groups * row_block), block,
-                                           (jnp.zeros(shape, jnp.float32), jnp.zeros(shape, jnp.float32)))
-    if partial_ref is not None and not wide:
-        partial, lost = _pairwise(partial, interpret=interpret)
-        columns = jnp.arange(columns_a_step)
-        plgpu.store(partial_ref.at[pl.program_id(0), columns], partial, mask=columns < width)
-        plgpu.store(correction_ref.at[pl.program_id(0), columns], lost + jnp.sum(correction, axis=0),
-                    mask=columns < width)
-
-
-class _Sized(NamedTuple):
-    """An output axis derived from `operands[operand]`'s `axis` at static size `size` (`Dim.sized`)."""
-    operand: int
-    axis: int
-    size: int
-
-
-class _Out(NamedTuple):
-    """Static output spec for `_launched` (`lowered_once`-hashable): `dims` are `(operand, axis)` pairs,
-    `(operand, axis, divisor)` triples, `_Sized(operand, axis, size)`, or constant `int`s, realized as
-    `kernel_outputs.Output` against the launched operands so `launches.pallas_call` declares `output_dims`
-    (rows 10816, 10817, 11704)."""
-    dtype: jnp.dtype
-    dims: tuple[int | _Sized | tuple[int, int] | tuple[int, int, int], ...]
-
-
-def _realize_output(operands: tuple, spec):
-    if spec is None:
-        return None
-    if isinstance(spec, _Out):
-        dims = tuple(
-            dim if isinstance(dim, int)
-            else kernel_outputs.axis(operands[dim.operand], dim.axis).sized(dim.size)
-            if isinstance(dim, _Sized)
-            else kernel_outputs.axis(operands[dim[0]], dim[1]) if len(dim) == 2
-            else kernel_outputs.axis(operands[dim[0]], dim[1]) // dim[2]
-            for dim in spec.dims)
-        return kernel_outputs.output(spec.dtype, *dims)
-    return tuple(_realize_output(operands, part) for part in spec)
+    dx, dgate, partial = rows.reduce_rows(
+        (x, gate, dy, ds), terms, finish, name="rms_norm_backward",
+        dtypes=(x.dtype, None if gate is None else gate.dtype), interpret=interpret, weight=scale,
+        statistics=mean_square, row_block=row_block, warps=warps, programs=programs,
+        mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret))
+    return dx, dgate, partial
 
 
 def _typed(backward, parameters: int = 0):
@@ -980,23 +789,12 @@ class _Norm(NamedTuple):
     epilogue: Callable[[jax.Array], jax.Array] | None = None
     """An `elementwise` activation after the norm, on its fp32 result before the one cast
     (`RMSNorm.activation`, row 821); None for none."""
-
-
-@tuning.lowered_once(('kernel', 'name', 'outputs', 'grid', 'warps', 'interpret', 'arithmetic'))
-def _launched(*operands, kernel, name: str, outputs, grid: tuple[int, ...], warps: int, interpret: bool,
-              arithmetic: tuple[tuple[str, Hashable], ...]):
-    """`kernel` launched over `operands` (None where a call has none) with its `arithmetic`'s keyword
-    arguments, lowered once a configuration (`tuning.lowered_once`): its outputs' shapes and dtypes, its grid,
-    warps and arithmetic static. In a `shard_map` checking varying axes, its operands are made varying over
-    every axis any of them varies over and its outputs vary over them too, as an elementwise primitive's do
-    (row 822)."""
-    operands = tuple(varied_alike(operands))
-    out_shape = _realize_output(operands, outputs)
-    return launches.pallas_call(
-        functools.partial(kernel, interpret=interpret, **dict(arithmetic)), grid=grid, out_shape=out_shape,
-        compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=1),
-        interpret=interpret, name=name,
-    )(*operands)
+    gate_first: bool = False
+    """A gated norm's gate before the norm (`norms.OutputNorm.gate_first`, Mamba-2's): the rows normalized
+    the gated ones."""
+    rounded: bool = False
+    """A gated norm's normalized rows rounded to its output's dtype before its weight, rounded there too,
+    multiplies them (`norms.OutputNorm.rounded`), the weighted norm rounded before a gate after it."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1029,7 +827,7 @@ def _relieving[C: (RowsConfig, ReverseConfig)](config: C) -> tuple[C, ...]:
 
 @dataclasses.dataclass(frozen=True)
 class RmsForward(_Relieved):
-    """The norm's forward launch over `[rows, width]` (`_rms_forward`): the
+    """The norm's forward launch over `[rows, width]` (`_forward_rows`): the
     normed rows, the stream `x + branch` where a branch joins, and each
     row's mean square with epsilon, whose inverse root the norm multiplies by."""
 
@@ -1045,20 +843,12 @@ class RmsForward(_Relieved):
     def _fwd(self, x: jax.Array, branch: jax.Array | None, scale: jax.Array | None, gate: jax.Array | None, *,
              epsilon: float, dtype: str, offset: bool, stored: str, after_cast: bool, activation: str,
              interpret: bool, inverse_rounded: bool, weight_first: bool, config: RowsConfig,
-             epilogue=None, return_residuals: bool = False):
-        rows = x.shape[0]
-        return _launched(
-            x, branch, scale, gate, kernel=_rms_forward, name="rms_norm_forward",
-            outputs=(_Out(jnp.dtype(dtype), ((0, 0), (0, 1))),
-                     None if branch is None else _Out(x.dtype, ((0, 0), (0, 1))),
-                     _Out(jnp.dtype(jnp.float32), ((0, 0),))),
-            grid=(pl.cdiv(rows, config.rows),),
-            warps=config.warps, interpret=interpret, arithmetic=(
-                ('row_block', config.rows), ('epsilon', epsilon), ('offset', offset),
-                ('stored', jnp.dtype(stored)), ('after_cast', after_cast),
-                ('inverse_rounded', inverse_rounded), ('activation', activation),
-                ('weight_first', weight_first), ('epilogue', epilogue)),
-        ), None
+             epilogue=None, gate_first: bool = False, rounded: bool = False, return_residuals: bool = False):
+        return _forward_rows(
+            x, branch, scale, gate, row_block=config.rows, warps=config.warps, epsilon=epsilon, dtype=dtype,
+            offset=offset, stored=jnp.dtype(stored), after_cast=after_cast, inverse_rounded=inverse_rounded,
+            activation=activation, weight_first=weight_first, epilogue=epilogue, interpret=interpret,
+            gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
         return RowsConfig(_row_block(ba.arguments['x'].shape[1]), 4)
@@ -1071,9 +861,9 @@ class RmsForward(_Relieved):
 
 @dataclasses.dataclass(frozen=True)
 class RmsBackward(_Relieved):
-    """The norm's reverse launch (`_rms_backward`): the input's gradient with
+    """The norm's reverse launch (`_reverse_rows`): the input's gradient with
     the stream's own cotangent `ds` added, the gate's, and each program's
-    compensated partial sums of the weight's."""
+    partial sums of the weight's."""
 
     config_cls: ClassVar[type[ReverseConfig]] = ReverseConfig
 
@@ -1087,30 +877,22 @@ class RmsBackward(_Relieved):
     def _fwd(self, x: jax.Array, scale: jax.Array | None, gate: jax.Array | None, mean_square: jax.Array,
              dy: jax.Array, ds: jax.Array | None, *, offset: bool, stored: str, after_cast: bool,
              inverse_rounded: bool, activation: str, interpret: bool, config: ReverseConfig,
-             weight_first: bool = False, epilogue=None, return_residuals: bool = False):
-        rows, period = x.shape[0], 1 if scale is None or scale.ndim == 1 else scale.shape[0]
-        # A periodic weight's programs whole periods of residues, each residue's rows its own programs'.
-        groups = max(1, min(config.programs, pl.cdiv(rows, config.rows * period))) * period
-        partial = None if scale is None else _Out(jnp.dtype(jnp.float32), (_Sized(0, 0, groups), (0, 1)))
-        return _launched(
-            x, scale, gate, mean_square, dy, ds, kernel=_rms_backward, name="rms_norm_backward",
-            outputs=(_Out(x.dtype, ((0, 0), (0, 1))),
-                     None if gate is None else _Out(gate.dtype, ((0, 0), (0, 1))),
-                     partial, partial),
-            grid=(groups,), warps=config.warps, interpret=interpret, arithmetic=(
-                ('row_block', config.rows), ('offset', offset), ('stored', jnp.dtype(stored)),
-                ('after_cast', after_cast), ('inverse_rounded', inverse_rounded), ('activation', activation),
-                ('weight_first', weight_first), ('epilogue', epilogue)),
-        ), None
+             weight_first: bool = False, epilogue=None, gate_first: bool = False, rounded: bool = False,
+             return_residuals: bool = False):
+        return _reverse_rows(
+            x, scale, gate, mean_square, dy, ds, row_block=config.rows, programs=config.programs,
+            warps=config.warps, offset=offset, stored=jnp.dtype(stored), after_cast=after_cast,
+            inverse_rounded=inverse_rounded, activation=activation, weight_first=weight_first,
+            epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> ReverseConfig:
-        # Four warps a `ROW_ELEMENTS` of a step's row elements (`_rms_backward`'s, a wide row's step its
-        # `WIDE_COLUMNS`), the nearest power of two, from four up to `WARPS`' most: four spilled a 4096-wide
-        # row's reverse on an H100 at 255 registers, eight held it in 165 (row 16057); a 2560-wide one four
-        # hold, and four a narrow one's, whose share is a fraction of four (no shift by a negative count).
+        # Four warps a `ROW_ELEMENTS` of a program's row elements, the nearest power of two, from four up to
+        # `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at 255 registers, eight held it in
+        # 165 (row 16057); a 2560-wide one four hold, and four a narrow one's, whose share is a fraction of
+        # four (no shift by a negative count).
         rows, width = ba.arguments['x'].shape
         block = _row_block(width)
-        share = 4 * block * (WIDE_COLUMNS if width > NARROW_WIDTH else width) / ROW_ELEMENTS
+        share = 4 * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         return ReverseConfig(block, max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS))), warps)
 
@@ -1155,17 +937,15 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm):
     """The stream's cotangent (the norm's plus `ds`, None for none), the
     gate's and the weight's."""
     if dy is None:
-        zeros = [None if value is None else jnp.zeros_like(value) for value in (stream, gate, scale)]
-        return (zeros[0] if ds is None else ds), zeros[1], zeros[2]
-    dx, dgate, partial, correction = _RMS_BACKWARD(
+        zeros = [None if value is None else jnp.zeros_like(value) for value in (gate, scale)]
+        return (jnp.zeros_like(stream) if ds is None else ds), *zeros
+    dx, dgate, partial = _RMS_BACKWARD(
         _by_rows(stream), scale, _by_rows(gate), mean_square, _by_rows(dy), _by_rows(ds), offset=norm.offset,
         stored=norm.stored, after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
         activation=norm.activation, interpret=norm.interpret, weight_first=norm.weight_first,
-        epilogue=_logical(norm, stream.shape).epilogue)
-    # The programs' compensated parts summed over programs as compensated pairs (`precision.summed_total`):
-    # the pair rounded once, or the plain sum where that reaches an infinity, whose residual is inf - inf.
-    dscale = None if scale is None else summed_total(
-        tuple(part.reshape(-1, *scale.shape) for part in (partial, correction)), (0,))
+        epilogue=_logical(norm, stream.shape).epilogue, gate_first=norm.gate_first, rounded=norm.rounded)
+    # The programs' sums summed over programs, a periodic weight's each of its rows'.
+    dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale
 
 
@@ -1225,8 +1005,9 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
         ds, dy = map(_cotangent, cotangents)
         dstream, _, dscale = _rms_backward_call(stream, operands[2], None, mean_square, dy, ds,
                                                 norm)
-        # The sum's two addends share its cotangent: one buffer, read by both.
-        return dstream, dstream, dscale
+        # The sum's two addends share its cotangent: one buffer, read by both, a narrower branch's in its
+        # own dtype.
+        return dstream, dstream.astype(operands[1].dtype), dscale
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
                            meaning=_stored(portable, norm, 2)),
@@ -1245,12 +1026,18 @@ def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, po
     return _normed(norm, portable, axes, x, None, scale)
 
 
-def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, portable, *, axes=None):
+def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, portable, *, axes=None,
+                   form: str = 'gate after'):
     """The gated RMSNorm fused, Qwen3-Next's: `x` normalized in fp32, times `scale`, times
     `activation(gate)` ('silu' or 'sigmoid'), cast once to `dtype`; `portable(x, gate, scale)` its
-    arithmetic in XLA. The reverse pass reads `x`, `gate` and the cotangent once and writes both input
-    gradients beside the weight's partial sums; it is differentiated as `stream_rms_norm` is."""
-    norm = _norm(epsilon, dtype, offset=False, after_cast=False, scale=scale, activation=activation)
+    arithmetic in XLA. Of another `form` (`GATED_FORMS`): the gate first, before the norm (Mamba-2's), and
+    rounded, the normalized rows and the weight in `dtype` (`_Norm.rounded`). The reverse pass reads `x`,
+    `gate` and the cotangent once and writes both input gradients beside the weight's partial sums; it is
+    differentiated as `stream_rms_norm` is."""
+    if form not in GATED_FORMS:
+        raise ValueError(f"a gated norm's form is one of {GATED_FORMS}, not {form!r}")
+    norm = _norm(epsilon, dtype, offset=False, after_cast=False, scale=scale, activation=activation)._replace(
+        gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'))
     return _normed(norm, portable, axes, x, gate, scale)
 
 
@@ -1287,16 +1074,18 @@ def _product(gate, up, dtype, interpret: bool):
     return _round(gate * logistic_value(gate), dtype, interpret) * up
 
 
-def _gradients(gate, up, dy):
+def _gradients(gate, up, dy, coefficient=None):
     """SwiGLU's fp32 gradients of its gate and up, SiLU recomputed from the gate (`activation_and_slope`).
     The gate's in the reference's order by default, the cotangent through SiLU(gate) * up first (`dy * slope`
     may already overflow where JAX's derivative is finite); under the accurate numerics in whichever order
     keeps the intermediate finite (`twice_scaled`), finite wherever the product is (row 15166: `dy * up`
-    overflows at dy = 2^127, up = 2, where the gradient, 2^127 at a zero gate, is finite)."""
+    overflows at dy = 2^127, up = 2, where the gradient, 2^127 at a zero gate, is finite). The up's times
+    `coefficient(SiLU(gate))` where given: the forward's own coefficient, a narrower gate's rounded SiLU."""
     activated, slope = activation_and_slope(gate, 'silu')
+    multiplier = activated if coefficient is None else coefficient(activated)
     if generation.numerics().forms == "accurate":
-        return twice_scaled(dy, up, slope), dy * activated
-    return (dy * up) * slope, dy * activated
+        return twice_scaled(dy, up, slope), dy * multiplier
+    return (dy * up) * slope, dy * multiplier
 
 
 def _row_tile(width: int, block: int) -> tuple[int, int]:
@@ -1307,54 +1096,46 @@ def _row_tile(width: int, block: int) -> tuple[int, int]:
     return block // columns, columns
 
 
-def _tile_of(gate_ref, block: int, *, packed: bool):
-    """A program's tile of a `[rows, width]` launch (`_Rows`, `_row_tile`): its rows, the gate's columns,
-    their mask, and the up's columns, the gate's apart or, `packed`, the same run a row's `width` on (a
-    packed `[rows, 2 * width]` row's up half, contiguous runs which the loads vectorize). A block of rows
-    and one of columns, whose offset the lowering widens to 64 bits where an operand passes 2^32 bytes, so
-    no index outgrows int32 however many elements the operands hold (row 12971: a flat launch's index
-    overflowed int32)."""
-    rows, width = gate_ref.shape[0], gate_ref.shape[1] // (2 if packed else 1)
-    count, columns = _row_tile(width, block)
-    first_row, first_column = pl.program_id(0) * count, pl.program_id(1) * columns
-    mask = (((first_row + jnp.arange(count)) < rows)[:, None]
-            & ((first_column + jnp.arange(columns)) < width)[None, :])
-    gate_columns = pl.ds(first_column, columns)
-    return (pl.ds(first_row, count), gate_columns, mask,
-            pl.ds(width + first_column, columns) if packed else gate_columns)
+def _swiglu_arithmetic(gate_dtype, up_dtype, interpret: bool) -> tuple[Callable, Callable]:
+    """SwiGLU's forward and reverse arithmetic on one tile of each operand (`rows.pointwise`'s transform):
+    the product of fp32 halves (`_product`), SiLU rounded to the gate's dtype, and both gradients
+    (`_gradients`). A gate whose dtype is not the product's (a promoted product's: bf16 by fp32, or bf16 by
+    fp16, which promote to fp32) gives the up's gradient the forward's coefficient, SiLU rounded to the
+    gate's dtype, as the reference multiplies by it; a gate of the product's dtype keeps the fp32 SiLU,
+    Liger's contract."""
+    promoted = jnp.result_type(gate_dtype, up_dtype) != jnp.dtype(gate_dtype)
+    coefficient = functools.partial(_round, dtype=gate_dtype, interpret=interpret) if promoted else None
+
+    def forward(gate, up):
+        return (_product(gate.astype(jnp.float32), up.astype(jnp.float32), gate_dtype, interpret),)
+
+    def backward(gate, up, dy):
+        widened = (gate.astype(jnp.float32), up.astype(jnp.float32), dy.astype(jnp.float32))
+        return _gradients(*widened, coefficient)
+
+    return forward, backward
 
 
-def _swiglu_forward(*refs, block: int, interpret: bool, packed: bool):
-    """SwiGLU's forward kernel over its gate's and up's refs and its output's, or, `packed`, the one
-    `[rows, 2 * width]` ref holding both: one program's tile (`_tile_of`), its gate and up read where they
-    lie, the product stored at the gate's columns."""
-    gate_ref, up_ref, y_ref = (refs[0], *refs) if packed else refs
-    rows, columns, mask, up_columns = _tile_of(gate_ref, block, packed=packed)
-    gate = plgpu.load(gate_ref.at[rows, columns], mask=mask, other=0).astype(jnp.float32)
-    up = plgpu.load(up_ref.at[rows, up_columns], mask=mask, other=0).astype(jnp.float32)
-    y = _product(gate, up, gate_ref.dtype, interpret)
-    plgpu.store(y_ref.at[rows, columns], y.astype(y_ref.dtype), mask=mask)
+@tuning.lowered_once(('name', 'parts', 'output_parts', 'dtypes', 'gate_dtype', 'up_dtype', 'reverse',
+                      'config', 'interpret'))
+def _pointwise(*operands, name: str, parts: tuple, output_parts: tuple, dtypes: tuple, gate_dtype, up_dtype,
+               reverse: bool, config: BlockConfig, interpret: bool):
+    """A SwiGLU launch (`rows.pointwise`) at `config`'s elements a program and warps: each operand's
+    `parts` column ranges read, the forward's or with `reverse` the gradients' arithmetic of a `gate_dtype`
+    gate and an `up_dtype` up applied (`_swiglu_arithmetic`), its outputs' `output_parts` ranges written
+    where each operand lies (a packed projection's halves in place). Lowered once a configuration
+    (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
+    from dew.nn.kernels.templates import rows
 
-
-def _swiglu_backward(*refs, block: int, interpret: bool, packed: bool):
-    """SwiGLU's reverse kernel over the gate, up, cotangent and the two gradients' refs, or, `packed`, the
-    packed operand's, the cotangent's and the packed gradient's: one program's tile, the gate's and up's
-    gradients stored where each operand lies."""
-    del interpret
-    gate_ref, up_ref, dy_ref, dg_ref, du_ref = ((refs[0], refs[0], refs[1], refs[2], refs[2]) if packed
-                                                 else refs)
-    rows, columns, mask, up_columns = _tile_of(gate_ref, block, packed=packed)
-    gate = plgpu.load(gate_ref.at[rows, columns], mask=mask, other=0).astype(jnp.float32)
-    up = plgpu.load(up_ref.at[rows, up_columns], mask=mask, other=0).astype(jnp.float32)
-    dy = plgpu.load(dy_ref.at[rows, columns], mask=mask, other=0).astype(jnp.float32)
-    dg, du = _gradients(gate, up, dy)
-    plgpu.store(dg_ref.at[rows, columns], dg.astype(dg_ref.dtype), mask=mask)
-    plgpu.store(du_ref.at[rows, up_columns], du.astype(du_ref.dtype), mask=mask)
+    forward, backward = _swiglu_arithmetic(gate_dtype, up_dtype, interpret)
+    return rows.pointwise(operands, backward if reverse else forward, name=name, parts=parts,
+                          output_parts=output_parts, dtypes=dtypes, interpret=interpret, block=config.block,
+                          warps=config.warps)
 
 
 @dataclasses.dataclass(frozen=True)
 class _Rows(tuning.KernelOp):
-    """An elementwise launch over `[rows, width]` operands (`_tile_of`): a program a tile of `row_block`'s
+    """An elementwise launch over `[rows, width]` operands (`_pointwise`): a program a tile of `row_block`'s
     elements, the whole row up to that many columns and as many rows as the rest holds, four warps. Its
     picks' revision 2: a config's block a tile of elements, which a packed launch's revision 1 timed as a
     row's columns alone (row 12971)."""
@@ -1366,7 +1147,7 @@ class _Rows(tuning.KernelOp):
         return BlockConfig(row_block(self._width(ba)), 4)
 
     def _width(self, ba) -> int:
-        """The columns of a row the launch's programs tile (`_row_grid`'s width): its last operand's."""
+        """The columns of a row the launch's programs tile: its last operand's."""
         return ba.arguments[self.ROWS[-1]].shape[-1]
 
     def keeps(self, ba, config: Hashable) -> bool:
@@ -1382,74 +1163,67 @@ class _Rows(tuning.KernelOp):
         return tuple(dict.fromkeys((*_neighbours(config, **steps), *_neighbours(doubled, **steps))))
 
 
-def _launch(kernel, name: str, operands, outputs, grid: tuple[int, ...], config: BlockConfig,
-            interpret: bool, *, packed: bool):
-    return _launched(*operands, kernel=kernel, name=name, outputs=outputs, grid=grid, warps=config.warps,
-                     interpret=interpret, arithmetic=(('block', config.block), ('packed', packed))), None
-
-
-def _row_grid(rows: int, width: int, config: BlockConfig) -> tuple[int, int]:
-    """A `_Rows` launch's grid: a program a tile of rows and columns (`_row_tile`)."""
-    count, columns = _row_tile(width, config.block)
-    return pl.cdiv(rows, count), pl.cdiv(width, columns)
-
-
 @dataclasses.dataclass(frozen=True)
 class SwigluForward(_Rows):
-    """SwiGLU's forward launch over `[rows, width]` `gate` and `up` (`_swiglu_forward`)."""
+    """SwiGLU's forward launch over `[rows, width]` `gate` and `up` (`_swiglu_arithmetic`)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate', 'up')
 
     def _fwd(self, gate: jax.Array, up: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        return _launch(_swiglu_forward, "swiglu_forward", (gate, up), _Out(gate.dtype, ((0, 0), (0, 1))),
-                       _row_grid(gate.shape[0], gate.shape[1], config), config, interpret, packed=False)
+        # Mixed operands' product in their promoted dtype, as XLA's product promotes them; SiLU rounded to
+        # the gate's (`_product`).
+        (y,) = _pointwise(gate, up, name="swiglu_forward", parts=(1, 1), output_parts=(1,),
+                          dtypes=(jnp.result_type(gate, up),), gate_dtype=gate.dtype, up_dtype=up.dtype,
+                          reverse=False, config=config, interpret=interpret)
+        return y, None
 
 
 @dataclasses.dataclass(frozen=True)
 class SwigluBackward(_Rows):
-    """SwiGLU's reverse launch (`_swiglu_backward`): both inputs' gradients."""
+    """SwiGLU's reverse launch (`_swiglu_arithmetic`): both inputs' gradients."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate', 'up', 'dy')
 
     def _fwd(self, gate: jax.Array, up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        outputs = (_Out(gate.dtype, ((0, 0), (0, 1))), _Out(up.dtype, ((1, 0), (1, 1))))
-        return _launch(_swiglu_backward, "swiglu_backward", (gate, up, dy), outputs,
-                       _row_grid(gate.shape[0], gate.shape[1], config), config, interpret, packed=False)
+        return _pointwise(gate, up, dy, name="swiglu_backward", parts=(1, 1, 1), output_parts=(1, 1),
+                          dtypes=(gate.dtype, up.dtype), gate_dtype=gate.dtype, up_dtype=up.dtype,
+                          reverse=True, config=config, interpret=interpret), None
 
 
 @dataclasses.dataclass(frozen=True)
 class PackedSwigluForward(_Rows):
-    """SwiGLU's forward launch over a packed projection's output, read in place (`_swiglu_forward`,
+    """SwiGLU's forward launch over a packed projection's output, read in place (`_swiglu_arithmetic`,
     `packed`)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate_up',)
 
     def _width(self, ba) -> int:
-        # Its programs tile a row's up half (`_row_grid`'s width), the packed row's half.
+        # Its programs tile a row's up half, the packed row's half.
         return ba.arguments['gate_up'].shape[-1] // 2
 
     def _fwd(self, gate_up: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        return _launch(_swiglu_forward, "swiglu_forward", (gate_up,),
-                       _Out(gate_up.dtype, ((0, 0), (0, 1, 2))),
-                       _row_grid(gate_up.shape[0], gate_up.shape[1] // 2, config), config, interpret,
-                       packed=True)
+        (y,) = _pointwise(gate_up, name="swiglu_forward", parts=(2,), output_parts=(1,),
+                          dtypes=(gate_up.dtype,), gate_dtype=gate_up.dtype, up_dtype=gate_up.dtype,
+                          reverse=False, config=config, interpret=interpret)
+        return y, None
 
 
 @dataclasses.dataclass(frozen=True)
 class PackedSwigluBackward(_Rows):
-    """The packed SwiGLU's reverse launch (`_swiglu_backward`, `packed`): the gradient in its input's
+    """The packed SwiGLU's reverse launch (`_swiglu_arithmetic`, `packed`): the gradient in its input's
     layout."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate_up', 'dy')
 
     def _fwd(self, gate_up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
-        return _launch(_swiglu_backward, "swiglu_backward", (gate_up, dy),
-                       _Out(gate_up.dtype, ((0, 0), (0, 1))), _row_grid(dy.shape[0], dy.shape[1], config),
-                       config, interpret, packed=True)
+        (gradient,) = _pointwise(gate_up, dy, name="swiglu_backward", parts=(2, 1), output_parts=(2,),
+                                 dtypes=(gate_up.dtype,), gate_dtype=gate_up.dtype, up_dtype=gate_up.dtype,
+                                 reverse=True, config=config, interpret=interpret)
+        return gradient, None
 
 
 _SWIGLU_FORWARD = SwigluForward()

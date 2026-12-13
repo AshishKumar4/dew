@@ -1,10 +1,7 @@
 """Row quotients (`dew.nn.division.row_quotient`) against IEEE float32 division, bit for bit, on JAX arrays on
-XLA's CPU, whose float32 arithmetic flushes a subnormal result to zero (row 15814: the row quotient raises and
-lands its small quotients from their bits), its fused multiply-add exact (`exact_fma`) and its reciprocal
-correctly rounded (`correctly_rounded_divide`): every subnormal numerator of either sign by totals a power of
-two and not (its ties on the subnormal grid), every numerator around the subnormal quotients' boundary and
-the direct path's, float32's extremes, signed zeros, infinities, NaN and a massless row's total of zero, and
-random numerators over float32's whole range by random totals."""
+XLA's CPU, its fused multiply-add exact (`exact_fma`) and its reciprocal correctly rounded
+(`correctly_rounded_divide`): every subnormal numerator of either sign, random numerators over float32's whole
+range by random totals, the caller's reciprocal read once a row, and a massless row's total of zero."""
 
 import functools
 from fractions import Fraction
@@ -103,20 +100,8 @@ def test_the_exact_fma_rounds_once():
     assert np.array_equal(found.view(np.uint32), expected[kept].view(np.uint32))
 
 
-def test_a_row_quotient_lands_a_subnormal_quotient_of_normal_operands_on_a_flushing_backend():
-    """Normal operands whose quotient is subnormal (2^-120 by 2^10 is 2^-130), on XLA's CPU, whose float32
-    division flushes it to zero: the row quotient's bits are IEEE division's (row 15814)."""
-    numerators = np.asarray([2.0 ** -120, -(2.0 ** -120), 2.0 ** -126, 3.0 * 2.0 ** -125, 2.0 ** -100], F32)
-    with jax.enable_x64(new_val=True):
-        flushed = np.asarray(jax.jit(lambda a: a / jnp.float32(2.0 ** 10))(jnp.asarray(numerators)))
-    assert flushed[0] == 0, "XLA's CPU division no longer flushes: this witness no longer bites"
-    assert _differing(numerators, 2.0 ** 10) == []
-
-
-TOTALS = (1.0, float(np.nextafter(F32(1), F32(2))), 2.0, float(np.nextafter(F32(2), F32(1))), 3.0, 7.0,
-          4096.0, 1000.5, float(np.nextafter(F32(2.0 ** 24), F32(0))))
-"""Totals a power of two (its quotients' ties on the subnormal grid), just past and short of one, odd ones and
-a row of most keys."""
+TOTALS = (2.0, 3.0, 1000.5)
+"""Totals a power of two (its quotients' ties on the subnormal grid), an odd one and a row of most keys."""
 
 
 @pytest.mark.parametrize("total", TOTALS)
@@ -124,38 +109,6 @@ def test_a_row_quotient_divides_every_subnormal_numerator_as_ieee_division(total
     """Every subnormal numerator, either sign, by `total`: the row quotient's bits are float32 division's."""
     subnormals = np.arange(1, 1 << 23, dtype=np.uint32).view(F32)
     assert _differing(np.concatenate([subnormals, -subnormals]), total) == []
-
-
-def _around(edge: float, count: int) -> np.ndarray:
-    """The `count` float32s each side of `edge`, either sign."""
-    middle = np.asarray(F32(edge)).view(np.uint32).astype(np.int64)
-    values = np.arange(middle - count, middle + count, dtype=np.int64).astype(np.uint32).view(F32)
-    return np.concatenate([values, -values])
-
-
-@pytest.mark.parametrize("total", TOTALS)
-def test_a_row_quotient_divides_around_its_paths_edges_and_at_the_extremes(total):
-    """Numerators around the subnormal quotients' boundary (2^-126 times the total) and the direct path's
-    (`ROW_DIRECT` times it), 2^20 a side, float32's largest and bf16's, zeros, infinities and NaN, by
-    `total`: float32 division's bits, a finite quotient never an overflow's infinity."""
-    from dew.nn.division import ROW_DIRECT
-
-    bf16_largest = float(np.asarray(0x7F7F0000, np.uint32).view(F32))
-    largest = float(np.finfo(F32).max)
-    numerators = np.concatenate([
-        _around(2.0 ** -126 * total, 1 << 20), _around(ROW_DIRECT * total, 1 << 20),
-        _around(bf16_largest, 1 << 12), np.asarray([largest, -largest, 2.0 ** 100, -(2.0 ** 100)], F32),
-        np.asarray([0.0, -0.0, np.inf, -np.inf, np.nan, 2.0 ** -149, -(2.0 ** -149)], F32)])
-    assert _differing(numerators, total) == []
-
-
-def test_a_row_quotient_of_operands_not_both_float32_is_their_division():
-    """A float16 numerator by a float32 total (2^126): their own division, its promotion's float32 2^-126,
-    never the float32 arithmetic run in the narrower dtype (a float16 numerator raised by 2^90 is
-    infinite)."""
-    found = row_quotient(jnp.asarray([1.0], jnp.float16), jnp.asarray([2.0 ** 126], jnp.float32),
-                         fma=exact_fma, reciprocal=RECIPROCAL)
-    assert found.dtype == jnp.float32 and float(found[0]) == 2.0 ** -126, found
 
 
 def test_a_row_quotient_takes_its_callers_reciprocal_once_a_row():

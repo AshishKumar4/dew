@@ -40,7 +40,6 @@ from dew.nn.kernels import (
     recurrence_chunk,
     recurrence_inner,
     rwkv4,
-    short_conv,
     ssd,
 )
 from dew.nn.kernels.templates.recurrence import turned
@@ -892,9 +891,9 @@ def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
 
 @pytest.mark.parametrize("edge", sorted(EDGES))
 def test_scaled_exp_holds_every_order(edge):
-    """`scan.scaled_exp`, a value decayed by `exp` of an exponent at most 0 through split factors, bound to
-    its meaning (saving nothing of its own): its bound orders (`BOUND_ORDERS`) finite wherever float64 is a
-    normal float32 and the plain `value * exp(exponent)` is, at decays from 0 to past fp32's least normal."""
+    """`scan.scaled_exp`, a value decayed by `exp` of an exponent at most 0, its derivatives JAX's: its orders
+    (`BOUND_ORDERS`) finite wherever float64 is a normal float32 and the plain `value * exp(exponent)` is, at
+    decays from 0 to past fp32's least normal."""
     value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,), scale=SCALES[edge])
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1708, (6,))
@@ -902,46 +901,13 @@ def test_scaled_exp_holds_every_order(edge):
                     plain_fn=lambda value, exponent: value * jnp.exp(exponent), taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_decayed_sum_of_products_holds_every_order(edge):
-    """`scan._decayed_terms`, a sum of products times `exp` of an exponent at most 0, each product with the
-    decay a scaled value's and the terms summed as such, landed once (`_times_decayed`'s derivatives,
-    `scaled_exp`'s second ones, every one another such sum), bound to its meaning: its bound orders
-    (`BOUND_ORDERS`) finite wherever float64 is a normal float32 and the plain `(a * b + c) * exp(exponent)`
-    is, at decays from 0 to past fp32's least normal."""
-    left, right, third, cotangent, along_left, along_right, along_third = normal_draw(
-        1709, *[(6,)] * 7, scale=SCALES[edge])
-    exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
-    (rate,) = normal_draw(1710, (6,))
-    assert_contract(functools.partial(scan._decayed_terms, ((0, 1), (2,))), (exponent, left, right, third),
-                    (rate, along_left, along_right, along_third), cotangent,
-                    f"a decayed sum of products {edge}",
-                    plain_fn=lambda exponent, a, b, c: (a * b + c) * jnp.exp(exponent), taking=BOUND_ORDERS)
-
-
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_decayed_value_times_factors_holds_every_order(edge):
-    """`scan._times_decayed`, a value decayed by `exp` of an exponent at most 0 and then times two factors in
-    turn (`scaled_exp`'s exponent derivative's form), bound to its meaning (each derivative the form again,
-    the decay applied before two directions meet): its bound orders (`BOUND_ORDERS`) finite wherever float64
-    is a normal float32 and the plain `value * exp(exponent) * a * b` is, at decays from 0 to past fp32's
-    least normal."""
-    value, left, right, cotangent, along, along_left, along_right = normal_draw(
-        1709, *[(6,)] * 7, scale=SCALES[edge])
-    exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
-    (rate,) = normal_draw(1710, (6,))
-    assert_contract(scan._times_decayed, (exponent, value, left, right),
-                    (rate, along, along_left, along_right), cotangent,
-                    f"a decayed value times factors {edge}", taking=BOUND_ORDERS,
-                    plain_fn=lambda exponent, value, a, b: value * jnp.exp(exponent) * a * b)
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_guarded_product_holds_every_order():
-    """`log_linear._product`, a product of two operands summed in fp32 bound to its meaning, an annihilating
-    contraction (each order a product again), its first-order reverse stated (each operand's guarded dot of
-    the cotangent with the other, from its operands held): every order finite wherever float64 is a normal
-    float32 and the plain product's is, the truth an unrestricted einsum's in float64; each operand's
+    """`log_linear._product`, a product of two operands summed in fp32 bound to its meaning, the contraction
+    of its operands' finite parts (each order a product again), its first-order reverse stated (each
+    operand's dot of the cotangent with the other's finite part, from its operands held), the meaning's
+    transpose at an infinite entry too: every order finite wherever float64 is a normal float32 and the plain
+    product's is, the truth an unrestricted einsum's in float64; each operand's
     cotangent placed as the operand where an Explicit mesh splits a reader's key axis and a memory's value
     axis, which each transpose contracts; a zero cotangent annihilates an infinite operand's term at the
     seam, and a log-linear call's read overflowed above its level (a bf16 query of 2^70 against a write of
@@ -955,8 +921,12 @@ def test_a_guarded_product_holds_every_order():
     einsum = functools.partial(jnp.einsum, 'btk,bpk->btp')
     assert_contract(product, (a, b), (along_a, along_b), seeded, "a guarded product", plain_fn=einsum,
                     truth_fn=einsum)
-    _, pulled = jax.vjp(product, jnp.asarray([[[np.inf], [2.0]]]), jnp.ones((1, 1, 1)))
+    infinite, ones = jnp.asarray([[[np.inf], [2.0]]]), jnp.ones((1, 1, 1))
+    _, pulled = jax.vjp(product, infinite, ones)
     assert float(pulled(jnp.asarray([[[0.0], [1.0]]]))[1][0, 0, 0]) == 2.0
+    along = jnp.asarray([[[1.0], [0.0]]])
+    _, tangent = jax.jvp(product, (infinite, ones), (along, jnp.zeros_like(ones)))
+    assert float(tangent[0, 0, 0]) == float(pulled(along)[0][0, 0, 0]) == 1.0
     explicit = (jax.sharding.AxisType.Explicit,)
     mesh = jax.make_mesh((2,), ("x",), axis_types=explicit, devices=jax.devices()[:2])
     placements = (jax.sharding.PartitionSpec(None, None, "x"), jax.sharding.PartitionSpec(None, "x", None))
@@ -982,21 +952,6 @@ def test_a_guarded_product_holds_every_order():
     overflowed, plain = gradients(2.0 ** 70), gradients(0.0)
     assert all(np.array_equal(d, e) for d, e in zip(overflowed, plain, strict=True))
     assert overflowed[1][0, 10, 0, 0] != 0 and overflowed[2][0, 10, 0, 0] != 0
-
-
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_convs_bias_holds_every_order(edge):
-    """A conv's bias spread over its rows and tokens (`short_conv.conv_bias`: reverse mode one compensated
-    sum, row 1710): every order runs, finite wherever float64 is a normal float32 and the plain broadcast
-    is."""
-    conv_bias = short_conv.conv_bias
-    def draw(seed, scale):
-        return (normal_draw(1710 + 4096 * seed, (8,), scale=scale),
-                normal_draw(1711 + 4096 * seed, (8,), scale=scale),
-                normal_draw(1712 + 4096 * seed, (2, 5, 8))[0])
-
-    assert_drawn_contract(lambda bias: conv_bias(bias, (2, 5)), draw, SCALES[edge], f"a conv's bias {edge}",
-                          plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)), seeds=SIZED_SEEDS)
 
 
 @pytest.mark.shards(units=16, per_task=4)

@@ -20,9 +20,11 @@ from typing import Literal
 import jax
 from flax import struct
 
+from dew._records import JSON
 from dew.artifacts import Artifacts
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Ratio, Weighted
+from dew.objectives.refinement import RefinementLoss
 
 PassWeighting = Literal["mean"] | Sequence[float] | Mapping[str, float]
 """Equal shares, a fixed vector, or {"first": w}: pass one at w and the actual output at 1-w."""
@@ -109,6 +111,36 @@ class PassWeights:
         count = 1.0 + functools.reduce(lambda total, each: total + each, held, jax.numpy.zeros((), dtype))
         return (*(each / count for each in held), 1.0 / count)
 
+    def setting_record(self) -> dict[str, JSON]:
+        """How it weighs the passes as an objective's training record states it (`Objective.training_record`),
+        so a direct resume under other shares is refused (row 16521)."""
+        if isinstance(self.stated, tuple):
+            shares: list[JSON] = [*self.stated]
+            return {"stated": shares, "score_first": self.score_first}
+        return {"stated": self.stated, "score_first": self.score_first}
+
+    def exits(self, steps: int) -> tuple[int, ...]:
+        """The passes before the last (from 0) whose exits the loss weighs over `steps` passes, at any count
+        a run samples: "mean" every one, `{"first": w}` the first, stated shares each of a nonzero share or,
+        under `score_first`, the first too. A pass of weight zero runs no exit (`Loop.exits`)."""
+        if self.stated == "mean":
+            return tuple(range(steps - 1))
+        if isinstance(self.stated, (int, float)):
+            return (0,) if steps > 1 and (self.stated or self.score_first) else ()
+        weights = self.over(steps)
+        if weights is None:
+            return ()
+        return tuple(at for at, weight in enumerate(weights[:-1]) if weight or (at == 0 and self.score_first))
+
+    def scored(self, steps: int, count: int) -> tuple[float, ...]:
+        """The weights of `count` exits' terms over `steps` passes (`over`): every pass's where each exits,
+        else those of the passes the loss weighs (`exits`) and the last."""
+        weights = self.over(steps)
+        assert weights is not None, "the loss weighs a pass before the last"
+        if count == steps:
+            return weights
+        return (*(weights[at] for at in self.exits(steps)), weights[-1])
+
     def of_model(self, model: object) -> tuple[float, ...] | None:
         """Each pass's weight over the passes `model`'s loop runs (`over`), refused for a model that runs
         no loop (it has one pass, whose exit is its output), or for weights on an earlier pass of a loop that
@@ -124,14 +156,28 @@ class PassWeights:
         return weights
 
 
-def exiting[M](model: M) -> M:
-    """`model` with every pass of its loop leaving as the last does (`Loop.exits`), the same parameters:
-    what a loss that scores each pass's exit runs. The model as it stands where its loop already exits
-    every pass (`Loop.exiting`: an exit gate)."""
+def exits_weighed(weights: PassWeights | None, *, every: bool, exit_entropy: float | None,
+                  refinement: RefinementLoss | None) -> PassWeights | None:
+    """The weights whose passes a loss's exits run (`exiting`): a training step's passes of a nonzero weight
+    (`PassWeights.exits`); every pass (None) under the exit objective (`exit_entropy`), beside a refinement
+    reading each pass's scores (`RefinementLoss.reads_every_pass`), and where `every` (a validation, which
+    reports each pass). The one policy of the LM and decision objectives."""
+    if every or exit_entropy is not None or (refinement is not None and refinement.reads_every_pass):
+        return None
+    return weights
+
+
+def exiting[M](model: M, weights: PassWeights | None = None) -> M:
+    """`model` with each pass of its loop a loss scores leaving as the last does (`Loop.exits`), the same
+    parameters: every pass where `weights` is None (an exit objective's, a validation's report of each
+    pass), else the passes `weights` weighs (`PassWeights.exits`), so a pass of weight zero runs no coda.
+    The model as it stands where every pass of its loop exits already (`Loop.exiting_passes`: an exit gate, or
+    every pass stated)."""
     assert isinstance(model, Looped) and isinstance(model, Looping) and model.loop is not None
-    if model.loop.exiting:
+    if model.loop.exiting_passes == model.loop.steps - 1:
         return model
-    passing = model.with_passes(exits=True)
+    named = None if weights is None else weights.exits(model.loop.steps)
+    passing = model.with_passes(exits=True if named is None or len(named) == model.loop.steps - 1 else named)
     assert passing is not None, "a model whose loop exits no pass is refused first (`PassWeights.of_model`)"
     return passing
 

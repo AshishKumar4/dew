@@ -8,7 +8,7 @@ A derivation is a pure function of what it reads: its declaration's traced progr
 `terms.jaxpr_digest`, and its captured constants' values), its walked axes, its tile's shapes and dtypes,
 its numerics' class and limits, the context its forms are priced and traced in (`setting.context`), the rule
 sets it saturates with (by name, each as the source registers it, immutable, `rules.sourced`; a set
-registered at run time stores nothing), the algebra's code (`dew._code.code_digest`) and egglog's and JAX's
+registered at run time stores nothing), the code a derivation runs (`DERIVING`) and egglog's and JAX's
 versions, each its exact build's (Dew's patched egglog build where pyproject.toml pins one, upstream's
 release elsewhere): an entry is read only by the egglog that derived it, so a shipped one is read where the
 package's build was derived and derived afresh elsewhere, never an entry another build could saturate or
@@ -123,16 +123,27 @@ def shipped() -> str:
     return _environment.read("DEW_DERIVATIONS") or SHIPPED
 
 
+DERIVING = ("dew.algebra", "dew.nn.programs", "dew.nn.precision_values", "dew.nn.division_primitive",
+            "dew.nn.kernels.targets", "dew.nn.kernels.multiprocessor", "dew.nn.kernels.templates.cost",
+            "dew.nn.kernels.templates.operation_work", "dew.nn.kernels.templates.product_modes")
+"""The packages and modules whose code in `derive`'s closure a derivation runs, keyed (`key`): the algebra's
+(its rules, engine, extractor, codec and pricing), the dtype and precision tables its proofs and prices
+read, and the templates' pricing, product modes, device facts and the program forms it prices. What else
+the closure imports a derivation reads as values (its context, `setting.context`: a target's pricing facts,
+the run's numerics; its traced program, by its digest), so no other module's edit moves an entry."""
+
+
 def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Sequence[str],
         parts: Sequence[object]) -> str | None:
     """The entry's name of a derivation of the traced `closed` saturated with the source's rule sets named
     `sets` (`rules.sourced`), in their order, beside `parts` (everything else it reads, `derive._derived`'s),
     each by the algebra's structural key (`terms.plain_key`), every mesh among them by its axes' names and
-    types (`terms.unsized`), and egglog's, JAX's, NumPy's and Python's versions and the code of the algebra
-    (`dew._code.code_digest` of `derive`'s closure: its rules, extractor and pricing among it), so a store
-    shared across machines reads an entry only where every input of its derivation is the reader's; None
-    where a primitive cannot be identified by name, a captured constant lives on a device or in an
-    outer trace, or any part is held by identity."""
+    types (`terms.unsized`), and egglog's, JAX's, NumPy's and Python's versions and the code a derivation
+    runs (`derive`'s closure within `DERIVING`, `dew._code.code_digest`), so a store shared across
+    machines reads an entry only where every input of its derivation is the reader's, and an edit of other
+    code (a model's, a training loop's, a product's traced again) keeps it; None where a primitive cannot be
+    identified by name, a captured constant lives on a device or in an outer trace, or any part is held by
+    identity."""
     if not named_primitives(closed):
         _log.info("a derivation not keyed: a primitive its name does not identify")
         return None
@@ -141,9 +152,9 @@ def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Seque
         return None
     with terms.unsized():
         digest, opaques = terms.jaxpr_digest(closed, in_process=False)
+        code = _code.code_digest("dew.algebra.derive", within=DERIVING)
         stated = None if indexed is None else terms.plain_key((list(closed.consts), indexed[0], list(sets),
-                                                               tuple(parts), *versions(),
-                                                               _code.code_digest("dew.algebra.derive")))
+                                                               tuple(parts), *versions(), code))
     if opaques or stated is None:
         _log.info("a derivation not keyed: a program or part held by identity")
         return None

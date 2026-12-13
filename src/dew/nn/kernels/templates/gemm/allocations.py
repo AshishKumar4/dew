@@ -276,7 +276,7 @@ def parts_staging(parts: tuple[int, int], buffers: int = 2) -> tuple[int, int]:
 
 def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dtype,
                      prologue_axes: tuple, prologue_dtypes: tuple, out_dtype, k_major: bool = False,
-                     step_scaled: bool = False, unstaged: bool = False,
+                     step_scaled: bool = False, block_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
                      whole: bool = False, parts: tuple[int, int] | None = None) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
@@ -288,7 +288,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     one fp32 accumulator a consumer's share of the tile, held apart from a step's product where its stages
     are rewritten (`unstaged` false, `Allocations.apart`), and `whole`, whether every store is a whole tile
     (`stores_whole`). `parts`, its cotangent's columns in parts (`column_parts`): a block and an
-    accumulator each."""
+    accumulator each. `step_scaled`, a step's row of scales streamed beside its rings; `block_scaled`, both
+    operands' block-scale tiles (a rows-contiguous call's, `_scale_tiles`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     stepped, _, fixed = stepped_sides(family, prologue_axes, 'rows')
     extent = {'rows': block_k, 'depth': block_m}
@@ -296,6 +297,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     blocks = {'ring_0': ((block_m, block_k) if k_major else (block_k, block_m), lhs_dtype),
               'ring_1': ((block_n, block_k) if k_major else (block_k, block_n), rhs_dtype),
               **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
+              **(_scale_tiles(block_m, block_n, block_k, lhs_dtype) if block_scaled else {}),
               **{f'ring_{2 + position}': (axes.named(axes.held(prologue_axes[i]), extent),
                                           prologue_dtypes[i]) for position, i in enumerate(stepped)}}
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),

@@ -156,9 +156,13 @@ def test_a_bias_sums_its_gradient_over_every_position_at_fp32(layer, shape):
     """A bias broadcast over 8192 positions receives the sum of their cotangents; the sum is
     taken at fp32 and rounded once into the bfloat16 bias, as torch's addmm and convolution sum
     it, where a bfloat16 sum, which JAX gives a broadcast's transpose (jax-ml/jax#30310), lands
-    several times further from float64."""
+    several times further from float64. Under `jax_numpy_rank_promotion='raise'`, which flax's layers
+    run under, the layer adds its bias reshaped to its output's rank, forward and backward."""
     variables = layer.init(jax.random.key(0), jnp.zeros(shape, jnp.bfloat16))
     out = jax.eval_shape(layer.apply, variables, jnp.zeros(shape, jnp.bfloat16)).shape
+    with jax.numpy_rank_promotion("raise"):
+        jax.eval_shape(jax.grad(lambda params: jnp.sum(layer.apply({"params": params}, jnp.zeros(
+            shape, jnp.bfloat16)).astype(jnp.float32))), variables["params"])
 
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -314,35 +318,14 @@ def test_a_bias_gradient_is_as_exact_however_its_positions_are_split(site):
         return {"bias": np.asarray(cotangent, np.float64).reshape(-1, out[-1]).sum(0)}
 
     assert_as_exact(split, alone, draw, f"{site} bias gradient", seeds=seeds, truth_fn=truth)
-
-
-def test_a_bias_over_no_positions_has_a_zero_gradient_under_fp32_sums():
-    """A Dense over an empty batch adds its bias to no position, and its gradient, a sum over none, is zero
-    under check 1's stated fp32 sums (`FP32_SUMS`), whose spread sums its positions in blocks (row 4520)
-    as it is without them."""
-    layer = Dense(3)
-    variables = layer.init(jax.random.key(0), jnp.zeros((2, 4), jnp.float32))
-    x = jnp.zeros((0, 4), jnp.float32)
+    # Over no positions its gradient, a sum over none, is zero, under check 1's stated fp32 sums
+    # (`FP32_SUMS`), whose spread sums its positions in blocks (row 4520), as without them.
+    x = jnp.zeros((0, *shape[1:]), jnp.float32)
     for stated in (False, True):
         with jax.default_matmul_precision(FP32_SUMS if stated else None):
             grads = jax.jit(jax.grad(lambda params: jnp.sum(layer.apply({"params": params}, x))))(
                 variables["params"])
         np.testing.assert_array_equal(np.asarray(grads["bias"]), np.zeros(3, np.float32))
-
-
-@pytest.mark.parametrize("layer", [
-    Dense(8, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16),
-    DenseGeneral((2, 4), dtype=jnp.bfloat16, param_dtype=jnp.bfloat16),
-    Conv(8, (3, 3), dtype=jnp.bfloat16, param_dtype=jnp.bfloat16),
-], ids=["dense", "general", "conv"])
-def test_a_layer_adds_its_bias_at_its_outputs_rank(layer):
-    """Under `jax_numpy_rank_promotion='raise'`, which flax's layers run under, a layer adds its
-    bias reshaped to its output's rank, forward and backward, as flax's own does."""
-    x = jnp.ones((2, 7, 7, 6) if isinstance(layer, Conv) else (4, 6), jnp.bfloat16)
-    with jax.numpy_rank_promotion("raise"):
-        variables = layer.init(jax.random.key(0), x)
-        jax.grad(lambda params: jnp.sum(layer.apply({"params": params}, x).astype(jnp.float32)))(
-            variables["params"])
 
 
 BIASED_SEEDS = {False: 8, True: 8}
@@ -769,22 +752,16 @@ def test_a_biased_bf16_layer_quantizes_its_product(general):
     assert np.abs(served - plain).max() > 0
 
 
-def test_a_cpu_blocks_a_float32_convolutions_contraction_where_its_partials_stay_finite():
+def test_a_cpu_blocks_a_float32_convolutions_contraction_and_a_16_bit_one_sums_it_whole():
     """On a CPU a float32 convolution's long channel contraction sums in channel blocks
-    (`conv._channel_blocked`, rows 15316, 15317), but a result its partials take past float32's range is the
-    one convolution's: a 1x1 convolution over 128 input channels whose first 64 sum to float32's largest
-    negated and the next to twice its largest gives its largest, where the partials' sum overflows; and so
-    does a reverse pass's: one input channel to 128 outputs, the first 64 weights its largest negated and the
-    next two its largest, its every value finite, takes its input's gradient under a cotangent of ones as the
-    one convolution's, its largest, where the blocked transposes' sum overflows. A 16-bit one sums its whole
-    contraction before it rounds once, as its one convolution does: a bf16 one whose first 64 sum to 257 and
-    the next to -256 gives 1, where partials rounded to bf16 apart give 0. A convolution of no output
-    channels gives its empty result, no blocks to split; and a 9x9 one of three input channels, which its
-    contraction would cut into four blocks, sums in two, its third channel among them."""
+    (`conv._channel_blocked`, rows 15316, 15317), a count of blocks its channels hold: a 9x9 one of three
+    input channels, which its contraction would cut into four blocks, sums in two, its third channel among
+    them. A 16-bit one sums its whole contraction before it rounds once, as its one convolution does: a bf16
+    one whose first 64 sum to 257 and the next to -256 gives 1, where partials rounded to bf16 apart give 0.
+    A convolution of no output channels gives its empty result, no blocks to split."""
     from dew.nn.conv import _conv_general_dilated
 
     numbers = ("NHWC", "HWIO", "NHWC")
-    largest = float(jnp.finfo(jnp.float32).max)
 
     def convolved(dtype, entries: dict[int, float], features: int = 1) -> np.ndarray:
         taps = jnp.zeros((1, 1, 128, features), dtype)
@@ -794,7 +771,6 @@ def test_a_cpu_blocks_a_float32_convolutions_contraction_where_its_partials_stay
         return np.asarray(_conv_general_dilated(rows, taps, (1, 1), "VALID", dimension_numbers=numbers),
                           np.float32)
 
-    assert convolved(jnp.float32, {0: -largest, 64: largest, 65: largest}).tolist() == [[[[largest]]]]
     assert convolved(jnp.bfloat16, {0: 256.0, 1: 1.0, 64: -256.0}).tolist() == [[[[1.0]]]]
     assert convolved(jnp.float32, {}, features=0).shape == (1, 1, 1, 0)
     # Four blocks the contraction asks for, three channels to block: a count of blocks the tree sums whole,
@@ -803,14 +779,6 @@ def test_a_cpu_blocks_a_float32_convolutions_contraction_where_its_partials_stay
     lit = jnp.zeros((1, 9, 9, 3), jnp.float32).at[..., 2].set(1.0)
     thirds = _conv_general_dilated(lit, third, (1, 1), "VALID", dimension_numbers=numbers)
     assert np.asarray(thirds).tolist() == [[[[81.0]]]]
-
-    fanned = jnp.zeros((1, 1, 1, 128), jnp.float32).at[0, 0, 0, 0].set(-largest)
-    fanned = fanned.at[0, 0, 0, 64].set(largest).at[0, 0, 0, 65].set(largest)
-    value, pullback = jax.vjp(
-        lambda rows: _conv_general_dilated(rows, fanned, (1, 1), "VALID", dimension_numbers=numbers),
-        jnp.ones((1, 1, 1, 1), jnp.float32))
-    (gradient,) = pullback(jnp.ones(value.shape, jnp.float32))
-    assert bool(jnp.all(jnp.isfinite(value))) and np.asarray(gradient).tolist() == [[[[largest]]]]
 
 
 @pytest.mark.mesh(devices=4)

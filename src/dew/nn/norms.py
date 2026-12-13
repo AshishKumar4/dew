@@ -178,10 +178,11 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
 
 
 def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str, *,
-                         implementation: str = 'auto', axes=None):
+                         implementation: str = 'auto', axes=None, form: str = 'gate after'):
     """Qwen3-Next's gated norm (`Qwen3NextRMSNormGated`,
     modeling_qwen3_next.py:57-74): `x` normalized in fp32, times `scale`,
-    times `activation(gate)` ('silu' or 'sigmoid'), cast once to `dtype`.
+    times `activation(gate)` ('silu' or 'sigmoid'), cast once to `dtype`; of
+    another `form` (`OutputNorm.form`), Mamba-2's (`gated_norm_rows`).
     The fused kernel (`norm_swiglu.gated_rms_norm`) reads both inputs once a
     pass; XLA's arithmetic is the portable path and the oracle. `axes`, the
     inputs' logical axes, place the kernel's rows on a mesh.
@@ -191,13 +192,21 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     def portable(x, gate, scale):
         wide = at_least_fp32(x.dtype)
         x = x.astype(wide)
+        if form != 'gate after':
+            norm = OutputNorm(epsilon, activation, gate_first=form.startswith('gate first'),
+                              rounded=form.endswith('rounded'))
+            activate = GATE_ACTIVATIONS[activation]
+            rows = gated_rows(norm, x, gate.astype(wide), activate=activate)
+            return gated_norm_rows(norm, rows, rms_statistics(rows, epsilon)[1], gate.astype(wide), scale,
+                                   dtype, activate=activate)
         weight = None if scale is None else scale.astype(wide)
         activated = GATE_ACTIVATIONS[activation](gate.astype(wide))
         return rms_weighted(x, rms_statistics(x, epsilon)[1], weight=weight, gate=activated).astype(dtype)
 
     chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes)
     if chosen == 'pallas':
-        return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes)
+        return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes,
+                                          form=form)
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(x, gate, scale)
 
@@ -765,25 +774,13 @@ def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
     recurrence's `work`: a read-back narrower than it (a float64 recurrence's fp32 `read_in`) is the
     read-back's rounding alone, widened again before the norm, where the norm's own working dtype from it took
     a sigmoid gate of -100 to zero (train 1461's review)."""
-    from .kernels import norm_swiglu
-
     if norm.read_in is not None:
         out = out.astype(norm.read_in)
         out = out if at_least_fp32(out.dtype) == jnp.dtype(work) else out.astype(work)
     if norm.heads > 1:
         return _grouped(norm, out, None, z, weight, dtype)
-    if not (norm.gate_first or norm.rounded):
-        return gated_rms_normalized(out, z, weight, norm.epsilon, dtype, norm.activation, axes=axes)
-    # The other forms XLA's alone: the norm's selector refuses its kernel their form (`norm_swiglu.NORM`'s
-    # 'form'), a call naming it refused, the route reported (train 1473's head review).
-    chosen = norm_swiglu.gated_rms_kernel('auto', out, z, weight, dtype, norm.activation, axes=axes,
-                                          form=norm.form)
-    assert chosen == 'xla', f"the norm's kernel takes no {norm.form!r} form"
-    wide = at_least_fp32(out.dtype)
-    activate = GATE_ACTIVATIONS[norm.activation]
-    rows = gated_rows(norm, out.astype(wide), z.astype(wide), activate=activate)
-    return gated_norm_rows(norm, rows, rms_statistics(rows, norm.epsilon)[1], z.astype(wide), weight, dtype,
-                           activate=activate)
+    return gated_rms_normalized(out, z, weight, norm.epsilon, dtype, norm.activation, axes=axes,
+                                form=norm.form)
 
 
 def grouped_finished(norm: OutputNorm, out, totals, z, weight, dtype, work):

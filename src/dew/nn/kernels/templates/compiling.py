@@ -25,7 +25,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew import _records
-from dew._devices import backend_option, deviceless, xla_flag
+from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
 
@@ -533,13 +533,8 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     which no device's run reads) and keeps XLA's sorts as they fall back, its memory the same. A program
     holding a dot XLA's Triton GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its
     GEMMs on cuBLAS, on a device or for one alike, read from the program and its device alone, opening no
-    backend; one holding a division it asks the GPU to round to nearest (`exactly_divided`) compiles for a
-    CUDA GPU with fp32 division so (`EXACT_DIVISION`), the one compile an NVPTX option reaches (a TPU's LLVM
-    exits on one, row 12017). A run's own XLA_FLAGS setting keeps `options` as given. Every program compiled
-    here takes it, a run's step and every program it compiles ahead alike."""
-    from dew.nn.kernels.options import BACKEND_OPTIONS, merged
-    from dew.nn.programs import lowering_platform
-
+    backend. A run's own XLA_FLAGS setting keeps `options` as given. Every program compiled here takes it, a
+    run's step and every program it compiles ahead alike."""
     devices = target_devices(lowered)
     if devices is None:
         return options
@@ -547,9 +542,6 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     if (xla_flag("xla_gpu_enable_triton_gemm") is None
             and triton_wrong(lowered, generation.device_target(device))):
         options = {**(options or {}), "xla_gpu_enable_triton_gemm": False}
-    if (backend_option(EXACT_DIVISION[0]) is None and lowering_platform(device) == "cuda"
-            and exactly_divided(lowered)):
-        options = merged(overrides(lowered, options), {BACKEND_OPTIONS: "=".join(EXACT_DIVISION)})
     if offline(devices):
         return options if xla_flag("xla_gpu_autotune_level") is not None else {
             **(options or {}), "xla_gpu_autotune_level": 0}
@@ -559,17 +551,11 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     return options
 
 
-EXACT_DIVISION = ("-nvptx-prec-divf32", "2")
-"""The NVPTX backend option and value that round XLA:GPU's fp32 division to the nearest float (`div.rn`,
-xla/service/gpu/llvm_gpu_backend/nvptx_backend.cc), where its own is `div.full`, up to 2 ulps off."""
-
-
 @dataclasses.dataclass
 class _Requirements:
     """Properties of the module, independent of the device and the options in the current scope."""
 
     convolution: bool = False
-    exact_division: bool = False
     int8: bool = False
     ieee: bool = False
 
@@ -577,17 +563,12 @@ class _Requirements:
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
 def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     """Read all regions once. Retain only decisions, never the module or its compiler context."""
-    from dew.nn.division_primitive import EXACTLY_DIVIDED
-    from dew.nn.kernels.lowered import frontend_attributes
-
     needs = _Requirements()
 
     def visit(op: ir.Operation) -> ir.WalkResult:
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True
-            case "stablehlo.divide":
-                needs.exact_division |= EXACTLY_DIVIDED in frontend_attributes(op)
             case "stablehlo.dot_general" if not needs.ieee:
                 types = [ir.RankedTensorType(arg.type).element_type for arg in list(op.operands)[:2]]
                 needs.int8 |= any(isinstance(t, ir.IntegerType) and ir.IntegerType(t).width == 8
@@ -600,11 +581,6 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     assert module is not None, "a lowered program states its StableHLO module"
     module.operation.walk(visit)
     return needs
-
-
-def exactly_divided(lowered: jax.stages.Lowered) -> bool:
-    """Whether the GPU must round a marked division to nearest, including in nested functions."""
-    return _requirements(lowered).exact_division
 
 
 def triton_wrong(lowered: jax.stages.Lowered, target: targets.GpuTarget) -> bool:

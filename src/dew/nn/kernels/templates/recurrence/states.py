@@ -130,8 +130,10 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     (`_states_phases`)."""
     chunk, pair = call.chunk, call.pair
     if call.gated_keys:
-        # The memory, the last prefix's halves and each block's rows' halves and write gates (`_prefetched`).
-        carried = [f32(call.width, bv)] + [f32(pair, 1)] * (2 + 3 * call.pair_blocks)
+        # The memory, the last prefix's limbs and each block's rows' limbs and write gates (`_prefetched`,
+        # `Call.prefix_limbs`).
+        limbs = call.prefix_limbs
+        carried = [f32(call.width, bv)] + [f32(pair, 1)] * (limbs + (limbs + 1) * call.pair_blocks)
         gated = call.write_keys
         # The write's gate on the keys' rows (`algebra.keys_gated_carried`): a key block in fp32 and formed
         # for its product, beside the values' block as they are, and the product's own fp32 sum `[K_i, BV]`
@@ -141,7 +143,8 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
             *held_tile(values, pair, bv),
             # A block's gated keys read transposed against its values (`keys_gated_carried`'s 'write').
             *product_fragments(call, (gated, call.block, pair), (values, pair, bv))],))
-    rows = 0 if call.per_key else (2 if call.delta else 3)
+    # A decay a head's prefix limbs as the chunk's rows' vectors, and without the delta rule its write gates.
+    rows = 0 if call.per_key else call.prefix_limbs + (not call.delta)
     carried = [f32(call.width, bv)] + [f32(chunk, 4)] * rows
     if call.per_key:
         # The next chunk's last prefix, a key slice's row a limb (`_prefetched_ends`), carried across the
@@ -190,11 +193,13 @@ def _split_keys(call: Call, tiles: Tiles) -> bool:
     """Whether the states walk takes a key block a program of a gated write under a decay a head: no delta
     rule, its values held as given in one part (a 16-bit call's under the fast forms), and either gated on its
     values (the identity inverse of `algebra.weighted`; each program's corrected values the same, its first
-    key block's program storing them) or on its keys (`Call.gated_keys`, Mamba-2's SSD) where its tiles split
-    them (`Tiles.split_keys`, the derivation's choice: a split's grid regrouped speeds some shapes and slows
-    others); each key block's memory its own, as an ungated write's."""
+    key block's program storing them) or on its keys (`Call.gated_keys`, Mamba-2's SSD) in a forward alone
+    (`Call.alone`), whose tiles the derivation then stages at the split, or where a training call's tiles
+    split them (`Tiles.split_keys`, the derivation's choice: a split's grid regrouped speeds some shapes and
+    slows others); each key block's memory its own, as an ungated write's. A forward alone's walk at its
+    whole key head ran slower than split on an A100 at Nemotron-H's widths."""
     return (not call.delta and not call.per_key and call.held == call.given and call.held.parts == 1
-            and (not call.gated_keys or tiles.split_keys))
+            and (not call.gated_keys or call.alone or tiles.split_keys))
 
 
 def _walked_keys(call: Call, tiles: Tiles, table: Table | None) -> tuple[bool, int, Call]:

@@ -112,10 +112,7 @@ a moving factor contributes once to the tangent. Its transpose groups those term
 rounding, including contributions pooled across devices.
 
 Some linear maps need a specific numerical implementation of their adjoint. The compensated span sum
-in §6.9 avoids cancellation. The partition of moment rows selects the cotangent on the active
-support because adding zero can flush a subnormal. A widened partial sum narrows its cotangent before
-JAX transposes the collective, restoring the dual sharding. A ratio's transpose follows its symbolic
-form and keeps products unrounded until they can be summed safely.
+in §6.9 avoids cancellation.
 
 JAX differentiates nGPT's join and normed hidden as written. The engine derives the derivative of
 `precision.l2_normed` for both (`tangent_cases.unit_rows`). The unit norm's law proposes `r (t - y <y, t>)` and
@@ -211,9 +208,10 @@ as glue (§6.2). The dominance rule governs reorderings over its values (§6.3).
     a division head's radicand or divisor into the window;
   - **decoupled reductions** (declared forms and dev-time rules): dependent nonlinear reductions broken
     with correction terms. Stateful softmax and log-sum-exp merges use their own rescale; weighted or
-    masked variance and bilinear covariance use the declared Chan–Golub–LeVeque merge in `moments.py`
-    (row 9036), with independently ranged directional sums carried as described in §6.12. A Boolean
-    mask excludes a sample before the centered square, including in its derivative;
+    masked variance and bilinear covariance walk as Chan, Golub and LeVeque join them
+    (`derive_moments`, row 9036): each side's count, first sums and central sum, two sides joined as
+    `t_0 + t_1 + (mx_1 - mx_0)(my_1 - my_0) (n_0 / n) n_1`, an empty side adding nothing, as references
+    join them. A Boolean mask excludes a sample before the centered square, including in its derivative;
   - **stable forms** (`stable`, dev time; §1.5; row 9037): `log1p` and `expm1`, a sum's logarithm taken out
     of its exponent (the log-sum-exp fold), logarithms of exponentials in log space (`log(exp(a) / exp(b))`
     as `a - b`, a KL's divergence of two softmaxes; `log(exp(a) exp(b))`, `log(exp(a))`), differences of
@@ -1298,7 +1296,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   numerics, not a candidate: a plain prefix loses about 1e-6 of a deep decay, which no price weighs. Its
   span sums are one linear map (`scan._spans`) whose transpose is its compensated adjoint, each token's
   cotangent the sum of the spans covering it, so every derivative of the decays is JAX's through it; a
-  broadcast summed back once compensated is the same kind of map (`precision.compensated_spread`).
+  broadcast summed back is the same kind of map (`precision.broadcast_summed`).
 - A Mosaic launch built from the derived chunk forms' terms is the generator's work (§6.11). Until then the
   Mosaic recurrence takes derived tile algebra inside its own launches.
 - The derived forms run at trace time. A template derivation's forms at one tile (`derive._derived`) are
@@ -1437,8 +1435,7 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   what it replaces in the same change: no switch keeps a hand form beside its derived one.
 - The coupled walk keeps its ordinary local dot when finite. If that dot exceeds the format, its
   scaled readout carries the score's exponent through the chunk weight and corrected value before landing.
-  A subnormal static reader scale stays in the scaled sum of its memory, momentum and local reads;
-  the token replay likewise carries it into the whole contraction.
+  A static reader scale multiplies the reader before its reads, a subnormal one as a reference's does.
 - Scaled sums align broadcast operands through `dew.nn.sharding.placed_alike` on Explicit meshes. Independent
   splits on different dimensions survive together; without an Explicit split, the decay keeps its own
   shape until it meets the value. Scaled arithmetic widens operands before taking pending sums: a float32
@@ -1454,10 +1451,9 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
     entering state, a checkpoint a chunk, its tokens walked by the update's affine parts and differentiated,
     each token's state cotangent erased before its decay's is formed. Forward mode and every higher order
     take the same replay; the forward's value stays the forms'. The forms' own derivative cancelled
-    independently rounded inverse, decay and readout paths (row 1966);
-    A subnormal static readout scale stays in the unlanded contraction, including in transpose:
-    the prepared chunk uses the token loop with each step's split decay applied to the live state,
-    rather than landing either its decay or its reader's scale early.
+    independently rounded inverse, decay and readout paths (row 1966).
+    A decay is one exponential and a pair one dot of its decayed factors, as a reference's: a decay past the
+    format's least normal flushes what it multiplies. A pair's nonfinite dot takes the exact sum.
   - no `error_free` set: the e-graph's equality is the reals', in which a transform's error term is zero, so
     extraction would cancel what a rule wrote. A derivation's compensated form is the declaration's own
     numerics (`Reduction.exponential`, `rescale`: the natural exponent through `two_product` and `2**k`) or
@@ -1679,143 +1675,38 @@ A divisor's significand has a normal reciprocal, so no compiler's rewrite of a d
 construct is values alone: no program differentiates through a scaled value. A float tangent of a scaled value
 is lost wherever it leaves the format, in either reading of it: in its significand's units (`dx 2^-e`) it
 overflowed where a tangent passed its primal by the format's range and flushed where it fell below, in its
-value's a coefficient's tangent flushed beside the terms it cancels against (the degenerate sweep,
-tests/test_algebra_scaled_edges.py, found the class at about thirty cells an operation). A law over scaled
-values states its derivatives as one of its own operations whose derivative is that operation again.
+value's a coefficient's tangent flushed beside the terms it cancels against (the degenerate sweep found the
+class at about thirty cells an operation). A form over scaled values (a recurrence's scaled read, a scaled
+contraction's bands) states its derivatives apart. The algebra's own derivative meanings are plain formulas
+JAX differentiates, as references do: a decay's (`scan.scaled_exp`), a contraction's (`contraction`), a
+pair's dot (its nonfinite entries alone rescued by each factor's rows taken by their largest's power of two),
+the central moments' walks.
 
-The merge of finished states is its first user (`dew.algebra.means`). A finished state of a row is `(o, m, l)`:
-its output, a mean over its channels, its anchor and its total there. States of disjoint walks join as
+The merge of finished states (`dew.algebra.means`) is no user of it: a finished state of a row is `(o, m, l)`,
+its output, a mean over its channels, its anchor and its total there, and states of disjoint walks join as a
+reference's split-KV combine joins them,
 
     merged((o_k, m_k, l_k)_k) = (sum_k w_k o_k / W, M, W),   w_k = l_k f_k,   W = sum_k w_k,
 
-`M` the largest anchor of a state holding mass (of a row none holds mass in, the largest finite anchor,
-`means._joined_anchor`; a landing may move it after) and `f_k = exp(s (m_k - M))` the walk's own
-factor from `m_k` to it in its units
-(`means.Units`), a scaled value aligned once: its base-2 exponent, the anchors' difference taken exactly and
-converted in two words in the accurate form (a fold's rounded as its kernels round it; a difference past
-the format whose scaled value fits is taken at half each and doubled after). In the top binade the
-conversion doubles its two result words, not the input, to avoid intermediate overflow. The exponent's
-nearest integer gives the power of two; its remainder in [-1/2, 1/2] through exp2 gives the significand. A
-factor is held exactly above `2^-65536` and is zero at and below it (`windows.FLOOR`, a strict comparison of
-its exponent's high word). The law is one **ratio of sums of
-products** of its float operands (`ratios.ratio_p`, its form `ratios.Ratio`):
-`sum_k o_k l_k f_k / sum_k l_k f_k`. A term is a double float at a power of two: each factor's
-significand times the running product by an exact product (`two_product`), its residual carried.
-The sum streams a bounded chunk of terms at a time, sharing the factors it reads within the chunk.
-Terms of a window are placed at the power of two that puts the sum of their magnitudes a binade beneath
-their format's largest power
-(so no partial sum passes the format, and a term `2^-252` of that sum keeps its value: V4's tiny output beside
-its cancelling neighbours at its own power; float64's, a truth's, at float64's), summed compensated
-(`compensated`, Ogita, Rump and Oishi's Sum2), the numerator's sum divided by the denominator's with the
-quotient's residual carried, and landed once. The mean is held to the hull of the outputs of positive mass
-(its value alone). The merged total is the ratio of no denominator at the anchor it lands at (`merged_total`),
-that anchor read off the same ratio's sum at the joined anchor, as it would land there (one sum: a sequential
-rounded one lost masses the ratio keeps and landed it past the format), a walk's own finish `o = acc / l` and a
-resumed state's `acc = o l` ratios of one state each.
-An empty walk has a nonfinite anchor; its stored total, output and all derivative directions are ignored.
-A finite anchor with zero weight still has its own derivative along that weight.
-The window's working words are at least float32. A half or bfloat16 result rounds its two words
-directly to its declared format, including a tail at a tie or overflow midpoint; it does not first
-round the sum to float32. A subnormal static unit scale applies its power of two to the anchors before
-the normalized significand participates in the difference or anchor relocation.
+`M` the largest anchor of a state holding mass (of a row none holds mass in, the largest finite anchor), held,
+and `f_k = exp(s (m_k - M))` folded to base 2 as a kernel weighs a key. Each output is weighed by its mass's
+share `w_k / W`, as FlashAttention's split-KV combine weighs it, every sum a plain float sum in at least
+float32, its masses taken relative to a power of two beneath the row's largest (`means._held`) so their sum is
+at least 2: no term, sum or derivative leaves the format where the masses and outputs are inside it. The states
+whole (XLA's merge, the one a program differentiates) take the mean's derivative as each mass times its
+output's gap from the mean over their sum, so a derivative along a mass is a cotangent of its gap,
+`(o_k - o) / W`. A natural
+walk's factor is `exp(s (m_k - M))` and a fold's `exp2((m_k - M) s log2(e))`, as each weighs a key. One
+function (`merged_state_chunked`) serves XLA and the decode merge's kernels, in two
+passes over its chunks: the anchors' join, then the shares' sums, the mean so far weighed by its masses' share
+of the grown sum. A zero total weighs none but moves the masses' sum along its own total;
+an empty walk's nonfinite anchor and its stored total, output and directions are ignored.
 
-**The law's domain.** A merge's mass at its joined anchor lies within the format at that anchor's resolution:
-where the masses' sum passes the format's largest, the anchor moves to land it (`_landing`), and an anchor's
-next float is at most the move the total needs. Its one caller is attention (`attention_algebra.merged_state`,
-the split walk's and the decode's merge), whose every total is a softmax denominator: a sum of factors
-`exp(s (x - m)) <= 1` over its keys, at most their count, so a merge's mass is at most a sequence's length,
-far inside the format at any anchor. Outside the domain (two totals of `2^127` at an anchor of `2^31`, whose
-next float 256 past it flushes their mass) the merged total lands infinite, never a finite wrong mass, so a
-run's finiteness checks catch it (`_in_domain`); a caller whose mass could pass it
-carries an exponent of its own beside the total. A ratio's numerator is in general a sum of products of sums,
-`P = sum_t c_t prod_j S_tj` (`Ratio.products`, each sum a `Summed` over the states or a state at a time), over
-its denominator's sum raised, `D^q`; one sum alone is the law's own forms. Its derivative is a ratio again, over
-its operands and their tangents, by the products' rule and, where the denominator moves, the quotient's closed
-rule, no quotient in it:
-
-    d (P / D^q) = (dP D - q P dD) / D^(q+1),   dP = sum_t c_t sum_j dS_tj prod_(l != j) S_tl,
-
-each term's derivative its product rule's (an exponential's `s f` times its anchor's tangent, the units' scale a
-factor of its own so its powers multiply exactly), each sum formed once and unlanded (`_products_summed`: a
-double float at its power of two, the products multiplied and joined so, `_times`). The work of an ordinary
-product of sums is linear in their states. No quotient, nor a tangent of one, is landed apart from the
-terms it cancels against (a quotient of `2^-156`, landed, lost a derivative of `-2^-66`). Every term of it
-holds one tangent, so it is linear in them and its transpose is a ratio again
-(`_ratio_jvp`, `_ratio_transpose`), its tangent's sum taken a state at a time, summed over the axes its operand
-is broadcast along and landed once: within that sum where the form sums its terms each over its own extent
-(`Ratio.over`, every other factor one along them), else its quotients' sum, `sum_c N_c / D_c`, each quotient
-unlanded until the sum lands (`Ratio.across`). A derivative keeps its operands' whole domain, an operand none of
-its terms reads kept where it alone spans it (`_compacted`). Every order of the law,
-forward and reverse, is so one ratio, no tangent a float formed apart from its sum: terms past the format
-that cancel are its value (masses along a common scaling of themselves under outputs `c +- s`, `s` 2^100: terms
-2^199 apart, the derivative 0; a zero total's derivative along its total through a second merge, -1/4), the
-anchor `M` reading no tangent (the mean is the same at any anchor). The ratio lowers through XLA as its value,
-batches along its axis, keeps its operands' weak type and sharding, and runs eagerly as one dispatch. Every
-ratio's equation is so, at every order. A site's first derivative whose form a plain evaluation holds (a
-contraction's one einsum, a decayed sum's plain order: `ratios._realized`), the training step's tangent and its
-transpose, is no ratio's equation: the program holds that evaluation's own operations, each under its own
-contract, its transpose's cotangents evaluated so, and every order above the first the forms' ratios
-(`ratios._plain_tangent`).
-
-**Independent moment directions.** Products in a mixed covariance derivative can hold independent
-directional sums. A single active sum combines each direction with all its signed coefficients before
-reducing states. When a product holds independent active sums, or a pullback subtracts an active sum from
-an entrywise value, the sums hold their dyadic bins separately (`dew.algebra.bands`). Each bin accumulates
-signed integer digits and becomes a significand with its power of two; a large total that needs two floating
-words is normalized before joining a product. The evaluator visits the occupied bin combinations in bounded
-chunks and reduces the signed products before dividing and landing. This preserves lower terms when a
-stationary coefficient cancels without materializing a grid of sample pairs (row 13063).
 Weighted moments exclude nonfinite observations of exactly zero weight, including their weight
 directions. A finite observation at zero weight retains its one-sided weight derivative.
-For a finite row with a nonzero stored subnormal weight, weighted moments keep the mass and its
-weighted products unlanded in the same ratios used for their derivatives. Other rows keep their
-ordinary path. The float-mass monoid requires zero or normal weights. A generic declaration may
-substitute the protected weighted law only after proving that domain, not as a bitwise rewrite or
-canonical recognition. A selection can prove every weight zero or normal even when its zero arm
-prevents any strict positive bound.
 
 Direct covariance returns each variable's own marginal mean, independent of the other marginal's shape
 or missing observations. Its covariance term centers and differentiates only pairs that are present.
-
-**The proof of the emitted arithmetic.** With `u = 2^-24` and `gamma_n = n u / (1 - n u)`: each term is within
-`gamma_(K+5)` of its real value (a mass's three products, the total's `K - 1` sums, the quotient, its
-residual carried whichever division rounds its high part, the product by the output and its landing); the compensated sum `S` of the terms is within `u |S| +
-gamma_(K-1) sum |e_i|` of their exact sum, `e_i` its partial sums' exact errors, each within `u` of its partial
-sum; landed at `2^s` and back, the terms and the sum move by an exact power of two, so the bound is the
-same, `S` read at `2^s`. The power `2^s` is each output element's own, from its terms' magnitudes summed, a
-binade beneath the format's largest, so no channel moves by another's; the terms it places beneath the
-format's normals are summed apart at their own power and the two sums joined, so no term is read as zero for
-its place beside larger ones (a least-normal output beside a pair of `+-2^127` that cancel exactly was, row
-7980). An LSE-scaled combine (FlashAttention's split-KV) scales
-each split by one scalar, so each channel keeps its own exponent but rounds each split's product and each
-partial sum, and XLA:CPU flushes its subnormal products; the law keeps every bit it keeps. A power shared by
-a row's channels, or taken from its coefficients alone, would not: at eight and sixteen equal-LSE splits, a
-channel near the least normal beside one near the largest lost much of itself, its terms left subnormal
-(tests/test_algebra_scaled.py's edge witnesses hold each channel to one rounding, jitted and as written).
-The real terms' sum is the mean, within the outputs' hull, so `S` lies
-within the hull widened by
-`B = gamma_(K+5) sum_k s_k |o_k| + u |S| + gamma_(K-1) (K - 1) u (1 + gamma_(K+5)) sum_k s_k |o_k|` (`s_k` the
-real shares), and the hull clip moves it by no more than `B`. Exactly opposite terms (equal masses, exactly
-opposite outputs) round to exactly opposite floats; where the compensated sum adds no more than one other
-term's error beside them (V4's three states), their errors' sum is exact and the others' sum one rounding of
-itself in any order, V4's `t / 3` beside `+-L / 3` kept within `gamma_(K+5)` of itself (and, the least normal's
-own place beneath the pair's, by the band summed apart: `+-2^127 (1 + 2^-23)` beside `3 2^-126` merge to
-`2^-126`, tests/test_algebra_scaled_edges.py's cancelling states); where more errors meet, their plain sum
-rounds, and the others' sum is held within the compensated sum's bound alone (`[2^100, 1, 2^-30, -1, -2^100,
--2^-30]` sums to `-2^-30`, row 7980). Terms that cancel without being exactly opposite keep their residual within `B`, as
-any arithmetic that rounds its terms does. Each order of the derivative is exact at its stated inputs (its
-operands, its factors as formed, and the order beneath it as landed) to within `u^2` of its terms before its
-one landing: so within `u |d| + gamma_n u sum |terms| / |W|` of that, plus `u |R| |dW / W|` an order where the
-order beneath it is read as landed (`R`). A landing below the least normal is read as zero where XLA:CPU
-flushes it, op by op: within `K 2^-126` of the bound. tests/test_algebra_scaled.py holds the
-merge's edge cases (V1-V8, D1-D13), jitted and op by op, forward and reverse: each finite and within its
-outputs' hull, and the cases with an exact law (a finished or resumed state past the range, a cancelling
-compensated sum) to it; any drawn merge finite and within its hull. tests/test_algebra_scaled_edges.py holds
-each of the law's operations at its degenerate inputs (zero, minus zero, a subnormal, the least normal, the
-format's largest, past its range, zero and subnormal totals, mixed scales, outputs an ulp apart, an inexact
-scale's products feeding a compensated sum under a jit), value and first two derivatives, certified against
-its contract (`assert_certified`), and the construct's listed operations against their truth bit for bit;
-the template's check-1 cells hold them through the gate.
 
 ## 7. Bit-level forms
 

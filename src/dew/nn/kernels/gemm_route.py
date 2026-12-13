@@ -241,7 +241,7 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
 
 
 def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
-    """Whether a launch of the template's or Triton's takes a call of an fp32 product's bf16 parts (`call`, a
+    """Whether a launch (the template's, CUTLASS's) takes a call of an fp32 product's bf16 parts (`call`, a
     part's, and its `product`) as the grouped selector chooses (`selection.selected`, unreported: each part's
     own call reports its route): where XLA's program would run it instead, the fp32 product runs whole."""
     case = grouped_matmul.grouped_case(*call, product=product, whole=whole)

@@ -22,6 +22,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     building,
     chunk_liveness,
     f32,
+    head_names,
     held_tile,
     launch_kernel,
     masks,
@@ -231,13 +232,13 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     memory = call.width // call.block if fresh == 1 else 1
     values = ([f32(rows, bv)] * (memory + fresh if family.products_overlap else 1)
               + held_tile(held, rows, bv))
-    # The prologue's high and low prefixes as a row's vectors, read by the first step's scores and by every
-    # value block's output (`algebra.chunk_output`'s decay), held across the walk (unstated, a 192-wide head's
-    # understated need lets ptxas serialize its warpgroup MMAs, C7512). An fp32 call's, a column's too, across
-    # the first step's envelope where products overlap (unstated, the planner claims a residency whose cap
-    # spills).
+    # The prologue's prefix limbs as a row's vectors (`Call.prefix_limbs`), read by the first step's scores
+    # and by every value block's output (`algebra.chunk_output`'s decay), held across the walk (unstated, a
+    # 192-wide head's understated need lets ptxas serialize its warpgroup MMAs, C7512). An fp32 call's, a
+    # column's too, across the first step's envelope where products overlap (unstated, the planner claims a
+    # residency whose cap spills).
     split = family.products_overlap and held.parts > 1
-    prefixes = [f32(rows, 4)] * 2 + ([f32(32, rows)] * 2 if split else [])
+    prefixes = [f32(rows, 4)] * call.prefix_limbs + ([f32(32, rows)] * call.prefix_limbs if split else [])
     # A write gate on the keys' side scales the scores' columns (`chunk_scores`' `column_scale`): its vector
     # across a thread's columns, 16 fragments on a 64-wide tile (the lowered liveness of Nemotron-H 4B's SSD
     # output; row 2943).
@@ -448,11 +449,10 @@ def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref,
                 else staged[place])
 
     def scored(r, b, behind: int, carry=None):
-        gate, low = rows_of(r)
         gated = family.columns_of(beta_ref.at[h, pl.ds(first + b * pair, pair)]) if call.gated_keys else None
         operands.staged(call, algebra.chunk_scores(
             functools.partial(tile, "queries", call.given, r),
-            functools.partial(tile, "keys", call.given, b), columns, gate, low, held.dtype,
+            functools.partial(tile, "keys", call.given, b), columns, rows_of(r), held.dtype,
             Issuer(call), laid=columns_of(b), column_scale=gated,
             apart=call.apart, behind=behind, plain=call.plain_decays), pairs(r, b))
         return carry
@@ -554,7 +554,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
         # A decay a head's prefix a block of rows at a time (`mainloop.prefix_reader`), from global memory:
         # streamed, four more rings' bookkeeping spills a wide value block's output.
         prologue = None if call.per_key else functools.partial(prefix_reader(
-            call, dict(zip(("gate", "low", "column_gate", "column_low"), prefix_refs, strict=True)), h,
+            call, dict(zip(head_names(call) + head_names(call, column=True), prefix_refs, strict=True)), h,
             streamed=False, first=first), None)
 
         def produced(index, slots, loaded, store):

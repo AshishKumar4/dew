@@ -1,12 +1,11 @@
-"""Composed attention variants (`forgetting_attention`, `differential_attention`), Parallax subnormal scaling,
-and template metamorphic properties (causal prefix equivalence and decode split-count invariance)."""
+"""Composed attention variants (`forgetting_attention`, `differential_attention`, parallax's tiled walk) and
+template metamorphic properties (causal prefix equivalence and decode split-count invariance)."""
 
 import functools
 
 import hypothesis
 import jax
 import jax.numpy as jnp
-import numpy as np
 from attention_oracle import qkv
 from generation_support import INTERPRETS
 from hypothesis import strategies as st
@@ -93,14 +92,58 @@ def test_differential_attention_holds_check_1_against_its_two_softmaxes_written_
                     "differential attention", seeds=DIFFERENTIAL_SEEDS)
 
 
-def test_a_subnormal_term_decays_and_raises_before_it_rounds():
-    """`attention_parallax.exp_scaled` preserves fp32 subnormal bits and saturates overflow cleanly to inf."""
-    assert float(attention_parallax.exp_scaled(jnp.float32(2.0 ** -149), jnp.float32(0.0), 149)) == 1.0
-    assert float(attention_parallax.exp_scaled(jnp.float32(3 * 2.0 ** -149), jnp.float32(0.0), 148)) == 1.5
-    below = jax.lax.bitcast_convert_type(jnp.uint32(0x00FFFFFF), jnp.float32)
-    assert float(attention_parallax.exp_scaled(below, jnp.float32(0.0), 253)) == float(
-        np.finfo(np.float32).max)
-    assert float(attention_parallax.exp_scaled(jnp.float32(1.0), jnp.float32(0.0), 128)) == float("inf")
+def test_parallax_walked_over_two_key_tiles_holds_check_1_against_its_softmax_written_out():
+    """Causal parallax attention walked a key tile at a time (`attention_parallax.KEY_TILE`), over two tiles
+    the second partial, holds Check 1 for its output and every gradient against its dense formula: each
+    tile's change of maximum rescales what the earlier tiles summed, no derivative passes through that
+    rescaling, and the first query, seeing one key alone, takes no softmax gradient."""
+    length = attention_parallax.KEY_TILE + 32
+    spans = template.spans(length, length, ROWS, causal=True)
+
+    def draw(seed):
+        shape, kv_shape = (ROWS, length, HEADS, WIDTH), (ROWS, length, KV_HEADS, WIDTH)
+        query, key, value = qkv(shape, jnp.float32, seed=seed, kv_shape=kv_shape)
+        second, second_key, _ = qkv(shape, jnp.float32, seed=seed + 100, kv_shape=kv_shape)
+        return query, second, key, second_key, value, _cotangent(seed, shape).astype(jnp.float32)
+
+    def ours(query, second, key, second_key, value):
+        return attention_parallax.attend(query, second, key, second_key, value, spans)
+
+    def written_out(query, second, key, second_key, value):
+        group = query.shape[2] // key.shape[2]
+        key, second_key, value = (jnp.repeat(x, group, axis=2) for x in (key, second_key, value))
+        logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
+        weights = jax.nn.softmax(jnp.where(jnp.tri(length, dtype=bool), logits, -jnp.inf), axis=-1)
+        seconds = jnp.einsum("bqhd,bkhd->bhqk", second, second_key)
+        mean = jnp.sum(weights * seconds, axis=-1, keepdims=True)
+        return jnp.einsum("bhqk,bkhd->bqhd", weights * (1 + mean - seconds), value)
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_out)), draw,
+                    "causal parallax over two key tiles", seeds=SEEDS)
+
+
+def test_parallaxs_reverse_holds_one_key_tile_at_a_time():
+    """Parallax's first-order reverse holds a key tile's weights at a time, never every tile's: doubling its
+    keys from 16 tiles to 32 grows its compiled temporaries by less than an eighth of the added keys' weights
+    (`[B, H, Q, K]` in fp32), all of which a reverse keeping each tile's would hold."""
+    queries, tile = 4096, attention_parallax.KEY_TILE
+
+    def temporaries(tiles: int) -> int:
+        keys = tiles * tile
+        spans = template.spans(queries, keys, 1)
+        shape, kv_shape = (1, queries, HEADS, WIDTH), (1, keys, KV_HEADS, WIDTH)
+
+        def loss(*operands):
+            return jnp.sum(attention_parallax.attend(*operands, spans))
+
+        operands = [jax.ShapeDtypeStruct(s, jnp.float32)
+                    for s in (shape, shape, kv_shape, kv_shape, kv_shape)]
+        compiled = jax.jit(jax.grad(loss, argnums=tuple(range(5)))).lower(*operands).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    added = 16 * tile * queries * HEADS * 4
+    grown = temporaries(32) - temporaries(16)
+    assert grown < added / 8, (grown, added)
 
 
 _META_Q = 48

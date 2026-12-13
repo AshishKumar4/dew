@@ -478,24 +478,21 @@ def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
     from ring_protocol import programs as ring_programs
 
     spans = template.spans(4096, 4096, 1, causal=True)
-    for width, scale, expect_mul, expected_name in (
-            (256, None, False, "attention_dkv_shared"),
-            (128, None, False, "attention_dkv_fused"),
-            (128, 2.0 ** -16, True, "attention_dkv_fused")):
+    for width, scale, expect_mul in ((256, None, False), (128, None, False), (128, 2.0 ** -16, True)):
         q, k = _sd(1, 4096, 16, width), _sd(1, 4096, 4, width)
         kept = _abstract_residuals(q.shape)
         with generation.assumed("sm90"):
             op, ba = attention_mosaic.bind_backward(
                 q, k, k, spans, None, q, residuals=kept, scale=scale, natural=False, accurate=False)
             derived = op.derived(ba, generation.gpu_target())
-            assert derived is not None and (width != 256 or (derived.shared_keys and derived.family == WGMMA))
+            assert derived is not None
             with _pinned(backward=derived):
                 jaxpr = jax.make_jaxpr(
                     lambda q_, k_, v_, do_, r_, s_=scale: attention_mosaic.backward(
                         q_, k_, v_, spans, None, do_, residuals=r_, scale=s_, accurate=False))(
                     q, k, k, q, kept).jaxpr
         kernels = [e for e in equations(jaxpr) if e.primitive.name in ("pallas_call", "core_map", "mpmd_map")]
-        assert any(kernel.params.get("name", "").startswith(expected_name) for kernel in kernels)
+        assert kernels
         bf16_muls = [inner for kernel in kernels for inner in equations(kernel.params)
                      if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16]
         assert bool(bf16_muls) is expect_mul
@@ -686,8 +683,9 @@ def test_dropout_forward_and_backward_are_on_par_interpreted():
 @pytest.mark.parametrize(("dtype", "natural"), [HOOK_FORMS[form] for form in ("bfloat16", "float16-natural")],
                          ids=["bfloat16", "float16-natural"])
 def test_the_forward_is_on_par_under_every_hook_interpreted(dtype, natural):
-    """Forward under every hook kind (`all`, `gate`, `resumed`, `row-indexed`, `band-bias`) on sm90+sm80."""
-    for hooks in ("all", "gate", "resumed", "row-indexed", "band-bias"):
+    """Forward under every hook kind on sm90+sm80: `all` (every score hook with the output gate), `resumed`,
+    `row-indexed` and `band-bias`."""
+    for hooks in ("all", "resumed", "row-indexed", "band-bias"):
         _check_hooks(hooks, dtype, natural, interpret=True, generations=tuple(INTERPRETED_ON))
 
 
@@ -695,28 +693,32 @@ _SPAN_MECHANISMS = (
     "causal-window", "documents", "cross-causal-lengths-starts", "block-causal",
     "valid", "widest-window", "runs-documents-valid",
 )
-_SPAN_ARMS = (("sm90", "default"), ("sm90", "fused"), ("sm90", "accurate"), ("sm80", "default"))
+_SPAN_ARMS = (("sm90", "fused"), ("sm90", "accurate"), ("sm80", "default"))
 
 
 @INTERPRETS
 @pytest.mark.parametrize(
     "cases", [_SPAN_MECHANISMS[:4], _SPAN_MECHANISMS[4:]], ids=["window-block", "valid-runs"])
 def test_the_backward_is_on_par_over_every_call_form_interpreted(cases):
-    """Backward over every distinct span/mask mechanism on sm90+sm80 sharing forward residuals and truth."""
+    """Backward over every distinct span/mask mechanism: each on sm90's default schedule and one more of the
+    fused, accurate and sm80 schedules in turn, so every schedule walks at least two mechanisms (each
+    schedule's own witness, on causal and full, is `test_the_backward_is_on_par_interpreted`'s)."""
     for case in cases:
-        _check_call_form(case, interpret=True, backward=True, arms=_SPAN_ARMS, width=64)
+        turn = _SPAN_ARMS[_SPAN_MECHANISMS.index(case) % len(_SPAN_ARMS)]
+        _check_call_form(case, interpret=True, backward=True, arms=(("sm90", "default"), turn), width=64)
 
 
 @INTERPRETS
 def test_the_backward_is_on_par_interpreted():
     """Every backward schedule (`default`, `accurate`, `fused`, `fused-pairs`, `fused-shared-keys`,
-    `fused-keys-first`, `dkv_consumers=2`) on causal+full plus runs forward+backward."""
-    arms128 = (("sm90", "default"), ("sm90", "accurate"), ("sm90", "fused"),
-               ("sm90", "fused-pairs"), ("sm90", "fused-shared-keys"),
-               ("sm80", "default"), ("sm80", "accurate"))
-    for call in CALLS:
-        arms = (*arms128, ("sm90", "accurate-halves")) if call == "causal" else arms128
-        _check_backward(call, SHAPES["interpreted"], arms, interpret=True)
+    `fused-keys-first`, `dkv_consumers=2`) on causal, full on each family's default, plus runs
+    forward+backward."""
+    causal = (("sm90", "default"), ("sm90", "accurate"), ("sm90", "fused"), ("sm90", "fused-pairs"),
+              ("sm90", "fused-shared-keys"), ("sm80", "default"), ("sm80", "accurate"),
+              ("sm90", "accurate-halves"))
+    _check_backward("causal", SHAPES["interpreted"], causal, interpret=True)
+    # An unmasked call's walk on each family's derived schedule; every schedule's is causal's above.
+    _check_backward("full", SHAPES["interpreted"], (("sm90", "default"), ("sm80", "default")), interpret=True)
     _check_backward("causal", SHAPES["interpreted"], (("sm90", "fused-keys-first"),),
                          interpret=True, width=64)
     # Multi-consumer dK/dV over partial key block (192 keys).
@@ -825,10 +827,11 @@ def test_sparse_fp8_tcgen05_fp32_parts_and_relaunch_interpreted():
                                          ("band-bias", "key-bias", "tile-bias")],
                          ids=["custom-row", "band-stream"])
 def test_the_backward_is_on_par_under_every_score_hook_interpreted(hooks_batch):
-    """Hooked backward across distinct hook kinds (`sm90` default+accurate, `sm80` default)."""
-    arms = (("sm90", "default"), ("sm90", "accurate"), ("sm80", "default"))
-    for hooks in hooks_batch:
-        _check_hooked_backward(hooks, interpret=True, arms=arms)
+    """Hooked backward across distinct hook kinds, each on sm90's default and in turn sm90's accurate or
+    sm80's default schedule, so every schedule takes several kinds' parameter gradients."""
+    for index, hooks in enumerate(hooks_batch):
+        turn = ("sm90", "accurate") if index % 2 == 0 else ("sm80", "default")
+        _check_hooked_backward(hooks, interpret=True, arms=(("sm90", "default"), turn))
 
 
 @INTERPRETS

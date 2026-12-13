@@ -12,10 +12,10 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
 
-from dew.algebra import derive, means, scaled, walks, windows
+from dew.algebra import derive, means, walks, windows
 from dew.algebra.forms import Accumulated, Added, Derived, Merged
 from dew.algebra.walks import Operand
-from dew.nn.float_bits import TWO_FACTOR_REACH, binade_of, raised_exactly, stored_zero
+from dew.nn.float_bits import TWO_FACTOR_REACH, binade_of, raised_exactly
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import bodies, layout, product
 from dew.nn.kernels.templates.attention import (
@@ -81,7 +81,6 @@ class Forward:
     initial: bool = False
     scaled: bool = False
     queries: int | None = None
-    compensated: bool = False
     prescale: float = 1.0
     walked_keys: int | None = None
     approximate: bool = True
@@ -250,24 +249,18 @@ def intervals(start: jax.Array, end: jax.Array) -> tuple[tuple[jax.Array, jax.Ar
     return tuple((start[:, run], end[:, run]) for run in range(start.shape[-1]))
 
 
-class Low(NamedTuple):
-    acc: jax.Array
-    total: jax.Array
-
-
 class Scale(NamedTuple):
     exponent: jax.Array
     bound: jax.Array
 
 
 class Partial(NamedTuple):
-    """Running online-softmax state `(acc, m, total)` with optional `Scale` and compensated `Low`."""
+    """Running online-softmax state `(acc, m, total)` with optional `Scale`."""
 
     acc: Any
     m: jax.Array
     total: jax.Array
     scale: Scale | None = None
-    low: Low | None = None
 
 
 SCALED_WALK = None
@@ -395,8 +388,13 @@ def finished_form(spec: Forward) -> Forward:
 def slice_state(spec: Forward | windows.Units, out: jax.Array, maximum: jax.Array, total: jax.Array
                 ) -> Partial:
     """Finished slice state `(out, maximum, total)` keeping total separate from `maximum` so large totals do
-    not round away in `m + log(total)`. Negative or NaN totals weigh zero."""
-    return Partial(out, maximum, jnp.where(total >= 0, total, 0.0))
+    not round away in `m + log(total)`. Negative or NaN totals weigh zero (`slice_total`)."""
+    return Partial(out, maximum, slice_total(total))
+
+
+def slice_total(total: jax.Array) -> jax.Array:
+    """A finished slice's total as a merge weighs it: a negative or NaN total none."""
+    return jnp.where(total >= 0, total, 0.0)
 
 
 def initial_state(spec: Forward | windows.Units, initial: Partial, *,
@@ -443,126 +441,27 @@ def finished_merged(spec: Forward | windows.Units, stacked: Partial, axis: int) 
     return Partial(output, anchor, total)
 
 
-def fast_merge_eligible(units: windows.Units) -> bool:
-    """Whether `units` admits the guarded fast merge: folded with normal `scale * log2(e)`."""
-    return (not units.compensated and math.isfinite(units.scale)
-            and 2.0 ** -60 <= abs(units.scale) <= 2.0 ** 60
-            and math.isfinite(float(np.float32(units.scale * LOG2E))))
-
-
-def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array], tuple],
-                         load_stats: Callable[[int | jax.Array], tuple] | None, chunks: int,
-                         exact: Callable[[], Partial],
-                         rare: Callable[[jax.Array], jax.Array] | None) -> Partial:
-    """Guarded single-pass merge for ordinary finite folded decode slices, falling back to `exact()`
-    (`means.merged_state_chunked`) on non-normal/subnormal inputs, huge outputs, extreme underflow gaps,
-    severe cancellation, subnormal quotients, or massless rows."""
-    scale_log2e = np.float32(units.scale * LOG2E)
-    # Normal-range bounds keep `total`, `exp2`, `weights * out`, and `o_max * lo` free of silent flush;
-    # `cancel_scale` guards compensated `Sum2` (~48 bits) so at least ~32 > 24 bits survive cancellation.
-    lo, hi, w_hi, exp_floor, cancel_scale = (np.float32(2.0 ** -20), np.float32(2.0 ** 20),
-                                             np.float32(2.0 ** 30), np.float32(-80.0), np.float32(2.0 ** 16))
-    zero, one, neg_inf, pos_inf = np.float32(0.0), np.float32(1.0), np.float32(-jnp.inf), np.float32(jnp.inf)
-
-    def laid(x: jax.Array, ref: jax.Array) -> jax.Array:
-        return x if x.ndim == ref.ndim else x[..., None]
-
-    def stats_chunk(maximum, total, valid):
-        t_pos = (total >= lo) & (total <= hi)
-        m_fin = finite(maximum)
-        holds = valid & t_pos & m_fin
-        # Bitwise `stored_zero` catches subnormals even on flushing platforms; `reduce_or` lowers on MGPU.
-        slot_bad = jnp.any(valid & (~stored_zero(total)) & (~(t_pos & m_fin)), axis=0)
-        return slot_bad, jnp.max(jnp.where(holds, maximum, neg_inf), axis=0, keepdims=True)
-
-    def val_chunk(out, maximum, total, valid, top):
-        holds = valid & (total >= lo) & (total <= hi) & finite(maximum)
-        exp_arg = jnp.where(holds, maximum - top, zero) * scale_log2e
-        exp_bad = jnp.any(holds & (~(finite(exp_arg) & (exp_arg <= zero))), axis=0)
-        under = jnp.any(holds & (exp_arg < exp_floor), axis=0)
-        weights = jnp.where(holds, total * jnp.exp2(exp_arg), zero)
-        holds_laid, weights_laid = laid(holds, out), laid(weights, out)
-        abs_out = jnp.abs(out)
-        out_bad = jnp.any(holds_laid & (~stored_zero(out)) & (~((abs_out >= lo) & (abs_out <= hi))), axis=0)
-        out_safe = jnp.where(holds_laid, out, zero)
-        terms = weights_laid * out_safe
-        sum_hi, sum_lo = (jnp.squeeze(part, axis=0) for part in windows._halved_compensated(terms, (0,)))
-        return (jnp.sum(weights, axis=0), sum_hi, sum_lo, jnp.sum(jnp.abs(terms), axis=0),
-                jnp.min(jnp.where(holds_laid, out_safe, pos_inf), axis=0),
-                jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0), exp_bad, out_bad, under)
-
-    if chunks == 1:
-        out0, m0, t0, v0 = load(0)
-        slot_bad_1d, top = stats_chunk(m0, t0, v0)
-        merged = val_chunk(out0, m0, t0, v0, top)
-    else:
-        read_stats = load_stats if load_stats is not None else (lambda c: load(c)[1:])
-        m0, t0, v0 = read_stats(0)
-        bad0, top0 = stats_chunk(m0, t0, v0)
-
-        def chunk_loop(step, init):
-            return jax.lax.while_loop(
-                lambda s: s[0] < chunks, lambda s: (s[0] + jnp.int32(1), step(s[0], s[1])),
-                (jnp.int32(1), init))[1]
-
-        def stats_step(c, carry):
-            m_i, t_i, v_i = read_stats(c)
-            c_bad, c_top = stats_chunk(m_i, t_i, v_i)
-            return jnp.maximum(carry[0], c_top), carry[1] | c_bad
-
-        top, slot_bad_1d = chunk_loop(stats_step, (top0, bad0))
-
-        def val_at(c):
-            out_i, m_i, t_i, v_i = load(c)
-            return val_chunk(out_i, m_i, t_i, v_i, top)
-
-        def val_step(c, carry):
-            w_c, sum_c, err_c, abs_c, lo_c, hi_c, ebad_c, obad_c, u_c = carry
-            w_i, sum_i, err_i, abs_i, lo_i, hi_i, ebad_i, obad_i, u_i = val_at(c)
-            hi_s, lo_s = scaled.compensated_pair(sum_c, err_c, sum_i, err_i)
-            return (w_c + w_i, hi_s, lo_s, abs_c + abs_i, jnp.minimum(lo_c, lo_i),
-                    jnp.maximum(hi_c, hi_i), ebad_c | ebad_i, obad_c | obad_i, u_c | u_i)
-
-        merged = chunk_loop(val_step, val_at(0))
-
-    total_w, sum_hi, sum_lo, abs_sum, least, most, exp_bad_1d, out_bad_1d, under_1d = merged
-    # A row's largest held output magnitude from its extremes, no reduction of its own (a row holding none
-    # reads no `under`).
-    o_max = jnp.maximum(jnp.abs(least), jnp.abs(most))
-    weighted_sum = sum_hi + sum_lo
-    m_out = jnp.squeeze(top, axis=0)
-    stat_bad = slot_bad_1d | exp_bad_1d | (~((total_w >= lo) & (total_w <= w_hi) & finite(m_out)))
-    abs_weighted = jnp.abs(weighted_sum)
-    silent_under = laid(under_1d, weighted_sum) & (~(abs_weighted >= o_max * lo))
-    cancelled = ~(abs_weighted * cancel_scale >= abs_sum)
-    total_w_laid = laid(total_w, weighted_sum)
-    fast_acc = jnp.clip(weighted_sum / jnp.where(total_w_laid > zero, total_w_laid, one), least, most)
-    subnormal_out = (abs_sum > zero) & (jnp.abs(fast_acc) < np.float32(2.0 ** -120))
-    bad = jnp.any(laid(stat_bad, weighted_sum) | out_bad_1d | silent_under | cancelled | subnormal_out)
-    fallback = bad if rare is None else rare(bad)
-    return jax.lax.cond(fallback, exact, lambda: Partial(fast_acc, m_out, total_w))
-
-
 def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[int | jax.Array], tuple],
                             chunks: int, *,
-                            load_stats: Callable[[int | jax.Array], tuple] | None = None,
-                            rare: Callable[[jax.Array], jax.Array] | None = None) -> Partial:
-    """Chunked `finished_merged` via guarded `_fast_merged_chunked` when `fast_merge_eligible`, else
-    `means.merged_state_chunked`."""
-    units = units_of(spec)
+                            load_stats: Callable[[int | jax.Array], tuple] | None = None) -> Partial:
+    """Chunked `finished_merged` (`means.merged_state_chunked`): `load(c)` a chunk's `(out, maximum, total,
+    valid)` slices, `load_stats(c)` its `(maximum, total, valid)` alone where given (a kernel's loads of its
+    stats), each slice's total as a finished state weighs it (`slice_state`)."""
+    def states(c):
+        out, maximum, total, valid = load(c)
+        state = slice_state(spec, out, maximum, total)
+        return state.acc, state.total, state.m, valid
 
-    def exact() -> Partial:
-        def states(c):
-            out, maximum, total, valid = load(c)
-            state = slice_state(spec, out, maximum, total)
-            return state.acc, state.total, state.m, valid
+    stats = None if load_stats is None else functools.partial(_slice_stats, load_stats)
+    output, total, anchor = means.merged_state_chunked(states, chunks, units_of(spec), 0, load_stats=stats)
+    return Partial(output, anchor, total)
 
-        output, total, anchor = means.merged_state_chunked(states, chunks, units, 0)
-        return Partial(output, anchor, total)
 
-    if not fast_merge_eligible(units):
-        return exact()
-    return _fast_merged_chunked(units, load, load_stats, chunks, exact, rare)
+def _slice_stats(load_stats: Callable[[int | jax.Array], tuple], c) -> tuple:
+    """A chunk's slices' `(total, maximum, valid)` from its stats' loads (`load_stats(c)`'s `(maximum, total,
+    valid)`), each total as a merge weighs it (`slice_total`)."""
+    maximum, total, valid = load_stats(c)
+    return slice_total(total), maximum, valid
 
 
 def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, Forward]:
@@ -669,11 +568,6 @@ def headroom(dtype) -> bool:
     return float(jnp.finfo(dtype).max) * 2 >= 2.0 ** 126
 
 
-def compensates(dtype) -> bool:
-    return jnp.dtype(dtype) == jnp.float32
-
-
-CHUNK = 16
 RAW_SCALES = (2.0 ** -120, 2.0 ** 100)
 
 
@@ -691,52 +585,13 @@ def denominator_after(total: jax.Array, factor: jax.Array, weighed: jax.Array, h
     return carry_factor(total, factor, held.drop) + power2(weighed, -held.exponent, reach=TWO_FACTOR_REACH)
 
 
-def stepped(state: Partial, m: jax.Array, factor: jax.Array, weighed: jax.Array,
-            products: tuple[jax.Array, ...], scale: Scale | None = None, held: "Scaled | None" = None
-            ) -> Partial:
-    low = state.low
+def stepped(state: Partial, m: jax.Array, factor: jax.Array, weighed: jax.Array, product: jax.Array,
+            scale: Scale | None = None, held: "Scaled | None" = None) -> Partial:
+    """The state after a tile: its sums and denominator taken by the tile's `factor` (and a scaled tile's
+    change of scale, `held`), the tile's weighted values' `product` and weights' sum `weighed` added."""
     drop = None if held is None else held.drop
-    total, acc = carry_factor(state.total, factor, drop), carry_factor(state.acc, factor, drop)
-    weights = (weighed if held is None else power2(weighed, -held.exponent, reach=TWO_FACTOR_REACH),)
-    kept = None
-    if low is None:
-        total, acc = in_turn(total, weights), in_turn(acc, products)
-    else:
-        total, total_low = kept_in_turn(total, carry_factor(low.total, factor, drop), weights)
-        acc, acc_low = kept_in_turn(acc, carry_factor(low.acc, factor, drop), products)
-        kept = Low(acc_low, total_low)
-    return Partial(acc, m, total, scale, kept)
-
-
-def in_turn(total: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    for term in terms:
-        total = total + term
-    return total
-
-
-def kept_in_turn(total: jax.Array, dropped: jax.Array, terms: tuple[jax.Array, ...]
-                 ) -> tuple[jax.Array, jax.Array]:
-    for term in terms:
-        total, error = two_sum(total, term)
-        dropped = dropped + error
-    return total, dropped
-
-
-def compensated(spec: Forward, state: Partial) -> Partial:
-    if not spec.compensated:
-        return state
-    return state._replace(low=Low(jnp.zeros_like(state.acc), jnp.zeros_like(state.total)))
-
-
-def settled(state: Partial) -> Partial:
-    low = state.low
-    if low is None:
-        return state
-
-    def joined(total: jax.Array, dropped: jax.Array) -> jax.Array:
-        return total + jnp.where(finite(dropped), dropped, 0.0)
-
-    return Partial(joined(state.acc, low.acc), state.m, joined(state.total, low.total), state.scale)
+    return Partial(carry_factor(state.acc, factor, drop) + product, m,
+                   denominator_after(state.total, factor, weighed, held), scale)
 
 
 def base2_maximum(m: jax.Array) -> jax.Array:
@@ -982,13 +837,13 @@ def drawn(coords: Coords, queries: jax.Array, keys: jax.Array) -> jax.Array | No
 
 
 def _times(dot: Callable[[jax.Array, jax.Array], jax.Array], value: jax.Array, p: jax.Array, *,
-           multiplier: jax.Array | None, chunk: int | None, held: "Scaled | None" = None,
-           spec: "Forward | None" = None) -> tuple[jax.Array, ...]:
-    """Weights `p` times the tile's `value`s as the mainloop's `dot`, a `chunk` of keys at a time
-    (`products_of`), as `tile_parts` gives them, in the sums' units (`in_units`)."""
+           multiplier: jax.Array | None, held: "Scaled | None" = None, spec: "Forward | None" = None
+           ) -> jax.Array:
+    """Weights `p` times the tile's `value`s as the mainloop's `dot` (`summed_products`), as `tile_parts`
+    gives them, in the sums' units (`in_units`)."""
     reach = 1.0 if spec is None else spec.reach
-    products = products_of(tile_parts(p, held, value.dtype, multiplier, reach=reach), value, dot, chunk)
-    return products if spec is None else tuple(in_units(spec, x) for x in products)
+    found = summed_products(tile_parts(p, held, value.dtype, multiplier, reach=reach), value, dot)
+    return found if spec is None else in_units(spec, found)
 
 
 def tile_parts(p: jax.Array, held: "Scaled | None", dtype, multiplier: jax.Array | None = None, *,
@@ -1019,32 +874,6 @@ def kept_parts(p: jax.Array, multiplier: jax.Array | None, reach: float, dtype) 
 def in_units(spec: "Forward", products: jax.Array) -> jax.Array:
     """A tile's products of weights narrowed at the call's `reach` in its sums' `units` (`sums_units`)."""
     return products if spec.units == spec.reach else products * np.float32(spec.units / spec.reach)
-
-
-def products_of(parts: Parts, value: jax.Array, dot: Callable[[jax.Array, jax.Array], jax.Array],
-                chunk: int | None) -> tuple[jax.Array, ...]:
-    """The weights' `parts` `[bq, bk]` times a tile's `value`s `[bk, Dv]` (`summed_products`): one product,
-    or in a compensated walk one a `chunk` of keys (`chunk_of`), each a chain of `chunk` additions, whose
-    sum the walk takes with each addition's rounding kept (`kept_in_turn`)."""
-    if chunk is None or value.shape[0] <= chunk:
-        return (summed_products(parts, value, dot),)
-    count = value.shape[0] // chunk
-    values = jnp.split(value, count, axis=0)
-    def pieces(part):
-        # A part's chunks of keys, a scaled one's each at its scale.
-        if isinstance(part, product.Scaled):
-            return [product.Scaled(piece, part.exponent) for piece in jnp.split(part.value, count, axis=-1)]
-        return jnp.split(part, count, axis=-1)
-
-    split = [pieces(part) for part in parts]
-    return tuple(summed_products(tuple(chunks[index] for chunks in split), values[index], dot)
-                 for index in range(count))
-
-
-def chunk_of(spec: Forward) -> int | None:
-    """The keys a walk in `spec`'s form sums in one chain: `CHUNK` where it compensates its sums, else a
-    tile's whole (None)."""
-    return CHUNK if spec.compensated else None
 
 
 def finite_magnitude(x: jax.Array) -> jax.Array:
@@ -1344,16 +1173,11 @@ def training_step(spec: Forward, carry: Carry, keys: Keys, rows: Gathered) -> tu
         drop = None if held is None else held.drop
         accumulate = keys.accumulate
         if accumulate is None:
-            # `B` takes the old anchor's term before the factor (`split_term`), its rounding kept where the
-            # walk compensates (`kept_in_turn`), then the tile's other keys' products as a step takes them.
-            low = state.low
-            if low is None:
-                joined = state._replace(acc=in_turn(state.acc, (term,)))
-            else:
-                acc, acc_low = kept_in_turn(state.acc, low.acc, (term,))
-                joined = state._replace(acc=acc, low=low._replace(acc=acc_low))
-            products = tuple(in_units(spec, x) for x in products_of(parts, value, keys.dot, chunk_of(spec)))
-            after = stepped(joined, m, factor, weighed, products, scale, held)
+            # `B` takes the old anchor's term before the factor (`split_term`), then the tile's other keys'
+            # products as a step takes them.
+            joined = state._replace(acc=state.acc + term)
+            product = in_units(spec, summed_products(parts, value, keys.dot))
+            after = stepped(joined, m, factor, weighed, product, scale, held)
         else:
             # The tile's fp32 weights done with before its products, so they hold no registers through them.
             total = denominator_after(state.total, factor, weighed, held)
@@ -1989,12 +1813,11 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
     """The state after a tile `keys` by the derived forms: its logits (-inf where a query does not see a key,
     `modify`'s) and values, its maximum, rescale and weights the forms'; the weighted values'
     sums the mainloop's where it holds them (`Keys.accumulate`), every product the mainloop's (`Keys.dot`), a
-    keys-first tile's (`Coords.keys_first`) `[Dv, bq]`. A compensated walk's (`Low`) takes its sums as the
-    template's step does (`stepped`), a chunk of keys a product; a scaled walk's (`SCALED_WALK`) its rows'
-    scale (`rescaled`, `scaled_step`). A dropping call's draw (`drawn`) takes the product's weights alone,
+    keys-first tile's (`Coords.keys_first`) `[Dv, bq]`; a scaled walk's (`SCALED_WALK`) its rows' scale
+    (`rescaled`, `scaled_step`). A dropping call's draw (`drawn`) takes the product's weights alone,
     never the denominator's (`tile_parts`)."""
     forms, tiles, fields = _step_forms(spec, keys)
-    held_by, plain = keys.accumulate, state.low is None
+    held_by = keys.accumulate
     drop = keys.coords.drop
     multiplier = drawn(keys.coords, keys.coords.q_pos, keys.coords.k_pos)
     after: list[Partial] = []
@@ -2008,7 +1831,7 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
                          drop)
 
         def step(held: Scaled | None) -> Partial:
-            if plain and held_by is not None:
+            if held_by is not None:
                 # The denominator from the forms' terms before the product so the tile's fp32 weights die
                 # when narrowed; the weighted values' sums the mainloop's accumulators hold.
                 weighed = added.terms.sum(axis=axis)
@@ -2024,9 +1847,8 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
                 return Partial(acc, state.m, total, scale)
             # The template's step over the forms' weights (the denominator's terms, before their narrowing
             # for the product) and rescale.
-            products = _times(keys.dot, value, added.terms, multiplier=multiplier, chunk=chunk_of(spec),
-                              held=held, spec=spec)
-            return stepped(state, state.m, added.factor, added.terms.sum(axis=axis), products, scale, held)
+            product = _times(keys.dot, value, added.terms, multiplier=multiplier, held=held, spec=spec)
+            return stepped(state, state.m, added.factor, added.terms.sum(axis=axis), product, scale, held)
 
         # Use the same already-advanced anchor as the ordinary weights, including rounded ties.
         maximum = advanced[fields.index("m")]
@@ -2035,10 +1857,10 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
         return tuple(getattr(after[0], field) if field in ("acc", "total") else None for field in fields)
 
     derived = forms.step(tuple(getattr(state, field) for field in fields), tiles, product=keys.dot,
-                         stepped=None if held_by is None and plain and state.scale is None and drop is None
+                         stepped=None if held_by is None and state.scale is None and drop is None
                          else own)
     found = Partial(**dict(zip(fields, derived, strict=True)))
-    return found if not after else found._replace(scale=after[0].scale, low=after[0].low)
+    return found if not after else found._replace(scale=after[0].scale)
 
 
 def _rows(state: Partial) -> Partial:

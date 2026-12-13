@@ -22,17 +22,20 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
+from recorded_runs import assert_as_exact_as_recorded
 from recording import RecordingTracker
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, declared_seeds
 
 from dew.batch import FROZEN, coordinates
 from dew.data.dataset import Loader
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import ModelInputs
 from dew.nn.mla import INDEXER, indexer_kl
+from dew.nn.sparse_selection import top_k_keys
 from dew.objectives.base import Step
 from dew.objectives.lm import IndexerTraining, LMObjective
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from tools.indexer_reference import published_inputs, published_keep
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "indexer"
 META = json.loads((FIXTURES / "meta.json").read_text())
@@ -64,6 +67,63 @@ def causal(length: int) -> jax.Array:
 # --------------------------------------------------------------------------
 # The mixer with and without a top-k
 # --------------------------------------------------------------------------
+
+
+def packed_keep(segments: jax.Array) -> jax.Array:
+    inside = (segments[:, :, None] == segments[:, None, :]) & (segments[:, :, None] != 0)
+    return inside & causal(segments.shape[1])
+
+
+@pytest.mark.parametrize("name", ["causal_dense", "packed_dense", "causal_sparse"])
+def test_the_loss_its_gradient_and_the_selection_are_maxtexts(name):
+    """MaxText 0.2.4's own `calculate_indexer_loss` and `generate_mask`,
+    run as published by tools/indexer_reference.py behind the masking and
+    `jax.lax.top_k` of `Indexer.__call__`, on 2 x 24 x 24 scores with
+    exact-zero ties: the exact top-k selection is MaxText's mask; the dense
+    warm-up's loss over the causal or packed keys and the sparse loss over
+    the selection, and their gradients in the indexer's scores, what trains
+    the indexer, are on par with the published loss's from its float64 run
+    over the recorded seeds (check 1), the truth Dew's own loss in float64,
+    held at every seed to the recording's sketch."""
+    mask, phase = name.split("_")
+    data = {key: jnp.asarray(PUBLISHED[key]) for key in ("query", "key", "scores", "segments")}
+    length, scale = data["scores"].shape[-1], float(PUBLISHED["scale"])
+    keep = causal(length) if mask == "causal" else packed_keep(data["segments"])
+    np.testing.assert_array_equal(np.broadcast_to(keep, published_keep(mask).shape), published_keep(mask))
+    selected = top_k_keys(data["scores"], keep, 6)
+    np.testing.assert_array_equal(np.asarray(selected), PUBLISHED[f"{mask}/selected"])
+
+    def kl(dtype, inputs):
+        """The mean loss and its gradient in the scores, and each query's KL, at `dtype`, the selection read
+        off the scores as given."""
+        scores, query, key = (jnp.asarray(inputs[part], dtype) for part in ("scores", "query", "key"))
+        region = top_k_keys(scores, keep, 6) if phase == "sparse" else keep
+
+        def loss(scores):
+            per_query = indexer_kl(scores, query, key, region, scale)
+            return jnp.mean(per_query), per_query
+
+        (value, per_query), gradient = jax.value_and_grad(loss, has_aux=True)(scores)
+        return {"loss": value, "gradient": gradient, "per query": per_query}
+
+    path = FIXTURES / f"recorded_{name}.npz"
+    assert_as_exact_as_recorded(path, name, declared_seeds(path)[name], published_inputs, kl,
+                                f"{name} indexer loss")
+
+    legacy = fixture()
+    legacy_keep = causal(META["length"]) if mask == "causal" else packed_keep(legacy["segments"])
+    legacy_selected = top_k_keys(legacy["scores"], legacy_keep, META["top_k"])
+    np.testing.assert_array_equal(legacy_selected, legacy[f"{mask}_selected"])
+    if mask == "causal":
+        counts = jnp.sum(legacy_selected, axis=-1)
+        assert bool(jnp.all(counts == jnp.minimum(jnp.arange(META["length"]) + 1, META["top_k"])))
+    else:
+        per_query = indexer_kl(legacy["scores"], legacy["query"], legacy["key"], legacy_keep,
+                               float(legacy["scale"]))
+        assert bool(jnp.all(per_query[1, 5:] == 0))
+        assert bool(jnp.all(jnp.isfinite(jax.grad(
+            lambda scores: jnp.sum(indexer_kl(scores, legacy["query"], legacy["key"],
+                                              legacy_keep, float(legacy["scale"]))))(legacy["scores"]))))
 
 
 def test_a_packed_batch_selects_inside_its_documents():

@@ -35,7 +35,7 @@ import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.algebra import scan
-from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.derivatives import Realization, Statement, bind, straight_through
 from dew.nn.kernels import generation, recurrence, selection
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import at_least_fp32
@@ -262,18 +262,22 @@ def _product(spec: str, a, b):
     return _bound_product(spec)(a, b)
 
 
+def _finite_part(x):
+    """`x` with its non-finite entries zero, its tangent `x`'s own at every order (`straight_through`): the
+    operand a product's derivatives contract a direction or cotangent with, so a zero one kills an infinite
+    entry's term."""
+    return straight_through(x, jnp.where(jnp.isfinite(x), x, jnp.zeros((), x.dtype)))
+
+
 @functools.cache
 def _bound_product(spec: str):
-    """`_product` at `spec`, bound to its meaning: `spec`'s contraction of its operands in fp32 as a ratio
-    whose zero factors annihilate their terms (`contraction.contracted_ratio`'s `annihilating`, its operands
-    placed as JAX's own dot places them where an Explicit mesh splits an axis it contracts), so a zero
-    direction or cotangent kills a non-finite operand's term and a nonzero one carries it, at every order.
-    Its value the plain einsum; its first-order reverse stated, each operand's transpose a guarded dot
-    (`ratios.guarded_product`: the plain one where no factor is infinite) placed as its operand
-    (`out_sharding`, as JAX's own dot transposes it) and summed to it (`sharding.summed_like`), read from its
-    operands held as the levels' reads (`Residual.LOG_LINEAR_LEVELS`), so a rung recomputing the levels keeps
-    none of them; its forward mode and every higher order the meaning's."""
-    from dew.algebra import contraction, ratios
+    """`_product` at `spec`, bound to its meaning: `spec`'s contraction of its operands' finite parts in fp32
+    (`_finite_part`), so a zero direction or cotangent kills a non-finite operand's term, at every order.
+    Its value the plain einsum; its first-order reverse stated, the meaning's transpose: each operand's
+    cotangent the cotangent's dot with the other's finite part, placed as its operand (`out_sharding`, as
+    JAX's own dot transposes it) and summed to it (`sharding.summed_like`), read from its operands held as the
+    levels' reads (`Residual.LOG_LINEAR_LEVELS`), so a rung recomputing the levels keeps none of them; its
+    forward mode and every higher order the meaning's."""
     from dew.nn import sharding
 
     inputs, output = spec.split("->")
@@ -289,19 +293,17 @@ def _bound_product(spec: str):
         del operands
 
         def transposed(side):
-            operand, other = saved[side], saved[1 - side]
+            operand, other = saved[side], _finite_part(saved[1 - side])
             given = (f"{output},{right}->{left}", (cotangent, other)) if side == 0 else (
                 f"{left},{output}->{right}", (other, cotangent))
-            plain = functools.partial(jnp.einsum, given[0], preferred_element_type=jnp.float32,
-                                      out_sharding=sharding.explicit_placement(jax.typeof(operand)))
-            product = ratios.guarded_product(plain, *given[1])
+            product = jnp.einsum(given[0], *given[1], preferred_element_type=jnp.float32,
+                                 out_sharding=sharding.explicit_placement(jax.typeof(operand)))
             return sharding.summed_like(product, operand).astype(operand.dtype)
 
         return tuple(transposed(side) for side in live)
 
     def meaning(a, b):
-        return contraction.contracted_ratio((left, right), output, (a, b), 1.0, jnp.float32,
-                                            annihilating=True)
+        return value(_finite_part(a), _finite_part(b))
 
     return bind(Statement("test_a_guarded_product_holds_every_order", meaning=meaning),
                 Realization(value, forward=forward, pulled=pulled))
@@ -401,7 +403,7 @@ def _joined(memory, poisoned, across):
 
 def _dropped(exponent):
     """Where a decay `exponent` (natural units, at most 0) keeps no finite fp32 value, the largest decayed by
-    it zero (`scan.scaled_exp`'s factors), -inf (a vanished token) among them: an overflowed read, reader
+    it zero (`scan.scaled_exp`), -inf (a vanished token) among them: an overflowed read, reader
     or memory through it (an infinity, or a NaN its products form from finite operands) is zero, as every
     finite one's value is, where its product with the zero decay was NaN; a finite one decays as it is, and
     a NaN input's stays NaN."""

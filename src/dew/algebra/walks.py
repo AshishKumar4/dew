@@ -8,6 +8,7 @@ entry."""
 from __future__ import annotations
 
 import collections
+import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
@@ -260,9 +261,30 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     return _binding(declaration, accurate=accurate, saturation=saturation)[0]
 
 
+def _class_of(declaration: derivation.Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
+              accurate: bool, saturation: engine.Saturation, traces: collections.OrderedDict,
+              shapes: Mapping) -> tuple[Hashable, Hashable] | None:
+    """The key `shapes`' class record is held by in a walk (`derive.class_key`) beside its opaque equations'
+    literals; None where the sizes are no class's."""
+    return derivation.class_key(declaration, names, walked_axes, shapes, accurate, saturation,
+                                context=setting.context(), target=setting.target(), traces=traces)
+
+
+def _holds(classes: collections.OrderedDict, key: tuple[Hashable, Hashable]) -> bool:
+    """Whether a walk holds the record of the class `key` (`_class_of`'s) names in `classes`: every size of it
+    then takes that record's forms; none where no size of it derived yet, or its canonical sizes' trace
+    refused (each size derives its own)."""
+    held = classes.get(key[0])
+    return held is not None and held[0] is not None
+
+
 def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation
-             ) -> tuple[Derived, Callable[[Mapping], derivation._Forms]]:
-    """The executable walk and its forms by shape. The law proofs read the same forms the walk runs."""
+             ) -> tuple[Derived, Callable[[Mapping], derivation._Forms],
+                        Callable[[Mapping], tuple[Hashable, Hashable] | None],
+                        Callable[[tuple[Hashable, Hashable]], bool]]:
+    """The executable walk, its forms by shape, the class each shape's forms are bound from (`class_of`) and
+    whether the walk holds that class's record (`holds`). The law proofs read the same forms the walk
+    runs."""
     names = tuple(declaration.operands)
     walked_axes = declaration.walked_axes
     traces: collections.OrderedDict = collections.OrderedDict()
@@ -289,12 +311,13 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
     def shaped(values):
         return {name: (value.shape, value.dtype) for name, value in values.items()}
 
+    class_of = functools.partial(_class_of, declaration, names, walked_axes, accurate, saturation, traces)
+    holds = functools.partial(_holds, classes)
+
     def init(shapes):
         made = forms(shapes)
         avals = [jax.ShapeDtypeStruct(*shapes[name]) for name in names]
-        slot_terms = (*made.reductions, *made.anchors, *made.scales, *made.scales)
-        slot_floors = (*made.floors, *(math.inf,) * len(made.anchors), *(0.0,) * len(made.scales),
-                       *(1.0,) * len(made.scales))
+        slot_terms, slot_floors = made.reductions, made.floors
         typed = jax.eval_shape(lambda *values: tuple(evaluated(made.region, reduction,
                                                                [*made.consts, *values], {})
                                                      for reduction in slot_terms), *avals)
@@ -368,15 +391,12 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
 
     def slots(shapes) -> tuple[tuple[str, tuple[int, ...]], ...]:
         made = forms(shapes)
-        return (*((derivation._role(reduction), made.region.shape(reduction))
-                  for reduction in made.reductions),
-                *(("anchor", made.region.shape(term)) for term in made.anchors),
-                *(("hi", made.region.shape(term)) for term in made.scales),
-                *(("scale", made.region.shape(term)) for term in made.scales))
+        return tuple((derivation._role(reduction), made.region.shape(reduction))
+                     for reduction in made.reductions)
 
     return Derived(init, step, merge, finish, mapped,
                    {"rounding": "reorders", "walked": declaration.walked, "exponent": declaration.exponent,
-                    "rules": ("walking", "decoupled")}, slots=slots), forms
+                    "rules": ("walking", "decoupled")}, slots=slots), forms, class_of, holds
 
 
 def forms_value(region_: terms.Region, forms: Sequence[Term], values: Sequence) -> list[jax.Array]:

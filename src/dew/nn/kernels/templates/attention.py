@@ -26,9 +26,9 @@ from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.narrowing import narrowing_settled
 from dew.nn.nested import nested
 from dew.nn.precision import (
+    EXACT_FLOAT32,
     at_least_fp32,
-    compensated_spread,
-    exact_float32,
+    broadcast_summed,
     float32_einsum,
     lowered_divide,
     power2,
@@ -698,7 +698,7 @@ def walked_initial(initial: "Initial | None") -> "Initial | None":
 def sinks(values: jax.Array, batch: int, queries: int, width: int) -> Initial:
     """Build a valueless `Initial` from per-head `[H]` or per-query `[B, Q, H]` sink logits."""
     wide = at_least_fp32(values.dtype)
-    m = (compensated_spread(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
+    m = (broadcast_summed(values.astype(wide), (batch, values.shape[0], queries), (1,)) if values.ndim == 1
          else jnp.swapaxes(values, -1, -2).astype(wide))
     return Initial(m, jnp.ones_like(m), jnp.zeros((*m.shape, width), wide), valueless=True)
 
@@ -1086,10 +1086,10 @@ def prescaled(query: jax.Array, scale: float | None) -> tuple[jax.Array, float, 
     return by_power(query, power), left, power
 
 
-REFERENCE_PRECISION = exact_float32(None)
+REFERENCE_PRECISION = EXACT_FLOAT32
 """The precision the template's reference arithmetic multiplies at (`scores`, `reference` and the algebra's
 declarations, `attention_algebra.softmax_of` and `attention_backward_algebra.softmax_gradients`): the arm
-every gate holds the template's kernels to, so IEEE float32 (`dew.nn.precision.exact_float32`) whatever JAX's
+every gate holds the template's kernels to, so IEEE float32 (`dew.nn.precision.EXACT_FLOAT32`) whatever JAX's
 configured precision, whose default runs an fp32 product as TF32 on an A100 where its compiler fuses the
 product into Triton (drifting far from fp32/float64). The mainloops' own products (`interpreted_dot`, each
 kernel's) follow the run's precision, as every product Dew's runs issue does."""
@@ -1416,16 +1416,9 @@ LOG2E = 1.4426950408889634
 LN2 = math.log(2)
 NATURAL = False
 ACCURATE = False
-FP32_BLOCK = 16
-
-
-def blocked(depth: int) -> bool:
-    blocks = depth // FP32_BLOCK
-    return depth % FP32_BLOCK == 0 and blocks >= 2 and not blocks & (blocks - 1)
-
-
 def _product(a, b, *, interpret: bool, rows: bool):
-    """The dot and its paired row reduction share the declared precision and the depth split."""
+    """The dot and its paired row reduction at the declared precision, each over its whole depth in one
+    product, its terms summed as the product sums them."""
     rhs = b.ndim - 1 if rows else 0
     if interpret:
         from dew.nn.kernels.templates import product
@@ -1435,16 +1428,8 @@ def _product(a, b, *, interpret: bool, rows: bool):
         declared = product.declared(products_dtype(a, b), None, outputs=(jnp.float32,))
         return product.interpreted(declared, a, b, (((a.ndim - 1,), (rhs,)), (batch, batch)))
     from dew.algebra.error import triton_dot
-    from dew.nn.precision import issued_total
 
-    def dot(x, y):
-        return jnp.sum(x * y, axis=-1) if rows else triton_dot(x, y, ieee=True)
-
-    if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
-        return dot(a, b)
-    blocks = a.shape[-1] // FP32_BLOCK
-    return issued_total(dot(x, y) for x, y in zip(jnp.split(a, blocks, axis=-1),
-                                                  jnp.split(b, blocks, axis=rhs), strict=True))
+    return jnp.sum(a * b, axis=-1) if rows else triton_dot(a, b, ieee=True)
 
 
 def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
@@ -1956,11 +1941,10 @@ def gradient_operands(query, key, value, spans, hooks, dout, residuals, *, block
 
 
 def _shifted_heads(shift, *arrays):
-    """Scale [B, T, H, D] arrays only when some head needs it. Grouped keys share one exponent."""
-    def rescale():
-        return tuple(shifted(x, shift[:, None, ::shift.shape[1] // x.shape[2], None]) for x in arrays)
-
-    return jax.lax.cond(jnp.any(shift != 0), rescale, lambda: arrays)
+    """[B, T, H, D] arrays raised by their heads' shifts, grouped keys by their key head's: an elementwise
+    select (`shifted`) that XLA fuses into each array's slice and cast, where a conditional's unshifted side
+    copied every gradient whole on an ordinary call."""
+    return tuple(shifted(x, shift[:, None, ::shift.shape[1] // x.shape[2], None]) for x in arrays)
 
 
 def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare,
@@ -2022,8 +2006,6 @@ def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certi
     delta, anchor, peak, total, mass, lost = (array[:, :, :queries] for array in softmax)
     rows = None if prior is None else BackwardRows(
         anchor, prior[:, :, :queries], chosen[:, :, :queries], delta, lost, total)
-    # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and its anchor's sum.
-    delta, low = two_sum(anchor, delta)
     if dk.shape[2] != kv_heads:
         # Sum each group's parts in their shared units, then raise dK once.
         dk, dv = (g.reshape(batch, g.shape[1], kv_heads, group, g.shape[-1]).sum(axis=3)
@@ -2051,6 +2033,9 @@ def restored_gradients(outputs, query, key, value, held, *, rounded: bool, certi
         initial = None
     else:
         assert cotangent is not None
+        # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and its anchor's
+        # sum: the state's gradients alone read them.
+        delta, low = two_sum(anchor, delta)
         initial = _initial_gradients(
             state, starts, peak, total, mass, delta, low, lost, cotangent,
             functools.partial(shifted, shift=shift[:, :, None]))

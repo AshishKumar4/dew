@@ -1,8 +1,10 @@
 """Production attention route (`attend`): dispatches forward and backward across Mosaic, Triton, and
 portable mainloops, with higher-order derivatives bound through `dew.nn.derivatives.bind`."""
 
+import contextlib
 import dataclasses
 import functools
+import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -25,8 +27,11 @@ from dew.nn.kernels.templates.attention import (
     Hooks,
     Kept,
     KeySpans,
+    Kind,
     OutputResiduals,
     Split,
+    kept_dtype,
+    kinds_of,
     on_gpu,
     output_hooked_rows,
     output_residuals_split,
@@ -38,7 +43,7 @@ from dew.nn.kernels.templates.attention import (
     takes_output_residuals,
     walked_initial,
 )
-from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side, lowers
 from dew.nn.precision import configured_precision, float32_einsum, two_product
 from dew.nn.residuals import REMATTED, RETAINED, Residual
 
@@ -82,9 +87,11 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
            ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """Scaled dot-product attention over `spans` and `hooks`, differentiable at every order.
 
-    Applies `Hooks.output` after the kernel in fp32 before narrowing to `query.dtype`. When `stats=True`,
-    returns `(out_fp32, stop_gradient(peak), total)` and rejects output hooks. `operand_dtypes` narrows
-    key/value inputs while keeping their gradients unrounded; `in_key` reads values from leading key columns.
+    Applies `Hooks.output` to the fp32 output before narrowing to `query.dtype`: in the fast form's Mosaic or
+    decode epilogue where the hook allows it (`_epilogue_takes`), else in XLA past the kernel's fp32 output.
+    When `stats=True`, returns `(out_fp32, stop_gradient(peak), total)` and rejects output hooks.
+    `operand_dtypes` narrows key/value inputs while keeping their gradients unrounded; `in_key` reads values
+    from leading key columns.
     """
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
@@ -99,10 +106,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key,
                      _facts.matmul_precision(), wide,
                      not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value, stats)
-    out = _attend(config, query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK))
-    if isinstance(out, tuple) or output.fn is None:
-        return out
-    return output_hooked_rows(out, output.fn, output.sides).astype(query.dtype)
+    return _attend(config, query, key, value, spans, hooks)
 
 
 def walked_logits(spec: "algebra.Forward", products: jax.Array, seen: jax.Array) -> jax.Array:
@@ -202,15 +206,22 @@ class _Config:
 
 @tuning.one_call
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
-                    hooks: Hooks) -> tuple[jax.Array, Residuals | OutputResiduals]:
-    """Differentiated forward returning checkpoint-named residuals for the backward pass."""
+                    hooks: Hooks) -> tuple[jax.Array, tuple[Residuals | OutputResiduals, jax.Array | None]]:
+    """Differentiated forward returning checkpoint-named residuals for the backward pass: the attention's,
+    and the output hook's input (the kept output, or the one beside split sums) where there is a hook."""
+    output = hooks.output
     kept, _, launch = _planned(*config.narrowed(query, key, value), spans, hooks, config, residuals=True)
     out, peak, total, anchors, split = launch()
     if kept is Kept.OUTPUT and config.keep_output_residuals:
         # The output as it leaves, a hook's fp32 input too: D and the hook's derivative read the one array.
         out, peak, total = checkpoint_name((out, peak, total), Residual.ATTENTION_KEPT)
-        return out, OutputResiduals(out, peak, total)
-    return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
+        saved = OutputResiduals(out, peak, total)
+    else:
+        out, saved = checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
+    before = out if output.fn is not None else None
+    if output.fn is not None:
+        out = output_hooked_rows(out, output.fn, output.sides).astype(query.dtype)
+    return out, (saved, before)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -251,9 +262,71 @@ def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, h
     return (selection.select if published else selection.decided)(MAINLOOP, case).kernel
 
 
+_EPILOGUE_HOOKS: weakref.WeakValueDictionary[int, Callable] = weakref.WeakValueDictionary()
+"""The output hooks' functions declared entrywise at every extent of their tiles (`epilogue_hook`), each by
+its identity, so an unhashable callable is asked of as any other."""
+
+
+def epilogue_hook[F: Callable](fn: F) -> F:
+    """Declare `fn`, an output hook's function, entrywise at every extent of its tiles: each entry of its
+    result its output's and sides' entries' alone, by arithmetic that reads none of their extents. A fast
+    form's epilogue replays such a hook on its padded and blocked tiles as XLA applies it to the logical
+    output (`_epilogue_takes`); no trace can show it of a hook that branches on its tiles' shapes. Returns
+    `fn`."""
+    _EPILOGUE_HOOKS[id(fn)] = fn
+    return fn
+
+
+def declared_entrywise(fn: Callable | None) -> bool:
+    """Whether `fn`, an output hook's function (or a prepared one's source, `tuning.Prepared`), is declared
+    entrywise at every extent (`epilogue_hook`): a model's gate, which a call may apply in any layout of its
+    rows and in its epilogue."""
+    fn = fn.source if isinstance(fn, tuning.Prepared) else fn
+    return fn is not None and _EPILOGUE_HOOKS.get(id(fn)) is fn
+
+
+def _epilogue_takes(output: Hook, rows: tuple[int, ...], width: int) -> bool:
+    """Whether an inference call's epilogue may apply `output` in place of XLA past the fp32 output: its
+    function declared entrywise at every extent (`epilogue_hook`), its program at XLA's logical tile, a row's
+    and head's `[Q, Dv]` (`output_hooked`), entrywise as its trace shows it
+    (`attention_mosaic_program.output_program`), each side whole along every axis of its kind (an epilogue
+    reads a side's tile at its own origins and broadcasts none), and every primitive of it lowered by Mosaic
+    GPU (`hooks.lowers`). A hook its probes cannot trace stays in XLA."""
+    from dew.nn.kernels.templates import attention_mosaic_program
+
+    fn = output.fn
+    if fn is None or not declared_entrywise(fn):
+        return False
+    batch, queries, heads = rows
+    extents = {"batch": batch, "queries": queries, "heads": heads, "width": width}
+    if any(tuple(extents.get(axis, -1) for axis in side.axes) != tuple(side.value.shape)
+           for side in output.sides):
+        return False
+    kinds = kinds_of(output.sides)
+    dtypes = tuple(kept_dtype(side.value.dtype) for side in output.sides)
+    closed, entrywise = attention_mosaic_program.output_program(fn, kinds, dtypes, (queries, width))
+    if closed is None or not entrywise:
+        return False
+    tiles = (jax.ShapeDtypeStruct((queries, width), jnp.float32),
+             *(jax.ShapeDtypeStruct(() if kind == Kind.HEAD else (queries, width), dtype)
+               for kind, dtype in zip(kinds, dtypes, strict=True)))
+
+    def hooked(out, *sides):
+        return fn(out, *sides)
+
+    with contextlib.suppress(TypeError, ValueError):
+        return lowers(hooked, tiles, generation.gpu_target(), None)
+    return False
+
+
 def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: bool, published: bool = True):
-    """Return the saved form, whether the kernel holds the query prologue, and the selected launch."""
+    """Return the saved form, whether the kernel holds the query prologue, and the selected launch. A call
+    of no residuals launches to its hooked output: the fast form's decode launches and the Mosaic ones whose
+    walk the hook leaves as it is apply its output hook in their epilogues (`walks_fused`), the rest past
+    their fp32 output; a call with residuals launches to the output before its hook."""
+    output = hooks.output
+    hooks = dataclasses.replace(hooks, output=NO_HOOK)
     call = query, key, value, spans, hooks
     form = {"scale": config.scale, "natural": config.natural}
     if hooks.rounds is not None:
@@ -268,25 +341,55 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         kept = Kept.OUTPUT
     else:
         kept = Kept.SPLIT
+    # An inference call's epilogue applies the hook to the fp32 output in its registers and stores the hooked
+    # output alone; a training call keeps the fp32 output its backward reads, the hook in XLA past it.
+    @functools.cache
+    def fused() -> bool:
+        return (output.fn is not None and kept is Kept.NONE and not config.accurate
+                and _epilogue_takes(output, query.shape[:3], value.shape[3]))
+
+    def taken() -> Hooks:
+        return dataclasses.replace(hooks, output=output) if fused() else hooks
+
+    def finished(launch, hooked: bool = False):
+        if residuals or output.fn is None or hooked:
+            return launch
+        return lambda: output_hooked_rows(launch(), output.fn, output.sides).astype(query.dtype)
 
     @functools.cache
-    def binding():
+    def binding(fuse: bool):
         from dew.nn.kernels.templates import attention_mosaic
 
-        return attention_mosaic.bind_forward(*call, residuals=kept, in_key=config.in_key,
-                                             out_dtype=config.out_dtype, **form)
+        return attention_mosaic.bind_forward(query, key, value, spans, taken() if fuse else hooks,
+                                             residuals=kept, in_key=config.in_key,
+                                             out_dtype=None if fuse else config.out_dtype, **form)
+
+    @functools.cache
+    def walks_fused() -> bool:
+        # The Mosaic epilogue takes the hook where its walk derives the tiles it derives without it, or tiles
+        # priced no slower: the hook's registers can cost the walk tiles (an sm103 gated d256 forward's two
+        # consumers to one), which the hook's XLA pass it saves need not repay.
+        if not fused():
+            return False
+        target = generation.gpu_target()
+        (op, ba), (plain_op, plain_ba) = binding(fuse=True), binding(fuse=False)
+        walk, plain = op.derived(ba, target), plain_op.derived(plain_ba, target)
+        if walk is None or plain is None or walk == plain:
+            return walk is not None
+        prices = op.price_config(ba, walk, target), plain_op.price_config(plain_ba, plain, target)
+        return prices[0] is not None and prices[1] is not None and prices[0] <= prices[1]
 
     @functools.cache
     def decodes():
         from dew.nn.kernels.templates import attention_decode
 
-        # A decode step's output is its query's dtype.
-        return (kept is Kept.NONE and config.out_dtype is None
-                and attention_decode.serves(query, key, hooks, natural=config.natural,
+        # A decode step's output is its query's dtype, its output hook fused in its merge.
+        return (kept is Kept.NONE and (config.out_dtype is None or fused())
+                and attention_decode.serves(query, key, taken(), natural=config.natural,
                                             target=generation.gpu_target()))
 
     def mosaic():
-        op, ba = binding()
+        op, ba = binding(fuse=walks_fused())
         target = generation.gpu_target()
         return op.declined(ba, target) or (None if decodes() else op.uncertified(ba, target, checked=True))
 
@@ -301,18 +404,18 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         if decodes():
             from dew.nn.kernels.templates import attention_decode
 
-            return kept, False, functools.partial(attention_decode.attend, *call, scale=config.scale,
-                                                  in_key=config.in_key)
-        op, ba = binding()
-        return kept, op.query_mod is not None, functools.partial(op.run_bound, ba)
+            return kept, False, functools.partial(attention_decode.attend, query, key, value, spans, taken(),
+                                                  scale=config.scale, in_key=config.in_key)
+        op, ba = binding(fuse=walks_fused())
+        return kept, op.query_mod is not None, finished(functools.partial(op.run_bound, ba), walks_fused())
     if mainloop == "triton":
-        return kept, False, triton()[1]
+        return kept, False, finished(triton()[1])
 
     def portable():
         module, tiles = _plain()
         return module.xla_mainloop(tiles, *call, residuals=residuals, out_dtype=config.out_dtype, **form)
 
-    return Kept.SPLIT if residuals else Kept.NONE, False, portable
+    return Kept.SPLIT if residuals else Kept.NONE, False, finished(portable)
 
 
 def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
@@ -343,15 +446,29 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 
 
 def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks) -> jax.Array:
-    """Run an anchored quantized forward (`Hooks.rounds`) at unit logit scale."""
-    config = _Config(1.0, *run_forms(), None)
-    return _forward(query, key, value, spans, hooks, config, residuals=True)[0]
+    """Run an anchored quantized forward (`Hooks.rounds`) at unit logit scale, its output hook taking the
+    fp32 output (`_planned`: a launch with residuals stops before the hook)."""
+    output = hooks.output
+    wide = None if output.fn is None else jnp.promote_types(query.dtype, jnp.float32).name
+    out = _forward(query, key, value, spans, hooks, _Config(1.0, *run_forms(), None, out_dtype=wide),
+                   residuals=True)[0]
+    return out if output.fn is None else output_hooked_rows(out, output.fn, output.sides).astype(query.dtype)
 
 
-def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operands: tuple, dout: jax.Array,
-                     live: tuple) -> tuple:
-    """Compute cotangents for the live inputs of `attend`."""
+def _attend_backward(config: _Config, kept: tuple[Residuals | OutputResiduals, jax.Array | None],
+                     operands: tuple, dout: jax.Array, live: tuple) -> tuple:
+    """Compute cotangents for the live inputs of `attend`: an output hook's pulled back at fp32 from the input
+    `_attend_forward` kept for it, then the attention's."""
     query, key, value, spans, hooks = operands
+    saved, before = kept
+    output, hooks = hooks.output, dataclasses.replace(hooks, output=NO_HOOK)
+    pulled_output = zero_from_primal(output)
+    if before is not None:
+        # Pulled back at fp32 whatever dtype the output was kept in, so a cotangent past the call's dtype's
+        # largest reaches the launch lowered into range (`_by_range`), never narrowed to infinity first.
+        _, pull = jax.vjp(lambda out, hook: output_hooked_rows(out, hook.fn, hook.sides).astype(query.dtype),
+                          before.astype(jnp.promote_types(before.dtype, jnp.float32)), output)
+        dout, pulled_output = pull(dout.astype(query.dtype))
     narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
     query_only = live == (0,)
     offset = None
@@ -368,8 +485,8 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
                          rounded=config.operand_dtypes is None, query_only=query_only, interpret=False,
                          offset=offset)
 
-    split = config.out_dtype is not None and not config.stats
-    grads = _by_range(backward, dout, narrow_query.dtype) if split else backward(dout)
+    narrowed = not config.stats and narrow_query.dtype != dout.dtype
+    grads = _by_range(backward, dout, narrow_query.dtype) if narrowed else backward(dout)
     if query_only:
         dq = grads.query if isinstance(grads, Gradients) else grads
         # Only q is live: no parameter gradient (including key prologue or initial state) may depend
@@ -393,21 +510,21 @@ def _attend_backward(config: _Config, saved: Residuals | OutputResiduals, operan
     inputs, hooked = with_gradients_formed(
         (dquery.astype(query.dtype), dkey.astype(key.dtype), grads.value.astype(value.dtype)),
         Hooks(query=q_hook, key=k_hook, score=Hook(hooks.score.fn, sides), initial=grads.initial,
-              output=zero_from_primal(hooks.output), drop=zero_from_primal(hooks.drop), rounds=hooks.rounds))
+              output=pulled_output, drop=zero_from_primal(hooks.drop), rounds=hooks.rounds))
     leaves = jax.tree.leaves((*inputs, zero_from_primal(spans), hooked))
     return tuple(leaves[index] for index in live)
 
 
 def _by_range(backward: Callable, dout: jax.Array, dtype):
-    """Split an fp32 hooked `dout` into up to two power-of-two scaled backward passes so narrow `dtype`
-    launches neither overflow large entries nor flush smaller entries below `dtype`'s smallest normal."""
+    """An fp32 hooked `dout` taken by `dtype` launches with no entry overflowing: lowered by a power of two
+    (`_lift`) where its largest passes `dtype`'s, its gradients raised back. A `dtype` narrower in range than
+    fp32 (fp16's) also flushes entries below its smallest normal, which a second launch takes raised into
+    range; one holding fp32's exponents (bf16) rounds their mantissas alone, as FlashAttention's backward
+    takes an fp32 output hook's cotangent, so it launches once."""
     from dew.nn.kernels.templates.attention_algebra import once
 
     lift = jnp.maximum(_lift(dout, dtype), 0)
     scaled = shifted(dout, -lift)
-    held = jnp.abs(scaled) >= jnp.finfo(dtype).smallest_normal
-    first = backward(jnp.where(held, scaled, 0))
-    active = jnp.any(~held & (dout != 0))
 
     def merge(main, tail=None, *, power=lift):
         if not jnp.issubdtype(main.dtype, jnp.floating):
@@ -417,6 +534,14 @@ def _by_range(backward: Callable, dout: jax.Array, dtype):
         if tail is not None:
             raised = raised + shifted(tail.astype(wide), power)
         return raised.astype(main.dtype)
+
+    narrow, wide = jnp.finfo(dtype), jnp.finfo(dout.dtype)
+    if narrow.maxexp >= wide.maxexp and narrow.minexp <= wide.minexp:
+        # Keep the launch's own buffers where nothing is lowered (`once`: no copy on the common side).
+        return once(lift != 0, lambda tree: jax.tree.map(merge, tree), backward(scaled))
+    held = jnp.abs(scaled) >= narrow.smallest_normal
+    first = backward(jnp.where(held, scaled, 0))
+    active = jnp.any(~held & (dout != 0))
 
     def rest(carried):
         flushed = jnp.where(held, 0, dout)
@@ -457,7 +582,8 @@ def _route(config: _Config) -> Callable:
             out, saved = _attend_forward(config, query, key, value, spans, hooks)
         if not config.stats:
             return out, saved
-        peak, total = (saved.peak, saved.total) if isinstance(saved, OutputResiduals) else saved[:2]
+        kept = saved[0]
+        peak, total = (kept.peak, kept.total) if isinstance(kept, OutputResiduals) else kept[:2]
         return (out, jax.lax.stop_gradient(peak), total), saved
 
     def primal(query, key, value, spans, hooks):
@@ -483,8 +609,9 @@ def _route(config: _Config) -> Callable:
             widened_hooks = dataclasses.replace(hooks, score=dataclasses.replace(hooks.score, sides=widened))
             rounded_to = None if config.operand_dtypes is None else config.operand_dtypes[1]
             if not config.stats:
+                # An output hook takes the fp32 output and its result rounds to the query's dtype.
                 return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to,
-                                 out_dtype=config.out_dtype)
+                                 out_dtype=None if hooks.output.fn is not None else config.out_dtype)
             out, peak, total = reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to,
                                          out_dtype=config.out_dtype, residuals=True)
             # The denominator's derivative at its maximum held: `exp(s - peak)` a key's.

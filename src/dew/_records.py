@@ -34,6 +34,14 @@ if TYPE_CHECKING:
 type JSON = None | bool | int | float | str | list['JSON'] | dict[str, 'JSON']
 
 
+@typing.runtime_checkable
+class RecordedSetting(typing.Protocol):
+    """A setting that states itself as a record holds it (`dew.objectives.passes.PassWeights`, in its
+    objective's training record)."""
+
+    def setting_record(self) -> JSON: ...
+
+
 @contextlib.contextmanager
 def scoped[Value](variable: contextvars.ContextVar[Value], value: Value) -> Iterator[None]:
     """Within the block, `variable` holds `value`; past it, whatever it held before, however the block

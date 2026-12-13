@@ -32,11 +32,7 @@ MAX_SPLITS = 32
 
 
 def step_keys(dtype, width: int) -> int:
-    """Keys per loop step: `algebra.CHUNK` for compensated fp32, else `KEY_STEP_BYTES` floored at `BLOCK`."""
-    from .templates import attention_algebra as algebra
-
-    if algebra.compensates(dtype):
-        return algebra.CHUNK
+    """Keys per loop step: `KEY_STEP_BYTES` floored at `BLOCK`."""
     return max(BLOCK, KEY_STEP_BYTES // (width * jnp.dtype(dtype).itemsize))
 
 

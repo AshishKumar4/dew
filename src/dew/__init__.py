@@ -20,9 +20,7 @@ kinds at XLA's defaults, which omit loops. Capturing a loop with a conditional
 ragged all-to-all can deadlock multiple GPUs. An explicit
 `--xla_gpu_enable_command_buffer=+WHILE` runs a while loop's trips as a CUDA
 graph's, with no host read of its predicate between them. If you set any of them
-yourself in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
-round to the nearest float asks it in its own program
-(`dew.nn.division.divided_exactly`), the one program compiled so.
+yourself in XLA_FLAGS, your value is kept.
 
 `import dew` also has XLA's GPU client run each call from a thread of its own
 (`PJRT_GPU_ENABLE_ASYNC_DISPATCH=1`, `dew._devices.dispatch_asynchronously`), so

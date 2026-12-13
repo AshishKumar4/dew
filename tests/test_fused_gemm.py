@@ -39,7 +39,8 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
 @pytest.mark.check1_shards(seeds=32, per_task=8)
 def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     """`fused_gemm.product`: the token-order producer runs in XLA, so its derivative sums each token's
-    routes first (rows 5391, 12306). Its 32 seeds, `seeds_for`'s count, are declared and drawn in
+    routes first (rows 5391, 12306); its epilogue takes a route weight laid `[rows, 1]`, a mixture's combine
+    weights, its dimension of one broadcast. Its 32 seeds, `seeds_for`'s count, are declared and drawn in
     map tasks of 8: sized at each run they ran past the group target (row 12633)."""
     # 512 routed rows: the bias's gradient, a sum over them of bf16 cotangents, rounds in fp32 on most draws,
     # so its error from float64 resolves (at 64 rows it was exact on most, its ratio inconclusive).
@@ -60,6 +61,7 @@ def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
                 jnp.asarray(r.normal(size=(groups, depth, width)) / 8, jnp.bfloat16),
                 jnp.asarray(r.normal(size=(width,)) / 8, jnp.float32),
                 jnp.asarray(r.normal(size=(rows, width)) / 8, jnp.bfloat16),
+                jnp.asarray(r.uniform(size=(rows, 1)), jnp.float32),
                 jnp.asarray(r.normal(size=(rows, width)) / 8, jnp.bfloat16))
 
     def normed(x, scale, *, wide_dtype=jnp.float32):
@@ -68,31 +70,34 @@ def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
         out_d = x.dtype if wide_dtype == jnp.float32 else wide_dtype
         return (w * inv * scale.astype(wide_dtype)).astype(out_d)
 
-    def region(x, scale, weight, bias, residual):
+    def region(x, scale, weight, bias, residual, routed):
         y = fused_gemm.product(normed(x, scale), weight, sizes, out_dtype=jnp.float32,
                                gather=gather, scatter=scatter, interpret_on_cpu=True)
-        return (y + bias + residual.astype(jnp.float32)).astype(jnp.bfloat16)
+        return ((y + bias + residual.astype(jnp.float32)) * routed).astype(jnp.bfloat16)
 
-    def ref_fwd(x, scale, weight, bias, residual, *, dtype=jnp.float32):
+    def ref_fwd(x, scale, weight, bias, residual, routed, *, dtype=jnp.float32):
         out_d = jnp.bfloat16 if dtype == jnp.float32 else dtype
         y = jax.lax.ragged_dot(normed(x, scale, wide_dtype=dtype)[gather], weight, sizes,
                                preferred_element_type=dtype)
         y = jnp.empty_like(y).at[scatter].set(y)
-        return (y + bias.astype(dtype) + residual.astype(dtype)).astype(out_d)
+        return ((y + bias.astype(dtype) + residual.astype(dtype)) * routed.astype(dtype)).astype(out_d)
 
-    def truth(x, scale, weight, bias, residual, dy):
-        out, pull = jax.vjp(lambda *a: ref_fwd(*a, dtype=jnp.float64),
-                            *(a.astype(jnp.float64) for a in (x, scale, weight, bias, residual)))
+    def truth(*operands):
+        *given, dy = operands
+        wide = (a.astype(jnp.float64) for a in given)
+        out, pull = jax.vjp(lambda *a: ref_fwd(*a, dtype=jnp.float64), *wide)
         return out, pull(dy.astype(jnp.float64))
 
-    def plain_vjp(x, scale, weight, bias, residual, dy):
-        out, pull = jax.vjp(ref_fwd, x, scale, weight, bias, residual)
+    def plain_vjp(*operands):
+        *given, dy = operands
+        out, pull = jax.vjp(ref_fwd, *given)
         return out, pull(dy)
 
-    def dew_vjp(x, scale, weight, bias, residual, dy):
+    def dew_vjp(*operands):
+        *given, dy = operands
         with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="xla",
                                                            gemm_epilogue="fused"):
-            out, pull = jax.vjp(lambda *a: fused_gemm.fused(region, *a), x, scale, weight, bias, residual)
+            out, pull = jax.vjp(lambda *a: fused_gemm.fused(region, *a), *given)
             return out, pull(dy)
 
     dew_fn, ref_fn = jax.jit(dew_vjp), jax.jit(plain_vjp)

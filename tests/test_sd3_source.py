@@ -20,8 +20,6 @@ from interop_support import extract_fixture
 from model_support import attending
 from reference_error import as_given, assert_as_exact
 
-from dew.interop.diffusion import component_tensors, sd3_fields, translate_sd3_weights
-from dew.nn.backbones.sd3 import SD3Transformer
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.kernels import generation
 
@@ -31,24 +29,6 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(scope="module")
 def source(tmp_path_factory):
     return extract_fixture(ROOT / "tests/fixtures/sd3_source.tar.xz", tmp_path_factory.mktemp("sd3-source"))
-
-
-def transformer_case(directory: Path, arrays, name: str):
-    """The native model, its loaded variables and the case's inputs."""
-    config = json.loads(str(arrays[f"{name}.config"]))
-    model = SD3Transformer(**sd3_fields(config))
-    params, buffers, layouts = translate_sd3_weights(
-        component_tensors(directory / name, "transformer"))
-    latent = jnp.asarray(arrays[f"{name}.latent"]).transpose(0, 2, 3, 1)
-    condition = DenoisingCondition(jnp.asarray(arrays[f"{name}.context"]),
-                                   jnp.asarray(arrays[f"{name}.pooled"]))
-    times = jnp.asarray(arrays[f"{name}.times"])
-
-    def forward(params, latent, context, pooled):
-        return model.apply({"params": params, "buffers": buffers}, latent, times,
-                           DenoisingCondition(context, pooled))
-
-    return forward, params, buffers, layouts, latent, condition
 
 
 CASES = ("plain", "qknorm", "dual", "rect_cropped", "deep")

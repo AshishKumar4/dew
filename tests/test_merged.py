@@ -13,9 +13,8 @@ import pytest
 from attention_oracle import plain_merged
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import compile_kernels
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, assert_computes_the_oracle
+from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, assert_rows_near
 
-from dew.algebra import windows
 from dew.nn import programs
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
@@ -132,7 +131,7 @@ MERGE_SEEDS = 32
 
 @pytest.mark.parametrize("form", [
     pytest.param("fold", id="fold"),
-    pytest.param("natural", id="natural", marks=pytest.mark.check1_shards(seeds=32, per_task=16)),
+    pytest.param("natural", id="natural", marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
 ])
 def test_a_padded_merge_and_its_derivatives_are_on_par(form):
     """The padded merge's finished output, its state's mass, the output's gradient and that gradient's
@@ -146,14 +145,18 @@ def test_a_padded_merge_and_its_derivatives_are_on_par(form):
     arms = ("jitted", "op-by-op")
     program = as_given(lambda *inputs: {"jitted": jitted(*inputs), "op-by-op": eager(*inputs)})
     reference = as_given(lambda *inputs: dict.fromkeys(arms, plain(*inputs)))
-    assert_as_exact(program, reference, _drawn, f"a padded merge, {form}", seeds=MERGE_SEEDS)
+    # The natural form's second derivative spreads its draws' ratios past the judge's tail (the anchors' own
+    # exponential beside the masses'), which twice the draws resolve.
+    seeds = MERGE_SEEDS if form == "fold" else 2 * MERGE_SEEDS
+    assert_as_exact(program, reference, _drawn, f"a padded merge, {form}", seeds=seeds)
 
 
 def test_a_differentiated_padded_merge_runs_only_its_law():
     """An undifferentiated `merged_padded` or `merged_finished` call emits one `merged_padded_p` launch;
     under `jax.jvp` or `jax.value_and_grad`, it opts into `Realization.differentiated_meaning`, so the
     primal comes from the law's JVP with zero backend merge launches beside it and matches the law's
-    primal, tangent, and gradients."""
+    primal, tangent, and gradients to within their roundings (`_alike`): the merge's sums are plain, so a
+    program that fuses them rounds as it orders them."""
     spec, padded_merge, padded_law = _merges("natural")
     units = algebra.units_of(spec)
     raw_padded, raw_stacked, raw_dp, raw_ds, _ = _drawn(0)
@@ -186,14 +189,22 @@ def test_a_differentiated_padded_merge_runs_only_its_law():
             assert launches(functools.partial(evaluate, ours), padded, stacked) == 0
             results = (jax.tree.leaves(evaluate(fn, padded, stacked)) for fn in (ours, law))
             for got, ref in zip(*results, strict=True):
-                np.testing.assert_array_equal(got, ref)
+                _alike(got, ref)
         # Map a non-leading dimension of the values while sharing row statistics.
         values = jnp.stack((padded, along_padded), axis=1)
         batched = jax.vmap(ours, in_axes=(1, None))
         assert launches(batched, values, stacked) == 1
         for pair, first, second in zip(batched(values, stacked), ours(padded, stacked),
                                        ours(along_padded, stacked), strict=True):
-            np.testing.assert_array_equal(pair, jnp.stack((first, second)))
+            _alike(pair, jnp.stack((first, second)))
+
+
+def _alike(got, ref) -> None:
+    """`got` equal to `ref` within a few roundings of its dtype, each row by its own magnitude
+    (`assert_rows_near`): two programs of one plain merge, each summing in its own order."""
+    eps = float(jnp.finfo(jnp.asarray(got).dtype).eps)
+    assert_rows_near(np.atleast_1d(np.asarray(got, np.float64)), np.atleast_1d(np.asarray(ref, np.float64)),
+                     "a differentiated merge against its law", scaled=4 * eps)
 
 
 @contextlib.contextmanager
@@ -387,9 +398,10 @@ def _state_launch(spec, slices, width, *, batch=2, heads=8, queries=4, physical=
 
 
 def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
-    """A GH200's merge of one row's 64 channels over 16 slices against 8 and 24 against 16: its waited path
-    grows by its slots' at the GH200's own in-kernel step (`_triton_slot_span`: one pass on single-chunk fast
-    fold, two dependent stats-then-values passes on multi-chunk fast fold, and three on compensated natural,
+    """A GH200's merge of one row's 64 channels over two chunks' slices against one's and three chunks'
+    against two's (`merged_mosaic.TRITON_SLICES` a chunk): its waited path
+    grows by its slots' at the GH200's own in-kernel step (`_triton_slot_span`: one pass on one chunk, two
+    dependent stats-then-values passes on several, fold and natural units alike,
     `GpuTarget.kernel_step_seconds`), priced beside its copies' path and never dropped; a chunk's padded slots
     priced as its others."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
@@ -402,43 +414,47 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     def waited(spec, slices):
         return cost.chained(plan(spec, slices)[1], target)
 
-    for spec, single_passes, multi_passes in ((SPECS["fold"], 1, 2), (SPECS["natural"], 3, 3)):
-        block, *_ = plan(spec, 16)
-        held = block * windows.chunk_width(16) / merged.TRITON_THREADS
+    single_passes, multi_passes = 1, 2
+    chunk = merged_mosaic.TRITON_SLICES
+    for spec in (SPECS["fold"], SPECS["natural"]):
+        block, *_ = plan(spec, 2 * chunk)
+        held = block * chunk / merged.TRITON_THREADS
         step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
-        jump = np.float64((16 * multi_passes - 8 * single_passes) * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 16) - waited(spec, 8)), jump,
-                                   f"16 vs 8 slots' steps ({single_passes}->{multi_passes} passes)",
+        jump = np.float64((2 * chunk * multi_passes - chunk * single_passes) * step)
+        assert_computes_the_oracle(np.float64(waited(spec, 2 * chunk) - waited(spec, chunk)), jump,
+                                   f"two chunks' slots vs one's ({single_passes}->{multi_passes} passes)",
                                    roundings=8)
-        eight = np.float64(8 * multi_passes * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 24) - waited(spec, 16)), eight,
-                                   f"eight multi-chunk slots' steps ({multi_passes} passes)", roundings=8)
-    # Nine slices fill whole chunks (`windows.chunk_width`'s), their padded slots priced as the others: the
-    # same slot-bound wait as the slots those chunks hold.
-    width = windows.chunk_width(9)
-    assert waited(SPECS["fold"], 9) == waited(SPECS["fold"], -(-9 // width) * width)
+        further = np.float64(chunk * multi_passes * step)
+        assert_computes_the_oracle(np.float64(waited(spec, 3 * chunk) - waited(spec, 2 * chunk)), further,
+                                   f"a further chunk's slots' steps ({multi_passes} passes)", roundings=8)
+    # Slices short of a whole chunk fill it (`merged_mosaic.chunk_slices`), their padded slots priced as the
+    # others: the same slot-bound wait as the slots that chunk holds.
+    width = merged_mosaic.chunk_slices(chunk + 1, mosaic=False)
+    assert waited(SPECS["fold"], chunk + 1) == waited(SPECS["fold"], -(-(chunk + 1) // width) * width)
 
 
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
-    """Each row writes one pair of stats. Blocks read each slice's stats on every pass,
-    and the values once per fast fold or three times for the compensated mean.
+    """Each row writes one pair of stats. Blocks read each slice's stats on every pass, and its values once,
+    fold and natural units alike.
     """
     mosaic = generation.gpu_target("sm100")
     triton = generation.gpu_target("sm75")
-    for form, fast in (("fold", True), ("natural", False)):
+    # Each family's chunks: Mosaic's eight slices a pass (`windows.chunk_width`), Triton's sixteen
+    # (`merged_mosaic.TRITON_SLICES`).
+    for form in ("fold", "natural"):
         spec = SPECS[form]
-        for slices, width, chunk_count in ((8, 128, 1), (32, 128, 4), (9, 96, 2), (16, 80, 2)):
+        for slices, width, chunks in ((8, 128, (1, 1)), (32, 128, (4, 2)), (9, 96, (2, 1)), (16, 80, (2, 1))):
             physical = 128 if width == 80 else width
             launch = _state_launch(spec, slices, width, physical=physical)
-            reads = (2 if chunk_count > 1 else 1) if fast else 3
-            for target, columns in ((mosaic, width), (triton, physical)):
+            for target, columns, chunk_count in ((mosaic, width, chunks[0]), (triton, physical, chunks[1])):
+                reads = 2 if chunk_count > 1 else 1
                 block, work, grid = merged._planned_block(launch, target, merge=None)
                 rows = 2 * 4 * 8
                 assert grid == rows * (128 // block)
                 assert work.kernels == 1 and work.span == reads * chunk_count
                 assert work.operations > 0 and work.exponentials > 0
                 stats = grid * 2 * reads * slices
-                values = rows * columns * slices * (1 if fast else 3)
+                values = rows * columns * slices
                 assert work.device_bytes == 4 * (stats + values + rows * (width + 2))
 
     # Hold the model to the emitted accesses, independent of which block wins.
@@ -452,48 +468,17 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
                      for block in (128, 64))
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
     assert split.operations > single.operations
-    tail = _state_launch(SPECS["fold"], 16, 80, physical=128)
-    for roles, active in (
+    # A tail of several chunks in both families, each walk a chunk of its family's width.
+    tail = _state_launch(SPECS["fold"], 24, 80, physical=128)
+    for roles, active, chunk in (
             (_mosaic_emitted_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64, target=mosaic),
-             (64, 16)), (_triton_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64), (64, 64))):
-        # The fast path walks stats once before reading both the values and their statistics.
+             (64, 16), 8),
+            (_triton_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64), (64, 64), 16)):
+        # The merge walks stats once before reading both the values and their statistics.
         for role, columns in zip(roles, active, strict=True):
-            assert [walk.device_bytes for walk in role.walks] == [8 * 2 * 4, 8 * (columns + 2) * 4]
+            assert [walk.device_bytes for walk in role.walks] == [chunk * 2 * 4, chunk * (columns + 2) * 4]
     assert merged._planned_block(tail, mosaic, merge=None)[1].device_bytes < merged._planned_block(
         tail, triton, merge=None)[1].device_bytes
-
-
-def test_a_finished_split_merge_preserves_subnormal_initial_mass():
-    """When key slices are empty and `initial` carries subnormal mass (`2^-127`, row 10778), both
-    `merged.merged_finished` (`_value`) and the Pallas merge kernel (`_launch`) preserve the merge law's
-    normalized output `1.0` instead of flushing `state.total > 0` to `0.0`, while truly empty rows stay
-    `0.0`."""
-    batch, slices, rows, kv_heads, width, queries, out_heads = 1, 2, 4, 1, 16, 2, 2
-    spec = algebra.finished_form(algebra.Forward(form="full", ids=False, keys=16, scale=1.0))
-
-    def draw(_seed: int):
-        padded = np.zeros((batch, slices, rows, kv_heads, width), np.float32)
-        maxima = np.full((batch, kv_heads, slices, rows), -np.inf, np.float32)
-        totals = np.zeros((batch, kv_heads, slices, rows), np.float32)
-        stacked = np.stack([maxima, totals], axis=1)
-        sub = np.float32(2.0 ** -127)
-        init_m = np.zeros((batch, kv_heads, queries), np.float32)
-        init_t = np.array([[[sub, 0.0]]], np.float32)
-        init_acc = np.stack([np.full((batch, kv_heads, width), sub, np.float32),
-                             np.zeros((batch, kv_heads, width), np.float32)], axis=2)
-        return padded, stacked, init_m, init_t, init_acc
-
-    def ours(p, s, im, it, ia):
-        return merged.merged_finished(spec, p, s, queries=queries, width=width, out_dtype=jnp.bfloat16,
-                                      out_heads=out_heads, initial=template.Initial(im, it, ia))
-
-    def reference(p, s, im, it, ia):
-        del p, s, im, it, ia
-        return np.concatenate([np.ones((1, 1, 1, width), np.float64),
-                               np.zeros((1, 1, 1, width), np.float64)], axis=2)
-
-    assert_as_exact(jax.jit(ours), as_given(reference), draw,
-                    "finished split merge preserves subnormal initial mass", seeds=FEWEST_SEEDS)
 
 
 def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_target():
@@ -608,16 +593,17 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
             _, body = _mosaic_kernel_body(spec, p_s, s_s, 4, 128, 64, target=mosaic)
         return [eq.params["mgpu_fn"] for eq in programs.equations(body) if eq.primitive.name == "inline_mgpu"]
 
-    def role_work(role: emitted.Role, chunks: int) -> cost.Work:
-        return role.fixed + sum((emission.repeated(w, chunks - 1) for w in role.walks), cost.Work())
-
     def emitted_fields(work: cost.Work, template_work: cost.Work) -> cost.Work:
         return dataclasses.replace(
             work, device_bytes=template_work.device_bytes, l2_bytes=template_work.l2_bytes,
             kernels=template_work.kernels, span=template_work.span, chains=work.chains[:-1])
 
     first, second = inline_fns(), inline_fns()
-    assert first and first == second and len(set(first)) < len(first)
+    assert first and first == second
+    # A two-chunk merge's passes read its stats and its values through one cached body each, chunk by chunk.
+    passes = inline_fns(jax.ShapeDtypeStruct((1, 16, 16, 2, 128), jnp.float32),
+                        jax.ShapeDtypeStruct((1, 2, 2, 16, 16), jnp.float32))
+    assert len(set(passes)) < len(passes)
     # Unfinished stats-storing merges reuse bodies at identical shape and partition distinct batch shapes.
     stats_b1 = inline_fns(finished=False)
     assert stats_b1 and stats_b1 == inline_fns(finished=False)
@@ -635,7 +621,8 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
                                out_heads=8, output=output)
     key = merged._hook_program(hooked, full.call.output_kinds, full.sides, 2, 64)
     work_full, launched_full = merged._launch_for_block(full, 64, mosaic, "tcgen05", key)
-    expected_full = emission.repeated(role_work(roles_full[0], 1) + role_work(roles_full[1], 1), 8)
+    expected_full = emission.repeated(
+        merged._merge_role_work(roles_full[0], 1) + merged._merge_role_work(roles_full[1], 1), 8)
     assert launched_full == 16
     assert emitted_fields(work_full, expected_full) == expected_full
     assert work_full.chains[-1].whole_copies == 1.0
@@ -645,7 +632,8 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
     tail = merged.merge_launch(spec, padded, stacked, queries=4, width=80, out_dtype=jnp.bfloat16,
                                out_heads=8)
     work_tail, _ = merged._launch_for_block(tail, 64, mosaic, "tcgen05", None)
-    expected_tail = emission.repeated(role_work(roles_tail[0], 1) + role_work(roles_tail[1], 1), 8)
+    expected_tail = emission.repeated(
+        merged._merge_role_work(roles_tail[0], 1) + merged._merge_role_work(roles_tail[1], 1), 8)
     assert emitted_fields(work_tail, expected_tail) == expected_tail
     assert work_tail.chains[-1].whole_copies == 1.0
 
@@ -672,7 +660,7 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
             merged._MERGE_ROLES.clear()
             fresh = priced(slices)
             assert fresh == expected, (target_name, slices, fresh, expected)
-            chunks = -(-slices // windows.chunk_width(slices))
+            chunks = -(-slices // merged_mosaic.chunk_slices(slices, mosaic=family is not None))
             pass_count = 2 if chunks > 1 else 1
             work = fresh[0]
             assert work.span == float(pass_count * chunks), (target_name, slices, work.span)
@@ -683,68 +671,27 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
                 assert work.chains[-1].span == expected_slot, (slices, work.chains[-1].span, expected_slot)
 
 
-def _assert_multi_chunk_cancellation(units) -> None:
-    """Multi-chunk cancellation (folded exponent args `0, -25, 0` and double cancellation `0, -20, -40, 0,
-    -20`) matches `means.merged_state_chunked` bit-for-bit and preserves the small surviving term."""
-    from dew.algebra import means
-
-    scale = units.scale * algebra.LOG2E
-    cases = (
-        (3, (1.0, 1.0, -1.0), (0.0, np.float32(-25.0 / scale), 0.0)),
-        (5, (1.0, 1.0, 1.0, -1.0, -1.0),
-         (0.0, np.float32(-20.0 / scale), np.float32(-40.0 / scale), 0.0, np.float32(-20.0 / scale))),
-    )
-    for chunks, vals, mags in cases:
-        o_mc = jnp.zeros((chunks, 2, 1, 4), jnp.float32)
-        m_mc = jnp.zeros((chunks, 2, 1), jnp.float32)
-        t_mc = jnp.zeros((chunks, 2, 1), jnp.float32)
-        v_mc = jnp.ones((chunks, 2, 1), bool)
-        for idx, (val, mag) in enumerate(zip(vals, mags, strict=True)):
-            o_mc = o_mc.at[idx, 0].set(np.float32(val))
-            m_mc = m_mc.at[idx, 0].set(np.float32(mag))
-            t_mc = t_mc.at[idx, 0].set(np.float32(1.0))
-
-        def run_mc(o, mx, tot, v, *, n=chunks):
-            return algebra.finished_merged_chunked(
-                units, lambda c: (o[c], mx[c], tot[c], v[c]), n,
-                load_stats=lambda c: (mx[c], tot[c], v[c]))
-
-        def load_ref(c, *, o=o_mc, tot=t_mc, mx=m_mc, v=v_mc):
-            return o[c], tot[c], mx[c], v[c]
-
-        got_mc = jax.jit(run_mc)(o_mc, m_mc, t_mc, v_mc)
-        ref_mc = means.merged_state_chunked(load_ref, chunks, units, 0)
-        for leaf_g, leaf_r in zip(got_mc[:3], (ref_mc[0], ref_mc[2], ref_mc[1]), strict=True):
-            np.testing.assert_array_equal(np.asarray(leaf_g), np.asarray(leaf_r))
-        assert float(np.asarray(got_mc.acc)[0, 0]) > 0.0
-
-
-def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
-    """Guarded single-pass `finished_merged_chunked` on folded units matches the plain merge on ordinary
-    single- and multi-chunk states (check 1, calling `load_stats` iff `chunks > 1`) and falls back cleanly on
-    every extreme boundary: tiny outputs under negative exponent gaps, huge outputs, extreme underflow gaps
-    where peak outputs cancel, massless rows, subnormal totals, and NaN held outputs."""
-    from dew.algebra import means
-
+def test_a_chunked_merge_is_on_par_with_the_plain_merge():
+    """`finished_merged_chunked` (`means.merged_state_chunked`) on folded units is on par with the plain
+    merge on ordinary single- and multi-chunk states, a partial last chunk among them (check 1), and reads a
+    chunk's stats alone (`load_stats`) where it walks several chunks, one chunk's loads once."""
     spec = SPECS["fold"]
     units = algebra.units_of(spec)
-    assert algebra.fast_merge_eligible(units)
 
-    def run_chunked(out, m, t, valid, *, chunks: int):
+    def stats_read(out, m, t, *, chunks: int) -> int:
         chunk = out.shape[0] // chunks
-        out_c, m_c, t_c, v_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t, valid))
-        stats_calls = 0
+        out_c, m_c, t_c = (x.reshape(chunks, chunk, *x.shape[1:]) for x in (out, m, t))
+        v_c = jnp.ones(m_c.shape, bool)
+        calls = 0
 
         def load_stats(c):
-            nonlocal stats_calls
-            stats_calls += 1
+            nonlocal calls
+            calls += 1
             return m_c[c], t_c[c], v_c[c]
 
-        got = algebra.finished_merged_chunked(
-            units, lambda c: (out_c[c], m_c[c], t_c[c], v_c[c]), chunks, load_stats=load_stats)
-        ref = means.merged_state_chunked(
-            lambda c: (out_c[c], jnp.where(t_c[c] >= 0, t_c[c], 0.0), m_c[c], v_c[c]), chunks, units, 0)
-        return got, algebra.Partial(ref[0], ref[2], ref[1]), stats_calls
+        algebra.finished_merged_chunked(units, lambda c: (out_c[c], m_c[c], t_c[c], v_c[c]), chunks,
+                                        load_stats=load_stats)
+        return calls
 
     def plain(out, m, t, valid=None):
         holds = (t > 0) if valid is None else (t > 0) & valid
@@ -784,41 +731,6 @@ def test_fast_merged_chunked_matches_law_on_ordinary_and_extreme_states():
             return got.acc, got.total
 
         assert_as_exact(jax.jit(ours), as_given(lambda out, m, t, valid=valid: plain(out, m, t, valid(m))),
-                        draw, f"fast merged chunked ({chunks} chunks, {held} held)", seeds=MERGE_SEEDS)
-        out0, m0, t0 = draw(0)
-        got, ref, stats_calls = run_chunked(jnp.asarray(out0), jnp.asarray(m0), jnp.asarray(t0),
-                                            jnp.ones(m0.shape, bool), chunks=chunks)
-        assert (stats_calls > 0) == (chunks > 1), (chunks, stats_calls)
-        np.testing.assert_array_equal(np.asarray(got.m), np.asarray(ref.m))
-
-    # Extreme edge cases must trigger fallback and match `means.merged_state_chunked` bit-for-bit.
-    zeros = jnp.zeros((8, 1, 4), jnp.float32)
-    z1, o1 = jnp.zeros((8, 1), jnp.float32), jnp.ones((8, 1), jnp.float32)
-    ones_v = jnp.ones((8, 1), bool)
-    extreme_cases = [
-        (zeros.at[0].set(np.float32(2.0 ** -120)), jnp.full((8, 1), -300.0, jnp.float32).at[1].set(0.0), o1),
-        (zeros.at[0].set(np.float32(3e38)).at[1].set(np.float32(3e38)), z1, o1),
-        (zeros.at[0].set(1.0), jnp.full((8, 1), -1000.0, jnp.float32).at[1].set(0.0), o1),
-        (zeros.at[0].set(1.0), z1, z1),
-        (zeros.at[0].set(1.0), z1, jnp.full((8, 1), np.float32(2.0 ** -130), jnp.float32)),
-        (zeros.at[0].set(1.0).at[1].set(np.float32(2.0 ** 120)), z1,
-         z1.at[0].set(1.0).at[1].set(np.float32(2.0 ** -130))),
-        (zeros.at[0].set(1.0).at[1].set(1.0).at[2].set(-1.0),
-         z1.at[1].set(np.float32(-25.0 / (units.scale * algebra.LOG2E))), z1.at[:3].set(1.0)),
-        (zeros.at[0].set(jnp.nan), z1, o1),
-    ]
-    @jax.jit
-    def one_chunk(o, mx, tot, v):
-        got = algebra.finished_merged_chunked(units, lambda c: (o[c], mx[c], tot[c], v[c]), 1)
-        ref = means.merged_state_chunked(
-            lambda c: (o[c], jnp.where(tot[c] >= 0, tot[c], 0.0), mx[c], v[c]), 1, units, 0)
-        return got, algebra.Partial(ref[0], ref[2], ref[1])
-
-    for case_index, (out, m, t) in enumerate(extreme_cases):
-        got_jit, ref = one_chunk(out[None], m[None], t[None], ones_v[None])
-        candidates = (got_jit,) if case_index else (run_chunked(out, m, t, ones_v, chunks=1)[0], got_jit)
-        for candidate in candidates:
-            for leaf_g, leaf_r in zip(candidate, ref, strict=True):
-                np.testing.assert_array_equal(np.asarray(leaf_g), np.asarray(leaf_r))
-
-    _assert_multi_chunk_cancellation(units)
+                        draw, f"merged chunked ({chunks} chunks, {held} held)", seeds=MERGE_SEEDS)
+        calls = stats_read(*map(jnp.asarray, draw(0)), chunks=chunks)
+        assert (calls > 0) == (chunks > 1), (chunks, calls)

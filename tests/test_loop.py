@@ -452,13 +452,6 @@ def test_an_implicit_loop_with_a_theta_per_pass_reads_each_pass_its_own(steps):
     _matches_theta(looped, f"a θ per pass at {steps}", PER_PASS_SEEDS, 0x7E7D, reads)
 
 
-EXIT_SEEDS = {"whole stack": 128}
-"""Each exit site's seeds, but a site that `check1_shards` shards, whose mark states them (`marked_seeds`)."""
-"""Check 1's declared seeds for the exit objective against its formula, sized by `seeds_for` on armada, its
-formula compiled alike and as written: the saturated gate's as-written check resolves Gated DeltaNet's
-decay parameters (A_log, dt_bias) at 32 rows only over 512 seeds, at 4 or 16 rows not within them."""
-
-
 def _unrolled_passes(module, ids):
     """`module`'s logits and exit-gate logits at each pass of its loop, unrolled here from the stack's own
     spans: the block run `steps` times on its own output, the coda run on each pass's output, then the
@@ -552,15 +545,14 @@ def test_a_theta_start_its_storage_cannot_hold_is_refused_and_a_narrow_stream_re
 
 @attending("reference")
 @pytest.mark.parametrize("name, layers, loop, z_loss, shift, spread, rows", [
-    pytest.param("whole stack", (0, 4), {}, 0.0, 0.0, 4.0, 4, id="whole stack"),
-    # Each block-before-a-coda case's 256 seeds (131 to 161 s whole in each of nine trains' CI, row 10754)
-    # drawn as map tasks of 128 (`check1_shards`); the z-loss's the block before its coda's every term.
-    pytest.param("a block before a coda with a z-loss", (1, 3), {}, 1e-2, 0.0, 4.0, 4, id="z-loss",
+    # Each case's 256 seeds (131 to 161 s whole a case in each of nine trains' CI, row 10754) drawn as map
+    # tasks of 128 (`check1_shards`): the z-loss's every term over the whole stack, and a block before a
+    # coda exiting at a threshold with its last pass alone trained.
+    pytest.param("whole stack with a z-loss", (0, 4), {}, 1e-2, 0.0, 4.0, 4, id="whole-stack-z-loss",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
-    pytest.param("a block before a coda exiting at a threshold", (1, 3), {"exit_threshold": 0.5}, 0.0, 0.0,
-                 4.0, 4, id="threshold", marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
-    pytest.param("the last pass trained", (1, 3), {"backprop_steps": 1}, 0.0, 0.0, 4.0, 4,
-                 id="the-last-trained", marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
+    pytest.param("a block before a coda exiting at a threshold, its last pass trained", (1, 3),
+                 {"exit_threshold": 0.5, "backprop_steps": 1}, 0.0, 0.0, 4.0, 4, id="threshold-last-trained",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
     # Its 512 seeds at 32 rows (184 s whole on armada) drawn as map tasks of 64 (`check1_shards`).
     pytest.param("a saturated gate", (1, 3), {}, 0.0, 30.0, 0.5, 32, id="saturated",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=64))])
@@ -611,7 +603,7 @@ def test_the_exit_objective_is_the_expected_cross_entropy_less_its_entropy(name,
         return lambda variables, ids: jax.value_and_grad(lambda v: loss(v, ids))(variables)
 
     assert_as_exact(jax.jit(ours), jax.jit(formula(looped)), draw, f"the exit objective over {name}",
-                    seeds=EXIT_SEEDS[name] if name in EXIT_SEEDS else marked_seeds(request),
+                    seeds=marked_seeds(request),
                     truth_fn=jax.jit(formula(looped.clone(dtype=jnp.float64))))
 
 
@@ -755,6 +747,59 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
 
 
+@pytest.mark.parametrize("train", [False, True], ids=["unrolled", "scanned"])
+def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
+    """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
+    each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
+    loop's, bitwise, one exit state sown where that sows two, and fewer products by the skipped codas."""
+    every = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exits=True), dtype="float32")
+    scored = every.clone(loop=Loop(3, layers=(1, 3), exits=(0,)))
+    assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
+    with pytest.raises(ValueError):
+        Loop(3, exits=(2,))
+    # A count set later keeps the scored passes of its own loop, a phase of one pass none (a phased fit's
+    # `with_passes(1)`), and holds a stated tuple to that count.
+    assert scored.with_passes(1).loop.exits is False and scored.with_passes(2).loop.exits == (0,)
+    with pytest.raises(ValueError):
+        scored.with_passes(1, exits=(0,))
+    ids = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 8)), jnp.int32)
+    variables = every.init(jax.random.key(0), ids)
+
+    def run(model):
+        return jax.jit(lambda tree: model.apply(tree, ids, train=train, mutable=["exits"]))(variables)
+
+    (out_every, sown_every), (out_scored, sown_scored) = run(every), run(scored)
+    np.testing.assert_array_equal(np.asarray(out_scored), np.asarray(out_every))
+    states_every, states_scored = sown_every["exits"]["states"], sown_scored["exits"]["states"]
+    assert len(states_every) == 2 and len(states_scored) == 1
+    np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
+
+    def products(graph, times: int = 1) -> int:
+        # The dot products a run executes: a scan's body's as many times as it steps.
+        total = 0
+        for equation in graph.eqns:
+            total += times * (equation.primitive.name == "dot_general")
+            steps = times * equation.params.get("length", 1) if equation.primitive.name == "scan" else times
+            for value in equation.params.values():
+                for held in (value if isinstance(value, (tuple, list)) else (value,)):
+                    inner = getattr(held, "jaxpr", held)
+                    if hasattr(inner, "eqns"):
+                        total += products(inner, steps)
+        return total
+
+    def dots(model) -> int:
+        return products(jax.make_jaxpr(lambda tree: model.apply(tree, ids, train=train,
+                                                                mutable=["exits"]))(variables).jaxpr)
+
+    assert dots(scored) < dots(every)
+    # The counts read the same: the coda runs at each scored exit and at the last pass, the final norm at
+    # each scored exit.
+    from dew.nn.backbones.decoder_counts import final_norm_runs, layer_passes
+
+    assert [layer_passes(model, 3) for model in (every, scored)] == [3, 2]
+    assert final_norm_runs(every) - final_norm_runs(scored) == int(every.normed_output)
+
+
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
     """Only eligible loop layers gather. Scoring every pass adds the coda and shared embedding."""
     from dew.nn.backbones.looping import gatherable
@@ -782,12 +827,18 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
                       model.gathered_span(), fsdp=2)
 
 
-@pytest.mark.parametrize(("rule", "refined"), [(None, False), (ResidualReads(1, TimeReads(3)), False),
-                                               (ResidualReads(1, TimeReads(3)), True)],
-                         ids=["by state", "by residual reads", "by residual reads, refined"])
-def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(rule,
-                                                                                                refined):
-    """A gathered block reduces matrices once per window. Residual reads stay replicated."""
+FSDP_CASES = {"by state": (None, False), "by residual reads": (ResidualReads(1, TimeReads(3)), False),
+              "by residual reads, refined": (ResidualReads(1, TimeReads(3)), True)}
+"""The looped FSDP step's cases: its later passes' rule, and whether a refinement toward the best pass rides
+on its loss."""
+
+
+@functools.cache
+def _fsdp_reductions(case: str | None, gathered: bool = False, split: int = 1,
+                     tensor: int = 1) -> tuple[int, ...]:
+    """What a 4-device step of `FSDP_CASES[case]`'s looped decoder (None: the decoder unlooped, which no case
+    changes) moves between devices, compiled once a process: its loop's exchanges, the matrices'
+    reductions (per microbatch, the commit's once a window), those scattered, and those reduced whole."""
     import optax
     from sharded import between_devices
     from token_support import repeated_token_batch
@@ -796,46 +847,52 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     from dew.objectives.refinement import RefinementLoss
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    def reductions(loop: Loop | None, split: int = 1, tensor: int = 1) -> tuple[int, ...]:
-        mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
-        advanced = TrainerAdvanced(layout=Layout(min_shard=1))
-        term = RefinementLoss(0.5, target="best") if refined and loop else None
-        objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
-                                pass_weights="mean" if term else None)
-        trainer = Trainer(objective, optax.adam(1e-3), split=split,
-                          key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
-        trainer.device_mesh = mesh.build(jax.devices()[:4])
-        state, _, _ = trainer.place()
-        trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
-        assert trainer.executable is not None
-        commit = trainer._compiled.planned.commit
-        # Count a step's reductions once per microbatch and the commit's once per window.
-        programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
-        moving = [(op, calls) for program, calls in programs for op in between_devices(program)]
-        reduced = [(op, calls * round(op.runs) * sum(len(shape) == 2 for shape in op.shapes))
-                   for op, calls in moving if {"all-reduce", "reduce-scatter"} & {op.op, *op.fused}]
-        exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
-            "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
-            for instruction, _ in moving)
-        shapes = {x.shape for x in jax.tree.leaves(state.variables["params"]) if x.ndim == 2}
-        scattered = sum(n for op, n in reduced if "reduce-scatter" in {op.op, *op.fused})
-        whole = sum(n for op, n in reduced if "all-reduce" in {op.op, *op.fused}
-                    and shapes.intersection(op.shapes)
-                    and not any("dew_float64_sum" in str(at.op_name) for at in op.traced))
-        return exchanged, sum(count for _, count in reduced), scattered, whole
-
+    rule, refined = FSDP_CASES[case] if case is not None else (None, False)
     stated = {} if rule is None else {"step_norm": False, "rule": rule}
-    loop = functools.partial(Loop, 3, layers=(1, 3), **stated)
-    found = list(map(reductions, (None, loop(gathered=True), loop())))
+    loop = None if case is None else Loop(3, layers=(1, 3), gathered=gathered, **stated)
+    mesh = MeshSpec(fsdp=4 // tensor, tensor=tensor)
+    advanced = TrainerAdvanced(layout=Layout(min_shard=1))
+    term = RefinementLoss(0.5, target="best") if refined else None
+    objective = LMObjective(tiny(num_layers=4, loop=loop), 16, refinement=term,
+                            pass_weights="mean" if term else None)
+    trainer = Trainer(objective, optax.adam(1e-3), split=split,
+                      key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
+    trainer.device_mesh = mesh.build(jax.devices()[:4])
+    state, _, _ = trainer.place()
+    trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
+    assert trainer.executable is not None
+    commit = trainer._compiled.planned.commit
+    # Count a step's reductions once per microbatch and the commit's once per window.
+    programs = ((trainer.executable, split), *(() if commit is None else ((commit.executable, 1),)))
+    moving = [(op, calls) for program, calls in programs for op in between_devices(program)]
+    reduced = [(op, calls * round(op.runs) * sum(len(shape) == 2 for shape in op.shapes))
+               for op, calls in moving if {"all-reduce", "reduce-scatter"} & {op.op, *op.fused}]
+    exchanged = sum("all-to-all" in {instruction.op, *instruction.fused} and any(
+        "loop_read" in str(at.op_name) or "loop_shift" in str(at.op_name) for at in instruction.traced)
+        for instruction, _ in moving)
+    shapes = {x.shape for x in jax.tree.leaves(state.variables["params"]) if x.ndim == 2}
+    scattered = sum(n for op, n in reduced if "reduce-scatter" in {op.op, *op.fused})
+    whole = sum(n for op, n in reduced if "all-reduce" in {op.op, *op.fused}
+                and shapes.intersection(op.shapes)
+                and not any("dew_float64_sum" in str(at.op_name) for at in op.traced))
+    return exchanged, sum(count for _, count in reduced), scattered, whole
+
+
+# Its cases run in one process, which compiles the unlooped step their checks share once.
+@pytest.mark.shared_setup("looped fsdp")
+@pytest.mark.parametrize("case", FSDP_CASES)
+def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered(case):
+    """A gathered block reduces matrices once per window. Residual reads stay replicated."""
+    found = [_fsdp_reductions(None), _fsdp_reductions(case, gathered=True), _fsdp_reductions(case)]
     (_, once, *_), (_, gathered, scattered, whole), (_, sharded, *_) = found
-    assert gathered < sharded if refined else gathered <= once < sharded, found
+    assert gathered < sharded if FSDP_CASES[case][1] else gathered <= once < sharded, found
     assert scattered and not whole and not any(row[0] for row in found), found
-    split = reductions(loop(gathered=True), split=2)
+    split = _fsdp_reductions(case, gathered=True, split=2)
     exchanged, windowed, committed, held = split
     assert not exchanged and not held and windowed < 2 * gathered, (found, split)
     assert scattered <= committed < 2 * scattered, (found, split)
-    if rule is None:
-        assert not reductions(loop(gathered=True), split=2, tensor=2)[0]
+    if FSDP_CASES[case][0] is None:
+        assert not _fsdp_reductions(case, gathered=True, split=2, tensor=2)[0]
         _decision_window()
 
 

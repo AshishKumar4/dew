@@ -29,8 +29,9 @@ staging tiles' swizzle is Mosaic GPU's inference.
 Every launch takes whole 64-token chunks: a packed or ragged call's tokens are laid out a chunk at a time
 first, a chunk's rows past its tokens zero and its prefix past them held at its last token (fla's masked
 loads), so a program's loads and stores are whole tiles; an aligned call's chunks are its rows as they are.
-A decay a head's prefix is compensated, a `(hi, lo)` pair in base 2 within each chunk (`algebra.prefix`); a
-key dimension's is that pair's high half alone, rounded once (`intra._prefix`), as fla_kda reads one fp32
+A decay a head's prefix is compensated, a `(hi, lo)` pair in base 2 within each chunk (`algebra.prefix`),
+a rounded call's one fp32 sum (`Call.prefix_limbs`), as fla's and mamba_ssm's chunked cumulative sums; a key
+dimension's is that pair's high half alone, rounded once (`intra._prefix`), as fla_kda reads one fp32
 cumulative sum.
 
 A 16-bit call's numbers are fla's (`fla_gdn.chunk_gated_delta_rule`'s): the values the launches pass (the
@@ -399,15 +400,19 @@ the prefix unclamped (a log decay of -2^26) rounded a later pair's -1 to zero, i
 exp(-1) (row 12067)."""
 
 
-def prefix_limbs(per_key: bool, decay_bound: float | None, chunk: int, dtype) -> int:
+def prefix_limbs(per_key: bool, decay_bound: float | None, chunk: int, dtype, *, rounded: bool = False,
+                 slope: bool = False) -> int:
     """The fp32 arrays a decay's prefix within a chunk of `chunk` tokens takes (`intra._prefix`,
     `algebra.prefix`): a decay a key dimension's rounded sum alone, as fla_kda's one fp32 cumsum, where its
     layer bounds its decays a token by `decay_bound` so a chunk's prefix stays within `ROUNDED_PREFIX_REACH`
     (Kimi delta attention's -5 a token: 461), or where its call's operands are 16-bit (`dtype`), its decays
-    clamped at `LOG2_DECAY_FLOOR` (`Call.clamped`); else the compensated pair's two, as a decay a head's
-    (an fp32 call's unbounded decays: its rounding past an fp32 one's)."""
+    clamped at `LOG2_DECAY_FLOOR` (`Call.clamped`); else the compensated pair's two (an fp32 call's
+    unbounded decays: its rounding past an fp32 one's). A decay a head's one sum where its call is
+    `rounded`, as fla's chunk_local_cumsum and mamba_ssm's _chunk_cumsum sum it
+    (`chunk_forward._scalar_prefix`), but a `slope`'s (its exact count's product, `algebra.constant_prefix`);
+    else the compensated pair's two."""
     if not per_key:
-        return 2
+        return 1 if rounded and not slope else 2
     if bounded_prefix(decay_bound, chunk):
         return 1
     return 1 if jnp.dtype(dtype).itemsize == 2 else 2
@@ -555,6 +560,9 @@ class Call:
     runs: bool = False
     """Whether its walks walk a packed row's runs (`chunk_forward._aligned_runs`), its rows their own chunks:
     a walk stores nothing at a run's chunk the run beside it stores (`Walked.quiet_first`, `quiet_last`)."""
+    rounded: bool = False
+    """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay a head's
+    prefix then one fp32 sum (`prefix_limbs`)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)
@@ -685,7 +693,8 @@ class Call:
     @property
     def prefix_limbs(self) -> int:
         """The fp32 arrays its decay's prefix within a chunk takes (`prefix_limbs`)."""
-        return prefix_limbs(self.per_key, self.decay_bound, self.chunk, self.given.dtype)
+        return prefix_limbs(self.per_key, self.decay_bound, self.chunk, self.given.dtype,
+                            rounded=self.rounded, slope=self.head_slope)
 
     @property
     def clamped(self) -> bool:
@@ -826,10 +835,10 @@ def prefix_reader(call: Call, refs: dict, head, *, streamed: bool, first):
 
     def read(slots):
         def rows(b):
-            return tuple(family.rows_of(at(slots, name, b)) for name in ("gate", "low"))
+            return tuple(family.rows_of(at(slots, name, b)) for name in head_names(call))
 
         def columns(b):
-            return tuple(family.columns_of(at(slots, name, b)) for name in ("column_gate", "column_low"))
+            return tuple(family.columns_of(at(slots, name, b)) for name in head_names(call, column=True))
 
         return rows, columns
 
@@ -841,8 +850,22 @@ def triangle(r: int, b: int) -> int:
     return r * (r + 1) // 2 + b
 
 
+HEAD_VECTORS = ("gate", "low")
+"""The streams of a decay a head's prefix as a row's vectors, a limb each (`Call.prefix_limbs`): its high
+word, and the compensated pair's low word where its call keeps one."""
+
+COLUMN_VECTORS = ("column_gate", "column_low")
+"""`HEAD_VECTORS` as a column's vectors."""
+
+
+def head_names(call: Call, *, column: bool = False) -> tuple[str, ...]:
+    """The names of a decay a head's prefix's vectors (`HEAD_VECTORS`, a column's `COLUMN_VECTORS`), a limb
+    each (`Call.prefix_limbs`)."""
+    return (COLUMN_VECTORS if column else HEAD_VECTORS)[:call.prefix_limbs]
+
+
 def vector_views(chunk, head, **refs) -> dict:
-    """The streams of a chunk's vectors (`refs[name]`, a decay a head's `[HV, R]` prefix halves or write
+    """The streams of a chunk's vectors (`refs[name]`, a decay a head's `[HV, R]` prefix limbs or write
     gates), each its own stream `{name}0` of the head's row at the chunk (`vector_blocks`), where the
     family's copies move a one-dimensional block (`Family.copies_vectors`), none where they do not."""
     return {f"{name}0": (ref.at[head], lambda i: (chunk,)) for name, ref in refs.items()}
@@ -1336,6 +1359,48 @@ def _product_widths(blocks: dict, staging: tuple, chunk: int) -> tuple[int, ...]
     return tuple(sorted(width for width in found if 16 <= width <= 256 and width % 16 == 0))
 
 
+Laid = tuple[resources.LaunchPlan | None, int, resources.Launch, int, Callable[[int], dict],
+             Callable[[int], resources.Scope], tuple, dict, tuple]
+"""A launch laid and planned (`_laid_launch`'s): `(plan, programs, planning, registers, allocations, scope,
+staging, landing, after_walks)`."""
+
+
+def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, *, staging: tuple = (),
+                 landing: dict | None = None, once: dict | None = None, consumers: int = 1,
+                 swizzles: dict[str, int] | None = None, reduces: bool = True, after: tuple = (),
+                 issues: bool = True, together: tuple[int, ...] = (), sums: tuple[int, ...] = (),
+                 reducing: bool = False, after_walks: tuple = (), persistent: bool = False
+                 ) -> Laid:
+    """A launch's tiles laid and planned (`launch_kernel`'s, its arguments' meanings theirs): `(plan,
+    programs, planning, registers, allocations, scope, staging, landing, after_walks)`, its consumer
+    registers its `held` model's beside its addresses, its shared memory `shared_allocation`'s, planned by
+    `_walk_laid` at setmaxnreg's least (a raised producer moves registers within a program's pool, which its
+    entry sets and so how many programs a multiprocessor holds; its consumers' share beside it is the
+    assembler's to certify, `template.Mosaic._raised`) and at most the residents its tiles cap `name` at."""
+    family = call.family
+    staging, after_walks = halves_tiled(family, staging), halves_tiled(family, after_walks)
+    registers = held.registers(family, addressed((*staging, *after_walks), landing or {}))
+    allocations, scope, staged, landed = shared_allocation(call, blocks, staging, landing or {}, once=once,
+                                                           consumers=consumers, swizzles=swizzles,
+                                                           reduces=reduces, after=after, issues=issues,
+                                                           together=together, sums=sums,
+                                                           reducing=consumers * reducing,
+                                                           after_walks=after_walks)
+    found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
+                                                      stages=stages, consumers=consumers,
+                                                      entry=held.entry(family),
+                                                      most_programs=call.residents.of(name))
+    return found, programs, planning, registers, allocations, scope, staged, landed, after_walks
+
+
+def laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, **laid) -> Laid:
+    """The launch `name` (`recurrence...`, as `named` names it for `call`) laid and planned as `launch_kernel`
+    lays it from the same description (`_laid_launch`'s tuple, its plan first: its ring depth and the programs
+    a multiprocessor holds, at most its tiles' cap on it, `Call.residents`; None where none holds it), which
+    `launch_kernel` takes as given (`laid`) where its caller planned it to choose it."""
+    return _laid_launch(call, named(name, call), held, blocks, grid, stages, **laid)
+
+
 def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: dict, stages: int | tuple, live,
                   steps: float, model: float, held: Held, staging: tuple = (), once: dict | None = None,
                   landing: dict | None = None, persistent: bool = False, reduces: bool = True,
@@ -1344,7 +1409,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
                   block: int | None = None, rows: int | None = None,
-                  walks_roles: bool = False):
+                  walks_roles: bool = False, laid: Laid | None = None):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs, entry)` holds (`entry` the family's read of a table's entry,
     `Issuer.entry_of`; a laid call's chunks and sequences are as many as its
@@ -1386,29 +1451,21 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     (`Issuer.summed_together`), each its own accumulator in the products' scratch; `sums` the widths of the
     sums its walk holds across its steps (`mosaic.Walk.sums`), which a family keeping them in memory of its
     own scopes there (`Issuer.keeps_sums`). A `reducing` program's roles reduce across their warps
-    implicitly (`own_pairs._anchored_step`'s guard), each its share of scratch (`reducing_warpgroups`)."""
+    implicitly (`own_pairs._anchored_step`'s guard), each its share of scratch (`reducing_warpgroups`).
+    `laid`, where given, is this launch already laid and planned by its caller (`laid_launch`'s, at these
+    arguments), which it launches as laid."""
     family = call.family
     name = named(name or f"recurrence{program.__qualname__.split('.')[0]}", call)
     producer = call.producers.of(name)
     assert not after_walks or (consumers == 1 and not persistent), "a walk of one role reads past its walk"
-    staging, after_walks = halves_tiled(family, staging), halves_tiled(family, after_walks)
-    registers = held.registers(family, addressed((*staging, *after_walks), landing or {}))
-    allocations, scope, staging, landing = shared_allocation(call, blocks, staging, landing or {}, once=once,
-                                                             consumers=consumers, swizzles=swizzles,
-                                                             reduces=reduces, after=after, issues=issues,
-                                                             together=together, sums=sums,
-                                                             reducing=consumers * reducing,
-                                                             after_walks=after_walks)
+    # Laid once: where the caller planned it to choose it (`laid_launch`, at these arguments), as it did.
+    laid = laid or _laid_launch(call, name, held, blocks, grid, stages, staging=staging, landing=landing,
+                                once=once, consumers=consumers, swizzles=swizzles, reduces=reduces,
+                                after=after, issues=issues, together=together, sums=sums, reducing=reducing,
+                                after_walks=after_walks, persistent=persistent)
+    found, programs, planning, registers, allocations, scope, staging, landing, after_walks = laid
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
-
-    # Planned at setmaxnreg's least: a raised producer moves registers within a program's pool, which its
-    # entry sets and so how many programs a multiprocessor holds, and its consumers' share beside it is the
-    # assembler's to certify (`template.Mosaic._raised`), not the model's.
-    found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
-                                                      stages=stages, consumers=consumers,
-                                                      entry=held.entry(family),
-                                                      most_programs=call.residents.of(name))
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
     # template's legality refuses, and it builds at its shallowest depth, as a probe of the config compiles
     # it.
@@ -1418,10 +1475,10 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     collected = PLANNED.get()
     if collected is not None:
         stepped = sum(math.prod(shape) * jnp.dtype(dtype).itemsize for shape, dtype in blocks.values())
-        laid = scope(stages)
-        record = Launch(name, programs, threads, resources.shared_bytes(family, laid), registers, stages,
+        scoped = scope(stages)
+        record = Launch(name, programs, threads, resources.shared_bytes(family, scoped), registers, stages,
                         stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing, block, walks_roles, scope=laid)
+                        planning if ringed else None, consumers * reducing, block, walks_roles, scope=scoped)
         return functools.partial(_recorded, collected, record, out_type)
 
     # The products' own memory where the family's issuer keeps each (`Family.scoped`'s `products`): a
@@ -1595,7 +1652,8 @@ def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -
 
 
 @lowered_once
-def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applies: bool = True, reads=None):
+def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True, applies: bool = True,
+            reads=None):
     """`(a [R, HV * C], w [R, HV * Dk], u [R, HV * Dv])` as `call.held` of each chunk and value head under a
     decay a head, fla's kkt_solve and recompute_w_u in one program (FlashQLA's first kernel): the keys'
     products (`algebra.keyed`) inverted by doubling on the chunk's tile (`algebra.doubled`, its merges in
@@ -1621,7 +1679,9 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
         k_ref, refs = refs[0], refs[1:]
         reads_ref, refs = (refs[0], refs[1:]) if reading else (None, refs)
         v_ref, rest = (refs[0], refs[1:]) if applies else (None, refs)
-        hi_ref, lo_ref, beta_ref, column_hi_ref, column_lo_ref, _taken_ref, *outputs = rest
+        limbs = call.prefix_limbs
+        prefix_refs, (beta_ref, *rest) = rest[:limbs], rest[limbs:]
+        column_refs, (_taken_ref, *outputs) = rest[:limbs], rest[limbs:]
         a_ref, w_ref, u_ref = ((*outputs, None, None) if not applies else outputs if keeps
                                else (None, *outputs))
         n, h = at["chunks"], at["heads"]
@@ -1632,8 +1692,8 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                                 if reading else {}),
                              **({"values": call.given.views(v_ref, row, chunk, h * value_width, value_width)}
                                 if applies else {}))
-        vectors = {"gate": hi_ref, "low": lo_ref, "write": beta_ref, "column_gate": column_hi_ref,
-                   "column_low": column_lo_ref}
+        vectors = {**dict(zip(head_names(call), prefix_refs, strict=True)), "write": beta_ref,
+                   **dict(zip(head_names(call, column=True), column_refs, strict=True))}
         streamed = family.copies_vectors
         if streamed:
             # The chunk's vectors streamed with its tiles, loaded a tile ahead (`vector_views`).
@@ -1645,17 +1705,18 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
         lower_tile, scaled_tile = applied if applied else merges[:2]
 
         def read(refs):
-            """The vectors as a row's (gates, lows, writes) and a column's (gates, lows), from their streams'
-            slots or from global memory."""
+            """The vectors as a row's (the prefix's limbs, the write gates) and a column's (the limbs), from
+            their streams' slots or from global memory."""
             refs = {name: refs[f"{name}0"] if streamed else ref.at[h, span] for name, ref in vectors.items()}
-            return ([family.rows_of(refs[name]) for name in ("gate", "low", "write")],
-                    [family.columns_of(refs[name]) for name in ("column_gate", "column_low")])
+            return ((tuple(family.rows_of(refs[name]) for name in head_names(call)),
+                     family.rows_of(refs["write"])),
+                    tuple(family.columns_of(refs[name]) for name in head_names(call, column=True)))
 
         def step(index, slots, carry, accumulators, loaded=None):
             del index
             found = read(slots) if streamed else loaded
             assert found is not None, "a family that streams no vectors loads them in the prologue"
-            (gate, low, betas), columns = found
+            (rowed, betas), columns = found
 
             def block(name, c):
                 return stream_tile(slots, name, call.given, columns=pl.ds(c * call.block, call.block))
@@ -1663,7 +1724,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
             # The key blocks' products into one accumulator: an accumulator a block spills at keys 256 wide.
             product = Issuer(call).summed([("intra", block(rows_of, c), block("keys", c).T)
                                            for c in range(width // call.block)])
-            system = algebra.keyed(product, gate, low, betas, *columns)
+            system = algebra.keyed(product, rowed, betas, columns)
             merging = Issuer(call, {"merge": list(merges)})
             # Its merges of their supports alone where its issuer takes one (mma.sync's), none formed else.
             lower = algebra.solved(system, merging, supported=merging.supported if merging.supports else None)
@@ -1682,7 +1743,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                 u = algebra.weighted("apply_u", lower, values.value().astype(held.dtype), betas, issue)
                 held.store(u_ref, u, row, chunk, h * value_width + c * vb, vb, family=family,
                            smem=landing["values" if narrow else "block"])
-            decay = lax.broadcast_in_dim(algebra.raised(gate, low), (chunk, call.block), (0,))
+            decay = lax.broadcast_in_dim(algebra.raised(*rowed), (chunk, call.block), (0,))
             for c in range(width // call.block):
                 w = algebra.weighted("apply_w", lower, block(rows_of, c).value().astype(held.dtype), betas,
                                      issue, decay)
@@ -1696,7 +1757,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
     if keeps:
         out_type = (held.shape(call.heads * chunk), *out_type)
     model, held_tiles, staging, landing = _solved_resources(call, keeps=keeps, applies=applies, narrow=narrow)
-    inputs = (k, *((reads,) if reading else ()), *((v,) if applies else ()), hi, lo, beta, hi, lo, taken)
+    inputs = (k, *((reads,) if reading else ()), *((v,) if applies else ()), *prefix, beta, *prefix, taken)
     solved = launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                            grid_names=("chunks", "heads"),
                            blocks=stream_blocks(keys=((chunk, width), call.given),
@@ -1704,7 +1765,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                                                    if reading else {}),
                                                 **({"values": ((chunk, value_width),
                                                                call.given)} if applies else {}))
-                           | vector_blocks(call, "gate", "low", "write", "column_gate", "column_low"),
+                           | vector_blocks(call, *head_names(call), "write", *head_names(call, column=True)),
                            stages=1, live=chunk_liveness(len(inputs) - 1), steps=1, model=model,
                            held=held_tiles, staging=staging, landing=landing,
                            persistent=solve_persistent(call), reduces=False)(*inputs)
@@ -1998,7 +2059,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
             slots.acquire_all()
             found = read(slots) if streamed else loaded
             assert found is not None, "a family that streams no vectors loads them in the prologue"
-            betas, halves = found
+            betas, rowed = found
             # The inverse, the write gates and the issuer under the delta rule, which a decay a head's call
             # of this launch always takes (`prepared`).
             applied, decay = None, None
@@ -2014,8 +2075,8 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
                     weighted_values(slots, betas, issue, index)
                 for c in range(0 if call.per_key else value_width // vb):
                     weighted_values(slots, betas, issue, c, pl.ds(c * vb, vb))
-            if halves is not None:
-                decay = lax.broadcast_in_dim(algebra.raised_decay(halves, plain=plain), (chunk, keyed), (0,))
+            if rowed is not None:
+                decay = lax.broadcast_in_dim(algebra.raised_decay(rowed, plain=plain), (chunk, keyed), (0,))
             # Under a decay a key dimension the step's own key block (its streams' slots whole), else each.
             for c, block in (([(index, None)] if keys else []) if call.per_key
                              else [(c, pl.ds(c * keyed, keyed)) for c in range(width // keyed)]):
@@ -2091,7 +2152,7 @@ def _weighted_views(call: Call, refs: tuple, n, h, steps: tuple[int, int]) -> tu
     if value_steps:
         views |= stream_views(at(value_steps), values=values)
     vectors = {**({"write": beta_ref} if call.delta else {}),
-               **({} if call.per_key else dict(zip(("gate", "low"), prefix_refs, strict=True)))}
+               **({} if call.per_key else dict(zip(head_names(call), prefix_refs, strict=True)))}
     streamed = family.copies_vectors
     if streamed:
         views |= vector_views(n, h, **vectors)
@@ -2101,7 +2162,7 @@ def _weighted_views(call: Call, refs: tuple, n, h, steps: tuple[int, int]) -> tu
         global memory."""
         rows = {name: family.rows_of(refs[f"{name}0"] if streamed else ref.at[h, span])
                 for name, ref in vectors.items()}
-        return rows.get("write"), None if call.per_key else (rows["gate"], rows["low"])
+        return rows.get("write"), None if call.per_key else tuple(rows[name] for name in head_names(call))
 
     return views, read
 
@@ -2160,7 +2221,7 @@ def _weighted_blocks(call: Call, keyed: int) -> dict:
 def _weighted_streamed(call: Call, keyed: int) -> dict:
     """`_weighted`'s walked streams at key block `keyed` (`_weighted_blocks`), its vectors' beside."""
     return stream_blocks(**_weighted_blocks(call, keyed)) | vector_blocks(
-        call, *(("write",) if call.delta else ()), *(() if call.per_key else ("gate", "low")))
+        call, *(("write",) if call.delta else ()), *(() if call.per_key else head_names(call)))
 
 
 def _weighted_staged(call: Call, keyed: int) -> tuple:

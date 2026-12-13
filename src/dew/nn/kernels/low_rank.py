@@ -100,7 +100,7 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
     # summed wide, and after it: the scale taken before any product with it, as the adapter's own program
     # takes it (a product near float32's largest that the scale brings back in range never overflows first).
     matrix = b.astype(lhs.dtype).astype(work)
-    # A product of the cotangent's width at a precision keeping it (`_kept`), where that width is fp32's.
+    # A product of the cotangent's width at a precision fp32 operands take (`_kept`), where it is fp32's.
     at_work = _kept(precision) if jnp.dtype(work).itemsize >= 4 else precision
     if group_sizes is None:
         through = jnp.dot(dy, matrix.T, precision=at_work, preferred_element_type=wide)
@@ -122,7 +122,7 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
         # The matrices as the forward multiplied them, in the rows' dtype, joined with the cotangents at the
         # cotangent's width; where the scaled update's cotangent (`scaled`, wide) is no normal value of that
         # width but zero (past fp16's largest at 2**16 or below its least normal, bf16's top binade), at
-        # fp32, its precision one that keeps fp32 operands (`_kept`): the narrow product is the fast one
+        # fp32, at a precision fp32 operands take (`_kept`): the narrow product is the fast one
         # every call in range takes.
         matrices = (kernel.astype(lhs.dtype), a.astype(lhs.dtype))
 
@@ -149,7 +149,7 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
         d_kernel = d_kernel[0] if group_sizes is None else d_kernel
     # The factors' gradients from `scaled` (the rank-wide product's cotangent) and from `t` as the forward
     # multiplied it, rounded to the rows' dtype: `b`'s under narrow rows a narrow product summed in fp32 (the
-    # adapter apart's), else each fp32 operands at a precision keeping them.
+    # adapter apart's), else fp32 operands at a precision they take (`_kept`).
     kept = _kept(precision)
 
     def factor(left, right, dtype, at, operand):
@@ -161,7 +161,7 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
                       interpret_on_cpu=interpret_on_cpu)
 
     if wants_a:
-        # fp32 operands at a precision keeping them whatever the rows' width: `scaled` rounded to the rows'
+        # fp32 operands whatever the rows' width: `scaled` rounded to the rows'
         # dtype loses a cancellation its fp32 sum keeps, and a sum split into narrow terms rounds each term's
         # sum apart, off the one fp32 sum at a bf16 tie (row 1304's review).
         d_a = factor(lhs, scaled, wide, kept, a)
@@ -179,18 +179,18 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
 
 
 def _kept(precision: PrecisionLike) -> PrecisionLike:
-    """`precision` for a product of fp32 operands: as given (a run's configured one where it states none),
-    unless the dot algorithm it names keeps fewer of an fp32 operand's digits than fp32's
-    (`programs.dot_arithmetic`'s `digits`: an F16, BF16 or TF32 preset, a `jax.lax.DotAlgorithm` of such
-    types, or one JAX refuses fp32 operands for), which would round them back to those, then `HIGHEST`."""
+    """`precision` for a product of fp32 operands: as given (a run's configured one where it states none: TF32
+    on a GPU by default, as XLA's own product of the adapter's update takes it, `HIGHEST` under the accurate
+    forms), `HIGHEST` where the algorithm it names would round fp32 operands to a 16-bit type
+    (`programs.dot_arithmetic`: an F16 or BF16 preset or `jax.lax.DotAlgorithm`, whose fp16 overflows an
+    fp32 cotangent fp32 holds, row 1304) or where JAX refuses fp32 operands for it (an FP8 preset takes FP8
+    operands alone)."""
     try:
         arithmetic = dot_arithmetic(effective_precision(precision), jnp.float32, jnp.float32)
     except ValueError:
-        # JAX's own refusal of fp32 operands for the algorithm (an FP8 preset takes FP8 operands alone): it
-        # keeps no fp32 operand whole. A narrow product's fp32 sum, exact.
         return EXACT_FLOAT32
-    narrow = arithmetic is not None and arithmetic.digits < jnp.finfo(jnp.float32).nmant + 1
-    # A narrow product's fp32 sum, exact: its operands' digits would round them back.
+    narrow = (arithmetic is not None and not arithmetic.tf32
+              and arithmetic.digits < jnp.finfo(jnp.float32).nmant + 1)
     return EXACT_FLOAT32 if narrow else precision
 
 

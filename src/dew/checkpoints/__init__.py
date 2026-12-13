@@ -983,7 +983,6 @@ class Checkpoints:
         self._rank_limits: dict[str, int] = {}
         self._rank_modes: dict[str, str] = {}
         self._pending: int | None = None
-        self._twin: tuple[int, str] | None = None
         # Each committed step's record, read once: its metrics and custom metadata, which `Kept`
         # views are derived from. A save in flight stages its metadata apart, until it commits.
         self._committed: dict[int, _Save] = {}
@@ -1402,6 +1401,7 @@ class Checkpoints:
         tokenizer: Tokenizer | None = None,
         provisional: bool = False,
         _laid: _Laid = NOT_LAID,
+        _save: str | None = None,
     ) -> None:
         """Write `state` under `step`, asynchronously, a train state with its rollout's tree of arrays where
         it holds one (`rollout`), which `rollout_state` reads back, and the run holding `tokenizer`, where
@@ -1466,7 +1466,7 @@ class Checkpoints:
         scores = {**(metrics or {}), **({'checkpoint/weights_only': 1.0} if weights_only else {})}
         rankings = () if ranking is None else (ranking,) if isinstance(ranking, Ranking) else ranking
         rules = self._ranked(rankings, scores)
-        identity = broadcast_from_process_zero(generation())
+        identity = _save or generation()
         custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
@@ -1488,7 +1488,6 @@ class Checkpoints:
             raise
         self._committed.pop(step, None)
         self._pending = step
-        self._twin = (step, identity)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         # Pinned-host state is written before returning (`_landed_in_place` says why).
         _landed_in_place(persistent, state_tree)
@@ -1796,10 +1795,14 @@ class Checkpoints:
         artifact: JSON = None,
         rollout: Mapping[str, object] | None = None,
         _laid: _Laid = NOT_LAID,
+        _save: str | None = None,
     ) -> None:
         """Write `state` under `step` to this process's local directory, asynchronously, with its
         rollout's tree where it holds one (`rollout`, replicated: every process writes it whole), laid out
-        as `save` takes it (`_Laid`).
+        as `save` takes it (`_Laid`). It is a save of its own, the scores published for another save of its
+        step none of its, but where it is one with its step's persistent save (`_save`, the id they share,
+        `dew.training._written`'s paired writes; row 16520: a local retry took a scored save's id by its
+        step).
 
         The new step replaces the previous local step. As with `save`, a state with arrays in pinned host
         memory is written before this returns. The placement is saved with the state, which a pool's resume is
@@ -1813,10 +1816,7 @@ class Checkpoints:
         if saved is not None:
             state_tree['position'] = jax.tree.map(
                 lambda leaf: jax.device_put(leaf, state.step.sharding), state_tree['position'])
-        # Only the next local write can be this persistent save's twin. A local-only replacement
-        # at the same number must never inherit its predecessor's scores.
-        twin, self._twin = self._twin, None
-        identity = broadcast_from_process_zero(twin[1] if twin and twin[0] == step else generation())
+        identity = _save or generation()
         local = self._open_local()
         for stale in [held for held in local.all_steps() if held >= step]:
             local.delete(stale)
@@ -2398,7 +2398,7 @@ class Checkpoints:
 
         def detached():
             self._manager, self._local_manager, self._pending = None, None, None
-            self._metadata = self._recovery = self._twin = None
+            self._metadata = self._recovery = None
             self._committed.clear()
             self._staged.clear()
         # The projection reads the run's steps through its own manager (`_complete`), so it runs attached.

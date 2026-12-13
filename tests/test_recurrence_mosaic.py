@@ -1587,6 +1587,51 @@ def test_a_b300s_solve_runs_two_programs_a_multiprocessor_unspilled():
     assert solved and not mosaic_failures([{**record, "kernels": solved}]), solved
 
 
+@pytest.mark.parametrize('target', ['sm90', 'sm103'])
+def test_the_query_key_launch_takes_the_value_split_whose_plan_hides_most_latency(target):
+    """Qwen3.5-4B's gated delta net layer's training on an H100 and a B300, planned at its derived tiles: its
+    query/key gradient launch takes the value split whose plan hides the most latency of every split whose
+    plan holds (`mainloop_backward.query_key_ranks`, `resources.hidden`), its plan holding programs, at its
+    derived tiles and with its residents capped at one (a compile's step down, `mainloop.Residents`)."""
+    dtype, f32 = jnp.bfloat16, jnp.float32
+    shapes = (8, 1536, 16, 128), (8, 1536, 16, 128), (8, 1536, 32, 128)
+    args = [*(jax.ShapeDtypeStruct(shape, dtype) for shape in shapes),
+            jax.ShapeDtypeStruct((8, 1536, 32), f32), jax.ShapeDtypeStruct((8, 1536, 32), dtype),
+            jax.ShapeDtypeStruct((8, 32, 128, 128), f32)]
+    name = 'qwen3.5-27b-gdn'
+    facts = generation.gpu_target(target)
+    bound = template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0, **_form(name, dtype),
+                                 **_skipped(name))
+    with generation.assumed(facts):
+        tiles = template.MOSAIC.derived(bound, facts)
+        family = template.bundle(facts, dtype)
+        # The training call as the forward constructs it (`chunk_forward.observed`), abstract.
+        def prepare(*arrays):
+            chunk_forward.prepared(*arrays, starts=None, max_segments=None, scale=None, delta=True,
+                                   tiles=tiles, family=family, interpret=False, rounded=True)
+            return ()
+
+        with chunk_forward.observed() as calls:
+            jax.eval_shape(prepare, *args)
+        capped = dataclasses.replace(tiles, residents=resources.Residents((("recurrence_query_key", 1),)))
+        for config in (tiles, capped):
+            (launch,) = [launch for launch in template.MOSAIC.launches(bound, config, facts, backward=True)
+                         if launch.name == "recurrence_query_key"]
+            # Under each cap the launch's plan holds programs and hides the most latency of every split whose
+            # plan holds there (`resources.hidden`), and the cap holds.
+            call = mainloop_backward.query_key_call(dataclasses.replace(calls[0], residents=config.residents))
+            arguments = {split: mainloop_backward.query_key_launch(call, split, vb).arguments
+                         for split, vb in mainloop_backward.query_key_splits(call).items()}
+            plans = {split: mainloop.laid_launch(call, "recurrence_query_key", **given)[0]
+                     for split, given in arguments.items()}
+            ranks = mainloop_backward.query_key_ranks(call.family, plans)
+            launched = resources.hidden(launch.family, launch.consumers)(launch.resident, launch.stages)
+            assert launch.resident > 0, (target, config.residents, launch)
+            assert launched == max(ranks.values()), (target, config.residents, launched, ranks)
+            cap = call.residents.of(mainloop.named("recurrence_query_key", call))
+            assert cap is None or launch.resident <= cap, (cap, launch)
+
+
 def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
     """Follow build-specific refusal roles. Recheck the entire program at the settled rung."""
     stepped, spilled = set(), set()

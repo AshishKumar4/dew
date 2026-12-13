@@ -62,7 +62,6 @@ from dew.nn.derivatives import (
 # lowerings and software form its own module's (`dew.nn.division`).
 from dew.nn.division import (
     correctly_rounded_divide as correctly_rounded_divide,
-    divided as divided,
     lowered_divide as lowered_divide,
 )
 from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_power2, widened_exactly
@@ -92,8 +91,6 @@ __all__ = [
     "capped_logits",
     "compensated_add",
     "compensated_difference",
-    "compensated_spread",
-    "compensated_sum",
     "compensated_total",
     "compensates_loops",
     "computed_dot",
@@ -101,7 +98,6 @@ __all__ = [
     "configurable_precision",
     "configured_precision",
     "correctly_rounded_divide",
-    "divided",
     "effective_precision",
     "exact_float32",
     "exact_products",
@@ -111,6 +107,7 @@ __all__ = [
     "float64_sum",
     "float64_summed",
     "fp32_result_dot_general",
+    "fp32_sum",
     "head_dot_general",
     "head_product",
     "issued_total",
@@ -241,15 +238,14 @@ def rms_weighted(x: jax.Array, inverse: jax.Array, *, weight: jax.Array | None =
 
 def weighted_total(x: jax.Array, weights: jax.Array, axis=None) -> tuple[jax.Array, jax.Array]:
     """Weighted total and mass along `axis` (an int, a tuple, or None for every axis), in `x`'s
-    dtype, each summed once rounded (`compensated_sum`), so a loss over many tokens rounds as its
-    exact sum does. Broadcastable weights mark excluded values with zero; those values are selected
-    away before multiplication, so their NaNs and infinities cannot reach the sum. The caller owns
-    its denominator policy."""
+    dtype, each summed in at least float32 (`fp32_sum`). Broadcastable weights mark excluded values with
+    zero; those values are selected away before multiplication, so their NaNs and infinities cannot reach
+    the sum. The caller owns its denominator policy."""
     weights = jnp.broadcast_to(jnp.asarray(weights, x.dtype), x.shape)
     kept = jnp.where(weights != 0, x, 0)
     axes = tuple(range(x.ndim)) if axis is None else tuple(
         dimension % x.ndim for dimension in ((axis,) if isinstance(axis, int) else axis))
-    return compensated_sum(kept * weights, axes), compensated_sum(weights, axes)
+    return fp32_sum(kept * weights, axes), fp32_sum(weights, axes)
 
 
 def biased(product: jax.Array, bias: jax.Array) -> jax.Array:
@@ -446,8 +442,7 @@ def ln2_remainder(x: jax.Array, n: jax.Array) -> jax.Array:
     """`x - n ln 2` for an integral `n` within `2^16` (Cody-Waite, `_LN2_HI` and `_LN2_LO`): `n` split as
     `256 a + b` toward zero, so each product with the high part is exact (`256 _LN2_HI` a power of two's
     multiple, `a` and `b` of at most 8 bits), the low part's product rounding once; for `|n| < 256` the
-    two-part reduction itself. The one owner of reducing by ln 2 (`_exp_value`'s, a decay's split into
-    its powers of two, `attention_parallax.exp_scaled`'s)."""
+    two-part reduction itself. The one owner of reducing by ln 2 (`_exp_value`'s)."""
     high = jnp.trunc(n * (1.0 / 256.0))
     low = n - high * 256.0
     return ((x - high * (256.0 * _LN2_HI)) - low * _LN2_HI) - n * _LN2_LO
@@ -583,9 +578,8 @@ def logistic_and_slope(x) -> tuple[jax.Array, jax.Array]:
     """The one logistic's value `s(x)` and derivative (`logistic_value`), as a kernel's body differentiates
     it by hand, by the run's numerics as `activations.logistic`'s derived tangent is
     (`dew.algebra.tangent_cases`' `logistic`): the fast forms' `s (1 - s)`, JAX's own, which reads the rounded
-    `s(x)`, one past x near 17 in fp32, its derivative then zero where float64's is 4.1e-8, a finite
-    imprecision at extreme range the default does not pay a second logistic for (a fast default,
-    the exact form opt-in); the accurate forms' `s(x) s(-x)`, which keeps it."""
+    `s(x)`, one past x near 17 in fp32, its derivative then zero where float64's is 4.1e-8; the accurate
+    forms' `s(x) s(-x)`, which keeps it."""
     from dew.nn.kernels import generation
 
     value = logistic_value(x)
@@ -595,11 +589,10 @@ def logistic_and_slope(x) -> tuple[jax.Array, jax.Array]:
 
 
 def softplus_series(x) -> jax.Array:
-    """`jax.nn.softplus(x)`'s value, `log(1 + exp(x))`, as its larger part plus `log1p` of the smaller's
-    exponential `y` in (0, 1], the `log1p` by its series in `s = y / (2 + y)`, at most a third, `2 (s + s^3 /
-    3 + s^5 / 5 + ...)` to its working dtype's rounding (`_series_terms`): a backend's own `log1p` is no part
-    of it, a v5e's 1.4e-4 from float64 (its `log` alike), which held a Mamba-2 layer's output at 2.9e-5 from
-    float64 where this holds it at 1.4e-6 (row 7062). Its leading term `2 s` formed as `y / (1 + y / 2)`,
+    """`jax.nn.softplus(x)`'s value, `log(1 + exp(x))`, with no `log1p`, which a Mosaic GPU kernel's body
+    lowers none of: its larger part plus `log1p` of the smaller's exponential `y` in (0, 1], the `log1p` by
+    its series in `s = y / (2 + y)`, at most a third, `2 (s + s^3 / 3 + s^5 / 5 + ...)` to its working
+    dtype's rounding (`_series_terms`). Its leading term `2 s` formed as `y / (1 + y / 2)`,
     normal wherever `y` is, the series in `s^2` alone: `s` itself, half of `y` near fp32's least normal
     (`x` near -87), is subnormal, which a target flushing them (a TPU's, a GPU's) made zero, and the softplus
     with it, where `y` is the answer; `s^2` underflowing leaves the series its first term, one. Summed as `y`
@@ -626,11 +619,30 @@ def _series_terms(dtype) -> int:
     return last
 
 
-softplus = contracted("test_softplus_holds_every_order")(tangents.derived(softplus_series, "softplus"))
-"""Dew's one softplus (`softplus_series`, its derivative the engine's, `dew.algebra.tangent_cases`'
-`softplus`), which every softplus of `src/dew`
-calls (tools/lint_slop.py's SLOP030); a kernel's body, which differentiates nothing, calls
-`softplus_series`."""
+def _softplus_value(x) -> jax.Array:
+    """`softplus`'s value: on a GPU, JAX's own (`jax.nn.softplus`, the backend's `log1p`) in at least float32,
+    rounded once to `x`'s dtype, as PyTorch's opmath and MaxText's take it; on any other platform, and under
+    the accurate forms on a target whose `log1p` is not accurate (`GpuTarget.accurate_exp`), the series
+    (`softplus_series`): a TPU's `log1p` is 1.4e-4 from float64 on a v5e, which held a Mamba-2 layer's output
+    at 2.9e-5 from float64 where the series holds it at 1.4e-6 (row 7062), and a CPU's, vectorized on an
+    AVX-512 host, served a delta net's slot readout 2.25 times as far from float64 placed after another body
+    as alone (train 1736)."""
+    from dew.nn.kernels.generation import gpu_target, numerics
+
+    given = jnp.asarray(x)
+    if numerics().forms == "accurate" and not gpu_target().accurate_exp:
+        return softplus_series(given)
+
+    def native(value: jax.Array) -> jax.Array:
+        return jax.nn.softplus(value.astype(at_least_fp32(value.dtype))).astype(value.dtype)
+
+    return jax.lax.platform_dependent(given, cuda=native, rocm=native, default=softplus_series)
+
+
+softplus = contracted("test_softplus_holds_every_order")(tangents.derived(_softplus_value, "softplus"))
+"""Dew's one softplus (`_softplus_value`, its derivative the engine's, `dew.algebra.tangent_cases`'
+`softplus`), which every softplus of `src/dew` calls (tools/lint_slop.py's SLOP030); a kernel's body, which
+differentiates nothing and whose Mosaic GPU lowering has no `log1p`, calls `softplus_series`."""
 
 
 def iteration_dtype() -> jnp.dtype:
@@ -1150,21 +1162,23 @@ EXACT_FLOAT32 = jax.lax.Precision.HIGHEST
 (`exact_float32`'s where its call states none): each user names its reason where it reads it (row 12921)."""
 
 
-def exact_float32(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLike:
-    """The precision a float32 product whose rounding decides what follows takes, a numerically critical
-    one, a vocabulary head's (the loss's logits), a router's or the state's of Dew's own recurrence math
-    (`recurrence_algebra`'s products, the TPU scan's, `ssd`), each stating its reason where it calls this:
-    the one the call states, else IEEE float32 (`Precision.HIGHEST`), stated over JAX's configured
-    precision, whose default runs TF32 on a GPU and one bf16 pass on a TPU, where the references multiply
-    IEEE float32 (torch's float32 matmul). Every other product follows JAX's configured precision and the
-    run's numerics (`dew.nn.kernels.generation.run_precision`), a port of an upstream's kernels among them
-    and not this rule's: the gated delta rule's and Kimi delta attention's of fla's and the SSD's of
-    mamba_ssm's (`fla_gdn._dot`) multiply an fp32 product as their upstream's Triton dots do at their own
-    default, one TF32, under a run's numerics at the default precision (`Numerics()`), and decline a run
-    whose configured precision is above the default (`ACCURATE`'s 'highest', `recurrence_chunk.
-    _port_precision`), whose call takes the portable math at that precision (TF32 by default,
-    fp32 where accurate)."""
-    return jax.lax.Precision.HIGHEST if precision is None else precision
+def exact_float32[P](precision: P) -> P | jax.lax.Precision | str | None:
+    """The precision a float32 product whose rounding decides what follows takes (a vocabulary head's, a
+    router's, a codebook's distances, a rotation of a cache's keys), each stating its reason where it calls
+    this: the one the call states; else, under the fast forms at the configured default precision
+    (`rounds_products`), `Precision.HIGH`: TF32 on a GPU at the default's speed (never a SIMT float32 GEMM,
+    as IEEE float32 is on an sm100's 12.5%-occupied CUDA cores), three bf16 passes on a TPU, whose
+    default's one rounds a router's logits past the references' choice; else IEEE float32 under the
+    accurate forms at the default precision, as the references' torch float32 matmul multiplies, and the
+    configured precision where it is above the default (`ACCURATE`'s 'highest'), named, never None, so a
+    caller reading which product a head took (`chunked.head_products`) reads it. A product that is a
+    reference or an oracle whatever the run (the attention template's reference, the algebra's generation)
+    names `EXACT_FLOAT32` itself."""
+    if precision is not None:
+        return precision
+    if rounds_products():
+        return jax.lax.Precision.HIGH
+    return EXACT_FLOAT32 if asks_default_precision(None, configured=True) else _facts.matmul_precision()
 
 
 def configurable_precision(precision: jax.lax.PrecisionLike) -> bool:
@@ -1602,10 +1616,24 @@ def compensated_difference(later, earlier):
     return (later[0] - earlier[0]) + (later[1] - earlier[1])
 
 
+def fp32_sum(values: jax.Array, axes: tuple[int, ...]) -> jax.Array:
+    """The sum of `values` over `axes` taken in at least float32 and rounded to their dtype: the backend's
+    reduction, as PyTorch's and JAX's sums are (a loss's totals, a softmax's denominator, a bias's
+    gradient); a CPU's in float64, rounded once, in a process running Dew's wide CPU arithmetic
+    (`widened_reduction`, the tests'), as its products' sums are. Integers sum as `jnp.sum`."""
+    if not jnp.issubdtype(values.dtype, jnp.floating):
+        return jnp.sum(values, axes)
+    wide = values.astype(at_least_fp32(values.dtype))
+    (total,) = widened_reduction(lambda held: (jnp.sum(held, axes),), wide)
+    return total.astype(values.dtype)
+
+
 def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
                     residual: jax.Array | None = None) -> jax.Array:
-    """One compensated reduction (`summed_total`), with an optional low word of the same shape and type.
-    The tangent sums both words. Narrow floats add in float32; integers use `jnp.sum`."""
+    """One compensated reduction rounded once (`summed_total`), with an optional low word of the same shape
+    and type: the algebra's compensated forms' sum (`dew.algebra.printed`), never a default path's, which
+    sums plainly (`fp32_sum`). The tangent sums both words. Narrow floats add in float32; integers use
+    `jnp.sum`."""
     if not jnp.issubdtype(values.dtype, jnp.floating):
         value = jnp.sum(values, axes)
         return value if residual is None else value + jnp.sum(residual, axes)
@@ -1614,27 +1642,6 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
     # The residual in the high word's working dtype, as the sum reads it.
     return _compensated_pair(tuple(axes), values, residual.astype(at_least_fp32(values.dtype)))
 
-
-def compensated_spread(values: jax.Array, shape: tuple[int, ...], dimensions: tuple[int, ...]) -> jax.Array:
-    """`values` broadcast to `shape` (`jax.lax.broadcast_in_dim`, each of their axes the whole of its
-    dimension's in `dimensions`) as a linear map whose transpose is its adjoint: a cotangent summed over
-    every position a value spread to in one compensated reduction rounded once (`compensated_sum`), where
-    XLA's float32 reduction of a broadcast's transpose drifts farther from float64 (a head's sinks, row 4524;
-    a conv's bias, row 1710). Forward mode and every order its derivatives reach the broadcast's."""
-    from dew.nn.kernels import generation
-
-    if values.shape != tuple(shape[dimension] for dimension in dimensions):
-        raise ValueError(f"a spread's values {values.shape} lie along whole dimensions {dimensions} of "
-                         f"{shape}")
-    spread_over = tuple(axis for axis in range(len(shape)) if axis not in dimensions)
-
-    def apply(_, moving):
-        return jax.lax.broadcast_in_dim(moving, shape, dimensions)
-
-    def adjoint(_, cotangent):
-        return compensated_sum(cotangent, spread_over).astype(values.dtype)
-
-    return generation.linear_map(apply, adjoint, (), values)
 
 def _compensated(axes: tuple[int, ...], values: jax.Array, residual: jax.Array) -> jax.Array:
     """The pair's rounded sum, protected (`dew.nn.derivatives.declared_tangent`) so the algebra pass
@@ -1870,7 +1877,7 @@ def issued_total(partials: Iterable[jax.Array], *, scale_exponent: int = 0) -> j
     no scale), starts its carry at zero, rounds products in, and states its tangent; this is the issued
     partials' own order (TwoSum on the first pair, so a lone carry keeps its sign), in range by its scale,
     with no tangent of its own, as a Pallas kernel body or a Triton dot's blocks sum (the recurrence
-    template's compensated value blocks, attention's fp32 dot blocks)."""
+    template's compensated value blocks)."""
     def scaled(value, exponent: int):  # A weak scalar: each partial keeps its dtype; none at exponent zero.
         return value if exponent == 0 else value * 2.0 ** exponent
 
@@ -1975,8 +1982,8 @@ def head_product(subscripts: str, hidden: jax.Array, head: jax.Array,
         return bf16_product(subscripts, hidden, head)
     wide = at_least_fp32(hidden.dtype)
     # The logits feed the loss's logsumexp and the sampler (`exact_float32`, as `head_dot_general`'s).
-    from dew.nn.kernels import head_product  # Through its selector (`head_product.HEAD`, row 14390).
-    return head_product.routed(subscripts, hidden.astype(wide), head, exact_float32(precision))
+    return float32_einsum(subscripts, hidden.astype(wide), head, precision=exact_float32(precision),
+                          preferred_element_type=wide)
 
 
 def bf16_product(subscripts: str, hidden: jax.Array, head: jax.Array) -> jax.Array:

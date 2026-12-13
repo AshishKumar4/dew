@@ -76,11 +76,10 @@ from .numerics import projection_role, recipe_role
 from .precision import (
     at_least_fp32,
     capped_logits,
-    compensated_sum,
-    divided,
     exact_float32,
     float32_dot_general,
     float32_einsum,
+    fp32_sum,
     rounded_operand,
     softplus,
 )
@@ -95,8 +94,8 @@ from .sharding import automatic_axes, declared, gathered_whole, on_shards
 SCORE_FUNCTIONS = ('softmax', 'sigmoid', 'sqrtsoftplus')
 
 # 'pallas' is the kernels, each launch running the first implementation that takes it
-# (`grouped_matmul.GROUPED`) or the one `generation.chosen(grouped_matmul=...)` names ('triton',
-# 'mosaic', 'cutlass'); 'auto' is the kernels where they run the call, else XLA
+# (`grouped_matmul.GROUPED`) or the one `generation.chosen(grouped_matmul=...)` names ('mosaic',
+# 'cutlass'); 'auto' is the kernels where they run the call, else XLA
 # (`expert_projection`, through the GEMM template).
 GROUPED_MATMULS = ('auto', 'xla', 'pallas')
 EXPERT_DISPATCHES = ('auto', 'global', 'exchange')
@@ -214,11 +213,8 @@ WEIGHT_SUM_EPSILON = 1e-20
 
 
 def expert_softmax(logits: jax.Array) -> jax.Array:
-    """The softmax over the experts, the last axis: each exponential over their sum, the sum rounded once
-    (`compensated_sum`) and divided by IEEE division (`divided`). A float32 sum of the exponentials in one
-    running order left a softmax router's weights 1.74 times as far from float64 as torch's softmax, whose
-    vectorized sum rounds less, over vLLM's grouped_topk; summed
-    so, 0.66 times. Differentiated as a softmax is (`categorical.probabilities`), as PyTorch's softmax
+    """The softmax over the experts, the last axis: each exponential over their sum (`fp32_sum`), as torch's
+    softmax sums them. Differentiated as a softmax is (`categorical.probabilities`), as PyTorch's softmax
     backward takes it, never through its division, whose derivatives were most of a sparse decoder's
     programs (row 12805: 258k of the 376k operations its test's programs held)."""
     return _expert_softmax(logits)
@@ -227,7 +223,7 @@ def expert_softmax(logits: jax.Array) -> jax.Array:
 def _expert_probabilities(logits: jax.Array) -> jax.Array:
     """`expert_softmax`'s value."""
     shifted = jnp.exp(logits - jax.lax.stop_gradient(jnp.max(logits, axis=-1, keepdims=True)))
-    return divided(shifted, compensated_sum(shifted, (shifted.ndim - 1,))[..., None])
+    return shifted / fp32_sum(shifted, (shifted.ndim - 1,))[..., None]
 
 
 def _probabilities_in_dtype(logits: jax.Array) -> jax.Array:

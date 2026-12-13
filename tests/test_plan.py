@@ -919,7 +919,8 @@ def test_a_waiting_window_reports_in_a_run_that_cannot_create_a_process(tmp_path
     own, as each of the site's kernels does (`site/live/container/gateway_manager.py`), here a user
     namespace's, so the policy's 256 threads are its own, beside another process of the test's uid holding
     300 threads, as a host's neighbouring runs do (row 4869: sharing their uid, its threads failed to start,
-    pthread_create's EAGAIN, and the run aborted)."""
+    pthread_create's EAGAIN, and the run aborted). On a host whose kernel gives it no such namespace, it
+    shares the test's uid and keeps the host's thread cap, the policy's filter and other limits held."""
     pytest.importorskip("xprof.convert.raw_to_tool_data", reason="optional profile extra")
     import os
     import subprocess
@@ -929,15 +930,39 @@ def test_a_waiting_window_reports_in_a_run_that_cannot_create_a_process(tmp_path
     import dew
 
     root = Path(dew.__file__).resolve().parents[2]
-    script = f"""
-import importlib.util, os, sys
+    # A uid of its own, mapped to the test's, so the threads the policy counts are this guest's alone.
+    own_uid = ("uid = os.getuid()\n"
+               "os.unshare(os.CLONE_NEWUSER)\n"
+               "with open('/proc/self/uid_map', 'w') as handle:\n"
+               "    handle.write(f'{uid} {uid} 1\\n')\n")
+    source = str(root / "src")
+    path = os.pathsep.join([source, *filter(None, [os.environ.get("PYTHONPATH")])])
+    # A neighbour of the test's uid holding 300 threads, past the policy's 256 for a uid.
+    neighbour = subprocess.Popen([sys.executable, "-c", "import threading, time, sys\n"
+                                  "for _ in range(300): threading.Thread(target=time.sleep, args=(600,), "
+                                  "daemon=True).start()\nprint(flush=True)\ntime.sleep(600)"],
+                                 stdout=subprocess.PIPE, text=True)
+    try:
+        neighbour.stdout.readline()
+        # A kernel may refuse an unprivileged process its user namespace (Ubuntu 24.04's AppArmor restriction,
+        # GitHub's runners) or count RLIMIT_NPROC by uid across them (gVisor): the guest's uid is its own
+        # where a process that takes one as the guest does starts a thread under the policy's cap beside the
+        # neighbour.
+        isolated = subprocess.run([sys.executable, "-c", "import os, resource, threading\n" + own_uid
+                                   + "resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))\n"
+                                   "t = threading.Thread(target=lambda: None); t.start(); t.join()\n"],
+                                  capture_output=True).returncode == 0
+        if not isolated:
+            neighbour.kill()
+            neighbour.wait()
+        # Sharing the test's uid, the guest would have its 256 threads counted with every other thread of the
+        # uid, this host's other runs' among them (row 4869): it keeps the host's cap.
+        capped = "" if isolated else ("limits.PROFILES['train']['processes'] = "
+                                      "resource.getrlimit(resource.RLIMIT_NPROC)[1]\n")
+        script = f"""
+import importlib.util, os, resource, sys
 sys.path.insert(0, {str(root / "tests")!r})
-# A uid of its own, mapped to the test's, so the threads the policy counts are this guest's alone.
-uid = os.getuid()
-os.unshare(os.CLONE_NEWUSER)
-with open("/proc/self/uid_map", "w") as handle:
-    handle.write(f"{{uid}} {{uid}} 1\\n")
-import jax, jax.numpy as jnp, numpy as np, optax
+{own_uid if isolated else ""}import jax, jax.numpy as jnp, numpy as np, optax
 from affine_run import Replaying
 from dew.data.dataset import Loader
 from dew.distributed.placement import MeshSpec
@@ -948,7 +973,7 @@ spec = importlib.util.spec_from_file_location("guest_limits",
                                               {str(root / "site/live/container/guest_limits.py")!r})
 limits = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(limits)
-limits.install("train")
+{capped}limits.install("train")
 model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
                           max_seq_len={SEQ})
 trainer = Trainer(LMObjective(model, seq_len={SEQ}), optax.sgd(1e-2), key=jax.random.key(0),
@@ -959,27 +984,6 @@ text = np.asarray((np.arange({ROWS} * {SEQ + 1}).reshape({ROWS}, {SEQ + 1}) * 7)
 rows = Replaying(lambda position: dict(text=text))
 trainer.fit(Loader(lambda partition: rows, None, None, {ROWS}), steps=3)
 """
-    source = str(root / "src")
-    path = os.pathsep.join([source, *filter(None, [os.environ.get("PYTHONPATH")])])
-    # A neighbour of the test's uid holding 300 threads, past the policy's 256 for a uid.
-    neighbour = subprocess.Popen([sys.executable, "-c", "import threading, time, sys\n"
-                                  "for _ in range(300): threading.Thread(target=time.sleep, args=(600,), "
-                                  "daemon=True).start()\nprint(flush=True)\ntime.sleep(600)"],
-                                 stdout=subprocess.PIPE, text=True)
-    try:
-        neighbour.stdout.readline()
-        # Some container kernels (e.g. gVisor) count RLIMIT_NPROC per UID across user namespaces;
-        # keep the 300-thread neighbour alive only where CLONE_NEWUSER actually isolates it.
-        isolated = subprocess.run([sys.executable, "-c",
-            "import os, resource, threading\n"
-            "uid = os.getuid(); os.unshare(os.CLONE_NEWUSER)\n"
-            "open('/proc/self/uid_map', 'w').write(f'{uid} {uid} 1\\n')\n"
-            "resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))\n"
-            "t = threading.Thread(target=lambda: None); t.start(); t.join()\n"],
-            capture_output=True).returncode == 0
-        if not isolated:
-            neighbour.kill()
-            neighbour.wait()
         subprocess.run([sys.executable, "-"], input=script, text=True, check=True,
                        env={**os.environ, "PYTHONPATH": path})
     finally:

@@ -842,32 +842,3 @@ ROUTED_GATE = Blockwise(8192, 7168, 2048, 256, 128)
 """DeepSeek-V3's routed gate and up at 8192 rows over its 256 experts, a weight block's column scales."""
 ROUTED_DOWN = Blockwise(8192, 2048, 7168, 256, 128)
 """DeepSeek-V3's routed down at 8192 rows (the gate's input gradient's launch extents)."""
-
-class BlockScaled(NamedTuple):
-    """One measured block-scaled launch. A gather, a dense walk without a group table and a
-    finishing epilogue each need their own measurement (`gemm.block_scaled_cell`)."""
-
-    rows: int
-    depth: int
-    width: int
-    groups: int
-    gathered: bool = False
-    dense: bool = False
-    epilogue: tuple | None = None
-
-
-B300_PROJECTIONS = tuple((rows, depth, width) for rows in (8192, 12288)
-                         for depth, width in ((2560, 9216), (9216, 2560), (4096, 12288), (12288, 4096)))
-"""Qwen3.5-4B's and a 9B's MLP projections on a B300 (rows a device, depth, width): each matrix's forward and
-its input gradient, the transposed product."""
-
-MX_CELLS: dict[tuple[str, BlockScaled], str] = {
-    ("sm103", BlockScaled(*shape, 1)): "B300 MXFP8 forward and input gradient"
-    for shape in (*B300_PROJECTIONS, (8192, 4096, 4096), (12288, 4096, 4096))
-}
-"""Products measured faster than decoded XLA, including both orientations of each MLP matrix."""
-
-NVFP4_BLOCK_CELLS: dict[tuple[str, BlockScaled], str] = {
-    ("sm103", BlockScaled(*shape, 1)): "B300 NVFP4 forward and input gradient" for shape in B300_PROJECTIONS
-}
-"""`MX_CELLS`' NVFP4 products (`gemm.nvfp4_block_product`, `gemm.NVFP4_BLOCK_OP`), the NVFP4 recipe's."""

@@ -20,8 +20,8 @@ from model_support import attending
 from placement_cases import LAYOUT, MIN_SHARD, TRAINED, cases, declared
 
 from dew.batch import unboxed
-from dew.distributed.placement import UNSPLIT_AXES, Layout
-from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, mesh_axes
+from dew.distributed.placement import EXPERTS, UNSPLIT_AXES, Layout
+from dew.mesh import EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS, mesh_axes
 from dew.objectives.lm import LMObjective
 from dew.training import Trainer, TrainerAdvanced
 
@@ -51,37 +51,55 @@ def assert_placed(name: str, tree, placement, mesh, table=None) -> None:
             assert not used, (where, spec)
             continue
         if named is None:
-            # The shape's: fsdp on its largest dimension fsdp divides, where one does.
-            assert set(used) <= {FSDP_AXIS, SEQUENCE_AXIS}, (where, spec)
-            divisible = [dim for dim, size in enumerate(leaf.shape) if size % mesh.shape[FSDP_AXIS] == 0]
-            if divisible:
-                largest = max(leaf.shape[dim] for dim in divisible)
-                (dim,) = [dim for dim, entry in enumerate(per_dim) if FSDP_AXIS in entry]
-                assert leaf.shape[dim] == largest, (where, spec)
+            # The shape's: fsdp, with expert beside it (`placement.STATE_AXES`), on its largest dimension
+            # the two divide, else fsdp alone on its largest fsdp divides, where one does.
+            assert set(used) <= {EXPERT_AXIS, FSDP_AXIS, SEQUENCE_AXIS}, (where, spec)
+            for group in (mesh.shape[FSDP_AXIS] * mesh.shape[EXPERT_AXIS], mesh.shape[FSDP_AXIS]):
+                divisible = [dim for dim, size in enumerate(leaf.shape) if size % group == 0]
+                if divisible and group > 1:
+                    largest = max(leaf.shape[dim] for dim in divisible)
+                    (dim,) = [dim for dim, entry in enumerate(per_dim) if entry]
+                    assert leaf.shape[dim] == largest, (where, spec)
+                    break
             else:
                 assert not used, (where, spec)
         else:
             # Each dimension is split by the first rule of its name, in the layout's order, whose live axes
             # divide it and are held by no other dimension: none stays whole while such a rule is left, none
             # is split by a later rule or over axes no rule of its name names (`dew.mesh.logical_spec`: a
-            # declared leaf takes no shape fallback, and flax gives each axis to one dimension).
+            # declared leaf takes no shape fallback, and flax gives each axis to one dimension). A leaf whose
+            # rules split it over no expert axis is stored over expert with fsdp, the two read as one fsdp
+            # axis of both sizes (`placement.state_spec`), so each expert device holds a share of it.
+            sizes = dict(mesh.shape)
+            stored = [EXPERT_AXIS in entry and name != EXPERTS
+                      for entry, name in zip(per_dim, named, strict=True)]
+            if any(stored):
+                sizes.update({FSDP_AXIS: sizes[FSDP_AXIS] * sizes[EXPERT_AXIS], EXPERT_AXIS: 1})
+                per_dim = [entry if not joined else
+                           tuple(FSDP_AXIS if axis == EXPERT_AXIS else axis for axis in entry
+                                 if axis != EXPERT_AXIS or FSDP_AXIS not in entry)
+                           for entry, joined in zip(per_dim, stored, strict=True)]
             for dim, (entry, size) in enumerate(zip(per_dim, leaf.shape, strict=True)):
                 held = {axis for other, axes in enumerate(per_dim) if other != dim for axis in axes}
-                assert entry == first_free(named[dim], size, mesh, held), (where, named, spec)
+                assert entry == first_free(named[dim], size, sizes, held), (where, named, spec)
+            joinable = (not any(stored) and EXPERT_AXIS not in used and FSDP_AXIS in used
+                        and leaf.shape[next(dim for dim, entry in enumerate(per_dim) if FSDP_AXIS in entry)]
+                        % (mesh.shape[FSDP_AXIS] * mesh.shape[EXPERT_AXIS]) == 0)
+            assert not joinable, (where, named, spec)
 
 
-def first_free(name: str | None, size: int, mesh, held: set[str]) -> tuple[str, ...]:
-    """The live mesh axes of the first rule of `name` on `mesh` whose axes divide `size` and none of which
-    `held` holds, in the rule's order; empty for an undeclared dimension, a name whose rule keeping it whole
-    comes first, or one no such rule is left of (`dew.mesh.logical_spec` drops the axes of size one and sets
-    aside a rule that does not divide its dimension)."""
+def first_free(name: str | None, size: int, sizes, held: set[str]) -> tuple[str, ...]:
+    """The live mesh axes of the first rule of `name` over a mesh of axis `sizes` whose axes divide `size` and
+    none of which `held` holds, in the rule's order; empty for an undeclared dimension, a name whose rule
+    keeping it whole comes first, or one no such rule is left of (`dew.mesh.logical_spec` drops the axes of
+    size one and sets aside a rule that does not divide its dimension)."""
     for rule, assignment in RULES if name is not None else ():
         if rule != name:
             continue
         if assignment is None:
             return ()
-        live = tuple(axis for axis in mesh_axes(assignment) if mesh.shape.get(axis, 1) > 1)
-        if live and not set(live) & held and size % math.prod(mesh.shape[axis] for axis in live) == 0:
+        live = tuple(axis for axis in mesh_axes(assignment) if sizes.get(axis, 1) > 1)
+        if live and not set(live) & held and size % math.prod(sizes[axis] for axis in live) == 0:
             return live
     return ()
 
@@ -118,6 +136,28 @@ def test_each_parameter_is_placed_by_its_declared_axes(name):
         assert jax.tree.leaves(moment) == jax.tree.leaves(placed.variables["params"]), name
     assert jax.tree.leaves(placed.ema) == jax.tree.leaves(placed.variables), name
     assert tuple(adam.count.spec) == (), name
+
+
+@pytest.mark.mesh(devices=8)
+def test_an_expert_meshs_dense_state_is_stored_in_shares_over_its_expert_devices():
+    """On a mesh whose only parameter axis is expert (a mixture's expert parallelism), each leaf the layout
+    splits is split over the expert devices: the experts of a bank apart, and every dense weight, the
+    embedding and the head stored in shares as fsdp would store them (row 16509: the rules placed them on
+    fsdp alone, which such a mesh has none of, so each device held them whole)."""
+    from dew.distributed.placement import MeshSpec
+    from dew.mesh import spec_axes
+
+    mesh = MeshSpec(expert=4).build(jax.devices()[:8])
+    module, args, kwargs = cases()["decoder+shared_gate"]()
+    variables = jax.eval_shape(functools.partial(module.init, **kwargs), jax.random.key(0), *args)
+    placement = Layout(min_shard=MIN_SHARD).shardings(mesh, variables)
+    assert_placed("decoder+shared_gate", variables, placement, mesh)
+    leaves = jax.tree_util.tree_leaves_with_path(unboxed(variables))
+    whole = [jax.tree_util.keystr(path) for (path, leaf), sharding in zip(leaves, jax.tree.leaves(placement),
+                                                                          strict=True)
+             if math.prod(leaf.shape) >= MIN_SHARD and any(size % 4 == 0 for size in leaf.shape)
+             and EXPERT_AXIS not in spec_axes(sharding.spec)]
+    assert not whole, whole
 
 
 @pytest.mark.mesh(devices=8)

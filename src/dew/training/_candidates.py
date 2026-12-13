@@ -434,7 +434,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     # Bind both companion lowerings to this reader's trainer. Cached candidates carry neither
     # callbacks nor device arrays, and a companion must not retain its parent lowering.
     def companion(program, *inputs):
-        return lambda: program._targeted_trace(*inputs).lower(lowering_platforms=platforms)
+        return lambda: program.trace(*inputs).lower(lowering_platforms=platforms)
 
     sampled = commit = None
     if stepping.settings.inspection is not None:
@@ -564,7 +564,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     programs: list[jcore.Jaxpr] = []
 
     def kept_trace(*arguments):
-        made = jitted._targeted_trace(*arguments)
+        made = jitted.trace(*arguments)
         programs[:] = [made.jaxpr.jaxpr.replace()]
         return made
 

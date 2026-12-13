@@ -94,7 +94,7 @@ FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kern
 FOREIGN |= {"dew.nn.kernels.templates.operation_work": ("dew.nn.kernels.templates.emission",
                                                         "dew.nn.kernels.generation", "dew.nn.division",
                                                         "dew.nn.derivatives", "dew.nn.precision"),
-            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.binades", "dew.nn.derivatives")}
+            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.derivatives")}
 FOREIGN |= {"dew.nn.kernels.templates.cost": ("dew.nn.kernels.generation",
                                               "dew.nn.kernels.templates.resources")}
 # A product's mode (`templates.product_modes`) is priced from the targets' facts and JAX's precision values
@@ -191,27 +191,6 @@ def test_a_lazy_packages_listing_names_what_it_exports():
               "assert not any(missing.values()), missing\n")
     subprocess.run([sys.executable, "-c", script], check=True,
                    env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)})
-
-
-DIVIDED = """
-import os
-import dew
-print("-nvptx-prec-divf32" in os.environ.get("XLA_FLAGS", ""))
-"""
-"""`import dew` in a process of its own, printing whether XLA's flags name the GPU's fp32 division."""
-
-
-def test_importing_dew_names_no_division_of_the_cuda_compiler():
-    """`import dew` names no NVPTX division option in XLA's flags (`-nvptx-prec-divf32`), whatever plugin is
-    installed: a division a program asks to round to nearest states it in its own program
-    (`dew.nn.division.divided_exactly`), which its compile alone takes (`compiling.targeted`), so no other
-    program pays for it and no TPU's LLVM, which has no NVPTX backend and exits on the option (row 12017),
-    is given it."""
-    environ = {name: value for name, value in os.environ.items() if name != "XLA_FLAGS"}
-    run = subprocess.run([sys.executable, "-c", DIVIDED], capture_output=True, text=True, timeout=120,
-                         env={**environ, "PYTHONPATH": str(SOURCE)})
-    assert run.returncode == 0, run.stderr
-    assert run.stdout.split()[-1] == "False", run.stdout
 
 
 def test_the_release_version_is_read_from_a_module_import_dew_does_not_run():

@@ -4,7 +4,6 @@ Qwix-dependent tests skip without the package; the value's refusals run
 everywhere, since construction never imports it.
 """
 
-import dataclasses
 import functools
 import os
 import subprocess
@@ -20,7 +19,6 @@ import optax
 import pytest
 from lane_environment import without_flags
 from flax import linen as nn
-from interop_support import extract_fixture
 from model_support import attending, compiled_apply, float64_twin, initialized, parameter_loss
 from reference_error import as_given, assert_as_exact, dew_path, widened, with_gradients
 from token_support import token_rows
@@ -313,34 +311,6 @@ def test_a_quantized_text_task_matches_qwix_direct_logits_and_generation(dtype, 
     print(f"{jax.default_backend()} {dtype} weight_only={weight_only}: Qwix logit error=0; "
           f"bf16 greedy token agreement={int(matches.sum())}/{matches.size}; "
           f"whole continuations={int(matches.all(axis=1).sum())}/{matches.shape[0]}")
-
-
-FLUX_BLOCKS = (r".*transformer_blocks_\d+/(attn/(to_|add_).+|ff.*)",)
-"""The FLUX blocks' projections and feed-forwards, at `flux_task`'s 64 features."""
-
-
-def flux_source(root: Path):
-    """The tiny FLUX source's text-to-image task, unpacked under `root`: a
-    matmul-only denoiser beside CLIP and T5 towers and a VAE. Its denoiser
-    is widened to 64 features over freshly drawn weights: the source's 24
-    make int8 GEMMs cuBLAS 13 refuses on an A100, as do its 16-wide inputs
-    and outputs, which `FLUX_BLOCKS` leaves in float."""
-
-    from dew.interop.pretrained import Pretrained
-
-    extract_fixture(Path(__file__).parent / "fixtures/flux_source.tar.xz", root)
-    task = Pretrained.load(root / "pipeline", dtype="float32").text_to_image()
-    model = task.model.clone(heads=2, head_dim=32, axes_dims_rope=(8, 12, 12))
-    example = task.prepare("", key=0, steps=1)
-    params = nn.unbox(model.init(jax.random.key(0), example.noise, jnp.zeros(example.noise.shape[:1]),
-                        **example.conditions))["params"]
-    return dataclasses.replace(task, model=model, variables={**task.variables, "params": params})
-
-
-@pytest.fixture(scope="module")
-@attending("xla")
-def flux_task(tmp_path_factory):
-    return flux_source(tmp_path_factory.mktemp("flux"))
 
 
 def test_quantizing_host_weights_keeps_numpy_storage_and_matches_qwix():
@@ -763,8 +733,9 @@ def test_an_int8_attention_blocks_auto_attention_is_its_rules_where_a_cell_decla
     assert owned and not owned & _whole_product_kernels(), owned
 
 
-@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
-@pytest.mark.parametrize("step", ["decode", "mixed"])
+# Each stack form and each step once: the layers' iteration and the step's rows are apart in the code.
+@pytest.mark.parametrize(("step", "stack_scan"), [("decode", "plain"), ("mixed", "scanned")],
+                         ids=["decode-plain", "mixed-scanned"], indirect=["stack_scan"])
 def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention(step, stack_scan):
     """A paged CausalTransformer (16-slot pages, 4 query heads over 2, 64 wide, bf16) through a decode step
     and a mixed serving step (`Admitted`: rows decoding beside an admitted prompt), traced for a B200 on its

@@ -149,7 +149,7 @@ from dew.objectives.lm.chunked import (
 )
 from dew.objectives.lm.head import HeadedObjective
 from dew.objectives.lm.stacking import stacked_scores
-from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, weighed
+from dew.objectives.passes import PassReports, PassWeighting, PassWeights, exiting, exits_weighed, weighed
 from dew.objectives.refinement import (
     RefinementLoss,
     mass_weighted,
@@ -809,8 +809,14 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return self._scored_trunk(model)
 
     def _scored_trunk(self, model):
-        """An exit-scored walk and its queries must accept the same held parameters."""
-        return exiting(model) if self._reads_exits(model) else model
+        """An exit-scored walk and its queries must accept the same held parameters: `model` as a training
+        step runs it (`_weighing`)."""
+        return exiting(model, self._weighing(train=True)) if self._reads_exits(model) else model
+
+    def _weighing(self, *, train: bool) -> PassWeights | None:
+        """The weights whose passes a step's exits run (`exits_weighed`), a validation's every pass."""
+        return exits_weighed(self.pass_weights, every=not train, exit_entropy=self.exit_entropy,
+                             refinement=self.refinement)
 
     def model_flops(self, model, batch: Batch) -> float:
         """Hidden states plus predictions within real documents; never padded logits."""
@@ -861,19 +867,17 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
     def _head_passes(self, model) -> int:
         """How many passes' states the head scores: each pass's where the loss reads every exit
         (`_reads_exits`), the last's alone otherwise."""
-        return model.loop.steps if self._reads_exits(model) else 1
+        return self._scored_trunk(model).loop.exiting_passes + 1 if self._reads_exits(model) else 1
 
-    def _weights_over(self, model, ran: Sequence[jax.Array | bool] = (),
+    def _weights_over(self, model, count: int, ran: Sequence[jax.Array | bool] = (),
                       dtype: jax.typing.DTypeLike = jnp.float32) -> Sequence[float | jax.Array]:
-        """Each pass's weight in the loss over `model`'s passes (`PassWeights.over`), where it weighs them;
-        where a count given per call ran some of them (`ran` traced), over those that ran, in the terms'
-        `dtype` (`PassWeights.ran`)."""
+        """The weights of `count` exits' terms in the loss over `model`'s passes (`PassWeights.scored`), where
+        it weighs them; where a count given per call ran some of them (`ran` traced), over those that ran, in
+        the terms' `dtype` (`PassWeights.ran`)."""
         assert self.pass_weights is not None
         if not all(isinstance(each, bool) for each in ran):
             return self.pass_weights.ran(ran, dtype)
-        weights = self.pass_weights.over(model.loop.steps)
-        assert weights is not None, "the loss weighs a pass before the last"
-        return weights
+        return self.pass_weights.scored(model.loop.steps, count)
 
     def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
         """`Objective.looped`: its decoder, every pass exiting where the loss scores each exit
@@ -1121,7 +1125,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             passes = {name: value for name, value in given if value is not None}
             hidden, gathered = self._hidden_states(params, inputs, train, rngs, opened,
                                                    {**packing, **replay, **passes}, layers, progress,
-                                                   exiting(self.model) if exits else None)
+                                                   exiting(self.model, self._weighing(train=train))
+                                                   if exits else None)
         before = self._predecessors(prepared, depths)
         if before is not None:
             # Each target's state its predecessor's, a document's first token's its parent's last.
@@ -1895,7 +1900,7 @@ class LMObjective(TokenScorer):
         if passes is not None and self.exit_entropy is None:
             # Each pass's cross entropy at its weight in the last pass's place, over the same counted targets:
             # where a count given per call ran some of the passes, over those alone (`PassWeights.ran`).
-            term = weighed(self._weights_over(self.model, passes[3], width), passes[0])
+            term = weighed(self._weights_over(self.model, len(passes[0]), passes[3], width), passes[0])
             units = shares(term, weights)
             prediction = Ratio(self.row_mean(term, batch, weights=weights).total, mass)
         elif passes is not None and self.exit_entropy is not None:

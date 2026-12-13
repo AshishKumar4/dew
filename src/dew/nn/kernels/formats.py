@@ -360,6 +360,18 @@ def _source_blocks(x, depth, transpose):
     return x.reshape(*x.shape[:axis], x.shape[axis] // depth, depth, *x.shape[axis + 1:]), axis + 1
 
 
+def mxfp8_normalized(blocks: jax.Array, axis: int, dtype) -> tuple[jax.Array, jax.Array]:
+    """OCP MX's normalization of each block of `blocks` (its values along `axis`): the values times their
+    E8M0 scale's exact reciprocal power in `dtype`, the scale their largest binary exponent less eight, and
+    the scale bytes, kept along `axis` (`mxfp8_scale_bytes` of `largest_magnitude`). Even the least scale's
+    reciprocal is normal: a float32 peak's exponent is at most 127, so its reciprocal scale's lies in [-119,
+    127], and float64 holds the whole E8M0 range; no subnormal divisor is formed. Rounding to E4M3 is each
+    caller's own (XLA's convert, a launch's saturating one)."""
+    peak = largest_magnitude(blocks, axis, keepdims=True)
+    exponent, stored = mxfp8_scale_bytes(peak.astype(dtype))
+    return blocks.astype(dtype) * exact_power2(-exponent, dtype), stored
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MxFp8:
@@ -396,12 +408,8 @@ class MxFp8:
         if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
             x = x.astype(wide)
         blocks, axis = _source_blocks(x, formats_of.MXFP8.depth, transpose)
-        peak = largest_magnitude(blocks, axis, keepdims=True)
-        exponent, stored = mxfp8_scale_bytes(peak.astype(wide))
-        # Even the least scale's reciprocal is normal. A float32 peak's exponent is at
-        # most 127, hence its reciprocal scale exponent lies in [-119, 127]. For float64
-        # the entire E8M0 range is normal. Never materialize a subnormal divisor.
-        scaled = (blocks.astype(wide) * exact_power2(-exponent, wide)).reshape(x.shape)
+        scaled, stored = mxfp8_normalized(blocks, axis, wide)
+        scaled = scaled.reshape(x.shape)
         scales = jax.lax.bitcast_convert_type(stored.squeeze(axis).astype(jnp.uint8), formats_of.MXFP8.scale)
         if transpose:
             scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)

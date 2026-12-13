@@ -1,10 +1,9 @@
 """What the policy-gradient suites share: a position-wise policy with the
 causal stack's scoring contract, verl's token-mean reduction of the
 surrogate terms they check `dew.rl` against, and an asynchronous scheduler's
-scripted source and publisher."""
+publisher."""
 
 import functools
-from concurrent.futures import Future
 
 import jax
 import jax.numpy as jnp
@@ -106,37 +105,6 @@ def recorded_grpo_config(tmp_path, *cli: str, prompt: str = "hi there " * 8, **o
     return LMRunConfig.cli(["--trainer.steps", "1", "--trainer.checkpoint-dir", str(tmp_path),
                             "--trainer.compilation-cache-dir", "None", "--trainer.multi-host", "False",
                             "--trainer.log-every", "1", *cli], default=default)
-
-
-class ScriptedSource:
-    """An asynchronous scheduler's source (`dew.objectives.rl.scheduler.Asynchronous`) whose sessions
-    `drawn(task, sample, version)` draws at once, each submitted call's future done; a cancel cancels
-    them."""
-
-    def __init__(self, drawn):
-        self.drawn = drawn
-
-    def submit(self, task, samples, *, version, key):
-        futures = []
-        for sample in range(samples):
-            future = Future()
-            future.set_result(self.drawn(task, sample, version))
-            futures.append(future)
-        return futures
-
-    def cancel(self, futures):
-        for future in futures:
-            future.cancel()
-
-
-class Published:
-    """An asynchronous scheduler's publisher that serves no weights: it takes each version published as
-    loaded."""
-
-    version = 0
-
-    def load(self, variables, version):
-        self.version = version
 
 
 def rollout_prompts() -> dict:

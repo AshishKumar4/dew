@@ -1828,7 +1828,7 @@ class CausalTransformer(LinearProducts):
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
                     backprop_steps: int | None = None, remat: bool | None = None,
                     implicit: bool | None = None, exit_gate: bool | None = None,
-                    exit_threshold: float | None = None, exits: bool | None = None,
+                    exit_threshold: float | None = None, exits: bool | tuple[int, ...] | None = None,
                     theta_passes: int | None = None, messages: CrossPass | None = None) -> Self | None:
         """This model with its loop run `steps` times (None keeps its count), over the block `layers`
         where given (None keeps its block). `backprop_steps` sets how many final passes train through,
@@ -1859,8 +1859,14 @@ class CausalTransformer(LinearProducts):
                                  "block's input: add messages to a decoder that runs its block once")
             # A loop of one pass never ran its step norm; its passes now enter at the block's input.
             options['step_norm'] = False
-        return self.clone(loop=dataclasses.replace(self.loop, steps=steps or self.loop.steps,
-                                                   layers=layers or self.loop.layers, **options))
+        count = steps or self.loop.steps
+        if exits is None and isinstance(self.loop.exits, tuple) and count != self.loop.steps:
+            # The scored passes it keeps are the earlier passes of its new count (a phased fit's phase of
+            # fewer passes, `training.phase_passes`), none of them `False` (`Loop`); `exits` stated is held
+            # to that count as given.
+            options['exits'] = tuple(step for step in self.loop.exits if step < count - 1)
+        return self.clone(loop=dataclasses.replace(self.loop, steps=count, layers=layers or self.loop.layers,
+                                                   **options))
 
     @nn.nowrap
     def with_loop(self, loop: Loop | None) -> Self:
