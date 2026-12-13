@@ -569,8 +569,11 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     rows = tuple(Side(vector.astype(jnp.float32), ("rows",))
                  for vector in (targets, peaks, masses, rests, d_loss, d_partition))
     columns = Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))
-    # Interpreted where the call's fused loss is (a host's, named; `mosaic_linear_ce`), as its launches.
-    d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
-                         epilogue=Hook(_logits_cotangent, (*rows, columns)), interpret_on_cpu=True)
-    d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32, interpret_on_cpu=True)
-    return d_states, gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32, interpret_on_cpu=True)[0]
+    # Interpreted where the call's fused loss is (a host's, named; `mosaic_linear_ce`), its target the
+    # interpreted GPU's, as its launches.
+    with xla_products.interpreted_context(interpret_on_cpu=True):
+        d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
+                             epilogue=Hook(_logits_cotangent, (*rows, columns)), interpret_on_cpu=True)
+        d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32, interpret_on_cpu=True)
+        d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32, interpret_on_cpu=True)[0]
+    return d_states, d_matrix

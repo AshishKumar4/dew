@@ -196,3 +196,31 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
     assert products == (set() if biased else {"mosaic"}), products
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, f"bf16 head{' biased' if biased else ''} fused",
                     seeds=32, truth_fn=as_given(truth))
+
+
+def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
+    """A plain bf16 head's gradients on its fused loss named on a host (`linear_ce='mosaic'`, no GPU assumed):
+    its launches, the backward's products among them (`linear_ce.head_tile_gradients`), run interpreted on
+    the interpreted GPU, and its gradients are the unfused loss's (operands of eighths: every product's sum
+    exact in any order, each logit and its cotangent rounding alike)."""
+    tokens, features, vocab = 64, 32, 80
+    keys = jax.random.split(jax.random.key(3), 3)
+    hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                     for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+    targets = jax.random.randint(keys[2], (tokens,), 0, vocab)
+
+    def gradients(kernel):
+        def loss(hidden, table):
+            head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
+            losses = chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(32, 48), predict=False)[0]
+            return losses.sum()
+
+        with generation.chosen(linear_ce=kernel), generation.routes() as routes:
+            pulled = jax.grad(loss, argnums=(0, 1))(hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16))
+        return pulled, [route.kernel for route in routes if route.choice == "linear_ce"]
+
+    (d_hidden, d_table), taken = gradients("mosaic")
+    (want_hidden, want_table), _ = gradients("xla")
+    assert taken == ["mosaic", "mosaic"], taken
+    for got, want in ((d_hidden, want_hidden), (d_table, want_table)):
+        np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32), rtol=1e-2)

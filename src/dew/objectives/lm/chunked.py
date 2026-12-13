@@ -666,7 +666,7 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                     jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), product_matrix,
                     jax.lax.dynamic_slice_in_dim(labels, start, size) - first, token_peak, token_mass,
                     token_rest, token_loss, token_partition)
-                cap_tile, terms_tile = None, d_tile
+                cap_tile, terms_tile = None, _Columns(None, None)
             else:
                 states = rounded_operand(jax.lax.dynamic_slice_in_dim(
                     flat, start, size).astype(work), operands)
