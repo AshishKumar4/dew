@@ -1456,12 +1456,15 @@ def model_flops_utilization(
     return flops_per_step / step_time / peak
 
 
-def roofline(program: jax.stages.Lowered, target: "GpuTarget") -> float | None:
-    """The seconds one call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak and its
-    bytes over its memory's rate, as XLA's cost analysis counts them in its HLO before it optimizes, read by
-    this process's CPU client, which needs no device of `program`'s target (a compile-only GPU's backend
-    counts none) and counts every target's program alike by its shapes; None where `target` states neither
-    rate, the process holds no CPU client (a run restricted to its GPUs) or the analysis counts nothing."""
+def roofline(program: jax.stages.Lowered, target: "GpuTarget", share: float = 1.0,
+             replicated: int = 0) -> float | None:
+    """The seconds one device's call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak
+    and its bytes over its memory's rate, as XLA's cost analysis counts them in its whole HLO before it
+    partitions it: `share` of each, the device's share of its rows, but the `replicated` bytes every device
+    reads whole (its weights, gathered); read by this process's CPU client, which needs no device of
+    `program`'s target (a compile-only GPU's backend counts none) and counts every target's program alike by
+    its shapes. None where `target` states neither rate, the process holds no CPU client (a run restricted
+    to its GPUs) or the analysis counts nothing."""
     from jax._src import xla_bridge
 
     peak, rate, client = target.bf16_peak, target.memory_rate, xla_bridge.backends().get("cpu")
@@ -1475,4 +1478,6 @@ def roofline(program: jax.stages.Lowered, target: "GpuTarget") -> float | None:
     counted = bindings.hlo_module_cost_analysis(client, module.as_hlo_module())
     if not counted:
         return None
-    return max(float(counted.get("flops", 0.0)) / peak, float(counted.get("bytes accessed", 0.0)) / rate)
+    moved = float(counted.get("bytes accessed", 0.0))
+    return max(float(counted.get("flops", 0.0)) * share / peak,
+               (max(moved - replicated, 0.0) * share + min(replicated, moved)) / rate)

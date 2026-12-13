@@ -54,7 +54,6 @@ from dew.nn.protocols import (
     WHOLE_LOGITS,
     Looped,
     RecomputeStatement,
-    StatesRecompute,
 )
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -548,19 +547,21 @@ class Ladder[LossT, EffectsT]:
 
 
 def _stated(rung: Rung) -> RecomputeStatement | None:
-    """What `rung`'s model recomputes (`StatesRecompute`), None where none of its modules states it or two
-    state otherwise: their values share one scope (`RUNG_SCOPE`), which tells no module's from another's."""
-    stated = {module.recompute_statement() for module in rung.modules if isinstance(module, StatesRecompute)}
-    return next(iter(stated)) if len(stated) == 1 else None
+    """What `rung`'s model recomputes (`keeping.stated`)."""
+    return keeping.stated(rung.modules)
 
 
 def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
-    """The seconds an update of `candidate`'s step at `split` microbatches takes at most (`roofline`): its
+    """The seconds an update of `candidate`'s step at `split` microbatches takes a device at most
+    (`roofline`, at the device's share of its rows, `Candidate.share`, its weights read whole): its
     microbatch's program each, its commit's once where it commits apart (`Candidate.commit`); None where
     `target` prices neither. A commit in each microbatch's program, a conditional's branch, is priced in
     each, which weighs only against more microbatches."""
-    program = None if candidate.program is None else roofline(candidate.program, target)
-    commit = None if candidate.commit is None else roofline(candidate.commit(), target)
+    weights = sum(math.prod(leaf.shape) * leaf.dtype.itemsize
+                  for leaf in jax.tree.leaves(candidate.prepared.variables.get("params", {})))
+    program = None if candidate.program is None else roofline(candidate.program, target, candidate.share,
+                                                              weights)
+    commit = None if candidate.commit is None else roofline(candidate.commit(), target, candidate.share)
     if program is None or (candidate.commit is not None and commit is None):
         return None
     return split * program + (commit or 0.0)
@@ -1759,14 +1760,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates
         faster than the fit `priced` reads (`Priced`), every process alike."""
-        key = (split, self.rung())
+        key, measured = (split, self.rung()), None
         if key not in self.lowered:
-            with handed(self.ahead):
+            # Its lowering's work recorded as its probe's, which its compile reads on (`initial`).
+            measured = _ProbeCosts(), Recorded()
+            with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
                 self.lowered[key] = self.lowering(split)
         seconds = update_seconds(self.lowered[key], split, priced.target)
         cost = None if seconds is None else seconds + split * priced.gathered
         if not all(self.gather(cost is not None and cost < priced.seconds)):
             return False
+        if measured is not None:
+            self.initial = measured
         _log.info("the step fit at %d microbatches updates in %.3g s by its roofline; compiling it at %s at "
                   "%d, %.3g s", priced.split, priced.seconds, self.rung(), split, cost)
         return True

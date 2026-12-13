@@ -19,7 +19,7 @@ from jax.core import ShapedArray
 from dew.nn import programs
 from dew.nn.backbones.decoder_block import RematPolicy
 from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
-from dew.nn.protocols import StatesRecompute
+from dew.nn.protocols import RecomputeStatement, StatesRecompute
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, RESIDUALS, Residual
 
 MICROBATCH_ROWS = "microbatch_rows"
@@ -545,14 +545,19 @@ delta rule's projections, decay, inverse and memory, an in-context memory's carr
 replays its sequential scan or conv, which reads memory far more than it computes (`FitSearch.lighter`)."""
 
 
+def stated(modules: Sequence[nn.Module]) -> RecomputeStatement | None:
+    """What `modules` recompute (`StatesRecompute`), None where none of them states it or two state otherwise:
+    their values share one scope (`RUNG_SCOPE`), which tells no module's from another's."""
+    said = {module.recompute_statement() for module in modules if isinstance(module, StatesRecompute)}
+    return next(iter(said)) if len(said) == 1 else None
+
+
 def recurrent_drops(modules: Sequence[nn.Module]) -> frozenset[str] | None:
-    """The recurrence's values (`RECURRENT`) `modules` mark that their remat recomputes, None where no one
-    statement says what they recompute (`StatesRecompute`)."""
-    stated = {module.recompute_statement() for module in modules if isinstance(module, StatesRecompute)}
-    if len(stated) != 1:
+    """The recurrence's values (`RECURRENT`) `modules` mark that their remat recomputes (`stated`), None
+    where no one statement says what they recompute."""
+    said = stated(modules)
+    if said is None:
         return None
-    (said,) = stated
     marks: frozenset[str] = frozenset().union(*(module.marked_residuals() for module in modules
                                                 if isinstance(module, MarksResiduals)))
-    marked = RECURRENT & marks
-    return marked.intersection(said.recompute) if said.save is None else marked - said.save
+    return frozenset(name for name in RECURRENT & marks if said.drops(said.scope, (name,)))

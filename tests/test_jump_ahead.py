@@ -289,3 +289,6 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     recurrence = {"scan", "conv"}
     assert (not recurrence & set(lists["recompute"]) if lists.get("recompute")
             else recurrence <= set(lists["save"])), (whole4, kept2, asked)
+    # Its compile's probe holds the work of the lowering its pricing made: its trace's algebra passes.
+    settled = next(probe for probe in plan["probes"] if probe["fits"] and probe["split"] == 2)
+    assert settled["work"]["passes"] > 0, settled["work"]
