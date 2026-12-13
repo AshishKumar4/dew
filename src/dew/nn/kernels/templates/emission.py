@@ -1208,9 +1208,7 @@ class _Counting:
         elif (expanded := self.expanded(equation)) is not None:
             return self.expansion(*expanded, values, given)
         elif primitive in _ACROSS_CLUSTER:
-            stored = primitive is gpu.async_store_smem_p
-            moved = _bytes(equation.invars[0].aval) if stored else _CLUSTER_ANSWER
-            self.add(Work(shared_bytes=moved) + self.controlled(equation))
+            self.add(Work(shared_bytes=self.across_cluster(equation)) + self.controlled(equation))
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
         elif primitive not in FREE:
@@ -1249,6 +1247,18 @@ class _Counting:
         else:
             return Work()
         return Work(control=issued * self.threads)
+
+    def across_cluster(self, equation) -> int:
+        """The shared-memory bytes this warpgroup's step across a cluster moves (`_ACROSS_CLUSTER`): a peer
+        store its value's; a launch control query its answer's read; an ask its answer's one write into its
+        CTA, which only the first warpgroup along the ask's collective thread axes expects (the others
+        arrive alone, as `plgpu.try_cluster_cancel` lowers)."""
+        if equation.primitive is gpu.async_store_smem_p:
+            return _bytes(equation.invars[0].aval)
+        if equation.primitive is gpu.query_cluster_cancel_p:
+            return _CLUSTER_ANSWER
+        threads = [axis for axis in equation.params["collective_axes"] if axis not in self.shared.cluster]
+        return _CLUSTER_ANSWER if all(self.place(axis) in (0, None) for axis in threads) else 0
 
     @property
     def threads(self) -> int:

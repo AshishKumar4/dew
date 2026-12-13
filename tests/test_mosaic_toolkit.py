@@ -1925,9 +1925,9 @@ def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
 
     lowered = lowered_for(summed, (), "sm100")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
-    # The partner's part crosses the cluster as shared-memory bytes the count prices.
-    counted = _counted(summed, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2})
-    assert counted.shared_bytes >= 64 * 128 * 4
+    # The partner's part crosses the cluster as shared-memory bytes the count prices, its role's alone.
+    _, partner = _counted(summed, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2}).roles
+    assert partner.fixed.shared_bytes == 64 * 128 * 4
 
 
 @INTERPRETS
@@ -1980,23 +1980,24 @@ def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
 
 
 def _counted(kernel, target: str, **settings):
-    """`kernel`'s body as the counter counts a launch's (`emission.emitted`) on `target`: its fixed work."""
+    """`kernel`'s body as the counter counts a launch's (`emission.emitted`) on `target`, in a kernel's
+    forms (so its controls are priced as its architecture lowers them): each role's work."""
     from jax.extend import core as jcore
 
-    from dew.nn.kernels.templates import emission
+    from dew.nn.kernels.templates import emission, operation_work
 
     closed = jax.make_jaxpr(kernel)()
     (body,) = [inner for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS
                for inner in jcore.jaxprs_in_params(eqn.params)]
     with generation.assumed(target):
-        return emission.emitted(body, **settings).fixed
+        return emission.emitted(body, **settings, forms=operation_work.APPROXIMATE_FORMS)
 
 
 def test_a_launch_claiming_pending_tiles_lowers_and_is_counted():
     """A launch whose programs claim pending tiles as they free (`plgpu.dynamic_scheduling_loop`, a B200's
-    cluster launch control) lowers and is counted, each claim's ask and read of its 16-byte answer
-    (`emission`'s `_ACROSS_CLUSTER`) priced with the walk (row 16566: a persistent launch's tiles balanced
-    as it runs, with no second protocol beside JAX's)."""
+    cluster launch control) lowers and is counted, each claim's read of its 16-byte answer and its one write
+    a CTA (`emission`'s `_ACROSS_CLUSTER`) priced with the walk (row 16566: a persistent launch's tiles
+    balanced as it runs, with no second protocol beside JAX's)."""
     from dew.nn.kernels.lowered import kernel_calls
 
     row = (128,)
@@ -2021,4 +2022,7 @@ def test_a_launch_claiming_pending_tiles_lowers_and_is_counted():
                            compiler_params=mosaic.compiler_params())
     lowered = lowered_for(claimed, (), "sm100")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
-    assert _counted(claimed, "sm100", warpgroups=2, axis="wg").shared_bytes >= 2 * 16
+    # The warpgroup that stages no output: its ask (its CTA's answer written once, for the first warpgroup)
+    # and its query's read of the answer.
+    _, asking = _counted(claimed, "sm100", warpgroups=2, axis="wg").roles
+    assert asking.fixed.shared_bytes == 16
