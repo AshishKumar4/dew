@@ -519,7 +519,8 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
                 residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
-                grouped_terms=tiles.grouped_terms, alone=not keeps, runs=aligned, rounded=rounded)
+                grouped_terms=tiles.grouped_terms, claims=tiles.claims, alone=not keeps, runs=aligned,
+                rounded=rounded)
     # Recorded where an `observed()` block is active outside tile planning (`PLANNED`).
     if (observing := _OBSERVED.get()) is not None and PLANNED.get() is None:
         observing.append(call)

@@ -73,12 +73,13 @@ from dew.nn.kernels.templates import (
     outputs,
     product,
     resources,
+    ring_family,
     rings,
     swizzling,
 )
 from dew.nn.kernels.templates.cost import Stated, stored
 from dew.nn.kernels.templates.operands import Issuer, Parts
-from dew.nn.kernels.templates.persistent import Scheduled
+from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS, Scheduled
 from dew.nn.kernels.templates.recurrence.table import Table
 from dew.nn.kernels.templates.resources import largest_live_set
 
@@ -230,6 +231,9 @@ class Tiles:
     """Whether the states walk takes a key block a program of a write gated on its keys (`Call.gated_keys`,
     `states._split_keys`): derived at the walk's value block and walkers where the split runs in one wave or
     on a family without a producer (`template.Mosaic._split`)."""
+    claims: bool = dataclasses.field(default=False, kw_only=True)
+    """Whether its persistent launches claim their tiles as they run (`Call.claimed`), pinned where a device
+    times it against their fixed order: no cost model prices a claim's balance."""
 
     @property
     def output_block(self) -> int:
@@ -575,6 +579,8 @@ class Call:
     unit_write: bool = False
     grouped_terms: bool = False
     """Its tiles' (`Tiles.grouped_terms`): what its issuers read (`operands.Issuing`)."""
+    claims: bool = False
+    """Its tiles' (`Tiles.claims`): whether its persistent launches claim their tiles (`claimed`)."""
     alone: bool = False
     """Whether it is a forward no gradient follows, keeping nothing (`chunk_forward.kept_forward`'s `keeps`):
     its launches named apart (`named`), so a compile's refusal of one is the forward's alone and not a
@@ -609,6 +615,23 @@ class Call:
         where the forms written in per-thread code (`plgpu.inline_mgpu`) take their whole-tile forms and no
         barrier orders its threads' shared-memory reads and writes (`mosaic.synced`)."""
         return self.interpret or not self.family.addresses_threads
+
+    def claimed(self, grid_names: tuple) -> tuple:
+        """The grid axes its persistent launches claim their tiles along as they run (`Call.claims`, a B200's
+        cluster launch control: `RingFamily.persist`'s `claimed`, a program a tile), none where unpinned.
+        A pin it cannot run is refused, never run unclaimed: interpreted (the interpreter claims nothing), on
+        a device without the launch control (before sm100), or on a family whose persist claims none (not a
+        ring family, or one with no producer warpgroup to claim them, `loads_on_role`: sm120's fed rings)."""
+        if not self.claims:
+            return ()
+        capable = (targets.capability(self.target.generation) or (0, 0)) >= (10, 0)
+        if (self.interpret or not capable or not isinstance(self.family, ring_family.RingFamily)
+                or not self.family.loads_on_role):
+            raise NotImplementedError(
+                f"claiming tiles (`Tiles.claims`) take a cluster launch control natively, sm100 and past, on "
+                f"a ring family with a producer warpgroup: not {self.family.name} on "
+                f"{self.target.generation}{' interpreted' if self.interpret else ''}")
+        return grid_names
 
     @property
     def plain_decays(self) -> bool:
@@ -1193,8 +1216,9 @@ which their names read."""
 def shared_allocation(call: Call, blocks: dict, staging: tuple, landing: dict, *, once: dict | None = None,
                       consumers: int = 1, swizzles: dict[str, int] | None = None, reduces: bool = True,
                       after: tuple = (), issues: bool = True, together: tuple[int, ...] = (),
-                      sums: tuple[int, ...] = (), reducing: int = 0, after_walks: tuple = ()
-                      ) -> tuple[Callable[[int], dict], Callable[[int], resources.Scope], tuple, dict]:
+                      sums: tuple[int, ...] = (), reducing: int = 0, after_walks: tuple = (),
+                      persisted: tuple = ()) -> tuple[Callable[[int], dict], Callable[[int], resources.Scope],
+                                                      tuple, dict]:
     """A launch's shared memory at a ring depth, as `launch_kernel` lays it: its walked streams' and its
     streams loaded once' allocations (each its own; a pipelined family's stages are its allocation's), which
     a program opens with their views by name ('walked', 'once'), the scope they make with its staging and
@@ -1205,7 +1229,8 @@ def shared_allocation(call: Call, blocks: dict, staging: tuple, landing: dict, *
     Its staging tiles read only past its walks (`after_walks`, `launch_kernel`'s) are counted as one scope
     of their own past the walks, the larger of it and each walk's, where its family scopes its walks apart
     (`Family.walks_scoped`), beside its staging otherwise, as `Family.scoped` allocates them; neither in the
-    staging returned."""
+    staging returned. A persistent launch's persist's own (`persisted`, `Family.persist_scratch`: a claiming
+    launch's claims) counted beside the staging, which its persist scopes."""
     family = call.family
     staged, landed = _roles_staged(family, staging, landing, consumers)
     staged = (*staged, _landed(landed, family))
@@ -1236,8 +1261,8 @@ def shared_allocation(call: Call, blocks: dict, staging: tuple, landing: dict, *
         return opened
 
     def scope(depth: int) -> resources.Scope:
-        found = allocation_scope(family, allocations(depth), (*staged, *products, *beside), reduces=reduces,
-                                 after=after, addresses=addresses)
+        found = allocation_scope(family, allocations(depth), (*staged, *products, *beside, *persisted),
+                                 reduces=reduces, after=after, addresses=addresses)
         return dataclasses.replace(found, walks=(*found.walks, *apart), reducing_warpgroups=reducing)
 
     return allocations, scope, staged, landed
@@ -1326,7 +1351,8 @@ def _planned_launch(call: Call, launch: resources.Launch) -> resources.LaunchPla
 
 def _laid(call: Call, scope: Callable[[int], resources.Scope], registers: int, tiles: int, *,
           stages: int | tuple[int, int] | None, consumers: int = 1, entry: int = 0,
-          most_programs: int | None = None) -> tuple[resources.LaunchPlan | None, int, resources.Launch]:
+          most_programs: int | None = None, producer: int | None = None
+          ) -> tuple[resources.LaunchPlan | None, int, resources.Launch]:
     """A launch's plan, its programs and what its plan read (`resources.Launch`, its streams `scope`d at each
     depth and its stated `registers`): a persistent launch's (`stages` None) as many as a multiprocessor
     holds at once, at most its `tiles`, its rings up to two deep where they run on across its tiles (a
@@ -1335,35 +1361,38 @@ def _laid(call: Call, scope: Callable[[int], resources.Scope], registers: int, t
     one-step tiles whose program holds a multiprocessor's registers alone, which no other program's warps
     hide; any other a program a tile at its `stages`, or at the depth `resources.plan` takes between a
     `(floor, most)` pair's; None where no multiprocessor holds it (`_planned_launch`), a persistent launch
-    then a program a multiprocessor; planned at setmaxnreg's least producer, its programs launching with
+    then a program a multiprocessor; planned at setmaxnreg's least producer, or at `producer` where its
+    producer holds more (a claiming launch's, `CLAIMING_REGISTERS`), its programs launching with
     `entry` registers a thread at least (`resources.Launch.entry`), at most `most_programs` of them a
     multiprocessor (its tiles' `Residents`)."""
     if stages is None:
         most = 1 if call.family.walks_scoped else 2
-        launch = resources.Launch(scope, 1, registers, floor=1, most=most, entry=entry,
+        launch = resources.Launch(scope, 1, registers, floor=1, most=most, producer=producer, entry=entry,
                                   most_programs=most_programs)
         found = _planned_launch(call, launch)
         held = cost.wave(call.target.multiprocessors, found.programs if found else 1)
         return found, min(tiles, held), launch
     floor, most = stages if isinstance(stages, tuple) else (stages, stages)
-    launch = resources.Launch(scope, consumers, registers, floor=floor, most=most, entry=entry,
-                              most_programs=most_programs)
+    launch = resources.Launch(scope, consumers, registers, floor=floor, most=most, producer=producer,
+                              entry=entry, most_programs=most_programs)
     return _planned_launch(call, launch), tiles, launch
 
 
 def _walk_laid(call: Call, scope: Callable[[int], resources.Scope], registers: int, grid: tuple, *,
-               persistent: bool, stages, consumers: int, entry: int, most_programs: int | None) -> tuple:
+               persistent: bool, stages, consumers: int, entry: int, most_programs: int | None,
+               producer: int | None = None) -> tuple:
     """`_laid`'s plan of a launch over `grid` and its stated registers: a `persistent` program walking more
     tiles than the launch's programs carries its next tile across the walk (`_persisted`), its index, its
     coordinates a grid axis each and its liveness, a register each, and is planned again with them: unstated,
     a looping walk's syncs and branches spill a program planned without them (row 6495)."""
     tiles = math.prod(grid)
     found, programs, planning = _laid(call, scope, registers, tiles, stages=None if persistent else stages,
-                                      consumers=consumers, entry=entry, most_programs=most_programs)
+                                      consumers=consumers, entry=entry, most_programs=most_programs,
+                                      producer=producer)
     if persistent and tiles > programs:
         registers += len(grid) + 2
         found, programs, planning = _laid(call, scope, registers, tiles, stages=None, consumers=consumers,
-                                          entry=entry, most_programs=most_programs)
+                                          entry=entry, most_programs=most_programs, producer=producer)
     return found, programs, planning, registers
 
 
@@ -1397,8 +1426,8 @@ def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, s
                  landing: dict | None = None, once: dict | None = None, consumers: int = 1,
                  swizzles: dict[str, int] | None = None, reduces: bool = True, after: tuple = (),
                  issues: bool = True, together: tuple[int, ...] = (), sums: tuple[int, ...] = (),
-                 reducing: bool = False, after_walks: tuple = (), persistent: bool = False
-                 ) -> Laid:
+                 reducing: bool = False, after_walks: tuple = (), persistent: bool = False,
+                 persisted: tuple = (), producer: int | None = None) -> Laid:
     """A launch's tiles laid and planned (`launch_kernel`'s, its arguments' meanings theirs): `(plan,
     programs, planning, registers, allocations, scope, staging, landing, after_walks)`, its consumer
     registers its `held` model's beside its addresses, its shared memory `shared_allocation`'s, planned by
@@ -1413,11 +1442,12 @@ def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, s
                                                            reduces=reduces, after=after, issues=issues,
                                                            together=together, sums=sums,
                                                            reducing=consumers * reducing,
-                                                           after_walks=after_walks)
+                                                           after_walks=after_walks, persisted=persisted)
     found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
                                                       stages=stages, consumers=consumers,
                                                       entry=held.entry(family),
-                                                      most_programs=call.residents.of(name))
+                                                      most_programs=call.residents.of(name),
+                                                      producer=producer)
     return found, programs, planning, registers, allocations, scope, staged, landed, after_walks
 
 
@@ -1487,10 +1517,16 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     producer = call.producers.of(name)
     assert not after_walks or (consumers == 1 and not persistent), "a walk of one role reads past its walk"
     # Laid once: where the caller planned it to choose it (`laid_launch`, at these arguments), as it did.
+    claimed = call.claimed(grid_names) if persistent else ()
+    persisted = family.persist_scratch(consumers, claimed=claimed)[0] if claimed else ()
+    if claimed:
+        # Its producer claims the tiles beside its loads (`persistent.CLAIMING_REGISTERS`), planned so.
+        producer = max(producer or 0, CLAIMING_REGISTERS)
     laid = laid or _laid_launch(call, name, held, blocks, grid, stages, staging=staging, landing=landing,
                                 once=once, consumers=consumers, swizzles=swizzles, reduces=reduces,
                                 after=after, issues=issues, together=together, sums=sums, reducing=reducing,
-                                after_walks=after_walks, persistent=persistent)
+                                after_walks=after_walks, persistent=persistent, persisted=persisted,
+                                producer=producer if claimed else None)
     found, programs, planning, registers, allocations, scope, staging, landing, after_walks = laid
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
@@ -1522,7 +1558,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         return [read.get(index, array) for index, array in enumerate(arrays)] if read else list(arrays)
 
     def launched(*arrays):
-        laid = ({"grid": (programs,), "grid_names": ("programs",)} if persistent
+        # A claiming launch a program a tile (its scheduler cancels the programs it claims the tiles of).
+        laid = ({"grid": (programs,), "grid_names": ("programs",)} if persistent and not claimed
                 else {"grid": grid, "grid_names": grid_names})
         # At its plan's residency (`resources.LaunchPlan.programs`), which its registers fit and its roles
         # raise to the share of, its registers and its
@@ -1562,7 +1599,7 @@ def _program_entry(program, call: Call, *, staging: tuple, landing: dict, stream
 
             if persistent:
                 _persisted(family, streams["walked"], given, live, arrays, grid, grid_names, call.interpret,
-                           producer, once=streams.get("once"))
+                           producer, once=streams.get("once"), claimed=call.claimed(grid_names))
                 return
             walked = given({axis: family.program_index(axis) for axis in grid_names})
             if walked is not None:
@@ -1591,12 +1628,13 @@ def _recorded(collected: list, record: "Launch", out_type, *arrays):
 
 
 def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple, grid_names: tuple,
-               interpret: bool, producer: int | None, *, once=None) -> None:
+               interpret: bool, producer: int | None, *, once=None, claimed: tuple = ()) -> None:
     """A persistent launch's program (`launch_kernel`'s): `grid`'s tiles' walks, each its program's at the
     tile's indices (`given`, `_tile_at`) where `live` holds, on the family's persist, its rings running on
     across them, its once streams (`mosaic.Walk.once`) its launch's `once` blocks a tile's, its producer
     lowered to `producer` (the floor its launch plans with): each tile's whole walk, its segments, prologue
-    and read among it (`mosaic.Walk.persisted`)."""
+    and read among it (`mosaic.Walk.persisted`). Its tiles in a fixed order over its programs, or claimed
+    as it runs along `claimed`'s axes (`Call.claimed`), each its grid index."""
     def tile(at: dict) -> mosaic.Walk:
         """The tile's walk, which a persistent launch's program returns."""
         walked = given(at)
@@ -1604,7 +1642,7 @@ def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple,
         return walked
 
     def schedule(index):
-        at = _tile_at(index, grid, grid_names)
+        at = dict(zip(grid_names, index, strict=True)) if claimed else _tile_at(index, grid, grid_names)
         walked = tile(at)
         return Scheduled(live(at, arrays, family.entry_of), walked.steps, walked.views, at, walked.once)
 
@@ -1616,8 +1654,13 @@ def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple,
     def finish(*_, **__):
         pass
 
-    family.persist(streams, (math.prod(grid),), schedule, issue, finish, consumers=1, axis="programs",
-                   outputs=(), interpret=interpret, producer=producer, once=once)
+    persist = family.persist
+    if claimed:
+        # A ring family's alone (`Call.claimed` refuses the rest).
+        assert isinstance(family, ring_family.RingFamily), family.name
+        persist = functools.partial(family.persist, claimed=claimed)
+    persist(streams, (math.prod(grid),), schedule, issue, finish, consumers=1, axis="programs", outputs=(),
+            interpret=interpret, producer=producer, once=once)
 
 
 def widest_layout(call: Call) -> mosaic.Family:
