@@ -38,7 +38,13 @@ from dew._coordination import agree_process_phase, agreed, agreed_same, broadcas
 from dew._records import JSON
 from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._step_records import WINDOW_ACCUMULATION, WINDOW_COLLECTIONS, WINDOW_FROM, selecting
+from dew.checkpoints._step_records import (
+    WINDOW_ACCUMULATION,
+    WINDOW_COLLECTIONS,
+    WINDOW_FROM,
+    WINDOW_ROWS,
+    selecting,
+)
 from dew.data.dataset import (
     Checkpointable,
     Closeable,
@@ -1580,10 +1586,12 @@ class Trainer(Generic[Loss, Effects]):
                 # accumulation, over the batches the run read then alone (`_written.window_started`).
                 run.replays_to = step
                 run.stop_control.pop(WINDOW_COLLECTIONS, None)  # The restore's to read (`replay_start`).
-                if (saved := run.stop_control.pop(WINDOW_ACCUMULATION, None)) != self.accumulation:
-                    raise ValueError(f"the save of step {step} holds the start of an update of {saved} "
-                                     f"steps, whose steps its resume replays, and this run updates every "
-                                     f"{self.accumulation}: resume it at the accumulation it saved")
+                ours = (self.accumulation, list(self._shape.rows or ()))
+                saved = tuple(run.stop_control.pop(name, None) for name in (WINDOW_ACCUMULATION, WINDOW_ROWS))
+                if saved != ours:
+                    raise ValueError(f"the save of step {step} holds the start of an update of (steps, rows "
+                                     f"a batch) {saved}, whose steps its resume replays, and this run's are "
+                                     f"{ours}: resume it as it saved")
                 if resumed.differs:
                     raise ValueError(f"the save of step {step} holds the start of an update, whose steps "
                                      "its resume replays over the batches the run read, and the data's plan "
@@ -1652,6 +1660,9 @@ class Trainer(Generic[Loss, Effects]):
         partition = self._stream_partition(dataset)
         stream = dataset.train(partition)
         try:
+            if saved is not None and run.replays_to is not None and not isinstance(stream, Checkpointable):
+                raise ValueError("the run's save holds the start of an update, whose steps its resume "
+                                 "replays from the data's saved position, and its data states none")
             if saved is not None and isinstance(stream, Checkpointable):
                 run.restarting(restored_or_restarted(stream, saved, resume=self._data_resume(run),
                                                      step=run.current))

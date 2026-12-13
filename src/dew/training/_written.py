@@ -23,6 +23,7 @@ from dew.checkpoints._step_records import (
     WINDOW_ACCUMULATION,
     WINDOW_COLLECTIONS,
     WINDOW_FROM,
+    WINDOW_ROWS,
 )
 from dew.data.dataset import DataPartition
 from dew.held_updates import holds_back
@@ -109,7 +110,8 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
     """What a checkpoint of `state` holds on every tier, each tier's save adding its own metadata: one
     envelope a persistent and a local save submit (row 4126)."""
     if not weights_only and trainer.rollout is None:
-        state, position, clocks = window_started(run, state, position, interval, trainer.accumulation)
+        state, position, clocks = window_started(run, state, position, interval, trainer.accumulation,
+                                                 trainer._shape.rows)
     else:
         clocks = interval.token_control
     control, share = {**run.stop_control, **clocks}, DataPartition.of(trainer.device_mesh)
@@ -128,7 +130,8 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
 
 
 def window_started(run: FitRun, state: TrainState, position: _position.Place, interval: Interval,
-                   accumulation: int) -> tuple[TrainState, _position.Place, dict]:
+                   accumulation: int, rows: tuple[int, ...] | None
+                   ) -> tuple[TrainState, _position.Place, dict]:
     """`state`, its data `position` and the clocks a checkpoint keeps (`Interval.token_control`) as a save
     inside an update writes them: the state as it stands, a reader of its model's reads it so, with no window
     but the fields its microbatches advanced as its first found them (`TrainState.began`), and the data and
@@ -155,7 +158,7 @@ def window_started(run: FitRun, state: TrainState, position: _position.Place, in
     if microbatches is not None:
         moved[DISPATCHED_MICROBATCHES] = microbatches
     return held, at, {**clocks, **moved, WINDOW_FROM: step, WINDOW_ACCUMULATION: accumulation,
-                      WINDOW_COLLECTIONS: sorted(began.mutable or ())}
+                      WINDOW_ROWS: list(rows or ()), WINDOW_COLLECTIONS: sorted(began.mutable or ())}
 
 
 def read_taken[L, E](trainer: Trainer[L, E], run: FitRun, *, agree: bool = True, wait: bool = True) -> None:

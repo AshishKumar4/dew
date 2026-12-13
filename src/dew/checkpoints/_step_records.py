@@ -39,10 +39,13 @@ WINDOW_FROM = "window_from"
 a resume replays on from to the step saved (`dew.training._written.window_started`)."""
 WINDOW_ACCUMULATION = "window_accumulation"
 """The steps such an update pools, which its replay pools alike."""
+WINDOW_ROWS = "window_rows"
+"""The rows each of such a run's batches held, each phase's, which its replay reads alike."""
 WINDOW_COLLECTIONS = "window_collections"
 """The collections such an update's start holds (`dew.state.WindowStart.mutable`), which its restore reads."""
 PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAMPLES,
-                             DISPATCHED_MICROBATCHES, WINDOW_FROM, WINDOW_ACCUMULATION, WINDOW_COLLECTIONS))
+                             DISPATCHED_MICROBATCHES, WINDOW_FROM, WINDOW_ACCUMULATION, WINDOW_COLLECTIONS,
+                             WINDOW_ROWS))
 
 
 def step_header(path: epath.Path):
