@@ -1455,8 +1455,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             assert executable is not None
             self.fits_at[key[1]] = (split, (candidate, executable, self.chosen), self.sampled, self.commit)
             return True
-        if not self.provisional and candidate.program is not None:
-            from dew.training._candidates import forget_unplanned
+        from dew.training._candidates import forget_unplanned
 
             forget_unplanned([candidate.program], None)  # A miss's MLIR holds each kernel's module: GBs.
             self.lowered[key] = candidate = dataclasses.replace(candidate, program=None, commit=None)
@@ -1754,8 +1753,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates
         faster than the fit `priced` reads (`Priced`), every process alike."""
         key, measured = (split, self.rung()), None
-        if key not in self.lowered:
-            # Its lowering's work recorded as its probe's, which its compile reads on (`initial`).
+        if key in self.lowered and self.lowered[key].program is None:
+            return True  # A miss whose lowering was let go, crossed: `fits_here` reads its miss again.
+        if key not in self.lowered:  # Its lowering's work its compile's probe's (`initial`).
             measured = _ProbeCosts(), Recorded()
             with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
                 lowered = self.lowering(split)
