@@ -627,7 +627,7 @@ def _softplus_value(x) -> jax.Array:
     (`softplus_series`): a TPU's `log1p` is 1.4e-4 from float64 on a v5e, which held a Mamba-2 layer's output
     at 2.9e-5 from float64 where the series holds it at 1.4e-6 (row 7062), and a CPU's, vectorized on an
     AVX-512 host, served a delta net's slot readout 2.25 times as far from float64 placed after another body
-    as alone (train 1736)."""
+    as alone."""
     from dew.nn.kernels.generation import gpu_target, numerics
 
     given = jnp.asarray(x)
