@@ -1468,6 +1468,33 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
     return len(seen)
 
 
+def raced(threads: list[list[Event]], arrivals: dict[str, int]) -> None:
+    """`explore`'s race check alone (`_races`), over one completed execution, its first move taken at every
+    state: the happens-before order a program's accesses keep at any schedule, where its states are past the
+    checker's (a walk of several steps, whose turns its programs reuse); its phases are `explore`'s to check
+    at fewer steps. Raises `Violation` where the execution deadlocks."""
+    protocol = _Protocol(threads, arrivals)
+    positions = tuple(program.start for program in protocol.programs)
+    trace = None
+    for thread, position in enumerate(positions):
+        trace = _advance(trace, thread, 0, position)
+    state = (positions, protocol.initial, 0)
+    while True:
+        move = next(iter(protocol.moves(state, trace)), None)
+        if move is None:
+            break
+        made, flight, event, arrival = move
+        after = state[1] if arrival is None else (
+            state[1].after.get(arrival) or protocol.arrive(state[1], arrival, (trace, event)))[0]
+        trace = trace, event
+        if event[0] != "landed":
+            trace = _advance(trace, event[0], state[0][event[0]] + 1, made[event[0]])
+        state = (made, after, flight)
+    if state[0] != protocol.end or state[2]:
+        raise Violation("deadlock", "no warpgroup can move and some has not ended", trace)
+    _races(threads, _trace_list(trace), arrivals)
+
+
 def _joined(one: dict, other: dict) -> dict:
     """Two vector clocks' join."""
     return {key: max(one.get(key, 0), other.get(key, 0)) for key in one.keys() | other.keys()}

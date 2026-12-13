@@ -44,6 +44,9 @@ KEYS_TILES = {
     "paired": attention_mosaic.BackwardTiles(128, 64, 2, 1, family="tcgen05.queries",
                                              dkv_family="tcgen05.keys.pair", dkv_consumers=2,
                                              dkv_blocks=(64, 128)),
+    "paired fused": attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=True, family="mma.sync.produced",
+                                                   dkv_family="tcgen05.keys.pair", dkv_consumers=2,
+                                                   dkv_blocks=(64, 128)),
 }
 
 
@@ -513,6 +516,71 @@ def test_the_paired_keys_walk_holds_every_property_in_every_interleaving():
         explore(withheld, arrivals)
 
 
+def test_the_fused_paired_keys_walk_holds_every_property_in_every_interleaving():
+    """The fused dK/dV and dQ walk over a pair of CTAs (`KEYS_TILES["paired fused"]`): each CTA's compute
+    warpgroup exchanging its score cotangents' halves with its peer's (`handoffs.PeerBuffers`), both CTAs'
+    slots whole before the leader's dQᵀ products read them, those products over the turn's scores' tensor
+    memory only once their reads of it are done, and each CTA's reducer adding its half of dQᵀ, hold every
+    interleaving of a step; with the leader's wait for the slots withheld its products race the partner's
+    stores."""
+    from ring_protocol import Violation, explore, programs
+
+    query, key = jnp.ones((1, 64, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
+    spans = template.spans(64, 256, 1)
+    threads, arrivals = programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
+                                 _residuals(query.shape), threads=3, cluster=2)
+    assert explore(threads, arrivals, limit=PAIRED_FUSED_STATES) > 0
+    # The leader's product warp's last wait before a product: the step's slots whole (`PeerRef.get`), past
+    # its resident tiles' and its lefts' (`formed`).
+    thread = next(thread for thread in range(len(threads) // 2)
+                  if any(event.kind == "product" for event in threads[thread]))
+    issued = threads[thread]
+    position = [at for at in range(len(issued) - 1)
+                if issued[at].kind == "wait" and issued[at + 1].kind == "product"][-1]
+    withheld = [*threads[:thread], issued[:position] + issued[position + 1:], *threads[thread + 1:]]
+    with pytest.raises(Violation) as raised:
+        explore(withheld, arrivals, limit=PAIRED_FUSED_STATES)
+    assert raised.value.kind != "bounds", raised.value
+
+
+def test_the_fused_paired_keys_walk_reuses_a_turn_once_both_ctas_read_its_dq():
+    """Over three steps of the fused pair's walk (`KEYS_TILES["paired fused"]`), the third reusing the first's
+    turn, the leader's products into a turn follow both CTAs' reads of the dQᵀ it held (`freed` at the
+    leader's barrier), in the happens-before order of an execution (`ring_protocol.raced`: its states past
+    the checker's)."""
+    from ring_protocol import programs, raced
+
+    query, key = jnp.ones((1, 192, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
+    spans = template.spans(192, 256, 1)
+    raced(*programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
+                    _residuals(query.shape), threads=3, cluster=2))
+
+
+PAIRED_FUSED_STATES = 16_000_000
+"""The states a fused pair's one step reaches past the checker's default bound (`ring_protocol.explore`):
+both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on both and the leader's dQᵀ."""
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target):
+    """A width-128 training backward fused over a pair of CTAs as the derivation offers it
+    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged) compiles
+    spill-free on a B200 and a B300."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from test_attention_mosaic_compile import _fast_backward_case
+
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
+    tiles = _paired_offer(query, key, spans, target, fused=True)
+    with generation.assumed(target):
+        case = _fast_backward_case("paired-fused-d128", query, key, spans, _abstract_residuals(query.shape),
+                                   tiles)
+        found = compile_mosaic_kernels([case], target)
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target):
@@ -548,12 +616,29 @@ def test_the_paired_keys_walk_holds_check_1_natively():
                  width=256, routed=False)
 
 
-def _paired_offer(query, key, spans, target: str) -> attention_mosaic.BackwardTiles:
-    """The derivation's offer of a training backward on `target` whose dK/dV walk a pair of CTAs takes."""
+@pytest.mark.gpu(reason="a pair of CTAs' collective products, which no interpreter runs")
+@pytest.mark.generations("sm100", "sm103")
+@pytest.mark.skipif(here() not in ("sm100", "sm103"),
+                    reason="a pair of CTAs' tensor memory is a B200's or a B300's")
+def test_the_fused_paired_keys_walk_holds_check_1_natively():
+    """A causal width-128 training backward fused over a pair of CTAs as the derivation offers it (pinned:
+    its dQᵀ a product over the pair, each CTA its half of the head's columns, the step's score cotangents
+    exchanged between the pair) holds Check 1 on a B200 or a B300 over several steps past each diagonal,
+    distinct keys and values, two query heads a key head."""
+    tokens = 1024
+    spans = template.spans(tokens, tokens, 1, **CALLS["causal"])
+    tiles = _paired_offer(_sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128), spans, here(), fused=True)
+    _check_spans("causal", spans, (1, tokens, 4, 2), [(here(), tiles)], interpret=False, backward=True,
+                 width=128, routed=False)
+
+
+def _paired_offer(query, key, spans, target: str, *, fused: bool = False) -> attention_mosaic.BackwardTiles:
+    """The derivation's offer of a training backward on `target` whose dK/dV walk a pair of CTAs takes, its
+    dQ fused or in a launch of its own."""
     with generation.assumed(target):
         op, ba = _bound_backward(query, key, spans)
         (tiles,) = (config for config in op._offered(ba, generation.gpu_target())
-                    if config.dkv.family == "tcgen05.keys.pair")
+                    if config.dkv.family == "tcgen05.keys.pair" and config.fused == fused)
     return tiles
 
 
