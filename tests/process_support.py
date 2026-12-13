@@ -859,6 +859,11 @@ class Waited:
             return path.stat().st_mtime_ns
         return None
 
+    def advanced(self, rank: int) -> None:
+        """`rank` advanced past what its milestones mark (one of several runs asked of it, finished): its
+        deadline from now."""
+        self.since[rank] = time.monotonic()
+
     def stalled(self, running: Sequence[int]) -> list[int]:
         """The ranks of `running` whose deadline has passed, none of their own milestones within it."""
         now = time.monotonic()
@@ -1071,27 +1076,40 @@ def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[st
                 out.parent.mkdir(parents=True, exist_ok=True)
             given = {name: value for name, value in flags.items() if name not in ("devices", "script")}
             asked.append((pool, pool.ask(mode, outs, given), outs))
-        waits = [Waited([pool.directory / f"rank{index}" for index in range(pool.processes)], timeout)
-                 for pool, _, _ in asked]
-        while not all(pool.done(number) for pool, number, _ in asked):
-            for pool, number, outs in asked:
+        # Each pool's ranks waited on once, through every run asked of it in turn: a rank's deadline runs from
+        # its last milestone or the last run it finished, so a run queued behind one that stalls is not
+        # reported stalled beside it, and each pool stuck is aborted once.
+        last = {pool: number for pool, number, _ in asked}
+        waits = {pool: Waited([pool.directory / f"rank{index}" for index in range(pool.processes)], timeout)
+                 for pool in last}
+        finished = {pool: [0] * pool.processes for pool in last}
+        while not all(pool.done(number) for pool, number in last.items()):
+            for pool, number in last.items():
                 exits = [worker.poll() for worker in pool.workers]
                 failed = next((index for index, code in enumerate(exits) if code is not None), None)
                 if failed is not None and not pool.done(number):
                     _let_go(pool)
                     terminate(pool.workers)
+                    outs = next(outs for held, ran, outs in asked if held is pool and not pool.done(ran))
                     raise AssertionError(f"{outs[failed].name} exited {exits[failed]}\n"
                                          f"{output(pool.workers[failed], 60)}")
-            stalled = [(number, ranks) for (pool, number, _), waited in zip(asked, waits, strict=True)
-                       if (ranks := waited.stalled([index for index in range(pool.processes)
-                                                    if not pool.ran(number, index)]))]
+            stalled = []
+            for pool, number in last.items():
+                for rank in range(pool.processes):
+                    ran = sum(pool.ran(each, rank) for held, each, _ in asked if held is pool)
+                    if ran > finished[pool][rank]:
+                        finished[pool][rank] = ran
+                        waits[pool].advanced(rank)
+                if ranks := waits[pool].stalled([rank for rank in range(pool.processes)
+                                                 if not pool.ran(number, rank)]):
+                    stalled.append((pool, ranks))
             if stalled:
-                running = [pool for pool, number, _ in asked if not pool.done(number)]
+                running = [pool for pool, number in last.items() if not pool.done(number)]
                 for pool in running:
                     _let_go(pool)
                 raise stuck([worker for pool in running for worker in pool.workers],
-                            f"progress on its shared pool: run and ranks {stalled} marked no milestone in "
-                            f"{timeout}s")
+                            f"progress on its shared pool: ranks {[ranks for _, ranks in stalled]} marked no "
+                            f"milestone in {timeout}s")
             time.sleep(POLL_SECONDS)
         return [[json.loads(out.read_text()) for out in outs] for _, _, outs in asked]
     finally:
