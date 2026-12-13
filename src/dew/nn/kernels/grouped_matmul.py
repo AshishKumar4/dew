@@ -517,8 +517,12 @@ def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     and is weighed, again: under JAX 0.12.1.post8 a fusion pass's bare product, cached from its first trace,
     weighed nothing, its residency left unjudged (test_algebra_fusion's neighbour costing a program)."""
     collected = _Weighed()
-    with _cache.KERNEL_WEIGHED(collected):
-        yield collected.found
+    try:
+        with _cache.KERNEL_WEIGHED(collected):
+            yield collected.found
+    finally:
+        # The collection a cached trace's key keeps past the block holds none of its calls' operands.
+        collected.found = []
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),
