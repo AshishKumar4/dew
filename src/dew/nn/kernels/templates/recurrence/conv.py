@@ -59,28 +59,32 @@ def _unrolled(steps: int) -> int:
     return next(unrolled for unrolled in (UNROLLED, 4, 2, 1) if steps % unrolled == 0)
 
 
-def backward_unrolled(lanes_: int, count: int, family: mosaic.Family, *, registers: int,
-                      normed: bool = False) -> int | None:
-    """The tokens a backward walk's turn reads at once (`_backward_walk`): `UNROLLED`'s widest power of two
-    whose turn's live values a thread holds within `registers` (`resources.live_registers`, a thread's
-    `lanes_ // THREADS` channels a value): the turn's tokens' inputs and output gradients, two a token; the
-    walk's carry, its window's `count - 1` inputs and later tokens' `count - 1` gradients, its bias's plain
-    sum (one) and its taps' stage's plain sums (`count`; their compensated sums shared memory's,
-    `_summed_into`), its `count` taps, and its window's and later tokens' documents, a scalar a thread each
-    (`_Piece.read`, ten taps' spilled unstated); and a token's gradient's own values in flight (the
-    pre-activation, the activation and its gate, the gradient, its input's gradient and a window product), and
-    a `normed` piece's head's two sums a token (`_norm_sums`), or at a stage's end each tap's two halves read
-    at once (`_summed_into`). Capped at eight channel-tokens a thread, two 16-bit channels a thread walked
-    four tokens a turn, slower on a GH200 and an A100 than the eight they hold. None where a turn of one token
-    passes them: the conv's taps more than its walk carries (`short_conv.CONV`'s 'taps')."""
-    from dew.nn.kernels.templates import resources
+WALK_SCALARS = 12
+"""The registers a backward walk's thread holds beside its values (`backward_unrolled`): its loop indices,
+its stages' addresses and its predicates, as ptxas allocates the walk on sm80, sm90 and sm103 at four programs
+a multiprocessor (`test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least`'s plans). A
+mainloop family's scalars (`mosaic.Family.scalar_registers`: its products' addresses and barriers, which an
+sm80 or a Blackwell family states whole) are none of a walk's: charged them, an sm103's plan held two programs
+a multiprocessor where four held their walk unspilled."""
 
-    value, documents = (1, lanes_, jnp.float32), [(1, scan.THREADS, jnp.int32)] * (2 * (count - 1))
+
+def backward_unrolled(lanes_: int, count: int, *, registers: int, normed: bool = False) -> int | None:
+    """The tokens a backward walk's turn reads at once (`_backward_walk`): `UNROLLED`'s widest power of two
+    whose turn's live values a thread holds within `registers`, a thread's `lanes_ // THREADS` channels a
+    value, a register each: the turn's tokens' inputs and output gradients, two a token; the walk's carry, its
+    window's `count - 1` inputs and later tokens' `count - 1` gradients, its bias's plain sum (one) and its
+    taps' stage's plain sums (`count`; their compensated sums shared memory's, `_summed_into`), its `count`
+    taps; a token's gradient's own values in flight (the pre-activation, the activation and its gate, the
+    gradient, its input's gradient and a window product), and a `normed` piece's head's two sums a token
+    (`_norm_sums`), or at a stage's end each tap's two halves read at once (`_summed_into`); and its scalars,
+    its window's and later tokens' documents (`_Piece.read`) and `WALK_SCALARS`. None where a turn of one
+    token passes them: the conv's taps more than its walk carries (`short_conv.CONV`'s 'taps')."""
+    value = lanes_ // scan.THREADS
     walk = 2 * (count - 1) + 1 + 2 * count
     flight = max(6 + 2 * normed, 2 * count)
+    scalars = 2 * (count - 1) + WALK_SCALARS
     return next((unrolled for unrolled in (UNROLLED, 4, 2, 1)
-                 if resources.live_registers(family, [value] * (2 * unrolled + walk) + documents,
-                                             [value] * flight) <= registers), None)
+                 if (2 * unrolled + walk + flight) * value + scalars <= registers), None)
 
 
 def lanes(parts, dtype) -> int:
@@ -348,10 +352,11 @@ def _resized(x: fa.FragmentedArray, width: int) -> fa.FragmentedArray:
                               _is_signed=None)
 
 
-STAGES = (16, 8)
+STAGES = (16, 8, 4)
 """The tokens a backward stage walks, the widest first that a program's share of shared memory holds
-(`_planned`): a program walks its tokens a stage at a time, each stage's inputs (with the K-1 before them)
-and output gradients copied into shared memory while the stage before it walks, where the family copies
+(`_planned`; four, four programs' rings within a Hopper's or a Blackwell's): a program walks its tokens a
+stage at a time, each stage's inputs (with the K-1 before them) and output gradients copied into shared
+memory while the stage before it walks, where the family copies
 asynchronously (`mosaic.Family.copy_extent`: a ring of two slots, `_staging`), its normalised piece's norm
 sums and its walk reading them there. Read from global memory a turn at a time, each turn waited for its
 loads, and a normalised piece's sums walk took two tokens a turn beside the walk's carry."""
@@ -511,7 +516,8 @@ def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target
     a thread's share of the register file (`backward_unrolled`, `resources.thread_share`) and whose scratch
     fits a program's share of its shared memory (`resources.program_shared`): its stage tiles where the
     family stages (`_staging`), its scan's exchange and a normalised piece's norm sums alike where it does
-    not; at that residency the widest turn and stage (`STAGES`) that fit. A program is one warpgroup walking
+    not; at that residency the widest stage (`STAGES`) that fits and the widest turn that fits it, its stage
+    whole turns. A program is one warpgroup walking
     its tokens one after another, each token's loads and products waiting on the last, a warp a scheduler:
     each further program's warps hide its issue intervals (`cost.latency_bound`). One program, unstaged at
     the narrowest, where none fits."""
@@ -521,11 +527,13 @@ def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target
         budget = targets.shared_budget(target)
         for resident in range(resources.resident_warpgroups(), 0, -1):
             registers = resources.thread_share(scan.THREADS, resident)
-            unrolled = backward_unrolled(lanes_, count, family, registers=registers, normed=normed)
-            if unrolled is None:
+            widest = backward_unrolled(lanes_, count, registers=registers, normed=normed)
+            if widest is None:
                 continue
             shared = resources.program_shared(budget, resident)
             for staged in STAGES:
+                # A stage walks whole turns.
+                unrolled = min(widest, staged)
                 if family.copy_extent is None:
                     if _shared_bytes(None, normed, family, staged, count, lanes_) <= shared:
                         return unrolled, staged, None, resident
