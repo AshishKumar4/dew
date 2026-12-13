@@ -803,9 +803,10 @@ def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
     `mosaic_tpu.MXU`), each a Mosaic TPU kernel libtpu compiles. The gated delta rule at 64-wide values,
     which a block takes in whole 128-lane rows (`MxuIssuer.narrowest_columns`; at a GPU swizzle's 16
     columns its output block was 64 wide, which Mosaic TPU refuses), its training step (forward and fast
-    backward) and a forward alone; the bf16 SSD's training step over two key groups, whose GPU backward
-    reads dB and dC group-major by Triton kernels (`mainloop_backward._grouped_takes`), the Mosaic read on a
-    TPU."""
+    backward) and a forward alone, and its fp32 training step under the accurate forms, whose reverse walk
+    reads the memory's gradient on an exponent grid (`algebra._read_product`); the bf16 SSD's training step
+    over two key groups, whose GPU backward reads dB and dC group-major by Triton kernels
+    (`mainloop_backward._grouped_takes`), the Mosaic read on a TPU."""
     from kernel_compile import lower_tpu_case
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -831,7 +832,9 @@ def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
             out = layer.apply(variables, hidden)
         return jnp.sum(jnp.asarray(out, jnp.float32))
 
-    for step, given in ((rule, operands), (jax.grad(rule, argnums=(0, 1, 2, 3, 4)), operands),
+    trained = jax.grad(rule, argnums=(0, 1, 2, 3, 4))
+    widened = tuple(shaped(operand.shape, jnp.float32) for operand in operands)
+    for step, given in ((rule, operands), (trained, operands), (formed('accurate', trained), widened),
                         (jax.grad(scanned), (variables, hidden))):
         lowered = lower_tpu_case(step, given, 'v5e')
         calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
