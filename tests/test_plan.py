@@ -1352,7 +1352,9 @@ def shifted_twice(batch):
 
 
 def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_records(monkeypatch, tmp_path):
-    """Separate two device transforms over the same input layout, then reuse the first record."""
+    """Separate two device transforms over the same input layout, then reuse the first record. A record its
+    path holds for another key (a stale or copied file) is a miss: the fit decides its rung again and keeps
+    it, never refused."""
     from affine_run import Replaying
 
     from dew.data.dataset import Loader
@@ -1361,7 +1363,13 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
     for step in (shifted_once, shifted_twice, shifted_once):
         lm().fit(Loader(lambda partition: rows, None, None, ROWS, device=(step,)), steps=1)
-    assert len(list(tmp_path.glob("*.json"))) == 2
+    records = sorted(tmp_path.glob("*.json"))
+    assert len(records) == 2
+    kept = [json.loads(path.read_text()) for path in records]
+    records[0].write_text(json.dumps({**kept[0], "key": {"another": "step"}}))
+    for step in (shifted_once, shifted_twice):
+        lm().fit(Loader(lambda partition: rows, None, None, ROWS, device=(step,)), steps=1)
+    assert [json.loads(path.read_text())["key"] for path in records] == [held["key"] for held in kept]
 
 
 SCALE = 2

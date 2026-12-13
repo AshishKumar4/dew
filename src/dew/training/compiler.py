@@ -945,20 +945,29 @@ class StepCompiler[L, E](Ladder[L, E]):
                 before = probes[own]["headroom"]
                 more = (room.headroom - before
                         if room.headroom is not None and isinstance(before, int) else None)
-                short = [(probe, -missed) for probe in probes
-                         if probe["fits"] is False and isinstance(missed := probe["headroom"], int)]
-                covered = [] if more is None else [probe for probe, by in short if by <= more]
+                # Each probe that missed, as this process saw it: None where it fell short here by nothing (it
+                # missed on another process), else whether what placement freed here covers its shortfall.
+                coverage = [None if probe["fits"] is not False
+                            or not isinstance(missed := probe["headroom"], int) or missed >= 0
+                            else more is not None and -missed <= more for probe in probes]
                 _log.info("placement freed %s bytes beside the step, earlier shortfalls were %s", more,
-                          [by for _, by in short])
-                # All processes enter the search together, including ranks without allocator readings.
-                if not any(from_every_process(bool(covered))):
+                          [-probe["headroom"] for probe, covers in zip(probes, coverage, strict=True)
+                           if covers is not None])
+                # A probe is searched again where some process fell short at it and placement covered every
+                # such process's shortfall; all processes enter the search together, including ranks without
+                # allocator readings.
+                every = from_every_process(coverage)
+                reopened = [] if len({len(each) for each in every}) != 1 else [
+                    probes[index] for index, column in enumerate(zip(*every, strict=True))
+                    if any(covers is not None for covers in column) and False not in column]
+                if not reopened:
                     held.keep()
                     compiled = placed_plan(held.compiled, held.planned, probes, own, room,
                                            judging.charged, settings.device_mesh)
                     return self._taken(stepping, held.planned, compiled)
                 _log.warning("searching again after placement freed %s bytes, enough for %s", more,
                              "; ".join(f"split {probe['split']} at remat {probe['remat']}"
-                                       for probe in covered) or "another process's misses")
+                                       for probe in reopened))
                 judging.release()
                 self._plans.pop(self._plan_key(batch), None)
         return self._taken(stepping, *self.plan(stepping, state, batch, trials))
@@ -1020,11 +1029,17 @@ class StepCompiler[L, E](Ladder[L, E]):
             planned, compiled, keep = self._plan(stepping, state, batch, None, unplaced=unplaced,
                                                  placed=placed)
         except BaseException as raised:
-            # Its search's programs dropped where it took no plan, refused or not (`_provisional`).
-            if (settle := self._provisional()) is not None:
-                settle(None)
+            settle = self._provisional()
             if not isinstance(raised, PlanRefused):
+                # Its search's programs dropped where it failed (`_provisional`).
+                if settle is not None:
+                    settle(None)
                 raise
+            # A refusal the placed devices may overturn (`refuse_unplaced`): the misses its search retained
+            # for them (`FitSearch._retain`) are kept for the placed search to reuse, released with the plan a
+            # compile takes, or with none where it refuses or the run turns from it (`_settles`).
+            if settle is not None:
+                self._settles.append(settle)
             _log.info(UNPLACED_REFUSED, raised)
             self._unplaced, self._refused = None, (signature, raised)
             return signature
@@ -1287,13 +1302,18 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         # Reuse a measured split only under the policy that measured it.
         policy = search_policy()
+        ahead = None if self.ahead is None else self.ahead.plan
+        searched = self._plan_of(batch) if ahead is None else None
+        own = searched is not None and searched.policy == policy
         record_path, key, recorded = recorded_rung(self.objective.program_key(), (state, batch), candidates,
                                                    mesh, settings.step, self.remat, settings=settings,
-                                                   policy=policy, device=self.phase_passes.device)
+                                                   policy=policy, device=self.phase_passes.device,
+                                                   consult=ahead is None and not own)
         source = record_path
-        if self.ahead is not None and self.ahead.plan is not None:
-            recorded, source = self.ahead.plan, "the ahead step"
-        elif (searched := self._plan_of(batch)) is not None and searched.policy == policy:
+        if ahead is not None:
+            recorded, source = ahead, "the ahead step"
+        elif own:
+            assert searched is not None
             recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
             source = "this process's search of the step"
         _log.info("the step's search starts %s", searched_from(recorded, source, record_path))

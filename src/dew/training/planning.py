@@ -103,29 +103,40 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-def read_whole(accumulation: int, split: int | None, step: Callable[..., StepFn] | None, layout: Layout,
-               rollout: Rollout | None, mesh: MeshSpec | Mesh) -> str | None:
+def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: Layout, rollout: Rollout | None,
+               mesh: MeshSpec | Mesh) -> str | None:
     """Why every step of a trainer reads its batch whole, or None where a plan may split it (`splits`): a
     custom `step`, a layout that keeps the variables on the host where the run states no split (no plan splits
     the host's step: it reads its batch in the split stated, `StepCompiler._compile_host`), a `rollout` or an
-    Explicit mesh axis. Refuses the arguments no Trainer takes together."""
-    if accumulation < 1:
-        raise ValueError(f"accumulation must be at least 1, got {accumulation}")
+    Explicit mesh axis that splits the devices (`typed_axes`; a singleton types no row). Refuses the arguments
+    no Trainer takes together."""
     # Split under an Explicit axis, a step met a cotangent the split typed float32[16@data,16,16] against its
     # forward's float32[16,16,16].
     whole = ("a custom step owns its execution" if step is not None else
              "the layout keeps the variables on the host" if "variables" in layout.host and split is None else
              "a rollout writes a batch of its own" if rollout is not None else
-             "an Explicit mesh axis types the step's rows" if explicit_axes(mesh) else None)
-    if split is not None and (split < 1 or (whole is not None and split > 1)):
-        raise ValueError(f"split reads each step's batch in that many microbatches, at least 1, and "
-                         f"only 1 where {whole}; got {split}")
+             "an Explicit mesh axis types the step's rows" if typed_axes(mesh) else None)
+    if split is not None and whole is not None and split > 1:
+        raise ValueError(f"split reads each step's batch in that many microbatches, only 1 where {whole}; "
+                         f"got {split}")
     if step is not None and "variables" in layout.host:
         raise ValueError(
             "Parameter-streamed training requires the trainer objective transaction; "
             "custom steps own their execution"
         )
     return whole
+
+
+def typed_axes(mesh: MeshSpec | Mesh) -> tuple[str, ...]:
+    """`mesh`'s Explicit axes (`explicit_axes`) of more than one device, a spec's data axis sized by the
+    devices its build takes (`MeshSpec.build`): those an array's type splits. One of one device splits
+    nothing."""
+    if not isinstance(mesh, MeshSpec):
+        return tuple(axis for axis in explicit_axes(mesh) if mesh.shape[axis] > 1)
+    stated = {axis: getattr(mesh, axis)
+              for axis in ("diloco", "expert", "fsdp", "tensor", "sequence", "stage")}
+    sizes = {**stated, "data": jax.device_count() // math.prod(stated.values())}
+    return tuple(axis for axis in explicit_axes(mesh) if sizes.get(axis, 1) > 1)
 
 
 def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, microbatches: int,
@@ -1853,6 +1864,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                             "least memory first, %s", 0)
             if split is not None:
                 return split
+        # A walk's forecast can pass over a split (from 1 to 4, say) where neither it nor the split before it
+        # was read, and XLA schedules each split anew, so a split its walk skipped may fit (`untried`): each
+        # one its arguments alone do not rule out is read before the search stops.
+        legal = [split for split in candidates if not self.ruled_out(split)]
+        if (split := self.untried(legal, self.floor, self.fits_here)) is not None:
+            return split
         raise _NoneFits
 
     def jumps(self, start: Rung, resumed: tuple[int, int] | None, narrow: bool, group: int | None,
