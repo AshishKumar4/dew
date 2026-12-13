@@ -408,18 +408,24 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     no bank. The pass's layers read their providers' publications from a copy of `store` (the prelude's,
     which every pass enters with) and leave their own in it, one store across its message blocks, so a
     layer reads its provider's own pass's publication or the prelude's, never another pass's (row 12929)."""
+    from .decoder_stages import looped_block
+
     messages = module.loop.messages
     store = None if store is None else dict(store)
-    if residual_reads(module.loop) is not None:
-        return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
-    if messages is None:
-        return module.stack(x, span=block, train=train, decode=decode, kv_store=store, **inputs), None, store
-    first, end = block or (0, module.num_layers)
-    summaries = []
-    for span in messages.blocks(first, end):
-        x = module.stack(x, span=span, train=train, decode=decode, prior_bank=bank, kv_store=store, **inputs)
-        summaries.append(module.residual_summary(x))
-    return x, jnp.stack(summaries, axis=2), store
+    # The block's like layers one scan a pass where the run names no layer scan (`decoder_stages.scanned`).
+    with contextlib.nullcontext() if decode else looped_block():
+        if residual_reads(module.loop) is not None:
+            return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
+        if messages is None:
+            return (module.stack(x, span=block, train=train, decode=decode, kv_store=store, **inputs), None,
+                    store)
+        first, end = block or (0, module.num_layers)
+        summaries = []
+        for span in messages.blocks(first, end):
+            x = module.stack(x, span=span, train=train, decode=decode, prior_bank=bank, kv_store=store,
+                             **inputs)
+            summaries.append(module.residual_summary(x))
+        return x, jnp.stack(summaries, axis=2), store
 
 
 def residual_reads(loop: Loop | None) -> ResidualReads | None:

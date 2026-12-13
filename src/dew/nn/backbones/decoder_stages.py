@@ -4,9 +4,11 @@ pipeline stacks them under (`stage_view`). The decoder's `stack` reads them here
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING
 
 from flax import linen as nn
@@ -37,12 +39,30 @@ if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
 
 
+_LOOPED_BLOCK: contextvars.ContextVar[bool] = contextvars.ContextVar("looped_block", default=False)
+"""Whether the stack runs a looped block's pass (`looped_block`)."""
+
+
+@contextlib.contextmanager
+def looped_block() -> Iterator[None]:
+    """Within the block, the stack runs a loop's block for one of its passes (`looping._passed`), whose like
+    layers it scans where the run names no layer scan (`scanned`)."""
+    token = _LOOPED_BLOCK.set(True)
+    try:
+        yield
+    finally:
+        _LOOPED_BLOCK.reset(token)
+
+
 def scanned() -> bool:
     """Ordinary stacks default to separate calls. A scan saves compilation work but can copy
-    residuals into the pass stack and back on GPUs that cannot fuse the slice."""
-    from dew.nn.kernels.generation import Choice, chosen_kernel
+    residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped block's pass
+    scans its like layers unless the run names separate calls: each of its passes would trace, lower and
+    compile every layer again (row 16223)."""
+    from dew.nn.kernels.generation import Choice, kernel_named
 
-    return chosen_kernel(Choice.LAYER_SCAN, "plain") == "scanned"
+    named = kernel_named(Choice.LAYER_SCAN)
+    return named == "scanned" or (named is None and _LOOPED_BLOCK.get())
 
 
 def _frozen_staged(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]:

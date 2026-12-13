@@ -1041,6 +1041,30 @@ def _first_layer_traces(function, *args):
     return len(calls), shapes
 
 
+def test_a_looped_blocks_pass_traces_its_like_layers_once_whatever_their_count():
+    """A training step of a loop over a block of like layers, the run naming no layer scan: each pass runs
+    the block's layers as one scan (`decoder_stages.scanned`), so its program holds one layer's however many
+    the block holds (row 16223: each pass traced, lowered and compiled every layer again); a run naming
+    separate calls keeps them."""
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+
+    def size(layers: int, scan: str | None = None) -> int:
+        model = tiny(num_layers=layers + 2, loop=Loop(3, layers=(1, layers + 1)), dtype="float32")
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(tree):
+            return jnp.sum(model.apply(tree, ids, train=True))
+
+        with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
+            return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree).jaxpr))
+
+    two, eight = size(2), size(8)
+    assert eight - two < two / 10, (two, eight)
+    assert size(8, "plain") - size(2, "plain") > two, (two, eight)
+
+
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
 def test_a_training_step_traces_its_later_passes_once(form):
     """Inspect the same trace that counts the initial and repeated calls."""
