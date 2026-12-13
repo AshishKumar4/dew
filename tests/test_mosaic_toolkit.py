@@ -2228,9 +2228,7 @@ def _peer_exchange(fault: str | None = None):
 
         pl.run_scoped(scoped, *buffers.scratch(), left, plgpu.TMEM((128, 128), jnp.float32, collective=True))
 
-    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, 64, 64), jnp.bfloat16), grid=(1,),
-                        grid_names=("x",), cluster=(2,), cluster_names=(rings.CLUSTER,),
-                        compiler_params=mosaic.compiler_params())
+    return _one_pair(body, jax.ShapeDtypeStruct((2, 64, 64), jnp.bfloat16))
 
 
 def test_a_pairs_peer_buffers_are_read_whole_and_rewritten_once_the_leaders_products_read_them():
@@ -2275,9 +2273,7 @@ def _m64_collective_round_trip():
         pl.run_scoped(scoped, mosaic_sm100.PAIR.tensor_memory(
             shape, layout=plgpu.TMEMLayout.M64_COLLECTIVE_LAYOUT(64)), plgpu.SMEM(shape, jnp.float32))
 
-    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, *shape), jnp.float32), grid=(1,),
-                        grid_names=("x",), cluster=(2,), cluster_names=(rings.CLUSTER,),
-                        compiler_params=mosaic.compiler_params())
+    return _one_pair(body, jax.ShapeDtypeStruct((2, *shape), jnp.float32))
 
 
 def test_a_signal_over_a_pair_completes_once_both_ctas_arrive():
