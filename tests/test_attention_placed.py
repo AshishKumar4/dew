@@ -10,12 +10,12 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax.core import ShapedArray
 from reference_error import assert_as_exact
-from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _pinned, _sd
+from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _gated_output, _pinned, _sd
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import Hook
 
 pytestmark = pytest.mark.kernel
 
@@ -305,10 +305,6 @@ def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interp
     sunk = template.Hooks(initial=template.sinks(jnp.linspace(-1.0, 1.0, shape[2]), shape[0], shape[1],
                                                  shape[3]))
 
-    def gated(gate) -> template.Hooks:
-        return template.Hooks(output=Hook(lambda out, g: out * jax.nn.sigmoid(g),
-                                          (Side(gate, template.Kind.OUTPUT),)))
-
     def draw(seed: int):
         streams = jax.random.split(jax.random.key(seed), 4)
         return tuple(jax.random.normal(stream, size, jnp.float32).astype(jnp.bfloat16)
@@ -320,14 +316,14 @@ def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interp
                                                interpret=True)[0]
             wide = attention_mosaic.forward(q, k, v, spans, None, interpret=True, out_dtype="float32")
             return {"trained": trained, "wide": wide,
-                    "gated": attention_mosaic.forward(q, k, v, spans, gated(gate), interpret=True),
+                    "gated": attention_mosaic.forward(q, k, v, spans, _gated_output(gate), interpret=True),
                     "sunk": attention_mosaic.forward(q, k, v, spans, sunk, interpret=True)}
 
     def reference(q, k, v, gate):
         # The fp32 output's truth the reference's own at the inputs' width (float64 for the truth's).
         return {"trained": template.reference(q, k, v, spans, capped),
                 "wide": template.reference(q, k, v, spans),
-                "gated": template.reference(q, k, v, spans, gated(gate)),
+                "gated": template.reference(q, k, v, spans, _gated_output(gate)),
                 "sunk": template.reference(q, k, v, spans, sunk)}
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows hooked and sunk forwards",

@@ -1911,9 +1911,9 @@ def test_a_launch_splits_its_steps_exponentials_at_the_columns_its_step_derives(
         return [programs.shape_of(eqn.invars[0]) for inner in bodies for eqn in programs.equations(inner)
                 if eqn.primitive is jax.lax.exp2_p]
 
-    ((rows, kept),) = bound(True)
+    ((rows, kept),) = bound(exponentiated=True)
     assert (rows, len(traced)) == (64, 1) and 0 < kept < 128 and kept % 16 == 0, (rows, kept, traced)
-    assert bound(False) == [(64, 128)]
+    assert bound(exponentiated=False) == [(64, 128)]
 
 
 def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
