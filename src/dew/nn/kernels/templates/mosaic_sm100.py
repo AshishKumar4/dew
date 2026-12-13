@@ -85,6 +85,14 @@ class Topology:
         return {'leader_tracked': plgpu.CopyPartition.PARTITIONED(dimension),
                 'collective_axes': rings.CLUSTER}
 
+    def replicated(self) -> dict:
+        """A load each CTA of the pair takes whole into its own slot, tracked by the leader's barrier: a block
+        both CTAs' tensor memory holds in full (an MX product's matrix scales, the pair's columns'), which the
+        leader's collective copy reads out of each CTA's shared memory."""
+        if not self.paired:
+            return {}
+        return {'leader_tracked': plgpu.CopyPartition.REPLICATED, 'collective_axes': rings.CLUSTER}
+
     def issued(self) -> dict:
         """A product's or a commit's spread over the pair."""
         return {'collective_axis': rings.CLUSTER} if self.paired else {}
@@ -310,7 +318,7 @@ class CommittedRing(rings.Ring):
 @dataclasses.dataclass(frozen=True)
 class PairedRing(CommittedRing):
     """A pair's ring (`Tcgen05Rings` over `PAIRED`): each step's block the pair's (`rings.Split`), each CTA
-    loading its half into its own slot, the leader's load barrier tracking both halves (`Topology.copied`),
+    loading its half into its own slot (`_copied`), the leader's load barrier tracking both CTAs' loads,
     which the leader's products read together; the leader's commit gives each slot back on both CTAs
     (`Topology.issued`), so each CTA's load waits for its own slot's release."""
 
@@ -321,15 +329,20 @@ class PairedRing(CommittedRing):
         # A step chosen among sources (`rings.Chosen`: matrices side by side) copies the chosen one's block,
         # which both CTAs choose alike (their column tile's), one copy a CTA as any step's.
         chosen = view if isinstance(view, rings.Chosen) else rings.Chosen(0, (view,))
-        if not all(isinstance(tile, rings.Split) for tile in chosen.tiles):
-            raise ValueError(f"a pair's step is the pair's block (`rings.Paired` indices), not {view}")
         slot = rings.opaque(turn.slot)
         pl.when(turn.counter >= self.stages)(lambda: plgpu.barrier_wait(
             self.consumed.at[slot], phase=turn.rotation - 1))
         for index, tile in enumerate(chosen.tiles):
+            ref, copied = self._copied(tile, view)
             pl.when(chosen.which == index)(functools.partial(
-                plgpu.copy_gmem_to_smem, tile.ref, self.smem.at[slot], self.full.at[slot],
-                **self.topology.copied(tile.along)))
+                plgpu.copy_gmem_to_smem, ref, self.smem.at[slot], self.full.at[slot], **copied))
+
+    def _copied(self, tile, view) -> tuple:
+        """A step's tile's source and its copy's partition over the pair: the pair's block, each CTA its half
+        (`Topology.copied`)."""
+        if not isinstance(tile, rings.Split):
+            raise ValueError(f"a pair's step is the pair's block (`rings.Paired` indices), not {view}")
+        return tile.ref, self.topology.copied(tile.along)
 
     def release(self, turn: rings.Turn) -> None:
         plgpu.tcgen05_commit_arrive(self.consumed.at[rings.opaque(turn.slot)], **self.topology.issued())
@@ -401,6 +414,21 @@ class ScaleRing(CommittedRing):
         """`turn`'s slot's tensor memory: its columns of `tmem`."""
         columns = self.tmem.shape[1] // self.smem.shape[0]
         return self.tmem.at[:, pl.ds(rings.opaque(turn.slot) * columns, columns)]
+
+
+@dataclasses.dataclass(frozen=True)
+class PairedScaleRing(PairedRing, ScaleRing):
+    """A pair's block-scale ring: each slot's tiles loaded as `PairedRing` loads a step (the rows' scales
+    split, each CTA its own rows'; the matrix's replicated, each CTA the pair's columns', which the pair's
+    product reads in each CTA's tensor memory), its tensor memory `ScaleRing`'s, allocated over the pair and
+    filled on both CTAs by the leader's collective copies (`Tcgen05Issuer.scaled_products`; JAX's
+    `tcgen05.async_copy_scales_smem_to_tmem` and its collective block-scaled MMA tests)."""
+
+    def _copied(self, tile, view) -> tuple:
+        # The matrix's scales, a block of no pair's indices: each CTA loads it whole (`Topology.replicated`).
+        if isinstance(tile, rings.Split):
+            return super()._copied(tile, view)
+        return tile, self.topology.replicated()
 
 
 CHUNK_COLUMNS = 64
@@ -611,10 +639,11 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         `b_scale`)."""
         (a_tiles, a_scale), (b_tiles, b_scale) = scales
         mosaic.issuing()
-        plgpu.async_copy_scales_to_tmem(a_tiles, a_scale)
-        plgpu.async_copy_scales_to_tmem(b_tiles, b_scale)
+        # Over a pair, each copy is the leader's collective one: every CTA's tiles into its own tensor memory.
+        plgpu.async_copy_scales_to_tmem(a_tiles, a_scale, **self.topology.issued())
+        plgpu.async_copy_scales_to_tmem(b_tiles, b_scale, **self.topology.issued())
         plgpu.tcgen05_mma(_tensor_memory(acc), lhs, rhs, a_scale=a_scale, b_scale=b_scale,
-                          accumulate=acc.accumulate)
+                          accumulate=acc.accumulate, **self.topology.issued())
         return dataclasses.replace(acc, accumulate=True)
 
     def settled(self, pending: int = 0) -> None:
@@ -750,10 +779,9 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         if multicast:
             raise NotImplementedError("tcgen05's pair of CTAs shares a product, not a multicast ring "
                                       "(`PAIR`: each CTA loads its half of a step's block)")
-        if self.topology.paired and (gathered or any(count > 1 for count in (copies or {}).values())
-                                     or any(tuple(shape[-2:]) == SCALE_TILE for shape, _ in blocks.values())):
-            raise NotImplementedError("a pair's streams are its blocks whole, each CTA's half "
-                                      "(`PairedRing`): no gathered rows, copies in pieces or block scales")
+        if self.topology.paired and (gathered or any(count > 1 for count in (copies or {}).values())):
+            raise NotImplementedError("a pair's streams are its blocks whole, each CTA's half or the whole "
+                                      "block (`PairedRing`): no gathered rows or copies in pieces")
         # A gathered stream's rows are its load warp's four-row gathers (`gathered.Committed`).
         streams = {name: gathered_rows.ring(shape, dtype, stages, released_by_products=True)
                    if name in gathered else
@@ -761,11 +789,12 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                                copies=(copies or {}).get(name, 1), released_by_products=True)
                    for name, (shape, dtype) in blocks.items()}
         # A block-scale stream's slots each pair with the tensor memory its products read them from
-        # (`scale_memory`).
+        # (`scale_memory`), a pair's allocated over both CTAs, as its product reads it.
         for name, (shape, dtype) in blocks.items():
             if tuple(shape[-2:]) == SCALE_TILE:
                 streams[name]['tmem'] = plgpu.TMEM(scale_memory(shape, stages), dtype,
-                                                   layout=plgpu.TMEMLayout.SCALES_LAYOUT)
+                                                   layout=plgpu.TMEMLayout.SCALES_LAYOUT,
+                                                   collective=self.topology.paired)
         return streams
 
     def opened(self, allocated: dict, views: dict | None = None) -> dict:
@@ -773,7 +802,9 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
         del views
         if self.topology.paired:
-            return {name: PairedRing(**scoped, topology=self.topology) for name, scoped in allocated.items()}
+            return {name: (PairedScaleRing if 'tmem' in scoped else PairedRing)(**scoped,
+                                                                                 topology=self.topology)
+                    for name, scoped in allocated.items()}
         # A gathered stream's load barriers are shared memory of its own (`gathered.ring`).
         return {name: ScaleRing(**scoped) if 'tmem' in scoped
                 else CommittedRing(**scoped) if isinstance(scoped['full'].dtype, plgpu_core.BarrierType)
@@ -1039,15 +1070,18 @@ class Tcgen05PairRings(Tcgen05Rings):
     once both have (`Accumulators`' cluster read barrier). Its tile is twice a CTA's rows and twice its right
     operand's columns: a CTA stages half of the product's columns of the right operand (`widest_product`, a
     CTA's block of them) and holds all of them for its own rows in tensor memory, as the product it shares
-    writes them; no block scales (a scale tile's tensor memory is one CTA's) and no gathered rows (a pair's
-    step block is copied partitioned, whole)."""
+    writes them. A block-scaled product's scales (`PairedScaleRing`): the rows' split as its rows are, the
+    matrix's the pair's columns' in each CTA, both copied to tensor memory by the leader. A pinned tile runs
+    one; no derivation offers it: at 128 columns a CTA, the derivation's least offer, two accumulator turns of
+    the pair's 256 fill tensor memory before any scale ring, and E2M1's staged unit is 128 columns, so an
+    MXFP8 tile of 64 a CTA is its block-scaled tile. No gathered rows (a pair's step block is copied
+    partitioned, whole)."""
 
     name = "tcgen05.pair"
     topology = PAIRED
     cluster = PAIRED.ctas
     pairs_product = True
     widest_product = PRODUCT_COLUMNS // PAIRED.ctas
-    block_formats = ()
     gathers_rows = False
     # A step's block is its CTAs' halves, each copied whole (`PairedRing`): an operand's parts stream apart.
     copies_in_pieces = False

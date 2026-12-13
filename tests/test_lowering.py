@@ -340,7 +340,7 @@ def test_every_kernel_launch_takes_its_own_devices_rows_on_a_two_device_mesh(gen
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     """Row 1705: a grouped product's consumers fused into its epilogue (`fuser.fuse` over
-    `fused_gemm.fusible_gemm`: a SiLU of the scaled product plus a residual, cast to bf16), lowered for the
+    `fused_gemm.product` in fp32: a SiLU of the scaled product plus a residual, cast to bf16), lowered for the
     GPU, write only their bf16 result: the one launch's result is the consumers' bf16 `[rows, N]` output, no
     operation of the program reads or writes an fp32 `[rows, N]` value (the product's accumulator or
     anything the consumers compute from it), and compiled for the GPU its temporaries hold less than one
@@ -355,7 +355,7 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     rows, depth, width = 384, 128, 256
 
     def fused(x, w, sizes, residual):
-        product = fused_gemm.fusible_gemm(x, w, sizes)
+        product = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32)
         return (jax.nn.silu(product * 2) + residual.astype(jnp.float32)).astype(jnp.bfloat16)
 
     args = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),

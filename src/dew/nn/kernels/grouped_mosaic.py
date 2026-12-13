@@ -975,6 +975,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         scales), its layout its own: none of `_Mosaic`'s."""
         return False
 
+    @property
+    def _pair_scaled(self) -> bool:
+        """Whether the call carries scales a pair's product refuses (`mosaic_gpu.pair_refuses`' `scaled`):
+        `_scaled`'s, but those a launch's pair streams."""
+        return self._scaled
+
     def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
         """Whether the call's tile stores each group's rows by TMA from its group's first, a row known only
         as it runs (`mosaic_gpu._stored_rows`): a grouped product's on a family staging its outputs in chunks
@@ -998,7 +1004,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates.gemm import mosaic_gpu
 
         return mosaic_gpu.pair_refuses(config, family, transpose_lhs=False,
-                                       exact_sums=bool(ba.arguments.get('exact_sums')), scaled=self._scaled,
+                                       exact_sums=bool(ba.arguments.get('exact_sums')),
+                                       scaled=self._pair_scaled,
                                        parts=(ba.arguments['hooks'].prologue, ba.arguments.get('gather')),
                                        rewritten=self.rewritten(ba, family))
 
@@ -1196,6 +1203,11 @@ class MosaicGmm(_Mosaic):
     def _scaled(self) -> bool:
         # A packed matrix's words (`STEPS`), a step's row scales or an MX product's block scales.
         return self.STEPS is not None or self.STEP_SCALED or self.BLOCK_SCALED
+
+    @property
+    def _pair_scaled(self) -> bool:
+        # A pair streams an MX product's block scales (`mosaic_sm100.PairedScaleRing`), no other scales.
+        return self.STEPS is not None or self.STEP_SCALED
 
     def output_sides(self, ba) -> tuple[int, int]:
         return _product_sides(ba)
