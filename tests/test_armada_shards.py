@@ -1378,7 +1378,7 @@ def test_a_site_whose_verdict_ran_green_on_these_inputs_is_kept_whole_and_judged
     (tmp_path / "src/draws.py").write_text(DRAWS.replace("' '", "','"))
     assert entry_task(ci, monkeypatch, site, out) == 0
     stale = row_of(out)
-    assert stale["output"].startswith(ci.KEPT_UNFOUND) and "beside its maps" in stale["output"]
+    assert (stale["exitCode"], stale["kind"], stale["failed"], stale["tests"]) == (1, ci.STALE, [], {})
     assert runs(tmp_path) == [1, 4, 1]
     # Planned again: the site's maps and judge, the file's own row kept.
     entries = list(planned(ci).values())

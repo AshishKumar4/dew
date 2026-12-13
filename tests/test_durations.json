@@ -3069,11 +3069,6 @@ null,
 null,
 390938624
 ],
-"tests/test_armada_reuse.py::test_a_green_outlasts_a_red_of_another_trees_change_and_falls_to_one_on_its_own_inputs": [
-28.758,
-null,
-300392448
-],
 "tests/test_armada_reuse.py::test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run": [
 27.326,
 null,
@@ -3094,8 +3089,8 @@ null,
 null,
 300392448
 ],
-"tests/test_armada_reuse.py::test_a_red_run_of_a_row_revokes_its_earlier_green_runs_by_any_set_token_or_tree": [
-24.913,
+"tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not": [
+53.671,
 null,
 300392448
 ],
