@@ -585,6 +585,18 @@ def roofline(program: jax.stages.Lowered, target: GpuTarget) -> float | None:
     return max(float(counted.get("flops", 0.0)) / peak, float(counted.get("bytes accessed", 0.0)) / rate)
 
 
+def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
+    """The seconds an update of `candidate`'s step at `split` microbatches takes at most (`roofline`): its
+    microbatch's program each, its commit's once where it commits apart (`Candidate.commit`); None where
+    `target` prices neither. A commit in each microbatch's program, a conditional's branch, is priced in
+    each, which weighs only against more microbatches."""
+    program = None if candidate.program is None else roofline(candidate.program, target)
+    commit = None if candidate.commit is None else roofline(candidate.commit(), target)
+    if program is None or (candidate.commit is not None and commit is None):
+        return None
+    return split * program + (commit or 0.0)
+
+
 def kept_at(rung: Rung, start: Rung) -> tuple[Callable[[Held], bool], Callable[[Held], bool]] | None:
     """Which of the buffers the step held at `start` it holds at `rung` (`LiveProfile.peak`'s `kept`), and
     which of those it does not it recomputes, made by its forward all the same (`recomputed`), each dropped at
@@ -1720,17 +1732,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def lighter(self, candidates: Sequence[int], start: Rung, split: int, named: list[str]) -> int:
         """The split the climb fit at (`split`, at the place it stands on), or a finer one at a lighter remat
-        where that is the faster step: a fit that recomputes a recurrence's values a lighter remat keeps
+        where that is the faster update: a fit that recomputes a recurrence's values a lighter remat keeps
         (`RECURRENT`), whose replay reads memory more than it computes, against more microbatches, which
         read the weights again and gather them again. Each lighter remat of the start's ladder that keeps
-        more of them, lightest first, at the fit's head, options and copies, over the finer splits from the
-        coarsest, each miss's forecast naming the next (`after`), while its step's roofline prices below the
-        fit's (`roofline` of a microbatch's lowered program times the microbatches, beside the weights each
-        microbatch more gathers over the run's FSDP link where it states one, `gather_rate`), every process
-        alike; the first that fits taken. A GPU's step alone is priced: on another device, or one whose rates
-        its target does not state, the fit as it is (row 16509). Asked after a climb's fit and after the cold
-        forecast's (`prospective`), each of which takes the lightest place it reads as fitting at its
-        coarsest split, by what it predicts of memory, never by what the steps cost."""
+        more of them, one a remat, lightest first, at the fit's head, options and copies, over the finer
+        splits from the coarsest, each miss's forecast naming the next (`after`), while its update prices
+        below the fit's (`update_seconds`, beside the weights each microbatch more gathers whole, as the
+        fit's executable gathers them, `weight_gathers`, received over the run's FSDP link at its stated
+        rate, `gather_rate`: (n - 1) / n of them on n devices), every process alike; the first that fits
+        taken. A GPU's step alone is priced: on another device, or one whose rates its target does not
+        state, the fit as it is (row 16509). Asked after a climb's fit and after the cold forecast's
+        (`prospective`), each of which takes the lightest place it reads as fitting at its coarsest split,
+        by what it predicts of memory alone."""
         from dew.nn.kernels.generation import device_target
         from dew.training._candidates import step_weights
 
@@ -1740,36 +1753,35 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         device = self.mesh.devices.flat[0]
         if not dropped or not finer or device.platform != "gpu":
             return split
-        _, (candidate, executable, _), *_ = self.fits_at[self.rung()]
         target = device_target(device)
-        priced = None if candidate.program is None else roofline(candidate.program, target)
-        agreed = all(self.gather(priced is not None))
-        if priced is None or not agreed:
+        _, (candidate, executable, _), *_ = self.fits_at[self.rung()]
+        fitted = update_seconds(candidate, split, target)
+        if fitted is None or not all(self.gather(fitted is not None)):
             return split
-        places = [start, *(place for places in self.ladder(start, self.narrow, self.ns_group,
-                                                            remat_set=self.remat_set,
-                                                            defaults=(start.xla_defaults,))
-                           for place in places)]
-        below = next((at for at, place in enumerate(places) if place.modules == fit.modules), 0)
+        gathers = None if not self.gather_rate else weight_gathers(executable, step_weights(executable))
+        fsdp = self.mesh.shape.get(FSDP_AXIS, 1)
+        gathered = 0.0 if gathers is None or not self.gather_rate else (
+            sum(gathers.values()) * (fsdp - 1) / fsdp / self.gather_rate)
+        stands = keeping.unkept(fit.modules)
+        places = [start, *(rungs[0] for rungs in self.ladder(start, self.narrow, self.ns_group,
+                                                              remat_set=self.remat_set,
+                                                              defaults=(start.xla_defaults,)))]
+        below = next((at for at, place in enumerate(places) if place.modules == stands), 0)
         lighter = [dataclasses.replace(fit, modules=place.modules) for place in places[:below]
                    if (kept := _recurrent_drops(place)) is not None and kept < dropped]
-        rate = self.gather_rate
-        gathers = None if not rate else weight_gathers(executable, step_weights(executable))
-        gathered = 0.0 if gathers is None or not rate else sum(gathers.values()) / rate
 
         def cheaper(each: int) -> bool:
-            # Its step at `each` microbatches priced below the fit's on every process.
+            # Its update at `each` microbatches priced below the fit's on every process.
             key = (each, self.rung())
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(each)
-            program = self.lowered[key].program
-            step = None if program is None else roofline(program, target)
-            cost = None if step is None else each * step + (each - split) * gathered
-            if not all(self.gather(cost is not None and cost < split * priced)):
+            priced = update_seconds(self.lowered[key], each, target)
+            cost = None if priced is None else priced + (each - split) * gathered
+            if not all(self.gather(cost is not None and cost < fitted)):
                 return False
-            _log.info("the step fit recomputing %s at %d microbatches, priced %.3g s; compiling it at %s at "
-                      "%d, priced %.3g s", sorted(dropped), split, priced, self.rung(), each, cost)
+            _log.info("the step fit recomputing %s at %d microbatches, priced %.3g s an update; compiling it "
+                      "at %s at %d, priced %.3g s", sorted(dropped), split, fitted, self.rung(), each, cost)
             return True
 
         for place in lighter:

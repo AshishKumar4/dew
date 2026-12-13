@@ -1633,11 +1633,16 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
     shapes and `batch` (`LaterPlans`), on a compiler and objective of its own, its executables held by the
     run's compiler (`FitSearch.executables`), those it compiled before a refusal where no candidate fit the
     devices as they stand off the loop among them, which the boundary judges again."""
+    from dew.mesh import FSDP_AXIS
     from dew.training.compiler import StepCompiler
     from dew.training.planning import PlanRefused
 
     phases = trainer.phase_passes.apart(phase)
-    compiler = StepCompiler(phases.base, trainer._compiler.links(trainer.device_mesh), None, phases,
+    # The links its trace reads, measured, beside the FSDP link the run states, which its search prices by.
+    stated = trainer._compiler.stated_links
+    links = {**trainer._compiler.links(trainer.device_mesh),
+             **({FSDP_AXIS: stated[FSDP_AXIS]} if FSDP_AXIS in stated else {})}
+    compiler = StepCompiler(phases.base, links, None, phases,
                             trainer.fit_policy.remat, executables=trainer._compiler._executables,
                             remat_stated=trainer._compiler.remat_stated)
     stepping = dataclasses.replace(trainer._stepping(phases.base, compiler), shape=trainer._afresh_shape())

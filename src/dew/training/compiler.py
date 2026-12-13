@@ -839,6 +839,14 @@ class StepCompiler[L, E](Ladder[L, E]):
         """The links the step compiled ahead traced with, at the run's first trace (`AheadOfTime.over`)."""
         return {} if self.ahead is None else self.ahead.over(self.stated_links)
 
+    @property
+    def gather_rate(self) -> float | None:
+        """The bytes a second one device receives in an FSDP all-gather where the run states its FSDP link
+        (`stated_links`), which a fit search prices a lighter remat's microbatches by (`FitSearch.lighter`);
+        None where it states none."""
+        link = self.stated_links.get(FSDP_AXIS)
+        return None if link is None else link.bytes_per_second
+
     def links(self, mesh: Mesh) -> dict[str, Link]:
         """The links of `mesh`'s tensor and sequence axes, those it splits, for one trace. Every process
         lists the mesh's devices alike and `link_bandwidth` agrees one figure across the pool, so every
@@ -1287,8 +1295,9 @@ class StepCompiler[L, E](Ladder[L, E]):
         step, else the rung record its key keeps (`recorded_rung`, read only where neither is held), each a
         measured split reused only under the policy that measured it (`search_policy`); with where that record
         is kept and its key, which the search's rung is kept under (`keep_rung`), the start's source and the
-        policy."""
-        policy = search_policy()
+        policy, the run's stated FSDP link among it, which prices a lighter remat's microbatches
+        (`FitSearch.lighter`)."""
+        policy = search_policy() if (rate := self.gather_rate) is None else (*search_policy(), rate)
         ahead = None if self.ahead is None else self.ahead.plan
         searched = self._plan_of(batch) if ahead is None else None
         own = searched is not None and searched.policy == policy
@@ -1358,8 +1367,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier, gather_rate=None if (link := self.stated_links.get(FSDP_AXIS)) is None
-            else link.bytes_per_second)
+            frontier=frontier, gather_rate=self.gather_rate)
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
