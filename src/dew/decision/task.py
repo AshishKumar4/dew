@@ -1124,8 +1124,7 @@ class Decide(SavedRunTask, InItsForm):
         """How a pass of `shape` packs its rows: first-fit into its windows, each holding whole rows within
         a run's bounds (`DecisionObjective.bounds`), as a run packs its rows (`dew.decision.rows.packing`),
         their gold left out; with `questions` past the shape's slots, a window's questions widened to
-        that many, for a row the bounds' probes undercount (a program of its own). A count no declared shape
-        takes, a pass sized to its devices' room (`_DecideScoring._admitted`), packs as its length's do."""
+        that many, for a row the bounds' probes undercount (a program of its own); any count alike."""
         if questions is None or questions <= (shape.questions or 0):
             packed = self._packs.get((shape.length, shape.rows))
             return self._pack(shape, self._bounds[shape.length]) if packed is None else packed
@@ -2118,10 +2117,9 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     def _admitted(self, variables: Variables, texts: Sequence[PlannedPass[Encoded]]
                   ) -> tuple[list[int], Collection[PassShape]]:
         """Measure the queue's distinct programs together, keeping the plan's question and option widths. A
-        pass short of room holds the windows its compile's memory reads its devices as holding
-        (`admitted_shares`), and every pass on its mesh from then on at most their tokens, however long its
-        windows; one whose compile alone was refused, measuring none, shrinks to another declared window
-        count of its length. Refused where no window of its length fits."""
+        pass short of room holds the windows its compile's memory reads room for (`admitted_shares`), each
+        pass on its mesh then at most their tokens as its devices run them (whole device batches, `RowPlan`),
+        a width above them admitted again; a pass whose compile alone was refused, a smaller declared one."""
         from dew._devices import stated_share
         from dew.decision.walking import admitted_shares
 
@@ -2135,16 +2133,31 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                 d.platform == "gpu" or stated_share(d) is not None for d in mesh.local_devices):
             return [text.shape.rows for text in texts], ()
         keys = [(mesh, text.program()) for text in texts]
-        if all(key in self._widths for key in keys):
-            return [self._widths[key] for key in keys], ()
-        scoring.before_admission()
+        least = RowPlan.over(weights_mesh, 1).count
+
+        def held(rows: int, length: int) -> int:
+            return RowPlan.over(weights_mesh, rows).count * length
+
+        def kept(key, width: int) -> bool:
+            # A width settled above its mesh's cap, but a pass of one device batch, is admitted again.
+            room = self._tokens.get(mesh)
+            return room is None or width <= least or held(width, key[1].length) <= room
+
+        scoring.before_admission()  # Past the pool's warm-up joined, every process reads its widths alike.
+        # Each width read once: another thread's admission overwrites one, never takes one out.
+        chosen = {key: width for key in keys
+                  if (width := self._widths.get(key)) is not None and kept(key, width)}
+        if len(chosen) == len(set(keys)):
+            return [chosen[key] for key in keys], ()
         warmed = set()
-        pending = {key: text for key, text in zip(keys, texts, strict=True) if key not in self._widths}
+        given = dict(zip(keys, texts, strict=True))
+        pending = {key: text for key, text in given.items() if key not in chosen}
         while pending:
-            if (room := self._tokens.get(mesh)) is not None:
-                pending = {key: text if text.shape.rows * text.shape.length <= room
-                           else next(text.parts(max(1, room // text.shape.length)))[1]
-                           for key, text in pending.items()}
+            room = self._tokens.get(mesh)
+            pending = {key: text if room is None or text.shape.rows <= least
+                       or held(text.shape.rows, text.shape.length) <= room
+                       else next(text.parts(max(room // text.shape.length // least * least, least)))[1]
+                       for key, text in pending.items()}
             attempts = [functools.partial(self.decide._forwarded, text, variables,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
                         for text in pending.values()]
@@ -2154,32 +2167,33 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                 shape = text.shape
                 if share is not None and share >= 1:
                     warmed.add(text.program())
-                    self._widths[key] = shape.rows
+                    chosen[key] = shape.rows
                     del pending[key]
                     continue
                 if share is not None:
-                    # Its devices run its windows padded to a multiple of theirs (`RowPlan`), a pass's least
-                    # one window; each sizing runs fewer, the least tried before it is refused.
-                    least, count = (RowPlan.over(weights_mesh, rows).count for rows in (1, shape.rows))
+                    # Sized over the windows its devices run (`RowPlan`), fewer each time, its least tried.
+                    count = RowPlan.over(weights_mesh, shape.rows).count
                     if count <= least:
                         raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
-                                          f"memory than its devices hold: its compile reads room for "
-                                          f"{share:.0%} of it")
+                                          f"memory than its devices hold, room for {share:.0%} of it")
                     rows = min(max(math.floor(count * share) // least * least, least), count - least)
-                    held = rows * shape.length
-                    _log.warning("a scoring pass of %d windows of %d tokens needs more memory than its "
-                                 "devices hold; by its compile's memory it holds %d, and every pass on its "
-                                 "devices at most %d tokens", shape.rows, shape.length, rows, held)
-                    self._tokens[mesh] = min(self._tokens.get(mesh, held), held)
+                    room = held(rows, shape.length)
+                    self._tokens[mesh] = room = min(self._tokens.get(mesh, room), room)
+                    _log.warning("a scoring pass of %d windows of %d tokens is past its devices' memory: it "
+                                 "holds %d, each pass %d tokens", shape.rows, shape.length, rows, room)
                 else:
                     smaller = [s.rows for s in self.decide.pass_shapes
                                if s.length == shape.length and s.rows < shape.rows]
                     if not smaller:
-                        raise MemoryError(f"no declared scoring pass of {shape.length} tokens fits device "
-                                          "memory")
+                        raise MemoryError(f"no declared scoring pass of {shape.length} tokens fits")
                     rows = max(smaller)
                 pending[key] = next(text.parts(rows))[1]
-        return [self._widths[key] for key in keys], warmed
+            # Past every result its admission read, a width settled above the cap is admitted again (`kept`).
+            for key in [key for key, width in chosen.items() if not kept(key, width)]:
+                warmed.discard(given[key].program(width=chosen.pop(key)))
+                pending[key] = given[key]
+        self._widths.update(chosen)
+        return [chosen[key] for key in keys], warmed
 
     def _placed(self, rows: Sequence[_Row]) -> PlannedPass[_Row]:
         """`rows` as a pass placed once: as a server's plan placed them (`_WirePlan.final`), or placed
