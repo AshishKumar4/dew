@@ -16,6 +16,7 @@ import jax
 from dew import _position
 from dew._coordination import agree_process_phase, agreed, from_every_process
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
+from dew.checkpoints._published import generation
 from dew.data.dataset import DataPartition
 from dew.state import TrainState
 from dew.telemetry.profile import region
@@ -63,6 +64,9 @@ def saved_checkpoint[L, E](
     with run.outside_window(), run.held():
         envelope = checkpoint_envelope(trainer, state, position, interval, run,
                                         weights_only=weights_only and not local)
+        # Both tiers' writes of the step are one save, the scores published for it each's; a write alone is
+        # its own (row 16520).
+        paired = generation() if persistent and local else None
 
         def write() -> None:
             if local and not weights_only:
@@ -72,14 +76,16 @@ def saved_checkpoint[L, E](
                 envelope["_laid"] = dataclasses.replace(laid, snapshot=snapshot)
             durable: Envelope = {**envelope, "rollout": None} if weights_only else envelope
             checkpoints.save(step, metrics=metadata, ranking=ranking, weights_only=weights_only,
-                             tokenizer=trainer.objective.run_tokenizer(), provisional=provisional, **durable)
+                             tokenizer=trainer.objective.run_tokenizer(), provisional=provisional,
+                             _save=paired, **durable)
 
         if persistent:
             trainer._report(CheckpointRequested(checkpoints.directory), step, write)
             interval.saved(step, resumable=not weights_only)
         if local:
             event = CheckpointRequested(str(checkpoints.local_directory), local=True)
-            trainer._report(event, step, functools.partial(checkpoints.save_local, step, **envelope))
+            trainer._report(event, step,
+                            functools.partial(checkpoints.save_local, step, _save=paired, **envelope))
             run.last_local_saved = step
     trainer._display.status("")
     return time.perf_counter() - began

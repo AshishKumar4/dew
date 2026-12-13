@@ -22,7 +22,7 @@ from jax.typing import ArrayLike
 
 from dew.diffusion.schedules import NoiseScheduler, expand
 from dew.diffusion.schedules.common import ByValue
-from dew.nn.precision import correctly_rounded_divide, uncontracted
+from dew.nn.precision import correctly_rounded_divide, rounding_alone
 
 
 def from_clean(x_t, prediction, rates) -> tuple[jax.Array, jax.Array]:
@@ -73,16 +73,17 @@ class PredictionTransform(ByValue):
 
         x_t is the noised sample alpha x_0 + sigma epsilon, c_in is the scale
         applied to the model's input, and target is what the model should
-        output for x_t. Its two products are each read as the one rounded
-        value they are (`precision.uncontracted`), so x_t is the same bits in
-        every program that noises the sample: a compiler fusing one of them into
-        the sum (a fused multiply-add) chooses which by the program around
-        it, so XLA:CPU's AVX2 code can noise one sample differently in a
-        one-device step and in its sharded twin.
+        output for x_t. Its arithmetic is marked to round each product alone
+        (`precision.rounding_alone`), so x_t is the same bits in every program
+        that noises the sample, with no barrier splitting its fusions: XLA:CPU's
+        AVX2 code would otherwise fuse one product into the sum (a fused
+        multiply-add) as the program around it chooses, and XLA:GPU contracts
+        none.
         """
         signal_rate, noise_rate = rates
-        signal, noise = uncontracted(signal_rate * x_0, noise_rate * epsilon)
-        return signal + noise, self.get_input_scale(rates), self.get_target(x_0, epsilon, rates)
+        with rounding_alone():
+            noised = signal_rate * x_0 + noise_rate * epsilon
+        return noised, self.get_input_scale(rates), self.get_target(x_0, epsilon, rates)
 
     def backward_diffusion(self, x_t, prediction, rates) -> tuple[jax.Array, jax.Array]:
         """Return `(x_0, epsilon)` recovered from a prediction in target space."""

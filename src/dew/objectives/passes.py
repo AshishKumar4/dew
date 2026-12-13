@@ -20,9 +20,11 @@ from typing import Literal
 import jax
 from flax import struct
 
+from dew._records import JSON
 from dew.artifacts import Artifacts
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Ratio, Weighted
+from dew.objectives.refinement import RefinementLoss
 
 PassWeighting = Literal["mean"] | Sequence[float] | Mapping[str, float]
 """Equal shares, a fixed vector, or {"first": w}: pass one at w and the actual output at 1-w."""
@@ -109,6 +111,14 @@ class PassWeights:
         count = 1.0 + functools.reduce(lambda total, each: total + each, held, jax.numpy.zeros((), dtype))
         return (*(each / count for each in held), 1.0 / count)
 
+    def setting_record(self) -> dict[str, JSON]:
+        """How it weighs the passes as an objective's training record states it (`Objective.training_record`),
+        so a direct resume under other shares is refused (row 16521)."""
+        if isinstance(self.stated, tuple):
+            shares: list[JSON] = [*self.stated]
+            return {"stated": shares, "score_first": self.score_first}
+        return {"stated": self.stated, "score_first": self.score_first}
+
     def exits(self, steps: int) -> tuple[int, ...]:
         """The passes before the last (from 0) whose exits the loss weighs over `steps` passes, at any count
         a run samples: "mean" every one, `{"first": w}` the first, stated shares each of a nonzero share or,
@@ -144,6 +154,17 @@ class PassWeights:
             raise ValueError(f"pass_weights scores each earlier pass's exit, and a {type(model).__name__}'s "
                              "loop gives its passes none (`Looping.with_passes(exits=True)`)")
         return weights
+
+
+def exits_weighed(weights: PassWeights | None, *, every: bool, exit_entropy: float | None,
+                  refinement: RefinementLoss | None) -> PassWeights | None:
+    """The weights whose passes a loss's exits run (`exiting`): a training step's passes of a nonzero weight
+    (`PassWeights.exits`); every pass (None) under the exit objective (`exit_entropy`), beside a refinement
+    reading each pass's scores (`RefinementLoss.reads_every_pass`), and where `every` (a validation, which
+    reports each pass). The one policy of the LM and decision objectives."""
+    if every or exit_entropy is not None or (refinement is not None and refinement.reads_every_pass):
+        return None
+    return weights
 
 
 def exiting[M](model: M, weights: PassWeights | None = None) -> M:

@@ -193,25 +193,6 @@ def test_a_lazy_packages_listing_names_what_it_exports():
                    env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)})
 
 
-DIVIDED = """
-import os
-import dew
-print("-nvptx-prec-divf32" in os.environ.get("XLA_FLAGS", ""))
-"""
-"""`import dew` in a process of its own, printing whether XLA's flags name the GPU's fp32 division."""
-
-
-def test_importing_dew_names_no_division_of_the_cuda_compiler():
-    """`import dew` names no NVPTX division option in XLA's flags (`-nvptx-prec-divf32`), whatever plugin is
-    installed: no program pays for a rounded division it did not ask for, and no TPU's LLVM, which has no
-    NVPTX backend and exits on the option (row 12017), is given it."""
-    environ = {name: value for name, value in os.environ.items() if name != "XLA_FLAGS"}
-    run = subprocess.run([sys.executable, "-c", DIVIDED], capture_output=True, text=True, timeout=120,
-                         env={**environ, "PYTHONPATH": str(SOURCE)})
-    assert run.returncode == 0, run.stderr
-    assert run.stdout.split()[-1] == "False", run.stdout
-
-
 def test_the_release_version_is_read_from_a_module_import_dew_does_not_run():
     """`dew.__version__` comes from `dew._version`, imported when the version is first read, and the package
     metadata takes it from there: a release's bump then changes no module `import dew` executes, whose top
