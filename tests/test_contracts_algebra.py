@@ -10,14 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import (
-    BOUND_ORDERS,
-    ORDER_SETS,
-    SCALES,
-    assert_contract,
-    bound_launch,
-    normal_draw,
-)
+from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows

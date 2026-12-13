@@ -3,7 +3,6 @@
 
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from contract_support import assert_drawn_contract, contract_draw, normal_draw
 
 from dew.diffusion.schedules.flow import time_shift
