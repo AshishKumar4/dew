@@ -1067,7 +1067,6 @@ class RunConfig:
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
         record = json.loads((path if named_file else path / RUN_FILE).read_text())
-        registry.import_trusted(record, trust)
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
         run_class, fields = cls._named(record, trust)
         return run_class._from_saved(fields)
