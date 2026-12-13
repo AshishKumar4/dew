@@ -1350,7 +1350,9 @@ def test_a_walks_sums_kept_in_tcgen05s_chunks_take_a_factor_in_place():
     of 32 columns doubled after each step's products, the rest of it and the other sum as they lie, exactly
     (the recurrence's states walk, its decay a step's factor); and only chunks rescaling their kept sums
     (`CHUNKS_RESCALED`) join the correction warpgroup, at one consumer whose tensor memory already holds its
-    multiprocessor to one CTA: attention's chunks, two consumers or a small allocation none."""
+    multiprocessor to one CTA: attention's chunks, two consumers or a small allocation none; where they do,
+    their program's scratch holds its hand-off of each step's factors, a row of the sums' each, in its
+    shared memory (`factors`)."""
     from dew.nn.kernels.templates import corrections, mosaic_sm100
 
     def doubled(family, sums):
@@ -1378,7 +1380,14 @@ def test_a_walks_sums_kept_in_tcgen05s_chunks_take_a_factor_in_place():
                                                      (mosaic_sm100.CHUNKS, 1, limit // 2 + 1),
                                                      (mosaic_sm100.CHUNKS_RESCALED, 2, limit),
                                                      (mosaic_sm100.CHUNKS_RESCALED, 1, 32))]
+        planned = [(family.product_scratch(consumers, (64,), sums=(256, 256)), family)
+                   for family, consumers in ((mosaic_sm100.CHUNKS_RESCALED, 1), (mosaic_sm100.CHUNKS, 1),
+                                             (mosaic_sm100.CHUNKS_RESCALED, 2))]
     assert joined == [((corrections.CORRECTION, 1),), (), (), ()], joined
+    held = [(scratch["factors"][0].shape, all(any(each is buffer for buffer in family.product_shared(scratch))
+                                              for each in scratch["factors"]))
+            for scratch, family in planned if "factors" in scratch]
+    assert held == [((2, 128), True)], held
     # As a B200 lowers it: the tile read in the WGMMA layout, its pieces joined and stored back.
     lowered_for(functools.partial(_chunk_products, groups=2, keep=True, after=doubled, interpret=False),
                 tuning.shapes((x, w)), "sm100")

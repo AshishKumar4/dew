@@ -1276,7 +1276,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # of that width in turn; a narrower group is summed in turn, in its width's one accumulator.
         # The padded tile only where a product is narrower than `PADDED` (a forward at width 256 over 64-key
         # tiles takes none: 8 KB its two consumers' training program needs for its split sums' stage).
-        del tmem_limit
+        # Kept sums a correction warpgroup rescales (`corrects`, at the tensor memory all of it holds) take
+        # its hand-off of each step's factors, a row of the sums' each (`factors`).
         narrow = min((*widths, *ahead, *sums, *together), default=PADDED) < PADDED
         kept = all(self.keeps_sums(width) for width in sums)
         alone = tuple(width for width in together if width < PADDED)
@@ -1293,10 +1294,16 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         grouped = {width: tuple(tuple(accumulator_columns(self.rows, width) for _ in range(count))
                                 for _ in range(consumers))
                    for width, count in concurrent.items()}
+        tmem = {width: tuple(accumulator_columns(self.rows, width) for _ in range(consumers))
+                for width in widths}
+        factors = {}
+        if held and self.rescales_kept:
+            columns = resources.tensor_memory_columns((tmem, later["ahead"] if ahead else {}, held, grouped))
+            limit = (tmem_limit if tmem_limit is not None else generation.gpu_target().tmem_columns) or 0
+            if self.corrects(consumers, columns, limit):
+                factors = {"factors": corrections.factors(self.rows * len(held)).scratch()}
         return {**(later if ahead else {}), **({"sums": held, **settles} if held else {}),
-                **({"together": grouped} if grouped else {}),
-                "tmem": {width: tuple(accumulator_columns(self.rows, width) for _ in range(consumers))
-                         for width in widths},
+                **({"together": grouped} if grouped else {}), **factors, "tmem": tmem,
                 "padded": tuple(plgpu.SMEM((self.rows, PADDED), jnp.bfloat16,
                                            transforms=swizzling.swizzle_transforms(jnp.bfloat16, PADDED))
                                 for _ in range(consumers if narrow else 0)),
@@ -1316,7 +1323,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # Its accumulators are tensor memory: its padded right operands, its staged left operands and its
         # barriers are shared memory, as `product_scratch` allocates them.
         return (*scratch["padded"], *(tile for tiles in scratch["lefts"].values() for tile in tiles),
-                scratch["done"], *(scratch[name] for name in ("ahead_done", "settles") if name in scratch))
+                scratch["done"], *(scratch[name] for name in ("ahead_done", "settles") if name in scratch),
+                *scratch.get("factors", ()))
 
     issues_ahead = True
 
@@ -1468,16 +1476,27 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # are they; else every one carried in registers.
         if not shapes or tuple(tile[0].shape[1] for tile in held) != tuple(columns for _, columns in shapes):
             return super().accumulated(segments, start, shapes, interpret, initial)
-        role = mosaic.ROLE.get()
-        accumulators = tuple(Accumulator(_addressed_here(tiles[role], axis=1), (rows, columns),
-                                         accumulate=True, awaited=True)
-                             for tiles, (rows, columns) in zip(held, shapes, strict=True))
+        accumulators = self.held_sums()
         initial = (None,) * len(shapes) if initial is None else initial
         for acc, value in zip(accumulators, initial, strict=True):
             plgpu.async_store_tmem(_tensor_memory(acc), self.zeros(acc.shape) if value is None else value)
         plgpu.commit_tmem()
         carry = rings.looped(segments, start, accumulators)
         return carry, tuple(_read(_tensor_memory(acc)) for acc in accumulators)
+
+    def held_sums(self, role: int | None = None) -> tuple[Accumulator, ...]:
+        """A role's walk sums kept in tensor memory (`product_scratch`'s `sums`, `accumulated`'s), the
+        building role's where None, each a whole accumulator whose products are done at each step's end (the
+        walk's settle): a consumer's sums as the correction warpgroup addresses them."""
+        role = mosaic.ROLE.get() if role is None else role
+        return tuple(Accumulator(_addressed_here(tiles[role], axis=1), (self.rows, tiles[role].shape[1]),
+                                 accumulate=True, awaited=True) for tiles in self._scoped().get("sums", ()))
+
+    def factors(self) -> handoffs.AsyncRef:
+        """The correction warpgroup's hand-off of each step's factors (`product_scratch`'s `factors`, where
+        its launch `corrects`): a row of the kept sums' each, the sums' rows in their order."""
+        scoped = self._scoped()
+        return corrections.factors(self.rows * len(scoped["sums"])).opened(*scoped["factors"])
 
     def _awaited(self, acc: Accumulator) -> Accumulator:
         """`acc` with every product issued into it done: committed and awaited, but where it is already
