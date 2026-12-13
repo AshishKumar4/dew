@@ -378,7 +378,7 @@ REMOVED_FIELDS: Mapping[str, frozenset[str]] = {
 """The fields a configuration lost after runs were saved with them, by its class's import path: each always
 another's (a question's option lines' stream, its instructions', rows 2008 to 2450), or how a model executes
 and never what it computes (a decoder's layer scan, which its structure decides since row 4074; an attention
-kernel, the run's since row 11938, which a saved run's model's moves to: `dew.config.earlier`), so a saved
+kernel, the run's since row 11938), so a saved
 record of one means what today's, which has none, does. A saved run's records read without them
 (`earlier_fields`)."""
 
@@ -444,7 +444,7 @@ def class_records(value: JSON, rewrite: Callable[[str, Mapping[str, JSON], bool]
     root)` makes it (`class_record`; `root` whether it is `value` itself), or as it is where `rewrite` returns
     None; records under a record rewritten first. A list or mapping is rebuilt only where something under
     it changed, so data no rewrite reads passes as it is. The one walk of a saved record's class records
-    (row 11838): `earlier_layout`'s, `dew.config.earlier.earlier_retired`'s."""
+    (row 11838): `earlier_layout`'s."""
     def walked(held: JSON, *, root: bool = False) -> JSON:
         if isinstance(held, list):
             # Copied only from its first element that changed (row 11838's review: no list a node).
@@ -475,9 +475,8 @@ def earlier_layout(value: JSON) -> JSON:
     decision layout's class record in it, at any depth (an objective's `layout`, a recorded stage's), read
     as the `SegmentLayout` it is now where it names an earlier class (`EARLIER_LAYOUTS`): its own fields
     over the form and defaults its class held; anything else as it is (`class_records`). The one reader of
-    those records, which the pinned boundaries call (`dew.config.earlier.earlier_run`,
-    `dew.inference.tasks.earlier_shapes`, `dew.decision.release.released_decision`). Carried to 1.0
-    (ledger 1552)."""
+    those records, which the pinned boundaries call (`dew.inference.tasks.earlier_shapes`,
+    `dew.decision.release.released_decision`). Carried to 1.0 (ledger 1552)."""
     def current(named: str, fields: Mapping[str, JSON], root: bool) -> dict[str, JSON] | None:
         if named not in EARLIER_LAYOUTS:
             return None
@@ -495,8 +494,8 @@ def moved_paths(value: JSON) -> JSON:
     """`value`, JSON an earlier Dew saved (a run's record, a step's artifact, a data plan or a position's
     order), with each moved class's path in its text read as the path it has now (`MOVED_PATHS`),
     wherever a string holds it: a record's class names one whole, and a data plan's step configuration,
-    itself JSON in a string, among its other parts. Readers of saved records translate by it (`earlier_run`,
-    `dew.inference.tasks.earlier_shapes`, `dew.data.plan.Plan.check`); a path given today is read as given
+    itself JSON in a string, among its other parts. Readers of saved records translate by it
+    (`dew.inference.tasks.earlier_shapes`, `dew.data.plan.Plan.check`); a path given today is read as given
     (`dew.registry.imported`)."""
     return mapped_strings(value, moved_spelling)
 

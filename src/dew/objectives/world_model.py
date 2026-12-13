@@ -89,8 +89,8 @@ class CausalTokenizer(nn.Module):
     row and column and a latent at the centre of its cell of a near-square grid over the same extent
     (`_grid`), beside the learned vectors each patch adds after its masking, so a masked patch keeps its
     place; and RMS-normalizes the latents before the squeeze. "learned" is the learned vectors alone,
-    added before a patch is masked, no normalization: the tokenizer runs were saved with before
-    (`dew.config.earlier.EARLIER_DEFAULTS`), whose latents carried no place a decoder could read
+    added before a patch is masked, no normalization: the tokenizer runs were saved with before,
+    whose latents carried no place a decoder could read
     and reconstructed the mean frame (row 4669)."""
 
     frame: tuple[int, int, int]

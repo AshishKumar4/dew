@@ -742,8 +742,7 @@ def saved_artifact(checkpoints: Checkpoints, step: int, trust: Sequence[str] = (
     in the shapes Dew writes now (`earlier_shapes`), the packages `trust` names and the modules of theirs it
     names imported first (`dew.registry.import_trusted` over its eager scan, `scanned_artifact`); None where
     its objective declares none. The one reader of a step's declaration: a saved run's (`SavedRun.at`), a
-    resume's (`ResumedStep.of`) and the option writing its run record reads from it
-    (`dew.decision.DecisionRunConfig.earlier_checkpointed`); row 15553: a resume read it twice beside its own
+    resume's (`ResumedStep.of`); row 15553: a resume read it twice beside its own
     copy of the scan."""
     from dew.registry import import_trusted
 
@@ -1018,8 +1017,8 @@ def saved_decoders(part: Mapping[str, object]) -> list[Mapping[str, object]]:
     """The stated fields (`_stated`) of a saved model or source part and of each decoder it holds where its
     class declares one (`decoder_fields`: `MultimodalTransformer.language_model`, `DiffusionGemma.text`),
     recorded by its fields alone or by its class, the part's own first: a wrapped decoder's earlier fields,
-    which `earlier_model` leaves out, read before they go (`dew.config.earlier.earlier_layer_scan`; the API02
-    review: the root alone missed a wrapped decoder's)."""
+    which `earlier_model` leaves out, read before they go (the API02 review: the root alone missed a
+    wrapped decoder's)."""
     stated = _stated(part)
     name = part.get("class", part.get("name"))
     held = decoder_fields(name, stated) if isinstance(name, str) else frozenset()
@@ -1030,8 +1029,7 @@ def saved_decoders(part: Mapping[str, object]) -> list[Mapping[str, object]]:
 def earlier_attention_pin(model: Mapping[str, object]) -> str | None:
     """The attention kernel a saved model record named (`attention_impl`, a field until row 11938) but
     'auto': its own, else a decoder's it wraps (`saved_decoders`); None where it named none. Read by a
-    run's record (`dew.config.earlier.earlier_attention_kernel`) and a step's inference declaration
-    (`earlier_shapes`) alike. Carried to 1.0 (ledger 1552)."""
+    step's inference declaration (`earlier_shapes`). Carried to 1.0 (ledger 1552)."""
     named = [str(kernel) for decoder in saved_decoders(model)
              if (kernel := decoder.get("attention_impl", "auto")) != "auto"]
     return named[0] if named else None
