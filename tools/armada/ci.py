@@ -364,11 +364,10 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
     # A lock the environment is not built from (a GPU lane's CUDA lock, `lane_inputs`) is keyed whole: its
     # rows' distributions are the environment's locks' alone (digests.py's `distribution`).
     built = digests.environment_locks()
-    shaped = {name for name in {*SHARED, *locks, *environment_files()}
-              if Path(name).is_file() and (name in built or not name.startswith("locks/"))}
-    parts += [(name, name.encode() + (digests.shared_part(name, Path(name).read_bytes()) if name in shaped
-                                      else digests.contents(name)))
-              for name in sorted({*SHARED, *locks, *environment_files(), "src"})]
+    for name in sorted({*SHARED, *locks, *environment_files(), "src"}):
+        shaped = Path(name).is_file() and (name in built or not name.startswith("locks/"))
+        parts.append((name, name.encode() + (digests.shared_part(name, Path(name).read_bytes()) if shaped
+                                             else digests.contents(name))))
     return parts
 
 

@@ -254,7 +254,7 @@ def metadata_of(name: str) -> str | None:
     held = os.path.basename(folder)
     for suffix in (".dist-info", ".egg-info"):
         if held.endswith(suffix):
-            return DIST + normalized(held.partition("-")[0])
+            return DIST + normalized(held.removesuffix(suffix).partition("-")[0])
     return None
 
 
