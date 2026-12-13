@@ -32,38 +32,6 @@ from dew.optim_schedules import learning_rate, rates_of
 from tools.muonclip_reference import clip_scale
 
 
-@pytest.mark.parametrize(("recorded", "forms", "stated"), [
-    ("bfloat16", "fast", None), ("bfloat16", "accurate", "BF16_BF16_F32"),
-    ("bfloat16", "accurate attention", "BF16_BF16_F32"),
-    ("tensorfloat32", "fast", "TF32_TF32_F32"), ("float32", "accurate", "F32_F32_F32")])
-def test_a_run_saved_with_a_newton_schulz_level_loads_with_its_dot_algorithm(recorded, forms, stated,
-                                                                             tmp_path):
-    """A Muon run saved while its options named the Newton-Schulz precision by a matmul level loads with
-    that level's dot algorithm (`dew.config.earlier.earlier_newton_schulz`): bfloat16 the run's numerics'
-    own in their fast forms, none stated, and stated where the run's forms are accurate, whose own is
-    float32 (row 2753), a run saved before its trainer held a precision policy accurate by its
-    `attention_form` among them; tensorfloat32 and float32 their algorithms, whose Muon builds."""
-    from run_kinds import lm
-
-    from dew.config import RunConfig
-
-    run = lm(tmp_path, drawn=False)
-    trainer = run.trainer if forms == "fast" else dataclasses.replace(run.trainer, precision=ACCURATE)
-    run = dataclasses.replace(run, trainer=trainer, optim=OptimConfig(optimizer=Muon(ns_precision=recorded),
-                                                                      lr=LR))
-    run.save(str(tmp_path / "saved"))
-    if forms == "accurate attention":
-        written = tmp_path / "saved" / "run.json"
-        record = json.loads(written.read_text())
-        trainer = {name: value for name, value in record["fields"]["trainer"].items() if name != "precision"}
-        record["fields"]["trainer"] = {**trainer, "attention_form": "accurate"}
-        written.write_text(json.dumps(record))
-    loaded = RunConfig.load(str(tmp_path / "saved"))
-    muon = loaded.optim.optimizer
-    assert isinstance(muon, Muon) and muon.ns_precision == stated
-    loaded.optim.build(10)
-
-
 GATED_CLIP_SEEDS = 128
 """Check 1's declared seeds for the gated query's clip against the paper's, sized paired (`seeds_for` with
 Dew's clip as `dew_fn`) on armada at base 7853cfdf6 (job 20261109062353-1a4d7ce5): its two maxima a draw

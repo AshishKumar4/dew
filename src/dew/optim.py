@@ -1284,8 +1284,7 @@ class ParamGroup:
     decay_mask: DecayMask | None = None
     """The parameters the group's decay applies to where it decays them (`decay_norms_and_biases`): a tree of
     booleans by parameter name, a prefix of its parameters' tree, as Optax's decay takes its mask
-    (`optax.add_decayed_weights`); None decays every parameter it claims. An earlier run's mask among its
-    optimizer's options (`dew.config.earlier`)."""
+    (`optax.add_decayed_weights`); None decays every parameter it claims."""
 
     def __post_init__(self):
         object.__setattr__(self, "patterns", tuple(self.patterns))
@@ -2069,8 +2068,8 @@ class OptimConfig:
     decay_mask: DecayMask | None = None
     """The parameters the decay applies to where it decays norms and biases (`decay_norms_and_biases`): a
     tree of booleans by parameter name, a prefix of the parameters' tree, as Optax's decay takes its mask
-    (`optax.add_decayed_weights`); None decays every parameter. An earlier run's mask among its optimizer's
-    options (`dew.config.earlier`); a param group's own its group's (`ParamGroup.decay_mask`)."""
+    (`optax.add_decayed_weights`); None decays every parameter; a param group's own its group's
+    (`ParamGroup.decay_mask`)."""
     param_groups: Annotated[tuple[ParamGroup, ...], record_argument(tuple[ParamGroup, ...])] = ()
     """Per-group learning rates, momentum schedules, weight decay and bounds; the first
     matching group wins.

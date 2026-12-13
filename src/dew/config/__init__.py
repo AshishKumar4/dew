@@ -46,18 +46,6 @@ from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
 from dew._records import JSON
 from dew.checkpoints import RUN_FILE, Checkpoints, location
-from dew.checkpoints._step_records import saved_under
-from dew.config.earlier import (
-    ADDITIVE_UNSETTABLE,
-    KERNELS_SPLIT,
-    LAYOUT_UNSETTABLE,
-    MARKERS,
-    MASKED_DECAY_MARK,
-    TYPED_OPTIMIZER,
-    _LoopChange,
-    earlier_run,
-    unmarked,
-)
 from dew.config.release import Release
 from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
 from dew.config.trainer import (
@@ -377,6 +365,12 @@ def _chain_label(chain: Dataset | None) -> str:
     return str(calls[-1]).rpartition(":")[2].rpartition(".")[2] if calls else "data"
 
 
+
+
+def run_record(saved: Mapping[str, object]) -> dict[str, object]:
+    """A saved run's class record as `RunConfig.record` writes it, its class and its fields, without the marks
+    an earlier Dew wrote beside them."""
+    return {key: saved[key] for key in ("class", "fields") if key in saved}
 
 
 def _launched_apart(record: dict[str, JSON]) -> dict[str, JSON]:
@@ -727,9 +721,8 @@ class RunConfig:
     (a decision run's option text). A run that leaves one None and resumes a saved run under its name
     takes the saved run's value (`resumed`), so running the same command again resumes what it trained;
     one it sets is its own, and a resume refuses it where it differs (`check_resume`). A saved run whose
-    record holds one None left it to its build unresolved, which nothing it saved resolves (each earlier
-    shape's translation resolves what it can, `earlier_run`), so the value this build resolves is its
-    value."""
+    record holds one None left it to its build unresolved, which nothing it saved resolves, so the value
+    this build resolves is its value."""
 
     DERIVED: ClassVar[Mapping[str, tuple[str, ...]]] = {}
     """The arguments a new run of this kind derives for a class it binds (`Bound`), by the field that binds
@@ -834,7 +827,6 @@ class RunConfig:
     def _fields_record(self) -> dict[str, JSON]:
         """The record of every field but the chains (`to_dict`), which an override of the others
         writes without encoding the chains."""
-        # A private field (a saved record's translation, `_earlier_loop`) recorded where it holds one alone.
         with registry.recording():
             return {field.name: to_record(getattr(self, field.name), declared_type(type(self), field.name))
                     for field in dataclasses.fields(self) if field.name not in CHAINS
@@ -900,19 +892,12 @@ class RunConfig:
         target = path / RUN_FILE
         # Whole or not at all: `load` reads it while a run is resumed.
         write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
-        # The record written is the run's whole account from here on: an intermediate Dew's mark beside
-        # it, read where this run was loaded (`load`), is decided and read no more.
-        (path / MASKED_DECAY_MARK).unlink(missing_ok=True)
         return str(target)
 
     def record(self) -> dict[str, JSON]:
         """The run's class record: its class by its alias in `dew.registry.runs`, or by its import path
-        where the table holds none, and its fields (`to_dict`); beside them, that it states its trainer's
-        layout and its messages' additive term as this Dew does (`LAYOUT_UNSETTABLE`, `ADDITIVE_UNSETTABLE`),
-        and names SYRK's kernel apart from the grouped products' (`KERNELS_SPLIT`),
-        which `earlier_run` reads and takes off."""
-        return {"class": registry.runs.name_of(type(self)), "fields": self.to_dict(), LAYOUT_UNSETTABLE: True,
-                ADDITIVE_UNSETTABLE: True, KERNELS_SPLIT: True}
+        where the table holds none, and its fields (`to_dict`)."""
+        return {"class": registry.runs.name_of(type(self)), "fields": self.to_dict()}
 
     def source_keywords(self, *, frozen: bool) -> SourceOptionsKeywords:
         """`Pretrained.load`'s keywords for the source the run starts from: what it builds of it
@@ -973,8 +958,8 @@ class RunConfig:
             raise ValueError(f"the run to resume is no {type(self).__name__}; resume it as the run it "
                              "records, or train under another name")
         before, now = (run._resumed_as()._fields_record() for run in (recorded, self))
-        # A field the saved run left to its build and its record holds unresolved, which no checkpoint
-        # states either (`earlier_checkpointed`), is the one this build resolves (`BUILT`).
+        # A field the saved run left to its build and its record holds unresolved is the one this build
+        # resolves (`BUILT`).
         unresolved = {path for path in self.BUILT if "." not in path and before.get(path) is None}
         changed = sorted(name for name in now.keys() | before.keys()
                          if name not in self.RESUMABLE and name not in unresolved and name != "model"
@@ -1016,27 +1001,11 @@ class RunConfig:
         return type(self)._from_saved({name: value for name, value in named[1].items() if name not in CHAINS})
 
     @staticmethod
-    def _saved_record(directory: str, checkpoints: Checkpoints) -> Mapping[str, object] | None:
-        """The record of the saved run in its checkpoints' `directory`, read as every earlier shape of a
-        saved run is (`earlier_run`), and as the run class it names reads its own from its checkpoints
-        (`earlier_checkpointed`); None where none was saved."""
+    def _saved_record(directory: str) -> Mapping[str, object] | None:
+        """The record of the saved run in its checkpoints' `directory` (`run_record`); None where none was
+        saved."""
         saved = epath.Path(directory) / RUN_FILE
-        if not saved.exists():
-            return None
-        record = earlier_run(json.loads(saved.read_text()))
-        named = registry.class_record(record)
-        run = None if named is None else registry.runs[named[0]]
-        if not (isinstance(run, type) and issubclass(run, RunConfig)):
-            return record
-        return run.earlier_checkpointed(record, checkpoints)
-
-    @classmethod
-    def earlier_checkpointed(cls, record: Mapping[str, object], checkpoints: Checkpoints
-                             ) -> Mapping[str, object]:
-        """A saved run's `record` of this class (`earlier_run`'s) with what an earlier Dew left to its
-        `checkpoints` stated in it, so a resume builds as the run trained; as it is for a class that left
-        none (a decision run's option writing does, `dew.decision.DecisionRunConfig`)."""
-        return record
+        return run_record(json.loads(saved.read_text())) if saved.exists() else None
 
     @classmethod
     def cli(cls, args: Sequence[str] | None = None, *, default: Self | None = None) -> Self:
@@ -1094,13 +1063,9 @@ class RunConfig:
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
         record = json.loads((path if named_file else path / RUN_FILE).read_text())
-        # The packages trusted first, so the record's earlier shapes are read with its classes imported.
         registry.import_trusted(record, trust)
-        # A field its record left to its checkpoints (`earlier_checkpointed`) is read where the run resumes
-        # (`resumed`, `check_resumed`), its process prepared: `dew train run.json` reads the run first, before
-        # a pool of processes is joined, which no device opened before may be (train 589's review).
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
-        run_class, fields = cls._named(earlier_run(record), trust)
+        run_class, fields = cls._named(run_record(record), trust)
         return run_class._from_saved(fields)
 
     def found(self, directory: str) -> Self:
@@ -1143,8 +1108,7 @@ class RunConfig:
                              "a RunConfig in Python and trained with run() writes a run.json that rebuilds "
                              "it (docs/recipes.md, Python experiments)")
         registry.import_trusted(record, trust)
-        # Read in this Dew's shapes, whatever the record says of them beside its fields (`earlier_run`).
-        named = registry.class_record({key: value for key, value in record.items() if key not in MARKERS})
+        named = registry.class_record(run_record(record))
         if named is None:
             raise ValueError('a run record is its class and its fields, {"class": ..., "fields": ...}')
         run_class = registry.runs[named[0]]
@@ -1179,8 +1143,8 @@ class RunConfig:
 
     def resumed(self, paths: Sequence[str] | None = None) -> Self:
         """This run with each field it leaves None for its build to resolve (`BUILT`, or those of them
-        `paths` names) at the value the saved run it resumes under its name recorded, read as every
-        earlier shape of a saved run is (`earlier_run`), and its data plan version this Dew's
+        `paths` names) at the value the saved run it resumes under its name recorded, and its data plan
+        version this Dew's
         (`PLAN_VERSIONS`), where it resumes no run that recorded one, one that recorded a version this Dew
         reads, which it reads as its own (`dew.data.plan.read_by`), or, relaxed
         (`TrainerConfig.data_resume`), any: the one place a run's version is resolved,
@@ -1194,7 +1158,7 @@ class RunConfig:
         trainer = self.trainer
         built = self.BUILT if paths is None else paths
         unset = [path for path in built if _holds(self, path) and _recorded_at(self, path) is None]
-        run = self._marked() if trainer.name is not None and trainer.resume != "never" else self
+        run = self
         # The classes' defaults are resolved where the run builds its objective and model from them
         # (`prepare`, every field), never where they are built already (`readied`'s data plan version).
         defaulting = paths is None
@@ -1215,29 +1179,6 @@ class RunConfig:
                 trainer.data_resume == "relaxed")):
             run = dataclasses.replace(run, data_plan_version=PLAN_VERSIONS[-1])
         return run
-
-    def _marked(self) -> Self:
-        """This run as its earlier run trained where an intermediate Dew rewrote its record beside its mark
-        (`MASKED_DECAY_MARK`), decided by the step its resume restores (`Checkpoints.latest`), here, where
-        its process has joined its pool (`resumed`, after `prepare_process`): its optimizer's decay masked off
-        as that run's (`unmarked`), or as it is where that step is the intermediate Dew's own
-        (`TYPED_OPTIMIZER`), saved under the record it rewrote."""
-        name = self.trainer.name
-        assert name is not None, "a run resumes under its name"
-        mark = epath.Path(self.trainer.directory(name)) / MASKED_DECAY_MARK
-        # Read alike by every process, or refused on all, before the checkpoints' choice agrees across them.
-        marked = agreed_same("a run's masked-decay mark",
-                             lambda: json.loads(mark.read_text()) if mark.exists() else None)
-        if marked is None:
-            return self
-        with self.trainer._reading(name) as read:
-            step = read.selected.step
-            if step is not None and saved_under(read.checkpoints, step, TYPED_OPTIMIZER) is True:
-                return self
-        earlier = unmarked(self.record(), _records.record(marked, MASKED_DECAY_MARK))
-        fields = _records.record(earlier["fields"], "run fields")
-        return dataclasses.replace(self, optim=from_record(OptimConfig, _records.json_value(fields["optim"],
-                                                                                           "optim")))
 
     def _defaulted_as(self, recorded: Self) -> Self:
         """This run with each class it binds (`Bound`: its model, its objective) that `recorded`, the
@@ -1441,7 +1382,7 @@ class RunConfig:
         else:
             saved = None
         if saved is None:
-            saved = earlier_run(json.loads((epath.Path(directory) / RUN_FILE).read_text()))
+            saved = run_record(json.loads((epath.Path(directory) / RUN_FILE).read_text()))
         recorded = saved["fields"]
         if not isinstance(recorded, dict):
             raise ValueError(f"{directory}'s {RUN_FILE} records no run's fields, which its resume reads")
@@ -1999,11 +1940,6 @@ class DecoderRunConfig(RunConfig):
     starts as the one loaded computes (`Pretrained.with_model`). "removed" (REMOVED) runs a looped
     checkpoint's stack once, the parameters its loop alone declares dropped (`_unlooped`), so the
     run trains, and exports, the decoder the loop repeats. None keeps the checkpoint's own."""
-    _earlier_loop: Annotated[_LoopChange | None, tyro.conf.Suppress] = dataclasses.field(
-        default=None, kw_only=True)
-    """A saved run's changes to its checkpoint's loop, a choice at a time, as a Dew before the run stated its
-    loop whole recorded them (`dew.config.earlier._LoopChange`), which its record alone holds
-    (`dew.config.earlier_run`); a run states its `loop`. Carried to 1.0 (ledger 1552)."""
 
     @staticmethod
     def transformer_model() -> ModelConfig:
@@ -2022,9 +1958,6 @@ class DecoderRunConfig(RunConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.loop is not None and self._earlier_loop is not None:
-            raise ValueError("a run states its loop whole (loop), or a saved run's record its changes to its "
-                             "checkpoint's (_earlier_loop), not both")
         if self.loop == REMOVED and self.passes is not None:
             raise ValueError("a run that removes its decoder's loop (loop='removed') runs its stack once, so "
                              "it runs no passes: state a loop beside them, or leave passes out")
@@ -2084,7 +2017,7 @@ class DecoderRunConfig(RunConfig):
     @property
     def loops(self) -> bool:
         """Whether the run asks anything of a loop (`looped`)."""
-        return self.loop is not None or self._earlier_loop is not None or self.passes is not None
+        return self.loop is not None or self.passes is not None
 
     def exit_settings(self) -> dict[str, float]:
         """The exit objective's weight an objective that trains a gate the run's loop draws (`Loop.exit_gate`)
@@ -2093,7 +2026,7 @@ class DecoderRunConfig(RunConfig):
         (a hazard of one half every pass), trained by nothing. None where the run states no gated loop."""
         from dew.nn.backbones.looping import EXIT_ENTROPY
 
-        held = self._earlier_loop if self.loop is None else self.loop
+        held = self.loop
         if held is None or held == REMOVED or not held.exit_gate:
             return {}
         stated = {} if self.objective is None else self.objective.fields
@@ -2108,14 +2041,10 @@ class DecoderRunConfig(RunConfig):
     def _resumed_as(self) -> Self:
         """`RunConfig._resumed_as`: its loop's passes recomputed in its backward or held (`Loop.remat`),
         memory alone, read as held, and its θ's start (`Loop.theta_init`), which the checkpoint's θ replaces,
-        as the default; and a saved run's change to its checkpoint's loop (`_earlier_loop`) so, none where it
-        changed that alone."""
+        as the default."""
         loop = (dataclasses.replace(self.loop, remat=False, theta_init=0.0) if isinstance(self.loop, Loop)
                 else self.loop)
-        earlier = (None if self._earlier_loop is None
-                   else dataclasses.replace(self._earlier_loop, remat=False))
-        return dataclasses.replace(self, loop=loop,
-                                   _earlier_loop=None if earlier == _LoopChange() else earlier)
+        return dataclasses.replace(self, loop=loop)
 
     def looped(self, start: "Pretrained") -> "Pretrained":
         """`start` with its block run as the run asks: under the run's loop (`loop`), at the run's pass
@@ -2127,9 +2056,6 @@ class DecoderRunConfig(RunConfig):
             return start
         from dew.nn.protocols import Looped, Looping
 
-        if self._earlier_loop is not None:
-            # A saved run's loop changed a choice at a time, as an earlier Dew recorded it (`earlier_run`).
-            return self._earlier_loop.applied(start, self.passes, self.trainer.key)
         model = start.model
         if not isinstance(model, Looping):
             raise ValueError(f"this {type(model).__name__} runs no loop: a run's loop or passes need a "

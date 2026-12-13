@@ -12,13 +12,16 @@ import jax
 import numpy as np
 import pytest
 from model_support import Doubled, Shifted, attending
-from run_kinds import SEQ, captioned, decision, diffusion, lm, pictures, trained
-from saved_run_kinds import over, windows
+import run_kinds
+from run_kinds import SEQ, captioned, decision, diffusion, lm, pictures, read, trained
+from test_lm_recipe import write_token_files
 from token_support import write_token_corpus
 
 from dew.batch import FROZEN
 from dew.config import Diagnostics, ObjectiveConfig, SourceOptions
 from dew.config.diffusion import DEFAULT_MODEL_CONFIG, DiffusionRunConfig
+from dew.data import presets
+from dew.data.sources.tokens import TokenFiles
 from dew.decision.config import DecisionRunConfig
 from dew.inference import TextToImage
 from dew.inference.tasks import SavedRun
@@ -31,6 +34,22 @@ from dew.nn.backbones.unet import Unet
 from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.registry import ModelConfig
 from dew.sampling.solvers import Euler
+
+QWEN = "tests/fixtures/hf/qwen38-dense-tiny"
+"""A tiny causal source a fresh decision head and an LM run read, by its path in the repo."""
+
+
+def windows(path):
+    """An LM run's windows of a token store, eight a batch."""
+    return read(TokenFiles(path).pipe(presets.lm, None, seq_len=SEQ, batch=None, pack=None).batch(8))
+
+
+def over(source: str, root: Path, drawn: bool):
+    """An LM run over `source`, its windows token files in the source's own tokenizer."""
+    corpus = write_token_files(root / "source-tokens", 40 * SEQ, 8 * SEQ, tokenizer=source)
+    model = ModelConfig(functools.partial(CausalTransformer, dtype="float32"))
+    return dataclasses.replace(lm(root, drawn), model=model, pretrained=source, tokenizer=source,
+                               data=windows(corpus.train), validation=windows(corpus.val))
 
 
 def saved(run, root: Path, name: str):
@@ -592,10 +611,8 @@ def test_a_lettered_run_over_a_qwen35_backbone_exports_a_release_a_run_starts_fr
     nets' geometry and its rotary's fraction the generic export writes none of) writes a release that
     loads: a run started from it lands every leaf as a run started from the saved run does, one step from
     each, bit for bit (ledger 4533's repro through its public path, row 4563)."""
-    from saved_run_kinds import lettered
-
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
-    first = lettered(tmp_path, drawn=False)
+    first = dataclasses.replace(run_kinds.lettered(tmp_path, drawn=False), pretrained=QWEN)
     trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
     source = tmp_path / "runs" / "first"
     exported = tmp_path / "exported"
@@ -623,7 +640,7 @@ def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_o
     (`RunConfig.BUILT`, `source.step`, `resumed`), and its source compares alike with the record's, so
     it trains on past its checkpoint, sampling by the policy it recorded (row 3864); the command naming
     the later step keeps it, and its resume is refused."""
-    from dew.config import earlier_run
+    from dew.config import run_record
 
     first, source = copied(saved_diffusion_run, tmp_path)
     read = SavedRun.pinned(str(source)).step
@@ -639,7 +656,7 @@ def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_o
     assert later != read
     again = dataclasses.replace(command, trainer=dataclasses.replace(
         first.trainer, name="after", checkpoint_dir=str(tmp_path / "runs")))
-    saved = earlier_run(json.loads((tmp_path / "runs" / "after" / "run.json").read_text()))
+    saved = run_record(json.loads((tmp_path / "runs" / "after" / "run.json").read_text()))
     recorded = DiffusionRunConfig.read(saved)
     assert recorded.source.step == read
     assert again.resumed().pinned().source == recorded.source
@@ -1030,48 +1047,6 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert DecisionRunConfig.load(str(tmp_path / "runs" / "unlooped")).loop == REMOVED
     unlooped = Pretrained.load(str(tmp_path / "runs" / "unlooped"))
     assert unlooped.model.loop is None and unlooped.export()
-
-
-@pytest.mark.shared_setup("adapted_loop_run")
-def test_an_earlier_dews_loop_change_over_an_adapted_run_trains_its_factors_over_the_loop_it_now_runs(
-        adapted_loop_run, tmp_path, monkeypatch):
-    """A run an earlier Dew recorded changing an adapted run's loop one choice at a time (its flat
-    `loop_theta_per_pass` and `loop_steps`, `config.earlier._LoopChange`) and naming no adapter of its own
-    starts as a run stating that loop does: its adapter bound to the decoder the loop now runs, its base
-    frozen, θ a row a later pass, each row the adapter run's one θ, and it trains the factors alone (row
-    15795: the adapted class cloned with the new loop planned off the old base)."""
-    import json
-
-    from flax.traverse_util import flatten_dict
-
-    from dew.checkpoints import RUN_FILE
-    from dew.config import RunConfig
-
-    root, first, adapter = adapted_loop_run
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    stated = dataclasses.replace(first, pretrained=str(root / "runs" / "adapted"),
-                                 source=SourceOptions(step="latest"),
-                                 model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
-    directory = tmp_path / "earlier"
-    stated.save(str(directory))
-    # Its record as an earlier Dew wrote it: the loop's change in flat fields, its passes a count.
-    record = json.loads((directory / RUN_FILE).read_text())
-    held = record.get("fields", record)
-    held.update(loop_theta_per_pass=True, loop_steps=3)
-    held.pop("loop", None)
-    (directory / RUN_FILE).write_text(json.dumps(record))
-    earlier = RunConfig.load(str(directory))
-    assert earlier.prepare().objective.model.loop.theta_passes == 3
-    stepped, _ = trained(earlier, tmp_path, "earlier_run")
-    before, after, factors, moved = (
-        {path: np.asarray(leaf) for path, leaf in flatten_dict(dict(tree)).items()}
-        for tree in (adapter.variables[FROZEN], stepped.variables[FROZEN], adapter.variables["params"],
-                     stepped.variables["params"]))
-    assert set(after) == set(before), sorted(set(after) ^ set(before))[:8]
-    for path, leaf in before.items():
-        expected = np.broadcast_to(leaf, (2, *leaf.shape)) if "loop_theta" in path else leaf
-        np.testing.assert_array_equal(after[path], expected, err_msg=str(path))
-    assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
 
 
 def test_a_source_takes_a_model_holding_a_field_no_record_writes_in_its_place():
