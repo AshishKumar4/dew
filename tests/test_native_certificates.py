@@ -43,7 +43,7 @@ from attention_witness import (
     assert_witnessed,
 )
 from gpu_flow import RUNNING, Cell, in_parts, run_cells
-from interval_certificates import Lane, exp2_reach, exp_reach, tanh_reach
+from interval_certificates import PLAIN_EXPONENTS, Lane, exp2_reach, exp_reach, tanh_reach
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from native_certificates import (
@@ -604,8 +604,9 @@ def mosaic_exp2(semantics: str, function=jnp.exp2, approx: bool = True):
 @functools.cache
 def mosaic_lane() -> Lane:
     """The arithmetic the recurrence mainloop's launches run in on this GPU, probed natively in each lowering
-    its bundles take: `exp2`'s reach (`interval_certificates.exp2_reach`), approximated or not, at most
-    PTX's (`PTX_EX2`, past it a finding); `tanh`'s unapproximated (`interval_certificates.tanh_reach`, a
+    its bundles take: `exp2`'s reach (`interval_certificates.exp2_reach`), approximated or not, over the
+    accurate forms' fractions and a plain decay's whole exponent (`PLAIN_EXPONENTS`), at most PTX's
+    (`PTX_EX2`, past it a finding); `tanh`'s unapproximated (`interval_certificates.tanh_reach`, a
     capped attention score's); `exp`'s unapproximated (`interval_certificates.exp_reach`, an accurate
     backward's weights', `attention_gradient.below`), which keeps every subnormal weight (its probe refusing
     a flushed one: no lowering under test grants itself the flush); and whether an fp32 product below the
@@ -616,7 +617,9 @@ def mosaic_lane() -> Lane:
     for semantics in ("Lane", "Warpgroup"):
         for approx in (True, False):
             run = mosaic_exp2(semantics, approx=approx)
-            reaches.append(exp2_reach(lambda x, run=run: run(x)[0]))
+            # The accurate forms' fractions and a plain decay's whole exponent (`PLAIN_EXPONENTS`).
+            for low, high in ((-2.0, 2.0), PLAIN_EXPONENTS):
+                reaches.append(exp2_reach(lambda x, run=run: run(x)[0], low, high))
             flushes |= bool(np.any(run(np.full(128, 2.0 ** -30, np.float32))[1] == 0))
         tanh_run = mosaic_exp2(semantics, jnp.tanh, approx=False)
         tanh_reaches.append(tanh_reach(lambda x, run=tanh_run: run(x)[0]))
@@ -625,7 +628,7 @@ def mosaic_lane() -> Lane:
     # The witness takes the ISA's stated reach, the probes within it, not the sampled one; tanh's and exp's,
     # which no instruction states (LLVM's expansions, taking no approximation), their sampled ones.
     assert max(reaches) <= PTX_EX2, reaches
-    return Lane(PTX_EX2, flushes, mainloop.block_of(mainloop.family_of(jnp.bfloat16)),
+    return Lane(PTX_EX2, flushes, mainloop.block_of(mainloop.family_of(jnp.bfloat16)), plain_reach=PTX_EX2,
                 tanh_reach=max(tanh_reaches), exp_reach=max(exp_reaches), exp_flushes=False)
 
 

@@ -30,7 +30,8 @@ from dew.nn.inputs import MixerCall
 from dew.nn.kernels import generation, recurrence as kernel
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import Tiles, chunk_gated_delta_rule, xla_mainloop
-from dew.nn.linear import GatedDeltaNet, recurrent_gated_delta_rule
+from dew.nn.linear import KEY_STEP, STEP, GatedDeltaNet, recurrent_gated_delta_rule
+from dew.nn.mixers.mamba2 import SSD
 from dew.nn.precision import l2norm
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "linear_attention"
@@ -307,11 +308,11 @@ def test_the_chunked_rule_holds_with_aligned_keys(form):
                     seeds=ALIGNED_SEEDS[form], truth_fn=truth)
 
 
-DECODE_FORMS = {"a decay a head": kernel.Hooks(decay='scalar'),
-                "a decay a key dimension": kernel.Hooks(decay='vector'),
-                "a rated decay": kernel.Hooks(decay='scalar', rated=True, delta=False, skip=True)}
-"""The decode step's forms (`linear.STEP`, `linear.KEY_STEP`, `mamba2.SSD`): the gated delta net's decay a
-head, Kimi delta attention's decay a key dimension and Mamba-2's rated scan with its skip."""
+DECODE_FORMS = {"a decay a head": STEP, "a decay a key dimension": KEY_STEP, "a rated decay": SSD}
+"""The decode step's forms as their layers declare them: the gated delta net's decay a head (`linear.STEP`,
+through serving's `linear.decode_gated_delta_rule`), Kimi delta attention's decay a key dimension
+(`linear.KEY_STEP`) and Mamba-2's rated scan with its skip (`mamba2.SSD`), each through
+`linear.stepped_per_shard`."""
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
@@ -319,63 +320,80 @@ head, Kimi delta attention's decay a key dimension and Mamba-2's rated scan with
 @pytest.mark.parametrize("axis, split", [("data", 0), ("tensor", 2)])
 @pytest.mark.parametrize("form", list(DECODE_FORMS))
 def test_the_decode_step_keeps_the_kernel_contract_on_a_mesh(form, axis, split):
-    """One decode token of each form (`DECODE_FORMS`; a rated decay's queries and keys a group's of two value
-    heads, its rate and skip a head's) through the step kernel per shard (`linear.stepped_per_shard`, which
-    the gated delta net, `kda.py` and `mamba2.py` decode through) over rows split two ways or heads split two
-    ways, idle rows among the drawing ones: its output and state within the float64 gate of one device's,
-    from the portable step's in float64 (`recurrence.step_reference`; an idle row's output zeros and its state
-    as it was), no operand or state moved between devices (`sharded.assert_runs_per_shard`). Off a GPU the
-    kernel interprets."""
+    """One decode token of each form (`DECODE_FORMS`) through its layer's per-shard call over rows split two
+    ways or heads split two ways, idle rows among the drawing ones: the gated delta net's through serving's
+    wrapper (`decode_gated_delta_rule`: its tokens `[B, 1, H, D]` sliced, cast and its queries scaled),
+    held to the recurrence in float64; Kimi delta attention's and Mamba-2's (a rated decay's queries and keys
+    a group's of two value heads, its rate and skip a head's) through `stepped_per_shard`, held to the
+    portable step's in float64 (`recurrence.step_reference`). Each output and state within the float64 gate
+    of one device's (an idle row's output zeros and its state as it was), no operand or state moved between
+    devices (`sharded.assert_runs_per_shard`). Off a GPU the kernel interprets."""
     from jax.sharding import Mesh, PartitionSpec
     from sharded import assert_runs_per_shard
 
-    from dew.nn.linear import stepped_per_shard
+    from dew.nn.linear import decode_gated_delta_rule, stepped_per_shard
 
     # A model's 128 keys and values a head, as the template's step takes them (a thread a value column).
     rows, heads, groups, width = 4, 4, 2, 128
     hooks = DECODE_FORMS[form]
     rated = hooks.rated
     active = jnp.asarray([True, False, True, False])
-
-    def draw(seed):
-        rng = np.random.default_rng(3 + seed)
-        unit = [rng.normal(size=(rows, groups if rated else heads, width)) for _ in range(2)]
-        query, key = (jnp.asarray(x / np.linalg.norm(x, axis=-1, keepdims=True), jnp.float32) for x in unit)
-        value = jnp.asarray(rng.normal(size=(rows, heads, width)), jnp.float32)
-        beta = jnp.asarray(rng.random((rows, heads)), jnp.float32)
-        state = jnp.asarray(rng.normal(size=(rows, heads, width, width)) * 0.1, jnp.float32)
-        if rated:
-            rate = jnp.asarray(-rng.random(heads) * 3, jnp.float32)
-            skip = jnp.asarray(rng.normal(size=heads), jnp.float32)
-            return query, key, value, rate, beta, state, active, skip
-        decayed = (rows, heads, width) if hooks.decay == 'vector' else (rows, heads)
-        return query, key, value, jnp.asarray(-rng.random(decayed) * 3, jnp.float32), beta, state, active
-
-    def given(decay_or_rate, skip):
-        return {"rate": decay_or_rate, "skip": skip} if rated else {"log_decay": decay_or_rate}
-
-    def stepped(query, key, value, decay_or_rate, beta, state, active, skip=None):
-        passed = given(decay_or_rate, skip)
-        return stepped_per_shard(hooks, state, query, key, value, passed.pop("log_decay", None), beta, active,
-                                 **passed)
-
-    @as_given
-    def exact(query, key, value, decay_or_rate, beta, state, active, skip=None):
-        with jax.enable_x64(new_val=True):
-            out, _, final = kernel.step_reference(hooks, kernel.Step(
-                jnp.asarray(state, jnp.float64), query=query, key=key, value=value, beta=beta, active=active,
-                **given(decay_or_rate, skip)), dtype=jnp.float64)
-            return np.asarray(out), np.asarray(final)
-
-    def spec(rank: int, at: int | None):
-        return PartitionSpec(*(axis if dim == at else None for dim in range(rank)))
-
-    # A row-shaped operand split on its rows or its heads; a head's rate and skip on the heads alone.
     at = {0: 0, 2: 1}[split]
-    per_head = spec(1, 0 if split == 2 else None)
-    decay = per_head if rated else spec(3 if hooks.decay == 'vector' else 2, at)
-    specs = [spec(3, at)] * 3 + [decay, spec(2, at), spec(4, at), spec(1, 0 if split == 0 else None),
-                                 *([per_head] if rated else [])]
+
+    def spec(rank: int, dim: int | None):
+        return PartitionSpec(*(axis if each == dim else None for each in range(rank)))
+
+    if hooks is STEP:
+        def draw(seed):
+            return (*decode_operands(np.random.default_rng(2 + seed), rows, heads, width), active)
+
+        stepped = decode_gated_delta_rule
+
+        @as_given
+        def exact(*operands):
+            """The recurrence in float64, an idle row's output zero and its state as it was."""
+            out, final = recurrent_gated_delta_rule(*operands[:6])
+            drawing = np.asarray(operands[6])[:, None, None, None]
+            return np.where(drawing, np.asarray(out), 0.0), np.where(drawing, np.asarray(final), operands[5])
+
+        # Its tokens `[B, 1, H, ...]` split at their rows or heads (`split`), its state at `at`.
+        specs = [spec(4, split)] * 3 + [spec(3, split)] * 2 + [spec(4, at), spec(1, split)]
+    else:
+        def draw(seed):
+            rng = np.random.default_rng(3 + seed)
+            unit = [rng.normal(size=(rows, groups if rated else heads, width)) for _ in range(2)]
+            query, key = (jnp.asarray(x / np.linalg.norm(x, axis=-1, keepdims=True), jnp.float32)
+                          for x in unit)
+            value = jnp.asarray(rng.normal(size=(rows, heads, width)), jnp.float32)
+            beta = jnp.asarray(rng.random((rows, heads)), jnp.float32)
+            state = jnp.asarray(rng.normal(size=(rows, heads, width, width)) * 0.1, jnp.float32)
+            if rated:
+                rate = jnp.asarray(-rng.random(heads) * 3, jnp.float32)
+                skip = jnp.asarray(rng.normal(size=heads), jnp.float32)
+                return query, key, value, rate, beta, state, active, skip
+            decay = jnp.asarray(-rng.random((rows, heads, width)) * 3, jnp.float32)
+            return query, key, value, decay, beta, state, active
+
+        def given(decay_or_rate, skip):
+            return {"rate": decay_or_rate, "skip": skip} if rated else {"log_decay": decay_or_rate}
+
+        def stepped(query, key, value, decay_or_rate, beta, state, active, skip=None):
+            passed = given(decay_or_rate, skip)
+            return stepped_per_shard(hooks, state, query, key, value, passed.pop("log_decay", None), beta,
+                                     active, **passed)
+
+        @as_given
+        def exact(query, key, value, decay_or_rate, beta, state, active, skip=None):
+            with jax.enable_x64(new_val=True):
+                out, _, final = kernel.step_reference(hooks, kernel.Step(
+                    jnp.asarray(state, jnp.float64), query=query, key=key, value=value, beta=beta,
+                    active=active, **given(decay_or_rate, skip)), dtype=jnp.float64)
+                return np.asarray(out), np.asarray(final)
+
+        # A row-shaped operand split on its rows or its heads; a head's rate and skip on the heads alone.
+        per_head = spec(1, 0 if split == 2 else None)
+        specs = [spec(3, at)] * 3 + [per_head if rated else spec(3, at), spec(2, at), spec(4, at),
+                                     spec(1, 0 if split == 0 else None), *([per_head] if rated else [])]
     mesh = Mesh(np.asarray(jax.devices()[:2]), (axis,))
     # The kernel aliases its state into its output, and serving donates it (`donate`).
     assert_runs_per_shard(stepped, draw, specs, mesh, f"{form} decode split over {axis}",
@@ -541,13 +559,12 @@ def test_a_decode_token_over_a_tensor_mesh_runs_the_step_where_each_shards_heads
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("target", gate_generations(scoped=True, by_facts=True))
+@pytest.mark.parametrize("target", gate_generations(scoped=True))
 def test_the_fused_step_compiles_within_each_gpus_resources(target):
     """The fused decode step, the recurrence template's step on Mosaic GPU, at Qwen3.5-0.8B's widths (16
     value heads over 16 key heads of 128, a conv of 4 taps over an fp32 history, a bf16 state) and at
-    Qwen3.5-9B's value heads over half as many key heads, lowered for each family's GPU on this CPU (one of
-    those whose launches take the same bundle at the same shared memory, `gate_generations`' `by_facts`)
-    and compiled by its compiler spill-free within its block (`kernel_compile.mosaic_failures`)."""
+    Qwen3.5-9B's value heads over half as many key heads, lowered for each GPU on this CPU and compiled by
+    its compiler spill-free within its block (`kernel_compile.mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 

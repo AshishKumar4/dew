@@ -44,7 +44,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
-from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes
+from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes, stored_at
 from dew.objectives.drawn import owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import TrainState, apart, taken, together
@@ -666,8 +666,10 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
                 g.ndim == p.ndim for g, p in zip(jax.tree.leaves(held.gradient),
                                                 jax.tree.leaves(state.variables["params"]), strict=True))):
             return None
-    paths = tuple(roots[0] + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
-                  if decoder.summed_reads(keys := dict_keys(path), leaf.ndim))
+    # Read where the decoder's parameters are stored (`stored_at`), as its passes read them.
+    with stored_at(*roots[0]):
+        paths = tuple(roots[0] + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
+                      if decoder.summed_reads(keys := dict_keys(path), leaf.ndim))
     return HandedCopies(paths, axes, mesh) if paths else None
 
 

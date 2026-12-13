@@ -70,6 +70,14 @@ def record_key(python: str, row_name: str, held: str, inputs: str | None = None)
     return f"{at}/{row_place(row_name, held)}"
 
 
+def last_green_key(python: str, row_name: str, held: str, inputs: str) -> str:
+    """Where the key of the last green run of `row_name` on class `held` on shared inputs `inputs` is
+    kept, the run itself kept at its key alone (`green_key`): what a lookup keys these inputs by where the
+    last run, a red, executed another set (planning.py's `green_record`), so a green a red of another
+    tree's change outlasts is found (`outlasts`)."""
+    return f"{CACHE_PREFIX}-last-green/{inputs[:16]}/{python}/{row_place(row_name, held)}"
+
+
 def green_key(python: str, row_name: str, held: str, key: str) -> str:
     """Where row `row_name`'s green run on class `held` whose inputs hash to `key` (`cache_key`) is kept,
     apart from the last run's record (`record_key`): every green run of a row on any inputs stays found by
@@ -166,8 +174,27 @@ UNREAD = "unread"
 stands (`standing`)."""
 
 
+class Epoch(str):
+    """A row's epoch as read (`epoch`): its name, and the reds that began it and the epochs before it back to
+    `base` (`begun`, at most `RED_CHAIN`), whose evidence a lookup weighs (planning.py's `outlasts`)."""
+
+    base: str | None = None
+    reds: tuple[str, ...] = ()
+
+
+RED_CHAIN = 16
+"""How many of the reds that began a row's latest epochs its epoch names (`Epoch.reds`): a green
+recorded before the earliest of them stands no more, whatever they ran on."""
+
+
+def red_key(python: str, row_name: str, held: str, epoch_name: str) -> str:
+    """Where the red run that began row `row_name`'s epoch `epoch_name` on class `held` keeps what it
+    ran on: its executed set and its parts' digests on its own tree (run_keys.py's `record`)."""
+    return f"{CACHE_PREFIX}-reds/{python}/{row_place(row_name, held)}/{epoch_name}"
+
+
 def epoch(python: str, row_name: str, held: str, common: str, token: str,
-          until: float | None = None) -> tuple[str | None, str | None]:
+          until: float | None = None) -> tuple[Epoch | None, str | None]:
     """The name of row `row_name`'s epoch on class `held` on these shared inputs (`epoch_key`) and its ETag,
     the Worker's version of it; (None, None) where it has none; `Unread` where the Worker did not answer. A
     red run begins a new epoch, a fresh name each, and a green run records the epoch it ran in, beginning one
@@ -177,6 +204,9 @@ def epoch(python: str, row_name: str, held: str, common: str, token: str,
     2026-11-12: a flaky red's set differs from its green's, so its own key revoked nothing). A name is never
     reused, and no green run stands where a row has no epoch, so neither a green written after a red it read
     nothing of nor an epoch the bucket's expiry took lets an earlier green run stand again: each costs a miss.
+    A red's epoch names it among the reds since its chain's base (`Epoch`), so a lookup may still let
+    an earlier green stand where each of those reds executed some input that differs here: it ran on
+    another tree's change (a train's breaking head), never on these inputs (planning.py's `outlasts`).
     Read whole within `until` (a `time.monotonic` instant) where one is given, or `Unread`.
     """
     try:
@@ -190,7 +220,12 @@ def epoch(python: str, row_name: str, held: str, common: str, token: str,
     # A record that is no object of an epoch's name (null, a list, a name no string) is none read.
     if not isinstance(found, dict) or not isinstance(found.get("epoch"), str):
         raise Unread(f"the epoch of {row_name} on {held} is no epoch: {found!r:.80}")
-    return found["epoch"], tag
+    current = Epoch(found["epoch"])
+    reds = found.get("reds")
+    if isinstance(reds, list) and reds and all(isinstance(red, str) for red in reds) and (
+            found.get("base") is None or isinstance(found.get("base"), str)):
+        current.base, current.reds = found.get("base"), tuple(reds)
+    return current, tag
 
 
 EPOCH_SECONDS = 30.0
@@ -215,14 +250,17 @@ def epochs_of(python: str, names: list[str], common: str, held: str, until: floa
 
 
 def begun(python: str, row_name: str, held: str, common: str, token: str, after: str | None = None,
-          fresh_only: bool = False, until: float | None = None) -> str:
+          fresh_only: bool = False, until: float | None = None, prior: str | None = None) -> str:
     """A new epoch of row `row_name` on class `held` on these shared inputs, its fresh name written over the
     epoch of ETag `after` (`epoch`; none: only where the row has none), and its name; `UNREAD` where the
     Worker did not take it. Written only on that condition (If-Match, If-None-Match), so a write sent again
     later, by a retry or by a connection that replays its request, never puts back an epoch a later one
     replaced (review, 2026-11-12). A red run (`fresh_only` false) whose condition another write beat reads the
     epoch again and begins the next after it, as it must revoke whatever stands; a green one gives up
-    (`UNREAD`): an epoch it did not read may be a red's. All within `until` where one is given."""
+    (`UNREAD`): an epoch it did not read may be a red's. All within `until` where one is given. A red's
+    epoch names it after the reds of the epoch it replaces (`prior`, as read with `after`), back to their
+    base (`Epoch`).
+    """
     for attempt in range(RECORD_TRIES * 2):
         if attempt:
             if until is not None and time.monotonic() + min(2 ** attempt, 8) / 4 >= until:
@@ -230,15 +268,23 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
             time.sleep(min(2 ** attempt, 8) / 4)
         name = uuid.uuid4().hex
         condition = {"If-Match": after} if after is not None else {"If-None-Match": "*"}
+        body: dict[str, object] = {"epoch": name}
+        if not fresh_only and prior is not None:
+            before = tuple(getattr(prior, "reds", ()))
+            reds = [*before, name]
+            base = getattr(prior, "base", None) if before else str(prior)
+            if len(reds) > RED_CHAIN:
+                base, reds = reds[-RED_CHAIN - 1], reds[-RED_CHAIN:]
+            body.update(base=base, reds=reds)
         try:
             with store(token).request("PUT", epoch_key(python, row_name, held, common), headers=condition,
-                                      body=json.dumps({"epoch": name}).encode(), until=until):
+                                      body=json.dumps(body).encode(), until=until):
                 return name
         except r2.Conflict:
             if fresh_only:
                 return UNREAD
             try:
-                after = epoch(python, row_name, held, common, token, until)[1]
+                prior, after = epoch(python, row_name, held, common, token, until)
             except Unread:
                 return UNREAD
         except (r2.R2Error, ValueError) as error:
@@ -246,6 +292,18 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
             if not isinstance(error, r2.Unavailable):
                 return UNREAD
     return UNREAD
+
+
+def revoked(python: str, row_name: str, held: str, common: str, token: str) -> str:
+    """A red run's revocation of row `row_name` on class `held` (`begun`): its next epoch begun over the one
+    read, whatever the time, or, where that read went unanswered, as where none stands, whose conflict with
+    the one that does reads it again (`begun`), so one dropped read never leaves an earlier green standing.
+    The new epoch's name; `UNREAD` where the Worker took none."""
+    try:
+        prior, tag = epoch(python, row_name, held, common, token)
+    except Unread:
+        prior, tag = None, None
+    return begun(python, row_name, held, common, token, after=tag, prior=prior)
 
 
 MISSED = {"unread": "its records were not read", "shared": "no green run on these shared inputs",

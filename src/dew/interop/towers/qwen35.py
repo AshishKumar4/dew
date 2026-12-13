@@ -45,15 +45,22 @@ rotary table is a buffer the checkpoint leaves out."""
 
 
 @functools.cache
-def _vision_types() -> frozenset[str]:
-    """The vision model_types of Qwen 3.5's tower: each wrapper of its kind's vision config's, as its config
-    class declares it (`sub_configs`), and the wrapper's own, which the released 0.8B checkpoint spells its
-    tower's (its config class rewrites it on load)."""
+def _declared_vision_types() -> frozenset[str]:
+    """Each Qwen 3.5 wrapper's vision config's model_type, as its config class declares it (`sub_configs`)."""
     from transformers import CONFIG_MAPPING
 
-    kinds = [name for name, kind in WRAPPERS.items() if kind.qwen35]
-    declared = (CONFIG_MAPPING[name].sub_configs["vision_config"].model_type for name in kinds)
-    return frozenset({*kinds, *declared})
+    return frozenset(CONFIG_MAPPING[name].sub_configs["vision_config"].model_type
+                     for name, kind in WRAPPERS.items() if kind.qwen35)
+
+
+def _qwen35_tower(model_type: str) -> bool:
+    """Whether a vision config's `model_type` names Qwen 3.5's tower: a wrapper of its kind's own, which the
+    released 0.8B checkpoint spells its tower's (its config class rewrites it on load), the tower's own
+    (`QWEN35_VISION`), or a wrapper's vision config's (`_declared_vision_types`), whose config modules
+    transformers imports only for a spelling of neither: importing them took 4 s a process."""
+    kind = WRAPPERS.get(model_type)
+    return (model_type == QWEN35_VISION.model_type or (kind is not None and kind.qwen35)
+            or model_type in _declared_vision_types())
 
 def translate_qwen35_vision_config(hf_config: Mapping[str, object]) -> Record:
     """A Qwen3_5VisionConfig into a Qwen35Vision value's fields.
@@ -64,7 +71,7 @@ def translate_qwen35_vision_config(hf_config: Mapping[str, object]) -> Record:
     must be square, and the activation one the shared MLP runs.
     """
     vision = _vision_section(hf_config)
-    if vision.get("model_type", "qwen3_5_vision") not in _vision_types():
+    if not _qwen35_tower(_records.text(vision.get("model_type", QWEN35_VISION.model_type), "model_type")):
         raise ValueError(
             f"vision model_type {vision.get('model_type')!r} is not the Qwen 3.5 tower")
     table = _records.integer(vision["num_position_embeddings"], "num_position_embeddings")

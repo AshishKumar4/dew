@@ -220,11 +220,15 @@ def _floor(x):
     return jnp.where(jnp.abs(x) < 2.0 ** 23, floor, x)
 
 
-def decayed(rows: tuple, columns: tuple):
+def decayed(rows: tuple, columns: tuple, *, plain: bool = False):
     """`exp2(rows - columns)` `[R, C]` of a decay a head's prefix at the tile's rows and columns, each its
     limbs' vectors (a compensated pair's `(hi, lo)`, a rounded call's one sum `(hi,)`,
-    `mainloop.Call.prefix_limbs`), each side separated (`separated`, `between`): the tile takes the wholes'
-    difference, exact, the fractions', and one exp2 scaled by a power of two."""
+    `mainloop.Call.prefix_limbs`): where `plain` (`mainloop.Call.plain_decays`), each pair's one fp32
+    exponent (`plain_decay`), fla's and mamba_ssm's `exp(g_s - g_t)`; else each side separated (`separated`,
+    `between`): the tile takes the wholes' difference, exact, the fractions', and one exp2 scaled by a power
+    of two."""
+    if plain:
+        return plain_decay(tuple(limb[:, None] for limb in rows), tuple(limb[None, :] for limb in columns))
     (row_whole, row_fraction), (column_whole, column_fraction) = separated(*rows), separated(*columns)
     return between((row_whole[:, None], row_fraction[:, None]),
                    (column_whole[None, :], column_fraction[None, :]))
@@ -241,13 +245,13 @@ def prefix_difference(later: tuple, earlier: tuple) -> tuple:
     return compensated_add(later, tuple(-half for half in earlier))
 
 
-def range_decay(later: tuple, earlier: tuple):
-    """`exp2(later - earlier)` of a decay's prefix at two positions (broadcasting), each its limbs: `raised`
-    of their difference, exact (`prefix_difference`): a range's decay, which from the difference rounded to
-    one fp32 loses a fraction's last bits at the prefix's size. The template's ranges, on its limbs' vectors;
-    separating both sides for `between` holds more registers, which spills (a port's prefix, stored
-    separated, takes `between`)."""
-    return raised(*prefix_difference(later, earlier))
+def range_decay(later: tuple, earlier: tuple, *, plain: bool = False):
+    """`exp2(later - earlier)` of a decay's prefix at two positions (broadcasting), each its limbs: where
+    `plain`, their one fp32 exponent (`plain_decay`); else `raised` of their difference, exact
+    (`prefix_difference`): a range's decay, which from the difference rounded to one fp32 loses a fraction's
+    last bits at the prefix's size. The template's ranges, on its limbs' vectors; separating both sides for
+    `between` holds more registers, which spills (a port's prefix, stored separated, takes `between`)."""
+    return plain_decay(later, earlier) if plain else raised(*prefix_difference(later, earlier))
 
 
 PAIR_CEILING = 120.0
@@ -264,6 +268,13 @@ def separated(hi, lo: jax.Array | float = 0.0):
     return whole, (hi - whole) + lo
 
 
+def decay_form(limbs: tuple, *, plain: bool) -> tuple:
+    """A prefix's limbs in the form `decay` takes them: as they are where `plain`, each decay one fp32
+    exponent of their differences (`plain_decay`); else separated (`separated`), each decay's exponent
+    exact."""
+    return tuple(limbs) if plain else separated(*limbs)
+
+
 def between(later, earlier):
     """`exp2(later - earlier)` of two separated exponents (`separated`, broadcasting), to fp32's resolution:
     exp2 of the fractions' difference times the wholes' difference's exact power of two (`exact_power2`), zero
@@ -274,19 +285,22 @@ def between(later, earlier):
     exp2 within [1/4, 4), for exponents under 2^24, where a fraction's remainder `lo` is at most one: a
     chunk's prefix (its 64 tokens' at most 2^18 each), not truncated into the scale for any size, which
     costs every pair's decay time. Every pair's decay whose exponent may be either sign, the ports' of their
-    separated prefix and the template's of its limbs (`decayed`), and the ports' ranges; a decay whose
-    exponent is at most zero is `decay`'s; the template's ranges (`range_decay`) and a decay from the
-    prefix's start are `raised`'s."""
+    separated prefix and the template's of its limbs under the accurate forms (`decayed`; the fast forms'
+    `plain_decay`), and the ports' ranges; a decay whose exponent is at most zero is `decay`'s; the
+    template's ranges (`range_decay`) and a decay from the prefix's start are `raised`'s."""
     (whole, fraction), (other, its_fraction) = later, earlier
     return jnp.exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
 
 
-def decay(later, earlier):
+def decay(later, earlier, *, plain: bool = False):
     """`between` of a `later` exponent at most `earlier` (a decay, its exponent at most zero: a log decay at
     most zero a token, the chunked forms' contract), held below alone: no ceiling a decay never reaches. The
     intra walk's factored pairs and own bands and their gradients' (`key_block_pairs`, `key_diagonal_bands`,
     `key_decayed_pairs_back`, `key_diagonal_pairs_back`), where the exponent's two clips and a zero's select
-    would issue on every pair."""
+    would issue on every pair. Where `plain`, each side its limbs (`decay_form`) and the decay their one fp32
+    exponent (`plain_decay`), fla_kda's `exp2(g_i - g_j)`."""
+    if plain:
+        return plain_decay(later, earlier)
     (whole, fraction), (other, its_fraction) = later, earlier
     return jnp.exp2(fraction - its_fraction) * exact_power2(jnp.maximum(whole - other, -127.0))
 
@@ -508,13 +522,13 @@ def system(keys: Load, decay: Callable[[int, int], jax.Array], betas, count: int
     return {(i, j): block(i, j) for i in range(count) for j in range(i + 1)}
 
 
-def keyed(product, prefix: tuple, beta, laid: tuple):
+def keyed(product, prefix: tuple, beta, laid: tuple, *, plain: bool = False):
     """One chunk's `A = tril(beta_s (k_s . k_t) exp2(g_s - g_t), -1)` `[C, C]`, a decay a head, from its keys'
     products `product` (`k k^T`), its prefix's limbs and write gates as a row's vectors (`prefix`, `beta`)
     and the limbs as a column's (`laid`), where a mainloop's layouts keep the two apart. The decays are the
-    prefix's (`decayed`, a representation the template keeps); the tile's algebra over them is its
-    declaration's derived forms (`derived_tile`, `pairs_of`)."""
-    decays = decayed(prefix, laid)
+    prefix's (`decayed`, a representation the template keeps; `plain`, its one fp32 exponent a pair); the
+    tile's algebra over them is its declaration's derived forms (`derived_tile`, `pairs_of`)."""
+    decays = decayed(prefix, laid, plain=plain)
     return derived_tile("pairs").mapped({"products": product, "decays": decays, "scales": beta})
 
 
@@ -756,12 +770,13 @@ def keys_gated_carried(state, keys: Callable[[int, int], Tile], values: Callable
 
 def plain_decay(later: tuple, earlier: tuple = ()):
     """`exp2(later - earlier)` of a decay's prefix at two positions (broadcasting), each its limbs (an
-    absent one zero), their differences summed into one fp32 exponent: a decay no gradient reaches
-    (`mainloop.Call.plain_decays`, fla's `g_gamma` and chunk_kda's forward), to fp32's resolution at a
-    chunk's span of it, where `range_decay`'s and `raised`'s exact exponents serve a decay gradient near
-    zero alone. Its range is theirs: every caller's exponent is a decay's, at most zero, so it flushes where
-    they flush and never overflows; a factor past one (a pair split at an anchor, `own_anchored`) keeps its
-    guarded form."""
+    absent one zero), their differences summed into one fp32 exponent: fla's and mamba_ssm's `exp(g_i -
+    g_j)` of their chunks' one fp32 cumulative sum (`mainloop.Call.plain_decays`: the run's fast forms, and a
+    decay no gradient reaches in a 16-bit call), to the exponent's fp32 rounding at a chunk's span of it,
+    where `range_decay`'s, `between`'s and `raised`'s exact exponents serve the accurate forms. Its range is
+    theirs where a caller's exponent is a decay's, at most zero: it flushes where they flush. A pair past
+    its token (a tile's upper triangle) may overflow to infinity, which every caller selects away; a factor
+    past one (a pair split at an anchor, `own_anchored`) keeps its guarded form."""
     differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
     return jnp.exp2(functools.reduce(operator.add, differences))
 
@@ -785,10 +800,9 @@ def chunk_scores(queries: Load, keys: Load, columns: int, prefix: tuple, dtype, 
     `apart` from its token's own writes (`recurrence.Hooks.reads` 'apart', its token's ranks `apart`
     consecutive tokens) keeps the pairs of later tokens alone (`_later_groups`). A block of a chunk's pairs
     (`mainloop.Call.pair`) takes its rows' prefix and its columns' (`laid`), its rows `behind` rows past its
-    columns' first (`scores_of`). `plain`, the pairs' decays `plain_decay`'s."""
+    columns' first (`scores_of`). `plain`, the pairs' decays `plain_decay`'s (`decayed`)."""
     laid = prefix if laid is None else laid
-    decay = (plain_decay(tuple(limb[:, None] for limb in prefix), tuple(limb[None, :] for limb in laid))
-             if plain else decayed(prefix, laid))
+    decay = decayed(prefix, laid, plain=plain)
     scores = jnp.zeros((prefix[0].shape[0], laid[0].shape[0]), jnp.float32)
     for c in range(columns):
         scores += issue("scores", queries(c), keys(c).T)
@@ -821,27 +835,29 @@ def readout(memory, scores, values, scale, issue: Issue):
     return memory * scale + issue("local", scores, values) * scale
 
 
-def _laid_references(at: Callable[[int], tuple], index: jax.Array, chunk: int, sub: int) -> tuple:
-    """The sub-chunks' common points laid over their rows, each half `[C, BK]` (`separated`): sub-chunk
-    `s`'s first token's separated prefix (`at(s)`, a column's vectors) on its rows from its own on, a
-    sub-chunk a rolled turn: read at static rows, their addresses would be hoisted to the kernel's start and
-    held through it."""
+def _laid_references(at: Callable[[int], tuple], index: jax.Array, chunk: int, sub: int,
+                     halves: int = 2) -> tuple:
+    """The sub-chunks' common points laid over their rows, each of the prefix's `halves` `[C, BK]`
+    (`decay_form`'s: separated, or its limbs where plain): sub-chunk `s`'s first token's prefix (`at(s)`, a
+    column's vectors) on its rows from its own on, a sub-chunk a rolled turn: read at static rows, their
+    addresses would be hoisted to the kernel's start and held through it."""
 
     def laid(s, below):
         return tuple(jnp.where(index >= s * sub, half[None, :], under)
                      for half, under in zip(at(s), below, strict=True))
 
-    return jax.lax.fori_loop(0, chunk // sub, laid, (jnp.zeros(index.shape, jnp.float32),) * 2)
+    return jax.lax.fori_loop(0, chunk // sub, laid, (jnp.zeros(index.shape, jnp.float32),) * halves)
 
 
-def gated_up(prefix: tuple, reference: tuple, index: jax.Array, place) -> jax.Array:
-    """`exp2(G - g_j)` `[C, BK]` for every token `j` before `place`, `G` the separated prefix at `place`
-    (`reference`, a column's vectors) and `g_j` the block's (`prefix`, `separated`): each earlier key gated up
-    to a sub-chunk's first token, its exponent at most zero (`decay`), zero from `place` on (selected, so a
-    later token's exponent, past zero, weighs nothing). The factor a sub-chunk's pairs take every earlier key
-    by (`key_block_pairs`, `key_decayed_pairs_back`), fla_kda's `exp(g_n - g_k)` of its inter-sub-chunk
-    products."""
-    return jnp.where(index < place, decay(tuple(half[None, :] for half in reference), prefix), 0.0)
+def gated_up(prefix: tuple, reference: tuple, index: jax.Array, place, *, plain: bool = False) -> jax.Array:
+    """`exp2(G - g_j)` `[C, BK]` for every token `j` before `place`, `G` the prefix at `place` (`reference`, a
+    column's vectors) and `g_j` the block's (`prefix`), each in `decay_form`: each earlier key gated up to a
+    sub-chunk's first token, its exponent at most zero (`decay`, `plain` its one fp32 exponent), zero from
+    `place` on (selected, so a later token's exponent, past zero, weighs nothing). The factor a sub-chunk's
+    pairs take every earlier key by (`key_block_pairs`, `key_decayed_pairs_back`), fla_kda's `exp(g_n - g_k)`
+    of its inter-sub-chunk products."""
+    return jnp.where(index < place, decay(tuple(half[None, :] for half in reference), prefix, plain=plain),
+                     0.0)
 
 
 def _gated(tile, factor):
@@ -853,18 +869,19 @@ def _band(row, key, pair):
     return derived_tile("band").mapped({"row": row, "key": key, "pair": pair})
 
 
-def _key_factors(prefix, at, chunk: int, sub: int):
-    """Split each pair's exponential at the first token of its sub-chunk.
+def _key_factors(prefix, at, chunk: int, sub: int, *, plain: bool = False):
+    """Split each pair's exponential at the first token of its sub-chunk (`decay`, `plain` its one fp32
+    exponent), the prefix and its reads `at` in `decay_form`.
     Staging follows the contraction direction, so load an upward tile on demand.
     """
     index, _ = tile_indices(prefix[0].shape)
-    down = decay(prefix, _laid_references(at, index, chunk, sub))
-    return down, lambda s: gated_up(prefix, at(s), index, s * sub)
+    down = decay(prefix, _laid_references(at, index, chunk, sub, len(prefix)), plain=plain)
+    return down, lambda s: gated_up(prefix, at(s), index, s * sub, plain=plain)
 
 
 def key_block_pairs(rows: Sequence[Callable[[], jax.Array]], keys: jax.Array, prefix: tuple,
-                    at: Callable[[int], tuple], *, chunk: int,
-                    scales: Sequence[float]) -> tuple[list[jax.Array], Callable[[int], jax.Array]]:
+                    at: Callable[[int], tuple], *, chunk: int, scales: Sequence[float],
+                    plain: bool = False) -> tuple[list[jax.Array], Callable[[int], jax.Array]]:
     """A chunk's pairs under a decay a key dimension, one key block's, as the operands of the products
     whose sum they are: `(gated, raised)`, each of `rows`' gated rows `[C, BK]` (each forming its row when
     called: the queries, the write-gated keys; fp32), and `raised(s)` sub-chunk `s`'s keys gated up `[C,
@@ -877,14 +894,15 @@ def key_block_pairs(rows: Sequence[Callable[[], jax.Array]], keys: jax.Array, pr
     at `s`'s first token `G_s`, as fla_kda's inter-sub-chunk products split it
     (chunk_kda_fwd_kernel_inter_solve_fused): `exp2(g_i - G_s) exp2(G_s - g_j)`, each exponent at most zero
     (`decay`), the rows gated down to `G_s` and every key gated up to it (`gated_up`). `prefix` is the
-    block's separated prefix (`separated`) and `at(token)` it at the chunk's `token`, a column's vectors;
+    block's prefix in `decay_form` (separated, or its limbs where `plain`, each factor then its one fp32
+    exponent) and `at(token)` it at the chunk's `token`, a column's vectors;
     each row set's gated rows are scaled by its of `scales` (the scores' the attention scale), so the sums
     a mainloop holds are its pairs scaled. A row set's products sum into one accumulator a sub-chunk, which
     a mainloop may hold across its key blocks, read once. The products take a sub-chunk's rows (mma.sync's,
     `intra.sub_chunked`), not a whole chunk's rows masked to a sub-chunk's. A sub-chunk's own pairs are not
     factored onto the tensor cores, which loses a packed document's first token's output where `q . k`
     cancels (row 5194)."""
-    down, up = _key_factors(prefix, lambda s: at(s * SUB), chunk, SUB)
+    down, up = _key_factors(prefix, lambda s: at(s * SUB), chunk, SUB, plain=plain)
     # Scale after the gate so a large row its decay attenuates stays finite.
     gated = [_gated(row(), down) * scale for row, scale in zip(rows, scales, strict=True)]
     return gated, lambda s: _gated(keys, up(s))
@@ -942,15 +960,17 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *,
     return [jnp.where(token % SUB >= lane, band, 0.0) for band in bands]
 
 
-def token_decays(prefix: tuple, earlier: tuple) -> jax.Array:
-    """Each token's own decay `exp2(g_i - g_(i - 1))` `[C, BK]` of a key block's separated prefix `prefix`
-    (`separated`) and `earlier`, each row `i` holding token `i - 1`'s: a sub-chunk's own pairs' factors
-    (`key_diagonal_bands`, `key_diagonal_pairs_back`), its exponent at most zero (`decay`). A sub-chunk's
-    first token's is one, no pair of its own sub-chunk spanning it, whatever `earlier` holds there."""
+def token_decays(prefix: tuple, earlier: tuple, *, plain: bool = False) -> jax.Array:
+    """Each token's own decay `exp2(g_i - g_(i - 1))` `[C, BK]` of a key block's prefix `prefix` (in
+    `decay_form`) and `earlier`, each row `i` holding token `i - 1`'s: a sub-chunk's own pairs' factors
+    (`key_diagonal_bands`, `key_diagonal_pairs_back`), its exponent at most zero (`decay`, `plain` its one
+    fp32 exponent). A sub-chunk's first token's is one, no pair of its own sub-chunk spanning it, whatever
+    `earlier` holds there."""
     index, _ = tile_indices(prefix[0].shape)
     first = index % SUB == 0
     return decay(prefix, tuple(jnp.where(first, half, before) for half, before in zip(prefix, earlier,
-                                                                                       strict=True)))
+                                                                                       strict=True)),
+                 plain=plain)
 
 
 OWN_REACH = 112
@@ -1066,8 +1086,8 @@ def block_masked(block: jax.Array, *, strict: bool, scale: float) -> jax.Array:
 def key_decayed_write(key, gates: tuple, last: tuple, *, plain: bool = False):
     """A chunk's keys gated to its end under a decay a key dimension, `k exp2(g_last - g)` of its prefix
     `gates` and the chunk's last token's `last` (each its limbs), their difference exact (`range_decay`;
-    `plain_decay`'s where `plain`), in the keys' arithmetic: the write the memory takes (`carried`)."""
-    return key * (plain_decay(last, gates) if plain else range_decay(last, gates))
+    one fp32 exponent where `plain`), in the keys' arithmetic: the write the memory takes (`carried`)."""
+    return key * range_decay(last, gates, plain=plain)
 
 
 def key_gated(query, gates: tuple, scale: float, *, memory_scale=None, plain: bool = False):
@@ -1102,7 +1122,7 @@ def key_decayed_output(gated: Load, entered: Load, columns: int, scores, value,
 def local_gradient(keys: TileLoad, columns: int, prefix: tuple, pairs: Sequence[tuple],
                    out_grads: Callable[[int, int], Tile], blocks: int, scale: float, dtype, issue: Issue,
                    summed: Callable[[list], jax.Array], *, emit: Callable[[int, jax.Array], None],
-                   apart: int = 0) -> None:
+                   apart: int = 0, plain: bool = False) -> None:
     """The corrected values' gradient from the chunk's own output at a block of its key rows (the chunk's
     one, or a block of `mainloop.Call.pair` rows), each value block `j`'s `[P, BV]` fp32 to `emit(j, dv)`:
     `A^T do` for `chunk_output`'s scores `A[t, s] = scale (q_t . k_s) exp2(g_t - g_s)` (`s <= t`), its
@@ -1111,9 +1131,10 @@ def local_gradient(keys: TileLoad, columns: int, prefix: tuple, pairs: Sequence[
     many rows its queries lie ahead of the keys (`ahead`): `k q^T` ('local_t', the key blocks' sum in one
     accumulator, `summed`) cast to the gradient's `dtype` once for every value block's product with that
     block's rows of the output's gradient `out_grads(j, r)` ('local_dv'), several blocks' products summed in
-    one accumulator; `apart` as `chunk_scores`'. The pairs' decays come before the products, as
+    one accumulator; `apart` and `plain` as `chunk_scores`'. The pairs' decays come before the products, as
     `chunk_scores`'."""
-    scores = [local_scores(keys, columns, prefix, queries, laid, ahead, scale, dtype, summed, apart=apart)
+    scores = [local_scores(keys, columns, prefix, queries, laid, ahead, scale, dtype, summed, apart=apart,
+                           plain=plain)
               for queries, laid, ahead in pairs]
     for j in range(blocks):
         # One block's product as its issue takes it (an operand of three parts apart, each its own sum,
@@ -1124,12 +1145,12 @@ def local_gradient(keys: TileLoad, columns: int, prefix: tuple, pairs: Sequence[
 
 def local_scores(keys: TileLoad, columns: int, prefix: tuple, queries: TileLoad, laid: Callable[[], tuple],
                  ahead, scale: float, dtype, summed: Callable[[list], jax.Array], *,
-                 apart: int = 0) -> jax.Array:
+                 apart: int = 0, plain: bool = False) -> jax.Array:
     """`local_gradient`'s scores of a block of query rows against the key rows (`k q^T`, 'local_t', the key
-    blocks' sum in one accumulator), decayed, masked and scaled, in `dtype`: the key rows' prefix's limbs
-    (`prefix`), its `queries`, their limbs as a column's vectors (`laid()`) and how many rows they lie
-    `ahead` of the keys."""
-    decay = decayed(tuple(-limb for limb in prefix), tuple(-limb for limb in laid()))
+    blocks' sum in one accumulator), decayed (`decayed`, `plain` its one fp32 exponent a pair), masked and
+    scaled, in `dtype`: the key rows' prefix's limbs (`prefix`), its `queries`, their limbs as a column's
+    vectors (`laid()`) and how many rows they lie `ahead` of the keys."""
+    decay = decayed(tuple(-limb for limb in prefix), tuple(-limb for limb in laid()), plain=plain)
     product = summed([("local_t", keys(c), queries(c).T) for c in range(columns)]) * decay
     lag = _lags(product.shape) - ahead
     kept = _later_groups(product.shape, apart, columns_later=True) if apart else lag <= 0
@@ -1170,7 +1191,8 @@ def reverse_carried(grad: list, keys: Callable[[int, int], Tile] | None, weights
                     queries: Callable[[int, int], Tile], out_grads: Callable[[int], jax.Array],
                     local: Callable[[int], jax.Array] | None, prefixes: Sequence[tuple],
                     last: tuple, kept: list, scale: float, dtype, issue: Issue,
-                    emit: Callable[[int, jax.Array], None] | None, *, coarse: bool = False) -> list:
+                    emit: Callable[[int, jax.Array], None] | None, *, coarse: bool = False,
+                    plain: bool = False) -> list:
     """One chunk of the memory's reverse recurrence (fla's dhu) under a decay a head, a block of its rows at
     a time (`mainloop.Call.pair`; the chunk's one where it is one block): from the gradient of the memory
     leaving the chunk `grad`, its key slices `[K_i, BV]` fp32, each block `b`'s corrected values' gradient
@@ -1184,18 +1206,19 @@ def reverse_carried(grad: list, keys: Callable[[int, int], Tile] | None, weights
     the chunk as key slice `i`'s rows' (`exp2(g_last)` `[K_i, 1]`), `keys(i, b)`, `queries(i, b)` and
     `weights(i)` key slice `i`'s tiles (block `b`'s rows). Without the delta rule (`weights` None) nothing
     was corrected, and the memory entered takes no `w^T dv`; with it the chunk is one block. Without `keys`
-    the walk forms no `dv` (`mainloop.Call.walks_values`). Returns the memory entered's gradient."""
+    the walk forms no `dv` (`mainloop.Call.walks_values`). Its decays one fp32 exponent each where `plain`
+    (`range_decay`, `raised_decay`). Returns the memory entered's gradient."""
     cast = [part.astype(dtype) for part in grad]
     formed = []
     if keys is not None and local is not None and emit is not None:
         for b, prefix in enumerate(prefixes):
             dv = functools.reduce(jnp.add, (issue("values_dv", keys(i, b), part)
                                             for i, part in enumerate(cast)))
-            formed.append(dv * range_decay(last, prefix)[:, None] + local(b))
+            formed.append(dv * range_decay(last, prefix, plain=plain)[:, None] + local(b))
             emit(b, formed[-1])
 
     def read(b: int):
-        rhs = out_grads(b).astype(jnp.float32) * raised(*prefixes[b])[:, None]
+        rhs = out_grads(b).astype(jnp.float32) * raised_decay(prefixes[b], plain=plain)[:, None]
         return _read_product(rhs, scale, issue) if coarse else lambda query: issue("reads", query.T, rhs)
 
     # A single block shares its prepared read across slices. A paired call forms each block in its
@@ -1305,7 +1328,7 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
                      system, scale: float, dtype, issue: Issue, *, emit: Callable[[str, jax.Array], None],
                      columns: Callable[[jax.Array], jax.Array] | None = None,
                      read: Tile | None = None, memory_scale=None,
-                     decayed: bool = True) -> tuple[jax.Array, jax.Array]:
+                     decayed: bool = True, plain: bool = False) -> tuple[jax.Array, jax.Array]:
     """One key block's part of a decay a key dimension's backward (`templates.recurrence.key_backward`), its
     queries `query` and keys `key` `[C, BK]`, their prefix from the chunk's start `gates` `[C, BK]` and the
     chunk's last token's `last` as a row's vectors (each its limbs, `Call.prefix_limbs`), and its memory
@@ -1324,9 +1347,10 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     reads of their own (`read`, the block's
     `[C, BK]`: `recurrence.Hooks.erase` 'read', the weights `X (b beta exp2 g)`), the weights' terms are the
     reads': `emit('dk', ...)` the memory's alone and `emit('dr', ...)` the reads' through the weights, the
-    system's, the log decay's and the write gates' terms on the reads."""
-    decays = raised(*gates)
-    to_last = range_decay(tuple(limb[None, :] for limb in last), gates)
+    system's, the log decay's and the write gates' terms on the reads. Its decays one fp32 exponent each
+    where `plain` (`raised_decay`, `range_decay`)."""
+    decays = raised_decay(gates, plain=plain)
+    to_last = range_decay(tuple(limb[None, :] for limb in last), gates, plain=plain)
     query_sum, key_sum, weight_sum = sums
     # Each sum in turn, the log decay's terms gathered as each one's term is formed, so one sum and its
     # terms are live at a time (the three sums at once, or the weights' first, spill).
@@ -1384,7 +1408,8 @@ def key_decayed_pairs_back(d_pairs: list, rows: list, keys: Callable[[int], jax.
                            gates: Callable[[int], tuple], reference: Callable[[int, int], tuple],
                            together: Callable[[list], tuple], staged: Callable[[jax.Array], Staged],
                            raised: Callable[[jax.Array], Tile], *, chunk: int,
-                           emit: Callable[[str, int, int, jax.Array], None], sub: int = SUB) -> None:
+                           emit: Callable[[str, int, int, jax.Array], None], sub: int = SUB,
+                           plain: bool = False) -> None:
     """The transpose of a chunk's factored pairs (`key_block_pairs`'), each at its sub-chunk's first token:
     for each pairs' gradient `d_pairs[p]` `[C, C]` (a tile, causal or strict as its pairs were, zero
     elsewhere, scaled as they were) of rows `rows[p](c)` against the same keys `keys(c)` fp32, each key
@@ -1402,11 +1427,13 @@ def key_decayed_pairs_back(d_pairs: list, rows: list, keys: Callable[[int], jax.
     carried across it (unrolled, every sub-chunk's tiles at once spill).
 
     The factored products take the keys before each sub-chunk alone, as the forward takes them
-    (`key_block_pairs`); each sub-chunk's own pairs' gradients are `key_diagonal_pairs_back`'s."""
+    (`key_block_pairs`, `plain` its factors' one fp32 exponent each); each sub-chunk's own pairs' gradients
+    are `key_diagonal_pairs_back`'s."""
     for c in range(columns):
-        prefix = separated(*gates(c))
+        prefix = decay_form(gates(c), plain=plain)
         index, _ = tile_indices(prefix[0].shape)
-        down, up_at = _key_factors(prefix, lambda s, c=c: separated(*reference(s, c)), chunk, sub)
+        down, up_at = _key_factors(prefix, lambda s, c=c: decay_form(reference(s, c), plain=plain), chunk,
+                                   sub, plain=plain)
         gated_rows = [staged(_gated(row(c), down)) for row in rows]
 
         def turn(s, carried, c=c, up_at=up_at, index=index, gated_rows=gated_rows):
@@ -1494,7 +1521,7 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
                     column_scale: jax.Array | Callable[[], jax.Array] | None = None,
                     value_issue: Callable[..., jax.Array] | None = None,
                     apart: int = 0, behind: int = 0,
-                    paired: bool = True) -> tuple[jax.Array, jax.Array | None]:
+                    paired: bool = True, plain: bool = False) -> tuple[jax.Array, jax.Array | None]:
     """A chunk and value head's scores' gradient under a decay a head, `ds = do v^T` over the value blocks
     `j` gated by its pairs' decays, causal and scaled, in `dtype` (which `memory_gradients`' `dq += ds k`
     and `dk += ds^T q` take), and the decay's pair terms `ds (q k^T)` (strictly lower, fp32,
@@ -1511,8 +1538,8 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     within a token no decay). A block of the chunk's pairs (`mainloop.Call.pair`) takes its rows `behind`
     rows past its columns' first, as `chunk_scores`'. Without `paired` no pair terms (a call taking no
     decay gradient, `mainloop.Call.decayed`): no scores' product, None in their place. `prefix` is the
-    rows' prefix's limbs, `laid` the columns' (`chunk_scores`'); `laid` and `column_scale` may be their
-    reads (callables), read once the products are summed."""
+    rows' prefix's limbs, `laid` the columns' (`chunk_scores`', `plain` as its); `laid` and `column_scale`
+    may be their reads (callables), read once the products are summed."""
     scores = summed([Blocks("local_t", queries, lambda c: keys(c).T, columns)]) if paired else None
     # Where `value_issue` is given (a call's operands in fp32's bf16 parts), the value blocks' products as it
     # sums them, compensated across the blocks: in one accumulator, a later block's products accumulated onto
@@ -1527,7 +1554,7 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     columns_laid = prefix if laid is None else laid() if callable(laid) else laid
     lag = _lags(ds.shape) + behind
     kept = _later_groups(ds.shape, apart) if apart else lag >= 0
-    ds = jnp.where(kept, ds * decayed(prefix, columns_laid), 0.0) * scale
+    ds = jnp.where(kept, ds * decayed(prefix, columns_laid, plain=plain), 0.0) * scale
     return ds.astype(dtype), None if scores is None else jnp.where(lag > 0, ds * scores, 0.0)
 
 
@@ -1537,7 +1564,7 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
                      summed: Callable[[list], jax.Array], emit: Callable[[str, int, jax.Array], None],
                      row_scale=None, summed_all: Callable[[list], tuple] | None = None,
                      scored: tuple | None = None, ranged: bool = True,
-                     memory_scale=None) -> tuple[jax.Array | None, jax.Array | None]:
+                     memory_scale=None, plain: bool = False) -> tuple[jax.Array | None, jax.Array | None]:
     """The queries', keys' and weights' gradients of a chunk and value head (fla's dqkwg's memory products)
     under a decay a head, given its scores' gradient `ds` (`scores_gradient`'s, a tile its products read as
     they are, in the operands' dtype): over the value blocks `j`, `dq = do S^T`, `dk = v dS^T` and
@@ -1559,10 +1586,12 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
     gives them (its row against the blocks of keys up to its own, its column against the blocks of queries
     from its own on, `mainloop_backward._query_key`'s), each sum one accumulator's. Without `ranged` (no
     decay gradient, `mainloop.Call.decayed`) no range terms: `(None, None)`. `prefix` is the rows' prefix's
-    limbs and `last` the chunk's last token's (`mainloop.Call.prefix_limbs`)."""
-    row_decay = (raised(*prefix) if memory_scale is None else raised(*prefix) * memory_scale)[:, None]
+    limbs and `last` the chunk's last token's (`mainloop.Call.prefix_limbs`), each decay of them one fp32
+    exponent where `plain` (`raised_decay`, `range_decay`)."""
+    raised_rows = raised_decay(prefix, plain=plain)
+    row_decay = (raised_rows if memory_scale is None else raised_rows * memory_scale)[:, None]
     gathered = summed_all or (lambda groups: tuple(functools.partial(summed, group) for group in groups))
-    leaving_decay = range_decay(last, prefix)[:, None]
+    leaving_decay = range_decay(last, prefix, plain=plain)[:, None]
     leaving_terms, after = [], []
     for c in range(columns):
         groups = [[("memory_dq", out_grads(j), entered(c, j).T) for j in range(blocks)],
@@ -1591,13 +1620,15 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
     after = _summed(after)
     if memory_decay is not None:
         lag = _lags((after.shape[0],) * 2)
-        after = after + jnp.where(lag[:, 0] == after.shape[0] - 1, memory_decay * raised(*last), 0.0)
+        after = after + jnp.where(lag[:, 0] == after.shape[0] - 1,
+                                  memory_decay * raised_decay(last, plain=plain), 0.0)
     return after, _summed(leaving_terms)
 
 
 def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, blocks: int, w_grads: TileLoad,
                     u_grads: TileLoad, beta, prefix: tuple, dtype, issue: Issue,
-                    summed: Callable[..., jax.Array], *, laid: tuple | None = None) -> jax.Array:
+                    summed: Callable[..., jax.Array], *, laid: tuple | None = None,
+                    plain: bool = False) -> jax.Array:
     """The WY representation's backward (fla's prepare_wy_repr_bwd) under a decay a head, its system's part:
     with the inverse `X = I + lower` (`lower` its strictly lower part, a tile), `w = X (k beta exp2(g))` and
     `u = X (v beta)`, from `w`'s and `u`'s gradients `w_grads(c)` and `u_grads(j)`: `dX = dw (k beta
@@ -1606,8 +1637,8 @@ def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, block
     'inverse_l'), in `dtype`, which `keys_gradient` takes. `X^T dw` and `X^T du` and what
     they give are `keys_gradient`'s and `values_gradient`'s. `dX`'s key and value blocks issued into one
     accumulator (`summed`, the mainloop's), not an accumulator a block, which spills wide keys and
-    values. `prefix` is the rows' prefix's limbs, `laid` the columns' (`chunk_scores`')."""
-    decay = raised(*prefix)
+    values. `prefix` is the rows' prefix's limbs, `laid` the columns' (`chunk_scores`', `plain` as its)."""
+    decay = raised_decay(prefix, plain=plain)
 
     def scaled(load, scale):
         return lambda: Transposed((load().value().astype(jnp.float32) * scale[:, None]).astype(dtype))
@@ -1618,7 +1649,7 @@ def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, block
     d_x = summed(keyed + valued, shape=(lower.shape[0],) * 2)
     strict = _lags(d_x.shape) > 0
     d_l = _wy_inverse_adjoint(d_x, lower, dtype, issue, right_label="inverse_l", left_label="inverse_t")
-    return jnp.where(strict, d_l * decayed(prefix, prefix if laid is None else laid),
+    return jnp.where(strict, d_l * decayed(prefix, prefix if laid is None else laid, plain=plain),
                      0.0).astype(dtype)
 
 
@@ -1756,8 +1787,8 @@ def values_gradient(lower, values: TileLoad, blocks: int, u_grads: TileLoad, bet
 
 def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, beta, prefix: tuple, dtype,
                   issue: Issue, *, emit: Callable[[str, int, jax.Array], None],
-                  reads: TileLoad | None = None,
-                  decayed: bool = True) -> tuple[jax.Array, jax.Array | None]:
+                  reads: TileLoad | None = None, decayed: bool = True,
+                  plain: bool = False) -> tuple[jax.Array, jax.Array | None]:
     """The WY representation's backward under a decay a head, its keys' part, given the system's gradient
     `d_l` (`system_gradient`'s, a tile its products read as they are, in `dtype`): each key block's gradient,
     through `w` (`X^T dw` scaled, 'inverse_t') and through the system (`dL k` and `dL^T (k beta)`,
@@ -1768,8 +1799,8 @@ def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, b
     the system's rows and `w` are the reads': their gradient through `w` and `dL k` to `emit('reads', c,
     db)`, the keys' through the system's columns `dL^T (b beta)` to `emit('keys', c, dk)`, beta's and the
     decay's terms through the reads, the pair terms `dL (b k^T) beta`. `prefix` is the rows' prefix's
-    limbs (`mainloop.Call.prefix_limbs`)."""
-    decay = raised(*prefix)
+    limbs (`mainloop.Call.prefix_limbs`), its decay one fp32 exponent where `plain` (`raised_decay`)."""
+    decay = raised_decay(prefix, plain=plain)
     narrow = d_l if isinstance(d_l, jax.Array) else d_l.value()
     weighted_l = (narrow.astype(jnp.float32) * beta[:, None]).astype(dtype)
     rows = keys if reads is None else reads

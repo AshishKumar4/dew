@@ -158,22 +158,41 @@ def _mx_gradient():
 
 
 def _mxfp8_pair():
-    """The 4B's up projection (12,288 rows of 2560 into 9216) as an MXFP8 product pinned on the pair, each CTA
-    128 rows and 64 of the pair's 128 columns: its rows' scales split between the CTAs, its matrix's whole in
-    each (`mosaic_sm100.PairedScaleRing`)."""
-    from dew.nn.kernels import formats, grouped_quantized
+    """The 4B's up projection (12,288 rows of 2560 into 9216) as an MXFP8 product at its derived tile, the
+    pair's (`test_an_mxfp8_projection_derives_the_pairs_tile`): its rows' scales split between the CTAs, its
+    matrix's whole in each (`mosaic_sm100.PairedScaleRing`)."""
+    from dew.nn.kernels import formats
 
     rows, depth, width = 12288, 2560, 9216
-    blocks = jnp.asarray([rows // 128], jnp.int32)
-    tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
+    blocks = np.asarray([rows // 128], np.int32)  # formed on no device: a GPU tier prepare computes on none
 
     def product(x, w):
-        with generation.chosen(mxfp8="mosaic"), tuning.pinned({grouped_quantized.MosaicMxGmm: tile}):
+        with generation.chosen(mxfp8="mosaic"):
             rows_, matrix = formats.MxFp8.quantized(x), formats.MxFp8.quantized(w[None], transpose=True)
             return gemm.mxfp8_product(rows_, matrix, blocks, out_dtype=jnp.bfloat16)
 
     return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
                      jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
+    """A pair's block-scaled call holds a tile (`derivation._derived_columns`' narrower widths: at 128 columns
+    a CTA its accumulator turns fill tensor memory before the scale rings), so the derivation, which tries the
+    pair first where the rows hold its two row tiles (`derivation.paired_first`), takes it for the 4B's MXFP8
+    up projection where one CTA's tile ran before (row 16506): a pair's tile, legal for the call."""
+    from dew.nn.kernels import grouped_quantized
+    from dew.nn.kernels.templates.gemm import pricing
+
+    product, shapes = _mxfp8_pair()
+    with generation.assumed(generation_name), tuning.seen() as launched:
+        jax.make_jaxpr(product)(*shapes)
+        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
+                                     if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+        assert isinstance(config, tiling.Tiles), config
+        family = pricing.family_of(config, jnp.float8_e4m3fn)
+        assert family.pairs_product, config
+        assert op.legal(arguments, config, generation.gpu_target()), config
 
 
 def _rounded_gated(tile):
@@ -199,8 +218,8 @@ COMPILED = {
 delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B
 attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
 (`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
-gradient's scale tiles streamed beside its rings; an MXFP8 projection pinned on the pair, its scales copied to
-both CTAs' tensor memory by the leader (row 16506)."""
+gradient's scale tiles streamed beside its rings; an MXFP8 projection at its derived tile, the pair's, its
+scales copied to both CTAs' tensor memory by the leader (row 16506)."""
 
 
 @COMPILES_ON_CPU
@@ -328,6 +347,41 @@ def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
     assert_as_exact(jax.jit(product), jax.jit(plain), draw, f"a pair's dense kernel gradient into "
                     f"{jnp.dtype(out_dtype).name} on Blackwell", seeds=SEEDS,
                     truth_fn=functools.partial(plain, wide=jnp.float64))
+
+
+def mxfp8_pair_holds_check_1_on_blackwell():
+    """An MXFP8 product pinned on the pair (each CTA 128 rows and 64 of the pair's 128 columns) against its
+    decoded operands' product (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes
+    that differ between the pair's two CTAs, and the matrix's columns at magnitudes that differ between the
+    halves each CTA stages, so every CTA's own rows' scales and the matrix's scales it holds whole each count
+    (`mosaic_sm100.PairedScaleRing`, row 16506)."""
+    from dew.nn.kernels import formats, grouped_quantized
+
+    rows, depth, width = 1024, 512, 512
+    blocks = np.asarray([rows // 128], np.int32)  # formed on no device: a GPU tier prepare computes on none
+    tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        row_scale = 2.0 ** (3 * (np.arange(rows) // 128 % 4) - 4)[:, None]
+        column_scale = 2.0 ** (2 * (np.arange(width) // 64 % 4) - 3)[None, :]
+        return ((rng.normal(size=(rows, depth)) * row_scale).astype(jnp.bfloat16),
+                (rng.normal(size=(depth, width)) * column_scale / np.sqrt(depth)).astype(jnp.bfloat16))
+
+    def quantized(x, w):
+        return formats.MxFp8.quantized(x), formats.MxFp8.quantized(w[None], transpose=True)
+
+    def paired(x, w):
+        with generation.chosen(mxfp8="mosaic"), tuning.pinned({grouped_quantized.MosaicMxGmm: tile}):
+            return gemm.mxfp8_product(*quantized(x, w), blocks, out_dtype=jnp.bfloat16)
+
+    def decoded(x, w, wide=jnp.float32):
+        lhs, matrix = quantized(x, w)
+        product = jnp.dot(lhs.decoded(wide), matrix.decoded(wide)[0].T, precision=jax.lax.Precision.HIGHEST)
+        return product if wide == jnp.float64 else product.astype(jnp.bfloat16)
+
+    assert_as_exact(jax.jit(paired), jax.jit(decoded), draw, "the pair's MXFP8 product on Blackwell",
+                    seeds=SEEDS, truth_fn=functools.partial(decoded, wide=jnp.float64))
 
 
 PARTIALS = ((1024, 488, 512, False), (1024, 488, 512, True), (1000, 488, 488, True))

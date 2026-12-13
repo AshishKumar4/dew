@@ -93,7 +93,8 @@ def test_an_mxfp8_projections_training_step_is_on_par(blocks):
 def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_tile():
     """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s preference: on a Blackwell every call it plans a tile for the
     template's, one it plans none for XLA's. `dew.jit`'s algebra pass, rewriting a recipe's body, keeps the
-    template's launch."""
+    template's launch, its operands quantized by the launch on every Blackwell
+    (`mx_quantize.takes_launch`)."""
     tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
 
     def kernel(op, gpu, planned):
@@ -104,11 +105,14 @@ def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_ti
         assert [kernel(op, gpu, planned) for gpu in ("sm100", "sm103") for planned in (tile, None)] == [
             "mosaic", "xla"] * 2, op
     blocks, shapes = jnp.asarray([96], jnp.int32), ((12288, 2560), (2560, 1024))
-    with generation.assumed("sm103"), generation.routes() as routes:
-        dew.jit(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype)).trace(
-            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
-    assert {(route.choice, route.kernel) for route in routes if route.choice in (
-        gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL)} == {(gemm.MXFP8.choice, "mosaic")}, routes
+    for gpu in ("sm100", "sm103"):
+        with generation.assumed(gpu), generation.routes() as routes:
+            dew.jit(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype)).trace(
+                *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        chosen = {(route.choice, route.kernel) for route in routes if route.choice in (
+            gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL, generation.Choice.MX_QUANTIZE)}
+        expected = {(gemm.MXFP8.choice, "mosaic"), (generation.Choice.MX_QUANTIZE, "pallas")}
+        assert chosen == expected, (gpu, routes)
 
 
 @INTERPRETS

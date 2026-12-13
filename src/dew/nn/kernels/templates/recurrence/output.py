@@ -567,7 +567,10 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
             if not call.per_key:
                 assert loaded is not None, "a decay a head's prefix loads in the prologue"
                 _paired_output(call, slots, loaded, staged, beta_ref, entered, store,
-                               skip=skip_ref[0][h] if skip_ref else None, h=h, first=first, index=index,
+                               # The head's `D` as its family reads an entry, the backward's alike (a TPU
+                               # core's staged word: its operands lie in HBM, which no load reads).
+                               skip=family.entry_of(skip_ref[0], h) if skip_ref else None,
+                               h=h, first=first, index=index,
                                scale=scale, memory_scale=load_scale, looped=looped)
                 return
             local, *gated = staged

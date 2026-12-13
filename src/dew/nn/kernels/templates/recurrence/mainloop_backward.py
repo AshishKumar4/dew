@@ -338,9 +338,11 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
 
 def _grouped_takes(call: Call) -> bool:
     """Whether the grouped read's Triton kernels (`_grouped_read_gradients`' `mamba_ssd.grouped_read_grads`)
-    take `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
-    whole; a padded value head of 80 or 96 keeps the Mosaic read."""
-    return all(n & (n - 1) == 0 for n in (call.width, call.value_width, call.chunk))
+    take `call`: on a bundle addressing a GPU's threads (a TPU core's, `mosaic_tpu.MXU`, runs no Triton
+    kernel and keeps the Mosaic read), its keys', values' and chunk's widths each a power of two, which
+    their tiles load whole; a padded value head of 80 or 96 keeps the Mosaic read."""
+    return call.family.addresses_threads and all(n & (n - 1) == 0
+                                                 for n in (call.width, call.value_width, call.chunk))
 
 
 def _grouped_read_gradients(run, dy, leaving):
@@ -543,7 +545,7 @@ def _local_looped(call: Call, stacked: tuple, block: Callable, read: tuple, out_
             scores = algebra.local_scores(
                 functools.partial(block, "keys", c), call.width // call.block, prefix,
                 functools.partial(block, "queries", r), functools.partial(columns_of, r), (r - c) * pair,
-                scale, call.held.dtype, issue.summed, apart=call.apart)
+                scale, call.held.dtype, issue.summed, apart=call.apart, plain=call.plain_decays)
             operands.staged(call, scores, placed(r))
             return carry
 
@@ -568,13 +570,12 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     forward's output holds them: rounded to the operands' 16 bits, its write gate's gradient `sum(v du)` lost
     the portable math's precision), a program a chunk and value head (persistent): apart from the memory's
     reverse walk (`_reverse`), whose tiles beside these spill. A program walks its chunk's key rows a block
-    of `Call.pair` at a time against each block of
-    query rows from its own on, its operands read once. Where the walk forms no values' gradient
-    (`Call.walks_values` false: `dh` the memory's gradient each chunk leaves, `_reverse`'s), it forms them
-    whole, fla's chunk_bwd_dv: the keys' product with `dh` decayed to the chunk's end added, the values'
-    gate taken where `v` and `beta` are given and the skip's where `skip` is (`_values_gated_back`), the
-    gradient in `_local_values`' form beside each value block's part of beta's and the skip's sums
-    `[Dv / BV, HV, R]` fp32, as the walk's gate formed them."""
+    of `Call.pair` at a time against each block of query rows from its own on, its operands read once.
+    Where the walk forms no values' gradient (`Call.walks_values` false: `dh` the memory's gradient each
+    chunk leaves, `_reverse`'s), it forms them whole, fla's chunk_bwd_dv: the keys' product with `dh`
+    decayed to the chunk's end added, the values' gate taken where `v` and `beta` are given and the skip's
+    where `skip` is (`_values_gated_back`), the gradient in `_local_values`' form beside each value block's
+    part of beta's and the skip's sums `[Dv / BV, HV, R]` fp32, as the walk's gate formed them."""
     chunk, pair, blocks = call.chunk, call.pair, call.pair_blocks
     width, value_width, family = call.width, call.value_width, call.family
     gates, skips, whole = v is not None, skip is not None, not call.walks_values
@@ -631,9 +632,9 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
                          stream_tile(slots, "leaving", call.entered, rows=pl.ds(i * call.block, call.block),
                                      columns=columns))
                         for i in range(width // call.block)])
-                    ending = tuple(jnp.full((pair,), call.family.entry_of(ref.at[h], last))
-                                   for ref in prefix_refs)
-                    dv = memory * algebra.range_decay(ending, rows_of(c))[:, None] + dv
+                    ending = tuple(jnp.full((pair,), family.entry_of(ref.at[h], last)) for ref in prefix_refs)
+                    decay = algebra.range_decay(ending, rows_of(c), plain=call.plain_decays)
+                    dv = memory * decay[:, None] + dv
                     if gates:
                         out = stream_tile(slots, "out", given, rows=rows, columns=columns)
                         dv = _gated_values_stored(call, slots, columns, out, dv,
@@ -658,7 +659,8 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
                 algebra.local_gradient(
                     functools.partial(block, "keys", c), width // call.block, rows_of(c), pairs,
                     lambda j, r, c=c: out_grads(j, c + r), slab // vb, scale, call.held.dtype, issue,
-                    issue.summed, emit=functools.partial(stored, c), apart=call.apart)
+                    issue.summed, emit=functools.partial(stored, c), apart=call.apart,
+                    plain=call.plain_decays)
             return carry, accumulators
 
         return mosaic.Walk(views, step, prologue=None if streamed else lambda: read(None))
@@ -1070,8 +1072,12 @@ def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issu
         keys, queries = (functools.partial(block, name, keyed) for name in ("keys", "queries"))
         local = stream_tile(slots, "local", _value_grads(call), columns=columns).value().astype(jnp.float32)
         out = stream_tile(slots, "out", call.given, columns=columns)
-        kept = [algebra.raised(*(family.rows_of(ref.at[last, pl.ds(h * width + i * call.block, call.block)])
-                                 for ref in prefix))[:, None] for i in range(width // call.block)]
+
+        def last_row(ref, i):
+            return family.rows_of(ref.at[last, pl.ds(h * width + i * call.block, call.block)])
+
+        kept = [algebra.raised_decay(tuple(last_row(ref, i) for ref in prefix),
+                                     plain=call.plain_decays)[:, None] for i in range(width // call.block)]
         grad, dv = algebra.key_reverse_carried(grad, keys, weights, queries, out, local, kept, held.dtype,
                                                issue)
         if emit is not None:
@@ -1080,14 +1086,15 @@ def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issu
     spans = [pl.ds(n * chunk + b * pair, pair) for b in range(call.pair_blocks)]
     prefixes = [tuple(family.rows_of(ref.at[h, span]) for ref in prefix) for span in spans]
     ending = tuple(jnp.full((pair,), family.entry_of(ref.at[h], last)) for ref in prefix)
-    kept = [algebra.raised(*(jnp.full((call.block,), family.entry_of(ref.at[h], last))
-                             for ref in prefix))[:, None]] * len(grad)
+    kept = [algebra.raised_decay(tuple(jnp.full((call.block,), family.entry_of(ref.at[h], last))
+                                       for ref in prefix), plain=call.plain_decays)[:, None]] * len(grad)
     walks = call.walks_values
     return algebra.reverse_carried(
         grad, (lambda i, b: block("keys", keyed, i, b)) if walks else None, weights,
         lambda i, b: block("queries", keyed, i, b), lambda b: rowed("out", call.given, b).value(),
         (lambda b: rowed("local", _value_grads(call), b).value().astype(jnp.float32)) if walks else None,
-        prefixes, ending, kept, scale, held.dtype, issue, emit, coarse=_coarse_reads(call))
+        prefixes, ending, kept, scale, held.dtype, issue, emit, coarse=_coarse_reads(call),
+        plain=call.plain_decays)
 
 
 def _values_gated_back(call: Call, slots, columns, out: Parts, dv, betas, skip, *, rows=None) -> tuple:
@@ -1563,7 +1570,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                     scale, issue.summed, emit=stored,
                     row_scale=family.rows_of(beta_ref.at[h, span]) if call.gated_keys else None,
                     summed_all=issue.summed_together, scored=scored, ranged=call.decayed,
-                    memory_scale=load_scale)
+                    memory_scale=load_scale, plain=call.plain_decays)
                 if splits > 1 and block_ds is not None:
                     # The scores' gradient's products the first split's alone, after its memory products.
                     pl.when(split == 0)(functools.partial(
@@ -1620,7 +1627,7 @@ def _fused_score(call, tile, column, blocks, prefix, columns, scale, grads, issu
     q, k = tile('queries', call.given), tile('keys', call.given)
     u, dy = functools.partial(column, 'values', call.held), functools.partial(column, 'out', call.given)
     grad, _ = algebra.scores_gradient(q, k, 1, u, dy, blocks, prefix, scale, grads.dtype, issue.summed,
-                                      laid=columns, paired=False)
+                                      laid=columns, paired=False, plain=call.plain_decays)
     return Parts((call.family.staged(grad, landing),), grads.dtype)
 
 
@@ -1903,7 +1910,8 @@ def _scores_back(q, k, corrected, do, prefix: tuple, taken, beta, call: Call, *,
                     rows_of(r), scale, grads.dtype, issuer.summed, laid=functools.partial(columns_of, c),
                     column_scale=(functools.partial(family.columns_of, beta_ref.at[h, span])
                                   if call.gated_keys else None),
-                    value_issue=value_issue, apart=call.apart, behind=behind, paired=call.decayed)
+                    value_issue=value_issue, apart=call.apart, behind=behind, paired=call.decayed,
+                    plain=call.plain_decays)
                 # A gradient stored in one part, before the pairs' sum, so it is gone through the sum's
                 # products; in parts (an fp32 call's), after it, its parts formed once the pairs are gone.
                 whole = grads.parts == 1
@@ -1997,7 +2005,8 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
                 width // call.block, functools.partial(value_column, "values", given), value_width // vb,
                 functools.partial(column, "w_grads", held), functools.partial(value_column, "u_grads", held),
                 beta, tuple(family.rows_of(ref.at[h, span]) for ref in prefix_refs), held.dtype, issue,
-                issue.summed, laid=tuple(family.columns_of(ref.at[h, span]) for ref in column_refs))
+                issue.summed, laid=tuple(family.columns_of(ref.at[h, span]) for ref in column_refs),
+                plain=call.plain_decays)
             held.store(dl_ref, d_l, row, chunk, h * chunk, chunk, family=family, smem=landing["square"])
             stored = block_stored(call, dv_ref, row, h * value_width, landing["block"], width=vb)
             family.vector_written(dbeta_ref.at[h, span], algebra.values_gradient(
@@ -2121,7 +2130,8 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, reads=None)
                 stream_tile(slots, "lower", held), functools.partial(whole, "keys", given), 1,
                 functools.partial(whole, "w_grads", held), system, beta, rowed, held.dtype, issue,
                 emit=stored,
-                reads=functools.partial(whole, "reads", given) if reading else None, decayed=call.decayed)
+                reads=functools.partial(whole, "reads", given) if reading else None, decayed=call.decayed,
+                plain=call.plain_decays)
             call.family.vector_written(dbeta_ref.at[c, h, span], d_beta)
             if after_ref is not None and after is not None:
                 call.family.vector_written(after_ref.at[c, h, span], after)

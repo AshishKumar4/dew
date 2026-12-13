@@ -54,9 +54,10 @@ jobs:
         run: |
           set -euo pipefail
           while true; do
-            # GitHub returns newest first. Never accept an older success over a newer red.
-            state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" |
-              python3 -c 'import json,sys; print(next((s["state"] for s in json.load(sys.stdin) if s["context"]=="land-queue" and s["creator"]["login"]=="AshishKumar4"), "pending"))')
+            # GitHub returns newest first, page after page: the newest matching status, however many other contexts
+            # posted after it. Never accept an older success over a newer red.
+            state=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" |
+              python3 -c 'import json,sys; print(next((s["state"] for page in json.load(sys.stdin) for s in page if s["context"]=="land-queue" and s["creator"]["login"]=="AshishKumar4"), "pending"))')
             case "$state" in
               success) printf '%s: %s\n' "$GITHUB_SHA" "$state"; exit 0 ;;
               failure|error) printf '%s: %s\n' "$GITHUB_SHA" "$state"; exit 1 ;;
