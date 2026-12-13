@@ -252,12 +252,20 @@ def operands(seed: int, width: int = SHAPE[3]):
             rng.standard_normal(shape, dtype=np.float32).astype(bf16))
 
 
-def _certified_traced(q, k, v, *, form: str):
-    """The certify program a GPU's native witness runs (`_certified_native`): its tile beside its states."""
+def _certified_traced(q, k, v, *, form: str, interpret: bool = False):
+    """The certify program the witness runs: its tile and the columns of each key tile whose exponentials its
+    launch emulates on the lanes (`lanes_taken`, read off the program it traces, so a replay reads them
+    beside its states), and its states."""
     import jax.numpy as jnp
 
-    tiles, out = attention_mosaic.certified(q, k, v, spans_of(form, q.shape[0]), hooks_of(form))
-    return jnp.asarray(tiles.block_k, jnp.int32), out
+    spans, hooks = spans_of(form, q.shape[0]), hooks_of(form)
+
+    def certify(q, k, v):
+        return attention_mosaic.certified(q, k, v, spans, hooks, interpret=interpret)
+
+    tiles, out = certify(q, k, v)
+    lanes = lanes_taken(lambda *operands: certify(*operands)[1], (q, k, v), tiles.block_k)
+    return jnp.asarray(tiles.block_k, jnp.int32), jnp.asarray(lanes, jnp.int32), out
 
 
 def _certified_native(query, key, value, *, form: str, site: str):
@@ -269,23 +277,19 @@ def _certified_native(query, key, value, *, form: str, site: str):
     program = functools.partial(_certified_traced, form=form)
     shapes = ", ".join(f"{np.dtype(x.dtype).name}{list(np.shape(x))}" for x in (query, key, value))
     label = f"attention witness, {site}, {form}, {generation.assumption()}, {shapes}"
-    block_k, found = ahead_arm(jax.jit(program), label)(query, key, value)
-    return int(np.asarray(block_k)), found
+    return ahead_arm(jax.jit(program), label)(query, key, value)
 
 
 @functools.cache
 def _certified_interpreted(form: str):
     import jax
-    import jax.numpy as jnp
 
     from dew.nn.kernels import generation
 
     @jax.jit
     def run(q, k, v):
         with generation.assumed("sm90"):
-            tiles, out = attention_mosaic.certified(q, k, v, spans_of(form, q.shape[0]),
-                                                    hooks_of(form), interpret=True)
-            return jnp.asarray(tiles.block_k, jnp.int32), out
+            return _certified_traced(q, k, v, form=form, interpret=True)
 
     return run
 
@@ -300,7 +304,7 @@ def lanes_taken(program, operands: tuple, block_k: int) -> int:
     from dew.nn import programs
 
     found = list(programs.equations(jax.make_jaxpr(program)(*operands).jaxpr))
-    if not block_k or not any(eqn.primitive is jax.lax.shift_left_p for eqn in found):
+    if not any(eqn.primitive is jax.lax.shift_left_p for eqn in found):
         return 0
     widths = [programs.shape_of(eqn.invars[0])[-1] for eqn in found if eqn.primitive is jax.lax.exp2_p
               and len(programs.shape_of(eqn.invars[0])) == 2
@@ -309,16 +313,11 @@ def lanes_taken(program, operands: tuple, block_k: int) -> int:
 
 
 def launched(query, key, value, form: str, *, interpret: bool, site: str = "witness") -> dict:
-    if not interpret:
-        block_k, (out, rows, sums, lag) = _certified_native(query, key, value, form=form, site=site)
-        # The certify program's split read off its trace (a GPU tier's prepare hands its arm's zeros, whose
-        # tile is none: no split).
-        emulated = lanes_taken(functools.partial(_certified_traced, form=form), (query, key, value), block_k)
-    else:
-        run = _certified_interpreted(form)
-        raw_k, (out, rows, sums, lag) = run(query, key, value)
-        block_k = int(np.asarray(raw_k))
-        emulated = lanes_taken(run, (query, key, value), block_k)
+    # A GPU tier's prepare hands its arm's zeros: a tile of none, no split.
+    certify = (functools.partial(_certified_native, form=form, site=site) if not interpret
+               else _certified_interpreted(form))
+    raw_k, lanes, (out, rows, sums, lag) = certify(query, key, value)
+    block_k, emulated = int(np.asarray(raw_k)), int(np.asarray(lanes))
     stated = float(np.asarray(lag))
     return {"out": np.asarray(out, np.float64), "m": np.asarray(rows[0], np.float64),
             "l": np.asarray(rows[1], np.float64), "acc": np.asarray(sums, np.float64), "tile": block_k,

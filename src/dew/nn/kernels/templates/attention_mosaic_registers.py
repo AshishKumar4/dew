@@ -167,8 +167,9 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     if runs > 1:
         span_mask.append(predicate if streamed_runs(family, runs) else bits)
     if family.places_on_role:
+        # A role-placed walk starts from an initial state's rows (`_started`), a merged one's too.
         walked = _placed_registers(family, tiles, value_width, dtype, residuals, natural=natural,
-                                   params=params, runs=runs, started=started, block_plan=block_plan,
+                                   params=params, runs=runs, started=started or merged, block_plan=block_plan,
                                    span_mask=span_mask)
     else:
         hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
