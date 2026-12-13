@@ -174,6 +174,18 @@ def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_ca
     assert "shared: unrecorded" not in changed
 
 
+def test_a_row_green_on_a_runner_class_ci_lands_on_is_reused_where_no_class_is_pinned(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """Where .armada.json pins no class, a row is looked up on every class CI's tasks land on (`CLASSES`), the
+    GitHub runners' its stateless shards run on among them: rows green on such a runner's class are reused,
+    where a class missing there would have them run again every train."""
+    verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: "GenuineIntel-6-207")
+    armada_task(ci, monkeypatch, verdict)
+    # One task holding the three kept rows, none run again.
+    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+
+
 SCRIPT = str(ROOT / "tools/armada/ci.py")
 
 
