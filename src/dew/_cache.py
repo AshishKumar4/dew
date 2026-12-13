@@ -713,17 +713,30 @@ def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManage
 def carried() -> Callable[[], contextlib.AbstractContextManager[None]]:
     """This thread's trace-affecting states as they stand (`trace_states`), entered again by what this
     returns in another thread: a run's numerics and kernel choices (`dew.config.RunConfig.traced`) among
-    them, so a program it traces there is the one its loop traces, under the same keys."""
-    held = trace_states()
+    them, so a program it traces there is the one its loop traces, under the same keys. Flax holds
+    logical axes separately from JAX's contexts, also per thread."""
+    from flax import linen as nn
+
+    held, axes = trace_states(), nn.get_logical_axis_rules()
 
     @contextlib.contextmanager
     def entered() -> Iterator[None]:
-        with contextlib.ExitStack() as stack:
+        with nn.logical_axis_rules(axes), contextlib.ExitStack() as stack:
             for state, value in held:
                 stack.enter_context(state(value))
             yield
 
     return entered
+
+
+OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
+
+
+def outside_pricing[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
+    """An outer trace needs this state but a kernel's price does not. Keep the variable
+    in the trace key and exclude just this object from the portable selector context."""
+    OUTSIDE_PRICING.add(variable)
+    return variable
 
 
 UNTRACED: set[contextvars.ContextVar] = set()
@@ -811,7 +824,9 @@ def _tokamax_contexts() -> None:
     program traced before it missed its cache and traced again (row 6133), and JAX makes a user context only
     beside no other JAX call. Its two modules alone, which Dew's build of tokamax lets import without its
     autotuner and ops (0.0.15.post1): those took about 1.3 s of `import dew` (row 5556's cost)."""
-    importlib.import_module("tokamax._src.config")
+    # An assumed GPU lifts tokamax's host check. Carry its JAX context into compiler threads,
+    # including the default sentinel where no target is assumed.
+    _CONTEXTS.append(importlib.import_module("tokamax._src.config").cross_compile.config)
     importlib.import_module("tokamax._src.contexts")
 
 

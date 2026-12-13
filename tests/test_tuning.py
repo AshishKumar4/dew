@@ -209,6 +209,32 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert repeatable != stored
 
 
+def test_a_nested_keyword_call_keeps_its_span_across_unrelated_refusals():
+    """The enclosing span holds the wrapped function and its statics, never a caller's arrays."""
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import bound_span
+    from dew.nn.kernels.options import owned_program
+
+    plus = bound_span(Protected(), jax.lax.add)
+    outer = bound_span(Protected(), plus)
+
+    def traced():
+        closed = jax.make_jaxpr(lambda x: outer(x, y=x))(jnp.ones(3))
+        span, = closed.jaxpr.eqns
+        return span.params["call_jaxpr"]
+
+    def adjusted(x):
+        return x + len(report.refused_launches())
+
+    registry, x = owned_program(bound_span(Protected(), adjusted)), jnp.ones(3)
+    with report.refusals():
+        first, before = traced(), registry(x)
+        assert traced() is first
+        report.refuse([("unrelated", 1, {"another"})])
+        assert traced() is first
+        assert jnp.array_equal(registry(x), before + 1)
+
+
 def test_a_step_settles_each_distinct_launch_once():
     """A second layer with the same signatures must add calls without adding tuning work."""
     def layers(x, branch, scale, gate, up):
@@ -222,7 +248,20 @@ def test_a_step_settles_each_distinct_launch_once():
     def signatures(calls):
         return [(type(call.op), call.keyed.autotuning_cache_key) for call in calls]
 
-    one, two = observed(loss), observed(layers)
+    def norm(calls):
+        return [call for call in calls if isinstance(call.op, norm_swiglu.RmsForward)]
+
+    with report.refusals(), generation.assumed("sm80"):
+        one = observed(loss)
+        first, = norm(one)
+        report.refuse([("unrelated", 1, {"another"})])
+        two = observed(layers)
+        # Replaying a held span reports its original keyed launch to each layer's tuner.
+        left, right = norm(two)
+        assert left.keyed is right.keyed is first.keyed
+        report.refuse_launch(first.op, first.arguments, first.config, {"rms_norm_forward"})
+        changed, = norm(observed(loss))
+        assert changed.config != first.config
     expected = signatures(one)
     assert expected and len(set(expected)) == len(expected)
     assert len(two) > len(one)

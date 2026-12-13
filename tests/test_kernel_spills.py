@@ -179,10 +179,22 @@ def recurrent_ahead(kind: str) -> dict:
     from dew.training import MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
-    events, modules = [], []
-    jax.monitoring.register_event_duration_secs_listener(
-        lambda event, seconds, *, fun_name=None, **_: events.append(fun_name)
-        if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
+    events, modules, reused = [], [], []
+    lowering = threading.local()
+
+    def seen(event, *args, fun_name=None, **kwargs):
+        if event == "/dew/mosaic_gpu/lowerings/hit":
+            lowering.hit = True
+        elif event == "/jax/core/compile/jaxpr_to_mlir_module_duration":
+            # The worker's own later rungs can also reuse a lowering. Attribute each hit to
+            # the program whose module conversion just finished on this thread.
+            events.append(fun_name)
+            if getattr(lowering, "hit", False):
+                reused.append(fun_name)
+                lowering.hit = False
+
+    jax.monitoring.register_event_listener(seen)
+    jax.monitoring.register_event_duration_secs_listener(seen)
     # The unpipelined entry recurses to install the provider's lowering inputs.
     # Count the actual module builder once per execution, including repeated builds of the same body.
     afresh = pallas_lowering.lower_jaxpr_to_module
@@ -204,7 +216,7 @@ def recurrent_ahead(kind: str) -> dict:
     # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's.
     with chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla"):
         compile_ahead(trainer, token_rows(64, 1, 4097))
-    return {"events": events, "modules": modules, "kind": devices[0].device_kind,
+    return {"events": events, "modules": modules, "reused": reused, "kind": devices[0].device_kind,
             "stored": [certification.stored for certification in report.certifications()]}
 
 
@@ -229,6 +241,7 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path):
     modules = runs[0]["modules"]
     assert modules and len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
     assert [run.count("jit(step)") for run in (cold, warm)] == [1, 1], (cold, warm)
+    assert "jit(step)" in runs[0]["reused"], runs[0]["reused"]
     certified = [name for name in cold if name.startswith("jit(certified_")]
     assert certified and len(set(certified)) == len(certified), certified
     assert not [name for name in warm if name.startswith("jit(certified_")], warm
@@ -1337,6 +1350,71 @@ def test_a_fetched_step_called_in_another_trace_context_runs_that_contexts_progr
     assert widened(narrow).dtype == jnp.float32
     with jax.enable_x64(new_val=True):
         assert widened(narrow).dtype == jnp.float64
+
+
+@ALIKE_ON_EVERY_BACKEND
+def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
+    """The same program staged at two effort levels needs two actual compiler requests."""
+    from jax._src import compiler, config
+
+    from dew.nn.kernels import options
+    from dew.nn.kernels.templates import compiling
+
+    run, x = owned_program(lambda x: x + 3), jnp.ones(11)
+    make, requests = compiler.get_compile_options, []
+
+    def opened(*args, **kwargs):
+        built = make(*args, **kwargs)
+        plan = built.executable_build_options
+        requests.append((plan.optimization_level, plan.memory_fitting_level,
+                         "rematerialization" in plan.debug_options.xla_disable_hlo_passes.split(",")))
+        return built
+
+    def staged():
+        with config.optimization_level("O1"):
+            run(x)
+        with config.memory_fitting_level("O3"):
+            run(x)
+
+    monkeypatch.setattr(compiler, "get_compile_options", opened)
+    level = compiler.CompilerEffortLevel
+    with config.optimization_level("O2"), config.memory_fitting_level("O1"), compiling.compiled_once():
+        (calls,) = options.compiled_passes([staged])
+        assert {(level.O1.value, level.O1.value), (level.O2.value, level.O3.value)} <= {
+            (opt, fit) for opt, fit, _ in requests}
+        with config.optimization_level("O1"):
+            assert run.executable(x) is calls[0].executable
+        with config.memory_fitting_level("O3"):
+            assert run.executable(x) is calls[1].executable
+        assert calls[0].executable is not calls[1].executable
+
+    requests.clear()
+    with config.optimization_level("O3"), config.memory_fitting_level("O1"):
+        begun = options.compiling(run, x)
+        digest = program_digest(begun.lowered)
+        built = begun.attempt.result().executable
+    assert built is not None and (level.O3.value, level.O1.value) in {(o, m) for o, m, _ in requests}
+    with config.optimization_level("O1"), options.attempting(begun), taking({digest: lambda: built}):
+        changed = run.compiled(x)
+        assert changed is not built
+        np.testing.assert_array_equal(changed(x), x + 3)
+
+    # A planner retains one lowering across fits. JAX can also cache its executable internally.
+    retained = jax.jit(lambda x: x * 7).lower(x)
+    requests.clear()
+    with compiling.compiled_once(), config.memory_fitting_level("O1"):
+        with config.optimization_level("O1"):
+            one = compiling.xla_compiled(retained, None)
+        with config.optimization_level("O3"):
+            other = compiling.xla_compiled(retained, None)
+            assert compiling.xla_compiled(retained, {"optimization_level": "O1"}) is one
+            with config.enable_remat_opt_pass(new_val=False):
+                changed = compiling.xla_compiled(retained, None)
+            with pytest.raises(jax.errors.JaxRuntimeError):
+                compiling.xla_compiled(retained, {"jax_compiler_enable_remat_pass": False})
+    assert one is not other and changed is not other
+    assert [entry[0] for entry in requests[:3]] == [level.O1.value, level.O3.value, level.O3.value]
+    assert requests[2][2]
 
 
 @ALIKE_ON_EVERY_BACKEND

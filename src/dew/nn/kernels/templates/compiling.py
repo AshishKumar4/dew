@@ -273,8 +273,35 @@ def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
 
 def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str:
     """A stable fingerprint of the effective options, distinguishing byte profiles from strings."""
+    from dew.nn.kernels.options import compiler_policy
+
     values = overrides(lowered, options)
-    return json.dumps(sorted((name, repr(value)) for name, value in values.items())) if values else ""
+    effort, settings = compiler_policy(values)
+    values.update(effort)
+    fields = sorted((name, repr(value)) for name, value in values.items())
+    if settings:
+        return json.dumps((fields, settings))
+    return json.dumps(fields) if fields else ""
+
+
+def _applied(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
+             ) -> jax.stages.CompilerOptions:
+    """Pass a mapping even for defaults. MeshComputation.compile(None) reuses the first
+    executable on the lowering itself. Its next cache keys on trace_context and explicit
+    options, but JAX leaves effort and rematerialization out of trace_context."""
+    from jax._src import compiler, config
+
+    from dew.nn.kernels.options import DISABLED_PASSES, compiler_policy
+
+    values = overrides(lowered, options)
+    effort, _ = compiler_policy(values)
+    applied = dict(options or {})
+    applied.update(effort)
+    if not config.enable_remat_opt_pass.value:
+        disabled = compiler.CompileOptions().executable_build_options.debug_options.xla_disable_hlo_passes
+        disabled = ",".join((disabled, values.get(DISABLED_PASSES, "")))
+        applied[DISABLED_PASSES] = compiler._add_disabled_hlo_pass(disabled, "rematerialization")
+    return applied
 
 
 def untuned(code: str, message: str) -> bool:
@@ -338,7 +365,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     def compile() -> jax.stages.Compiled:
         try:
             with _COMPILE_SLOTS.held(background=background), _IN_FLIGHT.compiling(lowered, compiled_with):
-                return lowered.compile(compiled_with)
+                return lowered.compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, str(error)):
                 raise Untuned(str(error), lowered) from error
@@ -584,32 +611,44 @@ def _ieee(op: ir.Operation) -> bool:
     return False
 
 
-def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
-             ) -> list[Attempt]:
-    """Each of `programs` compiled once (`attempted`), in order, all at once, at most `compile_threads()`
-    at a time; one alone in this thread. JAX's cache key reads a module's context without writing it from
-    0.12.0.1.post54 (pyproject's pin), so programs one thread lowered in one context compile together."""
-    return independent(programs, lambda program: attempted(*program))
+type Enter = Callable[[], contextlib.AbstractContextManager[None]]
 
 
-def independent[Source, Result](sources: Sequence[Source], compile_one: Callable[[Source], Result]
-                                ) -> list[Result]:
-    """Run independent compiler work in the caller's context, joined in input order. A single item
-    needs no pool. Finish every worker before leaving the caller's scope, including on failure."""
-    if len(sources) < 2:
-        return [compile_one(source) for source in sources]
-    return [each.result() for each in submitted(sources, compile_one)]
+def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]],
+             *, contexts: Sequence[Enter] | None = None) -> list[Attempt]:
+    """Compile the programs under the settings each was staged with, returning attempts in order."""
+    return independent(programs, lambda program: attempted(*program), contexts=contexts)
 
 
-def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R]) -> list[Future[R]]:
-    """Finish every worker before returning its future. The tuner reads failures per candidate."""
+def independent[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
+                      contexts: Sequence[Enter] | None = None) -> list[R]:
+    """One compile needs no pool. Finish all workers before reading any results."""
+    if len(sources) == 1:
+        with contextlib.nullcontext() if contexts is None else contexts[0]():
+            return [compile_one(sources[0])]
+    return [each.result() for each in submitted(sources, compile_one, contexts=contexts)]
+
+
+def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
+                    contexts: Sequence[Enter] | None = None) -> list[Future[R]]:
+    """Submit under each source's JAX settings, or this thread's, and a copy of the caller's
+    Python context. The tuner reads each candidate's failure separately."""
+    from dew import _cache
     from dew.nn.kernels.options import pallas_backends_imported
 
     if not sources:
         return []
     pallas_backends_imported()
+    if contexts is None:
+        contexts = (_cache.carried(),) * len(sources)
+
+    def run(source, enter):
+        with enter():
+            return compile_one(source)
+
     with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        return [pool.submit(contextvars.copy_context().run, compile_one, source) for source in sources]
+        return [pool.submit(contextvars.copy_context().run, run, source, enter)
+                for source, enter in zip(sources, contexts, strict=True)]
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:

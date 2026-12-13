@@ -1896,14 +1896,26 @@ def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypat
 
 
 def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
-    """`options.trace_context` ignores `_facts.recording` so separate recordings share traces (row 6668)."""
+    """Fact recordings share traces. A step's own recording and policy split traces but share prices."""
+    import contextvars
+
+    from dew import newton_schulz
+    from dew.nn import moe
     from dew.nn.kernels import options
+    from dew.training.ahead import stepping_whole, whole_steps
 
     with _facts.recording():
-        first = options.trace_context()
+        first, price = options.trace_context(), options.price_context()
     with _facts.recording():
-        second = options.trace_context()
-    assert first == second
+        assert first == options.trace_context()
+    with stepping_whole(), newton_schulz.released(2), moe.fixed_routers():
+        before = options.trace_context()
+        moe.balancing([("router",)])
+        assert first != before != options.trace_context()
+        assert price is not None and options.price_context() == price
+        foreign = contextvars.copy_context()
+        foreign.run(contextvars.ContextVar("stepping_whole").set, whole_steps())
+        assert foreign.run(options.price_context) is None
 
 
 def test_a_price_traced_held_by_stage_keys_the_stage_local_sites():

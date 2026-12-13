@@ -134,9 +134,11 @@ trace is held (`tuning.lowered_once`), and a held `_Pending` would pin its launc
 _NAMING: contextvars.ContextVar[list | None] = _cache.untraced(
     contextvars.ContextVar("kernel_naming", default=None))
 """The kernels named within a `naming` block, in order, as `named` was asked and answered."""
-_BODY: contextvars.ContextVar[str | None] = contextvars.ContextVar("held_body", default=None)
+_BODY: contextvars.ContextVar[str | None] = _cache.outside_pricing(
+    contextvars.ContextVar("held_body", default=None))
 """The body a held trace traces (`held_body`), which a kernel whose call carries its launch is named by."""
-_READ: contextvars.ContextVar[list | None] = contextvars.ContextVar("launch_read", default=None)
+_READ: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar("launch_read", default=None))
 """Each read of the launch tracing within a `reading_launch` block but its carried kernels' names, calls."""
 
 
@@ -1852,21 +1854,18 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     return _CERTIFYING, _TARGETED, _PULLED, _FORM, *compiling.price_settings()
 
 
-def naming_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The variables a held trace names its kernels within (`held_body`, `reading_launch`): traced, as a
-    kernel's name is its trace's, but no price's, the body naming its kernels held in their keys
-    (`_KERNELS`)."""
-    return _BODY, _READ
-
-
+@_facts.traced_fact
 def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
-    """Every (launch identity, config, spilled kernels with their roles, `Refused`) refused in this context (a
-    `refusals` scope's, the process's, or the `reading` a trace reads), ordered, read as bookkeeping and no
-    fact: a program's keys of its executables and jits (`options.OuterProgram`), what a plan hands on. A trace
-    reads a launch's own refusals (`refusals_of`), never the whole registry, so a held value is made again
-    only by a refusal of a launch it read. A validated plan can hand them, the roles with them, to another
-    process explicitly (`refuse` within `refusals`); a shared compilation cache alone must not transfer them
-    between programs."""
+    """The ordered refusals in this context, including the roles of spilled kernels. A trace
+    that asks for the whole registry depends on all of it. Ordinary launches ask only for their
+    own entries (`refusals_of`). A validated plan hands these on explicitly (`refuse` within
+    `refusals`). A shared compilation cache alone must never transfer them between programs."""
+    return _snapshot()
+
+
+def _snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
+    """Bookkeeping for dispatch and settlement. Taking a snapshot to check recorded
+    facts must not record a dependency on every other launch in the process."""
     with _GUARD:
         return _ordered((_READING.get() or _registry()).refused)
 
@@ -1881,7 +1880,7 @@ def refusals_held(begun: tuple, read: Reading, program: "jax_core.Jaxpr"
     (`options.OuterProgram._traced`). None where none was added, one of `begun` is gone, or one is another
     thread's not kept: a refusal a trace read may choose its path without the program launching its config
     (a fusion read off a plain launch's legality), so only a fresh trace answers it."""
-    now, kept = refusal_snapshot(), _kept()
+    now, kept = _snapshot(), _kept()
     added = set(now) - set(begun)
     if not added or not set(begun) <= set(now):
         return None
@@ -2071,8 +2070,8 @@ def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
 
 def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None,
                                              Callable[[], jax.stages.Lowered]]],
-                     kept_from: Sequence[list[jax.stages.Lowered]] | None = None
-                     ) -> list[jax.stages.Compiled]:
+                     kept_from: Sequence[list[jax.stages.Lowered]] | None = None, *,
+                     contexts: Sequence[compiling.Enter] | None = None) -> list[jax.stages.Compiled]:
     """Each of `programs`, a lowering, its options and its `relower`, compiled as `compiled` compiles it:
     first compiles each in its own thread (`attempted`), at most `compile_threads()` at once, as XLA's compile
     releases the GIL and runs one program on only part of a host's cores; then kept (`settled`) and admitted
@@ -2082,29 +2081,34 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     take theirs in one order (`_pool_order`): each multi-process program's cache read is agreed, and its
     autotuning spans the hosts, so orders of their own would wait on programs the others have not begun."""
     inputs = [(lowered, options) for lowered, options, _ in programs]
-    order = _pool_order(inputs)
-    firsts = compiling.attempts([inputs[index] for index in order])
-    held = refusal_snapshot()
+    if contexts is None:
+        contexts = (_cache.carried(),) * len(inputs)
+    order = _pool_order(inputs, contexts)
+    firsts = compiling.attempts([inputs[index] for index in order], contexts=[contexts[i] for i in order])
+    held = _snapshot()
     kept_programs: list[jax.stages.Compiled | None] = [None] * len(programs)
     for index, first in zip(order, firsts, strict=True):
         lowered, options, relower = programs[index]
         # A program launching a config an earlier one's compile refused after its trace took it, each program
         # by what it launches (row 8603); refusals held before every trace, its derivations read.
-        if refusal_snapshot() != held and refused_in(lowered):
-            lowered, first = relower(), None
-        kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
-                                        kept_from=None if kept_from is None else kept_from[index])
+        with contexts[index]():
+            if _snapshot() != held and refused_in(lowered):
+                lowered, first = relower(), None
+            kept_programs[index] = compiled(lowered, options, relower=relower, first=first,
+                                            kept_from=None if kept_from is None else kept_from[index])
     return [program for program in kept_programs if program is not None]
 
 
-def _pool_order(programs: Sequence[tuple]) -> list[int]:
+def _pool_order(programs: Sequence[tuple], contexts: Sequence[compiling.Enter]) -> list[int]:
     """The order a process takes `programs` (each a lowering and its options) in: as given alone; in a pool by
     the identity its cache read is agreed under (`_program_identity`), then its options, so every process
     votes in one order (two sets of options vote under two keys, an order apart a compile, never a wait)."""
     if jax.process_count() == 1:
         return list(range(len(programs)))
-    keys = [(_program_identity(lowered), compiling.option_key(lowered, options))
-            for lowered, options in programs]
+    keys = []
+    for (lowered, options), enter in zip(programs, contexts, strict=True):
+        with enter():
+            keys.append((_program_identity(lowered), compiling.option_key(lowered, options)))
     return sorted(range(len(programs)), key=lambda index: (*keys[index], index))
 
 
@@ -2283,7 +2287,7 @@ def refused_in(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
     """The launches `program` makes at a config refused in this context (`refusal_snapshot`): a refusal
     committed after its trace took the config, past which it is lowered afresh before it compiles (row 8603);
     none its derivation offers again (`keep_refusal`), which a lowering afresh launches again."""
-    refused = {(identity, config) for identity, config, _ in refusal_snapshot()} - _kept()
+    refused = {(identity, config) for identity, config, _ in _snapshot()} - _kept()
     return _launches(program) & refused if refused else set()
 
 
