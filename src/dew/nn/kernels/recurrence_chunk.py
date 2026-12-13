@@ -1516,8 +1516,8 @@ def _template_device() -> tuple[str | None, str | None]:
     """The GPU or TPU the run places its arrays on and its instruction family, which the template's automatic
     route needs (`TEMPLATE_SUPPORTS`' 'device'), `(None, None)` off both. On a TPU core's bundle
     (`mainloop.tpu_offered`) a gated delta net trains more than ten times faster than on the portable math
-    on a v5e and a v6e, its forward faster on the v5e and on par on the v6e; a rated scan stays the TPU
-    scan's where it tiles it (`TPU_RATED`)."""
+    on a v5e and a v6e, its forward faster on the v5e and slightly slower on the v6e; a rated scan stays the
+    TPU scan's where it tiles it (`TPU_RATED`)."""
     device = generation.device_generation() if generation.backend() in ('gpu', 'tpu') else None
     return device, None if device is None else targets.family(device)
 
