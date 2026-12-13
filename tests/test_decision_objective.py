@@ -71,6 +71,29 @@ def tiny_backbone() -> CausalTransformer:
                              max_seq_len=128)
 
 
+def test_a_looped_backbone_is_found_where_its_run_stores_it_trained_or_frozen_whole():
+    """A decision objective's looped backbone (`DecisionObjective.looped`, the tree a plan prices its gathered
+    copy over) is found where its run stores it, under `backbone` (`narrow.stored_root`), whether it trains or
+    a head-only run holds it frozen whole: where its lookup tables' declarations are read, so a split table is
+    priced as read in place, not as a whole copy."""
+    import flax.linen as nn
+    import jax
+
+    from dew.batch import FROZEN, freeze
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.training.narrow import stored_root
+
+    objective = DecisionObjective(tiny_backbone().clone(max_seq_len=LAYOUT.max_len, loop=Loop(2)),
+                                  tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT)
+    variables = nn.unbox(objective.init(jax.random.key(0)))
+    head_only = freeze(variables, lambda path: path[1] == "head")
+    assert "backbone" not in head_only["params"]
+    for held, collection in ((variables, "params"), (head_only, FROZEN)):
+        looped = objective.looped(held)
+        assert looped is not None and collection in looped[1]
+        assert stored_root(held, looped[1]) == ("backbone",)
+
+
 @attending("xla")
 def test_a_saved_one_question_head_refuses_multi_question_requests(tmp_path):
     """A joint layout may train and batch many one-question rows, but neither the live

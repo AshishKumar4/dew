@@ -40,7 +40,7 @@ from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling, report
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
-from dew.nn.sharding import boxed, declared_axes
+from dew.nn.sharding import boxed, looked_up
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import CompiledMemory, compiled_memory
@@ -127,15 +127,6 @@ def gathered_layer_bytes(objective, variables: Variables) -> int | None:
             layer = tuple(names[:found[-1] + 1])
             layers[layer] = layers.get(layer, 0) + leaf.size * jnp.dtype(leaf.dtype).itemsize
     return max(layers.values(), default=None)
-
-
-def looked_up(path, ndim: int) -> bool:
-    """Whether the parameter at `path` is a table a step reads rows of: the first axis its module declares is
-    the vocabulary (`declared_axes`; an embedding's, an engram's n-gram table's), whose rows a lookup takes
-    where they lie (`dew.nn.blocks`' lookups, `_taken_apart`) and no step gathers whole, frozen or trained.
-    A projection onto the vocabulary (a head's, `('embed', 'vocab')`) is gathered for its product."""
-    named = [axis for axis in declared_axes(path, ndim) or () if axis is not None]
-    return bool(named) and named[0] == "vocab"
 
 
 def splits_parameter(leaf) -> bool:
