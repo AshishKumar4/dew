@@ -496,12 +496,14 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # view prefetched ahead of a wait (a GPU's dependent launch); its compiler holds its values, no
         # register budget (`budgets_registers`), and a TPU core's exponentials no special-function units to
         # share with its lanes (`emulated` 0).
-        del reducing_warpgroups, resident, registers, producer, shared, tmem, moves, emulated
+        del reducing_warpgroups, resident, registers, producer, tmem, moves, emulated
         del reduces
         if prefetched is not None or roles:
             raise NotImplementedError("a TPU program has no dependent launch or role waits")
         _one(consumers, clustered=cluster > 1)
-        limit = _scoped_limit(report.staged(), generation.gpu_target())
+        # Its VMEM limit at the bytes its own plan states its program scopes (`shared`), else its launch's
+        # statement (`report.staged`).
+        limit = _scoped_limit(report.staged() if shared is None else shared, generation.gpu_target())
 
         def named(*refs):
             # The grid's axes by name while the entry traces (`program_index`): Pallas TPU numbers them.
