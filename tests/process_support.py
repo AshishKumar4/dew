@@ -280,9 +280,13 @@ def device_flags(devices: int, flags: str | None = None) -> str:
 
 
 def worker_env(devices: int) -> dict[str, str]:
-    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker."""
+    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker, which
+    reaches this host's own servers (a test's, `serving`) past any proxy its environment names: so a worker
+    reading one needs no environment of its own, and runs on a shared pool (`shares`)."""
+    loopback = {name: ",".join(filter(None, (os.environ.get(name), "127.0.0.1")))
+                for name in ("NO_PROXY", "no_proxy")}
     return {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(REPO_ROOT / "src"),
-            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices)}
+            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices), **loopback}
 
 
 class Drained:
@@ -918,8 +922,8 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
               start: Callable[..., Worker] = spawn) -> list[list[dict]]:
     """Each pool `(mode, directory, processes, flags)` launched at once, each its own coordinator, and
     each one's reports in rank order (`run_pool`): runs that read nothing of one another's, as a resumed
-    run and the run nobody stopped that it is compared with, take the longer one's time, not the sum.
-    Pools of `spawn`'s workers run on shared pools (`shared_runs`), each its own where they run at once."""
+    run and the run nobody stopped that it is compared with. Pools of `spawn`'s workers run on shared pools
+    (`shared_runs`), runs of one shape on one pool in turn, the later taking what the earlier compiled."""
     if start is spawn and all(shares(flags) for *_, flags in pools):
         return shared_runs([(mode, [directory / f"process{index}.json" for index in range(processes)],
                              processes, flags) for mode, directory, processes, flags in pools], timeout)
@@ -1047,17 +1051,22 @@ def shared_pool(script: Path, processes: int, devices: int) -> SharedPool:
 
 def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[str, object]]],
                 timeout: float) -> list[list[dict]]:
-    """Each run `(mode, outs, processes, flags)` on a shared pool of its own (`shared_pool`), asked at once,
-    and each one's reports in rank order, once all have run: a worker that exits fails its run at once, with
-    its output, and a run one of whose ranks has marked no milestone of its own for `timeout` seconds
+    """Each run `(mode, outs, processes, flags)` on a shared pool (`shared_pool`), asked at once, runs of one
+    shape on one pool in turn, and each one's reports in rank order, once all have run: a second pool of a
+    shape would start its processes and trace and compile again what the first holds, where the run after
+    another on its pool takes what that one compiled. A worker that exits fails its run at once, with its
+    output, and a run one of whose ranks has marked no milestone of its own for `timeout` seconds
     (`Waited`) aborts its pool for its stacks (`stuck`), its peers' and the other runs' work no reprieve;
     either pool is let go, the rest kept."""
     asked: list[tuple[SharedPool, int, Sequence[Path]]] = []
+    shaped: dict[tuple[Path, int, int], SharedPool] = {}
     try:
         for mode, outs, processes, flags in runs:
             devices = flags.get("devices")
-            pool = shared_pool(Path(str(flags.get("script", WORKER))), processes,
-                               MESH_DEVICES // processes if devices is None else int(str(devices)))
+            shape = (Path(str(flags.get("script", WORKER))), processes,
+                     MESH_DEVICES // processes if devices is None else int(str(devices)))
+            pool = shaped.get(shape) or shared_pool(*shape)
+            shaped[shape] = pool
             for out in outs:
                 out.parent.mkdir(parents=True, exist_ok=True)
             given = {name: value for name, value in flags.items() if name not in ("devices", "script")}
@@ -1086,7 +1095,7 @@ def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[st
             time.sleep(POLL_SECONDS)
         return [[json.loads(out.read_text()) for out in outs] for _, _, outs in asked]
     finally:
-        for pool, _, _ in asked:
+        for pool in shaped.values():
             pool.busy = False
 
 

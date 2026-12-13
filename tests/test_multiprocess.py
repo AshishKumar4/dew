@@ -858,10 +858,6 @@ def served(request) -> None:
     request.wfile.write(body)
 
 
-ONLINE = {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
-"""The workers reach the parent's server directly, past any proxy their environment names."""
-
-
 @pytest.mark.distributed
 def test_processes_fetch_disjoint_shares_of_one_online_order(tmp_path):
     """Two processes each fetch their own share of one pass of a shuffled catalog over HTTP, to its end:
@@ -875,8 +871,7 @@ def test_processes_fetch_disjoint_shares_of_one_online_order(tmp_path):
         served(request)
 
     with serving(counted) as address:
-        reports = run_pool("online_data", tmp_path / "out", 2, online=address, records=RECORDS,
-                           environment=ONLINE)
+        reports = run_pool("online_data", tmp_path / "out", 2, online=address, records=RECORDS)
     shards = [report["records"] for report in reports]
     assert not set(shards[0]) & set(shards[1]), "both processes read the same record"
     assert sorted(shards[0] + shards[1]) == list(range(RECORDS))
@@ -903,7 +898,7 @@ def test_a_pool_whose_processes_fetched_other_records_is_refused_before_it_train
     with serving(flaky) as address:
         reports = run_pool("fit", tmp_path / "out", 2, name="online", online=address, refusal=True,
                            observe_every=1, run_dir=tmp_path / "run", fsdp_size=1, steps=POOL_STEPS,
-                           records=RECORDS, environment=ONLINE)
+                           records=RECORDS)
     # The complete catalog trained successfully on both ranks in global_orders.
     assert [(report["refused"], report["observed"], report["written_steps"]) for report in reports] == [
         ("PoolDiffers", [], [])] * 2
@@ -920,7 +915,7 @@ def global_orders(tmp_path_factory, online_server):
     """Compare the two transports at the saved step before resuming each on a different mesh."""
     root = tmp_path_factory.mktemp("orders")
     common = {"fsdp_size": 1, "records": RECORDS}
-    flags = {"http": {**common, "name": "online", "online": online_server, "environment": ONLINE},
+    flags = {"http": {**common, "name": "online", "online": online_server},
              "resident": {**common, "name": "elastic", "elastic": True}}
     for transport, options in flags.items():
         _, reports = saved_pool(root / transport, options)
@@ -945,7 +940,7 @@ def test_a_pool_position_resumes_on_another_process_count(tmp_path, global_order
 def test_a_pool_fetching_its_shares_online_resumes_where_it_stopped(tmp_path, online_server):
     """Each rank fetches and resumes its own HTTP share."""
     flags = {"name": "online", "online": online_server, "shared": True,
-             "fsdp_size": 1, "records": RECORDS, "environment": ONLINE}
+             "fsdp_size": 1, "records": RECORDS}
     saved, _ = saved_pool(tmp_path, flags)
     compare_resumed_pool(tmp_path, saved, 2, flags, check=assert_identical_parameters)
 
