@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -103,7 +104,7 @@ class Ahead:
     primed: jax.Array
     slot: jax.Array
     following: Callable[[jax.Array], None]
-    state: object
+    state: Any
 
     @classmethod
     def read(cls, state, following: Callable[[jax.Array], None]) -> "Ahead":
