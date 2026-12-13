@@ -80,7 +80,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     shared_candidates,
 )
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_halves
-from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
+from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
     SplitOutput,
@@ -2123,7 +2123,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     if is_dq:
                         blocks = {"keys": ((tiles.block_k, width), dtype),
                                   "values": ((tiles.block_k, value_width), dtype)}
+                        # Its dQ accumulators and the row sums its walk carries in lane partials.
+                        lanes = lane_partials(layout)
+                        summed = () if lanes is None else (((tiles.block_q, lanes), jnp.float32),) * 2
                         held_values = (((tiles.block_q, share_w), jnp.float32),) * (2 if self.accurate else 1)
+                        held_values += summed
                         outputs = live
                     else:
                         blocks = {"queries": ((tiles.block_q, width), dtype),
