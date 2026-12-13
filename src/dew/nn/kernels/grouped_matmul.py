@@ -179,11 +179,13 @@ DECLARED_ONLY = _Need('declared', lambda case: DECLARED.get(case.cell, (None,))[
                       row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
 """Keeps CUTLASS off non-declared cells (kernel-templates.md §7)."""
 
-FP32_ALONE = frozenset({'sm80', 'sm103'})
+FP32_ALONE = frozenset({'sm80', 'sm90', 'sm103'})
 """The generations whose fp32 product of one group (or dense rows) the launches measured behind XLA's: a
-B300's, whose tcgen05 bundle reads fp32 operands unrounded, so the call runs on its mma.sync bundle, and an
+B300's, whose tcgen05 bundle reads fp32 operands unrounded, so the call runs on its mma.sync bundle, an
 A100's, whose products are mma.sync's TF32 alike, each behind XLA's product over 12288 rows at Qwen3.5-4B's
-MLP shapes; over eight groups ahead of XLA's ragged dot on both, so they keep them."""
+MLP shapes, and an H100's, whose fp32 launches derive its mma.sync bundle too, near half XLA's speed over
+8192 rows at Qwen3.5-4B's and gpt-oss's widths and behind it at narrow ones; over eight groups ahead of XLA's
+ragged dot on all three, so they keep them."""
 
 FP32_MEASURED = _Need('fp32', lambda case: not (
     case.call.target.generation in FP32_ALONE and case.product.compute == jnp.dtype(jnp.float32)
@@ -191,8 +193,8 @@ FP32_MEASURED = _Need('fp32', lambda case: not (
     lambda case: f"{case.call.target.generation}'s launches run an fp32 product on mma.sync, measured behind "
                  "XLA's over one group", row='measured: the fastest measured route (kernel-templates.md §7)',
     kind='measured')
-"""Keeps the launches off a B300's and an A100's fp32 product of one group (`FP32_ALONE`), which XLA's
-takes."""
+"""Keeps the launches off the fp32 product of one group of the generations that measured it behind XLA's
+(`FP32_ALONE`), which XLA's takes."""
 
 IMPLEMENTATIONS = ((MosaicGmm(), MosaicTgmm()), (CutlassGmm(), CutlassTgmm()))
 """Grouped implementations in `GROUPED` order: `(gmm, tgmm)` pairs."""
