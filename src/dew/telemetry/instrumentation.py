@@ -1458,11 +1458,16 @@ def model_flops_utilization(
 
 def roofline(program: jax.stages.Lowered, target: "GpuTarget") -> float | None:
     """The seconds one call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak and its
-    bytes over its memory's rate, as XLA's cost analysis counts them before it optimizes; None where `target`
-    states neither rate or the analysis counts nothing."""
+    bytes over its memory's rate, as XLA's cost analysis counts them in its HLO before it optimizes, read by
+    this host's CPU client, which needs no device of `program`'s target (a compile-only GPU's backend counts
+    none); None where `target` states neither rate or the analysis counts nothing."""
+    from jax._src.lib import _jax
+    from jax.extend.backend import get_backend
+
     peak, rate = target.bf16_peak, target.memory_rate
-    analysis = program.cost_analysis()
-    counted = analysis[0] if isinstance(analysis, list | tuple) else analysis
-    if not (peak and rate) or not counted:
+    if not (peak and rate):
+        return None
+    counted = _jax.hlo_module_cost_analysis(get_backend("cpu"), program.compiler_ir("hlo").as_hlo_module())
+    if not counted:
         return None
     return max(float(counted.get("flops", 0.0)) / peak, float(counted.get("bytes accessed", 0.0)) / rate)
