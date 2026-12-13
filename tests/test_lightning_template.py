@@ -137,6 +137,25 @@ def test_a_head_constant_lightning_decay_matches_the_broadcast_gradient():
                     seeds=8, truth_fn=grad(dense=True, truth=True))
 
 
+def test_an_fp32_lightning_training_step_traces_on_an_h100s_template():
+    """An fp32 lightning call's training step (a head's constant decay, no write gate: its states walk hands
+    the values on as given, `states._walked_keys`' plain) traced for an H100's template, where its values
+    pass between launches in fp32's three bf16 parts: it traces, the states launch's values held as given
+    whatever their parts (a composed decoder's fp32 lightning layer raised on a check of their array's
+    dtype against the held operand's)."""
+    (given,) = hooked_draw(HOOKS, packed=False, seed=0, length=128, value_width=64)
+    heads = -jnp.exp2(-jnp.arange(1, 1 + given.value.shape[2], dtype=jnp.float32))
+    given = dataclasses.replace(given, log_decay=heads)
+
+    def loss(query, key, value):
+        out, final = chunk_on('mosaic_gpu', HOOKS, dataclasses.replace(given, query=query, key=key,
+                                                                         value=value), chunk_size=64)
+        return out.sum() + final.sum()
+
+    with generation.assumed('sm90'):
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), given.query, given.key, given.value)
+
+
 def _live_gradients(rule):
     """`(out, final, dq, dk, dv, [dbeta], dh0)` of `rule` differentiated in `log_decay` too."""
     def ran(given, cotangent):

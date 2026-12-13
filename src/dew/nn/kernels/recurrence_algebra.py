@@ -75,7 +75,8 @@ def exp2(x) -> jax.Array:
     """`2^x` of a decay's exponent to fp32's rounding on the device the program runs for
     (`precision.accurate_exp`): its backend's own where that is so (a GPU's, a CPU's), else Dew's polynomial
     on the vector unit (a TPU core's, whose own exp2 held the template's accurate forms far past the fp32
-    recurrence's distance from float64), the one exp2 of every decay form here."""
+    recurrence's distance from float64), the one exp2 of every exact decay form here (`plain_decay`, the fast
+    forms', takes the device's own)."""
     return accurate_exp(x, base2=True)
 
 
@@ -808,9 +809,12 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     where `range_decay`'s, `between`'s and `raised`'s exact exponents serve the accurate forms. Its range is
     theirs where a caller's exponent is a decay's, at most zero: it flushes where they flush. A pair past
     its token (a tile's upper triangle) may overflow to infinity, which every caller selects away; a factor
-    past one (a pair split at an anchor, `own_anchored`) keeps its guarded form."""
+    past one (a pair split at an anchor, `own_anchored`) keeps its guarded form. The device's own exp2, as
+    the references' (fla's, mamba_ssm's, and the portable math's on a TPU core, whose own exp2 is no
+    closer): the accurate forms' exponents alone take fp32's rounding (`exp2`), whose polynomial on a TPU
+    core slowed the template's 16-bit SSD forward by more than a third."""
     differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
-    return exp2(functools.reduce(operator.add, differences))
+    return jnp.exp2(functools.reduce(operator.add, differences))
 
 
 def raised_decay(limbs: tuple, *, plain: bool):

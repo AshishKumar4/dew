@@ -425,7 +425,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                                                               *(() if table is None else table.operands)))
     if stores_corrected:
         return (*launched, stored)
-    assert jnp.dtype(u.dtype) == held.dtype, "the values as given are held so (`Call.gated_keys`)"
+    assert held == call.given, "the values as given are held so (`Call.gated_keys`, `_walked_keys`' plain)"
     h, final = launched
     return h, u, final, stored
 
