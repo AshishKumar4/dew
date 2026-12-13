@@ -1216,12 +1216,15 @@ def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
 
 
 @lowers("sm90")
-def test_a_gated_call_traced_under_remat_lowers_alone_with_its_own_arguments():
-    """A gradient through a call whose declared output gate rides the template's arms, the rows that see a
-    key read from its documents inside a remat, traced once and then again, lowers with its own arguments
-    alone: no tracer of the first trace rides the second as an argument hoisted ahead of them (row 16549: a
-    gated, document-packed decoder's step lowered with one more argument than its tree, and its compile
-    ahead failed)."""
+@pytest.mark.parametrize("implementation", ["template", "cudnn_inference"])
+def test_a_gated_call_traced_under_remat_lowers_alone_with_its_own_arguments(implementation):
+    """A gradient through a document-packed call with an output gate, traced inside a remat once and then
+    again, lowers with its own arguments alone: no tracer of the first trace rides the second as an argument
+    hoisted ahead of them (row 16549: a gated, document-packed decoder's step lowered with one more argument
+    than its tree, and its compile ahead failed). The template's own launch zeroes a row that sees no key
+    (no rows read); a split route's arms (cuDNN's inference, the template's gradient), and the shape its
+    unlowered primal takes from them, read the rows that see a key from its documents, the operand whose
+    closure carried the stale tracer."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import attention as template, attention_route
@@ -1230,7 +1233,7 @@ def test_a_gated_call_traced_under_remat_lowers_alone_with_its_own_arguments():
     gate = attention_route.epilogue_hook(lambda out, side: out * jax.nn.sigmoid(side))
 
     def gated(q, k, v, g, documents):
-        return scaled_dot_product_attention(q, k, v, causal=True, implementation="template",
+        return scaled_dot_product_attention(q, k, v, causal=True, implementation=implementation,
                                             segment_ids=documents,
                                             output_hook=Hook(gate, (Side(g, template.Kind.OUTPUT),)))
 

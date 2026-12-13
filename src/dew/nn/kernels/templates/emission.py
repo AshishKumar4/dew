@@ -627,8 +627,7 @@ def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> End
 
 
 def _walked_at(walk: int | None, at: int) -> int | None:
-    """A walk's index among its caller's (`None` where unaligned), whichever of its own (`at`) an ending
-    names."""
+    """A walk's index among its caller's (`None` unaligned), whichever of its own (`at`) an ending names."""
     del at
     return walk
 
@@ -1199,6 +1198,9 @@ class _Counting:
             return self.marked(params, values, given)
         elif (expanded := self.expanded(equation)) is not None:
             return self.expansion(*expanded, values, given)
+        elif primitive in transfer_work.ACROSS_CLUSTER:
+            self.add(self.controlled(equation)
+                     + transfer_work.across_cluster(equation, self.place, self.shared.cluster))
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
         elif primitive not in FREE:
@@ -1219,7 +1221,7 @@ class _Counting:
             return Work()
         if primitive is gpu.barrier_wait_p:
             issued = control.wait + (control.turn if self.picked(equation.invars[1:]) else 0.0)
-        elif primitive in (gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p):
+        elif primitive in transfer_work.ARRIVING:
             issued = control.arrival
         elif primitive in (gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p):
             issued = control.retire

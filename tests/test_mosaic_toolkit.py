@@ -1917,20 +1917,25 @@ def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
 
         pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_summing(shape))
 
-    summed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(2,),
+    # One cluster of two programs: the grid counts clusters.
+    summed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(1,),
                           grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
                           compiler_params=mosaic.compiler_params())
     from dew.nn.kernels.lowered import kernel_calls
 
     lowered = lowered_for(summed, (), "sm100")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    # The partner's part crosses the cluster as shared-memory bytes the count prices, its role's alone.
+    _, partner = _counted(summed, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2}).roles
+    assert partner.fixed.shared_bytes == 64 * 128 * 4
 
 
 @INTERPRETS
 def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
     """`handoffs.Buffers` opened (`AsyncRef`) hands a role's values to another round a ring of two buffers,
-    each turn's put waiting for the turn two before to be given back, so five turns sum as stored (row
-    16566: Tawa's asynchronous reference between compute roles)."""
+    each turn's put waiting for the turn two before to be given back, so five turns sum as stored, and the
+    producer's drain leaves its barriers clean for a later scope (row 16566: Tawa's asynchronous reference
+    between compute roles)."""
     turns, block = 5, (8, 128)
     buffers = handoffs.Buffers(2, block, jnp.float32)
 
@@ -1945,6 +1950,8 @@ def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
                 def _(counter):
                     ref.put(ref.turn(counter), jnp.full(block, 1.0, jnp.float32) * (counter + 1).astype(
                         jnp.float32))
+
+                ref.drain(turns)
 
             @pl.when(wg == 1)
             def _():
@@ -1961,35 +1968,61 @@ def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
 
         pl.run_scoped(scoped, *buffers.scratch(), plgpu.SMEM(block, jnp.float32), collective_axes="wg")
 
+        # A later scope's barrier over the same shared memory, which starts clean only past the drain.
+        def met(barrier):
+            plgpu.barrier_arrive(barrier)
+            plgpu.barrier_wait(barrier)
+
+        pl.run_scoped(met, plgpu.Barrier(num_arrivals=2), collective_axes="wg")
+
     summed = _warp_groups(body, block, INTERPRETED)()
     np.testing.assert_array_equal(np.asarray(summed), np.full(block, turns * (turns + 1) / 2, np.float32))
 
 
-def test_a_launchs_programs_claim_pending_tiles_as_they_free():
-    """`persistent.claimed` lowers for a B200: two warpgroups asking the cluster launch control together for
-    each next tile while they visit the one before, every answer read by both and given back before its
-    buffer is asked into again (row 16566: a persistent launch's tiles balanced as it runs)."""
+def _counted(kernel, target: str, **settings):
+    """`kernel`'s body as the counter counts a launch's (`emission.emitted`) on `target`, in a kernel's
+    forms (so its controls are priced as its architecture lowers them): each role's work."""
+    from jax.extend import core as jcore
+
+    from dew.nn.kernels.templates import emission, operation_work
+
+    closed = jax.make_jaxpr(kernel)()
+    (body,) = [inner for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS
+               for inner in jcore.jaxprs_in_params(eqn.params)]
+    with generation.assumed(target):
+        return emission.emitted(body, **settings, forms=operation_work.APPROXIMATE_FORMS)
+
+
+def test_a_launch_claiming_pending_tiles_lowers_and_is_counted():
+    """A launch whose programs claim pending tiles as they free (`plgpu.dynamic_scheduling_loop`, a B200's
+    cluster launch control) lowers and is counted, each claim's read of its 16-byte answer and its one write
+    a CTA (`transfer_work.ACROSS_CLUSTER`) priced with the walk (row 16566: a persistent launch's tiles
+    balanced as it runs, with no second protocol beside JAX's)."""
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import persistent
 
     row = (128,)
 
     def body(out_gmem):
-        def scoped(out_smem, **scratch):
-            def visit(index):
+        def scoped(out_smem):
+            @plgpu.dynamic_scheduling_loop(("x",), thread_axis="wg")
+            def _(loop):
+                index = loop.index[0]
+
                 @pl.when(jax.lax.axis_index("wg") == 0)
                 def _():
-                    out_smem[...] = jnp.full(row, 1, jnp.int32) * index[0]
+                    out_smem[...] = jnp.full(row, 1, jnp.int32) * index
                     plgpu.commit_smem()
-                    plgpu.copy_smem_to_gmem(out_smem, out_gmem.at[index[0]])
+                    plgpu.copy_smem_to_gmem(out_smem, out_gmem.at[index])
                     plgpu.wait_smem_to_gmem(0)
 
-            persistent.claimed(visit, ("x",), scratch, collective_axes=("wg",))
-
-        pl.run_scoped(scoped, plgpu.SMEM(row, jnp.int32), **persistent.claims(2), collective_axes="wg")
+        pl.run_scoped(scoped, plgpu.SMEM(row, jnp.int32), collective_axes="wg")
 
     claimed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((8, *row), jnp.int32), grid=(8,),
                            grid_names=("x",), num_threads=2, thread_name="wg",
                            compiler_params=mosaic.compiler_params())
     lowered = lowered_for(claimed, (), "sm100")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    # The warpgroup that stages no output: its ask (its CTA's answer written once, for the first warpgroup)
+    # and its query's read of the answer.
+    _, asking = _counted(claimed, "sm100", warpgroups=2, axis="wg").roles
+    assert asking.fixed.shared_bytes == 16

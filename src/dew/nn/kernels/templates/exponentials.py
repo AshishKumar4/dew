@@ -15,8 +15,8 @@ from jax import lax
 from jax.extend import core as jcore
 
 from dew.nn import programs
-from dew.nn.kernels import targets
-from dew.nn.kernels.templates import cost, operation_work, report
+from dew.nn.kernels import generation, targets
+from dew.nn.kernels.templates import cost, emission, operation_work, report
 
 POLY_EX2 = (1.0, 0.695146143436431884765625, 0.227564394474029541015625, 0.077119089663028717041015625)
 """2^f on [0, 1] as a cubic in f, lowest power first: Sollya's `fpminimax(2^x, 3, [|single...|], [0;1],
@@ -80,12 +80,11 @@ def emulated_columns(target: targets.GpuTarget, columns: int, *, other: cost.Wor
 
 
 def _emulation_work(target: targets.GpuTarget) -> cost.Work:
-    """One element's `emulated_exp2` as a kernel issues it on `target`: its traced equations each priced by
-    the one rule the counter prices a kernel's by (`operation_work.operation_work`)."""
-    return sum((operation_work.operation_work(equation.primitive, [each.aval for each in equation.invars],
-                                              [each.aval for each in equation.outvars], equation.params,
-                                              target, forms=operation_work.APPROXIMATE_FORMS)
-                for equation in _emulation().eqns), cost.Work())
+    """One element's `emulated_exp2` as a kernel issues it on `target`, counted as the counter counts a
+    kernel's body (`emission.emitted`): each product feeding one add fused with it, as ptxas fuses Horner's
+    steps into FMAs."""
+    with generation.as_target(target):
+        return emission.emitted(_emulation(), 1, None, forms=operation_work.APPROXIMATE_FORMS).fixed
 
 
 @functools.cache

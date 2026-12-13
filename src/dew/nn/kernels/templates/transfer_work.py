@@ -2,7 +2,7 @@
 it lands in; a thread's shared-memory reads and writes, and cp.async groups waited together."""
 
 import math
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 
 import numpy as np
 from jax._src import core as jax_core
@@ -137,3 +137,32 @@ def _literal(value) -> Hashable:
     hashes as none), an array's numbers in order."""
     held = np.asarray(value)
     return held.item() if held.ndim == 0 else tuple(held.ravel().tolist())
+
+
+CLUSTER_ANSWER = 16
+"""The bytes of a cluster launch control's answer (`plgpu.try_cluster_cancel`'s, which its query reads)."""
+
+ACROSS_CLUSTER = frozenset({gpu.async_store_smem_p, gpu.try_cluster_cancel_p, gpu.query_cluster_cancel_p})
+"""Shared memory written or read across a cluster: a store of registers into a peer's shared memory, its bytes
+arriving at the peer's barrier (distributed shared memory), and the cluster launch control's ask, its answer
+landing at the asker's barrier, and its read of that answer (`plgpu.dynamic_scheduling_loop`'s)."""
+
+ARRIVING = frozenset({gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p, gpu.async_store_smem_p,
+                      gpu.try_cluster_cancel_p})
+"""The steps that arrive at a barrier as they issue: an arrival, a peer store at its peer's barrier, and a
+cluster launch control ask at its own."""
+
+
+def across_cluster(equation, place: Callable, cluster: Mapping) -> Work:
+    """The shared-memory bytes a warpgroup's step across a cluster moves (`ACROSS_CLUSTER`), at its `place`
+    along each axis in a launch of `cluster`: a peer store its value's; a query its answer's read; an ask its
+    answer's one write into its CTA, which only the first warpgroup along the ask's collective thread axes
+    expects (the others arrive alone, as `plgpu.try_cluster_cancel` lowers)."""
+    if equation.primitive is gpu.async_store_smem_p:
+        aval = equation.invars[0].aval
+        return Work(shared_bytes=math.prod(aval.shape) * np.dtype(aval.dtype).itemsize)
+    if equation.primitive is gpu.query_cluster_cancel_p:
+        return Work(shared_bytes=CLUSTER_ANSWER)
+    threads = [axis for axis in equation.params["collective_axes"] if axis not in cluster]
+    first = all(place(axis) in (0, None) for axis in threads)
+    return Work(shared_bytes=CLUSTER_ANSWER if first else 0)
