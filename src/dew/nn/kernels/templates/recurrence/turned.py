@@ -125,8 +125,10 @@ def _in_last_frame(local, starts, documents):
     documents' turns (row 7419)."""
     batch, length = local[0].shape[:2]
     place = jnp.arange(length)
-    ends = (jnp.ones((batch, length), bool).at[:, :-1].set(jnp.asarray(starts, bool)[:, 1:])
-            if starts is not None else jnp.broadcast_to(place == length - 1, (batch, length)))
+    # A token ends its document where the next begins one, a row's last token its own: placed as the rows.
+    last_token = rows_like(jnp.ones((batch, 1), bool), local[0])
+    ends = (jnp.concatenate([jnp.asarray(starts, bool)[:, 1:], last_token], axis=1) if starts is not None
+            else rows_like(jnp.broadcast_to(place == length - 1, (batch, length)), local[0]))
     lasts = jax.lax.cummin(jnp.where(ends, place[None], length), axis=1, reverse=True)
     last = tuple(gather_positions(part, lasts) for part in local)
     relative = compensated_add(local, tuple(-part for part in last))
@@ -135,7 +137,9 @@ def _in_last_frame(local, starts, documents):
         ending = lasts[:, :1]
     else:
         firsts = jnp.asarray(documents[0], jnp.int32)
-        following = jnp.concatenate([firsts[:, 1:], jnp.full((batch, 1), length, jnp.int32)], axis=1)
+        beyond = rows_like(jnp.full((batch, 1), length, jnp.int32), firsts)
+        following = jnp.concatenate([firsts[:, 1:], beyond],
+                                    axis=1)
         ending = jnp.clip(following - 1, 0, length - 1)
     owned = tuple(-gather_positions(part, ending) for part in local)
     return scan.rotation(*relative), scan.rotation(*owned)
@@ -524,7 +528,7 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     # documents, a pair of a later one took its decays as a difference of the earlier ones' (PaTH's row
     # 7609: a first document's -2^30 rounded the next one's to nothing). A token whose decay vanishes cuts
     # a head's as a document's start does (`scan.vanished`).
-    begins = jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool)
+    begins = rows_like(jnp.zeros((batch, length), bool), query) if starts is None else jnp.asarray(starts, bool)
     g, cut = scan.vanished(jnp.asarray(g, work))
     cut = cut | begins[..., None]
     cut_laid = laid(cut)
@@ -536,7 +540,7 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     ids = _chunked(jnp.cumsum(padded(cut.astype(jnp.int32)), axis=1), chunks, chunk)
     # Each token's group: a row's tokens' ranks in turn from its first, each document beginning a token.
     ranks = jnp.minimum(jnp.arange(length + pad), length - 1) // group
-    teams = _chunked(jnp.broadcast_to(ranks, (batch, length + pad)), chunks, chunk)[:, None]
+    teams = _chunked(rows_like(jnp.broadcast_to(ranks, (batch, length + pad)), query), chunks, chunk)[:, None]
     before = jnp.concatenate([jnp.zeros_like(ids[..., :1, -1]), ids[..., :-1, -1]], axis=-1)
     reads, writes = ids == before[..., None], ids == ids[..., -1:]
     (readers, rem_q), (writers, rem_k) = _sides(q, k, phi, log, b, reads, writes, scale)
@@ -545,9 +549,9 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     passes = jnp.exp(whole)[..., None, None]
     written = jnp.einsum('bhnck,bhncv->bhnkv', writers, v * rem_k)
     read = jnp.einsum('bhnck,bhncv->bhnkv', readers, do * rem_q)
-    entering = (jnp.zeros((batch, heads, turned, v.shape[-1]), work) if state is None
+    entering = (rows_like(jnp.zeros((batch, heads, turned, v.shape[-1]), work), query) if state is None
                 else jnp.asarray(state, work)[:, :, :turned])
-    unit = jnp.ones((batch, heads, 1, 1), work)
+    unit = rows_like(jnp.ones((batch, heads, 1, 1), work), query)
 
     def forward(carry, chunk):
         kept, wrote, cos_c, sin_c = chunk
@@ -608,7 +612,7 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     written = jnp.einsum('bhnck,bhncv->bhnkv', writers, v * rem_k)
     read = jnp.einsum('bhnck,bhncv->bhnkv', readers, do * rem_q)
     shape = (batch, heads, turned, v.shape[-1])
-    opened = jnp.zeros((batch, count, *shape[1:]), work)
+    opened = rows_like(jnp.zeros((batch, count, *shape[1:]), work), query)
     if entry is not None:
         # Each document's entry write, its terms summed aligned (`chunked_launch.entry_write`): formed one at
         # a time, a rank-two write of 2^80 keys and 2^80 values that cancels was inf - inf.
@@ -618,17 +622,17 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     entries = jnp.moveaxis(gather_positions(opened, head), 1, 2)
     given_slots = given.shape[1]
     slots = 1 + given_slots + held
-    table = jnp.concatenate([jnp.zeros((batch, 1, *shape[1:]), work),
+    table = jnp.concatenate([rows_like(jnp.zeros((batch, 1, *shape[1:]), work), query),
                              jnp.asarray(given, work)[..., :turned, :],
-                             jnp.zeros((batch, held, *shape[1:]), work)], axis=1)
+                             rows_like(jnp.zeros((batch, held, *shape[1:]), work), query)], axis=1)
     into = jnp.maximum(aligned.loads, 0)
-    lines = jnp.arange(batch)[:, None]
+
     out = jnp.where(aligned.stores > 0, given_slots + aligned.stores, 0)
-    added = None if adds is None else jnp.where(first, adds[lines, head], 0)
+    added = None if adds is None else jnp.where(first, jnp.take_along_axis(adds, head, axis=1), 0)
     entering_flags = [first, last, final, into, *(() if added is None else (added,)), out]
-    empty = jnp.zeros(shape, work)
-    unit = jnp.ones((batch, heads, 1, 1), work)
-    table_unit = jnp.ones((batch, slots, heads, 1, 1), work)
+    empty = rows_like(jnp.zeros(shape, work), query)
+    unit = rows_like(jnp.ones((batch, heads, 1, 1), work), query)
+    table_unit = rows_like(jnp.ones((batch, slots, heads, 1, 1), work), query)
     memories = _walk(functools.partial(_entering, has_adds=adds is not None),
                      (empty, unit, table, table_unit),
                      *(x[:, None] for x in entering_flags), passes, written, entries, *chunk_rot)
@@ -638,8 +642,8 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     if added is not None:
         leaving_flags.append(jnp.where(added > given_slots, added - given_slots, 0))
     leaving_flags.append(aligned.stores)
-    d_table = jnp.zeros((batch, held, *shape[1:]), work)
-    dt_unit = jnp.ones((batch, held, heads, 1, 1), work)
+    d_table = rows_like(jnp.zeros((batch, held, *shape[1:]), work), query)
+    dt_unit = rows_like(jnp.ones((batch, held, heads, 1, 1), work), query)
     leaving = _walk(functools.partial(_leaving, held=held, has_adds=adds is not None, d_final=d_held),
                     (empty, unit, d_table, dt_unit), *(x[:, None] for x in leaving_flags), passes, read,
                     *chunk_rot, reverse=True)
