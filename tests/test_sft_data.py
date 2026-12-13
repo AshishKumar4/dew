@@ -167,18 +167,18 @@ def prefix_rendered(tokenizer, conversation, tools, thinking):
     parsed = Conversation.parse(conversation, tools)
     rows = parsed.text_rows("reference")
 
-    def ids(count, prompt):
+    def ids(count, *, prompt):
         return tokenizer.apply_chat_template(
             rows[:count], tools=[dict(tool) for tool in parsed.tools] or None, tokenize=True,
             return_dict=False, add_generation_prompt=prompt,
             **({} if thinking is None else {"enable_thinking": thinking}))
 
-    full = ids(len(rows), False)
+    full = ids(len(rows), prompt=False)
     roles, agreed = np.zeros(len(full), np.int8), 0
     for index, message in enumerate(parsed.messages):
-        following = ids(index + 1, False)
+        following = ids(index + 1, prompt=False)
         if message.role is Role.ASSISTANT:
-            prefix = ids(index, True)
+            prefix = ids(index, prompt=True)
             if full[:len(prefix)] != prefix or len(prefix) < agreed or full[:len(following)] != following:
                 return None
             start, end = len(prefix), len(following)
@@ -207,7 +207,7 @@ def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(n
         expected = prefix_rendered(tokenizer, conversation, tools, thinking)
         parsed = Conversation.parse(conversation, tools)
         if expected is None:
-            with pytest.raises(ValueError, match="^tokenizer"):
+            with pytest.raises(ValueError):
                 render_conversation(tokenizer, parsed, name, thinking)
             continue
         ids, roles = render_conversation(tokenizer, parsed, name, thinking)

@@ -545,20 +545,20 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     rows = conversation.text_rows(where)
     tools = conversation.tools
 
-    def text(count: int, generation_prompt: bool) -> str:
-        rendered = _rendered(tokenizer, rows[:count], tools, generation_prompt=generation_prompt,
+    def text(count: int, *, prompt: bool) -> str:
+        rendered = _rendered(tokenizer, rows[:count], tools, generation_prompt=prompt,
                              where=where, thinking=thinking, tokenize=False)
         if not isinstance(rendered, str):
             raise ValueError(f"tokenizer {where!r} answered the chat template with "
                              f"{type(rendered).__name__}, not text")
         return rendered
 
-    whole = _Tokenized(tokenizer, text(len(rows), False))
+    whole = _Tokenized(tokenizer, text(len(rows), prompt=False))
     full = whole.ids
     roles = np.zeros(len(full), np.int8)
     agreed = 0
     for index, message in enumerate(conversation.messages):
-        following = whole.ids_of(text(index + 1, False))
+        following = whole.ids_of(text(index + 1, prompt=False))
         if message.role is Role.ASSISTANT:
             if index == 0:
                 raise ValueError(
@@ -566,7 +566,7 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
                     "opening header cannot be separated from its completion "
                     "through the template; start the conversation with a system "
                     "or user message")
-            start, end = _completion_span(full, whole.ids_of(text(index, True)), following, agreed,
+            start, end = _completion_span(full, whole.ids_of(text(index, prompt=True)), following, agreed,
                                           index, where)
         else:
             start = agreed
@@ -612,11 +612,11 @@ class _Tokenized:
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, text: str):
         self.tokenizer, self.text = tokenizer, text
-        fast = getattr(tokenizer, "is_fast", False)
+        fast = tokenizer.is_fast
         encoded = tokenizer(text, return_offsets_mapping=fast, **ENCODING)
         self.ids: list[int] = list(encoded["input_ids"])
         self.anchors: list[tuple[int, int, int]] = []
-        if fast and not getattr(tokenizer, "split_special_tokens", False):
+        if fast and not tokenizer.split_special_tokens:
             added, seen = tokenizer.added_tokens_decoder, set(self.ids)
             contents = [token.content for token in added.values()]
             # Matched as written (unstripped, unnormalized, not held to word boundaries), in no other
