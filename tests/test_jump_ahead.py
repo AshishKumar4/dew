@@ -62,7 +62,8 @@ def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tm
     there, compiles no coarser split of that place past its fit: the jump's pricing read each short (a 4B
     loop's search checked its fitting place at one microbatch, short by 55 GB, after it fit at two)."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
-    room = need_ahead(decoder(ROOMY, "minimal", tiled=True, split=2), TEXT)
+    # A byte short of its step at one row a microbatch: its schedule reads the place without copies there.
+    room = need_ahead(decoder(ROOMY, split=32), TEXT) - 1
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
     plan = planned(decoder(room, split="auto"), TEXT)
     jump = plan["jump"]
