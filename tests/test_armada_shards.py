@@ -612,6 +612,30 @@ def test_the_slowest_classs_pace_is_read_against_the_class_most_tasks_ran_on_nev
     assert ci.costs.slowest({}) == 1.0
 
 
+def test_a_site_run_inline_reports_its_seconds_as_the_slowest_class_would_take_them(ci, tmp_path,
+                                                                                   monkeypatch):
+    """A site's run inline reports its seconds under `costs.INLINE` as the slowest class serving the sites'
+    map tasks would take them (`costs.on_slowest`), which the plan holds to its cap: a run on the common class
+    reports its seconds at the slowest's pace, one on the slowest class its own, and one on a class no site's
+    tasks were timed on as the common class's, so a run on a fast class never clears a site a slower class
+    runs past the cap (row 16571)."""
+    timings = {}
+    for index, base in enumerate((40.0, 60.0)):
+        timings.update(ci.costs.timed(f"site{index}", [
+            drawn((0, 4), before=5.0, draws=base - 5.0, host="fast"),
+            drawn((4, 8), before=5.0, draws=2 * base - 5.0, host="slow")], units=8))
+    files = tmp_path / "files"
+    files.mkdir()
+    (files / "timings.json").write_text(json.dumps({"files": timings}))
+    monkeypatch.setenv("ARMADA_FILES", str(files))
+    site = ci.invocation.SITE.fullmatch("test_site.inline")
+    task = ci.run_keys.site_task("3.12", "tests/test_x.py", "test_site")
+    for host, reported in (("fast", 400.0), ("slow", 200.0), ("unseen", 400.0)):
+        monkeypatch.setattr(ci.run_keys, "cpu_class", lambda host=host: host)
+        said = ci.running.judging("3.12", "tests/test_x.py", site, "row", 200.0)
+        assert said["timings"][ci.costs.costed(task, ci.costs.INLINE)] == reported, host
+
+
 def test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut(ci):
     """A heavy site whose tasks of its declared count measured each unit past two targets beside the setup
     is cut to units alone; their records, each of one unit, tell no rate (`Cost.told`), so its judge reports
