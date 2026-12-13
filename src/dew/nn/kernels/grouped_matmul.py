@@ -36,7 +36,6 @@ from .generation import INHERENT
 from .grouped_cells import (
     BEHIND,
     CUTLASS_FORWARD,
-    GH200_KINDS,
     MEASURED,
     REFERENCE,
     SCOREBOARDS,
@@ -230,28 +229,18 @@ each its own."""
 
 def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]]:
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
-    (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
-    (none lagging, `Timing.winner`, whichever receipt timed it), the GH200's those its board names
-    (`GH200_KINDS`), the A10's, L4's and TPU v5e's (`BEHIND`), the A100's and A10's grouped forwards
-    (`CUTLASS_FORWARD`), products in one launch timed apart (`TOGETHER`), and every product a receipt timed
-    (`grouped_cells.timings`, the one record its recognition reads too: the A100's grouped forwards among
-    them) where its winner is not its kind's route."""
+    (`SCOREBOARDS`), the template's where the products its receipt timed of that kind are at parity as a
+    whole (`Scoreboard.winner`, their geometric mean within `generation.PARITY`), a lagging product a cell
+    of its own, not its kind's route; the A10's, L4's and TPU v5e's (`BEHIND`), the A100's and A10's
+    grouped forwards (`CUTLASS_FORWARD`), products in one launch timed apart (`TOGETHER`), and every product
+    a receipt timed (`grouped_cells.timings`, the one record its recognition reads too: the A100's grouped
+    forwards among them, the GH200's dense products) where its winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
-    lagging, timed = {}, timings()
-    for timing in timed:
-        if timing.winner == REFERENCE and timing.dense:
-            lagging.setdefault((timing.generation, timing.made), timing)
+    timed = timings()
     for board in SCOREBOARDS:
         for made in board.times:
             if board.winner(made) == REFERENCE:
                 cells[board.generation, Kind(dense=True, made=made)] = (XLA, board.why(made))
-            elif (witness := lagging.get((board.generation, made))) is not None:
-                fewest, most = witness.timed.span
-                cells[board.generation, Kind(dense=True, made=made)] = (XLA, (
-                    f"{board.why(made)}; but its {witness.matrix[0]} x {witness.matrix[1]} product at "
-                    f"{fewest}-{most} rows lags: {witness.evidence}"))
-    for made, why in GH200_KINDS.items():
-        cells['sm90', Kind(dense=True, made=made)] = (XLA, why)
     for name, receipt in BEHIND.items():
         for made in (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT):
             cells[name, Kind(dense=True, made=made)] = (XLA, receipt)
@@ -278,9 +267,9 @@ DECLARED = _declared()
 template's default on a generation, each with its receipt (the fastest route
 remains until the template catches up; the template replaces a reference
 route at parity): (device generation, kind of call) to (that route's kernel, the
-receipt). A kind takes the template once every product any receipt timed of it is at parity, whole
-(`grouped_cells.Scoreboard`: the template matching or beating the best kernel at every shape it serves,
-kernel-templates.md §1), and a generation no receipt timed takes the template; on a kind XLA keeps, a product
+receipt). A kind takes the template where the products a receipt timed of it are at parity as a whole
+(`grouped_cells.Scoreboard.winner`: their geometric mean within `generation.PARITY`, kernel-templates.md §1),
+and a generation no receipt timed takes the template; on a kind XLA keeps, a product
 of a matrix a receipt timed (`MEASURED`) at parity over its rows is the template's, a cell of its own, and
 any other its kind's (`GroupedCase.cell`). The list shrinks as the template climbs.
 A cell's route holds no more of a step's memory than the template's: each product's reverse mode returns

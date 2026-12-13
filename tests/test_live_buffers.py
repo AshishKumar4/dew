@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 from jax import ad_checkpoint
+from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes
 
 from dew._cache import uncached
@@ -155,7 +156,7 @@ def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
         by_name = {op.name: op for op in assignment.instructions.values()}
         for name, key in (("m", "conv"), ("k", "other")):
             if name in by_name:
-                by_name[name].frontend_attributes.map[f"checkpoint_name/0/{key}"] = ""
+                by_name[name].frontend_attributes.map[checkpoint_key(0, key)] = ""
         return {value.name for value in assignment.made_within(by_name["q"].id)}
 
     # Past a nested fusion's single result.
@@ -251,7 +252,7 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
     loaded = read(empty_assignment(), module)
     ops = {op.name: op for op in loaded.instructions.values()}
     for index, key in enumerate(("first", "second")):
-        ops["called"].frontend_attributes.map[f"checkpoint_name/{index}/{key}"] = ""
-    ops["gemm"].frontend_attributes.map["checkpoint_name/1/aux"] = ""
+        ops["called"].frontend_attributes.map[checkpoint_key(index, key)] = ""
+    ops["gemm"].frontend_attributes.map[checkpoint_key(1, "aux")] = ""
     assert [names(loaded, ops[key]) for key in ("first", "second", "product", "aux")] == [
         ("first",), ("second",), (), ("aux",)]

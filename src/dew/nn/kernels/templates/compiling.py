@@ -25,7 +25,7 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _records
+from dew import _records, communicators
 from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
@@ -382,7 +382,11 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
                 raise Untuned(str(error), lowered) from error
             raise
         if devices is not None:
-            _CONVOLVING[compiled] = _requirements(lowered).convolution
+            needs = _requirements(lowered)
+            _CONVOLVING[compiled] = needs.convolution
+            if len(devices) > 1:
+                # What a module beyond serializing leaves its admission to read (`communicators.split_over`).
+                communicators.lowered(compiled, needs.collectives)
         return compiled
 
     held = _COMPILED_ONCE.get()
@@ -572,6 +576,8 @@ class _Requirements:
     convolution: bool = False
     int8: bool = False
     ieee: bool = False
+    collectives: communicators.Stated = dataclasses.field(default_factory=communicators.Stated)
+    """The collectives it states itself (`dew.communicators.Stated`)."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -580,6 +586,8 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     needs = _Requirements()
 
     def visit(op: ir.Operation) -> ir.WalkResult:
+        if op.name in communicators.STATED:
+            needs.collectives.read(op)
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True

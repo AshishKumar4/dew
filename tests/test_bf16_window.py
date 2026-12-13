@@ -175,6 +175,20 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
                                       err_msg=kernel)
 
 
+def test_a_window_product_runs_its_launch_unnamed_where_no_receipt_measured_it_behind():
+    """`gemm.window_product`'s selector (`window.WINDOW`) at 128 output columns: the template's launch on an
+    H100, where no receipt measured it, and XLA's decoded dot on an A100, whose receipt measured the launch
+    behind (row 13647)."""
+    weights = _two_steps()
+    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1))
+    rows = jax.ShapeDtypeStruct((64, weights.shape[0]), jnp.bfloat16)
+    for gpu, kernel in (("sm90", "mosaic"), ("sm80", "xla")):
+        with generation.assumed(gpu), generation.routes() as seen:
+            jax.eval_shape(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32), rows)
+        taken = [route.kernel for route in seen if route.choice == generation.Choice.GROUPED_MATMUL]
+        assert taken == [kernel], (gpu, seen)
+
+
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     """`Bf16Window.columns`, each column's groups, bases and escapes its own; row 15047: a width of no
@@ -484,6 +498,21 @@ def test_gemm_over_a_window_computes_in_its_calls_dtype(compute, rounded):
     np.testing.assert_array_equal(np.asarray(served, np.float64), oracle)
 
 
+@pytest.mark.parametrize("configured", ["default", "tensorfloat32"])
+def test_gemm_over_a_window_its_packed_product_does_not_take_multiplies_its_decoded_matrix(configured):
+    """`gemm.gemm` of a window in a call its packed product does not take (a transposed matrix,
+    `gemm._packed_takes`) multiplies the window's decoded matrix, at the default precision and at
+    'tensorfloat32', whose bf16 products sum alike (row 16615): the window was kept and the call refused.
+    Sixteenths and quarters of small integers keep float32 sums exact."""
+    weights = (np.random.default_rng(16615).integers(-64, 64, (128, 64)) / 16.0).astype(jnp.bfloat16)
+    rows = (np.random.default_rng(16616).integers(-8, 8, (8, 64)) / 4.0).astype(jnp.bfloat16)
+    window = Bf16Window.of(jnp.asarray(weights)).checked()
+    with jax.default_matmul_precision(configured):
+        got = gemm.gemm(jnp.asarray(rows), window, None, out_dtype=jnp.float32, transpose_rhs=True)
+    np.testing.assert_array_equal(np.asarray(got, np.float64),
+                                  rows.astype(np.float64) @ weights.astype(np.float64).T)
+
+
 def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_the_windows_launch():
     """`gemm.gemm`: a bf16 output's partial sums promoted nowhere (`templates.product.declared`).
     row 13686: a call routed to the decoded matrix's product took no window launch."""
@@ -570,12 +599,13 @@ def test_a_grouped_window_products_value_and_tangent_state_one_algorithm():
                          ids=["omitted: the run's narrowing algorithm", "the default over a narrowing run",
                               "the default over a whole run"])
 def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, stated, algorithm):
-    """`gemm.gemm` (row 13686): the run's algorithm where the call states no precision, none where it
-    states the default (overriding the run's); on decoded fallback the window's own dot reads the run's."""
+    """`gemm.gemm`'s XLA route (row 13686): the run's algorithm where the call states no precision, none
+    where it states the default (overriding the run's); on decoded fallback the window's own dot reads the
+    run's. The H100's template takes the default's product, which states no dot."""
     from kernel_compile import lowered_for
 
     window = Bf16Window.of(jnp.zeros((128, 64), jnp.bfloat16).at[0, 0].set(1.0)).checked()
-    with jax.default_matmul_precision(run):
+    with jax.default_matmul_precision(run), generation.chosen(grouped_matmul="xla"):
         found = _dot_arithmetics(lowered_for(
             lambda x: gemm.gemm(x, window, None, out_dtype=jnp.float32, precision=stated),
             (jax.ShapeDtypeStruct((2, 128), jnp.bfloat16),), "sm90"))

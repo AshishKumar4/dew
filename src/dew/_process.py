@@ -6,6 +6,7 @@ and the runtime libraries' handles made outside XLA's pool."""
 from __future__ import annotations
 
 import logging
+import os
 
 import jax
 
@@ -39,6 +40,10 @@ def pooled(*, joins: bool) -> None:
     if _POOLED:
         return
     _POOLED.append(True)
+    if pool_size() == 1:
+        # A process alone bootstraps its devices' NCCL communicators over loopback, its pool's sizing among
+        # them: NCCL's own pick can be a link-local interface (a BMC's USB LAN) whose accept never returns.
+        os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
     if backend_open():
         if pool_statement()["source"] == "jax":
             _log.warning("JAX's backend opened before Dew sized its GPU pool, so this run's plans are held "

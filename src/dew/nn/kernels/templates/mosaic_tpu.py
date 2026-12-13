@@ -28,6 +28,7 @@ from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     axes,
     emission,
+    exponentials,
     handoffs,
     mosaic,
     outputs as stated_outputs,
@@ -175,7 +176,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
 
     # A launch's operands stay in HBM (`VmemRings.kernel`), which a core reads only through a copy; a VMEM ref
     # (a stage's slot, a staged side tile) is read where it lies (`_read`).
-    def rows_of(self, ref) -> jax.Array:
+    def rows_of(self, ref, layout=None) -> jax.Array:
+        del layout  # a core holds no register layout
         return _read(ref)
 
     def columns_of(self, ref) -> jax.Array:
@@ -191,6 +193,21 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
     def cast(self, value: jax.Array, layout) -> jax.Array:
         del layout
         return value
+
+    def row_shifted(self, tile, shift, *, period: int, interpret: bool) -> jax.Array:
+        # No register shuffle on a core: the rows moved by a product with the shift's 0/1 matrix within each
+        # `period`-row group (a power of two), at fp32's whole precision, each row one input row exactly and
+        # zero where its source leaves its group.
+        from dew.algebra.error import mosaic_tpu_fp32_precision
+
+        del interpret
+        assert period & (period - 1) == 0, period
+        rows, columns = tile.shape
+        row = lax.broadcasted_iota(jnp.int32, (rows, rows), 0)
+        source = lax.broadcasted_iota(jnp.int32, (rows, rows), 1)
+        moved = ((source == row - shift) & ((source & -period) == (row & -period))).astype(jnp.float32)
+        return lax.dot(moved, tile.astype(jnp.float32),
+                       precision=mosaic_tpu_fp32_precision(rows, rows, columns)).astype(tile.dtype)
 
     def scalar_of(self, ref) -> jax.Array:
         # A scalar a core's scalar unit reads: its first entry copied into SMEM.
@@ -338,12 +355,12 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = (), roles: bool = False,
-               emulated: int = 0) -> Callable:
+               emulated: exponentials.Emulation | None = None) -> Callable:
         handoffs.runs_alone(self.name, joined)
         # A program a core, its operands and outputs left in HBM for its walks' copies; no cluster, and no
         # view prefetched ahead of a wait (a GPU's dependent launch); its compiler holds its values, no
         # register budget (`budgets_registers`), and a TPU core's exponentials no special-function units to
-        # share with its lanes (`emulated` 0).
+        # share with its lanes (`emulated` none).
         del reducing_warpgroups, resident, registers, producer, shared, tmem, moves, emulated
         del reduces
         if prefetched is not None or roles:
@@ -415,9 +432,10 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         return swizzling.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations,
                                     **streams)
 
-    def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
+    names_lone_consumer = False  # a core's one consumer, no warpgroup axis (`roles`)
+
+    def takes_consumers(self, consumers: int) -> None:
         _one(consumers)
-        return handoffs.Schedule((handoffs.Role("consumer"),), axis=None)
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,

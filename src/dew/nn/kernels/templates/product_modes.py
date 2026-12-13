@@ -8,19 +8,13 @@ import jax.numpy as jnp
 
 from dew.nn import programs
 from dew.nn.kernels import targets
-from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
+from dew.nn.precision_values import asks_default_precision, effective_precision, half, precision_names
 
 
 def _floating_bits(dtype) -> int | None:
     """`dtype`'s bits where it is a floating dtype (`jnp.finfo`'s), None where it is not."""
     dtype = jnp.dtype(dtype)
     return jnp.finfo(dtype).bits if jnp.issubdtype(dtype, jnp.floating) else None
-
-
-def half(dtype) -> bool:
-    """Whether `dtype` is a 16-bit float (bfloat16, float16), whose products the kernels multiply exactly
-    into fp32."""
-    return _floating_bits(dtype) == 16
 
 
 def eight(dtype) -> bool:

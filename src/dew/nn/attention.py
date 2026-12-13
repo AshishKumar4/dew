@@ -1066,12 +1066,13 @@ def _jax_nn_algorithm(dtype, precision) -> jax.lax.DotAlgorithmPreset | None:
     (`_dot_product_attention_core`), which the reference's jax.nn form
     (`scale_logits`) declares as jax.nn does: a 16-bit operand's own product
     with fp32 sums (`dew.nn.programs.own_preset`) where the
-    call states no precision above the default and the platform it is placed
+    call states no precision above the default for its operands
+    (`asks_default_precision`: 'tensorfloat32' among it) and the platform it is placed
     on lowers it (`placed_platform`: bf16's everywhere but a GPU before
     `BF16_GPU`, `bf16_dot_runs`; fp16's on a GPU alone, where a CPU's dot and
     a TPU's refuse it, jax.nn's own attention with them); None otherwise, the
     call's own precision taking the product."""
-    if not asks_default_precision(precision):
+    if not asks_default_precision(precision, dtype=dtype):
         return None
     if (dtype == jnp.bfloat16 and bf16_dot_runs()) or (
             dtype == jnp.float16 and generation.placed_platform() == 'gpu'):

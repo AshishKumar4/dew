@@ -177,7 +177,7 @@ def test_mosaic_forward_and_certified_prologues_interpreted():
                                                              interpret=True)}
             with jax.default_matmul_precision("default"):
                 for name, h in choices.items():
-                    _, (result[name], _, _) = attention_mosaic.certified(q, k, v, spans, h, interpret=True)
+                    _, (result[name], *_) = attention_mosaic.certified(q, k, v, spans, h, interpret=True)
         return result
 
     def ref_small(q, k, v, qw, kw):

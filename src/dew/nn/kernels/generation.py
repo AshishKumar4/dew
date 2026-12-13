@@ -180,9 +180,9 @@ CHOICES = frozenset(choice.value for choice in Choice)
 
 PARITY = 1.05
 """The measured ratio to a reference within which a route is at parity with it, unrounded, the one bound every
-default selection reads (5% either way is no reason to hold a route off), its peak memory measured beside it:
-only a loss past it keeps a route off. A cell timed with no
-memory beside it keeps the strict rule until one is measured (`grouped_cells.Scoreboard.at_parity`)."""
+default selection reads (5% either way is no reason to hold a route off), its peak memory measured beside it
+where measured: only a loss past it keeps a route off (`grouped_cells.Measured.at_parity`), a kind's products
+read as a whole (`grouped_cells.Scoreboard.winner`)."""
 
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),

@@ -122,16 +122,16 @@ def _normed(offset: bool, after_cast: bool):
 
 
 def test_an_adapted_product_holds_every_reverse_order():
-    """`low_rank.low_rank`, its custom VJP declared through `derivatives.declared_derivative`: no forward
-    order yet, a custom VJP has none (row 1304; the appended pair walked in place brings one)."""
+    """`low_rank.low_rank`, a launch bound by its meaning (`derivatives.bind`): its first reverse order its
+    own, saving its appended operand, its forward and nested orders its meaning's, the joined product in
+    XLA's arithmetic (row 1304)."""
     shapes = ((8, 16), (16, 12), (16, 4), (4, 12))
     primals = normal_draw(1304, *shapes)
     direction = normal_draw(1305, *shapes)
     (cotangent,) = normal_draw(1306, (8, 12))
 
     assert_contract(_adapted, primals, direction, cotangent, "an adapted product",
-                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS,
-                    taking=BOUND_ORDERS)
+                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, taking=BOUND_ORDERS)
 
 
 def _adapted(rows, kernel, a, b):
@@ -1112,6 +1112,50 @@ def test_an_expert_softmax_holds_every_order():
     # A seed's router logits over eight experts and their direction, and a cotangent.
     assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), 1.0,
                           "an expert softmax", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
+
+
+def test_an_expert_permutation_holds_every_order():
+    """`moe._permute`, a bijection of rows bound with its reverse, the cotangent's rows at its inverse."""
+    from dew.nn import moe
+
+    permutation = jnp.asarray([3, 0, 4, 1, 2], jnp.int32)
+    inverse = jnp.argsort(permutation).astype(jnp.int32)
+    (rows,) = normal_draw(16616, (5, 3))
+    (direction,) = normal_draw(16617, (5, 3))
+    (cotangent,) = normal_draw(16618, (5, 3))
+    assert_contract(lambda rows: moe._permute(rows, permutation, inverse), (rows,), (direction,), cotangent,
+                    "an expert permutation", plain_fn=lambda rows: rows[permutation], taking=BOUND_ORDERS)
+
+
+@pytest.mark.mesh(devices=4)
+def test_an_expert_exchange_holds_every_order():
+    """`moe._exchanged`, an exchange over the expert axis bound with its reverse over the runs each device
+    holds, its runs cut into updates: its operand's and its output's, whose rows it writes are zeros, as each
+    round's are."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn import moe
+
+    table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
+    share, width = 3, 2
+    mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,),
+                         devices=jax.devices()[:4])
+
+    def shard(operand, output):
+        me = jax.lax.axis_index("expert")
+        starts = jnp.cumsum(table, axis=1) - table
+        sent = moe.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
+        received = moe.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
+        return moe._exchanged(operand, output, sent, received, updates=2)
+
+    def exchanged(operand, output):
+        return jax.shard_map(shard, mesh=mesh, in_specs=P("expert"), out_specs=P("expert"))(operand, output)
+
+    operand, direction_operand = normal_draw(16619, (4 * 4, width), (4 * 4, width))
+    direction_output, cotangent = normal_draw(16620, (4 * 4 * share, width), (4 * 4 * share, width))
+    output = jnp.zeros((4 * 4 * share, width), jnp.float32)
+    assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
+                    "an expert exchange", taking=BOUND_ORDERS, placement="local")
 
 
 def test_the_fused_router_holds_every_order():

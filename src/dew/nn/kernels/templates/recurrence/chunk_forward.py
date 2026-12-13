@@ -36,6 +36,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     _solves_apart,
     _weighted,
     family_of,
+    multiplies,
     padded_widths,
     per_key_refusal,
 )
@@ -414,15 +415,18 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
            skipped: bool) -> mosaic.Family:
     """The bundle a call of these forms issues by (`family`, the device's where None, `family_of`), refusing
     a call the mainloop does not take (`prepared`'s): a device no bundle claims, operands neither 16-bit nor
-    fp32, a decay a key dimension's form it refuses (`per_key_refusal`), and a skip beside the delta rule,
-    whose gradient no launch of the delta rule takes (the chunked op adds it after the template)."""
+    fp32 or ones its products do not multiply (`mainloop.multiplies`), a decay a key dimension's form it
+    refuses (`per_key_refusal`), and a skip beside the delta rule, whose gradient no launch of the delta rule
+    takes (the chunked op adds it after the template)."""
     family = family_of(dtype) if family is None else family
     if family is None:
         raise NotImplementedError(f"the mainloop has no bundle for the "
                                   f"{targets.family(generation.device_generation())!r} family")
     if dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)):
         raise NotImplementedError(f"the mainloop takes 16-bit and fp32 operands, not {dtype}")
-    if per_key and (refused := per_key_refusal(dtype, family, rounded=rounded)):
+    if not multiplies(family, dtype):
+        raise NotImplementedError(f"the {family.name} bundle's products multiply no {dtype} operands")
+    if per_key and (refused := per_key_refusal(dtype, rounded=rounded)):
         raise NotImplementedError(refused)
     if skipped and delta:
         raise NotImplementedError("the template takes the skip of a call without the delta rule alone, its "
@@ -515,7 +519,8 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
                 residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
-                grouped_terms=tiles.grouped_terms, alone=not keeps, runs=aligned, rounded=rounded)
+                grouped_terms=tiles.grouped_terms, claims=tiles.claims, alone=not keeps, runs=aligned,
+                rounded=rounded)
     # Recorded where an `observed()` block is active outside tile planning (`PLANNED`).
     if (observing := _OBSERVED.get()) is not None and PLANNED.get() is None:
         observing.append(call)

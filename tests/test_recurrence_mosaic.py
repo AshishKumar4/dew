@@ -383,7 +383,7 @@ def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fas
     with pytest.raises(REFUSED):
         jax.eval_shape(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', hooks)), operands)
     family, _ = mainloop.issued()
-    if SHAPES[case].get('per_key') and mainloop.per_key_refusal(dtype, family, rounded=forms == 'fast'):
+    if SHAPES[case].get('per_key') and mainloop.per_key_refusal(dtype, rounded=forms == 'fast'):
         # The portable math's arm is test_recurrence_chunk's.
         with pytest.raises(NotImplementedError):
             jax.eval_shape(functools.partial(mosaic_rule, tiles=NARROW),
@@ -795,12 +795,122 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
                         seeds=16, terms=True)
 
 
+KEPT_SHAPES = (((1, 256, 2, 128), jnp.bfloat16), ((1, 256, 2, 128), jnp.bfloat16),
+               ((1, 256, 4, 128), jnp.bfloat16), ((1, 256, 4), jnp.float32), ((1, 256, 4), jnp.bfloat16))
+"""A bf16 gated delta rule's operands, a row of 256 tokens over four value heads of two key heads, 128 wide,
+its decay a head's: `Tiles.kept_states`' witnesses'."""
+
+
+def _kept_operands(seed: int) -> tuple:
+    """`KEPT_SHAPES`' operands: queries, keys and values of a quarter's scale, a decay's log at most zero and
+    write gates in (0, 1)."""
+    keys = jax.random.split(jax.random.key(seed), 5)
+    query, key, value = (jax.random.normal(k, shape, jnp.float32).astype(dtype) * 0.25
+                         for k, (shape, dtype) in zip(keys[:3], KEPT_SHAPES, strict=False))
+    g = -jax.nn.softplus(jax.random.normal(keys[3], KEPT_SHAPES[3][0], jnp.float32))
+    beta = jax.nn.sigmoid(jax.random.normal(keys[4], KEPT_SHAPES[4][0], jnp.float32)).astype(jnp.bfloat16)
+    return query, key, value, g, beta
+
+
+@pytest.mark.parametrize('form', ['gated delta training', 'ssd forward'])
+def test_a_states_walk_keeping_its_memory_in_tensor_memory_is_the_walk_carrying_it(form):
+    """A call on a B200's chunks interpreted (Mosaic GPU's interpreter models tensor memory and tcgen05's
+    products), its states walk keeping the memory in tensor memory (`Tiles.kept_states`: the decay rescaling
+    it in place, `corrections.rescaled`, and the write's products added onto it) against the same tiles
+    carrying it in registers, alike bit for bit (a chunk's write one block's product onto the decayed memory,
+    one fp32 add either way): the gated delta rule's training step, its output, final memory and every
+    operand's gradient, its write's gated values staged once for both key slices; and a 16-bit SSD's forward
+    alone, its write's keys gated on their side (`algebra.keys_gated_writes`)."""
+    if form == 'ssd forward':
+        keys = jax.random.split(jax.random.key(1), 5)
+        operands = (*(jax.random.normal(k, shape, jnp.float32).astype(jnp.bfloat16) * 0.25
+                      for k, shape in zip(keys[:3], ((1, 256, 1, 128), (1, 256, 1, 128), (1, 256, 8, 64)),
+                                          strict=True)),
+                    -jax.nn.softplus(jax.random.normal(keys[3], (1, 256, 8), jnp.float32)),
+                    jax.nn.softplus(jax.random.normal(keys[4], (1, 256, 8), jnp.float32)))
+
+        def stepped(tiles):
+            return jax.jit(functools.partial(mosaic_rule, rounded=True, delta=False, scale=1.0, tiles=tiles))
+    else:
+        operands = _kept_operands(0)
+
+        def stepped(tiles):
+            def run(*given):
+                out, final = mosaic_rule(*given, tiles=tiles, bound=1.0)
+                return out.astype(jnp.float32).sum() + final.sum(), (out, final)
+
+            return jax.jit(jax.grad(run, argnums=(0, 1, 2, 3, 4), has_aux=True))
+
+    with generation.assumed('sm100', interpreted=True):
+        kept, carried = (stepped(mainloop.Tiles(32, 1, chunk=64, kept_states=keeps))(*operands)
+                         for keeps in (True, False))
+    for found, expected in zip(jax.tree.leaves(kept), jax.tree.leaves(carried), strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
+                                    pytest.param('sm103', marks=lowers('sm103'))])
+def test_a_states_walk_keeping_its_memory_in_tensor_memory_lowers_on_a_blackwell(target):
+    """The gated delta rule's training step at tiles whose states walk keeps the memory in tensor memory
+    (`Tiles.kept_states`) compiled ahead for a B200 and a B300 (`kernel_compile.compile_mosaic_kernels`,
+    compile-only): every launch lowers within its shared memory and registers, spilling none."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures, spills
+
+    operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in KEPT_SHAPES)
+    tiles = mainloop.Tiles(32, 1, chunk=64, kept_states=True)
+
+    def step(*given):
+        return mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum()
+
+    found = compile_mosaic_kernels(
+        [KernelCase('kept', lambda: (jax.grad(step, argnums=(0, 1, 2, 3, 4)), operands))], target)
+    assert not failures(found), failures(found)
+    assert not spills(found), spills(found)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
+                                    pytest.param('sm103', marks=lowers('sm103')),
+                                    'sm120'])
+def test_a_calls_persistent_launches_claiming_their_tiles_lower_on_a_blackwell(target):
+    """The gated delta rule's training step at tiles whose persistent launches claim their tiles as they run
+    (`Tiles.claims`: `RingFamily.persist`'s `claimed`, the cluster launch control's, a program a tile)
+    compiled ahead for a B200 and a B300 (`kernel_compile.compile_mosaic_kernels`, compile-only): every launch
+    lowers within its shared memory and registers, spilling none, a claiming producer at its floor
+    (`persistent.CLAIMING_REGISTERS`). On a consumer Blackwell, whose fed rings load on no producer of their
+    own to claim tiles, the pin is refused (`Call.claimed`), not left waiting on claims none publishes."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures, spills
+
+    shaped = jax.ShapeDtypeStruct
+    operands = (shaped((1, 256, 2, 128), jnp.bfloat16), shaped((1, 256, 2, 128), jnp.bfloat16),
+                shaped((1, 256, 4, 128), jnp.bfloat16), shaped((1, 256, 4), jnp.float32),
+                shaped((1, 256, 4), jnp.bfloat16))
+    tiles = mainloop.Tiles(32, 1, chunk=64, claims=True)
+
+    def step(*given):
+        return mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum()
+
+    trained = jax.grad(step, argnums=(0, 1, 2, 3, 4))
+    if target == 'sm120':
+        with generation.assumed(target), pytest.raises(NotImplementedError):
+            jax.eval_shape(trained, *operands)
+        return
+    found = compile_mosaic_kernels([KernelCase('claiming', lambda: (trained, operands))], target)
+    assert not failures(found), failures(found)
+    assert not spills(found), spills(found)
+
+
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
-def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
-    """A gated delta rule and a Mamba-2 layer's SSD named onto the template (`generation.chosen`) for a
-    compile-only v5e: their launches derived and issued on a TPU core's bundle (`mainloop.tpu_offered`,
-    `mosaic_tpu.MXU`), each a Mosaic TPU kernel libtpu compiles. The gated delta rule at 64-wide values,
+def test_a_tpus_automatic_route_takes_the_template_and_each_launch_compiles_natively():
+    """A gated delta rule on a compile-only v5e's automatic route (`recurrence_chunk._template_device`: the
+    template where it takes the call) and a Mamba-2 layer's SSD named onto the template (which a TPU's route
+    takes where its Pallas scan tiles no training call, `recurrence_chunk.TPU_RATED`): their launches
+    derived and issued on a TPU core's bundle (`mainloop.tpu_offered`, `mosaic_tpu.MXU`), each a Mosaic TPU
+    kernel libtpu compiles. The gated delta rule at 64-wide values,
     which a block takes in whole 128-lane rows (`MxuIssuer.narrowest_columns`; at a GPU swizzle's 16
     columns its output block was 64 wide, which Mosaic TPU refuses), its training step (forward and fast
     backward) and a forward alone, and its fp32 training step under the accurate forms, whose reverse walk
@@ -818,8 +928,7 @@ def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
                 shaped((1, 256, 4), jnp.bfloat16))
 
     def rule(*given):
-        with generation.chosen(gated_delta_rule='mosaic_gpu'):
-            out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True)
+        out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True)
         return out.astype(jnp.float32).sum()
 
     layer = Mamba2(emb_features=64, num_heads=4, head_dim=128, state_size=128, n_groups=2, conv_kernel=4,
@@ -840,6 +949,55 @@ def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
         calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
         assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
         lowered.compile()
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_kimis_delta_attention_on_a_tpus_automatic_route_compiles_natively():
+    """Kimi delta attention (a decay a key dimension, the delta rule) on a compile-only v5e's automatic
+    route, the template's (`recurrence_chunk._template_device`): its intra, own pairs' and key backward's
+    launches in their whole-tile forms (`Call.whole_tiles`) on a TPU core's bundle, its own blocks each
+    head's apart (`intra.own_shape`), its forward and its training step each Mosaic TPU kernels libtpu
+    compiles; and a training step of 256-wide keys over one 128-token chunk, its launches' key blocks a
+    tile's width (`mainloop.key_blocks`), each dividing the chunk and staged in one lane tile."""
+    from kernel_compile import lower_tpu_case
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def shaped(tokens: int, keys: int) -> tuple:
+        struct = jax.ShapeDtypeStruct
+        return (struct((1, tokens, 2, keys), jnp.bfloat16), struct((1, tokens, 2, keys), jnp.bfloat16),
+                struct((1, tokens, 4, 128), jnp.bfloat16), struct((1, tokens, 4, keys), jnp.float32),
+                struct((1, tokens, 4), jnp.bfloat16))
+
+    def rule(*given):
+        out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True,
+                                                         decay_bound=-5.0)
+        return out.astype(jnp.float32).sum()
+
+    trained = jax.grad(rule, argnums=(0, 1, 2, 3, 4))
+    for step, operands in ((rule, shaped(256, 128)), (trained, shaped(256, 128)),
+                           (trained, shaped(128, 256))):
+        lowered = lower_tpu_case(step, operands, 'v5e')
+        calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
+        assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
+        lowered.compile()
+
+
+@pytest.mark.parametrize('per_key', [False, True], ids=['head', 'key'])
+def test_a_tpu_cores_bundle_refuses_an_fp16_call(per_key):
+    """A v5e's MXU multiplies bf16 alone (`MxuIssuer.operand_dtypes`): an fp16 gated delta rule, its decay a
+    head's or a key dimension's, on a TPU core's bundle is refused by the template's selection
+    (`Mosaic.eligible`) and by its launches (`mainloop.multiplies` in `chunk_forward`), never lowered to
+    products the core does not multiply."""
+    hooks = recurrence.Hooks(decay='vector' if per_key else 'scalar', write_bound=1.0, unit_queries=True)
+    with generation.assumed('v5e', interpreted=True):
+        (given,) = draw(jnp.float16, 0, rows=1, length=64, key_heads=1, value_heads=1, key_width=128,
+                        value_width=128, per_key=per_key)
+        assert not taken(given, hooks)
+        with pytest.raises(NotImplementedError):
+            jax.eval_shape(functools.partial(mosaic_rule, tiles=NARROW), given.query, given.key, given.value,
+                           given.log_decay, given.beta)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)

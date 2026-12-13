@@ -70,6 +70,7 @@ from dew.nn.precision import (
     vanishing,
 )
 from dew.nn.programs import read_by
+from dew.nn.sharding import placed_like
 
 Axes = tuple[str, ...]
 
@@ -283,7 +284,8 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
     if window is not None:
         parts = _windowed(parts, window, readout_stride=read.readout_stride)
     exponent, *values = parts
-    decays = _started(_decays_of(exponent, affine.base2), None if read.reset is None else chunk[read.reset])
+    decays = _started(_decays_value(exponent, affine.base2),
+                      None if read.reset is None else chunk[read.reset])
     natural = _walked(exponent, affine.base2)
     tokens, entering = _read_entering(read, chunk, dict(zip(TOKENS, values, strict=True)))
     apart = _apart(declaration, affine, tokens["B"].shape[0])
@@ -295,7 +297,7 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
     form = _form(extents, corrected, saturation)
     # The largest values that read no state: operands of the function the carry reads.
     held = _prepared(form, tokens, decays, issue or _issued)
-    given = (*_flat_decays(decays), *(tokens[name] for name in TOKENS), *held.values())
+    given = (*tuple(decays), *(tokens[name] for name in TOKENS), *held.values())
     # A split is priced and traced in its own target, precision, numerics and mesh.
     avals = tuple(jax.ShapeDtypeStruct(v.shape, v.dtype, weak_type=jax.typeof(v).weak_type) for v in given)
     key = (setting.context(), affine.update, affine.readout, extents, avals)
@@ -945,7 +947,7 @@ def _chunk(form: linear_scan.Form, held: tuple, values_read: bool, base2: bool, 
     (`held`'s nodes, `_prepared`): the extracted form evaluated (`_evaluated`), its readout along the state's
     values where `values_read`, its decays along the values (`linear_scan.Chunk.across`) of its tokens'
     exponents "E" (`exp2` where `base2`), which `carry.split` splits."""
-    decays, values = _decays_from(operands[:DECAYS]), operands[DECAYS:]
+    decays, values = _Decays(*operands[:DECAYS]), operands[DECAYS:]
     tokens = dict(zip(TOKENS, values[:len(TOKENS)], strict=True))
     known = {terms.key(node): value for node, value in zip(held, values[len(TOKENS):], strict=True)}
     # The language's own products (`_plain`), which the split's forms name and issue themselves
@@ -989,7 +991,7 @@ def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Ca
     where none is given): a pair's scores (`scores`) or a strict gram (`gram`), the inverse's doubling
     (`inverse_merge`), an application (`apply`) and a write's `Kᵀ V` (`carry`). A token loop's reads are
     apart from its group's writes where `apart` (`Scan.group`). Where the form decays the state along its
-    values (`across`), its decays along them are the tokens' exponents "E"'s (`_decays_of`, `exp2` where
+    values (`across`), its decays along them are the tokens' exponents "E"'s (`_decays_value`, `exp2` where
     `base2`; `linear_scan.Chunk.across_prefix`), and its token loop's each token's own. Its token loop's
     corrections read the state a token enters where `before` (`linear_scan.Parts.before`)."""
     issue = issue or _issued
@@ -1016,7 +1018,7 @@ def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Ca
         else:
             value = getattr(decays, part)
     elif terms.args_of(node, Chunk.across_prefix) is not None:
-        value = _decays_of(tokens["E"], base2)
+        value = _decays_value(tokens["E"], base2)
     elif (args := terms.args_of(node, Chunk.across)) is not None:
         value = getattr(of(args[1]), terms.text(args[0]))
     elif (args := terms.args_of(node, Chunk.loop)) is not None:
@@ -1615,6 +1617,11 @@ def compensated(values, *, low=None, axis: int = 0, reverse: bool = False, resta
     scan reads each at every level (Mamba-3's frames took a step past its kernels on a GH200 so, row
     7402): prefixes alone, a reverse scan's none."""
     low = jnp.zeros_like(values) if low is None else low
+    # The segmentation broadcast to the values and placed as they are (`placed_like`): every selection
+    # between sums reads flags placed as its sums are, where flags typed whole (a document's starts, Mamba-3's
+    # frames') met sums an Explicit axis splits (a gathered loop's rows) and the selection refused them.
+    if restarts is not None:
+        restarts = placed_like(jnp.broadcast_to(jnp.asarray(restarts, bool), jnp.shape(values)), values)
     # Each value read as one where it is made (`uncontracted`, or its additions marked to round alone), once:
     # the scan's partial sums are its additions', which its combine reads unfenced (`renormalized_add`), where
     # a fence at every level split its fusions (row 8498). A wrapped sum is no addition's, so a scan that
@@ -1658,9 +1665,11 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
     """`compensated`'s prefixes walked in chunks of `chunk` elements along `axis`, each pair `joined` to the
     next: each chunk's own a walk of its elements, each chunk's entering the walk of the chunks' ends, a
     segment's first (`restarts`) starting its sums from zero within its chunk and the chunks' walk from its
-    chunk's end."""
-    restarts = (jnp.zeros(jnp.shape(values), bool) if restarts is None
-                else jnp.broadcast_to(jnp.asarray(restarts, bool), jnp.shape(values)))
+    chunk's end. Each sum the walks carry starts from zeros made like the values they sum (`zeros_like`), and
+    an absent segmentation is false like them too (a given one placed as they are, `compensated`): a carry
+    typed as its terms where they lie split (rows an Explicit mesh axis places), where fresh zeros typed
+    whole met a step's sum typed as its terms and the scan refused them."""
+    restarts = jnp.zeros_like(values, dtype=bool) if restarts is None else restarts
     values, low, restarts = (jnp.moveaxis(x, axis, 0) for x in (values, low, restarts))
     length, rest = values.shape[0], values.shape[1:]
     if length == 0:
@@ -1678,9 +1687,9 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
         total = joined(total, (value, part))
         return total, total
 
-    zero = jnp.zeros((chunks, *rest), values.dtype)
-    flags = laid(restarts)
-    _, local = lax.scan(within, (zero, zero), (laid(values), laid(low), flags))
+    tokens, flags = laid(values), laid(restarts)
+    zero = jnp.zeros_like(tokens[0])
+    _, local = lax.scan(within, (zero, zero), (tokens, laid(low), flags))
 
     def across(entering, end):
         sums, broke = end
@@ -1688,7 +1697,8 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
         return tuple(jnp.where(broke, e, part) for e, part in zip(sums, leaving, strict=True)), entering
 
     ends = tuple(part[-1] for part in local)
-    _, offsets = lax.scan(across, (zero[0], zero[0]), (ends, jnp.any(flags, axis=0)))
+    entering = jnp.zeros_like(ends[0][0])
+    _, offsets = lax.scan(across, (entering, entering), (ends, jnp.any(flags, axis=0)))
     seen = jnp.cumsum(flags.astype(jnp.int32), axis=0) > 0
     summed = joined(local, tuple(part[None] for part in offsets))
     high, low = (jnp.where(seen, part, whole) for part, whole in zip(local, summed, strict=True))
@@ -1700,7 +1710,7 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
 
 
 class _Decays(NamedTuple):
-    """A chunk's decays from its tokens' exponents (`_decays_of`), each per key: `entering`, the decay from
+    """A chunk's decays from its tokens' exponents (`_decays_value`), each per key: `entering`, the decay from
     the chunk's start through each token, `exp(G_i)`; `to_last`, from after each token to the chunk's end,
     `exp(G_last - G_j)`; `whole`, the chunk's, `exp(G_last)`; `entering_before`, `entering`'s a token back,
     through the token before each (`exp(G_{i-1})`, one at the first); `between`, from after token `j`
@@ -1721,16 +1731,6 @@ class _Decays(NamedTuple):
 DECAYS = len(_Decays._fields)
 """The chunk function's leading operands: its decays (`_Decays`' fields in order), its tokens' values
 after."""
-
-
-def _flat_decays(decays: _Decays) -> tuple:
-    """`decays`' arrays in the chunk function's order (`DECAYS` of them)."""
-    return tuple(decays)
-
-
-def _decays_from(leaves: Sequence) -> _Decays:
-    """`_flat_decays`' arrays as their decays."""
-    return _Decays(*leaves)
 
 
 def _kept_decay(base2: bool, exponent, kept) -> jax.Array:
@@ -1765,21 +1765,13 @@ def _by_exp(value, exponent):
     return value * accurate_exp(exponent)
 
 
-def _decays_of(exponents, base2: bool) -> _Decays:
-    """`exponents`' decays (`_Decays`, `exp` or `exp2` of the sums), each exponent a partial sum of the
-    compensated prefix of its segment differenced from both parts (`_decays_value`): every exponent taken is
-    at most zero, so each stays finite at any decay, at `tokens^2 keys` elementwise work a chunk (a sub-chunk
-    factoring around a reference prefix is the faster equal form, the extraction's choice under a kernel
-    cost). Every derivative is JAX's through them, the spans' sums a linear map whose transpose is its
-    compensated adjoint (`_spans`)."""
-    return _decays_value(exponents, base2)
 
 
 def between(exponents, *, base2: bool = False) -> jax.Array:
     """`exponents` `[T, K]`'s decays of the spans after token `j` through token `i`, `[T, T, K]`, zero above
-    the diagonal (`_decays_of`' `between`): compensated within each segment, a vanished token ending one, so
-    no span's sum holds a -2**70 or two -2**127 (`_decays_value`)."""
-    return _decays_of(exponents, base2).between
+    the diagonal (`_decays_value`' `between`): compensated within each segment, a vanished token ending one,
+    so no span's sum holds a -2**70 or two -2**127."""
+    return _decays_value(exponents, base2).between
 
 
 def vanished(exponents, base2: bool = False) -> tuple[jax.Array, jax.Array]:
@@ -1817,11 +1809,15 @@ def _held(decay: jax.Array) -> jax.Array:
 
 
 def _decays_value(exponents, base2: bool) -> _Decays:
-    """The decays (`_Decays`) of a chunk's tokens' exponents, each of a span's sum (`_spans`) within a
-    segment: a token whose exponent vanishes (`vanishing`, its decay and every decay through it zero) ends
-    one and starts the next, taken as 0 within it, so no span's sum holds a vanished token's (a prefix
-    holding -2**127 twice is -inf; one holding -2**70 loses a later -1 to its rounding, its decay 1 in place
-    of `exp(-1)`), and each span through one is zero."""
+    """The decays (`_Decays`, `exp` or `exp2` of the sums) of a chunk's tokens' exponents, each of a span's
+    sum (`_spans`) within a segment, a partial sum of its segment's compensated prefix differenced from both
+    parts: every exponent taken is at most zero, so each stays finite at any decay, at `tokens^2 keys`
+    elementwise work a chunk (a sub-chunk factoring around a reference prefix is the faster equal form, the
+    extraction's choice under a kernel cost); every derivative is JAX's through them, the spans' sums a
+    linear map whose transpose is its compensated adjoint. A token whose exponent vanishes (`vanishing`, its
+    decay and every decay through it zero) ends one segment and starts the next, taken as 0 within it, so no
+    span's sum holds a vanished token's (a prefix holding -2**127 twice is -inf; one holding -2**70 loses a
+    later -1 to its rounding, its decay 1 in place of `exp(-1)`), and each span through one is zero."""
     live, cut = vanished(exponents, base2)
     segments = jnp.cumsum(cut.astype(jnp.int32), axis=0)
     count = exponents.shape[0]

@@ -765,11 +765,10 @@ def shard_of(position: str) -> int:
     return int(re.search(r"shard_index=(\d+)", json.loads(position)["sampler"]).group(1))
 
 
-def saved_pool(directory, flags, *, program="fit", environment=None):
+def saved_pool(directory, flags, *, program="fit"):
     """Write the common three-step source for each destination topology."""
     run = directory / "run"
-    reports = run_pool(program, directory / "out", 2, run_dir=run, steps=POOL_STEPS, **flags,
-                       **({"environment": environment} if environment else {}))
+    reports = run_pool(program, directory / "out", 2, run_dir=run, steps=POOL_STEPS, **flags)
     return run, reports
 
 
@@ -858,10 +857,6 @@ def served(request) -> None:
     request.wfile.write(body)
 
 
-ONLINE = {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
-"""The workers reach the parent's server directly, past any proxy their environment names."""
-
-
 @pytest.mark.distributed
 def test_processes_fetch_disjoint_shares_of_one_online_order(tmp_path):
     """Two processes each fetch their own share of one pass of a shuffled catalog over HTTP, to its end:
@@ -875,8 +870,7 @@ def test_processes_fetch_disjoint_shares_of_one_online_order(tmp_path):
         served(request)
 
     with serving(counted) as address:
-        reports = run_pool("online_data", tmp_path / "out", 2, online=address, records=RECORDS,
-                           environment=ONLINE)
+        reports = run_pool("online_data", tmp_path / "out", 2, online=address, records=RECORDS)
     shards = [report["records"] for report in reports]
     assert not set(shards[0]) & set(shards[1]), "both processes read the same record"
     assert sorted(shards[0] + shards[1]) == list(range(RECORDS))
@@ -903,7 +897,7 @@ def test_a_pool_whose_processes_fetched_other_records_is_refused_before_it_train
     with serving(flaky) as address:
         reports = run_pool("fit", tmp_path / "out", 2, name="online", online=address, refusal=True,
                            observe_every=1, run_dir=tmp_path / "run", fsdp_size=1, steps=POOL_STEPS,
-                           records=RECORDS, environment=ONLINE)
+                           records=RECORDS)
     # The complete catalog trained successfully on both ranks in global_orders.
     assert [(report["refused"], report["observed"], report["written_steps"]) for report in reports] == [
         ("PoolDiffers", [], [])] * 2
@@ -920,7 +914,7 @@ def global_orders(tmp_path_factory, online_server):
     """Compare the two transports at the saved step before resuming each on a different mesh."""
     root = tmp_path_factory.mktemp("orders")
     common = {"fsdp_size": 1, "records": RECORDS}
-    flags = {"http": {**common, "name": "online", "online": online_server, "environment": ONLINE},
+    flags = {"http": {**common, "name": "online", "online": online_server},
              "resident": {**common, "name": "elastic", "elastic": True}}
     for transport, options in flags.items():
         _, reports = saved_pool(root / transport, options)
@@ -945,7 +939,7 @@ def test_a_pool_position_resumes_on_another_process_count(tmp_path, global_order
 def test_a_pool_fetching_its_shares_online_resumes_where_it_stopped(tmp_path, online_server):
     """Each rank fetches and resumes its own HTTP share."""
     flags = {"name": "online", "online": online_server, "shared": True,
-             "fsdp_size": 1, "records": RECORDS, "environment": ONLINE}
+             "fsdp_size": 1, "records": RECORDS}
     saved, _ = saved_pool(tmp_path, flags)
     compare_resumed_pool(tmp_path, saved, 2, flags, check=assert_identical_parameters)
 
@@ -980,8 +974,10 @@ def packed_checkpoint(tmp_path_factory):
     directory = tmp_path_factory.mktemp("packed-checkpoint")
     corpus = document_corpus(directory / "corpus", 48, length=PACKED_SEQ_LEN)
     flags = {"name": "packed", "tokens": corpus.train, "seq_len": PACKED_SEQ_LEN, "fsdp_size": 1}
-    saved, reports = saved_pool(directory, flags, program="packed_fit",
-                                environment={"DEW_RUNG_RECORDS": str(directory / "rungs")})
+    # Its rungs recorded apart, as the shared pool reads this process's Dew settings each run.
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setenv("DEW_RUNG_RECORDS", str(directory / "rungs"))
+        saved, reports = saved_pool(directory, flags, program="packed_fit")
     global_position(reports)
     # Packing runs once over all documents, before partitioning the windows.
     from dew.data import presets
@@ -1010,7 +1006,7 @@ def test_a_packed_pool_position_resumes_on_another_process_count(tmp_path, packe
 
 @pytest.mark.distributed
 @pytest.mark.shared_setup("packed_checkpoint")
-def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, packed_checkpoint):
+def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, monkeypatch, packed_checkpoint):
     """A packed run's windows agree across process counts and a later pool starts at the saved remat."""
     from dew.training.rungs import keep_rung
 
@@ -1022,8 +1018,8 @@ def test_a_packed_pool_reads_the_windows_one_process_reads(tmp_path, packed_chec
     for path in rungs.glob("*.json"):
         saved = json.loads(path.read_text())
         keep_rung(tmp_path / path.name, saved["key"], {**saved["rung"], "remat": "minimal"})
-    warm = run_pool("packed_fit", tmp_path / "again", 2, run_dir=tmp_path / "fresh-run",
-                    environment={"DEW_RUNG_RECORDS": str(tmp_path)}, **flags)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    warm = run_pool("packed_fit", tmp_path / "again", 2, run_dir=tmp_path / "fresh-run", **flags)
     for before, after in zip(pool, warm, strict=True):
         assert after["first"] == "minimal" and before["dataset_state"] == after["dataset_state"]
         assert before["windows"] == after["windows"]

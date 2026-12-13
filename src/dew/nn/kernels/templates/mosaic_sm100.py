@@ -16,6 +16,7 @@ registers a program takes are its warpgroups' entry share alone (`registers`), t
 
 import collections
 import contextvars
+import copy
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator
@@ -33,6 +34,7 @@ from dew import _records
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     bodies,
+    corrections,
     handoffs,
     mosaic,
     mosaic_sm90,
@@ -51,6 +53,10 @@ ISSUING = (handoffs.Role("load", handoffs.WARPS - PRODUCTS.count, warp=True, wei
 """The issuing warpgroup's roles after a template's own (`handoffs.Schedule`'s warp roles): its load warps'
 TMA copies, every warp the product warp leaves (a ring's loads on the first alone, a gathered ring's
 step spread over them all, `rings.Ring.issued_by`), and its product warp's MMAs."""
+CLAIMING = handoffs.Role("issuing", weight=0)
+"""A claiming launch's issuing warpgroup (`Tcgen05Rings.persist`'s `claimed`), one role at a warpgroup's
+semantics: it claims each tile (no warp role's asks or reads of a claim lower) and runs its load warp's and
+product warp's work of the tile in its warps."""
 TMEM = plgpu.Layout.TCGEN05_TMEM_NATIVE
 """A tile's register layout as tensor memory loads it natively (a thread a row)."""
 STORED = plgpu.Layout.TCGEN05
@@ -109,6 +115,10 @@ PRODUCT_COLUMNS = 256
 each CTA's shared memory holds half of the right operand's columns and its tensor memory all of them for its
 own rows."""
 
+PAIRED_COLUMNS = 16
+"""The columns a CTA's half of a pair's product's right operand steps by (Mosaic GPU's 2-CTA `tcgen05.mma`:
+each CTA's N a multiple of 16)."""
+
 
 def swizzled(dtype, contraction: int) -> tuple:
     """A stage's transforms for an operand block of `dtype` contracting `contraction` elements a step: 8-row
@@ -136,10 +146,17 @@ def accumulator_columns(rows: int, columns_: int):
 class Signals:
     """`count` one-phase-a-turn barriers between a program's roles, a turn's slot its remainder (`Signal`):
     tensor-core ordered where a product's commit arrives at it or a role's tensor-memory stores precede its
-    arrival (`tensor_core`), else a load's; `arrivals` arrive at a turn (`handoffs.HandOff`'s producer's)."""
+    arrival (`tensor_core`), else a load's; `arrivals` arrive at a turn (`handoffs.HandOff`'s producer's), on
+    each CTA of a pair (`topology`) where its products span one, whose leader waits for both CTAs' roles
+    (the cluster's barrier, as `Accumulators`' read barrier over a pair): each CTA's arrival lands on both
+    CTAs' barriers, so either CTA's role may wait; where `leader`, on the leader's alone, which only the
+    leader's roles may wait on (the partner's never completes): a hand-off to the leader's product warp
+    from both CTAs' roles (a keys-first walk's given lefts, `placed.Tcgen05PairedKeys`)."""
     count: int = 1
     tensor_core: bool = True
     arrivals: int = 1
+    topology: Topology = SINGLE
+    leader: bool = False
 
     def arrived(self, produced: int, released: int) -> "Signals":
         del released  # a signal is only filled
@@ -147,6 +164,10 @@ class Signals:
 
     def scratch(self, target: targets.GpuTarget | None = None):
         del target
+        if self.topology.paired:
+            return plgpu.ClusterBarrier(collective_axes=(rings.CLUSTER,), num_arrivals=self.arrivals,
+                                        num_barriers=self.count, orders_tensor_core=self.tensor_core,
+                                        leader_tracked=self.leader)
         return plgpu.Barrier(num_arrivals=self.arrivals, num_barriers=self.count,
                              orders_tensor_core=self.tensor_core)
 
@@ -390,8 +411,11 @@ def scales_tiled(scales: jax.Array) -> jax.Array:
 
 def scale_memory(tiles: tuple[int, ...], stages: int) -> tuple[int, int]:
     """The tensor memory a ring of `stages` slots of block-scale tiles `tiles` (`scale_tiles`' shape) is
-    copied to: a row a lane, each slot's scales its own columns (`ScaleRing._scales`)."""
-    return (tiles[0] * SCALE_ROWS, stages * tiles[1] * SCALES_A_ROW)
+    copied to: a row a lane, each slot's scales its own columns (`ScaleRing._scales`); a slot of several
+    tiles of rows (a 256-column product's matrix scales) its own tiles of rows, which lie each after the
+    last along tensor memory's columns, so a slot's scales are contiguous columns either way."""
+    rows, columns = tiles[0] * SCALE_ROWS, tiles[1] * SCALES_A_ROW
+    return (rows, stages * columns) if rows == SCALE_ROWS else (stages * rows, columns)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -408,9 +432,11 @@ class ScaleRing(CommittedRing):
         return super().acquire(turn), self._scales(turn)
 
     def _scales(self, turn: rings.Turn):
-        """`turn`'s slot's tensor memory: its columns of `tmem`."""
-        columns = self.tmem.shape[1] // self.smem.shape[0]
-        return self.tmem.at[:, pl.ds(rings.opaque(turn.slot) * columns, columns)]
+        """`turn`'s slot's tensor memory (`scale_memory`): its columns of `tmem`, or its tiles of rows."""
+        slot, slots, (rows, columns) = rings.opaque(turn.slot), self.smem.shape[0], self.tmem.shape
+        if rows == SCALE_ROWS:
+            return self.tmem.at[:, pl.ds(slot * (columns // slots), columns // slots)]
+        return self.tmem.at[pl.ds(slot * (rows // slots), rows // slots), :]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -426,6 +452,19 @@ class PairedScaleRing(PairedRing, ScaleRing):
         if isinstance(tile, rings.Split):
             return super()._copied(tile)
         return tile, self.topology.replicated()
+
+
+def block_scale_views(row_scales: Ref, matrix_scales: Ref, step: Callable[[jax.Array], jax.Array], *,
+                      paired: bool = False) -> dict[str, tuple]:
+    """A block-scaled product's scale rings' views (`ScaleRing`'s, `PairedScaleRing`'s, by their names): its
+    rows' and its matrix's scale tiles at the tile's (`row_scales`, `matrix_scales`, `scales_tiled`'s), a
+    step j's whole tiles at `step(j)`; a pair's rows' split as its rows are (`rings.Paired`), each CTA its own
+    128-row tile's, its matrix's loaded whole by each CTA."""
+    def at(j):
+        return 0, step(j), 0, 0
+
+    return {'a_scales': (row_scales, (lambda j: rings.Paired(at(j), 0)) if paired else at),
+            'b_scales': (matrix_scales, at)}
 
 
 CHUNK_COLUMNS = 64
@@ -519,7 +558,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
             yield first, tuple(self.read(acc, first=first, columns=columns) for acc in accumulators)
 
     def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
-             layout=STORED) -> jax.Array:
+             layout: plgpu_core.SomeLayout = STORED) -> jax.Array:
         # Its columns out of tensor memory in `layout` (an epilogue's, `STORED`, or tensor memory's own,
         # `TMEM`), the load in flight until `wait_load_tmem` (`write` before overwriting tensor memory,
         # `Tensor.release` before releasing an accumulator); zeros for a tile that multiplies nothing. Its
@@ -550,10 +589,18 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         that last wrote them are the role's to await first (a signal their commit arrives at)."""
         self.write(acc, fn(self.read(acc, first=first, columns=columns, layout=layout)), first=first)
 
-    def tensor_memory(self, shape: tuple[int, int], dtype=jnp.float32):
+    def tensor_memory(self, shape: tuple[int, int], dtype=jnp.float32, layout=None):
         """A scoped allocation of a tile of `shape` in tensor memory (`pl.run_scoped`'s), 16-bit elements two
-        to a column; `Accumulator(ref, shape, dtype=dtype)` once scoped."""
-        return plgpu.TMEM(shape, dtype, packed=jnp.dtype(dtype).itemsize < 4)
+        to a column, in `layout` (a `plgpu.TMEMLayout` made for its columns, the accumulator's where None: a
+        pair's 64-row product takes `TMEMLayout.M64_COLLECTIVE_LAYOUT(columns)`, read in
+        `Layout.TCGEN05_M64_COLLECTIVE(columns)`); `Accumulator(ref, shape, dtype=dtype)` once scoped. Over a
+        pair (`topology`) allocated together on both CTAs, as every tensor-memory allocation of a kernel whose
+        products span the pair is: a kernel's tcgen05 instructions take one `.cta_group` (PTX ISA), so Mosaic
+        GPU allocates its tensor memory all one way."""
+        if layout is not None:
+            # A layout states its packing itself (Mosaic GPU refuses both).
+            return plgpu.TMEM(shape, dtype, layout=layout, collective=self.topology.paired)
+        return plgpu.TMEM(shape, dtype, packed=jnp.dtype(dtype).itemsize < 4, collective=self.topology.paired)
 
     def signals(self, count: int = 1, *, by_products: bool = True) -> "Signals":
         """`count` barriers between a program's roles, one a turn, each arrived at once a turn by the product
@@ -681,12 +728,25 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     consumers = 1
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
+    claims_tiles = True  # its issuing warpgroup claims the tiles (`persist`'s `claimed`, `CLAIMING`)
     reads_settled = False  # its load warps' own `persist`
     fixes_up_in_tensor_memory = True  # its partials a chunk of tensor memory at a time (`moved_partials`)
 
     turns = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
     the other."""
+
+    def turned(self, turns: int) -> "Tcgen05Rings | None":
+        # Two turns, or one (CUTLASS's sm100 block-scaled builder's at a 256-column product, whose two turns
+        # and scale rings outgrow tensor memory): its epilogue then reads a tile out before the next tile's
+        # products issue (`Accumulators` of one). One family a count (`_turned`), as caches keyed by it ask.
+        if turns not in (1, 2):
+            return None
+        base = self.untuned or self
+        return base if turns == base.turns else _turned(base, turns)
+
+    untuned: "Tcgen05Rings | None" = None
+    """The family a turned one (`turned`) was made from; None for one at its own turns."""
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
                        interpret: bool, exchange) -> tuple[Callable, Callable] | None:
@@ -761,9 +821,15 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     def stream_tensor_columns(self, blocks: dict, stages: int) -> int:
         # Each block-scale ring's tensor memory as `streams` allocates it (`scale_memory` in `SCALES_LAYOUT`,
         # its rows past 128 and its replication its own columns: `resources.tensor_memory_columns`).
+        memories = [(scale_memory(shape, stages), dtype) for shape, dtype in blocks.values()
+                    if tuple(shape[-2:]) == SCALE_TILE]
+        if any(rows > SCALE_ROWS for (rows, _), _ in memories):
+            # A slot of several tiles of scale rows (a 256-column product's matrix scales) is sliced by its
+            # rows, which the pinned JAX's tensor-memory refs refuse (jax 0.12.2.post22 slices them): more
+            # than all of tensor memory, so no tile takes one.
+            return (generation.gpu_target().tmem_columns or 0) + 1
         return resources.tensor_memory_columns([
-            plgpu.TMEM(scale_memory(shape, stages), dtype, layout=plgpu.TMEMLayout.SCALES_LAYOUT)
-            for shape, dtype in blocks.values() if tuple(shape[-2:]) == SCALE_TILE])
+            plgpu.TMEM(memory, dtype, layout=plgpu.TMEMLayout.SCALES_LAYOUT) for memory, dtype in memories])
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,
@@ -808,26 +874,37 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 else gathered.Committed(**scoped) for name, scoped in allocated.items()}
 
     def persist_schedule(self, consumers: int, width: int, *, summed: bool = False,
-                         rewrites: bool = False, producer: int | None = None) -> handoffs.Schedule:
+                         rewrites: bool = False, producer: int | None = None,
+                         claims: int = 0) -> handoffs.Schedule:
         """A persistent walk's roles: its `consumers` epilogue warpgroups, a rewriting warpgroup where its
         steps' slots are rewritten (`persist`'s `prepared`), and the issuing warpgroup's warps, lowered to
-        `producer` (`handoffs.Schedule.floor`); and its accumulator turns (`turns` of `width` columns,
-        `Accumulators`, their running sums past them where exactly `summed`), which the product warp fills
-        and the epilogue gives back."""
+        `producer` (`handoffs.Schedule.floor`), or the issuing warpgroup whole where its tiles are claimed
+        (a grid index of `claims` places: `CLAIMING`, the claims it hands the epilogue); and its accumulator
+        turns (`turns` of `width` columns, `Accumulators`, their running sums past them where exactly
+        `summed`), which the product warp fills and the epilogue gives back."""
+        if claims and (summed or rewrites or self.topology.paired):
+            raise NotImplementedError("a claiming launch's tiles are one CTA's plain product's: no exact "
+                                      "sums, rewritten steps or pair (the launch control claims a CTA's)")
         rewriting = (handoffs.Role("rewrite", 1),) if rewrites else ()
-        roles = (handoffs.Role("epilogue", consumers), *rewriting, *ISSUING)
+        roles = (handoffs.Role("epilogue", consumers), *rewriting, *((CLAIMING,) if claims else ISSUING))
+        issuer = CLAIMING.name if claims else PRODUCTS.name
+        claimed = ((handoffs.HandOff("claims", persistent.claims(claims), issuer, ("epilogue",)),)
+                   if claims else ())
         return handoffs.Schedule(roles, (handoffs.HandOff(
-            "accumulators", Accumulators(self.turns, self.rows, width, self.topology, running=summed), "mma",
-            ("epilogue",)),), floor=producer)
+            "accumulators", Accumulators(self.turns, self.rows, width, self.topology, running=summed), issuer,
+            ("epilogue",)), *claimed), floor=producer)
 
-    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
+    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
+                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
         del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         # Its accumulator turns' barriers, filled and drained (`persist`), each rewritten ring's slots'
-        # publish barriers (`prepared`), and its tensor memory's address.
-        (accumulators,) = self.persist_schedule(consumers, 0).stated()
-        return ((*accumulators.barriers(), *rings.publish_barriers(rewrites)),
+        # publish barriers (`prepared`), a claiming launch's claims and its cluster launch control's answers
+        # and barriers (`claimed`), and its tensor memory's address: what `persist` scopes.
+        accumulators, *claims = self.persist_schedule(consumers, 0, claims=len(claimed)).stated()
+        return ((*accumulators.barriers(), *(each.scratch() for each in claims),
+                 *rings.publish_barriers(rewrites),
+                 *(persistent.claiming_scratch(claimed).values() if claimed else ())),
                 resources.TMEM_ADDRESS_BYTES)
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
@@ -836,22 +913,24 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 prepared: Callable | None = None, producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
                 once: dict | None = None, whole: bool = False, exchanged: bool = False,
-                settled: frozenset = frozenset()) -> None:
+                settled: frozenset = frozenset(), claimed: tuple = ()) -> None:
         """`mosaic.Family.persist`, its tiles' accumulators turning in tensor memory, no ping-pong
-        (`takes_pingpong`). With `prepared`, `prepared(tile, index, slots)` rewrites each step's slots before
-        its products read them (a kernel gradient's neighbouring groups' rows zeroed), run by a role of its
-        own past the consumers (`warpgroups`: the launch's consumers one more): it waits for each step's
-        loads, rewrites them, publishes them to the tensor cores and arrives at the step's `masked` barrier,
-        which the product warp waits for in the loads' place (a ring of three parties: the producer's loads,
-        the rewrite, the products). With `summed`, an exactly summed launch's (`exact_sums`): each tile's
-        steps `summed` at a time, a window, each window's products into a turn's partials of their own (its
-        first product not accumulating), which the epilogue warpgroup promotes into the tile's running sums in
-        tensor memory (`promoted`: each chunk of the partial and the running sum out, an IEEE add, the sum
-        back) once their commit arrives, freeing the turn for the window after next; the tile's store reads
-        the running sums. Each window is a turn (`persistent.tiled`'s `turns`), so the products of a window
-        run while the epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is
-        its product warp's and its epilogue's apart, its accumulators in tensor memory, so no one role walks a
-        tile's plan whole (`mosaic.Walk.persisted`)."""
+        (`takes_pingpong`). With `claimed`, a grid's axis names, a program a tile, its tiles claimed as it
+        runs by its issuing warpgroup (`CLAIMING`, `_claiming`) and handed to its epilogue. With `prepared`,
+        `prepared(tile, index, slots)` rewrites each step's slots before its products read them (a kernel
+        gradient's neighbouring groups' rows zeroed), run by a role of its own past the consumers
+        (`warpgroups`: the launch's consumers one more): it waits for each step's loads, rewrites them,
+        publishes them to the tensor cores and arrives at the step's `masked` barrier, which the product warp
+        waits for in the loads' place (a ring of three parties: the producer's loads, the rewrite, the
+        products). With `summed`, an exactly summed launch's (`exact_sums`): each tile's steps `summed` at a
+        time, a window, each window's products into a turn's partials of their own (its first product not
+        accumulating), which the epilogue warpgroup promotes into the tile's running sums in tensor memory
+        (`promoted`: each chunk of the partial and the running sum out, an IEEE add, the sum back) once their
+        commit arrives, freeing the turn for the window after next; the tile's store reads the running sums.
+        Each window is a turn (`persistent.tiled`'s `turns`), so the products of a window run while the
+        epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is its product warp's
+        and its epilogue's apart, its accumulators in tensor memory, so no one role walks a tile's plan whole
+        (`mosaic.Walk.persisted`)."""
         del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         self.settling(settled)
@@ -880,14 +959,17 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             return 1 if not summed else (steps + summed - 1) // summed
 
         roles = self.persist_schedule(consumers, width, summed=bool(summed), rewrites=prepared is not None,
-                                      producer=producer)
+                                      producer=producer, claims=len(claimed))
+        handed = len(roles.handoffs)
 
-        def scoped(*allocated):
-            (tensor,) = roles.opened(allocated[:1])
+        def scoped(*allocated, **claiming):
+            tensor, *claims = roles.opened(allocated[:handed])
+            order = persistent.Order(tiles, schedule, axis, claims[0] if claims else None)
             # The product warp reads each step's slots once the rewrite publishes them (`prepared`): each
             # slot's `masked` barrier in its loads' place.
-            masked = dict(zip(opened, allocated[1:1 + len(rewrites)], strict=True)) if rewrites else {}
-            smems = allocated[1 + len(rewrites):]
+            masked = (dict(zip(opened, allocated[handed:handed + len(rewrites)], strict=True)) if rewrites
+                      else {})
+            smems = allocated[handed + len(rewrites):]
             issued = ({name: _published(ring, masked[name]) for name, ring in opened.items()} if masked
                       else opened)
 
@@ -906,7 +988,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             def epilogue(index):
                 visit = self._read_out(self._stores(smems, index, forms), index, tensor, held, running,
                                        issue, finish, summed=summed, accumulators=accumulators)
-                persistent.tiled(tiles, schedule, visit, axis=axis, turns=windows)
+                order.walked(visit, windows)
                 plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 
             def load(index):
@@ -933,12 +1015,46 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                     persistent.tiled(tiles, schedule, rewritten, axis=axis)
 
                 rewriting["rewrite"] = rewrite
-            roles.run(epilogue=epilogue, load=load, mma=issue_all, **rewriting)
+            if claimed:
+                roles.run(epilogue=epilogue, issuing=lambda _: self._claiming(
+                    claimed, claims[0], claiming, schedule, opened, products, tensor, windows, interpret))
+            else:
+                roles.run(epilogue=epilogue, load=load, mma=issue_all, **rewriting)
 
-        (accumulated,) = roles.scratch(generation.gpu_target())
-        # Each ring's slots' rewrites published, a barrier of the ring's own (`prepared`).
-        swizzling.run_scoped(scoped, accumulated, *rings.publish_barriers(rewrites), *staging,
-                             collective_axes="wg")
+        # Each ring's slots' rewrites published, a barrier of the ring's own (`prepared`); a claiming
+        # launch's cluster launch control's (`persistent.claiming_scratch`).
+        swizzling.run_scoped(scoped, *roles.scratch(generation.gpu_target()),
+                             *rings.publish_barriers(rewrites), *staging, collective_axes="wg",
+                             **(persistent.claiming_scratch(claimed) if claimed else {}))
+
+    def _claiming(self, claimed: tuple, claims, allocations, schedule: Callable, opened: dict,
+                  products: Callable, tensor: "Tensor", windows: Callable, interpret) -> None:
+        """A claiming launch's issuing warpgroup (`CLAIMING`): each tile claimed at a warpgroup's semantics
+        and handed to the epilogue (`persistent.claiming`), its first load warp's loads and its product
+        warp's products of it run in its warps, a warp map a tile (no warp reads a claim), then drained."""
+        load, mma = 0, ISSUING[0].count
+        # The first load warp loads every ring whole (a ring spread over the load warps, its first's share).
+        issued = {name: shared for name, ring in opened.items()
+                  if (shared := ring.issued_by(0, 1)) is not None}
+        loads = functools.partial(rings.loads, issued)
+
+        def visit(counter, scheduled, done):
+            @plgpu.warp_map
+            def _(warp):
+                pl.when(warp == load)(lambda: loads(counter, scheduled, done))
+                pl.when(warp == mma)(lambda: products(counter, scheduled, done))
+
+        loaded, computed = persistent.claiming(claimed, claims, allocations, schedule=schedule,
+                                               visit=visit, turns=windows)
+
+        @plgpu.warp_map
+        def drained(warp):
+            def loads_drained():
+                bodies.released(interpret)
+                rings.drain(issued.values(), loaded)
+
+            pl.when(warp == load)(loads_drained)
+            pl.when(warp == mma)(lambda: tensor.drain(computed))
 
     def _read_out(self, store: Callable, index, tensor: "Tensor", held: Callable, running: tuple,
                   issue: Callable, finish: Callable, *, summed: int, accumulators: tuple) -> Callable:
@@ -1083,6 +1199,14 @@ class Tcgen05PairRings(Tcgen05Rings):
     copies_in_pieces = False
 
 
+@functools.cache
+def _turned(family: Tcgen05Rings, turns: int) -> Tcgen05Rings:
+    """`family` taking `turns` accumulator turns (`Tcgen05Rings.turned`): one copy a family and count."""
+    held = copy.copy(family)
+    held.turns, held.untuned = turns, family
+    return held
+
+
 RINGS = Tcgen05Rings()
 """The tcgen05 bundle (`bundles.of` on sm100 and sm103)."""
 
@@ -1169,7 +1293,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # of that width in turn; a narrower group is summed in turn, in its width's one accumulator.
         # The padded tile only where a product is narrower than `PADDED` (a forward at width 256 over 64-key
         # tiles takes none: 8 KB its two consumers' training program needs for its split sums' stage).
-        del tmem_limit
+        # Kept sums a correction warpgroup rescales (`corrects`, at the tensor memory all of it holds) take
+        # its hand-off of each step's factors, a row of the sums' each (`factors`).
         narrow = min((*widths, *ahead, *sums, *together), default=PADDED) < PADDED
         kept = all(self.keeps_sums(width) for width in sums)
         alone = tuple(width for width in together if width < PADDED)
@@ -1186,10 +1311,16 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         grouped = {width: tuple(tuple(accumulator_columns(self.rows, width) for _ in range(count))
                                 for _ in range(consumers))
                    for width, count in concurrent.items()}
+        tmem = {width: tuple(accumulator_columns(self.rows, width) for _ in range(consumers))
+                for width in widths}
+        factors = {}
+        if held and self.rescales_kept:
+            columns = resources.tensor_memory_columns((tmem, later["ahead"] if ahead else {}, held, grouped))
+            limit = (tmem_limit if tmem_limit is not None else generation.gpu_target().tmem_columns) or 0
+            if self.corrects(consumers, columns, limit):
+                factors = {"factors": corrections.factors(self.rows * len(held)).scratch()}
         return {**(later if ahead else {}), **({"sums": held, **settles} if held else {}),
-                **({"together": grouped} if grouped else {}),
-                "tmem": {width: tuple(accumulator_columns(self.rows, width) for _ in range(consumers))
-                         for width in widths},
+                **({"together": grouped} if grouped else {}), **factors, "tmem": tmem,
                 "padded": tuple(plgpu.SMEM((self.rows, PADDED), jnp.bfloat16,
                                            transforms=swizzling.swizzle_transforms(jnp.bfloat16, PADDED))
                                 for _ in range(consumers if narrow else 0)),
@@ -1209,7 +1340,8 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # Its accumulators are tensor memory: its padded right operands, its staged left operands and its
         # barriers are shared memory, as `product_scratch` allocates them.
         return (*scratch["padded"], *(tile for tiles in scratch["lefts"].values() for tile in tiles),
-                scratch["done"], *(scratch[name] for name in ("ahead_done", "settles") if name in scratch))
+                scratch["done"], *(scratch[name] for name in ("ahead_done", "settles") if name in scratch),
+                *scratch.get("factors", ()))
 
     issues_ahead = True
 
@@ -1221,17 +1353,20 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
                 scratch.get("together", {}))
         return resources.tensor_memory_columns(held)
 
+    def _planned(self, name: str, width: int):
+        """The building role's allocations of the `name` plan `width` columns wide (`PADDED` at least) in its
+        program's product scratch (`product_scratch`'s `tmem`, `ahead`), refused where it plans none."""
+        width = max(width, PADDED)
+        if width not in (plan := self._scoped().get(name, {})):
+            raise ValueError(f"{self.name} has no {width}-column {name} accumulator in its program's product "
+                             f"scratch (`product_scratch`'s `{name}`)")
+        return plan[width][mosaic.ROLE.get()]
+
     def _ahead(self, width: int, buffer):
         """The building role's two accumulators `width` columns wide (`PADDED` at least) of a product it
         issues ahead of its read, and accumulator `buffer`'s barrier (`product_scratch`'s `ahead`)."""
-        width = max(width, PADDED)
-        found = self._scoped()
-        if width not in found.get("ahead", {}):
-            raise ValueError(f"{self.name} has no {width}-column product issued ahead in its program's "
-                             "product scratch (`product_scratch`'s `ahead`)")
-        role = mosaic.ROLE.get()
-        tmems = tuple(_addressed_here(tmem, axis=1) for tmem in found["ahead"][width][role])
-        return tmems, found["ahead_done"].at[2 * role + buffer]
+        tmems = tuple(_addressed_here(tmem, axis=1) for tmem in self._planned("ahead", width))
+        return tmems, self._scoped()["ahead_done"].at[2 * mosaic.ROLE.get() + buffer]
 
     def issued_ahead(self, lhs, rhs, shape: tuple[int, int], buffer) -> None:
         # Committed to the accumulator's own barrier, a product pending behind the commit (the commit of row
@@ -1268,13 +1403,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
     def _scratch(self, width: int):
         """The building role's accumulator `width` columns wide (`PADDED` at least) and its barrier
         (`product_scratch`'s)."""
-        width = max(width, PADDED)
-        found = self._scoped()
-        if width not in found["tmem"]:
-            raise ValueError(f"{self.name} has no {width}-column accumulator in its program's product "
-                             f"scratch (`product_scratch`'s widths)")
-        role = mosaic.ROLE.get()
-        return _addressed_here(found["tmem"][width][role], axis=1), found["done"].at[role]
+        return _addressed_here(self._planned("tmem", width), axis=1), self._done()
 
     def _done(self):
         """The building role's barrier of its awaited products (`product_scratch`'s `done`)."""
@@ -1314,6 +1443,33 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # padded accumulator's half-lane tile (`product_scratch`), so its initial value has no place there.
         return width >= PADDED
 
+    def corrects(self, consumers: int, tmem_columns: int, tmem_limit: int) -> bool:
+        # A walk's kept sums (`keeps_sums`) rescaled in place by the correction warpgroup where its family
+        # takes their rescales (`rescales_kept`: the recurrence's states walk, its decay a step's factor,
+        # `CHUNKS_RESCALED`) at no cost to its launch's residency (`corrections.takes_correction`).
+        return corrections.takes_correction(self, consumers, tmem_columns, tmem_limit)
+
+    def write(self, acc: Accumulator, value: jax.Array, *, first: int = 0) -> None:
+        """`value` into the tile's columns from `first` in tensor memory, from the WGMMA layout it was read
+        in: the whole half-lane tile stored, read first where `value` is part of it (its columns are no
+        column slice of the tile's tensor memory, `keeps_sums`), the rest of it as it lies. Awaits any
+        in-flight load of this thread before overwriting tensor memory."""
+        tmem = _tensor_memory(acc)
+        if first or value.shape[-1] != acc.shape[1]:
+            value = _spliced(_read(tmem), value, first)
+        plgpu.wait_load_tmem()
+        plgpu.async_store_tmem(tmem, value.astype(jnp.dtype(acc.dtype)))
+
+    def update(self, acc: Accumulator, fn: Callable[[jax.Array], jax.Array], *, first: int = 0,
+               columns: int | None = None) -> None:
+        """The tile's columns from `first` rewritten in place by `fn` (`corrections.rescaled`'s rescale of a
+        walk's kept sums by a step's factor), the whole tile read once its products are done, stored back
+        with those columns replaced and committed before a later product adds onto it (`_updated`), once
+        however many columns `fn` takes."""
+        count = acc.shape[1] - first if columns is None else columns
+        self._updated(acc, lambda whole: _spliced(whole, fn(*_columns(whole, first, first + count)), first),
+                      interpret=False)
+
     def read(self, acc: Accumulator | jax.Array, *, first: int = 0, columns: int | None = None,
              pending: int = 0) -> jax.Array:
         # Sums kept in tensor memory read once their products are done (`_awaited`).
@@ -1334,16 +1490,27 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         # are they; else every one carried in registers.
         if not shapes or tuple(tile[0].shape[1] for tile in held) != tuple(columns for _, columns in shapes):
             return super().accumulated(segments, start, shapes, interpret, initial)
-        role = mosaic.ROLE.get()
-        accumulators = tuple(Accumulator(_addressed_here(tiles[role], axis=1), (rows, columns),
-                                         accumulate=True, awaited=True)
-                             for tiles, (rows, columns) in zip(held, shapes, strict=True))
+        accumulators = self.held_sums()
         initial = (None,) * len(shapes) if initial is None else initial
         for acc, value in zip(accumulators, initial, strict=True):
             plgpu.async_store_tmem(_tensor_memory(acc), self.zeros(acc.shape) if value is None else value)
         plgpu.commit_tmem()
         carry = rings.looped(segments, start, accumulators)
         return carry, tuple(_read(_tensor_memory(acc)) for acc in accumulators)
+
+    def held_sums(self, role: int | None = None) -> tuple[Accumulator, ...]:
+        """A role's walk sums kept in tensor memory (`product_scratch`'s `sums`, `accumulated`'s), the
+        building role's where None, each a whole accumulator whose products are done at each step's end (the
+        walk's settle): a consumer's sums as the correction warpgroup addresses them."""
+        role = mosaic.ROLE.get() if role is None else role
+        return tuple(Accumulator(_addressed_here(tiles[role], axis=1), (self.rows, tiles[role].shape[1]),
+                                 accumulate=True, awaited=True) for tiles in self._scoped().get("sums", ()))
+
+    def factors(self) -> handoffs.AsyncRef:
+        """The correction warpgroup's hand-off of each step's factors (`product_scratch`'s `factors`, where
+        its launch `corrects`): a row of the kept sums' each, the sums' rows in their order."""
+        scoped = self._scoped()
+        return corrections.factors(self.rows * len(scoped["sums"])).opened(*scoped["factors"])
 
     def _awaited(self, acc: Accumulator) -> Accumulator:
         """`acc` with every product issued into it done: committed and awaited, but where it is already
@@ -1527,6 +1694,21 @@ PADDED = 32
 """The fewest columns a 64-row tcgen05 product takes (`Tcgen05ChunksIssuer._padded`)."""
 
 
+def _spliced(whole: jax.Array, value: jax.Array, first: int) -> jax.Array:
+    """`whole`, a tile read from tensor memory, its columns from `first` replaced by `value`'s: only the
+    columns either side that exist sliced (Mosaic GPU lowers no zero-sized slice of a register array)."""
+    end = first + value.shape[-1]
+    pieces = [*_columns(whole, 0, first), value.astype(whole.dtype), *_columns(whole, end, whole.shape[1])]
+    return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=1)
+
+
+def _columns(tile: jax.Array, first: int, end: int) -> tuple[jax.Array, ...]:
+    """`tile`'s columns from `first` to `end`: the tile itself where they are all of it, none where none."""
+    if first >= end:
+        return ()
+    return (tile,) if (first, end) == (0, tile.shape[1]) else (tile[:, first:end],)
+
+
 def _left_key(depth: int, dtype) -> str:
     """A staged left operand's tile's name in a program's product scratch (`product_scratch`'s lefts)."""
     return f"{depth}:{jnp.dtype(dtype).name}"
@@ -1545,6 +1727,19 @@ def _addressed_here(ref, *, axis: int):
 
 CHUNKS = Tcgen05Chunks()
 """tcgen05's bundle for the recurrence's 64-row chunks."""
+
+
+class Tcgen05ChunksRescaled(Tcgen05Chunks):
+    """tcgen05's chunks whose walk's kept sums take a step's factor in their tensor memory (`rescales_kept`,
+    `update`), by a correction warpgroup where its launch's residency leaves it free (`corrects`): the
+    recurrence's states walk, its decay a step's factor."""
+
+    name = "tcgen05.chunks.rescaled"
+    rescales_kept = True
+
+
+CHUNKS_RESCALED = Tcgen05ChunksRescaled()
+"""tcgen05's chunks for a walk rescaling the sums it keeps (`Tcgen05ChunksRescaled`)."""
 
 _TOGETHER: contextvars.ContextVar[bool] = contextvars.ContextVar("summed_together", default=False)
 """Whether groups summed together are being issued (`Tcgen05ChunksIssuer.summed_together`): a product that

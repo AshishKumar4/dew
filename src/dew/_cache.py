@@ -321,19 +321,19 @@ def _set(name: str, value: Setting) -> None:
     _SET[name] = value
 
 
-_LOWERING_STORE: Callable[[str], None] | None = None
+_LOWERING_STORE: Callable[[str | None], None] | None = None
 _LOWERING_DIRECTORY: str | None = None
 _LOWERING_LOCK = threading.Lock()
 
 
-def lowering_store(install: Callable[[str], None]) -> None:
-    """Register the kernels' lowering store when their report loads. A process may have configured its
-    cache first. The cache itself imports no kernels, so its users' code digests stay independent of them."""
+def lowering_store(install: Callable[[str | None], None]) -> None:
+    """Register the kernels' lowering store when their report loads: its process's memory alone until a cache
+    directory is named (`keep_lowerings`), which a process may have configured first. The cache itself imports
+    no kernels, so its users' code digests stay independent of them."""
     global _LOWERING_STORE
     with _LOWERING_LOCK:
         _LOWERING_STORE = install
-        if _LOWERING_DIRECTORY is not None:
-            install(_LOWERING_DIRECTORY)
+        install(_LOWERING_DIRECTORY)
 
 
 def keep_lowerings(path: str | None = None) -> None:
@@ -488,12 +488,26 @@ def kernel_picks_path(device_kind: str) -> str:
 _CONTEXTS: list = []
 
 
-def _context(default_value=None):
+UNPRICED_STATES: set[int] = set()
+"""The places in JAX's trace context of Dew's contexts no price or kernel's name states (`_context`'s
+`priced`): a model's placement, remat and projection roles, which its code reads as it chooses its launches
+and no launch's body reads, so a kernel launched alike under two of them is one kernel."""
+
+
+def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
     registered, so the contexts a trace reads are carried whole to a trace in another thread (`carried`):
-    each holds per thread, which a copied context does not carry."""
+    each holds per thread, which a copied context does not carry. One not `priced` is left out of a price's
+    and a kernel's name's context (`UNPRICED_STATES`), found at its place by a value of its own."""
+    from jax._src import config as jax_config
+
     context = jax.make_user_context(default_value)
     _CONTEXTS.append(context)
+    if not priced:
+        marker = object()
+        with context(marker):
+            states = jax_config.trace_context()
+        UNPRICED_STATES.add(next(at for at, value in enumerate(states) if value is marker))
     return context
 
 
@@ -558,40 +572,40 @@ outside any, keyed on as `WHOLE` is: a projection mapped per shard reads it as i
 identity states it with JAX's trace context, and a program traced under one placement is never run under
 another."""
 
-GATHERED = _context(default_value=False)
+GATHERED = _context(default_value=False, priced=False)
 """Whether the step traced keeps each layer's gathered weights for its backward
 (`dew.nn.residuals.keeping_gathered`), keyed on as `PLACING` is: its remat policies and its products'
 routes read it as they trace, so a program traced keeping them is never run where the plan gathers them
 again, nor the other way, a jitted callee's trace among them."""
 
-TIED_AT_LAYER = _context(default_value=False)
+TIED_AT_LAYER = _context(default_value=False, priced=False)
 """Whether the layer tracing had its weights tied by its decoder stack at the layer before's input
 (`dew.nn.sharding.tied_at_layer`), keyed on as `GATHERED` is: a projection mapped per shard reads it as it
 traces, leaving out its own tie, so a program traced under a stack's tie is never run where nothing ties."""
 
-LOOP_GATHERED = _context(default_value=False)
+LOOP_GATHERED = _context(default_value=False, priced=False)
 """Whether the step traced reads a looped decoder's block gathered once by its plan's choice
 (`dew.nn.backbones.looping.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its loop
 reads it as it traces, so a program traced reading the block where it lies is never run where the plan
 gathers it, nor the other way."""
 
-REPLICAS_APART = _context(default_value=())
+REPLICAS_APART = _context(default_value=(), priced=False)
 """The replica axes of the mesh a step traces on whose replicas sit on hosts apart
 (`dew.newton_schulz.spread_on`), keyed on as `GATHERED` is: Muon's spread reads it as it traces, iterating a
 set every replica holds alike within each such replica, so a program traced for one mesh's links is never
 run for another's."""
 
-RECOMPUTED = _context(None)
+RECOMPUTED = _context(None, priced=False)
 """The residuals a decoder block's remat rung has the layers that compute them recompute
 (`dew.nn.residuals.recomputing`), None outside a rung, keyed on as `GATHERED` is: a delta rule, log-linear
 attention, a memory and a gated MLP read it as they trace, so a checkpointed callable traced under one rung
 is never replayed from JAX's trace cache under another."""
 
-RETAINED = _context(())
+RETAINED = _context((), priced=False)
 """The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
 `RECOMPUTED` is."""
 
-REMATTED = _context(default_value=False)
+REMATTED = _context(default_value=False, priced=False)
 """Whether an enclosing block checkpoint (`dew.nn.backbones.decoder_block`'s `_rematted`) replays the
 forward in backward, keyed on as `GATHERED` is: attention routing reads it beside `RETAINED` as it traces,
 so a trace cached under one replay or retention state is never replayed under another (row 15878)."""
@@ -682,7 +696,7 @@ NUMERICS = _context(None)
 (`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
 run's numerics, its outputs' dtype and its ops' forms, traces again under another's."""
 
-PROJECTION_ROLE = _context(None)
+PROJECTION_ROLE = _context(None, priced=False)
 """The role of the projections a trace is in (`dew.nn.numerics.projection_role`), None outside any, keyed on
 as `NUMERICS` is: the run's low-precision recipe reads it as a projection traces (`recipe_role`), so a
 projection jitted under one role (an MLP's, which the recipe takes) traces again under another's (a

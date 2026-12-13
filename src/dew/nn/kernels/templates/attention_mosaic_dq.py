@@ -97,7 +97,8 @@ def _dq_allocations(family: mosaic.Family, config: BackwardTiles, width: int, va
     # The logits' and dP's products read the keys and values transposed.
     swizzles = {**transposed_swizzles(config, "keys", "values"),
                 **dict.fromkeys(hooked, swizzling.UNSWIZZLED),
-                **(placed.walked_swizzles(QUERIES_FIRST, dtype, block_k) if family.places_on_role else {})}
+                **(placed.walked_swizzles(QUERIES_FIRST, dtype, block_k, blocks) if family.places_on_role
+                   else {})}
     streams = walk_streams(family, blocks, hooked, stages, consumers, swizzles, QUERIES_FIRST)
     return scoped, streams, after
 

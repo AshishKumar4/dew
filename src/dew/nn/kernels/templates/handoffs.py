@@ -17,7 +17,7 @@ from jax.experimental.mosaic.gpu.utils import WARPS_IN_WARPGROUP as WARPS
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import targets
-from dew.nn.kernels.templates import resources, rings
+from dew.nn.kernels.templates import resources, rings, swizzling
 from dew.nn.kernels.templates.bodies import MOVES, RESIDENT
 
 
@@ -66,26 +66,38 @@ class HandOff:
 
 
 @dataclasses.dataclass(frozen=True)
-class Buffers:
-    """A `HandOff`'s shape for values one compute role gives another (Tawa's asynchronous reference: FA4's
-    softmax handing its scales to its correction, a GEMM's epilogue its staged tile): a ring of `count`
-    shared-memory buffers of `block` `dtype`, a full barrier each, which the producing role arrives at once
-    a turn's value is stored, and an empty barrier each, which the roles that give the turn back arrive at
-    once they have read it; their arrivals stated by those roles (`HandOff`, `arrived`)."""
+class Slots:
+    """A ring of `count` shared-memory buffers of `block` `dtype` one role fills and others give back, its
+    barriers' arrivals stated by those roles (`HandOff`, `arrived`): `produced` a turn's fill, `released`
+    its give-back; `tensor_core` orders its barriers with the tensor core."""
     count: int
     block: tuple[int, ...]
     dtype: Any
     produced: int = 1
     released: int = 1
+    tensor_core: bool = False
 
-    def arrived(self, produced: int, released: int) -> Buffers:
+    def arrived(self, produced: int, released: int) -> Slots:
         return dataclasses.replace(self, produced=produced, released=released)
+
+
+@dataclasses.dataclass(frozen=True)
+class Buffers(Slots):
+    """A `HandOff`'s shape for values one compute role gives another (Tawa's asynchronous reference: FA4's
+    softmax handing its scales to its correction, a GEMM's epilogue its staged tile): `Slots`, a full
+    barrier each, which the producing role arrives at once a turn's value is stored, and an empty barrier
+    each, which the roles that give the turn back arrive at once they have read it. `tensor_core` orders its
+    barriers with the tensor core, the producer's tensor-memory stores before a put committed with it
+    (`mosaic_sm100.Signal.published`'s), where the put passes on work in tensor memory too (FA4's factor, its
+    step's weights written beside it)."""
 
     def scratch(self, target: targets.GpuTarget | None = None) -> tuple:
         del target
         return (plgpu.SMEM((self.count, *self.block), self.dtype),
-                plgpu.Barrier(num_arrivals=self.produced, num_barriers=self.count),
-                plgpu.Barrier(num_arrivals=self.released, num_barriers=self.count))
+                plgpu.Barrier(num_arrivals=self.produced, num_barriers=self.count,
+                              orders_tensor_core=self.tensor_core),
+                plgpu.Barrier(num_arrivals=self.released, num_barriers=self.count,
+                              orders_tensor_core=self.tensor_core))
 
     def opened(self, slots, full, empty) -> AsyncRef:
         return AsyncRef(self, slots, full, empty)
@@ -93,12 +105,12 @@ class Buffers:
 
 @dataclasses.dataclass(frozen=True)
 class AsyncRef:
-    """Opened buffers (`Buffers.opened`): the producing role stores a turn's value once the turn `count`
-    before is given back (`put`); a reading role waits for it (`get`), reads the buffer it answers, in its
-    threads or by an asynchronous unit (a product, a TMA store: `put` fences the stores for them), and gives
-    it back (`release`); past its last put the producer drains the give-backs (`drain`). A turn is a counter
-    round the ring (`rings.Turn`), its buffer its remainder."""
-    shape: Buffers
+    """Opened buffers (`Buffers.opened`): the producing role stores a turn's value (an array, or a tuple of
+    scalars a place each) once the turn `count` before is given back (`put`); a reading role waits for it
+    (`get`), reads the buffer it answers, in its threads or by an asynchronous unit (a product, a TMA store:
+    `put` fences the stores for them), and gives it back (`release`); past its last put the producer drains
+    the give-backs (`drain`). A turn is a counter round the ring (`rings.Turn`), its buffer its remainder."""
+    shape: Slots
     slots: Any
     full: Any
     empty: Any
@@ -109,22 +121,112 @@ class AsyncRef:
     def put(self, turn: rings.Turn, value) -> None:
         pl.when(turn.counter >= self.shape.count)(lambda: plgpu.barrier_wait(
             self.empty.at[turn.slot], phase=turn.rotation - 1))
-        self.slots[turn.slot] = value
+        if isinstance(value, tuple):
+            # Scalars, one a place of the buffer (a grid index's).
+            for place, each in enumerate(value):
+                self.slots[turn.slot, place] = each
+        else:
+            self.slots[turn.slot] = value
         plgpu.commit_smem()
+        if self.shape.tensor_core:
+            plgpu.commit_tmem()
         plgpu.barrier_arrive(self.full.at[turn.slot])
 
     def get(self, turn: rings.Turn):
-        plgpu.barrier_wait(self.full.at[turn.slot], phase=turn.rotation)
-        return self.slots.at[turn.slot]
+        return _slot_once(self.full, self.slots, turn)
 
     def release(self, turn: rings.Turn) -> None:
         plgpu.barrier_arrive(self.empty.at[turn.slot])
+
+    def given_back(self, turn: rings.Turn) -> None:
+        """The producing role's wait for `turn`'s buffer given back (`release`), where what it does next reads
+        what the reading role did before it gave it back (the recurrence's write product onto the sums its
+        correction warpgroup rescaled); a later `put` or `drain` waits on that phase done."""
+        plgpu.barrier_wait(self.empty.at[turn.slot], phase=turn.rotation)
 
     def drain(self, turns) -> None:
         """The producing role's wait, past its last of `turns` puts, for the give-backs no later put waited
         for (`rings.drained`), so every empty barrier ends at the phase its waiters saw and a later scope's
         barriers over the same shared memory start clean."""
         rings.drained((self.empty,), turns, self.shape.count)
+
+
+def _slot_once(barrier, slots, turn: rings.Turn):
+    """`turn`'s slot of `slots` once `barrier`'s slot for it completes the turn's phase."""
+    plgpu.barrier_wait(barrier.at[turn.slot], phase=turn.rotation)
+    return slots.at[turn.slot]
+
+
+@dataclasses.dataclass(frozen=True)
+class PeerBuffers(Slots):
+    """Buffers a CTA pair's compute roles fill together for the leader's collective products to read
+    (`Slots`' ring of `count` slots of `block` `dtype`): each CTA's producing role writes a part of its
+    own CTA's slot and the same part of its peer's (Mosaic GPU's `async_store_smem`, st.async, its bytes
+    landing on the peer's barrier: a 2-CTA backward's dS, each CTA's query half of both CTAs' slots).
+    A slot's full barrier, its CTA's own, tensor-core ordered so a peer's store arrives at it once a
+    warpgroup, completes at both CTAs' `produced` roles' arrivals, each giving one locally and one through
+    its peer store (`given`); one role of each CTA then states its slot filled on the leader's barrier
+    (`filled`, a leader-tracked cluster barrier), which the leader's issuer waits on before its products read
+    both CTAs' slots (`get`); its products' commit gives the slot back on both CTAs at once (`release`, the
+    `released` arrivals of the issuing role), so neither CTA rewrites a slot a product still reads."""
+    tensor_core: bool = True
+
+    def scratch(self, target: targets.GpuTarget | None = None) -> tuple:
+        del target
+        # A peer's store is a swizzled tile's (`async_store_smem` stores a tiled, swizzled ref).
+        swizzle = swizzling.swizzle_for(self.dtype, self.block[-1])
+        return (plgpu.SMEM((self.count, *self.block), self.dtype,
+                           transforms=swizzling.swizzle_transforms(self.dtype, swizzle)),
+                plgpu.Barrier(num_arrivals=2 * self.produced, num_barriers=self.count,
+                              orders_tensor_core=self.tensor_core),
+                plgpu.Barrier(num_arrivals=self.released, num_barriers=self.count,
+                              orders_tensor_core=self.tensor_core),
+                plgpu.ClusterBarrier(collective_axes=(rings.CLUSTER,), num_arrivals=1,
+                                     num_barriers=self.count, orders_tensor_core=self.tensor_core,
+                                     leader_tracked=True))
+
+    def opened(self, slots, full, empty, ready) -> PeerRef:
+        return PeerRef(self, slots, full, empty, ready)
+
+
+@dataclasses.dataclass(frozen=True)
+class PeerRef(AsyncRef):
+    """Opened peer buffers (`PeerBuffers.opened`): each CTA's producing roles give a turn their CTA's part
+    and their peer's (`given`), one role of each CTA states its slot filled (`filled`), the leader's issuer
+    waits for both (`get`) and its products' commit gives the slot back on both CTAs (`release`); past
+    their last turn the producing roles drain the give-backs (`drain`)."""
+    ready: Any
+
+    def given(self, turn: rings.Turn, own, peer, *, at: tuple = (), peer_index,
+              cluster_axis: str = rings.CLUSTER) -> None:
+        """`own` into part `at` of this CTA's slot and `peer` into the same part of its peer's (`peer_index`
+        along `cluster_axis`), once the turn `count` before is given back (by the leader's commit, on both
+        CTAs at once): its own stores fenced for the tensor core and arrived, the peer's landing with their
+        bytes on the peer's full barrier."""
+        pl.when(turn.counter >= self.shape.count)(lambda: plgpu.barrier_wait(
+            self.empty.at[turn.slot], phase=turn.rotation - 1))
+        part = self.slots.at[(turn.slot, *at)]
+        part[...] = own
+        plgpu.commit_smem()
+        plgpu.barrier_arrive(self.full.at[turn.slot])
+        plgpu.async_store_smem(peer, part, self.full.at[turn.slot], cluster_idx=peer_index,
+                               cluster_dim=cluster_axis)
+
+    def filled(self, turn: rings.Turn) -> None:
+        """One role of each CTA's statement, on the leader's barrier, that its CTA's slot holds both CTAs'
+        parts (its full barrier's phase complete)."""
+        _slot_once(self.full, self.slots, turn)
+        plgpu.barrier_arrive(self.ready.at[turn.slot])
+
+    def get(self, turn: rings.Turn):
+        """The leader's issuer's wait for both CTAs' slots filled (`filled`), its own slot then, which its
+        collective products read beside its peer's."""
+        return _slot_once(self.ready, self.slots, turn)
+
+    def release(self, turn: rings.Turn) -> None:
+        """The leader's issuer's give-back of the slot once the products it issued have read it: their commit,
+        arriving on both CTAs' empty barriers."""
+        plgpu.tcgen05_commit_arrive(self.empty.at[turn.slot], collective_axis=rings.CLUSTER)
 
 
 @dataclasses.dataclass(frozen=True)

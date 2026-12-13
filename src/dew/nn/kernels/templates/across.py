@@ -227,19 +227,56 @@ def summed_across_pair(value, scratch: dict, store: Callable) -> None:
     barrier are the scope's, not an earlier scope's allocations over the same shared memory. A collective
     backward's partials (dQ's of a 2-CTA dK/dV walk) reach one global add instead of two. One sum a scope
     (`pair_summing`'s): a scope's buffer holds one tile's part."""
-    rank = jax.lax.axis_index(rings.CLUSTER)
-    plgpu.barrier_arrive(scratch['entered'])
-    plgpu.barrier_wait(scratch['entered'])
+    def stored(total) -> None:
+        store(total)
 
-    @pl.when(rank == 1)
-    def _():
+    _across_pair(value, scratch, stored, lambda: None)
+
+
+def _across_pair(value, scratch: dict, leader: Callable, partner: Callable):
+    """The pair's one protocol, `summed_across_pair`'s and `total_across_pair`'s: once both CTAs are in the
+    scope (`entered`), the partner's part stored into the leader's `part` through distributed shared memory,
+    its bytes completing the leader's `landed`, which the leader waits on before it adds; then the leader's
+    continuation on the total (`leader(total)`), the partner's on nothing (`partner()`), each's value
+    returned in its CTA."""
+    def leading():
+        plgpu.barrier_wait(scratch['landed'].at[0])
+        return leader(value + scratch['part'][...])
+
+    def partnering():
         plgpu.async_store_smem(value, scratch['part'], scratch['landed'].at[0], cluster_idx=jnp.int32(0),
                                cluster_dim=rings.CLUSTER)
+        return partner()
 
-    @pl.when(rank == 0)
-    def _():
-        plgpu.barrier_wait(scratch['landed'].at[0])
-        store(value + scratch['part'][...])
+    plgpu.barrier_arrive(scratch['entered'])
+    plgpu.barrier_wait(scratch['entered'])
+    return jax.lax.cond(jax.lax.axis_index(rings.CLUSTER) == 0, leading, partnering)
+
+
+def pair_totaling(shape: tuple[int, ...]) -> dict:
+    """`total_across_pair`'s allocations for `pl.run_scoped`, in each CTA of a pair alike: `pair_summing`'s,
+    and the buffer the leader's total lands in in the partner, with the barrier its bytes complete."""
+    return {**pair_summing(shape), 'total': plgpu.SMEM(shape, jnp.float32),
+            'returned': plgpu.Barrier(num_arrivals=1, num_barriers=1)}
+
+
+def total_across_pair(value, scratch: dict) -> jax.Array:
+    """A tile's two fp32 parts, one in each CTA of a pair (`value`), added on the leader
+    (`summed_across_pair`) and the total handed back to the partner through its distributed shared memory,
+    so both hold it: a row wider than one CTA's shared memory reduced over a pair (QuACK's cluster
+    reduction), each CTA then mapping its own half by the row's total. Its scratch (`pair_totaling`'s) serves
+    total after total: the partner stores its next part only once the leader's total for this one, sent after
+    the leader read this part, has landed, and the leader its next total only once that part has."""
+    def leader(total):
+        plgpu.async_store_smem(total, scratch['total'], scratch['returned'].at[0],
+                               cluster_idx=jnp.int32(1), cluster_dim=rings.CLUSTER)
+        return total
+
+    def partner():
+        plgpu.barrier_wait(scratch['returned'].at[0])
+        return scratch['total'][...]
+
+    return _across_pair(value, scratch, leader, partner)
 
 
 MERGED_REGISTERS = 64

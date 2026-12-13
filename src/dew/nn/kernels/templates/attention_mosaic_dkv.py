@@ -17,6 +17,7 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_gradient as gradient,
     band,
+    handoffs,
     mosaic,
     mosaic_sm100,
     outputs,
@@ -107,17 +108,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     blocks: dict[str, tuple] = {"queries": ((block_q, width), dtype),
                                 "douts": ((block_q, value_width), dtype)}
     if config.fused:
-        # A fused launch's (`_dkv_step`'s `add_dq`): each consumer's score cotangents staged for dQ's
-        # product, their transpose its left operand, and its dQ tile's stage for the add; a placed walk's
-        # a ring of `REDUCED` slots of half a stage's columns each, a barrier a slot for its fill (the
-        # compute warpgroup's arrival) and one for its free (the reducer's), `_PlacedDq`.
-        scoped.append(family.staged_memory((consumers, block_k, rows), dtype))
-        if family.places_on_role:
-            scoped += [family.staged_memory((consumers, REDUCED, rows, out_width // REDUCED), jnp.float32),
-                       *(tuple(plgpu.Barrier(num_arrivals=1, num_barriers=REDUCED) for _ in range(consumers))
-                         for _ in range(2))]
-        else:
-            scoped.append(family.staged_memory((consumers, rows, width), jnp.float32))
+        scoped += _fused_dq_allocations(family, consumers, block_k, rows, width, out_width, dtype)
     if config.staged_logits:
         # One slot's queries taken by the power, which the first consumer stages for every consumer's share,
         # and the two turns that order its writes against their products' reads (`_staged_logits`): the
@@ -127,6 +118,8 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
                    family.schedule(consumers)]
     else:
         blocks["logits"] = ((block_q, width), dtype)
+    if family.pairs_product:
+        blocks = _paired_blocks(blocks, family.cluster, columns)
     if tiled:
         query_first = _query_first_grad(family, tuple(kind for kind, _ in params))
         dims = (rows, block_k) if query_first else (block_k, rows)
@@ -140,10 +133,76 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     # A tile parameter's blocks of one key block's, the one holder a launch streaming them takes
     # (`MosaicBackward.legal`).
     hooked = score_streams(family, params, "queries", block_k, block_q)
+    products = keys_first(family)
     swizzles = {**swizzles, **dict.fromkeys(hooked, swizzling.UNSWIZZLED),
-                **(placed.walked_swizzles(KEYS_FIRST, dtype, block_q) if family.places_on_role else {})}
-    streams = walk_streams(family, blocks, hooked, stages, consumers, swizzles, KEYS_FIRST)
+                **(placed.walked_swizzles(products, dtype, block_q, blocks) if family.places_on_role else {})}
+    streams = walk_streams(family, blocks, hooked, stages, consumers, swizzles, products)
     return scoped, streams, after
+
+
+def _fused_dq_allocations(family: mosaic.Family, consumers: int, block_k: int, rows: int, width: int,
+                          out_width: int, dtype) -> list:
+    """A fused launch's scoped allocations (`_dkv_step`'s `add_dq`): each consumer's score cotangents staged
+    for dQ's product, their transpose its left operand, and its dQ tile's stage for the add; a placed walk's
+    a ring of `REDUCED` slots of half a stage's columns each, a barrier a slot for its fill (the compute
+    warpgroup's arrival) and one for its free (the reducer's), `_PlacedDq`. A pair's
+    (`placed.Tcgen05PairedKeys.dq_issued`) its score cotangents exchanged in place of staged ones
+    (`handoffs.PeerBuffers`, a slot a turn: each CTA's half of the step's queries of both key blocks), its
+    ring one slot a consumer of its step's whole dQᵀ (`placed.PAIRED_DQ_WIDTH` rows, each CTA's half: a
+    pair's 64-row accumulator's registers stored whole, which Mosaic GPU slices no column of; each consumer
+    a step in two, which the reducer's add of the last frees), then each CTA's half of the head's columns of
+    both key blocks (`placed.PAIR_KEYS`) and a barrier a block for their copies."""
+    if not family.places_on_role:
+        return [family.staged_memory((consumers, block_k, rows), dtype),
+                family.staged_memory((consumers, rows, width), jnp.float32)]
+    depth = 1 if family.pairs_product else REDUCED
+    signals = [tuple(plgpu.Barrier(num_arrivals=1, num_barriers=depth) for _ in range(consumers))
+               for _ in range(2)]
+    if not family.pairs_product:
+        return [family.staged_memory((consumers, block_k, rows), dtype),
+                family.staged_memory((consumers, depth, rows, out_width // depth), jnp.float32), *signals]
+    pair = family.cluster
+    return [handoffs.PeerBuffers(placed.TURNS, (pair, block_k, rows // pair), dtype).scratch(),
+            family.staged_memory((consumers, depth, placed.PAIRED_DQ_WIDTH // pair, rows), jnp.float32),
+            *signals, family.staged_memory((pair, block_k, width // pair), dtype), family.load_barriers(pair)]
+
+
+def _exchange_opened(scoped: tuple) -> handoffs.PeerRef:
+    """A fused pair's exchanged score cotangents opened (`_fused_dq_allocations`' first: its slots, their
+    full and empty barriers and the leader's ready barrier)."""
+    slots, *barriers = scoped
+    count, *block = slots.shape
+    return handoffs.PeerBuffers(count, tuple(block), slots.dtype).opened(slots, *barriers)
+
+
+def _paired_blocks(blocks: dict, pair: int, columns: int) -> dict:
+    """The streams of a pair's keys-first walk (`PAIRED_KEYS_FIRST`) from one CTA's `blocks`, a slot each
+    CTA's half of the pair's block (`_paired_views`): its ahead products' (`Sᵀ`'s queries by the power,
+    `dPᵀ`'s output cotangents) half of a step's rows, the right operand's columns of products over the pair;
+    its kept products' (dK's queries, dV's output cotangents, `DOUT_COLUMNS`) half of the launch's share of
+    their columns (`columns` shares), the right operand's columns too."""
+    (rows, width), dtype = blocks["queries"]
+    (_, value_width), _ = blocks["douts"]
+    return {"logits": ((rows // pair, width), dtype), "douts": ((rows // pair, value_width), dtype),
+            "queries": ((rows, width // columns // pair), dtype),
+            DOUT_COLUMNS: ((rows, value_width // columns // pair), dtype)}
+
+
+def _paired_views(views: dict, shares: tuple) -> dict:
+    """A pair's stream views (`_paired_blocks`), each step the pair's block (`rings.Paired`: twice a slot
+    along its axis) from one CTA's `views` (`_views_of`'s, a step a query tile): its ahead products' along
+    their rows, its kept products' its launch's column `shares` of the queries and output cotangents along
+    their columns."""
+    (q_first, q_share), (v_first, v_share) = shares
+
+    def along(name: str, axis: int, columns: tuple[int, int] | None = None):
+        ref, _ = views[name]
+        ref = ref if columns is None else ref.at[:, pl.ds(*columns)]
+        return ref, lambda step: rings.Paired((step, 0), axis)
+
+    return {"logits": along("logits", 0), "douts": along("douts", 0),
+            "queries": along("queries", 1, (q_first, q_share)),
+            DOUT_COLUMNS: along("douts", 1, (v_first, v_share))}
 
 
 def _dkv_step(walk: _Backward, resident: tuple, rows_of, coords_of, params_of, store_tiles, shares, part,
@@ -224,10 +283,36 @@ def dq_halves(width: int) -> tuple[int, ...]:
 
 
 FUSED_DQ = (mosaic.Product("keys", placed.DQ, "staged"),)
+
+PAIRED_FUSED_DQ = (mosaic.Product(placed.EXCHANGED, placed.DQ, placed.PAIR_KEYS),)
+"""A fused pair's dQᵀ `= Kᵀ dSᵀ` (`placed.Tcgen05PairedKeys.dq_issued`): its left each CTA's half of both
+blocks' keys' columns, its right the exchanged score cotangents."""
+
+
+def dq_widths(family: mosaic.Family, width: int, step: int) -> tuple[int, ...]:
+    """A fused walk's dQ accumulators' columns (`placed.Tcgen05Walked.product_scratch`'s `widths`): one CTA's
+    halves of the head's `width` columns (`dq_halves`), a pair's one dQᵀ of its `step` queries."""
+    return (step,) if family.pairs_product else dq_halves(width)
+
+
 KEYS_FIRST = (mosaic.Product("logits", placed.SCORES, "keys", transposed=True, ahead=True),
               mosaic.Product("douts", placed.COTANGENTS, "values", transposed=True, ahead=True),
               mosaic.Product("douts", placed.DV, placed.SCORES, accumulate=True),
               mosaic.Product("queries", placed.DK, placed.COTANGENTS, accumulate=True))
+
+DOUT_COLUMNS = "dout_columns"
+"""A pair's stream of the output cotangents dV's product reads (`PAIRED_KEYS_FIRST`), each CTA half of their
+columns, apart from `dPᵀ`'s, each CTA half of their rows (`_paired_blocks`)."""
+
+PAIRED_KEYS_FIRST = (*KEYS_FIRST[:2], mosaic.Product(DOUT_COLUMNS, placed.DV, placed.SCORES, accumulate=True),
+                     KEYS_FIRST[3])
+"""`KEYS_FIRST` over a pair (`placed.Tcgen05PairedKeys`): its right operands split along the columns of each
+product, the output cotangents' two ways (`DOUT_COLUMNS`)."""
+
+
+def keys_first(family: mosaic.Family) -> tuple[mosaic.Product, ...]:
+    """The products of `family`'s keys-first walk (`placed.Tcgen05KeysFirst`), over a pair's or one CTA's."""
+    return PAIRED_KEYS_FIRST if family.pairs_product else KEYS_FIRST
 
 
 def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, carry, accumulators, *,
@@ -248,13 +333,22 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
         family.write(weights, mosaic.unscaled_part(narrowed), first=first)
         (cotangent,) = algebra.formed_parts(logits * walk.grad_scale, pulled.dtype, accurate=False, rows=True)
         family.write(pulled, mosaic.unscaled_part(cotangent), first=first)
-    if dq_added is not None:
+    paired = isinstance(family, placed.Tcgen05PairedKeys) and dq_added is not None
+    if dq_added is not None and not paired:
         # Stage score cotangents from tensor memory in swizzled layout (`mosaic_sm100.STORED`), since
         # Mosaic GPU layout inference rejects direct stores from tensor-memory row layout.
         plgpu.commit_tmem()
         dq_added.staged(slots.turn)[...] = family.read(pulled, layout=mosaic_sm100.STORED)
         plgpu.commit_smem()
     family.given(slots)
+    if dq_added is not None and isinstance(family, placed.Tcgen05PairedKeys):
+        # A pair's exchanged past its lefts' hand-off, which the exchange's wait for the peer's stores would
+        # hold back (`placed.Tcgen05PairedKeys.exchanged`): its key block's half of the step's queries each
+        # CTA's, read from tensor memory as staged.
+        half = tiles.block_q // family.cluster
+        family.exchanged(slots, _exchange_opened(dq_added.stages[0]),
+                         tuple(family.read(pulled, first=at * half, columns=half, layout=mosaic_sm100.STORED)
+                               for at in range(family.cluster)))
     if dq_added is not None:
         dq_added.added(family.dq_read(slots), q_first, slots)
     return carry, accumulators
@@ -275,20 +369,34 @@ class _PlacedDq:
     def staged(self, turn: int):
         return self.stages[0].at[turn]
 
+    @property
+    def depth(self) -> int:
+        """Its ring's slots a consumer (`_fused_dq_allocations`: `REDUCED`, a pair's one)."""
+        return self.stages[1].shape[1]
+
     def pieces(self) -> tuple[tuple[int, int], ...]:
-        """`(first_col, count)` chunks across `dq_halves` matching `stores.column_spans`."""
+        """`(first_col, count)` chunks across `dq_halves` matching `stores.column_spans`; a pair's across the
+        step's queries, dQᵀ's columns (`placed.Tcgen05PairedKeys.dq_issued`)."""
         columns, found, first = self.stages[1].shape[-1], [], 0
+        if self.walk.program.family.pairs_product:
+            return tuple(stores.column_spans(self.walk.program.tiles.block_q, columns))
         for half in dq_halves(self.dq_ref.shape[-1]):
             found += [(first + at, count) for at, count in stores.column_spans(half, columns)]
             first += half
         return tuple(found)
 
     def _turn(self, ordinal, piece: int):
-        return rings.Turn.of(ordinal * len(self.pieces()) + piece, REDUCED)
+        return rings.Turn.of(ordinal * len(self.pieces()) + piece, self.depth)
 
     def _view(self, q_first, turn: int = 0):
         row, head = self.place
-        return self.dq_ref.at[turn, row, pl.ds(q_first, self.walk.program.tiles.block_q), head]
+        family, block_q = self.walk.program.family, self.walk.program.tiles.block_q
+        if family.pairs_product:
+            # Its CTA's half of the head's columns of dQᵀ (its rows: `_dkv_launched` transposes it).
+            half = placed.PAIRED_DQ_WIDTH // family.cluster
+            columns = pl.ds(mosaic.cluster_index(family.cluster) * half, half)
+            return self.dq_ref.at[turn, row, head, columns, pl.ds(q_first, block_q)]
+        return self.dq_ref.at[turn, row, pl.ds(q_first, block_q), head]
 
     def added(self, halves: tuple, q_first, slots) -> None:
         """Write dQ `halves` into the reducer ring (or add directly under interpret mode)."""
@@ -306,8 +414,8 @@ class _PlacedDq:
         written = [piece for half in halves for _, piece in stores.column_chunks(half, stage.shape[-1])]
         for index, piece in enumerate(written):
             turn = self._turn(ordinal, index)
-            before = rings.Turn.of(turn.counter - REDUCED, REDUCED)
-            pl.when(turn.counter >= REDUCED)(lambda before=before, slot=turn.slot: plgpu.barrier_wait(
+            before = rings.Turn.of(turn.counter - self.depth, self.depth)
+            pl.when(turn.counter >= self.depth)(lambda before=before, slot=turn.slot: plgpu.barrier_wait(
                 emptied.at[slot], phase=before.rotation))
             stage.at[slots.turn, turn.slot][...] = piece
             plgpu.commit_smem()
@@ -327,6 +435,10 @@ class _PlacedDq:
             # The add before the one just issued read: its slot free (the walk's first has none before it).
             pl.when(last >= 0)(lambda: plgpu.barrier_arrive(emptied.at[last]))
 
+        # Its adds in flight past the one just issued: the ring's slots but one (a ring of one slot frees
+        # each once read, which the consumer's next fill of it awaits).
+        pending = self.depth - 1
+
         def step(ordinal, last):
             # Mark the reducer's step index per turn (`mosaic.step_index`) so emission counts each reducer's
             # trips accurately rather than as a single program-level trip; turns use the raw ordinal.
@@ -339,9 +451,12 @@ class _PlacedDq:
                 plgpu.barrier_wait(filled.at[turn.slot], phase=turn.rotation)
                 plgpu.copy_smem_to_gmem(stage.at[role, turn.slot], view.at[:, pl.ds(first, columns)],
                                         reduction_op="add")
-                plgpu.wait_smem_to_gmem(1, wait_read_only=True)
-                freed(last)
-                last = jnp.asarray(turn.slot, jnp.int32)
+                plgpu.wait_smem_to_gmem(pending, wait_read_only=True)
+                if pending:
+                    freed(last)
+                    last = jnp.asarray(turn.slot, jnp.int32)
+                else:
+                    plgpu.barrier_arrive(emptied.at[turn.slot])
             return last
 
         last = lax.fori_loop(0, self._steps(lo, hi, role), step, jnp.int32(-1))
@@ -350,10 +465,13 @@ class _PlacedDq:
         plgpu.wait_smem_to_gmem(0)
 
     def drained(self, lo, hi, role: int) -> None:
-        """Await final `emptied` signals for `role`'s ring before exiting or reusing SMEM."""
+        """Await final `emptied` signals for `role`'s ring before exiting or reusing SMEM; a pair's exchanged
+        slots' give-backs too (`handoffs.PeerRef.drain`: the leader's commits, which no later step awaits)."""
         if self.walk.interpret:
             return
-        rings.drained((self.stages[3][role],), self._steps(lo, hi, role) * len(self.pieces()), REDUCED)
+        rings.drained((self.stages[3][role],), self._steps(lo, hi, role) * len(self.pieces()), self.depth)
+        if self.walk.program.family.pairs_product:
+            _exchange_opened(self.stages[0]).drain(hi - lo)
 
 
 def _weighed(walk: _Backward, coords: algebra.Coords, scored: tuple, dtypes: tuple, *,
@@ -546,7 +664,7 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
               for array, (_, share) in zip((key, value), shares, strict=True))
     tile_walk = TileWalk((queries, keys_padded), (tiles.block_q, tiles.block_k),
                          holders(family, consumers), keyed=True,
-                         common=family.feeds_itself or tiles.staged_logits)
+                         common=family.feeds_itself or tiles.staged_logits or family.pairs_product)
     widths = ((width if walk.fused else 0) + shares[0][1] + shares[1][1]
               + (value_width if shares[0][0] == 0 else 0))
     return walk.kernel(entry, query, out_type=(dk, dv), grid=grid, grid_names=grid_names, name=name,
@@ -596,7 +714,7 @@ def _group_dkv_walk(walk: _Backward, streams, named: dict, score_refs, stat_refs
     for g in range(group):
         head_g = kv_head * group + g
         _, streams_g = _query_streams(family, streams, named, (score_refs, walk.kinds), row, head_g,
-                                      heads=heads)
+                                      heads=heads, shares=shares)
         step_g = _consumer_step(
             _relayed(walk, relay, 0), (row, head_g), k_first, 0, 0, part, stage, shares,
             query_first=query_first, refs=refs, statistics=_stat_rows(family, stat_refs, row, head_g))
@@ -654,22 +772,25 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         k_smem, v_smem, out_smem, dv_smem, rows_smem, k_loaded, v_loaded, *rest = held
         relay, rest = (rest[-1:], rest[:-1]) if family.relay_shape(block_k, count) else ([], rest)
         tile_stage, rest = (rest[-1], rest[:-1]) if tiled else (None, rest)
-        fused_n = (4 if placing else 2) if walk.fused else 0
+        fused_n = ((6 if family.pairs_product else 4) if placing else 2) if walk.fused else 0
         fused_stages, logits_stages = rest[:fused_n], rest[fused_n:]
         row, head = batch_head(family, heads, grid, grid_names)
         named = {"queries": q_ref, "douts": do_ref, **({} if l_ref is None else {"logits": l_ref})}
         views, streams_opened = ({}, streams) if group_dkv else _query_streams(
-            family, streams, named, (score_refs, kinds), row, head, heads=heads)
+            family, streams, named, (score_refs, kinds), row, head, heads=heads, shares=shares)
         pair_first = family.program_index("k_tiles") * pair
+        # A pair's CTAs walk every tile either's keys read (`TileWalk.common`), its products over both's.
         streamed = _streamed([program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
-                              for index in range(holders(family, consumers))])
+                              for index in range(holders(family, consumers))], walked=family.pairs_product)
         ring = _PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head)) if placing and walk.fused else None
         def consumer(index):
             holder, kv_head = 0 if split or placing else index, head if group_dkv else lax.div(head, group)
-            k_first, loads = pair_first + holder * block_k, index == 0 if split or placing else True
-            _query_tile_loaded(family, (k_ref, v_ref), (k_smem, v_smem), (k_loaded, v_loaded),
-                               (row, kv_head), k_first, holder, issued=loads)
-            lo, hi = (streamed if program.tiles.staged_logits
+            # Its keys: a pair's CTA's own block of the pair's, the slot of `holder` (`_query_tile_loaded`).
+            own = mosaic.cluster_index(family.cluster) if family.pairs_product else holder
+            k_first, loads = pair_first + own * block_k, index == 0 if split or placing else True
+            _resident_loaded(walk, (k_ref, v_ref), (k_smem, v_smem, k_loaded, v_loaded), (row, kv_head),
+                             (pair_first, holder), staged=fused_stages, issued=loads)
+            lo, hi = (streamed if program.tiles.staged_logits or family.pairs_product
                       else program.readers(k_first, q_steps, spans_of, row)[:2])
             part = (index * count, count) if split else (0, block_q)
             stage = (*logits_stages, index) if logits_stages else None
@@ -706,20 +827,19 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             _keys_stored(family, (dk, dv, *key_sums), (*outs, *(ref.at[row, head, span] for ref in key_refs)),
                          (out_smem, dv_smem, rows_smem), after, index=index, widths=value_width == width)
             return None
-        reached = functools.partial(program.readers, pair_first, q_steps, spans_of, row)
         return scheduled_roles(family, consumers, consumer, functools.partial(
             family.stream, streams_opened, views, *streamed), functools.partial(
-            _keys_first_issued, walk, streams_opened, reached, first=streamed[0],
+            _keys_first_issued, walk, streams_opened, streamed,
             resident=(k_smem, v_smem, k_loaded, v_loaded), staged=fused_stages, shares=shares),
-            reducer=None if ring is None else lambda role: ring.reduced(*reached()[:2], role))
+            reducer=None if ring is None else lambda role: ring.reduced(streamed[0], streamed[1], role))
 
-    scoped, rings, after = _dkv_allocations(family, program.tiles, width, value_width, query.dtype,
-                                            stages=stages, columns=program.tiles.columns, tiled=tiled,
-                                            params=param_types(map(Side, score_params, kinds)))
-    products = placed_scratch(family, block_q, query.dtype, dq_halves(width) if walk.fused else (),
-                              tuple(share for _, share in shares))
+    scoped, allocated, after = _dkv_allocations(family, program.tiles, width, value_width, query.dtype,
+                                                stages=stages, columns=program.tiles.columns, tiled=tiled,
+                                                params=param_types(map(Side, score_params, kinds)))
+    products = placed_scratch(family, block_q, query.dtype, dq_widths(family, width, block_q) if walk.fused
+                              else (), tuple(share for _, share in shares))
     def entry(*refs):
-        summed = family.scoped(functools.partial(body, *refs), *scoped, streams=rings,
+        summed = family.scoped(functools.partial(body, *refs), *scoped, streams=allocated,
                                after_walks=tuple(after), **products)
         if summed is not None:
             first = 9 + len(leaves) + walk.fused
@@ -734,23 +854,66 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                          dq_shape=query.shape, dkv_heads=kv_heads if group_dkv else heads)
 
 
-def _keys_first_issued(walk: _Backward, streams, reached: Callable, walked: placed.Tcgen05Walked, *, first,
+def _keys_first_issued(walk: _Backward, streams, streamed: tuple, walked: placed.Tcgen05Walked, *,
                        resident: tuple, staged, shares: tuple) -> None:
-    """Issue keys-first `KEYS_FIRST` (and optional `FUSED_DQ`) products ahead on role-placed families."""
+    """Issue keys-first (`keys_first`, and optional `FUSED_DQ`) products ahead on role-placed families over
+    the tiles the program streams (`streamed`); a pair's products read their column shares as their views
+    take them (`_paired_views`), one CTA's as a share of its slots' columns."""
     k_smem, v_smem, k_loaded, v_loaded = resident
-    lefts = {"keys": k_smem.at[0], "values": v_smem.at[0], **({"staged": staged[0]} if walk.fused else {})}
-    walked.issuing(streams, KEYS_FIRST + (FUSED_DQ if walk.fused else ()), *reached()[:2], first=first,
-                   lefts=(lefts,), ready=(k_loaded.at[0], v_loaded.at[0]),
-                   shares={placed.DK: shares[0], placed.DV: shares[1]})
+    lefts, fused, ready = {"keys": k_smem.at[0], "values": v_smem.at[0]}, (), [k_loaded.at[0], v_loaded.at[0]]
+    if walk.fused and walked.pairs_product:
+        # A pair's dQᵀ (`PAIRED_FUSED_DQ`): each CTA's half of both blocks' keys' columns, once copied, and
+        # the exchanged score cotangents (`_fused_dq_allocations`' order).
+        exchanged, _, _, _, pair_keys, pair_loaded = staged
+        lefts |= {placed.PAIR_KEYS: pair_keys, placed.EXCHANGED: _exchange_opened(exchanged)}
+        fused, ready = PAIRED_FUSED_DQ, [*ready, *(pair_loaded.at[block] for block in range(walked.cluster))]
+    elif walk.fused:
+        lefts, fused = lefts | {"staged": staged[0]}, FUSED_DQ
+    walked.issuing(streams, keys_first(walked) + fused, *streamed, first=streamed[0], lefts=(lefts,),
+                   ready=tuple(ready),
+                   shares={} if walked.pairs_product else {placed.DK: shares[0], placed.DV: shares[1]})
+
+
+def _resident_loaded(walk: _Backward, refs: tuple, held: tuple, place: tuple, at: tuple, *, staged,
+                     issued) -> None:
+    """A dK/dV program's resident tiles copied in (`issued` by the warpgroup that copies them): its keys and
+    values (`refs`, into `held`'s slots against its barriers) at its holder's key block from `at`'s
+    `(pair_first, holder)` (`_query_tile_loaded`), and a fused pair's dQᵀ left from its `staged`
+    allocations (`_pair_keys_loaded`)."""
+    family, (pair_first, holder) = walk.program.family, at
+    k_smem, v_smem, k_loaded, v_loaded = held
+    _query_tile_loaded(family, refs, (k_smem, v_smem), (k_loaded, v_loaded), place,
+                       pair_first + holder * walk.program.tiles.block_k, holder, issued=issued)
+    if family.pairs_product and walk.fused:
+        _pair_keys_loaded(family, refs[0], tuple(staged[4:]), place, pair_first, issued=issued)
+
+
+def _pair_keys_loaded(family: mosaic.Family, k_ref, scoped: tuple, place: tuple, pair_first, *,
+                      issued=True) -> None:
+    """A fused pair's dQᵀ left (`placed.PAIR_KEYS`): each key block of the pair from `pair_first` copied
+    into its slot, each CTA its half of the block's columns (`rings.Split` along them) against the block's
+    barrier, which the leader's product warp awaits (`_keys_first_issued`)."""
+    (pair_keys, loaded), (row, head) = scoped, place
+    _, block_k, half = pair_keys.shape
+
+    def view(block: int):
+        rows = pl.ds(pair_first + block * block_k, block_k)
+        width = half * family.cluster
+        return rings.Split(k_ref.at[head_slice(family, row, head, rows, k_ref.dtype, width=width)], 1)
+
+    family.loaded(tuple((view(block), pair_keys.at[block], loaded.at[block])
+                        for block in range(family.cluster)), issued=issued)
 
 
 def _query_streams(family: mosaic.Family, streams, named: dict, score: tuple, row, head, *,
-                   heads: int) -> tuple[dict, dict]:
-    """A dK/dV program's views of its query streams (`named`'s refs, `_views_of`) beside those of its score
-    hook's parameters that ride them (`score`, their refs and kinds: `score_views`, at the program's key
-    tile), and its streams opened with them."""
+                   heads: int, shares: tuple) -> tuple[dict, dict]:
+    """A dK/dV program's views of its query streams (`named`'s refs, `_views_of`; a pair's at its column
+    `shares`, `_paired_views`) beside those of its score hook's parameters that ride them (`score`, their refs
+    and kinds: `score_views`, at the program's key tile), and its streams opened with them."""
     refs, kinds = score
     views = _views_of(family, named, row, head, heads=heads)
+    if family.pairs_product:
+        views = _paired_views(views, shares)
     if riding(family, kinds, "queries"):
         views |= score_views(family, refs, kinds, "queries", row, head, family.program_index("k_tiles"))
     return views, family.opened(streams, views)
@@ -808,7 +971,13 @@ def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], 
     batch, queries, heads, width = dq_shape
     copies = walk.consumers if walk.interpret else 1
     dq_axes = head_slice(family, batch, heads, queries, jnp.float32)
-    dq = jax.new_ref(launches.filled((copies, *dq_axes, width), jnp.float32, *operands[:4]))
+    # A pair's dQᵀ, as its reducer adds it, the head's columns before its queries (`_PlacedDq._view`):
+    # tensor memory's rows, which no store of the pair's transposes, a TMA add's box its queries innermost.
+    restored = (0, 1, 3, 2) if head_first(family, jnp.float32) else (0, 3, 1, 2)
+    dq_axes, dq_order = (((batch, heads, width, queries), restored) if family.pairs_product
+                         else ((*dq_axes, width), None))
+    dq = jax.new_ref(launches.filled((copies, *dq_axes), jnp.float32, *operands[:4]))
     dk, dv = launch(*operands, dq, *grads)
-    return (head_unlayout(family, stacked.added(dq), heads),
+    summed = stacked.added(dq)
+    return (head_unlayout(family, summed if dq_order is None else jnp.transpose(summed, dq_order), heads),
             head_unlayout(family, dk, dkv_heads), head_unlayout(family, dv, dkv_heads))

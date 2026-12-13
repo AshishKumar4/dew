@@ -187,8 +187,7 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
     which a reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
     (`rules.least`), each extent's power of two (`rules.log2_of`) and each reduction's length's
     (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
-    if registered:
-        graph.register(*registered)
+    _bind.register(graph, *registered)
     binder = _bind.Binder(graph)
     bound = binder.bind
     holds, sets, shape_vec = _bind.holds, _bind.sets, _bind.shape_vec
@@ -245,16 +244,21 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
     # two is finite wherever the program is. A bound over an unbounded operand would bound nothing: the
     # program's value may sit far below it while a new intermediate overflows (0.5 x + 0.5 y at 3e38
     # against 0.5 (x + y)), so an unbounded value has none (`terms.Magnitude`).
-    floats = [jnp.finfo(dtype).max for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)]
-    if floats:
-        # The largest power of two under the float's largest, exactly (float64's log2 rounds to 1024); the
-        # least normal power of the narrowest float, its smallest normal's.
-        facts.append(sets(rules.reach, to=math.frexp(float(min(floats)))[1] - 1))
-        narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
-                        key=lambda dtype: jnp.finfo(dtype).minexp)
+    floating = [dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)]
+    if floating:
+        # The narrowest float's reach (`reach_of`); the least normal power of the narrowest float, its
+        # smallest normal's.
+        facts.append(sets(rules.reach, to=min(map(reach_of, floating))))
+        narrowest = max(floating, key=lambda dtype: jnp.finfo(dtype).minexp)
         facts.append(sets(rules.least, to=int(jnp.finfo(narrowest).minexp)))
     binder.register(*facts)
     return binder.handles
+
+
+def reach_of(dtype) -> int:
+    """A float's reach (`rules.reach`'s, of the narrowest float a program holds): the largest power of two
+    under its largest value, exactly (float64's log2 rounds to 1024)."""
+    return math.frexp(float(jnp.finfo(dtype).max))[1] - 1
 
 
 def reduced(region: terms.Region, term: terms.Term) -> tuple[int, bool] | None:

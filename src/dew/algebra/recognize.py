@@ -34,7 +34,6 @@ import jax.numpy as jnp
 import numpy as np
 from egglog import eq
 from jax._src import core as jax_core
-from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache
@@ -256,16 +255,18 @@ def _digest(value) -> Hashable:
 
 def _chosen(index: fusion.Index, places: tuple[int, ...], members: Sequence[Candidate],
             accurate: bool) -> int | None:
-    """Share one canonical trace of a region and its eligible declarations.
+    """Share one canonical trace of a region and the declarations a kernel of Dew's takes (`taken`).
 
-    Prefer an identical program, then prove the remaining equalities together.
-    Only a proven candidate needs a training probe. A failed probe leaves the
-    other equivalent candidates eligible.
+    Prefer an identical program, then prove the remaining equalities together. A declaration no kernel takes
+    is never traced: one the call refuses may not trace at the region's types at all (a fill's selection
+    under an Explicit axis, its fill unplaced beside its sharded mask; an attention under a sequence axis's
+    Manual mesh), and the joint trace of every candidate's would fail with it. Only a proven candidate needs
+    a training probe. A failed probe leaves the other equivalent candidates eligible.
     """
-    selected = [i for i, member in enumerate(members) if member.taken()]
+    selected = [number for number, member in enumerate(members) if member.taken()]
     if not selected:
         return None
-    candidates = [members[i] for i in selected]
+    candidates = [members[number] for number in selected]
     for local in _equalities(index, places, candidates, accurate):
         training = candidates[local].training_ok
         if training is None or training():
@@ -586,12 +587,15 @@ def _constants(index: fusion.Index) -> frozenset[jcore.Var]:
 
 
 def _barriers(index: fusion.Index) -> frozenset[int]:
-    """Places of equations no recognized region may hold (effects, `BARRIERS`, and a move between meshes,
-    `_moved`), cached once on `index`."""
+    """Places of equations no recognized region may hold and no walk of the body's values crosses (effects,
+    `BARRIERS`, an equation reading or making a value of no array type, `forms.of_arrays`: a ref's read,
+    write or making, a token's, and a move between meshes, `_moved`), cached once on `index`: every walk
+    (`_walked`, `_slice`, `_sources`) stops at them, so each value it finds is an array (`forms.aval`'s)."""
     if index.analysis.barriers is None:
         index.analysis.barriers = frozenset(
             place for place, equation in enumerate(index.jaxpr.eqns)
-            if equation.effects or _binds(equation, BARRIERS) or _moved(equation))
+            if equation.effects or _binds(equation, BARRIERS) or not forms.of_arrays(equation)
+            or _moved(equation))
     return index.analysis.barriers
 
 
@@ -603,8 +607,8 @@ def _moved(equation: jcore.JaxprEqn) -> bool:
     if len(equation.invars) != 1 or len(equation.outvars) != 1:
         return False
     (source,), (made,) = equation.invars, equation.outvars
-    return (isinstance(source, jcore.Var) and isinstance(source.aval, ShapedArray)
-            and isinstance(made.aval, ShapedArray) and source.aval.sharding.mesh != made.aval.sharding.mesh)
+    return (isinstance(source, jcore.Var) and forms.of_arrays(equation)
+            and aval(source).sharding.mesh != aval(made).sharding.mesh)
 
 
 _UNIT_LAYOUTS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p)
@@ -613,7 +617,8 @@ _UNIT_LAYOUTS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_
 
 def _unit_layout(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` only inserts or removes size-1 axes without changing non-unit extents."""
-    if equation.primitive not in _UNIT_LAYOUTS or len(equation.invars) != 1 or len(equation.outvars) != 1:
+    if (equation.primitive not in _UNIT_LAYOUTS or len(equation.invars) != 1 or len(equation.outvars) != 1
+            or not forms.of_arrays(equation)):
         return False
     source = equation.invars[0]
     if not isinstance(source, jcore.Var):
@@ -876,19 +881,19 @@ def _summed_rows(index: fusion.Index, anchor: jcore.Var) -> list[jcore.Var]:
 def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]:
     """`var` and the values it is made from by up to `reach` equations of one operand each (a scale by a
     constant, a cast, a layout, an activation), farthest first: a value made from the body's constants and
-    literals alone (a mask of iotas, a table it closed over, `_constants`) none of them, nor one past a move
-    between meshes (`_moved`: a call reading it would be typed on the mesh it left, beside the values the
-    region makes on its own). Read nearest first, the values an operand a region reads may be bound as, the
-    call's own casts and layouts of it the region's equations (a weight cast and broadcast along the rows, a
-    gate's activation)."""
-    chain, current = [var], var
+    literals alone (a mask of iotas, a table it closed over, `_constants`) none of them, nor one past a
+    barrier (`_barriers`: a ref read, whose operand is no array; a move between meshes, where a call reading
+    it would be typed on the mesh it left, beside the values the region makes on its own). Read nearest
+    first, the values an operand a region reads may be bound as, the call's own casts and layouts of it the
+    region's equations (a weight cast and broadcast along the rows, a gate's activation)."""
+    chain, current, barriers = [var], var, _barriers(index)
     for _ in range(reach):
         place = index.producer.get(current)
-        if place is None:
+        if place is None or place in barriers:
             break
         operands = list(dict.fromkeys(atom for atom in index.jaxpr.eqns[place].invars
                                       if isinstance(atom, jcore.Var) and atom not in _constants(index)))
-        if len(operands) != 1 or _moved(index.jaxpr.eqns[place]):
+        if len(operands) != 1:
             break
         current = operands[0]
         chain.append(current)
@@ -1203,15 +1208,15 @@ def _state_source_dtype(index: fusion.Index, var: jcore.Var):
         if not eq_.invars:
             break
         src = eq_.invars[0]
-        if not isinstance(src.aval, ShapedArray):
+        if not forms.is_array(src):
             break
         if eq_.primitive in _STATE_PASSTHROUGH:
             if not isinstance(src, jcore.Var):
                 break
             cur = src
         elif (eq_.primitive is jax.lax.convert_element_type_p
-              and dtype_lossless_in(src.aval.dtype, current)):
-            current = src.aval.dtype
+              and dtype_lossless_in(aval(src).dtype, current)):
+            current = aval(src).dtype
             if not isinstance(src, jcore.Var):
                 break
             cur = src
@@ -1257,6 +1262,18 @@ def _fla_layout(common) -> _KernelLayout:
     return common_dt, nmant, int(limits.minexp) - int(limits.nmant), recurrence.CHUNK_SIZE
 
 
+def _tpu_layout() -> _KernelLayout:
+    """`(inter_dtype, inter_nmant, stored_sub_exp, chunk_size)` for the TPU Pallas scan
+    (`ssd.unrated_tpu_scan`): it runs in fp32 (`ssd.ssd_kernel_runs` takes no other scan), its products at
+    least as exact as IEEE fp32 (`ssd._mm`), in the chunk a recognized call takes
+    (`recurrence.CHUNK_SIZE`)."""
+    from dew.nn.kernels import recurrence
+
+    limits = jnp.finfo(jnp.float32)
+    return (jnp.dtype(jnp.float32), int(limits.nmant), int(limits.minexp) - int(limits.nmant),
+            recurrence.CHUNK_SIZE)
+
+
 def _lossless_in_layout(src_dtype, inter_dtype, inter_nmant: int, stored_sub_exp: int) -> bool:
     """Whether every finite value of `src_dtype` is exact in a kernel layout `(inter_dtype, inter_nmant,
     stored_sub_exp)`."""
@@ -1273,24 +1290,32 @@ def _norm_bits(bound: terms.Magnitude, apart: terms.Apart, half_key_bits: int) -
     return 0 if apart.unit_norm else bound + half_key_bits
 
 
+def _recurrence_admissible(options, facts) -> bool:
+    """Whether a recurrence candidate's operands hold the bounds every kernel layout reads, which
+    `_recurrence_bounded` takes as read: its state, queries, keys, values and any write rate each bounded and
+    finite, its query scale in (0, 1]. One that fails holds no layout's, so it is no candidate
+    (`_recurrence_candidates`)."""
+    hooks, roles, _ = options
+    scale = hooks.scale
+    read = [facts[0], *(facts[index] for name, index in roles if name != "log_decay")]
+    return (all(bound is not None and apart.finite for bound, apart in read)
+            and (scale is None or (math.isfinite(scale) and 0.0 < scale <= 1.0)))
+
+
 def _recurrence_bounded(options, facts, layout: _KernelLayout, state, source_dtype, seq_len: int) -> bool:
-    """Read the bounds in exactly the operand order used by the selected kernel."""
+    """Read the bounds in exactly the operand order used by the selected kernel, of a candidate whose operands
+    are admissible (`_recurrence_admissible`, asked as it was made)."""
     hooks, roles, out_dtype = options
-    scale, delta, decay = hooks.scale, hooks.delta, hooks.decay
+    delta, decay = hooks.delta, hooks.decay
     inter_dtype, inter_nmant, stored_sub_exp, chunk_size = layout
     state_dtype, key_width = state.dtype, state.shape[-2]
-    state_bound, state_apart = facts[0]
+    state_bound = facts[0][0]
     operands = {name: facts[index] for name, index in roles}
     q_bound, q_apart = operands["query"]
     k_bound, k_apart = operands["key"]
     v_bound, v_apart = operands["value"]
     has_beta = "beta" in operands
     beta_bound, beta_apart = operands.get("beta", (None, terms.NOWHERE))
-    if (state_bound is None or q_bound is None or k_bound is None or v_bound is None
-            or not (state_apart.finite and q_apart.finite and k_apart.finite and v_apart.finite)
-            or (scale is not None and (not math.isfinite(scale) or scale <= 0.0 or scale > 1.0))
-            or (has_beta and (beta_bound is None or not beta_apart.finite))):
-        return False
     inter_info, out_info = jnp.finfo(inter_dtype), jnp.finfo(out_dtype)
     if inter_nmant < int(out_info.nmant):
         return False
@@ -1462,14 +1487,16 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
 
 
 def _recurrence_route_admits(call, operands, options, facts, source_dtype, common, seq_len) -> bool:
-    """Check the actual forward and pullback layouts after proving token equivalence."""
+    """Check the actual forward and pullback layouts after proving token equivalence: the Mosaic template's as
+    its launch held them, fla's at the operands' common dtype, the TPU Pallas scan's fp32 (`_tpu_layout`)."""
     layouts = set()
     for vjp in (False, True):
         admitted, kernels, captured = _recurrence_kernels(call, operands, options, vjp=vjp)
         if not admitted:
             return False
         for kernel in kernels:
-            layout = captured if kernel == "mosaic_gpu" else _fla_layout(common) if kernel == "fla" else None
+            layout = (captured if kernel == "mosaic_gpu" else _fla_layout(common) if kernel == "fla"
+                      else _tpu_layout() if kernel == "tpu" else None)
             if layout is None:
                 return False
             layouts.add(layout)
@@ -1526,6 +1553,8 @@ def _recurrence_candidates(
                         continue
                     for scale in scales:
                         hooks = recurrence.Hooks(decay=decay, scale=scale, delta=delta, write_gate=write_gate)
+                        if not _recurrence_admissible((hooks, roles, ys_aval.dtype), operand_facts):
+                            continue
                         declared = functools.partial(_recurrence_step_declared, hooks=hooks, roles=roles,
                                                      out_dtype=ys_aval.dtype)
                         call = functools.partial(_recurrence_chunk_call, hooks=hooks, roles=roles,
@@ -1566,8 +1595,7 @@ def _recurrences(index: fusion.Index, place: int) -> Iterator[Candidate]:
         return
     scan_body = equation.params["jaxpr"]
     inner = scan_body.jaxpr
-    if not all(isinstance(var.aval, ShapedArray)
-               for var in (*operands, *equation.outvars, *inner.invars, *inner.outvars)):
+    if not all(map(forms.is_array, (*operands, *equation.outvars, *inner.invars, *inner.outvars))):
         return
     xs = operands[1:]
     state_var, final_var, ys_var = operands[0], equation.outvars[0], equation.outvars[1]

@@ -34,9 +34,9 @@ its row's name also times."""
 
 INLINE = "inline"
 """The word a site's run inline reports its seconds under (`costed`, running.py's `judging`): what the whole
-of its draws and its judgement took in one task, which can only show a site too long to run so
-(`inline_seconds` qualifies one); a run that decided at its first look drew neither its later seeds nor its
-weighed check."""
+of its draws and its judgement took in one task, on the slowest class serving the sites (`on_slowest`), which
+can only show a site too long to run so (`inline_seconds` qualifies one); a run that decided at its first look
+drew neither its later seeds nor its weighed check."""
 
 
 def costed(task: str, word: str) -> str:
@@ -383,27 +383,41 @@ TOOK = re.compile(r"(?P<span>.+\.(?:weighed_)?took-\d+)-(?P<host>.+)")
 """A timing of `took_word`'s: the site's tasks of one count of units (`span`), and the class they ran on."""
 
 
-def slowest(timings: Mapping[str, float]) -> float:
-    """How many times its measured seconds a site's map task takes on the slowest CPU class that served the
-    sites' map tasks, by their judges' timings (`took_word`, armada's file timings): each class's against the
-    class that ran the most sites' tasks of a count, read off the timings and never named, whose seconds a
+def paces(timings: Mapping[str, float]) -> dict[str, float]:
+    """How many times its measured seconds a site's map task takes on each CPU class that served the sites'
+    map tasks, by their judges' timings (`took_word`, armada's file timings): each class's against the class
+    that ran the most sites' tasks of a count, read off the timings and never named (1), whose seconds a
     site's medians are (`timed`), a site's tasks of one count of units against the same count's there, the
-    median of those ratios its pace; 1 where no class ran slower or none beside it. A task drawing past its
-    mark's declared count fits `SITE_TARGETS` on that class (`Cost.cut`): placed there it is no longer than a
-    declared one on the common class (train 1598: the EPYC 7713s, 239 of its 5,151 tasks, took a median 1.98
-    times the 9684Xs' seconds)."""
+    median of those ratios its pace; a class no such count was timed on beside it is left out."""
     spans: dict[str, dict[str, float]] = {}
     for key, seconds in timings.items():
         if (found := TOOK.fullmatch(key)) is not None and seconds > 0:
             spans.setdefault(found["span"], {})[found["host"]] = seconds
     counts = collections.Counter(host for held in spans.values() for host in held)
     if not counts:
-        return 1.0
+        return {}
     common = min(counts, key=lambda host: (-counts[host], host))
-    paces = [statistics.median(ratios) for host in counts if host != common
-             if (ratios := [held[host] / held[common] for held in spans.values()
-                            if {host, common} <= held.keys()])]
-    return max([1.0, *paces])
+    return {common: 1.0, **{host: statistics.median(ratios) for host in counts if host != common
+                            if (ratios := [held[host] / held[common] for held in spans.values()
+                                           if {host, common} <= held.keys()])}}
+
+
+def slowest(timings: Mapping[str, float]) -> float:
+    """How many times its measured seconds a site's map task takes on the slowest CPU class that served the
+    sites' map tasks (`paces`); 1 where no class ran slower or none beside it. A task drawing past its
+    mark's declared count fits `SITE_TARGETS` on that class (`Cost.cut`): placed there it is no longer than a
+    declared one on the common class (train 1598: the EPYC 7713s, 239 of its 5,151 tasks, took a median 1.98
+    times the 9684Xs' seconds)."""
+    return max([1.0, *paces(timings).values()])
+
+
+def on_slowest(seconds: float, host: str, timings: Mapping[str, float]) -> float:
+    """`seconds` a task took on CPU class `host`, as the slowest class serving the sites' map tasks would take
+    them (`slowest` over `host`'s own pace, `paces`), a class no site's tasks were timed on counted as the
+    common one: what a run inline reports (running.py's `judging`), so a run on a fast class never clears a
+    site a slower class runs past its cap (row 16571)."""
+    by_host = paces(timings)
+    return seconds * max([1.0, *by_host.values()]) / by_host.get(host, 1.0)
 
 
 MAX_INPUTS = 1000

@@ -96,6 +96,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     STEPS: ClassVar[tuple[int, ...] | None] = None
     """The depths its stage takes where its stage is its own (a packed matrix's decode,
     `MosaicPackedGmm`); None: its family's (`mosaic.Family.depths`)."""
+    CLAIMS: ClassVar[bool] = True
+    """Whether its launch schedules a claimed tile through its grid and `persist` (`Tiles.claimed`,
+    `mosaic_gpu.gmm`'s); else a fixed wave of programs walks its tiles, a claimed tile refused (the kernel
+    gradient's, `mosaic_tgmm.tgmm`)."""
 
     def eligible_tile(self, ba, target) -> tiling.Tiles | None:
         """The tile the launch takes the call at on `target` (`derived`), None where it takes no tile or the
@@ -261,6 +265,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             plain += pricing.tgmm_prefetch_registers(family, config, ba=ba, target=target)
         plain += pricing.bounded_registers(family, config, dtype, dense=bool(ba.arguments.get('dense')),
                                            staged_rows=self.STAGED_ROWS)
+        if (self.STAGED_ROWS and family.feeds_itself and family.operands_in_registers
+                and (self._steps(ba, config, family, tailed=merging) or 0) > 1):
+            # A consumer-fed bundle's kernel gradient whose walk states its steps (static trips, a dense
+            # call's untailed walk, `mosaic_tgmm.tgmm_states_steps`) and has a step after its first holds
+            # that next step's right block beside a step's fragments, as its compiled kernels do; its
+            # grouped walk, its trips traced, holds none.
+            cotangent = jnp.dtype(ba.arguments['cotangent'].dtype).itemsize
+            plain += -(-config.block_k * columns * cotangent // (4 * resources.THREADS))
         accumulator = -(-config.share * columns // resources.THREADS)
         # Kernel gradient prepares its depth half of each step's rows stage (`_staged_halves`, row 3117).
         staged = rewritten = 0
@@ -930,6 +942,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
                 or (family.pairs_product and ba.arguments['interpret'])
                 or self._pair_refuses(ba, config, family) or self._pingpong_refuses(ba, config, family)
+                or self._claimed_refuses(ba, config, family)
                 or not self._divides(ba, config, target) or self._refused(ba, config, target)):
             return False
         hooks = ba.arguments['hooks']
@@ -997,6 +1010,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         consumer's half)."""
         return config.pingpong and (not family.takes_pingpong or (self.STAGED_ROWS and not self.unstaged(ba))
                                     or self._scaled or config.swapped)
+
+    def _claimed_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
+        """Whether a claimed tile (`Tiles.claimed`) is one the launch does not run: one of a launch claiming
+        none (`CLAIMS`), a gathered call's, whose ring spreads its rows' loads over every load warp, where a
+        claiming launch loads on its first alone, an exactly summed one's or one whose stage its family's
+        role rewrites, none of which a claiming `persist` takes (`mosaic_sm100.persist_schedule`'s
+        `claims`)."""
+        return config.claimed and (not self.CLAIMS or ba.arguments.get('gather') is not None
+                                   or bool(ba.arguments.get('exact_sums')) or self.rewritten(ba, family))
 
     def _pair_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a pair's product refuses the call at `config` (`mosaic_gpu.pair_refuses`, the statement
@@ -1881,6 +1903,7 @@ class MosaicTgmm(_Mosaic):
 
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True
+    CLAIMS: ClassVar[bool] = False
     BLOCK_SCALED: ClassVar[bool] = False
     """Whether its rows-contiguous operands' block scales stream beside its rings (`MosaicMxTgmm`); a
     rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""

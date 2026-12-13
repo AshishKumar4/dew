@@ -14,7 +14,7 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import after_walk, bodies, handoffs, persistent, resources, stores, swizzling
+from dew.nn.kernels.templates import after_walk, bodies, persistent, resources, stores, swizzling
 from dew.nn.kernels.templates.mosaic import (
     Family,
     Product,
@@ -102,6 +102,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     operands from the rings, a block's rows staged at the widest swizzle, 128 bytes. Composed with an issuer
     (`Issuer`) its walks read the home of (`accumulated`, `settled`)."""
 
+    loads_on_role = True  # its producer warpgroup's TMA loads (`roles`)
+
     bulk_exchange: bool = False
     """Whether a balanced tail's fp32 partials move through shared memory by TMA (`fixed_up`'s exchange):
     its accumulator's layout written to and read back from a swizzled chunk (WGMMA's); mma.sync's layouts
@@ -109,12 +111,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     A persistent launch exchanging so (`persist`'s and `persist_scratch`'s `exchanged`) scopes the exchange's
     barriers, its chunks in its first output's staging bytes."""
 
-    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
-        scratch, addresses = super().persist_scratch(consumers, rewrites, pingpong=pingpong)
+    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
+                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
+        scratch, addresses = super().persist_scratch(consumers, rewrites, pingpong=pingpong, claimed=claimed)
         moving = exchanged and self.bulk_exchange
-        # Each rewritten ring's slots' publish barriers (`persist`'s `prepared`).
-        return ((*scratch, *(exchange_barriers(consumers),) * moving, *rings_published(rewrites)),
+        # Each rewritten ring's slots' publish barriers (`persist`'s `prepared`); a claiming launch's claims
+        # and its cluster launch control's answers and barriers (`claimed`).
+        claiming = ((*_claims(claimed, consumers).scratch(), *persistent.claiming_scratch(claimed).values())
+                    if claimed else ())
+        return ((*scratch, *(exchange_barriers(consumers),) * moving, *rings_published(rewrites), *claiming),
                 addresses)
     bounded_loads = True
     pads_loaded = True
@@ -154,10 +159,6 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     def program_scoped(self, body, *allocations, streams):
         return swizzling.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations,
                                     **streams, collective_axes="wg")
-
-    def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
-        return handoffs.Schedule((handoffs.Role("consumer", consumers), handoffs.Role("producer", weight=0)),
-                                 floor=producer)
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,
@@ -240,12 +241,21 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
                 once: dict | None = None, whole: bool = False, exchanged: bool = False,
-                prepared: Callable | None = None, settled: frozenset = frozenset()) -> None:
+                prepared: Callable | None = None, settled: frozenset = frozenset(),
+                claimed: tuple = ()) -> None:
         """Stream every tile at its persistent counter. Rewritten slots publish through
         separate barriers before any consumer reads them. An early load can only read
-        a settled plain operand of this program, before the roles' launch wait."""
+        a settled plain operand of this program, before the roles' launch wait. With `claimed`, a grid's
+        axis names, a program a tile: its producer warpgroup claims the tiles as it runs (a B200's cluster
+        launch control, `persistent.claiming`), loads each and hands it on to the consumers
+        (`persistent.claimed`): a family whose producer is a role of its own (`loads_on_role`), no
+        ping-pong or rewritten steps beside it."""
         del accumulators, whole  # its consumers' walks carry their own; its stores read no window back
         self.pingponged(pingpong)
+        if claimed and (pingpong or prepared is not None or not self.loads_on_role):
+            raise NotImplementedError(f"{self.name}'s claiming launch's producer warpgroup claims the tiles "
+                                      "and hands them to its consumers in the order claimed: a producer of "
+                                      "its own (`loads_on_role`), no ping-pong turns or rewritten steps")
         if once is not None and pingpong:
             # A tile's once slot is released by each consumer that walks it, its owner's alone under
             # ping-pong, whose partner passes its tiles by no once ring of its own.
@@ -280,22 +290,26 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`), named on a GPU.
         turns = [self.turn_barriers(consumers, named=not interpret)] if pingpong else []
 
-        def loading(masked):
+        def loading(masked, claims, claiming):
             visit = (functools.partial(loads_rewritten, rings, masked, prepared)
                      if masked and prepared is not None else
                      functools.partial(loads, rings, once=held, settled=settled,
                                        waited=functools.partial(bodies.wait, interpret)))
-            loaded, turned = persistent.tiled(tiles, schedule, visit, axis=axis)
+            loaded, turned = (persistent.claiming(claimed, claims, claiming, schedule=schedule, visit=visit)
+                              if claimed else persistent.tiled(tiles, schedule, visit, axis=axis))
             bodies.released(interpret)
             drain(rings.values(), loaded)
             drain(held.values(), turned)
 
-        def consuming(smems, turns, exchanges, read):
+        def consuming(smems, turns, exchanges, read, claims):
             return self._tiled(read, held, tiles, schedule, issue, finish, smems, axis=axis,
                                interpret=interpret, in_flight=in_flight, unrolled=unrolled, turns=turns,
-                               forms=forms, exchanges=exchanges)
+                               forms=forms, exchanges=exchanges, claims=claims)
 
-        def scoped(*refs):
+        handed = _claims(claimed, consumers)
+
+        def scoped(*refs, handoff: tuple = (), **claiming):
+            claims = handed.opened(*handoff) if claimed else None
             smems, rest = list(refs[:len(staging)]), refs[len(staging):]
             exchanges = None
             if barriers:
@@ -306,17 +320,20 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             # The consumers wait for each rewritten slot's publish in its loads' place (`prepared`).
             masked = dict(zip(rings, rest[len(turns):], strict=True)) if rewrites else {}
             read = {name: _published(ring, masked[name]) for name, ring in rings.items()} if masked else rings
-            consumer = consuming(smems, rest[0] if turns else None, exchanges, read)
-            self.scheduled(consumers, consumer, functools.partial(loading, masked), floor=producer,
-                           producer_waits=bool(settled))
+            consumer = consuming(smems, rest[0] if turns else None, exchanges, read, claims)
+            self.scheduled(consumers, consumer, functools.partial(loading, masked, claims, claiming),
+                           floor=producer, producer_waits=bool(settled))
 
+        # A claiming launch's claims' hand-off and its cluster launch control's allocations (`claimed`).
+        claiming = ({"handoff": handed.scratch(), **persistent.claiming_scratch(claimed)} if claimed
+                    else {})
         swizzling.run_scoped(scoped, *staging, *barriers, *turns, *rings_published(rewrites),
-                             collective_axes="wg")
+                             collective_axes="wg", **claiming)
 
     def _tiled(self, rings: dict[str, Ring], held: dict[str, Ring], tiles: tuple[int, ...],
                schedule: Callable, issue: Callable, finish: Callable, smems, *, axis: str, interpret: bool,
                in_flight: int, unrolled: bool, turns=None, forms: tuple[Output, ...] = (),
-               exchanges: tuple | None = None) -> Callable:
+               exchanges: tuple | None = None, claims=None) -> Callable:
         """`persist`'s consumers: each walks its tiles' steps at a counter running across the tiles
         (`_tile_walk`), their once streams' slots (`held`) at each tile's turn, and stores its outputs
         (`_stores`), each tile its owner's alone at `turns` (ping-pong, `persistent.consumed`'s); the rings
@@ -332,7 +349,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
             paired = None if turns is None else Turns(self, turns, index, named=not interpret)
             ended, turned = persistent.consumed(self, tiles, schedule, issue, finish, store, index, walking,
-                                                axis=axis, turns=paired)
+                                                axis=axis, turns=paired, claims=claims)
             self._ended(rings, ended, index, held=held, turned=turned)
             plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 
@@ -662,3 +679,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             plgpu.commit_smem()
             plgpu.copy_smem_to_gmem(buf, place, reduction_op="add")
             in_flight += 1
+
+
+def _claims(claimed: tuple, consumers: int):
+    """A claiming persist's hand-off of the tiles its producer warpgroup claims (`persistent.claims`, a grid
+    index of `claimed`'s axes each), put by the producer and given back by each of its `consumers`."""
+    return persistent.claims(len(claimed)).arrived(1, consumers)

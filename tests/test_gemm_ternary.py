@@ -129,6 +129,11 @@ def test_ternary_weight_product_holds_check_1_on_both_routes():
         assert_as_exact(jax.jit(dew_fn), jax.jit(decoded_weight_dot), draw,
                         f"ternary_weight interp={interpret}",
                         seeds=8, truth_fn=functools.partial(decoded_weight_dot, dtype=jnp.float64))
+    # Unnamed on a GPU, its launch wherever its tile holds.
+    with generation.assumed("sm90"), generation.routes() as found:
+        jax.eval_shape(lambda x, weights: gemm.ternary_weight_product(
+            x, weights, quantize_activations=False, out_dtype=jnp.float32), *draw(0))
+    assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in found}, found
 
 
 def test_a_grouped_ternary_weight_product_is_exact_at_every_scale_shape():

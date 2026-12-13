@@ -1438,7 +1438,8 @@ class GatedDeltaNet(nn.Module):
         the projections' or wider (`held_scan`)."""
         wide = at_least_fp32(operand)
         stored = (jnp.promote_types(self.dtype, jnp.bfloat16)
-                  if self.dtype is not None and asks_default_precision(self.precision, configured=True)
+                  if self.dtype is not None
+                  and asks_default_precision(self.precision, configured=True, dtype=self.dtype)
                   else wide)
         return stored, jnp.promote_types(operand, stored)
 

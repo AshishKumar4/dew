@@ -20,11 +20,12 @@ from low_precision_support import grouped_truth, nvfp4, routed
 from dew.algebra import bits
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
-from dew.nn.kernels import formats, gemm, generation, grouped_quantized, projections, tuning
+from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quantize, projections, tuning
 from dew.nn.kernels.templates import axes, bundles, cost, report
 from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, pricing, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
+from dew.nn.precision import twice_scaled
 from dew.quantization import QUANTIZATION, packed_values
 
 
@@ -146,6 +147,43 @@ def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, colum
     values = np.concatenate([whole[:, start:end] for start, end in SPANS], -1)
     np.testing.assert_array_equal(np.asarray(packed_values(kept), np.float64), values)
     _held(kept, values, _ints(32, 40, 512), kernel=kernel)
+
+
+@INTERPRETS
+def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
+    """An NVFP4 block product on a B200 (`gemm.nvfp4_block_product`, interpreted over two groups' rows):
+    both tensor scales applied and its output rounded to bf16 in the launch's epilogue
+    (`gemm.nvfp4_block_finished`), the launch storing bf16 and no fp32 sums for XLA to scale and read back;
+    bitwise its decoded operands' product scaled in XLA. Each sixteen values' block holds six times a
+    power of two, its other values E2M1's, so every sum is exact and only the scales and the rounding are
+    its own."""
+    rng = np.random.default_rng(16572)
+
+    def operand(rows):
+        values = rng.choice([-6.0, -3.0, -1.5, 0.0, 1.5, 3.0, 6.0], (rows, 256))
+        values[:, ::16] = 6.0
+        return values * np.exp2(rng.integers(-1, 2, (rows, 16)).repeat(16, axis=1))
+
+    lhs = formats.NvFp4Block.quantized(jnp.asarray(operand(256), jnp.float32), jnp.float32(0.75))
+    matrices = formats.NvFp4Block.quantized(jnp.asarray(operand(512).reshape(2, 256, 256), jnp.float32),
+                                            jnp.float32(1.25))
+    blocks = jnp.asarray([1, 1], jnp.int32)
+
+    def product(kernel):
+        with generation.assumed("sm100"), generation.chosen(nvfp4_block=kernel), tuning.seen() as seen:
+            out = jax.jit(lambda lhs, matrices: gemm.nvfp4_block_product(
+                lhs, matrices, blocks, out_dtype=jnp.bfloat16, interpret_on_cpu=True))(lhs, matrices)
+        return np.asarray(out), [each.arguments.arguments["out_dtype"] for each in seen
+                                 if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+
+    (native, stored), (decoded, _) = product("mosaic"), product("xla")
+    assert stored and set(stored) == {"bfloat16"}, stored
+    np.testing.assert_array_equal(native.view(np.uint16), decoded.view(np.uint16))
+    # The product as it was written apart: the decoded operands' sums, then both tensor scales in XLA.
+    summed = jax.lax.ragged_dot(lhs.decoded(jnp.bfloat16), jnp.swapaxes(matrices.decoded(jnp.bfloat16), 1, 2),
+                                jnp.asarray([128, 128], jnp.int32), preferred_element_type=jnp.float32)
+    apart = np.asarray(twice_scaled(summed, lhs.scale, matrices.scale).astype(jnp.bfloat16))
+    np.testing.assert_array_equal(native.view(np.uint16), apart.view(np.uint16))
 
 
 @INTERPRETS
@@ -960,6 +998,12 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     with generation.assumed("sm90"), generation.chosen(nvfp4_quantize="pallas"), generation.routes() as found:
         jax.eval_shape(lambda x: quantize(x, own.scale), x)
     assert [(each.choice, each.kernel) for each in found] == [("nvfp4_quantize", "pallas")], found
+    # Unnamed, the launch wherever the products it feeds run block-scaled (`mx_quantize.takes_launch`).
+    for gpu in ("sm90", "sm100"):
+        with generation.assumed(gpu), generation.routes() as found:
+            jax.eval_shape(lambda x: quantize(x, own.scale), x)
+        assert [(each.choice, each.kernel) for each in found] == [
+            ("nvfp4_quantize", "pallas" if mx_quantize.takes_launch(gpu) else "xla")], (gpu, found)
 
 
 def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:

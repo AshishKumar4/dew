@@ -873,3 +873,23 @@ def test_an_adapter_served_quantized_adds_its_float_update_to_its_quantized_base
         update = lora._low_rank(nn.Dense(6), x, factors["lora_A"], factors["lora_B"],
                                 adapter.scale(adapter.targets[("params", "proj")]), (1,), rowwise=False)
     np.testing.assert_array_equal(served.apply(served_tree, x), base.apply(base_tree, x) + update)
+
+
+def test_an_adapted_dense_on_a_gpu_takes_its_inputs_forward_mode_derivative_through_the_fused_product():
+    """On a GPU an adapted plain Dense takes the fused low-rank product (`low_rank.LOW_RANK`), its forward
+    mode its meaning's, XLA's of the same joined product: a target's JVP through the adapted layer (a
+    MeanFlow target's) traces, where the fused product's reverse-only rule refused forward mode."""
+    from dew.nn.kernels import generation
+
+    model = _BranchHost(Dense(6))
+    x = jnp.asarray(np.random.RandomState(1304).randn(3, 8), jnp.float32)
+    tree = nn.unbox(model.init(jax.random.key(0), x))
+    _, adapted, adapted_tree, _ = _adapted(model, tree)
+
+    def tangent_of(x):
+        return jax.jvp(lambda x: adapted.apply(adapted_tree, x), (x,), (jnp.ones_like(x),))
+
+    with generation.assumed("sm90"), generation.routes() as found:
+        out, tangent = jax.eval_shape(tangent_of, x)
+    assert ("low_rank", "fused") in {(route.choice, route.kernel) for route in found}, found
+    assert out.shape == tangent.shape == (3, 6)
