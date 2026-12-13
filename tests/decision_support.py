@@ -5,6 +5,16 @@ from __future__ import annotations
 import contextlib
 import itertools
 
+from dew.decision import Choice, Example
+
+INTENT = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
+TICKETS = [Example(state, {"team": INTENT}, {"team": label})
+           for state, label in (("charged twice", "billing"), ("site is down", "technical"),
+                                ("how much is pro", "sales"), ("refund please", "billing"),
+                                ("error 500", "technical"), ("upgrade cost", "sales"),
+                                ("double charge", "billing"), ("cannot log in", "technical"))]
+"""Eight support tickets, each a state and the team its intent question (`INTENT`) routes it to."""
+
 
 def _chain(examples, batch, tokens):
     from dew.data import Memory

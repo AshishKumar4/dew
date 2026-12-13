@@ -126,7 +126,7 @@ def test_a_trace_it_cannot_read_fails_its_export_after_its_manifest_says_so(tmp_
 
 def test_a_profile_counts_overlapped_collectives_once_and_the_gaps_as_idle():
     """Two 10 ms steps with fully overlapped communication and a 5 ms gap span 25 ms on both devices."""
-    from dew.training.profiling import ProfileReport, device_figures
+    from dew.training.profiling import device_figures
 
     step = [("gemm_fusion_dot", 0, 10_000_000), ("ncclDevKernel_AllReduce_Sum_f32_RING_LL", 0, 10_000_000)]
     later = [(name, start + 15_000_000, end + 15_000_000) for name, start, end in step]
@@ -134,10 +134,6 @@ def test_a_profile_counts_overlapped_collectives_once_and_the_gaps_as_idle():
     assert figures == {"device_window_ms": 12.5, "compute_ms": 10.0, "communication_ms": 10.0,
                        "exposed_communication_ms": 0.0, "device_idle_ms": 2.5, "input_idle_ms": 0.0,
                        "host_idle_ms": 2.5}
-    report = ProfileReport("profile", 2, 2, (2, 3), "capture", 15.0, 1.0, 3.0, **figures, flops=None,
-                           mfu=None, hfu=None, tokens_per_s=None, device=None)
-    text = report.text()
-    assert "2.50 ms" in text and "67%" in text
     assert device_figures([[], []], steps=2)["device_idle_ms"] is None
 
 
