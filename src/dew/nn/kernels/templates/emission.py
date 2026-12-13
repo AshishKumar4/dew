@@ -291,6 +291,14 @@ _CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.barrier_arr
 fences of shared memory."""
 
 _TO_TENSOR_MEMORY = frozenset({gpu.async_copy_smem_to_tmem_p, gpu.async_copy_scales_to_tmem_p})
+
+_CLUSTER_ANSWER = 16
+"""The bytes of a cluster launch control's answer (`plgpu.try_cluster_cancel`'s, which its query reads)."""
+
+_ACROSS_CLUSTER = frozenset({gpu.async_store_smem_p, gpu.try_cluster_cancel_p, gpu.query_cluster_cancel_p})
+"""Shared memory written or read across a cluster: a store of registers into a peer's shared memory, its bytes
+arriving at the peer's barrier (distributed shared memory), and the cluster launch control's ask, its answer
+landing at the asker's barrier, and its read of that answer (`plgpu.dynamic_scheduling_loop`'s)."""
 """Copies from shared into tensor memory, a block-scaled product's scales among them
 (`_smem_to_tmem_bytes`)."""
 
@@ -1199,6 +1207,10 @@ class _Counting:
             return self.marked(params, values, given)
         elif (expanded := self.expanded(equation)) is not None:
             return self.expansion(*expanded, values, given)
+        elif primitive in _ACROSS_CLUSTER:
+            stored = primitive is gpu.async_store_smem_p
+            moved = _bytes(equation.invars[0].aval) if stored else _CLUSTER_ANSWER
+            self.add(Work(shared_bytes=moved) + self.controlled(equation))
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
         elif primitive not in FREE:
@@ -1219,7 +1231,8 @@ class _Counting:
             return Work()
         if primitive is gpu.barrier_wait_p:
             issued = control.wait + (control.turn if self.picked(equation.invars[1:]) else 0.0)
-        elif primitive in (gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p):
+        elif primitive in (gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p, gpu.async_store_smem_p,
+                           gpu.try_cluster_cancel_p):
             issued = control.arrival
         elif primitive in (gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p):
             issued = control.retire

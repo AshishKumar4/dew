@@ -96,7 +96,8 @@ class AsyncRef:
     """Opened buffers (`Buffers.opened`): the producing role stores a turn's value once the turn `count`
     before is given back (`put`); a reading role waits for it (`get`), reads the buffer it answers, in its
     threads or by an asynchronous unit (a product, a TMA store: `put` fences the stores for them), and gives
-    it back (`release`). A turn is a counter round the ring (`rings.Turn`), its buffer its remainder."""
+    it back (`release`); past its last put the producer drains the give-backs (`drain`). A turn is a counter
+    round the ring (`rings.Turn`), its buffer its remainder."""
     shape: Buffers
     slots: Any
     full: Any
@@ -118,6 +119,12 @@ class AsyncRef:
 
     def release(self, turn: rings.Turn) -> None:
         plgpu.barrier_arrive(self.empty.at[turn.slot])
+
+    def drain(self, turns) -> None:
+        """The producing role's wait, past its last of `turns` puts, for the give-backs no later put waited
+        for (`rings.drained`), so every empty barrier ends at the phase its waiters saw and a later scope's
+        barriers over the same shared memory start clean."""
+        rings.drained((self.empty,), turns, self.shape.count)
 
 
 @dataclasses.dataclass(frozen=True)
