@@ -1166,8 +1166,11 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
         return structure, tuple(jax.typeof(leaf) if isinstance(leaf, jax.Array | np.ndarray) else leaf
                                 for leaf in leaves)
 
+    # The collections the pass may write, as a key: a filter's names in order, any other filter as written.
+    mutable = model.scope.mutable
+    writable = repr(sorted(mutable) if isinstance(mutable, list | tuple | set | frozenset) else mutable)
     key = (repr(unbound), tuple((path, jax.typeof(raw)) for path, raw in summed), typed(x), typed(inputs),
-           typed(held), tuple(sorted(rngs)), tuple(sorted(model.variables)), span, train,
+           typed(held), tuple(sorted(rngs)), tuple(sorted(model.variables)), writable, span, train,
            _cache.trace_states())
 
     def made() -> PassReads:
@@ -1175,7 +1178,6 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
         # The pass's rows, its inputs and the publications it reads, the program's inputs beside its matrices.
         leaves, structure = jax.tree.flatten((x, inputs, held))
         rows = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array | np.ndarray)]
-        mutable = model.scope.mutable
 
         def one_pass(matrices, given):
             tree = {**flatten_dict(nn.unbox(params)), **dict(zip(paths, matrices, strict=True))}

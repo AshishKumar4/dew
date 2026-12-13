@@ -1492,6 +1492,44 @@ def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
     assert read(handed=False) == 1
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_window_hands_no_copy_of_a_matrix_its_passes_read_beside_their_rows(monkeypatch):
+    """A window over a gathered loop's block that hands its matrices whole (`training.narrow.HandedCopies`:
+    two microbatches over FSDP of two) hands none its loss reads beside its rows outside a product
+    (`narrow.Reads.mixed`: a Mamba layer's `A_log`, decaying each step of its scan), which a handed copy,
+    typed reduced, cannot meet: the region reads it whole, as it reads every matrix where none is handed,
+    and the step places and runs, the layers' projections handed. It runs the library's CPU arithmetic, none
+    of the tests' wide sums, whose pullback lowers a float64 product outside x64 in a gathered region until
+    the JAX pin with row 16545's fix."""
+    import optax
+    from token_support import repeated_token_batch
+
+    from dew.batch import leaves_by_path
+    from dew.distributed.batches import shard_batch
+    from dew.nn import precision
+    from dew.nn.kernels import generation
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    mamba = {"mixer": {"class": "mamba", "fields": {"intermediate_size": 32, "state_size": 4,
+                                                    "time_step_rank": 2, "chunk_size": 4}}}
+    model = tiny(num_layers=2, layer_types=("linear_attention",) * 2, kinds={"linear_attention": mamba},
+                 loop=Loop(2, layers=(0, 2), gathered=True))
+    mesh = MeshSpec(fsdp=2)
+    trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), split=2, key=jax.random.key(0), mesh=mesh,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1)), checkpoints=None, tracker=None)
+    trainer.device_mesh = mesh.build(jax.devices()[:2])
+    with generation.chosen(selective_scan="xla"):
+        state = trainer.place()[0]
+        batch = shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17)))
+        stepped, loss, *_ = trainer.compile(state, batch)(state, batch)
+    handed = [str(path) for path in leaves_by_path(stepped.compute[GATHERED_COPY])]
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
+    assert handed and not [path for path in handed if "A_log" in path], handed
+    assert [path for path in handed if "in_proj" in path], handed
+
+
 def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     """A bf16 step over fp32 parameters in a gathered block, a layer of experts reading the keys and values
     the layer before the block published (row 16568) and a layer of a dense feed-forward, on `devices`
