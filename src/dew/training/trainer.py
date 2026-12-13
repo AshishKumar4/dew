@@ -1961,7 +1961,7 @@ class Trainer(Generic[Loss, Effects]):
         paused = not ending and pausing
         # A save its cadence fell on inside an update's window waits for the window to close, the window's
         # gradient sum no checkpoint's; one a run ends or pauses on is written whole where it falls.
-        run.owes(run.checkpoint_due and not ending and not paused
+        run.owes(owed=run.checkpoint_due and not ending and not paused
                  and occupied(state.window, phase="checkpoint window") > 0)
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
@@ -2191,7 +2191,7 @@ class Trainer(Generic[Loss, Effects]):
         profile, checkpoints, current, loss = self.profile, self.checkpoints, run.current, run.loss
         # A save its cadence owes is written as the run ends, whole (`FitRun.owes`), owed no more.
         run.checkpoint_due |= run.owed
-        run.owes(False)
+        run.owes(owed=False)
         self._take(plan, run, interval, state, unlogged=True)
         read_taken(self, run)
         if run.notice is not None and run.cooling is None:

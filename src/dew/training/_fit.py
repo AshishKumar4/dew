@@ -579,7 +579,7 @@ class FitRun:
         """Whether the run owes a save its cadence fell on (`owes`)."""
         return bool(self.stop_control.get(CHECKPOINT_OWED))
 
-    def owes(self, owed: bool) -> None:
+    def owes(self, *, owed: bool) -> None:
         """Owe the save its cadence fell on, not taken now, where `owed`: one inside an update's window, a
         save there holding the window's gradient sum, a trainable-size float32 tree
         (`dew.state.without_empty_window`), which waits for the window to close. Kept in the control a
