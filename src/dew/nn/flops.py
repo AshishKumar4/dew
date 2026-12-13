@@ -157,25 +157,6 @@ def frozen_training_flops(forward: float, frozen: float, adapter: float = 0.0) -
     return 3 * forward - frozen + 3 * adapter
 
 
-def dense_training_flops(lengths: np.ndarray, inputs: int, outputs: int, *,
-                          trainable: bool = True, adapter_rank: int = 0) -> float:
-    """Forward/backward work of a dense layer, separate from forward FLOPs.
-
-    A frozen base matrix has forward and input-gradient products, 4*in*out
-    per token. A trained matrix also has its weight-gradient product,
-    6*in*out. Trainable rank-r adapter factors add 6*r*(in+out), so a frozen
-    dense layer with LoRA costs exactly 4*in*out + 6*r*(in+out). Remat is
-    excluded. The caller supplies actual frozen/trainable geometry; this
-    helper never infers it from a parameter name or folds it into a forward
-    model count that the trainer would incorrectly multiply by three.
-    """
-    if inputs < 0 or outputs < 0 or adapter_rank < 0:
-        raise ValueError("dense training FLOPs need nonnegative matrix widths and adapter rank")
-    forward = 2 * inputs * outputs
-    adapter = 2 * adapter_rank * (inputs + outputs)
-    return per_real_token(lengths, frozen_training_flops(forward, 0 if trainable else forward, adapter))
-
-
 def attention_flops(lengths: np.ndarray, heads: int, key: int, value: int, *, causal: bool,
                     window: int | None = None, chunk: int | None = None) -> float:
     """QK and AV, two FLOPs per multiply-add, causal attention halved.
