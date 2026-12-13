@@ -109,10 +109,15 @@ class _Pending:
     provisional: set[str] = dataclasses.field(default_factory=set)
     stated: bool = True
     entered: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
+    staging: Callable[[], int | None] = lambda: None
 
     @functools.cached_property
     def identity(self) -> str:
         return self.describe()
+
+    @functools.cached_property
+    def staged(self) -> int | None:
+        return self.staging()
 
     @functools.cached_property
     def provenance(self) -> frozenset[str] | None:
@@ -435,9 +440,26 @@ def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iter
     hooks = hooked(op, arguments)
     pending = _Pending(lambda: _identity(op, arguments, generation.gpu_target()), type(op).__name__, config,
                        lambda: op.padded(arguments, config), op.emitted, reverse=_reversed(op), hooked=hooks,
-                       source=lambda: op_provenance(op, arguments.arguments))
+                       source=lambda: op_provenance(op, arguments.arguments),
+                       staging=lambda: _staged_bytes(op, arguments, config))
     with _tracing(pending):
         yield hooks
+
+
+def staged() -> int | None:
+    """The scratch memory a program of the launch tracing (`launching`) stages at its config, as its template
+    states it (`Template.staged_bytes`) on the target in effect: what a TPU kernel scopes its VMEM to
+    (`mosaic_tpu.VmemRings.kernel`). None where no launch traces or its template states none."""
+    pending = _TRACING.get()
+    return None if pending is None else pending.staged
+
+
+def _staged_bytes(op, arguments: "tokamax.BoundArguments", config: Hashable) -> int | None:
+    from dew.nn.kernels.templates import base
+
+    if not isinstance(op, base.Template) or type(op).staged_bytes is base.Template.staged_bytes:
+        return None
+    return op.staged_bytes(arguments, config, generation.gpu_target())
 
 
 @contextlib.contextmanager

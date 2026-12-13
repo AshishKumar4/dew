@@ -1158,13 +1158,17 @@ TPU_STATED["v6e down kernel gradient at 1152 x 1280 x 512"] = (
 TPU_STATED["v6e grouped kernel gradient at 512 x 512 x 1024"] = (
     "v6e", "kernel gradient", 2560, 9216, tiling.Tiles(512, 512, 1024, 2, 1, family="mxu"),
     (1000, 3000, 2500, 1692))
+TPU_STATED["v5e up kernel gradient at 640 x 1024 x 1024"] = (
+    "v5e", "kernel gradient", 2560, 9216, tiling.Tiles(640, 1024, 1024, 2, 1, family="mxu"), None)
 TPU_STATED["v5e square forward"] = ("v5e", "forward", 4096, 4096, None, None)
 TPU_STATED["v5e square kernel gradient"] = ("v5e", "kernel gradient", 4096, 4096, None, None)
 """Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
 the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held past a
 v6e's scoped VMEM (row 14248), and the up projection's kernel gradient over four groups whose boundaries
 fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past
-its statement selected whole (row 14327); a 4096-wide square projection's forward on a v5e, whose derived
+its statement selected whole (row 14327); the up projection's kernel gradient on a v5e at 640 x 1024 x 1024,
+past XLA's default scoped VMEM (`targets.Architecture.kernel_vmem`); a 4096-wide square projection's forward
+on a v5e, whose derived
 1024-deep tile held more than it stated, and its kernel gradient, whose left block the launch reads
 transposed (row 10152); a dense case's groups None."""
 
@@ -1173,8 +1177,10 @@ transposed (row 10152); a dense case's groups None."""
 @pytest.mark.usefixtures("libtpu_shared")
 @pytest.mark.parametrize("case", list(TPU_STATED))
 def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
-    """A TPU GEMM's tile (`TPU_STATED`) states scoped VMEM within its core's and compiles for a compile-only
-    TPU with libtpu's scoped VMEM limited to what it states (`staged_bytes`): its accumulators held in VMEM in
+    """A TPU GEMM's tile (`TPU_STATED`) states scoped VMEM within its core's budget (`targets.shared_budget`)
+    and compiles for a compile-only TPU with libtpu's scoped VMEM limited to what it states (`staged_bytes`),
+    the limit its launch's kernel states past XLA's default (`mosaic_tpu.VmemRings.kernel`): its accumulators
+    held in VMEM in
     place and its tiles stored with no tile-sized value beside them (`mosaic_tpu.VALUES`). Carried, a v5e's
     1024 x 1024 x 512 product held more than it stated and so did the v6e's down projection's kernel
     gradient at 1152 x 1280 x 512 (rows 10152, 14248, 14318); its outputs staged once where every store is a
@@ -1200,7 +1206,7 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
         bound = launch.bind(*args, sizes, interpret=False, dense=dense, **options)
         tile = pinned or launch.derived(bound, target)
         stated = launch.staged_bytes(bound, tile, target)
-        assert stated <= target.scoped_vmem and launch.legal(bound, tile, target), (tile, stated)
+        assert stated <= targets.shared_budget(target) and launch.legal(bound, tile, target), (tile, stated)
 
         def gemm(x, y):
             group = jnp.asarray(group_sizes, jnp.int32)
@@ -1213,6 +1219,44 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
         with jax.set_mesh(Mesh(np.array([device]), ("data",))):
             lowered = jax.jit(gemm).trace(*args).lower(lowering_platforms=("tpu",))
     lowered.compile(compiler_options={"xla_tpu_scoped_vmem_limit_kib": str(-(-stated // 1024))})
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_tpu_kernel_states_its_vmem_limit_where_its_tile_passes_xlas_default():
+    """A TPU launch's kernel states its VMEM limit (`CompilerParams.vmem_limit_bytes`) where its tile's
+    statement passes XLA's default scoped VMEM, at no less than the statement and within the core's VMEM, and
+    compiles there for a compile-only v5e with XLA's default left as it is; a tile within the default states
+    none, so it compiles as a kernel stating none: Qwen3.5-4B's up projection's kernel gradient at 512 x 1024
+    x 512 and at 640 x 1024 x 1024 (`TPU_STATED`)."""
+    from kernel_compile import compile_tpu_kernels, trace_tpu_case
+
+    from dew.nn import programs
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    args = (bf16((8192, 2560)), bf16((8192, 9216)), jax.ShapeDtypeStruct((1,), jnp.int32))
+    launch = grouped_matmul.MosaicTgmm()
+    for tile, past in ((tiling.Tiles(512, 1024, 512, 2, 1, family="mxu"), False),
+                       (tiling.Tiles(640, 1024, 1024, 2, 1, family="mxu"), True)):
+        with generation.assumed("v5e"):
+            target = generation.gpu_target()
+            stated = launch.staged_bytes(launch.bind(*args, interpret=False, dense=True, out_dtype="float32"),
+                                         tile, target)
+        assert (stated > target.scoped_vmem) == past, (tile, stated)
+        configured = functools.partial(launch.replace(config=tile), interpret=False, dense=True,
+                                       out_dtype="float32")
+        traced = trace_tpu_case(configured, args, "v5e")
+        limits = [equation.params["compiler_params"].vmem_limit_bytes
+                  for equation in programs.equations(traced.jaxpr.jaxpr)
+                  if programs.opaque(equation) and "compiler_params" in equation.params]
+        assert limits, tile
+        if past:
+            assert all(stated <= limit <= target.vmem_bytes for limit in limits), (tile, stated, limits)
+        else:
+            assert limits == [None] * len(limits), (tile, limits)
+        case = support.KernelCase(f"kernel gradient {tile}", lambda configured=configured: (configured, args))
+        found = compile_tpu_kernels([case], "v5e")
+        assert not [record["error"] for record in found if "error" in record], found
 
 
 @COMPILES_FOR_TPU

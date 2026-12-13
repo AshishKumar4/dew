@@ -86,6 +86,12 @@ class Architecture:
     tmem_columns: int | None = None
     scoped_vmem: int | None = None
     vmem_bytes: int | None = None
+    kernel_vmem: int | None = None
+    """The VMEM a Dew kernel on a TPU core may scope (`shared_budget`): half its `vmem_bytes`, a kernel
+    gradient's 1280 x 2304 tile and its fp32 output's two staging slots within it, the rest headroom for what
+    its compiler holds beside a kernel's buffers. A kernel past XLA's default (`scoped_vmem`) states its own
+    limit at its launch's statement (`mosaic_tpu.VmemRings.kernel`); None where no rule states it, its
+    kernels scoping the default."""
     deep_left_copy: float = 1.0
     """The left blocks a TPU core's matmul lowering holds once more at steps deeper than
     `mosaic_tpu.COPY_DEPTH`, measured on a compile-only v5e's scoped VMEM (row 10152); 1.0 where it holds
@@ -291,12 +297,13 @@ _BLACKWELL_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512, '
 # chunk's 64 x 128 fp32 values and writes a row, 33 KiB, a small part of a v5e's step, the rest the chain's
 # latency.
 _TPUS = {'v5e': Architecture(('tpu',), {'16bit': 131072}, None, scoped_vmem=16 * 2 ** 20,
-                             vmem_bytes=128 * 2 ** 20, deep_left_copy=1.25,
+                             vmem_bytes=128 * 2 ** 20, kernel_vmem=64 * 2 ** 20, deep_left_copy=1.25,
                              vector_per_clock=1.67e12 / (197e12 / 131072),
                              exponentials_per_clock=1.54e12 / (197e12 / 131072), float16=False,
                              fp32_by_bf16_precise=False, accurate_exp=False),
          'v6e': Architecture(('tpu',), {'16bit': 524288}, None, scoped_vmem=32 * 2 ** 20,
-                             vmem_bytes=128 * 2 ** 20, vector_per_clock=2.83e12 / (918e12 / 524288),
+                             vmem_bytes=128 * 2 ** 20, kernel_vmem=64 * 2 ** 20,
+                             vector_per_clock=2.83e12 / (918e12 / 524288),
                              exponentials_per_clock=1.79e12 / (918e12 / 524288),
                              fp32_by_bf16_precise=False, accurate_exp=False),
          # A v5p device is a chip, its two TensorCores one megacore (libtpu's `v5p:2x2x1` describes four
@@ -311,10 +318,11 @@ _TPUS = {'v5e': Architecture(('tpu',), {'16bit': 131072}, None, scoped_vmem=16 *
          # and its float16 from its refusal of a float16 load ("Invalid vector type for load"); its exp
          # unmeasured, the v5e's as every TPU's no rule measures.
          'v5p': Architecture(('tpu',), {'16bit': 2 * 4 * 128 * 128 * 2}, None, scoped_vmem=16 * 2 ** 20,
-                             vmem_bytes=64 * 2 ** 20, float16=False, fp32_by_bf16_precise=False,
-                             accurate_exp=False),
+                             vmem_bytes=64 * 2 ** 20, kernel_vmem=32 * 2 ** 20, float16=False,
+                             fp32_by_bf16_precise=False, accurate_exp=False),
          'tpu7x': Architecture(('tpu',), {}, None, scoped_vmem=32 * 2 ** 20, vmem_bytes=64 * 2 ** 20,
-                               float16=False, fp32_by_bf16_precise=False, accurate_exp=False)}
+                               kernel_vmem=32 * 2 ** 20, float16=False, fp32_by_bf16_precise=False,
+                               accurate_exp=False)}
 
 
 def architecture(generation: str) -> Architecture | None:
@@ -630,6 +638,12 @@ class GpuTarget:
         """A TPU's VMEM capacity in bytes, the most a Mosaic kernel may raise its scoped limit to
         (`vmem_limit_bytes`); None on GPUs and where no rule states it."""
         return self.architecture.vmem_bytes
+
+    @property
+    def kernel_vmem(self) -> int | None:
+        """The VMEM a Dew kernel on a TPU core may scope (`Architecture.kernel_vmem`); None on GPUs and where
+        no rule states it."""
+        return self.architecture.kernel_vmem
 
     @property
     def deep_left_copy(self) -> float:
@@ -1025,8 +1039,9 @@ def tpu(target: GpuTarget) -> bool:
 
 def shared_budget(target: GpuTarget) -> int:
     """The scratch memory, in bytes, a program on `target` may stage: a GPU block's shared memory, which a
-    real device reports (`runtime_facts`), else `SHARED_BUDGET`; a TPU core's scoped VMEM
-    (`Architecture.scoped_vmem`), where it is known."""
+    real device reports (`runtime_facts`), else `SHARED_BUDGET`; the VMEM a TPU core's kernel may scope
+    (`Architecture.kernel_vmem`), else its scoped VMEM at XLA's default (`Architecture.scoped_vmem`), where
+    it is known."""
     if tpu(target) and target.scoped_vmem is not None:
-        return target.scoped_vmem
+        return target.kernel_vmem or target.scoped_vmem
     return target.shared_limit or SHARED_BUDGET

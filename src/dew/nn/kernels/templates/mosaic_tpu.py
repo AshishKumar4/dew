@@ -35,6 +35,7 @@ from dew.nn.kernels.templates import (
     outputs as stated_outputs,
     persistent,
     product,
+    report,
     resources,
     rings,
     stores,
@@ -55,6 +56,12 @@ canonical Pallas TPU matmul's `acc_ref[...] += dot` does, its finish storing it 
 beside it (`persist`'s `store`, `_merged`): on a compile-only v6e and v5e, Qwen3.5-4B's up and down
 projections held far less scoped VMEM with their accumulators held than carried, a v6e its buffers exactly,
 as the canonical matmul does at the same tile (rows 10152, 14318)."""
+
+LIMIT_SLACK = 2 ** 20
+"""What a TPU kernel's VMEM limit holds past its launch's statement, the two rounded up to whole MiB
+(`_scoped_limit`): its derivation's tiles compile at their statement itself
+(test_kernel_configs.test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states), so the MiB is a
+margin for a tile no witness compiles, not a measured overhead."""
 
 COPY_DEPTH = 512
 """The deepest step whose left block a TPU core's matmul lowering holds at most once more (`MxuIssuer.
@@ -500,6 +507,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         if prefetched is not None or roles:
             raise NotImplementedError("a TPU program has no dependent launch or role waits")
         _one(consumers, clustered=cluster > 1)
+        limit = _scoped_limit(report.staged(), generation.gpu_target())
 
         def named(*refs):
             # The grid's axes by name while the entry traces (`program_index`): Pallas TPU numbers them.
@@ -537,7 +545,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * (len(outputs) + len(aliased)),
                 input_output_aliases={at: len(outputs) + k for k, at in enumerate(places)},
                 compiler_params=dataclasses.replace(self.compiled_with(approx_math=approx_math),
-                                                    dimension_semantics=semantics),
+                                                    dimension_semantics=semantics, vmem_limit_bytes=limit),
                 interpret=pltpu.InterpretParams() if interpret else False,
                 cost_estimate=emission.built_with(cost))(*values)
             for at, added in zip(places, written[len(outputs):], strict=True):
@@ -898,6 +906,19 @@ class Mxu(MxuIssuer, VmemRings):
 
 MXU = Mxu()
 """The TPU bundle (`bundles.of` on a TPU)."""
+
+
+def _scoped_limit(stated: int | None, target: targets.GpuTarget) -> int | None:
+    """The VMEM limit a TPU kernel states (`CompilerParams.vmem_limit_bytes`) where its launch's statement
+    (`report.staged`) passes XLA's default (`GpuTarget.scoped_vmem`), as the planner may plan it to
+    (`targets.shared_budget`): the statement and `LIMIT_SLACK` in whole MiB, within the core's VMEM. None
+    where it stays within the default or no launch states one, so a kernel that fits it compiles as it did:
+    a raised limit alone, the kernel otherwise the same, slowed an attention launch on a v5e."""
+    default = target.scoped_vmem
+    if stated is None or default is None or stated <= default:
+        return None
+    limit = -(-(stated + LIMIT_SLACK) // 2 ** 20) * 2 ** 20
+    return limit if target.vmem_bytes is None else min(limit, target.vmem_bytes)
 
 
 def _read(ref) -> jax.Array:
