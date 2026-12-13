@@ -628,7 +628,8 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
                          "prelude left: a decoder whose layers publish keys, values or selections is refused")
     held = _block_reader(model, decode=False) if train else None
 
-    def query(module, x, inputs, tau, segments):
+    def query(module, x, inputs, store, tau, segments):
+        del store  # The block alone runs, reading no publication.
         point = offsets
         if held is not None:
             # Each offset has the same token placement as the anchor. Replicating it
@@ -641,7 +642,7 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
         written = _evaluated(module, reads, x, point, weights, loop.span(module.num_layers), stack)[1]
         return written if isinstance(point, MemoryBank) else bank_point(written)
 
-    return _placed_passes(model, query, anchor, inputs, (tau, segments), held, train=train)
+    return _placed_passes(model, query, anchor, inputs, None, (tau, segments), held, train=train)
 
 
 def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
@@ -798,7 +799,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             x = model.stack(x, span=(end, first), train=train, decode=decode, kv_store=left, **inputs)
         end = following
 
-        def every_pass(module, x, inputs, passes, prelude, refining, span=(first, end), index=index):
+        def every_pass(module, x, inputs, prelude, passes, refining, span=(first, end), index=index):
             # The block's passes, first and later, what each exits, the publications the last leaves, and
             # where the passes stopped, what the stop left; each block's later passes keep their collections
             # apart from every other's (`pass_offset`).
@@ -808,7 +809,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             return x, run.exited, run.left, run.stopped
 
         x, exited, held, stopped = _placed_passes(
-            model, every_pass, x, inputs, (passes, left, refining), gathered, train=train, store=left)
+            model, every_pass, x, inputs, left, (passes, refining), gathered, train=train)
         left = left if held is None else dict(held)
         if loop.reinject and driven is None:
             x = model.norm(x)
@@ -1209,22 +1210,34 @@ def _block_reader(model, *, decode: bool) -> _Gathering | None:
     return None if span is None else _Gathering(layout, mesh, ('params', *model.scope.path), model, span)
 
 
-def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, gathered: _Gathering | None, *,
-                   train: bool, store: Mapping | None = None):
-    """Read the same parameter placement in the walk, teacher and training query.
+def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping | None, given: tuple,
+                   gathered: _Gathering | None, *, train: bool):
+    """`every_pass(module, x, inputs, store, *given)`, `store` the publications the layers before the block
+    left (None for a refined query, whose block reads none). Read the same parameter placement in the walk,
+    teacher and training query.
     The gathered region uses Explicit axes to keep each gradient local until all
     reads are complete. Restore mutable collections on the outer mesh. The block's like layers run as the
     run's layer scan has them, a scan carrying the copies' reduced placements as any other's."""
     if gathered is None:
-        return every_pass(model, x, inputs, *given)
+        return every_pass(model, x, inputs, store, *given)
     reads = read_dtypes(model, x, inputs, span=gathered.span, train=train, store=store)
     whole = jax.sharding.PartitionSpec()
     mesh = jax.sharding.get_abstract_mesh()
 
     def held(module, x):
-        inside, rest = jax.tree.map(lambda value: jax.sharding.reshard(value, whole)
-                                    if isinstance(value, jax.Array) else value, (inputs, given))
-        return every_pass(module, x, inside, *rest)
+        rows = jax.sharding.PartitionSpec(*jax.typeof(x).sharding.spec.partitions[:2])
+
+        def placed(value, *, published: bool):
+            if not isinstance(value, jax.Array):
+                return value
+            # A publication's per-token arrays (a provider's keys, values and places) lie as the stream's
+            # rows do, by which the layers reading them place their queries; every other read whole.
+            tokens = published and value.shape[:2] == x.shape[:2]
+            return jax.sharding.reshard(value, rows if tokens else whole)
+
+        inside, rest = jax.tree.map(functools.partial(placed, published=False), (inputs, given))
+        return every_pass(module, x, inside, jax.tree.map(functools.partial(placed, published=True), store),
+                          *rest)
 
     def run_inside(x):
         placed = jax.typeof(x).sharding.spec.partitions[:x.ndim - 1]

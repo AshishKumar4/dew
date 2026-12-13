@@ -1330,8 +1330,9 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
 
 
 def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
-    """A bf16 step over fp32 parameters in a gathered block, a layer of experts and a layer of a dense
-    feed-forward, on `devices` devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
+    """A bf16 step over fp32 parameters in a gathered block, a layer of experts reading the keys and values
+    the layer before the block published (row 16568) and a layer of a dense feed-forward, on `devices`
+    devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
     gathers each matrix every read of which computes it in bf16 once, in bf16 (each bank, each attention and
     dense feed-forward kernel), and reduce-scatters its gradient once, in fp32, every pass's partial sum
     added first, and the router's fp32 kernel, which its gate reads in fp32, moves in fp32
@@ -1351,7 +1352,8 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
         # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
         # arms.
         return tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
-                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)))
+                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)),
+                    kv_shared_layers=(1,))
 
     stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}")
     if axes.get("fsdp", 1) == 1:
