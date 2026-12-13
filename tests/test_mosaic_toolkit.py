@@ -1886,7 +1886,7 @@ def test_a_launch_splits_its_steps_exponentials_at_the_columns_its_step_derives(
     traced = []
 
     def walking(exponentiated: bool):
-        def body(x_ref, o_ref):
+        def body(x_ref, steps_ref, o_ref):
             traced.append(None)
             x = x_ref[...]
 
@@ -1894,7 +1894,8 @@ def test_a_launch_splits_its_steps_exponentials_at_the_columns_its_step_derives(
                 shifted = x - mosaic.step_index(index).astype(jnp.float32)
                 return carried + jnp.exp2(shifted) if exponentiated else jnp.maximum(carried, shifted)
 
-            walked = jax.lax.fori_loop(0, 4, step, jnp.zeros_like(x))
+            # A walk its data decides the trips of, each step marked: what a count reads as one.
+            walked = jax.lax.fori_loop(0, steps_ref[0], step, jnp.zeros_like(x))
             o_ref[...] = walked if exponentiated else jnp.exp2(walked)
         return body
 
@@ -1903,7 +1904,7 @@ def test_a_launch_splits_its_steps_exponentials_at_the_columns_its_step_derives(
     def bound(exponentiated: bool) -> list:
         launch = exponentials.split_launch(plgpu.kernel(walking(exponentiated), out_type=tile), 16)
         with generation.assumed("sm100"):
-            closed = jax.make_jaxpr(launch)(tile)
+            closed = jax.make_jaxpr(launch)(tile, jax.ShapeDtypeStruct((1,), jnp.int32))
         kernels = [eqn for eqn in programs.equations(closed.jaxpr)
                    if eqn.primitive in programs.NATIVE_KERNELS]
         bodies = [inner for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)]

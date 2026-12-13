@@ -14,6 +14,8 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax._src.pallas import mpmd
+from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax.extend import core as jcore
 
 from dew.nn import programs
@@ -159,8 +161,11 @@ def derived_split(kernel, unit: int) -> Callable[[int], int] | None:
     `exp2_split` emulates (`emulated_columns`, at multiples of `unit`) beside the other work its walk's step
     does an exponential: that step as the counter counts it (`emission.emitted_of`), its exponentials'
     special-function work aside, over those exponentials. None where its step takes no exponential (a walk of
-    its peaks alone), whose body splits nothing. A function of the body and the target alone, as the
-    kernel's name and identity are."""
+    its peaks alone), or where it runs over a mesh of warps, which the counter reads only nested in a
+    kernel's: either body splits nothing. A function of the body and the target alone, as the kernel's name
+    and identity are."""
+    if kernel.primitive is mpmd.mpmd_map_p and isinstance(kernel.params["meshes"][0], gpu_core.WarpMesh):
+        return None
     target = generation.gpu_target()
     counted = emission.emitted_of(kernel, cost.Stated(steps=1.0), forms=operation_work.APPROXIMATE_FORMS)
     step = sum((work for work in counted.stepped if work is not None), cost.Work())
