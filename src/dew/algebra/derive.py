@@ -117,6 +117,12 @@ class Reduction:
     """Whether nothing differentiates its forms (a template's own walk, whose backward is the template's), so
     its derivation takes the rewrites only such forms may (`rules.UNDIFFERENTIATED`: a positive scale out of
     an extremum, the same bits, whose rounded ties a derivative would share)."""
+    lag: float | None = None
+    """How far past its carried value a tile's maximum must reach before a walked maximum's step moves it (in
+    the walk's exponent's units): the step keeps the carried maximum unless the tile's exceeds it by more than
+    `lag`, so most steps rescale nothing (their factor is exactly one) and the weights reach at most
+    `exponent ** lag` (FlashAttention-4's rescale threshold); a merge still takes the larger, and the finish,
+    a quotient of sums at one anchor, is the same. None steps to every tile's maximum."""
 
     @property
     def walked_axes(self) -> dict[str, int]:
@@ -535,14 +541,23 @@ def _decoupled(rescaling: bool = False):
     derived.append(rule(eq(stepped).to(t.stepped()), eq(t).to(x.dot(y, p)), summed(t), local_of(t),
                         slotted).then(set_(weighed(stepped)).to(x.stepped()),
                                       set_(weighted(stepped)).to(y.stepped())))
-    for combined, which, index in (("max", peaked, largest), ("add", summed, added)):
+    for combined, which, index, stepping in (("max", peaked, largest, (prompt(t),)),
+                                             ("add", summed, added, ())):
         stocked = eq(index).to(stock(combined))
         derived += [
             rewrite(t.stepped()).to(Term.state(i, 0).binary(combined, t, index), which(t), local_of(t),
-                                    stocked, slotted),
+                                    stocked, slotted, *stepping),
             rewrite(t.merged()).to(Term.state(i, 0).binary(combined, Term.state(i, 1), index), which(t),
                                    local_of(t), stocked, slotted),
         ]
+    # A lagging maximum (`Reduction.lag`): the carried value kept unless the tile's passes it by the lag.
+    lag, greater = vars_("lag greater", i64)
+    carried = Term.state(i, 0)
+    derived.append(rewrite(t.stepped()).to(
+        t.compare(String("gt"), carried.binary(String("add"), Term.literal(lag), added), greater).select(
+            carried, carried.binary(String("max"), t, largest)),
+        peaked(t), local_of(t), eq(lag).to(lagging(t)), eq(greater).to(stock("gt")),
+        eq(added).to(stock("add")), eq(largest).to(stock("max")), slotted))
     derived += [
         rewrite(t.finished()).to(Term.state(i, 0), peaked(t), slotted),
         rewrite(t.finished()).to(Term.state(i, 0), summed(t), local_of(t), slotted),
@@ -595,6 +610,16 @@ def _decoupled(rescaling: bool = False):
 @function
 def local_of(term: Term) -> Unit: ...
 """A walked reduction whose operands are local (its monoid alone, no rescaling)."""
+
+
+@function
+def prompt(term: Term) -> Unit: ...
+"""A walked maximum whose step takes every tile's maximum (a declaration of no `Reduction.lag`)."""
+
+
+@function(merge=lambda old, new: old)
+def lagging(term: Term) -> i64: ...
+"""The literal slot of a walked maximum's lag (`Reduction.lag`): its step moves past it alone."""
 
 
 def _plain():
@@ -900,7 +925,7 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
         tuple((n, tuple(shapes[n][0]), np.dtype(shapes[n][1]).name) for n in names), tile.accurate,
         (tile.saturation.growth, tile.saturation.depth), declaration.walked, declaration.exponent,
         tuple(sorted(declaration.ranges.items())), declaration.exact, declaration.rescale is None,
-        tile.context, extract.solver(exact=declaration.exact)))
+        declaration.lag, tile.context, extract.solver(exact=declaration.exact)))
     if name is not None and (
             read := stored.loaded(name, tile.region, tile.assembled(), rescaled=tile.rescaled)) is not None:
         return read
@@ -932,7 +957,8 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
     _register_local_opaques(graph, region, derivation.walking, bound)
     graph.run(_sets().plain.saturate())
     reductions = _walked_reductions(graph, region, ref)
-    _register_reduction_slots(graph, region, reductions, bound, moments=derivation.moments)
+    _register_reduction_slots(graph, region, reductions, bound, moments=derivation.moments,
+                              lag=tile.declaration.lag)
     outputs = list(region.outputs)
     along = [term is not None and _walked(graph, ref(term)) for term in outputs]
     for term, is_along in zip(outputs, along, strict=True):
@@ -1168,7 +1194,7 @@ def _shape_of(tile: _Tile, parts: Hashable) -> _Shape | None:
     summed = _summed(region)
     outside = [(each.equation.primitive.name, each.equation.params) for each in region.opaque]
     stated = terms.plain_key((
-        table, outputs, opaque, outside, shaped, params, coarse,
+        stored.written_digest(table, outputs, opaque), outside, shaped, params, coarse,
         [max(size - 1, 0).bit_length() if size in summed else None for size in held],
         sorted(range(len(held)), key=held.__getitem__), region.leaves, region.depth, region.equations,
         [stored.encoded_value(np.asarray(value)) for value in region.literals],
@@ -1358,7 +1384,8 @@ def _decoupled_through(graph: EGraph, region: terms.Region, facts: Schedule, dec
 
 
 def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
-                              bound: Mapping[Hashable, Term], *, moments: bool = True) -> None:
+                              bound: Mapping[Hashable, Term], *, moments: bool = True,
+                              lag: float | None = None) -> None:
     """Assign each walked reduction its state slot, retype, state shapes and broadcast layouts, and the moment
     rules' resources where a walked sum reads the walk beyond its tile (a central moment)."""
     def ref(term: Term) -> Term:
@@ -1374,9 +1401,10 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
         facts.append(_bind.sets(retype, place, to=len(region.params) - 1))
         extent = _bind.shape_vec(region.shape(term))
         facts.extend(_bind.sets(rules.shape, Term.state(place, side), to=extent) for side in sides)
+        if _role(term) == "max":
+            facts.extend(_lag_facts(region, term, handle, lag))
     facts.extend(_lift_facts(graph, region, reductions, bound))
-    if facts:
-        graph.register(*facts)
+    _bind.register(graph, *facts)
     if moments and any(_holds(graph, summed(ref(reduction))) and not _holds(graph, local_of(ref(reduction)))
                        and graph.lookup_function_value(anchored(ref(reduction))) is None
                        for reduction in reductions):
@@ -1461,8 +1489,7 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
             facts.append(holds(zero, literal))
     if moments:
         facts.extend(derive_moments.moment_facts(region, bound))
-    if facts:
-        graph.register(*facts)
+    _bind.register(graph, *facts)
     return bound
 
 
@@ -1506,6 +1533,20 @@ def _moved(primitive, params, before: tuple) -> list[tuple[int, int]]:
     return list(zip(source, target, strict=True))
 
 
+def _lag_facts(region: terms.Region, term: Term, handle: Term, lag: float | None) -> list:
+    """A walked maximum's step's facts: it takes every tile's maximum (`prompt`), or, with a `lag`, the
+    literal slot of the lag in the maximum's dtype (`lagging`), shaped and typed as a scalar of it."""
+    if lag is None:
+        return [_bind.holds(prompt, handle)]
+    dtype = np.dtype(region.dtypes[terms.key(term)])
+    region.literals.append(np.asarray(lag, dtype))
+    index = len(region.literals) - 1
+    literal = Term.literal(_bind.int_lit(index))
+    region.shaped(literal, ())
+    return [_bind.sets(lagging, handle, to=index), _bind.sets(rules.shape, literal, to=_bind.shape_vec(())),
+            _bind.sets(rules.dtype, literal, to=dtype.name)]
+
+
 def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Schedule,
                             bound: Mapping[Hashable, Term]) -> None:
     """The outputs of equations outside the language (`terms.Opaque`), each over local, unwalked inputs alone:
@@ -1520,12 +1561,12 @@ def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Schedu
             raise Refused(f"{name}: an equation outside the language over a walked value")
         if not all(_holds(graph, local(term)) and _holds(graph, unwalked(term)) for term in inputs):
             raise Refused(f"{name}: an equation outside the language over a value a walked reduction gave")
-        facts = [fact(bound.get(terms.key(leaf), leaf))
+        facts = [_bind.holds(fact, bound.get(terms.key(leaf), leaf))
                  for index in opaque.outputs
                  for leaf in (Term.leaf(i64(index)),)
                  for fact in (local, unwalked)]
         if facts:
-            graph.register(*facts)
+            _bind.register(graph, *facts)
             graph.run(walking.saturate())
 
 
@@ -1621,8 +1662,7 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
             facts.append(set_(floor_of(Term.literal(i64(literal)))).to(i64(classes[value.item()])))
     facts.extend(set_(at_least(Term.state(i64(index), i64(side)))).to(i64(classes[floor]))
                  for index, floor in held.items() for side in (0, 1))
-    if facts:
-        graph.register(*facts)
+    _bind.register(graph, *facts)
     return tuple(held.get(index) for index in range(len(reductions)))
 
 
