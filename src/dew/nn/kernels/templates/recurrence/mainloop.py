@@ -123,9 +123,8 @@ def issued(dtype=jnp.bfloat16) -> tuple[mosaic.Family, bool]:
 def tpu_offered() -> bool:
     """Whether a TPU core's bundle (`mosaic_tpu.MXU`, `bundles.of`'s `tpu`) serves the mainloop: on a TPU,
     its own or one `assumed` (a compile-only TPU's lowering, or an interpreted check of its route on Pallas
-    TPU's interpreter), as `issued` runs it and `template.bundle` plans it. A call naming the template
-    launches by it natively there; a TPU's automatic route keeps the portable rule
-    (`recurrence_chunk.TEMPLATE_SUPPORTS`' 'device') until a native measurement moves it."""
+    TPU's interpreter), as `issued` runs it and `template.bundle` plans it: a TPU's automatic route
+    launches by it natively where it takes the call (`recurrence_chunk._template_device`)."""
     return targets.tpu(generation.gpu_target())
 
 

@@ -797,10 +797,12 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
 
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
-def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
-    """A gated delta rule and a Mamba-2 layer's SSD named onto the template (`generation.chosen`) for a
-    compile-only v5e: their launches derived and issued on a TPU core's bundle (`mainloop.tpu_offered`,
-    `mosaic_tpu.MXU`), each a Mosaic TPU kernel libtpu compiles. The gated delta rule at 64-wide values,
+def test_a_tpus_automatic_route_takes_the_template_and_each_launch_compiles_natively():
+    """A gated delta rule on a compile-only v5e's automatic route (`recurrence_chunk._template_device`: the
+    template where it takes the call) and a Mamba-2 layer's SSD named onto the template (which a TPU's route
+    takes where its Pallas scan tiles no training call, `recurrence_chunk.TPU_RATED`): their launches
+    derived and issued on a TPU core's bundle (`mainloop.tpu_offered`, `mosaic_tpu.MXU`), each a Mosaic TPU
+    kernel libtpu compiles. The gated delta rule at 64-wide values,
     which a block takes in whole 128-lane rows (`MxuIssuer.narrowest_columns`; at a GPU swizzle's 16
     columns its output block was 64 wide, which Mosaic TPU refuses), its training step (forward and fast
     backward) and a forward alone, and its fp32 training step under the accurate forms, whose reverse walk
@@ -818,8 +820,7 @@ def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
                 shaped((1, 256, 4), jnp.bfloat16))
 
     def rule(*given):
-        with generation.chosen(gated_delta_rule='mosaic_gpu'):
-            out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True)
+        out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True)
         return out.astype(jnp.float32).sum()
 
     layer = Mamba2(emb_features=64, num_heads=4, head_dim=128, state_size=128, n_groups=2, conv_kernel=4,
@@ -844,13 +845,13 @@ def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
 
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
-def test_kimis_delta_attention_named_onto_the_template_compiles_natively_for_a_tpu():
-    """Kimi delta attention (a decay a key dimension, the delta rule) named onto the template for a
-    compile-only v5e: its intra, own pairs' and key backward's launches in their whole-tile forms
-    (`Call.whole_tiles`) on a TPU core's bundle, its own blocks each head's apart (`intra.own_shape`), its
-    forward and its training step each Mosaic TPU kernels libtpu compiles; and a training step of 256-wide
-    keys over one 128-token chunk, its launches' key blocks a tile's width (`mainloop.key_blocks`), each
-    dividing the chunk and staged in one lane tile."""
+def test_kimis_delta_attention_on_a_tpus_automatic_route_compiles_natively():
+    """Kimi delta attention (a decay a key dimension, the delta rule) on a compile-only v5e's automatic
+    route, the template's (`recurrence_chunk._template_device`): its intra, own pairs' and key backward's
+    launches in their whole-tile forms (`Call.whole_tiles`) on a TPU core's bundle, its own blocks each
+    head's apart (`intra.own_shape`), its forward and its training step each Mosaic TPU kernels libtpu
+    compiles; and a training step of 256-wide keys over one 128-token chunk, its launches' key blocks a
+    tile's width (`mainloop.key_blocks`), each dividing the chunk and staged in one lane tile."""
     from kernel_compile import lower_tpu_case
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -862,9 +863,8 @@ def test_kimis_delta_attention_named_onto_the_template_compiles_natively_for_a_t
                 struct((1, tokens, 4), jnp.bfloat16))
 
     def rule(*given):
-        with generation.chosen(gated_delta_rule='mosaic_gpu'):
-            out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True,
-                                                             decay_bound=-5.0)
+        out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True,
+                                                         decay_bound=-5.0)
         return out.astype(jnp.float32).sum()
 
     trained = jax.grad(rule, argnums=(0, 1, 2, 3, 4))

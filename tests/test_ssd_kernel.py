@@ -401,14 +401,15 @@ def documents_as_selected(x, b, c, a, given, key, value, weight, added: bool = F
 def test_documents_entry_writes_of_cancelling_levels_take_the_selected_tpu_scan():
     """`test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel`'s call as a TPU runs it
     through the rated scan's selector (`documents_as_selected`): its forked documents and entry writes
-    forwarded to the Pallas scan it takes, each leaf held as on the kernel (rows 9463, 9464)."""
+    forwarded to the Pallas scan its training takes (its forward alone the portable math's, which the
+    forward's selection reports), each leaf held as on the kernel (rows 9463, 9464)."""
     truth = jax.jit(_entry_arm(documents_one_by_one))
     with generation.routes() as found:
         assert_as_exact(_entry_arm(documents_as_selected), ROUNDED, levels_documents_draw,
                         "the selected TPU scan's forked call's entry writes of cancelling levels",
                         seeds=LEVELS_SEEDS,
                         truth_fn=truth)
-    assert {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice} == {'tpu'}
+    assert {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice} == {'xla', 'tpu'}
 
 
 @on_device
@@ -419,12 +420,13 @@ def test_a_forked_call_through_the_tpu_route_holds_every_order():
     first-order reverse mode (`ssd._chunk_scan`) and forward mode and every higher order the route's
     portable chunked op's (`recurrence_chunk._per_product`, row 9698). Off a TPU the route is the portable
     op's at every order, which no routing of the kernel's reaches; its ten orders there, each a case,
-    exceed a task's budget on a CPU."""
+    exceed a task's budget on a CPU. Its first-order reverse mode the Pallas scan's, its forward alone the
+    portable math's, both reported."""
     operands, seeded = levels_documents_draw(0)
     with generation.routes() as found:
         assert_contract(documents_as_selected, operands, operands, seeded, "the route's forked call",
                         truth_fn=documents_one_by_one)
-    assert {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice} == {'tpu'}
+    assert {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice} == {'xla', 'tpu'}
 
 
 @pytest.mark.parametrize(("key", "value", "weight", "final", "cancelled", "paired"),
@@ -724,6 +726,7 @@ def _compile_v5e(fn, args, *, expect_tpu: bool = True):
 
 
 @COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
 def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_or_approx_exp():
     """Both v5e TPU failure modes caught on CPU via compile-only libtpu, inspecting the exact lowered
     object through `lowered.kernel_calls`:
@@ -797,6 +800,7 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
 
 
 @COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
 def test_v5e_turned_forked_and_oversized_rotations_compile():
     """Compile-only libtpu v5e qualification for the turned TPU route (row 7940):
     (1) a turned forked call with entry writes (`entries=True`) and load rotations lowers and compiles both
@@ -841,7 +845,8 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
 def test_oversized_forked_entry_tables_route_off_tpu_ssd():
     """Forked calls whose dense `_whole` entry/table windows exceed a v5e's program share of its scoped VMEM
     (`ssd.program_words`; e.g. 576 one-token documents at C=64, P=64, N=1024, whose entry table alone is
-    144 MiB) are refused by TPU admission and routed to `xla`, while small forked calls still select `tpu`."""
+    144 MiB) are refused by TPU admission and routed to `xla`, while small forked calls train on `tpu`, their
+    forward alone on `xla` (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'forward')."""
     from dew.nn.kernels.recurrence_chunk import Forked, scan_kernel
     from dew.nn.kernels.ssd import forked_tables, ssd_kernel_runs
 
@@ -885,7 +890,7 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
         return routed
 
     assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "xla"}
-    assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "tpu", "training": "tpu"}
+    assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "xla", "training": "tpu"}
 
 
 def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():

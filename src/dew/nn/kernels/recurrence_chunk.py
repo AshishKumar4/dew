@@ -367,8 +367,8 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     if hooks.reads == "before" and (named == "mosaic_gpu" or (named is None and _template_device()[1])):
         # The entering state's read as the template's after-update walk over the laid identity updates
         # where its plan takes that walk's forward (or the template is named); the portable math's own
-        # read before the update where another kernel would walk them, over half the tokens. Off a GPU
-        # no automatic template walks it, and nothing is laid for one.
+        # read before the update where another kernel would walk them, over half the tokens. Off a GPU or
+        # TPU no automatic template walks it, and nothing is laid for one.
         with contextlib.suppress(_Untaken):
             out, final = _read_entering(hooks, given, (query, key, value, g, beta, state, starts, firsts),
                                         forked, scale=scale, chunk_size=chunk_size, work=work,
@@ -704,7 +704,7 @@ class PortCase:
     `dtype`, the keys' width (`key_width`), its heads' shape: key heads, value heads and the values' width
     (`heads`), the recurrence template's implementations bound to the call (`call`, `templates.base.Call`;
     None where the caller asks of the port alone), the instruction family of the device it runs on
-    (`family`, `targets.family`; None off a GPU) and its generation (`device`, the cells' key), and the
+    (`family`, `targets.family`; None off a GPU or TPU) and its generation (`device`, the cells' key), and the
     product it is selected for (`product`:
     'forward' where no gradient is taken, 'training' where one is, `_per_product`), and the recurrence's
     form: whether it is the delta rule (`delta`) and decays (`decayed`), the largest entry of its chunk
@@ -988,9 +988,9 @@ def _trains(call: base.Call | None) -> bool:
 class Templated(Protocol):
     """A case the recurrence template's requirements read (`TEMPLATE_SUPPORTS`): the template's
     implementations bound to the call (`call`), the instruction family of the device it runs on (`family`,
-    None off a GPU), the product it is selected for (`product`), the operands' `dtype`, and whether the
+    None off a GPU or TPU), the product it is selected for (`product`), the operands' `dtype`, whether the
     readout reads the state after its token's update alone (`readout`) or after it less its own write
-    (`apart`)."""
+    (`apart`), and whether it is forked (`forked`, `Chunk.loads`)."""
 
     @property
     def call(self) -> base.Call | None: ...
@@ -1013,15 +1013,22 @@ class Templated(Protocol):
     @property
     def turns(self) -> int: ...
 
+    @property
+    def forked(self) -> bool: ...
+
 
 TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
-    # The measured device first: off a GPU the automatic route refuses here, before the launch's eligibility
-    # fits a target's configs (18 fits a decision on the CPU, 0.86 of its 0.87 s, row 6740); a call naming
-    # the template passes it (`selection`'s forcing) and reaches its eligibility interpreted.
+    # The measured device first: off a GPU or TPU the automatic route refuses here, before the launch's
+    # eligibility fits a target's configs (18 fits a decision on the CPU, 0.86 of its 0.87 s, row 6740); a
+    # call naming the template passes it (`selection`'s forcing) and reaches its eligibility interpreted.
     Requirement('device', lambda case: case.family is not None,
-                "no GPU of an instruction family the template's bundles cover (a CPU, or a GPU of none, a "
-                "Turing's): off a GPU the mainloop runs interpreted where a call names it",
+                "no GPU or TPU of an instruction family the template's bundles cover (a CPU, or a GPU of "
+                "none, a Turing's): off them the mainloop runs interpreted where a call names it",
                 row=INHERENT, kind='measured'),
+    Requirement('forked', lambda case: not (case.forked and case.family == 'tpu'),
+                "a forked call on a TPU core, whose table walk reads its entries and slots from global "
+                "memory, which Mosaic TPU loads from scalar and vector memory alone", row='ledger 16585',
+                kind='handoff'),
     Requirement('launch', lambda case: case.call is not None and case.call.eligible('mosaic_gpu'),
                 "the recurrence template's launches take no call of these dtypes or widths, or no config "
                 "fits this device or holds in its compiles (each spilling, the start's misses name them), "
@@ -1045,19 +1052,34 @@ call under either selector (`GATED_DELTA`, `SCAN`): its own launches' call (`Tem
 widths, a bundle for the device's family, a config that fits), a GPU, and for
 a training product its fast backward (`Mosaic.trains`; the rule's gradient takes no other, row 1926)."""
 
-MOSAIC_SUPPORTS: tuple[Requirement[PortCase], ...] = (TRANSITION, VARYING, *TEMPLATE_SUPPORTS)
+def _unrated(case: PortCase) -> bool:
+    """Whether `case` is an unrated scalar-decay scan without the delta rule (Mamba-3's turned calls, an
+    unrated scan), the TPU Pallas scan's own (`TPU_PORT_SUPPORTS`)."""
+    return not case.delta and case.decayed and not case.per_key
+
+
+MOSAIC_SUPPORTS: tuple[Requirement[PortCase], ...] = (
+    TRANSITION, VARYING,
+    # On a TPU the Pallas scan keeps the unrated scans it takes: the template on a TPU core is timed against
+    # the portable math on the gated delta rule, not against the scan.
+    Requirement('tpu scan', lambda case: not (case.tpu_device and _unrated(case) and case.tpu_geometry),
+                "an unrated scalar-decay scan on a TPU (Mamba-3's) whose geometry the TPU's Pallas scan "
+                "takes: the template on a TPU core is unmeasured against it", row='ledger 7940',
+                kind='measured'),
+    *TEMPLATE_SUPPORTS)
 """What the recurrence template needs of a delta rule's call: the port's placement (a Pallas call's results),
 and `TEMPLATE_SUPPORTS`, a forked call's (`Chunk.loads`) as another's, its walk keeping the call's table, in
 every form its mainloop implements, the delta rule with a decay or without one and the forms without the
-delta rule alike (row 1963: the port's 'gated' form was the template's too). A declared port cell runs the
-port first where the port takes the call (`PORT_CELLS`, `GATED_DELTA`'s declared cells)."""
+delta rule alike (row 1963: the port's 'gated' form was the template's too), but on a TPU an unrated scan
+the TPU's Pallas scan takes. A declared port cell runs the port first where the port takes the call
+(`PORT_CELLS`, `GATED_DELTA`'s declared cells)."""
 
 MOSAIC = Kernel('mosaic_gpu', MOSAIC_SUPPORTS)
 
 TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     TRANSITION,
     Requirement('reads', lambda case: not case.reads, READS_HANDOFF, row=INHERENT, kind='handoff'),
-    Requirement('unrated_scan', lambda case: not case.delta and case.decayed and not case.per_key,
+    Requirement('unrated_scan', _unrated,
                 "the TPU Pallas scan takes a scalar-decay recurrence without the delta rule (Mamba-3 and "
                 "unrated scans), not a delta rule or per-key decay", row=INHERENT, kind='handoff'),
     VARYING,
@@ -1088,9 +1110,10 @@ GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
                                declared=PORT_CELLS)
 """The delta rule's selector: on a declared port cell (`PORT_CELLS`) the port where it takes the call;
 otherwise the first of its kernels that takes the call, by what each takes (no table of GPUs): the
-recurrence template at its derived tiles, else the port on any GPU Dew's Triton kernels run on, else the
-TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned calls on TPU, row 7940), else the template's
-plain-JAX mainloop (`xla_mainloop`), the forms derived from the token update."""
+recurrence template at its derived tiles, on a GPU or a TPU core (`_template_device`), else the port on any
+GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
+calls on TPU, row 7940, which the template leaves it there), else the template's plain-JAX mainloop
+(`xla_mainloop`), the forms derived from the token update."""
 
 RESET = "first"
 """The derived rule's reset operand (`scan.Scan.reset`): a packed document's first tokens."""
@@ -1490,9 +1513,12 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
 
 
 def _template_device() -> tuple[str | None, str | None]:
-    """The GPU the run places its arrays on and its instruction family, which the template's automatic route
-    needs (`TEMPLATE_SUPPORTS`' 'device'), `(None, None)` off a GPU."""
-    device = generation.device_generation() if generation.backend() == 'gpu' else None
+    """The GPU or TPU the run places its arrays on and its instruction family, which the template's automatic
+    route needs (`TEMPLATE_SUPPORTS`' 'device'), `(None, None)` off both. On a TPU core's bundle
+    (`mainloop.tpu_offered`) a gated delta net trains more than ten times faster than on the portable math
+    on a v5e and a v6e, its forward faster on the v5e and on par on the v6e; a rated scan stays the TPU
+    scan's where it tiles it (`TPU_RATED`)."""
+    device = generation.device_generation() if generation.backend() in ('gpu', 'tpu') else None
     return device, None if device is None else targets.family(device)
 
 
@@ -1619,9 +1645,11 @@ def _portable_training(kernel_of: Callable[..., str]) -> bool:
     """Whether a call's training product is the portable math, asked uncertified at the call (a template's
     eligibility certifies in reverse mode alone, `Template.holds`, and certification only narrows the
     portable math's): not where a kernel the call names refuses it, which refuses where a gradient selects
-    it again (`_per_product`'s `training`)."""
+    it again (`_per_product`'s `training`). Asked apart from the run's routes (`generation.routes`'
+    `alone`): a forward alone dispatches no training kernel, which a gradient's own selection reports."""
     try:
-        return kernel_of('training') == 'xla'
+        with generation.routes(alone=True):
+            return kernel_of('training') == 'xla'
     except KernelRefused:
         return False
 
@@ -2161,9 +2189,21 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
                 "a dot algorithm the run declares that narrows the scan's fp32 products, which the TPU's "
                 "scan takes whole (`ssd._mm`, HIGHEST)", row=INHERENT, kind='handoff'),
+    Requirement('forward', lambda case: case.product != 'forward',
+                "a forward alone, which the portable math runs faster than the scan on a TPU (a v5e's and a "
+                "v6e's)", row='ledger 16586', kind='measured'),
 )
 """What the TPU's Pallas scan (`dew.nn.kernels.ssd`) needs: its tiling over the geometry
-(`ssd_kernel_runs`), and a declaration its whole fp32 products compute (`exact_products`)."""
+(`ssd_kernel_runs`), a declaration its whole fp32 products compute (`exact_products`), and a gradient
+(a forward alone the portable math's, faster on a TPU)."""
+
+TPU_RATED: Requirement[ScanCase] = Requirement(
+    'tpu', lambda case: case.family != 'tpu' or (case.tpu is None and case.product != 'forward'),
+    "a rated scan on a TPU whose geometry the TPU's Pallas scan takes, or a forward alone: on a v6e the scan "
+    "trains faster than the template and the portable math runs a forward fastest", row='ledger 16586',
+    kind='measured')
+"""The template's rated scan on a TPU core: a training call the TPU's Pallas scan cannot tile alone, where
+it still trains an order of magnitude faster than the portable math."""
 
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
@@ -2251,7 +2291,7 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
 SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
-SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (SCAN_VARYING, *TEMPLATE_SUPPORTS)),
+SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (SCAN_VARYING, TPU_RATED, *TEMPLATE_SUPPORTS)),
                                SSD_PORT, Kernel('tpu', TPU_SCAN_SUPPORTS),
                                Kernel('xla', (), generic=True)))
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
@@ -2260,7 +2300,8 @@ and chunks, none of the port's Triton blocks), Dew's port of mamba_ssm's kernels
 any GPU Dew's Triton kernels run on, the TPU's Pallas scan where its tiling covers the geometry, else the
 portable math, which a GPU that names no kernel would otherwise reach at tens of times the port's step.
 The template precedes the port because it trained and ran forward faster than the port on every GPU and
-shape timed against it. It trains the
+shape timed against it; on a TPU it takes only the training calls the TPU's scan does not (`TPU_RATED`). It
+trains the
 rated scan's bf16 calls under either forms, its intermediates in fp32's three parts under the accurate ones,
 and an fp32 call under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the
 accurate ones it does not, by its refusal: at the default precision the port then trains it, its products
