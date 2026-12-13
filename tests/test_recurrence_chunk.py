@@ -1100,9 +1100,9 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
 
 def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does():
     """RWKV6's forward, reading the memory entering its token (`Hooks.reads` 'before'), no kernel named,
-    traced for an H100: the template's after-update walk over the laid identity updates
-    (`recurrence_chunk._read_entering`), as a named call's; for a v5e, where no GPU's template takes the
-    automatic route, the portable math's read before the update, no template call traced."""
+    traced for an H100 and a v5e, whose automatic routes take the template: its after-update walk over the
+    laid identity updates (`recurrence_chunk._read_entering`), as a named call's; for a T4, whose instruction
+    family no template bundle covers, the portable math's read before the update, no template call traced."""
     from dew.nn.kernels.templates.recurrence import chunk_forward
 
     hooks = recurrence.Hooks(decay='vector', delta=False, reads='before', own_weight=True)
@@ -1114,8 +1114,8 @@ def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does
             forward.trace(_bf16(operands))
         return calls
 
-    assert traced("sm90")
-    assert not traced("v5e")
+    assert traced("sm90") and traced("v5e")
+    assert not traced("sm75")
 
 
 RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
