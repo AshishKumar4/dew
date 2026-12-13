@@ -1119,9 +1119,8 @@ def _block_reader(model, *, decode: bool):
 def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, gathered: Callable | None):
     """Read the same parameter placement in the walk, teacher and training query.
     The gathered region uses Explicit axes to keep each gradient local until all
-    reads are complete. Restore mutable collections on the outer mesh."""
-    from dew.nn.kernels import generation
-
+    reads are complete. Restore mutable collections on the outer mesh. The block's like layers run as the
+    run's layer scan has them, a scan carrying the copies' reduced placements as any other's."""
     if gathered is None:
         return every_pass(model, x, inputs, *given)
     whole = jax.sharding.PartitionSpec()
@@ -1142,9 +1141,7 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, g
                 name: tree if name == 'params' else typed_on(tree, mesh)
                 for name, tree in variables.items()})
         return mapped(model, x)
-    # A lifted layer scan cannot carry reduced parameter specs.
-    with generation.chosen(layer_scan="plain"):
-        return explicit_over(run_inside, x)
+    return explicit_over(run_inside, x)
 
 
 def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: tuple[str, ...], loop: Loop,

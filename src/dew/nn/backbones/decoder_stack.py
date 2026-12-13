@@ -364,9 +364,9 @@ class Loop:
     and under `exiting`, where every pass runs the coda, the final norm and the head, theirs too; the prelude,
     and the coda, final norm and head the last pass alone runs, keep their placement. A decode (a server's
     step) and a store banked by run read the block where it lies, as without it. Every operation of the passes
-    is typed on the mesh, so one with no rule for it fails as it traces. The block's layers run one by one in
-    each pass (a scan over them takes no reduced copy), and its projections as the partitioner places them, no
-    launch mapped per shard.
+    is typed on the mesh, so one with no rule for it fails as it traces. The block's like layers run as the
+    run's layer scan has them (a scan carries the copies' reduced placements), and its projections as the
+    partitioner places them, no launch mapped per shard.
     """
     steps: int
     step_norm: bool = True
