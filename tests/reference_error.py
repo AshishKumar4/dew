@@ -1508,9 +1508,9 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     # The arms read from the store wherever its prepare reached the site, its truths' at run or not; else each
     # its run's own compile, a library arm held to its call on it (`arm_store._routed_arm`, row 14096).
     store = None if (ahead := reading()) is None else ahead[0]
-    if store is None:
-        _refuse_numpy_arms(draw, dew_fn, reference_fn, *([] if library_fn is None else [library_fn]),
-                           *also.values())
+    # Refused at the site's first draw (`drawn_for`), so a map task drawing none of its draws traces no arm.
+    unchecked = [] if store is not None else [
+        (draw, dew_fn, reference_fn, *([] if library_fn is None else [library_fn]), *also.values())]
     from arm_store import _routed_arm, _routed_arms
 
     # Each arm's draws run by the programs its prepare compiled (`_compile_arms`), whose trace refused an arm
@@ -1541,6 +1541,8 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     def drawn_for(index: int):
         def drawn(start, stop):
             assert not judging(), f"{label}: a judge draws nothing of its own, its draws are its pool's"
+            if unchecked:
+                _refuse_numpy_arms(*unchecked.pop())
             if (start, stop) not in ranges:
                 ranges[start, stop] = _drawn(dew_fn, reference_fn, draw, range(start, stop), truth_fn,
                                              orders=orders, library_fn=library_fn,

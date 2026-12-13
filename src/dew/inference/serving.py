@@ -2046,25 +2046,36 @@ def _on_mesh(variables: Variables, mesh: Mesh) -> Variables:
 
 def _moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], jax.sharding.Sharding], *,
               phase: str) -> T:
-    """`tree` placed by `sharding`, one for every leaf or each leaf's: where JAX moves it between the
-    device sets (`jax.device_put`, every array within this process's devices); between meshes over several
-    processes, each leaf gathered to every process's host (`collective_host`, every process calling it)
-    and each process's shards made of it. JAX moves some such arrays directly (matching shard layouts over
-    a supported transport); this gather serves every placement until a two-slice witness qualifies that
-    arm."""
+    """`tree` placed by `sharding`, one for every leaf or each leaf's, a leaf placed so already as it is:
+    where JAX moves it between the device sets (`jax.device_put`, every array within this process's
+    devices); between meshes over several processes, each leaf gathered to every process's host
+    (`collective_host`, every process calling it) and each process's shards made of it. JAX moves some
+    such arrays directly (matching shard layouts over a supported transport); this gather serves every
+    placement until a two-slice witness qualifies that arm."""
     leaves, structure = jax.tree.flatten(tree)
     targets = [sharding if isinstance(sharding, jax.sharding.Sharding) else sharding(leaf) for leaf in leaves]
+    # A leaf placed as its target is stays as it is: none of it moves, nor is gathered to every host. Every
+    # process finds the same, its leaves' global placements its peers'.
+    moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
+              if not leaf.sharding.is_equivalent_to(target, leaf.ndim)]
+    if not moving:
+        return tree
+    held, goals = [leaves[index] for index in moving], [targets[index] for index in moving]
     if all(leaf.is_fully_addressable and target.is_fully_addressable
-           for leaf, target in zip(leaves, targets, strict=True)):
-        return jax.tree.unflatten(structure, jax.device_put(leaves, targets))
-    # Gathered under the mesh the leaves lie on, whatever mesh the caller traces under.
-    source = next(leaf.sharding.mesh for leaf in leaves if isinstance(leaf.sharding, NamedSharding))
-    assert isinstance(source, Mesh), "an array's placed sharding names a concrete mesh"
-    with jax.set_mesh(source):
-        home = collective_host(leaves, phase=phase)
-    return jax.tree.unflatten(structure, [
-        jax.make_array_from_callback(held.shape, target, lambda index, held=held: held[index])
-        for held, target in zip(home, targets, strict=True)])
+           for leaf, target in zip(held, goals, strict=True)):
+        moved = jax.device_put(held, goals)
+    else:
+        # Gathered under the mesh the leaves lie on, whatever mesh the caller traces under.
+        source = next(leaf.sharding.mesh for leaf in held if isinstance(leaf.sharding, NamedSharding))
+        assert isinstance(source, Mesh), "an array's placed sharding names a concrete mesh"
+        with jax.set_mesh(source):
+            home = collective_host(held, phase=phase)
+        moved = [jax.make_array_from_callback(value.shape, target, lambda index, value=value: value[index])
+                 for value, target in zip(home, goals, strict=True)]
+    placed = list(leaves)
+    for index, leaf in zip(moving, moved, strict=True):
+        placed[index] = leaf
+    return jax.tree.unflatten(structure, placed)
 
 
 def _served_layout(model: nn.Module, kv_cache: KVCache | None,

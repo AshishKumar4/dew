@@ -530,9 +530,10 @@ class Loop:
             object.__setattr__(self, "layers", blocks[0])
             return
         object.__setattr__(self, "blocks", blocks)
+        # A cut of no pass (`backprop_steps` of every one) is none.
         held = {"exits": self.exiting, "messages": self.messages is not None, "implicit": self.implicit,
-                "backprop_steps": self.backprop_steps is not None, "shared_cache": self.shared_cache,
-                "gathered": self.gathered}
+                "backprop_steps": self.backprop_steps not in (None, self.steps),
+                "shared_cache": self.shared_cache, "gathered": self.gathered}
         if any(held.values()):
             raise ValueError(f"a loop over several blocks exits at its last pass, keeps no shared cache, "
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
@@ -644,7 +645,7 @@ class Loop:
         if self.walk.paired and self.steps % 2 == 0:
             raise ValueError(f"Heun's steps take two evaluations each after the first pass, an odd count, "
                              f"got steps={self.steps}")
-        if not self.walk.latest and self.backprop_steps is not None:
+        if not self.walk.latest and self.backprop_steps not in (None, self.steps):
             raise ValueError(f"the {self.sampler!r} sampler's evaluations are steps of one walk, each "
                              "reading the walk so far: it cuts no gradient between them (backprop_steps)")
         if self.walk.integrates and self.exiting:

@@ -463,3 +463,23 @@ def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passe
     assert not isinstance(decided.value, Inconclusive)
     with pytest.raises(GateFailure):
         _judged_pooled("two classes", verdict)
+
+
+def test_map_tasks_moved_onto_the_fusions_pool_whatever_words_their_refusals_took(monkeypatch):
+    """Map tasks whose arms XLA:CPU moved onto YNNPACK's fusions ran in one mode, whatever words each
+    host's refusal took: their draws pool, the refusal one of theirs. A pool of tasks moved and tasks not is
+    refused (`PoolRefused`)."""
+    import check1_judge
+    from check1_judge import PoolRefused, _pooled_draws
+
+    monkeypatch.setattr(check1_judge, "SWITCHED", [])
+    pieces = _two_class_pool((1.0, 0.1), (1.0, 0.1), 16, 7)
+
+    def refusing(refusal):
+        return [(start, stop, {**payload, "refused": refusal(payload["host"])})
+                for start, stop, payload in pieces]
+
+    _, refused = _pooled_draws("worded apart", 1, refusing(lambda host: f"XLA:CPU refused it on {host}"))
+    assert refused in {"XLA:CPU refused it on A", "XLA:CPU refused it on B"}
+    with pytest.raises(PoolRefused):
+        _pooled_draws("moved and not", 1, refusing(lambda host: None if host == "A" else "refused"))

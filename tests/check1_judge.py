@@ -144,11 +144,13 @@ def _pooled_draws(label: str, references: int, pieces: list | None = None):
     arithmetic as one class's pool does when CI does not pin a CPU; the classes are logged."""
     pieces = pooled_units(label) if pieces is None else pieces
     held = pieces[-1][1]
-    modes = {payload["refused"] for _, _, payload in pieces}
-    if len(modes) > 1:
+    # A mode is whether XLA:CPU moved the arms onto YNNPACK's fusions, whatever words each host's refusal
+    # took.
+    refusals = [payload["refused"] for _, _, payload in pieces]
+    if len({refusal is not None for refusal in refusals}) > 1:
         raise PoolRefused(f"{label}: the map tasks ran the arms in different modes: "
-                          f"{sorted(map(str, modes))}", held)
-    refused = modes.pop()
+                          f"{sorted(set(map(str, refusals)))}", held)
+    refused = next((refusal for refusal in refusals if refusal is not None), None)
     if len({payload.get("heavy") for _, _, payload in pieces}) > 1:
         raise PoolRefused(f"{label}: the map tasks weighed by different classes (`Conditioning.digest`)",
                           held)
@@ -197,8 +199,10 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
         _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, evaluated=pieces[-1][1])
     except Inconclusive:
         deferred = _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
+        if len({str(payload.get("host")) for _, _, payload in pieces}) < 2:
+            raise
         classes = _by_class(label, len(verdict.labels), pieces)
-        if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused)
+        if not all(_passes_alone(host, drawn, held, verdict, refused)
                                        for host, (drawn, held) in classes.items()):
             raise
         logger.info("%s: undecided pooled over host classes %s, each passing alone", label, sorted(classes))
