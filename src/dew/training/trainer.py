@@ -101,13 +101,14 @@ from dew.optim_schedules import (
 )
 from dew.registry import Unrecordable
 from dew.scores import Summary
-from dew.state import MODEL_STATE, TrainState, apart, drawn_in, occupied, together
+from dew.state import MODEL_STATE, TrainState, apart, drawn_in, occupied, together, unknown_start
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
 from dew.training import streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
+    WINDOW_FROM,
     Emptied,
     FitArguments,
     FitPlan,
@@ -747,6 +748,11 @@ class Trainer(Generic[Loss, Effects]):
                 placed.variables["params"], accumulation.gradient, state.variables["params"]),
             batches=buffered_shardings(accumulation.batches, batches=True),
             variables=buffered_shardings(accumulation.variables, batches=False))
+        if pending.started is not None and accumulation.started is not None and accumulation.started.mutable:
+            # The mutable collections as the window's first microbatch found them, placed as they are.
+            written = {name: placed.variables[name] for name in accumulation.started.mutable}
+            started = dataclasses.replace(pending.started, mutable=written)
+            pending = dataclasses.replace(pending, started=started)
         return dataclasses.replace(placed, accumulation=pending)
 
     @numbered
@@ -867,8 +873,8 @@ class Trainer(Generic[Loss, Effects]):
         # A fit has already chosen its step and admitted the cursor.
         step = known.step if known is not None else resumed_step(self, resume)
         if checkpoints is not None and step is not None:
-            abstract = self._staging.state(abstract.with_window(checkpoints.accumulation_template(step)),
-                                          self._staging.staged_shapes)
+            held = unknown_start(checkpoints.accumulation_template(step), abstract)
+            abstract = self._staging.state(abstract.with_window(held), self._staging.staged_shapes)
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
                      validation.device_bytes, kept=stated is not None)
@@ -1393,6 +1399,7 @@ class Trainer(Generic[Loss, Effects]):
             if cut:
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
+        run.placed(interval, position, self.accumulation)
         while not plan.ended(run.current, run.clock.read, interval.consumed):
             # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
             self._scheduled(plan, run)
@@ -1456,6 +1463,7 @@ class Trainer(Generic[Loss, Effects]):
                 self._display.step(run.current)
                 counted_step(interval, run, self.objective.row_tokens, batch, device, flops, loss,
                              finite, committed, aux)
+                run.placed(interval, position, self.accumulation)
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
@@ -1486,11 +1494,12 @@ class Trainer(Generic[Loss, Effects]):
         from dew.held_updates import holds_back
         saved = durable = None
         if checkpoints is not None and self._continued(run, checkpoints) is not None:
-            saved = durable = current
+            # The step saved, past the one a save inside an update holds the state at (`FitRun.replays_to`).
+            saved = durable = current if run.replays_to is None else run.replays_to
             # A step resumed from the local tier alone is not yet the persistent store's: its end saves it
             # there (a state handed to the run is saved by no such rule).
             if run.resumed is not None and not agreed_same("persisted checkpoint",
-                                                           lambda: current in checkpoints.committed()):
+                                                           lambda: saved in checkpoints.committed()):
                 durable = None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
@@ -1591,6 +1600,10 @@ class Trainer(Generic[Loss, Effects]):
                     return self._placed(start, positioned=False)[:2]
             return 0, None, placed, start.abstract, start
         current = start.resume
+        if (began := run.stop_control.pop(WINDOW_FROM, None)) is not None:
+            # A save inside an update holds the state as the update began, which the run replays to the step
+            # saved (`_written.window_started`).
+            current, run.replays_to = int(began), current
         start = restoring(self, run, start, scope)
         if resumed.differs:
             run.restarting(resumed.differs)
@@ -1662,8 +1675,9 @@ class Trainer(Generic[Loss, Effects]):
                 "checkpointer; pass Checkpoints(directory) to write any")
         # A cooldown a preemption cut short, which a resume from its step runs first, as every process
         # agrees it, its last step's too (`_cooled`).
+        saved = current if run.replays_to is None else run.replays_to  # The step a replay's save holds.
         kept = None if checkpoints is None else agreed(
-            "cooldown record", lambda: checkpoints.cooldown(current) if jax.process_index() == 0 else None)
+            "cooldown record", lambda: checkpoints.cooldown(saved) if jax.process_index() == 0 else None)
         run.cooling = broadcast_from_process_zero(kept)
         pending = run.cooling is not None
         # Refused before the stream opens and the start's program begins to compile: what branches read is
@@ -1728,7 +1742,7 @@ class Trainer(Generic[Loss, Effects]):
         if int(state.step) != current:
             raise ValueError(f"the checkpoint of step {current} holds a state at step {int(state.step)}")
         started = FitStarted(current, steps,
-            checkpoints.source(current) if checkpoints is not None and position is not None else None,
+            checkpoints.source(saved) if checkpoints is not None and position is not None else None,
             sum(leaf.size for leaf in jax.tree.leaves(state.variables["params"])), mesh.devices.size,
             jax.devices()[0].device_kind, jax.process_count(), dict(mesh.shape),
             split_share(state.variables),
@@ -1940,9 +1954,16 @@ class Trainer(Generic[Loss, Effects]):
         position = self._scheduled(plan, run, not plan.finished(current, real, interval.consumed)) or position
         retimed(self, plan, run, position)
         record, aux = taken_record(aux)
+        aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
+        if run.replays_to is not None:
+            # An update's step a resume from a save inside it replays: what the run logged, recorded, scored
+            # and saved at it stands, the interval it ran taken unlogged where it reaches the step saved.
+            if current >= run.replays_to:
+                interval.take(current, loss, aux, accepted, copied(state), {}, {})
+                run.replays_to = None
+            return False, state, position
         if record is not None:
             self.records.append(record)
-        aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
         run.training = {'train/loss': loss, **{f'train/{name}': value for name, value in aux.items()}}
         run.stepped = (loss, aux, accepted)
         counts = {"tokens": (real, before), "examples": (interval.consumed, interval.consumed_before)}

@@ -23,7 +23,33 @@ if TYPE_CHECKING:
     from dew.nn.numerics import Numerics
     from dew.objectives.base import Objective
 
-__all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "TrainState"]
+__all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "TrainState", "WindowStart", "started_fields"]
+
+
+@struct.dataclass
+class WindowStart:
+    """The fields of a state its window's microbatches advance, as they stood at the window's first one
+    (`Accumulation.started`, `started_fields`): its clocks, the loss scale, the tokens an optimizer holds
+    back and every collection of its variables but the parameters (None where it holds none), which a
+    commit alone otherwise changes. A save inside the window writes the state as it
+    stood there, with the parameters, optimizer state and EMA, which only a commit changes, and no window,
+    which its resume replays (`dew.training._written.window_started`): no gradient sum, a trainable-size
+    float32 tree, in any checkpoint. `step` below 0 where a window was restored part filled, as an earlier
+    save wrote it whole, whose start is not known."""
+
+    step: jax.Array
+    microstep: jax.Array
+    consumed: jax.Array | None
+    scale: DynamicScale | None
+    deferred: jax.Array | None
+    mutable: Variables | None
+
+
+def started_fields(state) -> WindowStart:
+    """`state`'s fields a window's microbatches advance (`WindowStart`), arrays or shapes."""
+    held = {name: tree for name, tree in state.variables.items() if name not in ("params", FROZEN)}
+    return WindowStart(step=state.step, microstep=state.microstep, consumed=state.consumed, scale=state.scale,
+                       deferred=state.deferred, mutable=held or None)
 
 
 @struct.dataclass
@@ -69,6 +95,9 @@ class Accumulation:
     so far (`dew.objectives.base.Aux.amax`, `largest_recorded`), zeros while it holds none (the identity
     of a largest magnitude), which its commit rolls into the projections' histories; None in a run that
     keeps none."""
+    started: WindowStart | None = None
+    """The state's fields as at the window's first microbatch (`WindowStart`), which a save inside the
+    window writes in place of the window; None in a window a checkpoint holds."""
 
     def replays(self, other: Accumulation | None) -> bool:
         """Whether this window's replay slots hold batches of the shapes `other`'s do, so a step
@@ -366,11 +395,32 @@ def without_empty_window(state: TrainState) -> TrainState:
     (`dew.training.transaction`),
     so the empty window a resume allocates (`dew.training._windows.empty_window`) is the same window, and
     the sum, a trainable-size float32 tree, is no checkpoint's (row 4309: ~36 GB of a 9B run's ~112 GB).
-    A window part filled is saved whole."""
-    if state.window is None:
+    A window part filled is saved whole, but for its start (`Accumulation.started`), which the step that
+    reads it is told it does not know (`unknown_start`)."""
+    window = state.window
+    if window is None:
         return state
     # The groups' windows are stacked over the groups, which a pool's processes split.
-    return state.with_window(None) if occupied(state.window, phase="checkpoint window") == 0 else state
+    if occupied(window, phase="checkpoint window") == 0:
+        return state.with_window(None)
+    return state if window.started is None else state.with_window(window.replace(started=None))
+
+
+def unknown_start(window: Accumulation | None, state: TrainState) -> Accumulation | None:
+    """`window`, one a checkpoint holds (shapes), with the start a step pooling it reads where it holds none
+    (`without_empty_window`), laid out as `state`'s fields (`started_fields`), stacked over a DiLoCo run's
+    groups as its windows are: its fields an unknown start (`WindowStart.step` below 0) as a restore makes
+    them (`dew.training.restoring.unknown_started`), which a save inside the window writes whole."""
+    if window is None or window.started is not None:
+        return window
+    groups: tuple[int, ...] = ()
+    if state.inner is not None:
+        groups = tuple(window.fill.shape[:1]) if window.fill is not None else ()
+        state = dataclasses.replace(state, inner=None, **{
+            field: jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype),
+                                getattr(state.inner, field)) for field in REPLICA_FIELDS})
+    return window.replace(started=jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct((*groups, *leaf.shape), leaf.dtype), started_fields(state)))
 
 
 CHECKPOINTED = tuple(field.name for field in dataclasses.fields(TrainState)

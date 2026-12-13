@@ -17,11 +17,13 @@ from dew import _position
 from dew._coordination import agree_process_phase, agreed, from_every_process
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
 from dew.checkpoints._published import generation
+from dew.checkpoints._step_records import CONSUMED_EXAMPLES, DISPATCHED_MICROBATCHES
 from dew.data.dataset import DataPartition
-from dew.state import TrainState
+from dew.held_updates import holds_back
+from dew.state import TrainState, local_count, occupied
 from dew.telemetry.profile import region
 from dew.telemetry.records import CheckpointRequested, FitEnded
-from dew.training._fit import FitRun, _rollout_saved
+from dew.training._fit import WINDOW_FROM, FitRun, _rollout_saved
 from dew.training._lowering import Lowered
 from dew.training.display import goodput
 from dew.training.interval import Closed, Interval, Reading, Taken, logged_scalars, windowed
@@ -73,8 +75,8 @@ def saved_checkpoint[L, E](
         def write() -> None:
             if local and not weights_only:
                 laid = envelope["_laid"]
-                snapshot = checkpoints._stage_item(step, state, envelope["saved"], envelope["share"],
-                                                   envelope["rollout"], laid)
+                snapshot = checkpoints._stage_item(step, envelope["state"], envelope["saved"],
+                                                   envelope["share"], envelope["rollout"], laid)
                 envelope["_laid"] = dataclasses.replace(laid, snapshot=snapshot)
             durable: Envelope = {**envelope, "rollout": None} if weights_only else envelope
             checkpoints.save(step, metrics=metadata, ranking=ranking, weights_only=weights_only,
@@ -100,7 +102,11 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
                               weights_only: bool = False) -> Envelope:
     """What a checkpoint of `state` holds on every tier, each tier's save adding its own metadata: one
     envelope a persistent and a local save submit (row 4126)."""
-    control, share = {**run.stop_control, **interval.token_control}, DataPartition.of(trainer.device_mesh)
+    if not weights_only and trainer.rollout is None:
+        state, position, clocks = window_started(run, state, position, interval)
+    else:
+        clocks = interval.token_control
+    control, share = {**run.stop_control, **clocks}, DataPartition.of(trainer.device_mesh)
     # The rung beside the layout's host fields, which a resume lays out alike (`resumed_layout`).
     laid = _Laid(rung={**trainer._compiler.checkpoint_rung(), "host": list(trainer.layout.host)},
                  training={**trainer.phase_passes.training_record(trainer.objective,
@@ -113,6 +119,39 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
     return {"state": state, "saved": saved, "share": share, "control": control,
             "artifact": trainer._artifact(),
             "rollout": None if weights_only else _rollout_saved(trainer.rollout), "_laid": laid}
+
+
+def window_started(run: FitRun, state: TrainState, position: _position.Place, interval: Interval
+                   ) -> tuple[TrainState, _position.Place, dict[str, int]]:
+    """`state`, its data `position` and the clocks a checkpoint keeps (`Interval.token_control`) as a save
+    inside an update writes them: as they stood where the update began (`Accumulation.started`, and the
+    place the run noted at that step, `FitRun.places`), with no window, whose steps its resume replays to
+    the step saved (`WINDOW_FROM`), and so no gradient sum, a trainable-size float32 tree, beside the state
+    (a lab's 175 GB step wrote 291 GB, its retention running its disk out). As they are where its window is
+    empty, or where the update's start is not known or not replayable: a window an earlier save wrote whole
+    (`WindowStart.step` below 0), DiLoCo's groups' windows, an optimizer holding updates back (its sum in its
+    own state), a stream that states no position or an update begun before the fit (no place noted)."""
+    window, clocks = state.window, interval.token_control
+    if (window is None or window.started is None or state.inner is not None or holds_back(state.opt_state)
+            or not occupied(window, phase="checkpoint window")):
+        return state, position, clocks
+    began = window.started
+    step = local_count(began.step)
+    place = run.places.get(step)
+    if step < 0 or place is None or place[0] is None:
+        return state, position, clocks
+    at, consumed, microbatches = place
+    held = dataclasses.replace(
+        state, step=began.step, microstep=began.microstep, accumulation=None,
+        consumed=state.consumed if began.consumed is None else began.consumed,
+        scale=state.scale if began.scale is None else began.scale,
+        deferred=state.deferred if began.deferred is None else began.deferred,
+        variables={**state.variables, **(began.mutable or {})})
+    # The committed clocks a commit alone moves stand as they are; those each step moves, as they began.
+    moved = {CONSUMED_EXAMPLES: consumed} if CONSUMED_EXAMPLES in clocks else {}
+    if microbatches is not None:
+        moved[DISPATCHED_MICROBATCHES] = microbatches
+    return held, at, {**clocks, **moved, WINDOW_FROM: step}
 
 
 def read_taken[L, E](trainer: Trainer[L, E], run: FitRun, *, agree: bool = True, wait: bool = True) -> None:

@@ -120,3 +120,23 @@ def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_
     durable = Checkpoints(str(tmp_path / "run"))
     assert durable.committed() == [2]
     assert local_trainer(tmp_path).checkpoints.control(2) == durable.control(2)
+
+
+def test_a_save_inside_an_update_holds_the_state_the_update_began_with_and_its_resume_replays_it(tmp_path):
+    """A run whose updates pool two steps, saving every step, saves each step inside an update as the update
+    began, with no window, whose gradient sum, a trainable-size float32 tree, a save holding it held beside
+    the state (a lab's 175 GB step wrote 291 GB and its retention ran its disk out), its control naming the
+    step the update began at; a run resumed from one replays the update's step, saving nothing at it again,
+    and lands where the run nobody stopped does."""
+    from dew.training._fit import WINDOW_FROM
+
+    def run(name: str, steps: int):
+        trainer = make_trainer(tmp_path / name, accumulation=2)
+        return trainer.fit(dataset(), steps=steps, log_every=100, checkpoint_every=1)
+
+    whole = run("whole", 4)
+    run("cut", 3)
+    cut = Checkpoints(str(tmp_path / "cut" / "run"))
+    assert (cut.stored(3)["accumulation"], cut.control(3)[WINDOW_FROM]) == (None, 2)
+    resumed = run("cut", 4)
+    jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)

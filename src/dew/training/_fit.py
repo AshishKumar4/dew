@@ -19,7 +19,7 @@ import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from itertools import accumulate, pairwise
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import grain.python as pygrain
 import jax
@@ -435,6 +435,11 @@ def settled_heap(run: FitRun, *, compiled: bool = False) -> None:
     if not _FULL or blocks - _FULL[0] > _FULL[0] // 4:
         gc.collect()
 
+WINDOW_FROM = "window_from"
+"""A save's control (`FitRun.stop_control`) where it was written inside an update: the step the update began
+at, as the save holds the state (`dew.training._written.window_started`), which its resume replays on from."""
+
+
 @dataclasses.dataclass
 class FitRun:
     """One `Trainer.fit` call's progress: what its loop carries from step
@@ -463,6 +468,13 @@ class FitRun:
     """The run's committed tokens as its budget, cadences and schedule read them (`FitPlan.committed`)."""
     stop_control: dict = dataclasses.field(default_factory=dict)
     last_local_saved: int | None = None
+    places: dict[int, tuple[Any, int, int | None]] = dataclasses.field(default_factory=dict)
+    """The data position, examples consumed and microbatches dispatched as each of the run's latest steps left
+    them, by its count of steps (`placed`): what a save inside an update writes as they stood where the
+    update began (`dew.training._written.window_started`)."""
+    replays_to: int | None = None
+    """The step a resume from a save inside an update replays the update's steps to (`WINDOW_FROM`), which
+    log, score and save nothing: what the run did at them stands. None past it."""
     stopped: bool = False
     training: dict[str, jax.Array] = dataclasses.field(default_factory=dict)
     update_flops: float | None = None
@@ -567,6 +579,13 @@ class FitRun:
     warmed: JSON = None
     """The last rung whose scoring programs were prepared."""
     validation_shapes: dict[str, list[Batch]] | None = None
+
+    def placed(self, interval: Interval, position, steps: int) -> None:
+        """Note where the run's current step leaves its data and clocks (`places`), the latest `steps` kept:
+        an update's, beside the one it began after."""
+        self.places[self.current] = (position, interval.consumed, interval.microbatches)
+        for step in [step for step in self.places if step < self.current - steps]:
+            del self.places[step]
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
         warm = self.startup.warm

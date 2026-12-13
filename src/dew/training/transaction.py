@@ -69,7 +69,7 @@ from dew.objectives.base import (
 )
 from dew.objectives.routing import refuse_fixed_routers
 from dew.optim import clips_qk, pooled_update, post_step_order, stepped
-from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, together
+from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, started_fields, together
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
 from dew.training.model_flops import step_counts
@@ -1574,6 +1574,12 @@ class Transaction:
         held_stamp = candidate.statistics_stamp
 
         def retain(acc):
+            if acc.started is not None:
+                # The state as the window's first microbatch found it, which a save inside the window writes.
+                first = pending.fill == 0
+                now = started_fields(state)
+                acc = dataclasses.replace(acc, started=jax.tree.map(
+                    lambda held, value: jnp.where(first, value, held), acc.started, now))
             acc = dataclasses.replace(acc, fill=occupancy(acc) + 1)
             if acc.tokens is not None:
                 acc = dataclasses.replace(acc, tokens=TokenCount.add(acc.tokens, read))

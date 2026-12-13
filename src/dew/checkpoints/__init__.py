@@ -2057,6 +2057,7 @@ class Checkpoints:
         if pending is None:
             return None
         arrays = stored_shapes(dict(pending))
+        arrays.pop("started", None)  # A window's start is no save's (`dew.state.without_empty_window`).
         for name in ("statistics", "effects", "batch_statistics", "replayed_statistics"):
             if arrays.get(name) is not None:
                 arrays[name] = tuple(arrays[name])

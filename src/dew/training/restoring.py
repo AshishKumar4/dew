@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew._records import JSON
 from dew.checkpoints import Checkpoints
@@ -54,7 +55,8 @@ def array_read[L, E](trainer: Trainer[L, E], start: Start, abstract: TrainState,
     """Bind a restore to its admitted template. A fit has already read the position on the caller."""
     checkpoints, step = trainer.checkpoints, start.resume
     assert checkpoints is not None and step is not None
-    template = waiting_restored(trainer._configured(placed_shapes(abstract, start.shardings)))
+    placed = trainer._configured(placed_shapes(abstract, start.shardings))
+    template = unknown_started(waiting_restored(placed))
     refuse_lost_reference(template, checkpoints, step)
     share = DataPartition.of(trainer.device_mesh) if positioned else None
     return functools.partial(trainer._staging.restore, checkpoints, template, step, share)
@@ -95,6 +97,25 @@ def waiting_restored(template: TrainState) -> TrainState:
     nothing = jax.tree.map(lambda leaf: jax.device_put(jnp.full(leaf.shape, -1.0, leaf.dtype), leaf.sharding),
                            template.variables[NVFP4_PENDING])
     return dataclasses.replace(template, variables={**template.variables, NVFP4_PENDING: nothing})
+
+
+def unknown_started(template: TrainState) -> TrainState:
+    """`template` with its window's start (`Accumulation.started`, `dew.state.unknown_start`), which no
+    checkpoint holds, made as an unknown one, placed: its step below 0, the rest zeros, which the restore
+    keeps (a leaf the template holds concretely where the checkpoint lacks it, `Checkpoints.restore`), so a
+    save inside the window writes it whole (`dew.training._written.window_started`)."""
+    window = template.window
+    if window is None or window.started is None:
+        return template
+
+    def made(leaf, fill):
+        if not isinstance(leaf, jax.ShapeDtypeStruct):
+            return leaf
+        return jax.device_put(np.full(leaf.shape, fill, leaf.dtype), leaf.sharding)
+
+    started = window.started
+    unknown = jax.tree.map(lambda leaf: made(leaf, 0), started.replace(step=None))
+    return template.with_window(window.replace(started=unknown.replace(step=made(started.step, -1))))
 
 
 def refuse_lost_reference(template: TrainState, checkpoints: Checkpoints, step: int | str) -> None:

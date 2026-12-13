@@ -14,7 +14,7 @@ from dew.distributed.host import released
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import GATHERED_COPY
-from dew.state import Accumulation, TrainState, kept_window, paired
+from dew.state import Accumulation, TrainState, kept_window, paired, started_fields
 from dew.training.model_flops import TOKENS
 from dew.training.narrow import dict_keys
 from dew.training.transaction import (
@@ -82,9 +82,11 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
 
     # Only statistics need a trace. All replay trees reserve one slot for each prior microbatch.
     stats_window = jax.eval_shape(statistics)
+    # The state as the window's first microbatch finds it, which a save inside the window writes.
+    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype), started_fields(state))
     pending = stats_window.replace(
         gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
-        replayed_statistics=None if shared else buffer(stats_window.batch_statistics))
+        replayed_statistics=None if shared else buffer(stats_window.batch_statistics), started=started)
     return state if kept_window(state.accumulation, pending, read=False) else state.with_window(pending)
 
 
