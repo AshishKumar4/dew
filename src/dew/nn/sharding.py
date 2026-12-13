@@ -1027,6 +1027,21 @@ def _read_none(anchor, zero: jax.Array) -> jax.Array:
     return jax.lax.reduce_sum(typed, tuple(range(jnp.ndim(anchor) + 1)))
 
 
+def row_shards[R](local: Callable[..., R], *operands) -> R:
+    """`local(*operands)`, a map of a call's rows each to a row of its own (every operand's leading axis and
+    its result's its rows), on each shard of the rows where an Explicit axis splits an operand's
+    (`manual_map`): its sorts, searches, gathers, scatters and iotas then read their own rows' entries alone,
+    where JAX's Explicit types would ask each to place its operands alike; `local(*operands)` where no
+    Explicit axis splits them."""
+    rows = next((placed.spec[0] for leaf in jax.tree.leaves(operands)
+                 if isinstance(leaf, jax.Array) and (placed := explicit_spec(leaf)) is not None
+                 and placed.spec[0] is not None), None)
+    if rows is None:
+        return local(*operands)
+    spec = jax.sharding.PartitionSpec(rows)
+    return manual_map(local, (spec,) * len(operands), spec)(*operands)
+
+
 def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
     """Where the type `aval` (`jax.typeof`'s) places its value where its mesh has an Explicit axis, None
     otherwise. A value no Explicit axis splits on such a mesh (a replicated one) still has its placement:

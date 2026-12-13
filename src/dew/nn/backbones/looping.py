@@ -74,6 +74,7 @@ from ..pass_rules import (
     bank_point,
     evaluation_plan,
     latest_time,
+    over_streams,
     plan_steps,
     refuse_refined,
     theta_moved,
@@ -499,7 +500,7 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     anchor = a.astype(stream)
     shifted_anchor = anchor
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
-        shifted_anchor = anchor + module.loop_shift(weights).astype(stream)
+        shifted_anchor = anchor + module.loop_shift(over_streams(weights, anchor.ndim)).astype(stream)
     # The weight the stream gives the point, as the stream's dtype holds it, as each read weighs it.
     held = jnp.asarray(np.asarray(reads.previous_weight, stream), stream)
     last = tuple(point[index].astype(stream) for index in range(point.shape[0]))
@@ -593,10 +594,11 @@ def token_times(tau, tokens: tuple[int, ...]) -> jax.Array:
 
 def refined_point(first: jax.Array, last: jax.Array, at: jax.Array) -> jax.Array:
     """Z_τ = (1 - τ) X + τ Y, between a walk's first pass's offsets `first` (X) and its last estimate's `last`
-    (Y), each `[blocks, B, *tokens, D]`, at the times `at` a token `[B, *tokens]`, both ends cut from the
-    gradient: the point a refined query evaluates the block's field at (`refined`)."""
+    (Y), each `[blocks, B, *tokens, D]` (`[blocks, B, *tokens, M, D]` a multi-stream residual's), at the times
+    `at` a token `[B, *tokens]`, both ends cut from the gradient: the point a refined query evaluates the
+    block's field at (`refined`)."""
     first, last = jax.lax.stop_gradient(first), jax.lax.stop_gradient(last)
-    tau = at.astype(first.dtype)[None, ..., None]
+    tau = at.astype(first.dtype).reshape(1, *at.shape, *(1,) * (first.ndim - 1 - at.ndim))
     return first + tau * (last - first)
 
 

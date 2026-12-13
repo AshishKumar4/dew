@@ -1568,9 +1568,12 @@ class CausalTransformer(LinearProducts):
         return decoder_counts.refined_flops(self, lengths)
 
     def exit_states(self, x):
-        """The stack's one residual `x` as it leaves for the head and the exit gate: through the final norm
-        (`normed_output`), placed as the stream is. A loop's every exit leaves so (`looping.run_loop`), its
-        residual one under a loop (`_collapse`), the last pass's through `_exited`."""
+        """The stack's residual `x` as it leaves for the head and the exit gate: hyper-connections' streams
+        `[B, S, M, D]` collapsed to the one residual as the stack's end collapses them (`_collapse`), then
+        through the final norm (`normed_output`), placed as the stream is. A loop's every exit leaves so
+        (`looping.run_loop`), the last pass's through `_exited`."""
+        if self.streams_end_stack and x.ndim == 4:
+            x = self._collapse(x)[1]
         return constrain(residual_normed(self.norm, x) if self.normed_output else x, RESIDUAL)
 
     @property
