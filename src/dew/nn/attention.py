@@ -1490,9 +1490,13 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
          "block_groups": block_groups, "image_groups": image_groups, "key_valid": key_valid,
          "key_runs": key_runs, "places": places, "query_slots": query_slots, "dropout_seed": dropout_seed,
          "dropout_places": dropout_places}, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-    live = visible_rows(query.shape[-3], key.shape[-3], causal, sliding_window, mask, segment_ids, lengths,
-                        starts, block_groups=block_groups, image_groups=image_groups, key_valid=key_valid,
-                        key_runs=key_runs, places=places, query_slots=query_slots)
+    # The template's launch zeroes a row that sees no key itself (`_ran`); every other arm reads which do.
+    templated = (resolved == 'template' and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+                 and primal_alone(resolved, query.dtype, query.shape[-1], causal) is None)
+    live = None if templated else visible_rows(
+        query.shape[-3], key.shape[-3], causal, sliding_window, mask, segment_ids, lengths, starts,
+        block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+        places=places, query_slots=query_slots)
 
     # A declared entrywise output hook (a model's gate, `attention_route.declared_entrywise`) every arm takes;
     # any other the call's output takes past it all (`_Arms`).
