@@ -38,6 +38,7 @@ import numpy as np
 from certified import allowance
 from interval_certificates import (
     PART_BOUNDS,
+    PLAIN_EXPONENTS,
     Iv,
     Lane,
     add,
@@ -218,7 +219,7 @@ def plain_exp2(later, later_bound, earlier, earlier_bound, lane: Lane) -> Iv:
     roundings = 1 if lane.rounded_prefix else 2
     spread = (spread + roundings * (2.0 ** -24 * (np.abs(difference) + spread) + 2.0 ** -149)
               + (0.0 if lane.rounded_prefix else 2.0 ** -46 * (np.abs(later) + np.abs(earlier))))
-    return exp2(outward(difference - spread, np.minimum(difference + spread, 126.0)), lane)
+    return exp2(outward(difference - spread, np.minimum(difference + spread, 126.0)), lane, plain=True)
 
 
 def pair_decay(later, later_bound, earlier, earlier_bound, lane: Lane) -> Iv:
@@ -687,15 +688,20 @@ def interpreted_lane() -> Lane:
     """The arithmetic Mosaic GPU's interpreter runs a launch in, a CPU process's XLA, measured once: its
     `exp2`'s reach over the witness's own operands (`exp2_reach`: XLA's CPU exp2, computed as exp(x ln 2), is
     a step off some powers of two, 2^71 among them, which check 2's exact cases admit no lane breaking, so
-    its reach is the witness's own measure, not `certified.lane`'s) and whether it flushes (`certified.lane`),
-    a 16-bit call."""
+    its reach is the witness's own measure, not `certified.lane`'s), over the fractions the accurate forms
+    raise and over a plain decay's whole exponent down past underflow (`PLAIN_EXPONENTS`: exp(x ln 2) errs
+    further as the exponent grows), and whether it flushes (`certified.lane`), a 16-bit call."""
     import jax
     import jax.numpy as jnp
     from certified import lane
 
     exp2 = jax.jit(jnp.exp2)
-    reached = exp2_reach(lambda x: launched(exp2, (np.asarray(x, np.float32),), "XLA's exp2", records=False))
-    return Lane(reached, lane().flushes, mainloop.block_of(mainloop.issued()[0]))
+
+    def native(x):
+        return launched(exp2, (np.asarray(x, np.float32),), "XLA's exp2", records=False)
+
+    return Lane(exp2_reach(native), lane().flushes, mainloop.block_of(mainloop.issued()[0]),
+                plain_reach=exp2_reach(native, *PLAIN_EXPONENTS))
 
 
 @dataclasses.dataclass(frozen=True)
