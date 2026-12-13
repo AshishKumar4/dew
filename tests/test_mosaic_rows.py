@@ -133,10 +133,9 @@ def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width)
             value, statistic = held
             return (value - total[:, None], statistic[:, None] + value), value
 
-        # Eight warps, as the norm's reverse asks past 4096 columns, size only a masked launch.
         dx, dg, partial = rows.reduce_rows((x,), reverse, gradient, weight=weight, statistics=stats,
                                            name="partials", programs=2, interpret=interpret,
-                                           dtypes=(x.dtype, x.dtype), warps=8)
+                                           dtypes=(x.dtype, x.dtype))
         return y, dx, dg, partial
 
     x = np.random.default_rng(7).integers(-3, 4, (12, width)).astype(np.float32)

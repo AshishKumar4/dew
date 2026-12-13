@@ -2135,3 +2135,20 @@ def test_a_signal_over_a_pair_completes_once_both_ctas_arrive():
                             compiler_params=mosaic.compiler_params())
     lowered = lowered_for(signaled, (), "sm100")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+
+
+def test_a_claiming_launchs_planned_shared_memory_is_what_its_persist_scopes():
+    """A tcgen05 persistent launch claiming its tiles plans the shared memory its `persist` scopes: its
+    claims' buffers and barriers and the cluster launch control's answers and barriers beside its accumulator
+    turns' barriers (`persist_scratch`'s `claimed`), more than a fixed walk's (row 16566 D)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    family = mosaic_sm100.RINGS
+    with generation.assumed("sm100"):
+        fixed, _ = family.persist_scratch(1)
+        claimed, _ = family.persist_scratch(1, claimed=("tiles",))
+        planned = (resources.shared_bytes(family, resources.Scope(program=fixed)),
+                   resources.shared_bytes(family, resources.Scope(program=claimed)))
+    # Two claims of a grid index (int32), and two 16-byte answers, each array aligned, and eight barriers.
+    alignment, barrier = resources.SMEM_ALIGNMENT, resources.BARRIER_BYTES
+    assert planned[1] - planned[0] == 2 * alignment + 8 * barrier

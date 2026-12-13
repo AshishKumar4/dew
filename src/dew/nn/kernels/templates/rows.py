@@ -305,19 +305,21 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     height = row_block or max(1, min(capacity, scan.THREADS) // pl.next_power_of_2(width))
     threads = _warps() if warps is None else warps
     columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity // height))
-    if height == 1 and width % columns:
-        # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
-        # warpgroup tiles where some divide it, the widest within the registers (2560: 512 x 5), so it
-        # takes the warpgroup's path and its staging rather than masking off part of each tile.
-        columns = _dividing(width, columns) or columns
     groups = pl.cdiv(size, height * period)
     if reverse:
         groups = min(groups, programs or (target.multiprocessors or 1))
     count = groups * period
     trips = pl.cdiv(size, count * height)
-    # A warpgroup's reduction is one warpgroup whatever `warps` asks, which sizes the masked launch alone.
-    direct = (_warpgroups(target, mosaic) and height == 1 and size % count == 0 and width % columns == 0
-              and columns % scan.THREADS == 0)
+    # A warpgroup's launch, where it holds the rows (one a program, whole programs) at the warps a caller
+    # asks (another count a masked launch's: a spill's relief).
+    warpgroup = (_warpgroups(target, mosaic) and height == 1 and size % count == 0
+                 and threads == _warps())
+    if warpgroup and width % columns:
+        # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
+        # warpgroup tiles where some divide it, the widest within the registers (2560: 512 x 5), so it
+        # takes the warpgroup's path and its staging rather than masking off part of each tile.
+        columns = _dividing(width, columns) or columns
+    direct = warpgroup and width % columns == 0 and columns % scan.THREADS == 0
     m, n = outputs.axis(x, 0), outputs.axis(x, 1)
     side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
             None if reverse else outputs.output(jnp.float32, m))

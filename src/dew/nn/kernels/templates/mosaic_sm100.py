@@ -826,9 +826,9 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         (a grid index of `claims` places: `CLAIMING`, the claims it hands the epilogue); and its accumulator
         turns (`turns` of `width` columns, `Accumulators`, their running sums past them where exactly
         `summed`), which the product warp fills and the epilogue gives back."""
-        if claims and (summed or rewrites):
-            raise NotImplementedError("a claiming launch's tiles are a plain product's: no exact sums or "
-                                      "rewritten steps")
+        if claims and (summed or rewrites or self.topology.paired):
+            raise NotImplementedError("a claiming launch's tiles are one CTA's plain product's: no exact "
+                                      "sums, rewritten steps or pair (the launch control claims a CTA's)")
         rewriting = (handoffs.Role("rewrite", 1),) if rewrites else ()
         roles = (handoffs.Role("epilogue", consumers), *rewriting, *((CLAIMING,) if claims else ISSUING))
         issuer = CLAIMING.name if claims else PRODUCTS.name
@@ -838,14 +838,17 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             "accumulators", Accumulators(self.turns, self.rows, width, self.topology, running=summed), issuer,
             ("epilogue",)), *claimed), floor=producer)
 
-    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
+    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
+                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
         del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         # Its accumulator turns' barriers, filled and drained (`persist`), each rewritten ring's slots'
-        # publish barriers (`prepared`), and its tensor memory's address.
-        (accumulators,) = self.persist_schedule(consumers, 0).stated()
-        return ((*accumulators.barriers(), *rings.publish_barriers(rewrites)),
+        # publish barriers (`prepared`), a claiming launch's claims and its cluster launch control's answers
+        # and barriers (`claimed`), and its tensor memory's address: what `persist` scopes.
+        accumulators, *claims = self.persist_schedule(consumers, 0, claims=len(claimed)).stated()
+        return ((*accumulators.barriers(), *(each.scratch() for each in claims),
+                 *rings.publish_barriers(rewrites),
+                 *(persistent.claiming_scratch(claimed).values() if claimed else ())),
                 resources.TMEM_ADDRESS_BYTES)
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,

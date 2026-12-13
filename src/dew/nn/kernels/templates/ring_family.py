@@ -111,9 +111,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     A persistent launch exchanging so (`persist`'s and `persist_scratch`'s `exchanged`) scopes the exchange's
     barriers, its chunks in its first output's staging bytes."""
 
-    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
-        scratch, addresses = super().persist_scratch(consumers, rewrites, pingpong=pingpong)
+    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
+                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
+        scratch, addresses = super().persist_scratch(consumers, rewrites, pingpong=pingpong, claimed=claimed)
         moving = exchanged and self.bulk_exchange
         # Each rewritten ring's slots' publish barriers (`persist`'s `prepared`).
         return ((*scratch, *(exchange_barriers(consumers),) * moving, *rings_published(rewrites)),

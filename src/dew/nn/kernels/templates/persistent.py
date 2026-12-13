@@ -151,14 +151,7 @@ def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: 
     predicate, and a visit's inactive branch ran beside its active one (base review of 571a5ee10, F1)."""
     @plgpu.nd_loop(tiles, collective_axes=axis, init_carry=(jnp.int32(0), jnp.int32(0)))
     def ended(loop: plgpu.NDLoopInfo, carry):  # nd_loop passes its carry by this name
-        counter, done = carry
-        counter = tile_index(counter)
-        scheduled = Scheduled(*schedule(loop.index))
-        scheduled = scheduled._replace(active=jnp.asarray(scheduled.active, jnp.bool_))
-        visit(counter, scheduled, done)
-        taken = 1 if turns is None else turns(scheduled.steps)
-        active = scheduled.active
-        return counter + jnp.where(active, scheduled.steps, 0), done + jnp.where(active, taken, 0)
+        return _visited(schedule, visit, turns, loop.index, *carry)
 
     return ended
 
@@ -227,11 +220,13 @@ def claimed(tiles: handoffs.AsyncRef, schedule: Callable, visit: Callable,
 
 
 def _visited(schedule: Callable, visit: Callable, turns: Callable | None, index, counter, done) -> tuple:
-    """A claimed tile's visit at grid `index`, as `tiled` visits a tile of its order: `schedule(index)`
-    visited as `visit(counter, scheduled, done)`, the step and the turn past it where it is active."""
+    """A tile's visit at grid `index` (`tiled`'s, `claiming`'s, `claimed`'s): `schedule(index)` visited as
+    `visit(counter, scheduled, done)`, the counter through the tile's mark (`tile_index`), and the step and
+    the turn past it where it is active."""
+    counter = tile_index(counter)
     scheduled = Scheduled(*schedule(index))
     scheduled = scheduled._replace(active=jnp.asarray(scheduled.active, jnp.bool_))
-    visit(tile_index(counter), scheduled, done)
+    visit(counter, scheduled, done)
     taken = 1 if turns is None else turns(scheduled.steps)
     return (counter + jnp.where(scheduled.active, scheduled.steps, 0).astype(jnp.int32),
             done + jnp.where(scheduled.active, taken, 0).astype(jnp.int32))
