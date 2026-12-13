@@ -38,7 +38,6 @@ from jax.interpreters import batching, mlir
 
 from dew.algebra.forms import Refused
 from dew.nn import float_bits
-from dew.nn.derivatives import contracted
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import power2, two_product, two_sum
 from dew.nn.programs import register_entrywise
@@ -346,7 +345,6 @@ def sub(a: Scaled, b: Scaled) -> Scaled:
     return add(a, neg(b))
 
 
-@contracted("test_the_convex_mean_holds_every_order")
 def applied(x: jax.typing.ArrayLike, a: Scaled) -> jax.Array:
     """`x * a` as a float of `a`'s format: `x` times `a`'s significand, then by normal powers of two of its
     exponent's sign in turn (`_chain`). Where `a` is at least 1 every factor is at least 1, and where it is
