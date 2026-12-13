@@ -1202,17 +1202,12 @@ def refusals(faulty: Run, claimed: Run, lane: Lane) -> dict[str, tuple[np.ndarra
     return {name: (within(found[name], truth[name]), separated(truth[name], fault[name])) for name in found}
 
 
-def rounded_cumsums(g, chunk: int) -> np.ndarray:
-    """Log decays `[1, T, H]` whose exact prefix within each chunk of `chunk` tokens is `g`'s cumulative sum
-    in fp32, token by
-    token (row 2066's defect, the decay from a difference of rounded cumulative sums): each token's the
-    difference of two neighbouring rounded sums, rounded to fp32, so the kernel's compensated prefix carries
-    their rounding."""
-    shape = np.shape(g)
-    chunked = np.asarray(g, np.float32).reshape(shape[0], -1, chunk, shape[-1])
-    sums = np.cumsum(chunked, axis=2, dtype=np.float32)
-    before = np.concatenate([np.zeros_like(sums[:, :, :1]), sums[:, :, :-1]], axis=2)
-    return (sums - before).astype(np.float32).reshape(shape)
+def rounded_cumsums(g) -> np.ndarray:
+    """Log decays `[1, T, H]` whose exact prefix is `g`'s cumulative sum over the row in fp32, token by token
+    (row 2066's defect, the decay from a difference of rounded cumulative sums): each token's the difference
+    of two neighbouring rounded sums, so the prefix any chunk takes of them carries the sums' rounding."""
+    sums = np.cumsum(np.asarray(g, np.float32), axis=1, dtype=np.float32)
+    return np.diff(sums, axis=1, prepend=np.float32(0)).astype(np.float32)
 
 
 def shifted(operands: tuple) -> tuple:
@@ -1230,8 +1225,8 @@ REGIMES = ("mild", "slow", "steep", "decay")
 """Each draw's log decays a token (`draw`): Gated DeltaNet's (`-softplus(N(0, 1) - 1)`, as
 tests/test_recurrence_mosaic.py draws them), a memory kept across chunks (`-U(0, 0.01)`), one forgotten within
 a few tokens (`-U(1, 3)`), and a decay alone (-0.4 a token and no write, `beta = 0`), whose fp32 cumulative
-sums within a chunk drift 1.5e-5 from the exact ones by its end (row 2066's defect's), where the decay's
-enclosure is 7e-7 of it wide."""
+sums drift 1.5e-5 from the exact ones over 64 tokens (row 2066's defect's), where a compensated prefix's
+decay's enclosure is 7e-7 of it wide."""
 
 
 FLOOR = -5.0
@@ -1295,11 +1290,13 @@ def shared_decay_refusals(operands: tuple, lane: Lane) -> dict[str, tuple[np.nda
 
 
 def cumsum_refusals(operands: tuple, lane: Lane) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """The decay from a difference of rounded cumulative sums (`refusals`, `rounded_cumsums`): the call run on
-    those log decays, each record held to the step on its own."""
+    """The decay from a difference of rounded cumulative sums (`refusals`, `rounded_cumsums`) where the
+    compensated pair is the prefix's contract, the accurate forms' (`mainloop.prefix_limbs`; the fast forms'
+    is fla's and mamba_ssm's one fp32 sum, which carries that rounding itself): the bf16 call without the
+    delta rule unrounded (`assert_parts_witnessed`'s program at its draw's shapes) run on those log decays,
+    each record held to the step on its own."""
     q, k, v, g, beta, h0 = operands
-    chunk = recorded(*operands, carried=False).chunk
-    faulty = recorded(q, k, v, np.asarray(rounded_cumsums(g, chunk)), beta, h0)
+    faulty = recorded(q, k, v, rounded_cumsums(g), beta, h0, delta=False, rounded=False)
     return refusals(faulty, dataclasses.replace(faulty, g=hosted(operands)["g"]), lane)
 
 
@@ -1360,7 +1357,7 @@ HANDED_SHARE = 0.6
 where fp32 is held, is refused (74% natively)."""
 CUMSUM_SHARES = {"leaving": 0.5}
 """The least share of each chunk's leaving fp32 memory at which decays from a difference of fp32 cumulative
-sums (row 2066's defect) are refused (75% natively; the 16-bit records' grid hides it)."""
+sums (row 2066's defect) are refused where the prefix is the compensated pair (`cumsum_refusals`)."""
 SHIFTED_SHARES = {"w": 0.95, "c": 0.95, "o": 0.95}
 """The least shares of the weighted keys, corrected values and outputs at which each chunk's boundary a
 token early is refused (99.9% natively)."""
@@ -1383,12 +1380,13 @@ def assert_carry_faults_refused(lane: Lane, heads: int | None = None) -> None:
 
 
 def assert_step_faults_refused(lane: Lane, heads: int | None = None) -> None:
-    """Decays from a difference of fp32 cumulative sums in a decay alone, refused at `CUMSUM_SHARES`; and each
-    chunk's boundary a token early, at `SHIFTED_SHARES`; no record held where its intervals separate."""
+    """Decays from a difference of fp32 cumulative sums in a decay alone under the accurate forms, refused at
+    `CUMSUM_SHARES`; and each chunk's boundary a token early, at `SHIFTED_SHARES`; no record held where its
+    intervals separate."""
     import tier_wire
 
     sized = {} if heads is None else {"heads": heads}
-    cumsum = cumsum_refusals(draw(1, "decay", length=128, **sized), lane)
+    cumsum = cumsum_refusals(draw(1, "decay", **sized), lane)
     shifted = shifted_refusals(draw(1, "mild", length=128, **sized), lane)
     # Every run recorded: a GPU tier's prepare gives each zeros, which judge nothing (row 7882).
     if tier_wire.preparing():
