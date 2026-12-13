@@ -130,7 +130,7 @@ def _following(family: "VmemRings", streams: dict, schedule: Callable, ahead, ti
     """`Ahead.following`: the program's next tile (`upcoming`, the launch's while before its `total` tiles),
     where it is active and walks a step, its first step's blocks copied into `slot` from where its schedule
     views them, and `ahead` (SMEM `[primed, slot, taken]`) stating them for its walk. Its schedule read at an
-    index within the launch's tiles, whether or not the tile is the launch's (the last tile's next is none)."""
+    index within the launch's tiles, whether or not the tile is the launch's (the last's next is none)."""
     scheduled = persistent.Scheduled(*schedule(_unravel(jnp.minimum(upcoming, total - 1), tiles)))
     walks = (upcoming < total) & jnp.asarray(scheduled.active, jnp.bool_) & (scheduled.steps > 0)
 
