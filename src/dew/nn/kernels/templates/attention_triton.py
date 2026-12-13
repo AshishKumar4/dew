@@ -278,25 +278,29 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         residuals = _kept(residuals)
         arguments = (query, key, value, start, end, query_ids, key_ids, score_params, output_params, m0,
                      total0, acc0)
-        walk = functools.partial(self._walk, *arguments, residuals=residuals, interpret=interpret,
-                                 config=config)
         ops = self.launched_ops(value.dtype)
         if len(ops) == 1:
-            return walk(scaled=self.scaled), None
+            return self._walk(*arguments, residuals=residuals, interpret=interpret, config=config,
+                              scaled=self.scaled), None
         # A call some row of which can be scaled (`algebra.may_scale`) launches the scaled op's kernel (its
         # own tiles, `scaled`), every other call, every ordinary input's, this op's unscaled one, bit for bit
-        # the scaled walk's there.
+        # the scaled walk's there. Both branches take the call's arrays as the conditional's operands: a
+        # branch closing over them, JAX's cache of its trace holds them as constants while the branch lives.
         scaled_op = ops[1]
 
-        def rare():
+        def rare(*operands):
             # A pin of this op's where the scaled op can take it, else its own tiles
             # (`tuning.pinned_where_taken`): its registers and shared memory are not the common op's.
-            with tuning.pinned_where_taken(scaled_op, scaled_op.bind(*arguments, residuals=residuals,
+            with tuning.pinned_where_taken(scaled_op, scaled_op.bind(*operands, residuals=residuals,
                                                                      interpret=interpret)) as taken:
-                return taken(*arguments, residuals=residuals, interpret=interpret)
+                return taken(*operands, residuals=residuals, interpret=interpret)
 
-        return jax.lax.cond(algebra.may_scale(value, keys_axis=1, initial=acc0), rare,
-                            functools.partial(walk, scaled=False)), None
+        def common(*operands):
+            return self._walk(*operands, residuals=residuals, interpret=interpret, config=config,
+                              scaled=False)
+
+        rarely = algebra.may_scale(value, keys_axis=1, initial=acc0)
+        return jax.lax.cond(rarely, rare, common, *arguments), None
 
     def _walk(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, m0,
               total0, acc0, *, residuals: Kept, interpret: bool, config: Tiles, scaled: bool):
