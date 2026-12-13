@@ -158,22 +158,34 @@ def _mx_gradient():
 
 
 def _mxfp8_pair():
-    """The 4B's up projection (12,288 rows of 2560 into 9216) as an MXFP8 product pinned on the pair, each CTA
-    128 rows and 64 of the pair's 128 columns: its rows' scales split between the CTAs, its matrix's whole in
-    each (`mosaic_sm100.PairedScaleRing`)."""
-    from dew.nn.kernels import formats, grouped_quantized
+    """The 4B's up projection (12,288 rows of 2560 into 9216) as an MXFP8 product at its derived tile, the
+    pair's (`test_an_mxfp8_projection_derives_the_pairs_tile`): its rows' scales split between the CTAs, its
+    matrix's whole in each (`mosaic_sm100.PairedScaleRing`)."""
+    from dew.nn.kernels import formats
 
     rows, depth, width = 12288, 2560, 9216
     blocks = jnp.asarray([rows // 128], jnp.int32)
-    tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
 
     def product(x, w):
-        with generation.chosen(mxfp8="mosaic"), tuning.pinned({grouped_quantized.MosaicMxGmm: tile}):
+        with generation.chosen(mxfp8="mosaic"):
             rows_, matrix = formats.MxFp8.quantized(x), formats.MxFp8.quantized(w[None], transpose=True)
             return gemm.mxfp8_product(rows_, matrix, blocks, out_dtype=jnp.bfloat16)
 
     return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
                      jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
+    """`derivation.derived`'s narrower offer to a pair's block-scaled call: at 128 columns a CTA its two
+    accumulator turns fill tensor memory before the scale rings, so the 4B's MXFP8 up projection takes the
+    pair at 64 columns a CTA, not one CTA's 128 x 128 (row 16506)."""
+    product, shapes = _mxfp8_pair()
+    with generation.assumed(generation_name), tuning.seen() as launched:
+        jax.make_jaxpr(product)(*shapes)
+    [config] = [each.config for each in launched if type(each.op).__name__ == "MosaicMxGmm"]
+    taken = (config.family, config.cluster, config.block_m, config.block_n)
+    assert taken == ("tcgen05.pair", 2, 128, 64), config
 
 
 def _rounded_gated(tile):
@@ -199,8 +211,8 @@ COMPILED = {
 delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B
 attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
 (`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
-gradient's scale tiles streamed beside its rings; an MXFP8 projection pinned on the pair, its scales copied to
-both CTAs' tensor memory by the leader (row 16506)."""
+gradient's scale tiles streamed beside its rings; an MXFP8 projection at its derived tile, the pair's, its
+scales copied to both CTAs' tensor memory by the leader (row 16506)."""
 
 
 @COMPILES_ON_CPU

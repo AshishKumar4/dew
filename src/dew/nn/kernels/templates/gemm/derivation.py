@@ -117,10 +117,12 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
         _tile_cost, family=family, target=target, dtype=dtype, rows=rows, width=width, padded=padded,
         operands=operands, walk=walk))
 
-    def tiled(consumers: int, programs: int, sharing: int, layouts: tuple) -> tuple[Tiles | None, bool]:
+    def tiled(consumers: int, programs: int, sharing: int, layouts: tuple, *, columns: list[int]
+              ) -> tuple[Tiles | None, bool]:
         """The tile `consumers` take at `programs` a multiprocessor on `layouts`, `sharing` of them splitting
         its rows (`Tiles.sharing`: every one, or one where each takes tiles of its own), and whether it is the
-        balanced one staged busy: at the widest width its registers hold, its rows at their balance."""
+        balanced one staged busy: at the widest of `columns` its registers hold, its rows at their
+        balance."""
         role = math.lcm(family.role_rows * sharing, units[0])
         most_rows = max(role, rows // 2 // role * role if grouped else axes.whole(rows, role))
         shaped = functools.partial(_shaped, consumers=consumers, programs=programs, rows=rows, width=width,
@@ -139,7 +141,13 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
         widths = _held_widths(layouts, consumers, columns, role, most_rows, side, sharing=sharing)
         return _best_width(widths, held_tile, side, price_of=price_of, walked=walk is not None)
 
-    scheduled = functools.partial(_scheduled, tiled, layouts, priced=None if walk is None else price_of)
+    # A pair's block-scaled call whose widest offers hold no tile (at 128 columns a CTA, two accumulator turns
+    # of the pair's 256 fill tensor memory before its scale rings) is offered the widths its streams stage
+    # narrower besides (`Family.staged_column_unit`: 64 a CTA of an MXFP8 matrix's rows).
+    offers = [columns]
+    if family.pairs_product and jnp.dtype(dtype) in family.block_formats:
+        staged = _derived_columns(family, width, dtype, units[1], staged=True)
+        offers.append([block_n for block_n in staged if block_n not in columns])
     # whose groups average fewer rows than one role (a decode step's experts, a few routed rows each), whose
     # further consumers would compute padding alone; where groups average a role's rows, a routing's groups
     # past it keep the further consumers' rows real. Row 3622, H100: one consumer ran faster than the
@@ -149,7 +157,13 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     # balanced side, and with it each operand's reads a FLOP, at least one consumer's (CUTLASS's split,
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
     with generation.as_target(target):
-        return _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
+        for offered in offers:
+            scheduled = functools.partial(_scheduled, functools.partial(tiled, columns=offered), layouts,
+                                          priced=None if walk is None else price_of)
+            tile = _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
+            if tile is not None:
+                return tile
+        return None
 
 
 def _first_held(tiled: Callable, family: mosaic.Family, consumers_tried,
