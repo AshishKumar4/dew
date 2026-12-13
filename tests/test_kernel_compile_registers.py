@@ -187,9 +187,9 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
     paths = []
     assemble = kc._ptxas_cubin
 
-    def counted(ptx, generation, relocatable, ptxas):
+    def counted(ptx, generation, ptxas):
         paths.append(ptxas)
-        return assemble(ptx, generation, relocatable, ptxas)
+        return assemble(ptx, generation, ptxas)
 
     monkeypatch.setattr(kc, "_ptxas_cubin", counted)
     monkeypatch.setattr(compile_evidence, "read", lambda _: None)
