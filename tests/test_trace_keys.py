@@ -478,7 +478,9 @@ def test_owners_drawing_on_many_threads_at_once_each_keep_their_own_draw():
     """Owners registering and reading others' draws on many threads at once (`traced_draw`'s `owner`, row
     16003) each keep their own draw, none refused for another's registering while it reads: a thread
     switching every microsecond, so a registration lands within another's read where nothing holds them
-    apart."""
+    apart. Each traces its draw over the one value and key made before the threads start, so the threads
+    race over the owners' registrations and their traces alone, never over JAX's eager dispatch, which
+    sixteen threads switching every microsecond crashed inside its seeding (SIGSEGV in `random_seed`)."""
     import sys
     from concurrent.futures import ThreadPoolExecutor
 
@@ -487,12 +489,13 @@ def test_owners_drawing_on_many_threads_at_once_each_keep_their_own_draw():
     from dew.objectives.drawn import WHOLE, OwnedDraws, traced_draw
 
     owners = [OwnedDraws() for _ in range(128)]
+    held, key = jnp.zeros(2), jax.random.key(0)
     switching = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
         with ThreadPoolExecutor(16) as pool:
-            list(pool.map(lambda index: traced_draw(_drawn, jnp.zeros(2), jax.random.key(0), WHOLE,
-                                                    _owned_key(1000 + index), owners[index]), range(128)))
+            list(pool.map(lambda index: traced_draw(_drawn, held, key, WHOLE, _owned_key(1000 + index),
+                                                    owners[index]), range(128)))
     finally:
         sys.setswitchinterval(switching)
     assert [len(owner.draws) for owner in owners] == [1] * 128
