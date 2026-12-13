@@ -136,41 +136,21 @@ _SPAN = bindings.RustSpan("", 0, 0)
 """The span every command egglog's own front end writes (`egglog.egraph_state.span`)."""
 
 
-class _Unbuilt(Exception):
-    """An action `register` does not write as egglog's commands itself: egglog's front end converts it."""
-
-
-def register(graph: EGraph, *actions) -> None:
-    """`graph.register(*actions)`, in order: each action stating a fact, a value or a let (`holds`, `sets`,
-    egglog's `set_`, a `Binder`'s lets) whose arguments are literals, let-bound names and calls, written as
-    egglog's commands here and run as one program. egglog's front end merged every action's declarations into
-    the graph (rebuilding its index of names at each registration) and converted each through its typed
-    conversion, which a pushed graph's state drops at its pop, so each derivation converted every fact
-    afresh: most of a cold derivation's registration (a backward laws declaration's 31 derivations sent
-    18,618 commands, 6.7 of their 16.3 s). Declarations are merged only where an action calls a table this
-    graph has not named yet. Any other action, and every action of a graph saving its egglog text, takes
-    egglog's own path."""
+def register(graph: EGraph, *actions: Action) -> None:
+    """`graph.register(*actions)`, each action stating a fact, a value or a let (`holds`, `sets`, egglog's
+    `set_`, a `Binder`'s lets) over literals, let-bound names and calls, written as egglog's commands here
+    and run as one program. egglog's front end merged every action's declarations into the graph (rebuilding
+    its index of names at each registration) and converted each through its typed conversion, whose cache a
+    pushed graph's state drops at its pop, so each derivation converted every fact afresh: most of a cold
+    derivation's registration (a backward laws declaration's 31 derivations sent 18,618 commands, 6.7 of
+    their 16.3 s). Declarations are merged only where an action calls a table this graph has not named yet."""
     state = graph._state
-    if state.egglog_file_state is not None:
-        if actions:
-            graph.register(*actions)
-        return
-    commands: list = []
-    for action in actions:
-        try:
-            commands.append(_command(state, action))
-        except _Unbuilt:
-            state.run_program(*commands)
-            commands.clear()
-            graph.register(action)
-    state.run_program(*commands)
+    state.run_program(*(_command(state, action) for action in actions))
 
 
-def _command(state: EGraphState, action: object) -> bindings.ActionCommand:
+def _command(state: EGraphState, action: Action) -> bindings.ActionCommand:
     """`action` as egglog's command in `state` (`register`'s), as egglog's front end writes it: a call's
     table by its name in the graph, its arguments in the order that table takes them."""
-    if not isinstance(action, Action):
-        raise _Unbuilt
     match action.action:
         case ExprActionDecl(TypedExprDecl(tp, CallDecl() as called)):
             _declared(state, action, called)
@@ -184,22 +164,22 @@ def _command(state: EGraphState, action: object) -> bindings.ActionCommand:
         case LetDecl(name, TypedExprDecl(tp, CallDecl() as called)):
             _declared(state, action, called)
             state.type_ref_to_egg(tp)
-            bound = bindings.Var(_SPAN, name if name.startswith("$") else f"${name}")
+            bound = _bound(name)
             state.expr_to_egg_cache[LetRefDecl(name)] = bound
             return bindings.ActionCommand(bindings.Let(_SPAN, bound.name, _call(state, called)))
-    raise _Unbuilt
+    raise TypeError(f"{action} states no fact, value or let of a call")
 
 
 def _declared(state: EGraphState, action: Action, *exprs: ExprDecl) -> None:
-    """`action`'s declarations merged into `state` where any call of `exprs` names a table it has not named."""
+    """`action`'s declarations merged into `state` where a call of `exprs` names a table it has not named."""
     if any(_unnamed(state, expr) for expr in exprs):
         state.add_declarations(action.__egg_decls__)
 
 
 def _unnamed(state: EGraphState, expr: ExprDecl) -> bool:
     """Whether `expr` calls, at any depth, a table `state` has not named."""
-    return isinstance(expr, CallDecl) and (
-        expr.callable not in state.callable_ref_to_egg_fn or any(_unnamed(state, arg.expr) for arg in expr.args))
+    return isinstance(expr, CallDecl) and (expr.callable not in state.callable_ref_to_egg_fn
+                                           or any(_unnamed(state, arg.expr) for arg in expr.args))
 
 
 def _translated(state: EGraphState, called: CallDecl) -> tuple[str, list]:
@@ -225,10 +205,15 @@ def _argument(state: EGraphState, expr: ExprDecl) -> bindings.Lit | bindings.Var
         case LitDecl(value):
             return _literal(type(value), value)
         case LetRefDecl(name):
-            return bindings.Var(_SPAN, name if name.startswith("$") else f"${name}")
+            return _bound(name)
         case CallDecl():
             return state._expr_to_egg(expr)
-    raise _Unbuilt
+    raise TypeError(f"{expr} is no literal, let-bound name or call")
+
+
+def _bound(name: str) -> bindings.Var:
+    """A let-bound name as egglog writes it, a global's `$` before it."""
+    return bindings.Var(_SPAN, name if name.startswith("$") else f"${name}")
 
 
 def _literal(kind: type, value) -> bindings.Lit:
@@ -244,7 +229,7 @@ def _literal(kind: type, value) -> bindings.Lit:
     elif kind is str:
         made = bindings.String(value)
     else:
-        raise _Unbuilt
+        raise TypeError(f"{value!r} is no literal egglog writes")
     return bindings.Lit(_SPAN, made)
 
 
