@@ -198,7 +198,7 @@ COMPILED = {
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
 delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B
 attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
-(`PairedRing.copy` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
+(`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
 gradient's scale tiles streamed beside its rings; an MXFP8 projection pinned on the pair, its scales copied to
 both CTAs' tensor memory by the leader (row 16506)."""
 
