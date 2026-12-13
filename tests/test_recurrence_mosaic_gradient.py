@@ -214,6 +214,29 @@ def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_a_query_key_walk_over_its_value_heads_splits_trains_as_whole_rows_do_interpreted():
+    """The gated delta rule's forward and fast backward at value heads 128 wide, two a key head, interpreted
+    on an H100's bundle (wgmma), whose query/key launch walks each value head's columns in two splits, its
+    sums held in shared memory across the walk's four steps (`mainloop_backward._query_key_steps`,
+    `_query_key_holds`), on par from float64 with the same call on an A100's bundle, which takes each value
+    head's columns whole (check 1, the truth the recurrence a token at a time in float64)."""
+    case = 'one sequence'
+    hooks, dtype = case_hooks(case), jnp.bfloat16
+    shape = {**geometry(case), 'value_width': 128}
+    (sample, _) = drawn(dtype, 0, **shape)
+
+    def on(target):
+        tiles = template.MOSAIC.derived(template_call(sample, hooks), generation.gpu_target(target))
+        common = {'tiles': tiles, 'family': bundles.of(target, dtype), 'interpret': True,
+                  'delta': hooks.delta, 'rounded': True}
+        return _training_launches(common, target)
+
+    assert_as_exact(on('sm90'), on('sm80'), functools.partial(drawn, dtype, **shape),
+                    f'a query/key walk over value splits, {case}', seeds=8,
+                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
+
+
 WALKED = ('recurrence_key_memory_back', 'recurrence_key_values_back')
 """The backward launches walking Kimi's value rows a few blocks a step (`key_backward`)."""
 
