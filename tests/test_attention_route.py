@@ -338,6 +338,13 @@ def test_output_hook_precision_and_cotangent_scaling_contracts():
         return zero, zero, v, gate, jax.random.normal(cotangent, shape, jnp.bfloat16)
 
     check(4, 4, hooked, bf16, "output hook reads fp32 mean")
+    # A bf16 call's fp32 cotangent past bf16's largest (2^127 through the hook's 1.998): its values' gradient
+    # a finite quarter of it.
+    top = jnp.zeros((1, 1, 1, 16), jnp.bfloat16)
+    check(1, 4, lambda: template.Hooks(output=Hook(lambda o: o * 1.998046875)),
+          lambda seed: (top, jnp.zeros((1, 4, 1, 16), jnp.bfloat16), jnp.zeros((1, 4, 1, 16), jnp.bfloat16),
+                        top.at[0, 0, 0, seed % 16].set(2.0 ** 127)),
+          "output hook bf16 cotangent past max")
     q = jnp.zeros((1, 1, 1, 16), jnp.float16)
 
     def fp16(seed, keys, first, do):

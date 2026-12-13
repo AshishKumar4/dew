@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
 
-from dew.algebra import derive, means, scaled, walks, windows
+from dew.algebra import derive, means, walks, windows
 from dew.algebra.forms import Accumulated, Added, Derived, Merged
 from dew.algebra.walks import Operand
 from dew.nn.float_bits import TWO_FACTOR_REACH, binade_of, raised_exactly, stored_zero
@@ -454,14 +454,13 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
                          load_stats: Callable[[int | jax.Array], tuple] | None, chunks: int,
                          exact: Callable[[], Partial],
                          rare: Callable[[jax.Array], jax.Array] | None) -> Partial:
-    """Guarded single-pass merge for ordinary finite folded decode slices, falling back to `exact()`
-    (`means.merged_state_chunked`) on non-normal/subnormal inputs, huge outputs, extreme underflow gaps,
-    severe cancellation, subnormal quotients, or massless rows."""
+    """Single-pass merge of ordinary finite folded decode slices, its sums plain fp32 halving trees as
+    FlashAttention's split-KV combine sums them, falling back to `exact()` (`means.merged_state_chunked`)
+    only where a slice's output, maximum or total leaves the range a plain merge stays finite in (huge or
+    non-finite outputs, subnormal or massless totals, an exponent past fp32's)."""
     scale_log2e = np.float32(units.scale * LOG2E)
-    # Normal-range bounds keep `total`, `exp2`, `weights * out`, and `o_max * lo` free of silent flush;
-    # `cancel_scale` guards compensated `Sum2` (~48 bits) so at least ~32 > 24 bits survive cancellation.
-    lo, hi, w_hi, exp_floor, cancel_scale = (np.float32(2.0 ** -20), np.float32(2.0 ** 20),
-                                             np.float32(2.0 ** 30), np.float32(-80.0), np.float32(2.0 ** 16))
+    # Normal-range bounds keep `total`, `exp2` and `weights * out` finite and unflushed.
+    lo, hi, w_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 20), np.float32(2.0 ** 30)
     zero, one, neg_inf, pos_inf = np.float32(0.0), np.float32(1.0), np.float32(-jnp.inf), np.float32(jnp.inf)
 
     def laid(x: jax.Array, ref: jax.Array) -> jax.Array:
@@ -479,17 +478,15 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
         holds = valid & (total >= lo) & (total <= hi) & finite(maximum)
         exp_arg = jnp.where(holds, maximum - top, zero) * scale_log2e
         exp_bad = jnp.any(holds & (~(finite(exp_arg) & (exp_arg <= zero))), axis=0)
-        under = jnp.any(holds & (exp_arg < exp_floor), axis=0)
         weights = jnp.where(holds, total * jnp.exp2(exp_arg), zero)
         holds_laid, weights_laid = laid(holds, out), laid(weights, out)
         abs_out = jnp.abs(out)
         out_bad = jnp.any(holds_laid & (~stored_zero(out)) & (~((abs_out >= lo) & (abs_out <= hi))), axis=0)
         out_safe = jnp.where(holds_laid, out, zero)
-        terms = weights_laid * out_safe
-        sum_hi, sum_lo = (jnp.squeeze(part, axis=0) for part in windows._halved_compensated(terms, (0,)))
-        return (jnp.sum(weights, axis=0), sum_hi, sum_lo, jnp.sum(jnp.abs(terms), axis=0),
+        summed = jnp.squeeze(windows._halved(jnp.add, weights_laid * out_safe, (0,)), axis=0)
+        return (jnp.sum(weights, axis=0), summed,
                 jnp.min(jnp.where(holds_laid, out_safe, pos_inf), axis=0),
-                jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0), exp_bad, out_bad, under)
+                jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0), exp_bad, out_bad)
 
     if chunks == 1:
         out0, m0, t0, v0 = load(0)
@@ -517,28 +514,20 @@ def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array],
             return val_chunk(out_i, m_i, t_i, v_i, top)
 
         def val_step(c, carry):
-            w_c, sum_c, err_c, abs_c, lo_c, hi_c, ebad_c, obad_c, u_c = carry
-            w_i, sum_i, err_i, abs_i, lo_i, hi_i, ebad_i, obad_i, u_i = val_at(c)
-            hi_s, lo_s = scaled.compensated_pair(sum_c, err_c, sum_i, err_i)
-            return (w_c + w_i, hi_s, lo_s, abs_c + abs_i, jnp.minimum(lo_c, lo_i),
-                    jnp.maximum(hi_c, hi_i), ebad_c | ebad_i, obad_c | obad_i, u_c | u_i)
+            w_c, sum_c, lo_c, hi_c, ebad_c, obad_c = carry
+            w_i, sum_i, lo_i, hi_i, ebad_i, obad_i = val_at(c)
+            return (w_c + w_i, sum_c + sum_i, jnp.minimum(lo_c, lo_i), jnp.maximum(hi_c, hi_i),
+                    ebad_c | ebad_i, obad_c | obad_i)
 
         merged = chunk_loop(val_step, val_at(0))
 
-    total_w, sum_hi, sum_lo, abs_sum, least, most, exp_bad_1d, out_bad_1d, under_1d = merged
-    # A row's largest held output magnitude from its extremes, no reduction of its own (a row holding none
-    # reads no `under`).
-    o_max = jnp.maximum(jnp.abs(least), jnp.abs(most))
-    weighted_sum = sum_hi + sum_lo
+    total_w, weighted_sum, least, most, exp_bad_1d, out_bad_1d = merged
     m_out = jnp.squeeze(top, axis=0)
     stat_bad = slot_bad_1d | exp_bad_1d | (~((total_w >= lo) & (total_w <= w_hi) & finite(m_out)))
-    abs_weighted = jnp.abs(weighted_sum)
-    silent_under = laid(under_1d, weighted_sum) & (~(abs_weighted >= o_max * lo))
-    cancelled = ~(abs_weighted * cancel_scale >= abs_sum)
     total_w_laid = laid(total_w, weighted_sum)
+    # The mean within its slices' outputs' hull, whatever the sums' roundings.
     fast_acc = jnp.clip(weighted_sum / jnp.where(total_w_laid > zero, total_w_laid, one), least, most)
-    subnormal_out = (abs_sum > zero) & (jnp.abs(fast_acc) < np.float32(2.0 ** -120))
-    bad = jnp.any(laid(stat_bad, weighted_sum) | out_bad_1d | silent_under | cancelled | subnormal_out)
+    bad = jnp.any(laid(stat_bad, weighted_sum) | out_bad_1d)
     fallback = bad if rare is None else rare(bad)
     return jax.lax.cond(fallback, exact, lambda: Partial(fast_acc, m_out, total_w))
 
