@@ -1877,18 +1877,21 @@ def test_a_compile_that_ends_as_the_watchdog_reads_its_program_is_never_named(mo
 
 
 def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypatch):
-    """`options.price_context` keys only on `dew._environment.VARIABLES` (ignoring probe env vars, keying on
-    wide arithmetic and `DEW_LINEAGE`; rows 15720, 15733)."""
+    """`options.price_context` and `trace_context` key only on `dew._environment.KEYED` (ignoring probe env
+    vars and a store's location, keying on wide arithmetic and `DEW_LINEAGE`; rows 15720, 15733, 16555)."""
     from dew.nn.kernels import options
 
     for key in ("DEW_PROBE_PROFILE", "DEW_LINEAGE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("DEW_WIDE_CPU_ARITHMETIC", "0")
-    alone = options.price_context()
+    alone, traced = options.price_context(), options.trace_context()
     monkeypatch.setenv("DEW_PROBE_PROFILE", "1")
+    monkeypatch.setenv("DEW_RUNG_RECORDS", "elsewhere")
     probed = options.price_context()
+    assert options.trace_context() == traced
     monkeypatch.setenv("DEW_WIDE_CPU_ARITHMETIC", "1")
     widened = options.price_context()
+    assert options.trace_context() != traced
     monkeypatch.setenv("DEW_LINEAGE", "candidate-lineage.json")
     verified = options.price_context()
     assert alone is not None and probed == alone and widened is not None and widened != alone
