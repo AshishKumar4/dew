@@ -757,6 +757,11 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
     with pytest.raises(ValueError):
         Loop(3, exits=(2,))
+    # A count set later keeps the scored passes of its own loop, a phase of one pass none (a phased fit's
+    # `with_passes(1)`), and holds a stated tuple to that count.
+    assert scored.with_passes(1).loop.exits is False and scored.with_passes(2).loop.exits == (0,)
+    with pytest.raises(ValueError):
+        scored.with_passes(1, exits=(0,))
     ids = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 8)), jnp.int32)
     variables = every.init(jax.random.key(0), ids)
 

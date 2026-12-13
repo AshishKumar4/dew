@@ -1859,8 +1859,14 @@ class CausalTransformer(LinearProducts):
                                  "block's input: add messages to a decoder that runs its block once")
             # A loop of one pass never ran its step norm; its passes now enter at the block's input.
             options['step_norm'] = False
-        return self.clone(loop=dataclasses.replace(self.loop, steps=steps or self.loop.steps,
-                                                   layers=layers or self.loop.layers, **options))
+        count = steps or self.loop.steps
+        if exits is None and isinstance(self.loop.exits, tuple) and count != self.loop.steps:
+            # The scored passes it keeps are the earlier passes of its new count (a phased fit's phase of
+            # fewer passes, `training.phase_passes`), none of them `False` (`Loop`); `exits` stated is held
+            # to that count as given.
+            options['exits'] = tuple(step for step in self.loop.exits if step < count - 1)
+        return self.clone(loop=dataclasses.replace(self.loop, steps=count, layers=layers or self.loop.layers,
+                                                   **options))
 
     @nn.nowrap
     def with_loop(self, loop: Loop | None) -> Self:
