@@ -195,8 +195,9 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
     if not family.issues_ahead or parts > 1 or coded or stages < floor:
         return False
     if not scopes_products(family):
-        # Register families defer PV one step (`_Program.deferred`) on plain inference walks when enabled.
-        return tiles.ahead is True and not (training or scaled)
+        # Register families defer PV one step (`_Program.deferred`) on plain inference and anchored training
+        # walks when enabled; a peak walk issues no PV to defer.
+        return tiles.ahead is True and not (peaks or scaled)
     columns = family.product_columns(forward_products(family, tiles, value_width, dtype, peaks=peaks,
                                                       ahead=True, scaled=scaled, training=training,
                                                       tmem_columns=tmem_columns))
@@ -1198,7 +1199,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
             return _trained(spec, family, start, known, scored, values, (lo, hi), streams, counted,
                             largest=functools.partial(_largest, program, hooked, (row, place[2]),
                                                       value_width=value_width),
-                            interpret=interpret, placed=program.products)
+                            interpret=interpret, placed=program.products,
+                            deferring=(program, q, value_dtype, paired) if deferring else None)
 
         # The slots its partner reads around its own, the two turns a step would have taken
         # (`Family.walk_own`), a paired step's one, `turns` past the rings' first.
@@ -1735,9 +1737,15 @@ def _magnitudes(value: jax.Array, parts: int) -> jax.Array:
 
 def _trained(spec: algebra.Forward, family: mosaic.Family, start: algebra.Partial, known: algebra.Argmax,
              scored, values, reach, streams, first, *, largest, interpret: bool,
-             placed: Sequence[mosaic.Product] = ()) -> tuple[algebra.Partial, tuple]:
-    """Anchored training walk accumulating split sums in place."""
+             placed: Sequence[mosaic.Product] = (), deferring: tuple | None = None
+             ) -> tuple[algebra.Partial, tuple]:
+    """Anchored training walk accumulating split sums in place; with `deferring` (its program, query and
+    weights' dtype, `_Program.deferred`), its PV a step late under the next step's softmax
+    (`_deferred_trained`)."""
     state, arg, own, others_total = algebra.anchored(spec, start, known)
+    if deferring is not None and state.scale is None:
+        return _deferred_trained(spec, family, state, arg, own, others_total, scored, reach, streams, first,
+                                 deferring, interpret=interpret, placed=placed)
     held = () if state.scale is None else tuple(state.scale)
 
     def step(index, slots, carry, accumulators):
@@ -1759,6 +1767,72 @@ def _trained(spec: algebra.Forward, family: mosaic.Family, start: algebra.Partia
         interpret, first=first, initial=(state.acc,), products=placed)
     return (algebra.Partial(acc, state.m, total, algebra.Scale(*scale) if scale else None),
             (own, others_total, arg.key))
+
+
+def _deferred_trained(spec: algebra.Forward, family: mosaic.Family, state: algebra.Partial,
+                      arg: algebra.Argmax, own, others_total, scored, reach, streams, first, deferring: tuple,
+                      *, interpret: bool, placed: Sequence[mosaic.Product]) -> tuple[algebra.Partial, tuple]:
+    """An anchored training walk deferring its PV a step (FlashAttention 3's intra-warpgroup overlap, as
+    `_deferred_step` defers an inference walk's): each step issues its logits beside the step before's other
+    keys' weighted values, from the weights it carried and `Slots.previous`'s values, its softmax at the known
+    maximum under that product, and carries its own other keys' narrowed weights to the next step; the last
+    step's are the drain's. Its sums take no factor (the maximum is known before the walk), so each step
+    retires its product alone. With `pingpong` (`mosaic.Turns`), both products issue in one turn so its
+    partner's softmax overlaps them."""
+    program, q, dtype, pingpong = deferring
+    tiles = program.tiles
+    tile = (tiles.block_q, tiles.block_k)
+
+    def step(index, slots, carry, accumulators):
+        total, own, others_total, weights = carry
+        (acc,) = accumulators
+        issued_into = []
+
+        def issued():
+            keys = slots["keys"].transpose((1, 0))
+            prev_values = slots.previous("values")
+
+            def deferred():
+                # A value only when interpreted: a scoped walk's accumulator is a ref issued into in place.
+                sums = family.deferred_products(acc, weights, prev_values)
+                if pingpong is not None:
+                    pingpong.give()
+                return sums if isinstance(sums, jax.Array) else None
+
+            if pingpong is not None:
+                pingpong.take()
+            sums, logits = family.product_with(q, keys, tile, deferred)
+            issued_into.append(acc if sums is None else sums)
+            return logits
+
+        _, coords, logits, products = scored(index, slots, product=issued)
+        taken = []
+
+        def accumulate(sums, scale, parts, value):
+            del scale, value
+            family.settled()
+            taken.extend(parts)
+            return sums
+
+        unread = algebra.Operand((tiles.block_k, acc.shape[-1]), dtype, lambda: None)
+        keys = algebra.Keys(coords, logits, unread, family.registers_product, accumulate, products, None)
+        walked = algebra.Partial(issued_into[0], state.m, total, None)
+        walked, _, own, others_total = algebra.anchored_step(spec, (walked, arg, own, others_total), keys)
+        (weighed,) = taken
+        return (walked.total, own, others_total, weighed), (walked.acc,)
+
+    def drain(slots, carry, accumulators):
+        return carry, (family.deferred_products(accumulators[0], carry[-1], slots.previous("values")),)
+
+    def walked():
+        return walk_held(family, streams, ((step, *reach),),
+                         (state.total, own, others_total, family.full(tile, 0.0, dtype)), (state.acc.shape,),
+                         interpret, first=first, initial=(state.acc,), products=placed, deferred=("values",),
+                         drain=drain)
+
+    (total, own, others_total, _), (acc,) = (walked() if not program.ahead
+                                             else family.ahead_scoped(tile, walked))
+    return algebra.Partial(acc, state.m, total), (own, others_total, arg.key)
 
 
 def _peak_consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored: Callable, q_smem,

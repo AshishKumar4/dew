@@ -79,6 +79,44 @@ def test_a_deferring_forward_is_on_par_interpreted(tokens, width, causals, sched
 
 
 @INTERPRETS
+def test_a_deferring_training_forward_is_on_par_interpreted():
+    """An H100's anchored training walk defers its PV a step under the next step's softmax
+    (`_deferred_trained`, FlashAttention 3's intra-warpgroup overlap), alone and with paired turns, causal and
+    full: its output from its split sums matches the reference interpreted (check 1)."""
+    from dew.nn.kernels.templates import attention_mosaic_forward as fwd, attention_mosaic_program
+
+    tokens, width = 128, 64
+    draw = drawing(tokens, width)
+    sm90 = generation.gpu_target("sm90")
+    family = attention_mosaic_program.bundle_of(attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA),
+                                                jnp.bfloat16, target=sm90)
+    arms, refs = {}, {}
+    for causal in (True, False):
+        spans = template.spans(tokens, tokens, ROWS, causal=causal)
+        tag = "causal" if causal else "full"
+        refs[tag] = spans
+        for turns in (None, True):
+            tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA, ahead=True, turns=turns)
+            assert fwd.logits_ahead(family, tiles, width, jnp.bfloat16, stages=2, training=True)
+
+            def run_one(q, k, v, *, spans=spans, tiles=tiles):
+                with _device(interpret=True, target=sm90), _pinned(tiles):
+                    return attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT,
+                                                    interpret=True)[0]
+
+            arms[f"{tag}-{'paired' if turns else 'alone'}"] = (tag, run_one)
+
+    def ours(q, k, v):
+        return {key: fn(q, k, v) for key, (_, fn) in arms.items()}
+
+    def reference(q, k, v):
+        by_tag = {tag: template.reference(q, k, v, spans) for tag, spans in refs.items()}
+        return {key: by_tag[tag] for key, (tag, _) in arms.items()}
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "deferring training forward", seeds=SEEDS)
+
+
+@INTERPRETS
 def test_a_packed_forwards_tile_walking_no_key_is_zero_interpreted():
     """Row 13687: trailing all-padding query tile under deferred schedule writes finite zeros."""
     tokens, padded = 256, 64
