@@ -614,11 +614,11 @@ def test_a_turned_documents_discarded_memory_keeps_every_gradient_finite():
     assert_finite_where_float64_is(operands, seeded)
 
 
-ENTRY_CASES = ["a tie", "a band below", "three levels beside the largest", "the levels' own ties"]
-"""Entry writes whose terms cancel across exponent bands beside a surviving last one: a tie, a band below,
-three levels beside the largest of drawn factors, and those levels as `contract_support.CANCELLING_LEVELS`
-gives them, each key and value scaled by a drawn power of two, so its products keep their exact ties (row
-8840)."""
+ENTRY_CASES = ["three levels beside the largest", "the levels' own ties"]
+"""Entry writes whose terms cancel across exponent bands beside a surviving last one: three levels beside
+the largest of drawn factors, and those levels as `contract_support.CANCELLING_LEVELS` gives them, each key
+and value scaled by a drawn power of two, so its products keep their exact ties (row 8840). A tie and a band
+below two that cancel are the aligned sum's own cases (tests/test_aligned_sum.py)."""
 
 
 @pytest.mark.parametrize("case", ENTRY_CASES)
@@ -626,9 +626,8 @@ gives them, each key and value scaled by a drawn power of two, so its products k
 def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case):
     """A document's entry write (`chunked_launch.entry_write`) of cancelling terms across exponent bands
     beside a surviving last term: its write, its tangent along the weight and the weight's gradient on par
-    from float64 with the surviving last term alone (check 1, row 8715), in both layouts, where each band
-    rounded its own sum, its bands' totals aligned at once dropped 2^-100, and three levels cancelling
-    beside the largest summed to inf (row 8757)."""
+    from float64 with the surviving last term alone (check 1, row 8715), in both layouts, where three levels
+    cancelling beside the largest summed to inf (row 8757)."""
     from dew.nn.kernels.chunked_launch import entry_write
 
     def draw(seed):
@@ -639,7 +638,7 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
             keys, values = (np.asarray(part) for part in zip(*CANCELLING_LEVELS, strict=True))
             key = (keys[:, None] * 2.0 ** -rng.integers(0, 4, (rows, 1, 4))).astype(np.float32)
             terms = (values[:, None] * 2.0 ** -rng.integers(1, 4, (rows, 1, 4))).astype(np.float32)
-        elif case == "three levels beside the largest":
+        else:
             k0 = (2.0 ** 26 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             k1 = (2.0 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             k2 = rng.uniform(0.5, 0.9, (rows, 1, 4)).astype(np.float32)
@@ -650,22 +649,10 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
             v2 = (2.0 ** 103 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             last = (0.5 * np.finfo(np.float32).max * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             terms = np.concatenate([v0, v1, -v2, -v1, v2, -v0, last], axis=1)
-        else:
-            scale = 2.0 if case == "a tie" else 2.0 ** -100
-            k0 = rng.uniform(0.5, 1.5, (rows, 1, 4)).astype(np.float32)
-            k1 = rng.uniform(0.5, 1.5, (rows, 1, 4)).astype(np.float32)
-            k2 = rng.uniform(0.5, 1.5, (rows, 1, 4)).astype(np.float32)
-            key = np.concatenate([k0, k0, k1, k1, k1, k2], axis=1)
-            u0 = (2.0 ** 127 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            u1 = (2.0 ** 25 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            last = (scale * rng.uniform(0.5, 1.5, (rows, 1, 4))
-                    * rng.choice([-1.0, 1.0], (rows, 1, 4))).astype(np.float32)
-            terms = np.concatenate([u0, -u0, u1, -0.5 * u1, -0.5 * u1, last], axis=1)
         value = np.swapaxes(terms, -1, -2) if values_first else terms
         weight = rng.uniform(0.5, 1.0, (rows, 1, 1)).astype(np.float32)
         dweight = rng.uniform(0.5, 1.0, (rows, 1, 1)).astype(np.float32)
-        cotangent = (rng.uniform(-0.05, 0.05, (rows, 4, 4)) if case in ENTRY_CASES[2:]
-                     else rng.standard_normal((rows, 4, 4))).astype(np.float32)
+        cotangent = rng.uniform(-0.05, 0.05, (rows, 4, 4)).astype(np.float32)
         return (jnp.asarray(key), jnp.asarray(value), jnp.asarray(weight), jnp.asarray(dweight),
                 jnp.asarray(cotangent))
 
