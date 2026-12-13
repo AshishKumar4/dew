@@ -212,9 +212,10 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
     # A biased product's sums stay fp32 through the bias, as the template's epilogue adds it (moe's
     # `_biased`): one rounding of the whole.
     summed_dtype = out_dtype if bias is None else jnp.float32
-    scaled = {name: jnp.asarray(scale, jnp.float32) for name, scale in (("tensor_scale", tensor_scale),
-                                                                        ("weight_scale", weight_scale))
-              if scale is not None}
+    scaled: dict[str, jax.Array | tuple[int, ...]] = {
+        name: jnp.asarray(scale, jnp.float32)
+        for name, scale in (("tensor_scale", tensor_scale), ("weight_scale", weight_scale))
+        if scale is not None}
     if recipe.recipe == "nvfp4" and (spans := _JOINED.get()) is not None and sum(spans) == matrix.shape[-1]:
         # Several projections' columns, each its own tensor's (`joined_columns`).
         scaled["spans"] = spans
