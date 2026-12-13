@@ -87,7 +87,7 @@ def tied(model, ids: jax.ShapeDtypeStruct | jax.Array, variables) -> int:
     """Count each tie once across all nested calls in the training forward."""
     import jax.extend.core as jcore
 
-    from dew.nn.derivatives import formed_outputs
+    from dew.nn.programs import formed_outputs
 
     def counted(body: jcore.Jaxpr) -> int:
         return sum(bool(formed_outputs(equation)) + sum(counted(inner) for inner in jcore.jaxprs_in_params(

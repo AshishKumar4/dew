@@ -12,13 +12,14 @@ same; the update's fused arithmetic rounds otherwise (an fp32 multiply-add
 contracted or not), every accumulation still fp32.
 
 Which weights: the parameters whose one use in the loss is that cast
-(`program_reads`' `casts`). A weight used twice, as a tied embedding's table is,
-sums its cotangents where it is used; read through a bf16 copy those sums
-would be bf16 where they are fp32 now, so such a weight keeps its fp32
-read. A call the loss passes the weight into unchanged (`pjit`, a
-rematerialized region, a scan over stacked layers) is followed, and so is
-the stack a scanned run builds of its layers' weights, whose cast is the
-stack of their casts; any other use, a custom VJP's included, keeps it.
+(`program_reads`' `casts`: `dew.nn.programs.narrow_reads`, read `alone`). A
+weight used twice, as a tied embedding's table is, sums its cotangents where
+it is used; read through a bf16 copy those sums would be bf16 where they are
+fp32 now, so such a weight keeps its fp32 read. A call the loss passes the
+weight into unchanged (`pjit`, a rematerialized region, a scan over stacked
+layers) is followed, and so is the stack a scanned run builds of its layers'
+weights, whose cast is the stack of their casts; any other use, a custom
+VJP's primal included, keeps it.
 
 A step that pools several microbatches into one update, by accumulation or
 a batch read in parts, reads one set of copies through its window and
@@ -34,118 +35,17 @@ The gradients are the cast's on split meshes as partitioned for the CPU
 its first should compare a few steps against copies off.
 """
 
-import functools
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax._src.interpreters import partial_eval
-from jax.core import ShapedArray
 from jax.extend import core
 
 from dew.batch import FROZEN, Variables, merge, select, under_roots
-from dew.nn.derivatives import formed_outputs
 from dew.nn.kernels.options import OuterProgram, owned_program
-from dew.nn.programs import branches, called, own_derivative, scan_body
+from dew.nn.programs import narrow_reads, readers
 from dew.nn.protocols import COPIES_SCOPE, GATHERED_COPY
-
-
-def _inner(eqn, index: int):
-    """The callee jaxpr of `eqn` and the variable it binds the `index`th
-    operand to, where the callee sees each iteration's own slice or the
-    operand itself; else None. A narrowed operand reaches a call's program as it is (`called`) through every
-    call but a custom derivative's (`own_derivative`), whose derivative rule, not its primal's program, makes
-    its operand's cotangent, so a cast folded into its primal leaves its cotangent the rule's."""
-    scanned = scan_body(eqn) if eqn.primitive is jax.lax.scan_p else None
-    inner = scanned if scanned is not None or own_derivative(eqn.primitive) else called(eqn)
-    if inner is None or index >= len(inner.invars):
-        return None
-    # A scan's constants and carries are read by every iteration, whose
-    # cotangents it sums in the operand's dtype; only its stacked operands
-    # are sliced, one slice an iteration, the leading axis gone. A scan of one
-    # iteration (a loop's one later pass, scanned where a call's count runs it,
-    # row 11951's design) reads its constants and carries once.
-    if scanned is not None:
-        outer, bound = eqn.invars[index].aval, inner.invars[index].aval
-        if not (isinstance(outer, ShapedArray) and isinstance(bound, ShapedArray)):
-            return None
-        once = eqn.params["length"] == 1 and outer.shape == bound.shape
-        if not once and outer.shape != (eqn.params["length"], *bound.shape):
-            return None
-    return inner, inner.invars[index]
-
-
-_STACKING = (jax.lax.stack_p, jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p,
-             jax.lax.concatenate_p)
-"""The ops a stack of layers builds its operand with, each element of the result one of its
-operands': a cast of the result is the stack of its operands' casts, and its cotangent's slices are
-theirs."""
-
-
-def _uses(body: core.Jaxpr) -> dict:
-    """Each sole operand use by variable, or None if returned or read more than once."""
-    uses: dict[core.Var, tuple[core.JaxprEqn, int] | None] = {
-        value: None for value in body.outvars if isinstance(value, core.Var)}
-    for equation in body.eqns:
-        for index, value in enumerate(equation.invars):
-            if isinstance(value, core.Var):
-                uses[value] = None if value in uses else (equation, index)
-    return uses
-
-
-def _cast_once(var, jaxpr, weights: frozenset, indexed) -> jnp.dtype | None:
-    """Return the sole narrowing cast, following calls and stacks that all weights traverse
-    unchanged and branches that agree. Each nested body has its own operand index."""
-    uses = indexed(jaxpr)
-    if (use := uses.get(var)) is None:
-        return None
-    eqn, index = use
-    if eqn.primitive is jax.lax.convert_element_type_p:
-        dtype = jnp.dtype(eqn.params["new_dtype"])
-        narrower = jnp.issubdtype(dtype, jnp.floating) and dtype.itemsize < var.aval.dtype.itemsize
-        return dtype if narrower else None
-    if eqn.primitive in _STACKING and len(eqn.outvars) == 1:
-        stacked = eqn.outvars[0]
-        operands = [operand for operand in eqn.invars if isinstance(operand, core.Var)]
-        sized = [operand.aval for operand in operands if isinstance(operand.aval, ShapedArray)]
-        if not isinstance(stacked.aval, ShapedArray) or len(sized) != len(operands):
-            return None
-        if len(operands) > 1 and not all(operand in weights and aval.dtype == stacked.aval.dtype
-                                         and uses.get(operand) is not None
-                                         for operand, aval in zip(operands, sized, strict=True)):
-            return None
-        # A broadcast that repeats elements would read one weight in many places, whose
-        # cotangents it sums in the weight's dtype.
-        if stacked.aval.size != sum(aval.size for aval in sized):
-            return None
-        return _cast_once(stacked, jaxpr, weights | {stacked}, indexed)
-    if eqn.primitive is jax.lax.cond_p and index > 0:
-        # A conditional's operand reaches each branch as it is, and runs where its branch is taken (a loop's
-        # pass a call's count runs, `loop_passes`): cast alike by every branch that reads it, it is that
-        # cast, and its cotangent the taken branch's (row 11951's design: one program at a loop's cap).
-        found = set()
-        for branch in branches(eqn):
-            bound = branch.jaxpr.invars[index - 1]
-            if bound in indexed(branch.jaxpr):
-                found.add(_cast_once(bound, branch.jaxpr, frozenset(), indexed))
-        return found.pop() if len(found) == 1 and None not in found else None
-    barrier = eqn.primitive is jax.lax.optimization_barrier_p
-    if barrier or own_derivative(eqn.primitive):
-        position = index if barrier else formed_outputs(eqn).get(index)
-        if position is None:
-            return None
-        returned = eqn.outvars[position]
-        return _cast_once(returned, jaxpr, weights | {returned}, indexed)
-    callee = _inner(eqn, index)
-    if callee is None:
-        return None
-    # The weights the callee binds: each of the call's operands that is a weight read by the call
-    # alone, where it is passed on unchanged.
-    inner = frozenset(bound[1] for position, operand in enumerate(eqn.invars)
-                      if isinstance(operand, core.Var) and operand in weights
-                      and uses.get(operand) is not None
-                      and (bound := _inner(eqn, position)) is not None)
-    return _cast_once(callee[1], callee[0], inner, indexed)
 
 
 class Reads(NamedTuple):
@@ -167,15 +67,9 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
             for (path, leaf), var in zip(leaves, live.invars[:len(leaves)], strict=True)
             if under_roots(path, (within,))
             and all(isinstance(key, jax.tree_util.DictKey) for key in path)]
-    weights = frozenset(var for _, _, var in held)
-    indexed = functools.cache(_uses)
-    used = indexed(live)
-    casts = {}
-    for path, leaf, var in held:
-        if isinstance(var, core.Var) and jnp.issubdtype(leaf.dtype, jnp.floating):
-            dtype = _cast_once(var, live, weights, indexed)
-            if dtype is not None:
-                casts[path] = dtype
+    dtypes = narrow_reads(live, [var for _, _, var in held], alone=True)
+    casts = {path: dtype for (path, _, _), dtype in zip(held, dtypes, strict=True) if dtype is not None}
+    used = readers(live)
     return Reads(casts, frozenset(path for path, _, var in held if var in used))
 
 
