@@ -154,7 +154,7 @@ def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed_and_refu
     from dew.nn.kernels.templates import compiling
     from dew.training.targets import AheadTarget
 
-    root, topology, data, _, untuned = ahead
+    _, topology, data, _, untuned = ahead
     trained(run(tmp_path, STEPS, data), tmp_path, "stopped", trainer={"steps": 3, "checkpoint_every": 1})
     resumed_target = AheadTarget("sm90", 8, path=str(tmp_path / "resumed.ahead"), topology=str(topology))
     with pytest.raises(ValueError) as resumed:
