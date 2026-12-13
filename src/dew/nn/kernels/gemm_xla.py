@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
 from dew.nn.kernels import xla_products
-from dew.nn.kernels.templates.gemm import sides
+from dew.nn.kernels.templates.gemm import hooks, quantized, sides
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec
@@ -148,6 +148,9 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
     # `astype` passes an array already of its strong dtype through; a weak one an epilogue made takes it.
     outs = tuple(out.astype(dtype) for out, dtype in zip(outs, dtypes, strict=True))
+    # Each output as the launch stores it where its epilogue states forms (`hooks.stated_forms`: block scales
+    # one a row a block, codes two a byte): the same outputs whichever route runs the call.
+    outs = quantized.stored_all(outs, hooks.stated_forms(epilogue) if several else None)
     return outs if several else outs[0]
 
 

@@ -93,7 +93,8 @@ def test_an_mxfp8_projections_training_step_is_on_par(blocks):
 def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_tile():
     """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s preference: on a Blackwell every call it plans a tile for the
     template's, one it plans none for XLA's. `dew.jit`'s algebra pass, rewriting a recipe's body, keeps the
-    template's launch."""
+    template's launch, its operands quantized by the launch on every Blackwell
+    (`mx_quantize.takes_launch`)."""
     tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
 
     def kernel(op, gpu, planned):
@@ -104,11 +105,14 @@ def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_ti
         assert [kernel(op, gpu, planned) for gpu in ("sm100", "sm103") for planned in (tile, None)] == [
             "mosaic", "xla"] * 2, op
     blocks, shapes = jnp.asarray([96], jnp.int32), ((12288, 2560), (2560, 1024))
-    with generation.assumed("sm103"), generation.routes() as routes:
-        dew.jit(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype)).trace(
-            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
-    assert {(route.choice, route.kernel) for route in routes if route.choice in (
-        gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL)} == {(gemm.MXFP8.choice, "mosaic")}, routes
+    for gpu in ("sm100", "sm103"):
+        with generation.assumed(gpu), generation.routes() as routes:
+            dew.jit(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype)).trace(
+                *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+        chosen = {(route.choice, route.kernel) for route in routes if route.choice in (
+            gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL, generation.Choice.MX_QUANTIZE)}
+        expected = {(gemm.MXFP8.choice, "mosaic"), (generation.Choice.MX_QUANTIZE, "pallas")}
+        assert chosen == expected, (gpu, routes)
 
 
 @INTERPRETS
@@ -141,3 +145,33 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
     (native, launched), (decoded, _) = gradient("mosaic"), gradient("xla")
     assert grouped_quantized.MosaicMxTgmm in launched, launched
     np.testing.assert_array_equal(native, decoded)
+
+
+def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
+    """`formats.MxFp8.quantized` and `NvFp4Block.quantized` trace as one stated span
+    (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
+    `[rows, columns]` product's quantizing epilogue where its blocks lie along the columns (NVFP4's at a
+    supplied tensor scale), its stored forms ones a dense tcgen05 launch stores; and refuses a transposed, a
+    live-masked or a self-scaled NVFP4 quantize, or one of another shape."""
+    from dew.nn import derivative_kinds
+    from dew.nn.kernels.templates.gemm import quantized
+
+    x = jnp.asarray(np.random.default_rng(353).standard_normal((64, 128)), jnp.bfloat16)
+    given = jnp.float32(0.5)
+
+    def stage(fn, shape=(64, 128)):
+        (equation,) = [eqn for eqn in jax.make_jaxpr(fn)(x).jaxpr.eqns
+                       if eqn.primitive is derivative_kinds.marked_call_p]
+        return quantized.quantize_stage(equation, shape)
+
+    tile = tiling.Tiles(128, 128, 128, 2, 1, family="tcgen05")
+    supplied = functools.partial(formats.NvFp4Block.quantized, tensor_scale=given)
+    for fn, recipe, block in ((formats.MxFp8.quantized, "mxfp8", 32), (supplied, "nvfp4", 16)):
+        taken = stage(fn)
+        assert taken is not None and (taken.recipe, taken.block) == (recipe, block), taken
+        forms = (None, *taken.forms)
+        assert quantized.forms_refusal(forms, quantized.formed(tile, forms), dense=True) is None, taken
+        assert stage(fn, (128, 64)) is None
+        assert stage(functools.partial(fn, transpose=True)) is None
+        assert stage(functools.partial(fn, live=jnp.int32(32))) is None
+    assert stage(formats.NvFp4Block.quantized) is None

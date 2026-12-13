@@ -488,6 +488,10 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                                 "k_major": k_major})
           for name, dtype in (("float32", jnp.float32), ("bfloat16", jnp.bfloat16))
           for k_major in (False, True)),
+        Cell("the pair's MXFP8 product holds check 1 against its decoded operands",
+             gemm_tcgen05.mxfp8_pair_holds_check_1_on_blackwell, "sm100",
+             fault="the pair's collective scale copies, its rows' scales split and its matrix's replicated",
+             native={"launch": "tcgen05 tcgen05.pair", "format": "mxfp8"}),
         *_chain_cells(),
         *(Cell(f"a pair's partial extents hold check 1: {rows}x{depth}x{width}{' transposed' * transposed}",
                functools.partial(gemm_tcgen05.a_pairs_partial_extents_hold_check_1_on_blackwell, rows, depth,

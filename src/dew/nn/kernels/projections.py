@@ -400,6 +400,8 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
     their activation as the down projection's rows (`_rows_hook`: codes and 1 x 128
     scales, `[width / 128, rows]`, as `blockwise_fp8_product` reads its rows' scales). No tensor scales:
     each tile's is its own."""
+    from dew.nn.kernels.templates.gemm import quantized
+
     del tensor_scales
 
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
@@ -415,7 +417,7 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
         rows, up, sizes, rows_scales.T, up_scales,
         epilogue=_rows_hook("blockwise_fp8", activation, out_dtype, gated),
         out_dtypes=(out_dtype, jnp.uint8, jnp.float32),
-        out_forms=(None, None, (SCALE_DEPTH, True)), dense=True, interpret_on_cpu=interpret)
+        out_forms=(None, *quantized.rows_forms("blockwise_fp8")), dense=True, interpret_on_cpu=interpret)
     products = (*gated, product)
     # The codes cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     codes = jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn)
@@ -645,7 +647,7 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     product, codes, scales = mxfp8_finished(
         rows, up, group_blocks, epilogue=_rows_hook("mxfp8", activation, out_dtype, gated),
         out_dtypes=(out_dtype, jnp.uint8, jnp.uint8), dense=True, interpret_on_cpu=interpret, decoded=decoded,
-        out_forms=(None, None, quantized.Form(MX_BLOCKS.depth, transposed=True)), apart=apart)
+        out_forms=(None, *quantized.rows_forms("mxfp8")), apart=apart)
     # The codes and scales cross the launch as their bytes (`quantized.encode_tile`, row 14235).
     hidden = MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
                    jax.lax.bitcast_convert_type(scales.T, MX_BLOCKS.scale))
@@ -797,7 +799,7 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
     product, codes, scales = nvfp4_block_finished(
         rows, up, group_blocks, epilogue=_rows_hook("nvfp4", activation, out_dtype, gated),
         out_dtypes=(out_dtype, jnp.uint8, jnp.uint8), epilogue_scalars=(hidden_scale,), dense=True,
-        out_forms=(None, quantized.Form(2, packed=True), quantized.Form(NVFP4_BLOCKS.depth, transposed=True)),
+        out_forms=(None, *quantized.rows_forms("nvfp4")),
         interpret_on_cpu=interpret, apart=apart)
     # The scales cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     hidden = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn), hidden_scale)

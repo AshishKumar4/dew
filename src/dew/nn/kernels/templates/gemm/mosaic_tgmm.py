@@ -76,7 +76,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
 from dew.nn.kernels.templates.gemm.pricing import Walk, alike, family_of, tgmm_walk, tile_columns, tile_rows
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
 from dew.nn.kernels.templates.gemm.tiling import TGMM, Tiles
-from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS
+from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS, block_scale_views
 from dew.nn.kernels.templates.product import SCALE_DEPTH
 
 
@@ -767,13 +767,10 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     if mx_gmems is not None:
         # Its depth rows' and its columns' block-scale tiles at a step's rows: whole 128-row tiles of each
         # (the tile's), a step's whole tiles of the rows (a group's rows are whole steps, `k_major`).
-        def tiles_block(j):
-            return 0, first // tiles.block_k + j, 0, 0
-
-        views['a_scales'] = (mx_gmems[0].at[pl.ds(depth.start // SCALE_ROWS, tiles.block_m // SCALE_ROWS)],
-                             tiles_block)
-        views['b_scales'] = (mx_gmems[1].at[pl.ds(columns.start // SCALE_ROWS, width // SCALE_ROWS)],
-                             tiles_block)
+        views |= block_scale_views(
+            mx_gmems[0].at[pl.ds(depth.start // SCALE_ROWS, tiles.block_m // SCALE_ROWS)],
+            mx_gmems[1].at[pl.ds(columns.start // SCALE_ROWS, width // SCALE_ROWS)],
+            lambda j: first // tiles.block_k + j)
     views = {**views,
              **{f'ring_{2 + position}': (
                  side_gmems[i].at[axes.placed(prologue_axes[i], {'rows': axes.WHOLE}, depth)],

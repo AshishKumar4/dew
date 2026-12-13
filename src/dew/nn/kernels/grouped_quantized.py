@@ -22,7 +22,7 @@ from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import NVFP4, SCALE_DEPTH
 
 if TYPE_CHECKING:
-    from .templates import mosaic
+    from .templates import cost as unit_cost, mosaic
     from .templates.gemm import allocations
 
 
@@ -88,8 +88,14 @@ class MosaicPackedGmm(MosaicGmm):
             config, family, dtype=dtype, rhs_dtype=dtype if rows else jnp.uint32, transpose_rhs=True,
             prologue_axes=(), prologue_dtypes=(), epilogue_axes=ba.arguments['hooks'].epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
-            dtypes=(ba.arguments['out_dtype'],), packed=True, packed_rows=rows,
-            whole=self._whole(ba, config, family))
+            dtypes=_stored_dtypes(ba), packed_rows=rows, whole=self._whole(ba, config, family),
+            **self._packed_form(ba))
+
+    def _packed_form(self, ba) -> dict:
+        """`allocations.gmm_allocations`' keyword naming its packed matrix's format: NVFP4's words and block
+        scales."""
+        del ba
+        return {'packed': True}
 
     def _legal(self, ba, config: tiling.Tiles, target) -> bool:
         return config.splits == 1 and super()._legal(ba, config, target)
@@ -107,19 +113,22 @@ class MosaicPackedGmm(MosaicGmm):
         # Its matrix moves its words and block scales (`formats.NvFp4`): decoded into the stage the products
         # read (`gmm`'s `scales`, its decoded dtype's: one its consumers share or each one's own,
         # `packed.decoding`), or swapped, in registers into them, each consumer its rows (`packed_rows`).
-        tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
-        # A value's: its code's half byte and its sixteen depths' one E4M3 scale (the format's geometry,
-        # whatever the bank's size, an empty one's too).
-        stored = 0.5 + jnp.dtype(kernel.scales.dtype).itemsize / NVFP4.depth
-        rows, stage = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(kernel.dtype).itemsize
         from .templates.gemm import pricing
 
-        # Each value's decode priced on the pipes its bit forms issue on (row 14106).
-        work = packed.nvfp4_decode_work()
+        tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
+        stored, work = self._stored_value(ba)
+        rows, stage = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(kernel.dtype).itemsize
         if tile.swapped:
             return (stored, rows), (pricing.Decoded(0, 1, work), None)
         copies = 1 if packed.shared_decode(tile, interpret=False) else tile.warpgroups
         return (rows, stored), (None, pricing.Decoded(stage, copies, work))
+
+    def _stored_value(self, ba) -> tuple[float, unit_cost.Work | None]:
+        """A matrix value's stored bytes and its decode's work (`pricing.Decoded`'s, None unpriced): NVFP4's
+        code's half byte and its sixteen depths' one E4M3 scale (the format's geometry, whatever the bank's
+        size, an empty one's too), its decode priced on the pipes its bit forms issue on (row 14106)."""
+        scales = ba.arguments['kernel'].scales
+        return 0.5 + jnp.dtype(scales.dtype).itemsize / NVFP4.depth, packed.nvfp4_decode_work()
 
     def _swaps_on(self, family: mosaic.Family, dtype) -> bool:
         # Swapped, its matrix's stages decode in registers into the products' left operand
@@ -201,23 +210,12 @@ class MosaicWordPackedGmm(MosaicPackedGmm):
     def _swapped_extra(self, kernel, formats: dict) -> dict:
         assert isinstance(kernel, (TernaryWeights, Bf16Window)), type(kernel)
         return {**self._formats(kernel), **formats}
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
-        from .templates.gemm import allocations
-        dtype, rows, hooks = ba.arguments['tokens'].dtype, ba.arguments['packed_rows'], ba.arguments['hooks']
-        return allocations.gmm_allocations(
-            config, family, dtype=dtype, rhs_dtype=dtype if rows else jnp.uint32, transpose_rhs=True,
-            prologue_axes=(), prologue_dtypes=(), epilogue_axes=hooks.epilogue_axes,
-            epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
-            dtypes=_stored_dtypes(ba),
-            packed_format=self._desc(ba).name, packed_rows=rows, whole=self._whole(ba, config, family))
-    def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
-        tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
-        rows_b, stage = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(kernel.dtype).itemsize
-        wb = self._desc(ba).weight_bytes
-        if tile.swapped:
-            return (wb, rows_b), ((0, 1), None)
-        copies = 1 if packed.shared_decode(tile, interpret=False) else tile.warpgroups
-        return (rows_b, wb), (None, (stage, copies))
+    def _packed_form(self, ba) -> dict:
+        return {'packed_format': self._desc(ba).name}
+
+    def _stored_value(self, ba) -> tuple[float, unit_cost.Work | None]:
+        # Its format's bytes a value, its decode unpriced.
+        return self._desc(ba).weight_bytes, None
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
         from .templates import resources
@@ -331,37 +329,43 @@ class MosaicMxGmm(_ScaledGmm):
 
 
 @dataclasses.dataclass(frozen=True)
-class MosaicStepScaledTgmm(MosaicTgmm):
-    """`MosaicTgmm` of a blockwise FP8 recipe's kernel gradient (`gemm.blockwise_fp8_kernel_gradient`, row
-    4518), planned on the call it is: FP8 operands rows-contiguous (`mosaic_tgmm.tgmm`'s `k_major`, as
-    Hopper's FP8 tensor cores read both), each exactly summed 128-row step's partial times its depth rows' and
-    columns' scales, its rows' scales streamed beside its ring, groups of whole steps, no split or hook."""
+class _ScaledTgmm(MosaicTgmm):
+    """`MosaicTgmm` of a recipe's scaled kernel gradient, bound as a kernel gradient states its operands, rows
+    first: the rows-contiguous codes' transposes, which XLA folds into the kernel's own operands, read back as
+    they lie (`mosaic_tgmm.tgmm`'s `k_major`), a step a group's 128-row block, whole by the caller's; its
+    scales the binding's operand, a blockwise recipe's partials' (`step_scales`) or a block-scaled recipe's
+    products' (`mx_scales`). A dense call's walk is its planner's and its kernel's alike (`dense`, row
+    15668)."""
 
-    STEPS: ClassVar[tuple[int, ...] | None] = (SCALE_DEPTH,)
-    FP8: ClassVar[bool] = True
+    STEPS: ClassVar[tuple[int, ...] | None] = (SCALE_DEPTH,)  # whole steps of each group's 128-row blocks
     K_MAJOR: ClassVar[bool] = True
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array, prologue_operands: tuple = (),
              gather: tuple | None = None, beside: tuple = (), *, out_dtype: str, interpret: bool,
              hooks: Hooks = NO_HOOKS, exact_sums: bool = False, dense: bool = False, step_scales: tuple = (),
-             config: tiling.Tiles, return_residuals: bool = False, whole_steps: bool = False):
-        # Bound as a kernel gradient states its operands, rows first: the rows-contiguous operands' transposes
-        # (`gemm.blockwise_fp8_kernel_gradient`), which XLA folds into the kernel's own operands, read back as
-        # they lie (`mosaic_tgmm.tgmm`'s `k_major`); its scales (`step_scales`, the binding's operand) its
-        # mainloop's `step_scales`. Its layout's steps are whole by the caller's (`k_major`), unsplit. A dense
-        # call's walk is its planner's and its kernel's alike (`dense`, row 15668).
+             mx_scales: tuple = (), config: tiling.Tiles, return_residuals: bool = False,
+             whole_steps: bool = False):
         from .templates.gemm import mosaic_tgmm
 
         del prologue_operands, gather, beside, hooks, return_residuals, whole_steps
         target = generation.gpu_target()
         bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret,
-                          exact_sums=exact_sums, dense=dense, step_scales=step_scales)
+                          exact_sums=exact_sums, dense=dense, step_scales=step_scales, mx_scales=mx_scales)
         out = mosaic_tgmm.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
                               multiprocessors=self._launched(config, interpret, target),
                               interpret=INTERPRETED if interpret else False, exact_sums=exact_sums,
-                              dense=dense, k_major=True, step_scales=tuple(step_scales),
-                              **self._stated(bound, config, target))
+                              dense=dense, k_major=True, step_scales=tuple(step_scales) or None,
+                              mx_scales=tuple(mx_scales) or None, **self._stated(bound, config, target))
         return out, None
+
+
+class MosaicStepScaledTgmm(_ScaledTgmm):
+    """`MosaicTgmm` of a blockwise FP8 recipe's kernel gradient (`gemm.blockwise_fp8_kernel_gradient`, row
+    4518), planned on the call it is: FP8 operands rows-contiguous (`mosaic_tgmm.tgmm`'s `k_major`, as
+    Hopper's FP8 tensor cores read both), each exactly summed 128-row step's partial times its depth rows' and
+    columns' scales, its rows' scales streamed beside its ring, groups of whole steps, no split or hook."""
+
+    FP8: ClassVar[bool] = True
 
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
         # Its operands lie rows-contiguous, as Hopper's FP8 tensor cores read both.
@@ -377,7 +381,7 @@ class MosaicStepScaledTgmm(MosaicTgmm):
                        _column_scale_registers(ba, config, target))
 
 
-class MosaicMxTgmm(MosaicTgmm):
+class MosaicMxTgmm(_ScaledTgmm):
     """`MosaicTgmm` of a block-scaled recipe's grouped kernel gradient (`gemm.block_scaled_gradient`): FP8 or
     E2M1 operands rows-contiguous, each block of 32 (MXFP8) or 16 (NVFP4) rows scaled in the products
     (`mosaic_tgmm.tgmm`'s `mx_scales`, `mosaic.Issuer.scaled_products`) on a family whose products take block
@@ -385,32 +389,11 @@ class MosaicMxTgmm(MosaicTgmm):
     whole steps of each group, as `k_major` reads them), and no split, pair, hook or exact sums: as
     `MosaicMxGmm`'s forward over each group's rows contracted."""
 
-    STEPS: ClassVar[tuple[int, ...] | None] = (SCALE_DEPTH,)  # whole steps of each group's 128-row blocks
-    K_MAJOR: ClassVar[bool] = True
     BLOCK_SCALED: ClassVar[bool] = True
 
     @property
     def _scaled(self) -> bool:
         return True
-
-    def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array, prologue_operands: tuple = (),
-             gather: tuple | None = None, beside: tuple = (), *, out_dtype: str, interpret: bool,
-             hooks: Hooks = NO_HOOKS, exact_sums: bool = False, dense: bool = False, mx_scales: tuple = (),
-             config: tiling.Tiles, return_residuals: bool = False, whole_steps: bool = False):
-        # Bound as a kernel gradient states its operands, rows first: the rows-contiguous codes' transposes,
-        # which XLA folds into the kernel's own operands, read back as they lie (`mosaic_tgmm.tgmm`'s
-        # `k_major`), as `MosaicStepScaledTgmm`'s; its block scales tiled as the products read them.
-        from .templates.gemm import mosaic_tgmm
-
-        del prologue_operands, gather, beside, hooks, exact_sums, return_residuals, whole_steps
-        target = generation.gpu_target()
-        bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret, dense=dense,
-                          mx_scales=mx_scales)
-        out = mosaic_tgmm.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
-                              multiprocessors=self._launched(config, interpret, target),
-                              interpret=INTERPRETED if interpret else False, dense=dense, k_major=True,
-                              mx_scales=tuple(mx_scales), **self._stated(bound, config, target))
-        return out, None
 
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
         # Its products scale each block in the instruction, summed by the tensor cores: no step promoted.

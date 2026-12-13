@@ -3,13 +3,15 @@ row 26, ledger 1304), supporting both dense and grouped MoE adapters, and its se
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+
 import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
 from jax.custom_derivatives import zero_from_primal
 
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import gemm_t, joined_depths
 from dew.nn.numerics import refuse_recipe
@@ -21,14 +23,41 @@ from dew.nn.sharding import excess_axes, summed_to
 LOW_RANK_ROW = 'ledger 1304'
 """The adapted product's fused form (docs/design/kernel-templates.md, Appendix C row 26)."""
 
-LOW_RANK: selection.Op[None] = selection.Op(generation.Choice.LOW_RANK, (
-    selection.Kernel('fused', (selection.Requirement(
-        'measured', lambda case: False, "no receipt yet has the fused form beat the base product and the "
-        "update apart", LOW_RANK_ROW, kind='measured'),)),
+@dataclasses.dataclass(frozen=True)
+class LowRankCase:
+    """An adapted projection as its selector reads it: whether the run's recipe takes it
+    (`projections.recipe_takes`), its operands' dtype as the layer promotes them, and whether every device
+    reads them whole (`launched_whole`)."""
+
+    quantized: bool
+    dtype: jnp.dtype
+    whole: bool = True
+
+
+LOW_RANK: selection.Op[LowRankCase] = selection.Op(generation.Choice.LOW_RANK, (
+    selection.Kernel('fused', (
+        selection.Requirement(
+            'host', lambda case: generation.backend() == 'gpu',
+            "a host's: no template launches there, and the base product and the update apart are the "
+            "adapter's own program", LOW_RANK_ROW, kind='measured'),
+        selection.Requirement(
+            'narrow', lambda case: case.dtype != jnp.dtype(jnp.float16),
+            "an fp16 adapter's: the fused form rounds its scaled rank projection to fp16 before B, where a "
+            "large x·A overflows and B's zeros make NaN; apart the update stays the adapter's", LOW_RANK_ROW,
+            kind='measured'),
+        selection.Requirement(
+            'sharding', lambda case: case.whole,
+            "a mesh axis or its operands' placement splits them (an Explicit axis over a contracted depth): "
+            "the base product and the update apart partition them, which one joined product reads whole",
+            LOW_RANK_ROW),
+        selection.Requirement(
+            'recipe', lambda case: not case.quantized,
+            "the run's low-precision recipe takes this projection: its base product is the recipe's, the "
+            "update apart", LOW_RANK_ROW))),
     selection.Kernel('xla', (), generic=True)))
-"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`): one template product over the depth
-the rank extends (`low_rank`) where named (`generation.chosen(low_rank='fused')`), which passes the
-measured requirement no receipt has met yet; else its base product and its update apart, the adapter's own
+"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`, `LowRankCase`): one template product
+over the depth the rank extends (`low_rank`), its rounding one product's, on a GPU for a bf16 or fp32 adapter
+wherever the recipe takes none of it; else its base product and its update apart, the adapter's own
 program."""
 
 
@@ -70,26 +99,12 @@ def _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, inter
     return out, t
 
 
-def _value(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
-    return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)[0]
-
-
-def _forward(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
-    primals = (lhs, kernel, a, b, scale)
-    values = (lhs.value, kernel.value, a.value, b.value, scale.value)
-    # A dense call's `group_sizes` is None, a tree of no leaves, which reaches the rule as it is.
-    sizes = None if group_sizes is None else group_sizes.value
-    out, t = _extended(*values, sizes, out_dtype, precision, interpret_on_cpu)
-    # Which operands are differentiated, as the residuals' static shapes: a frozen kernel's gradient is
-    # never computed.
-    perturbed = jnp.zeros(tuple(int(primal.perturbed) for primal in primals), jnp.int8)
-    return out, (*values, sizes, t, perturbed)
-
-
-def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
-    del out_dtype
-    lhs, kernel, a, b, scale, group_sizes, t, perturbed = residuals
-    wants_lhs, wants_kernel, wants_a, wants_b, wants_scale = map(bool, perturbed.shape)
+def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tuple:
+    """The adapted product's first reverse order (`_launched`'s `pulled`): each live operand's cotangent
+    (`live`, their positions), the others never formed (a frozen kernel's gradient never computed), `t` the
+    forward's appended operand (`_extended`)."""
+    lhs, kernel, a, b, scale, group_sizes = operands
+    wants_lhs, wants_kernel, wants_a, wants_b, wants_scale = (index in live for index in range(5))
     # Every product takes the cotangent at its own precision where it is wider than the rows (an fp32
     # output's of fp16 rows), the rows' dtype otherwise, as the plain product's input and kernel gradients
     # do (`gemm._worked`): an fp32 cotangent past fp16's largest rounded to fp16 first would be inf.
@@ -110,7 +125,7 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
     scaled = scale.astype(wide) * through
     d_lhs = d_kernel = d_a = d_b = d_scale = None
     # Narrow rows' products take narrow operands where no digit is lost (row 1304: fp32 operands at an exact
-    # precision made the factors' gradients the fused training's loss, growing with the rank, M-EM-56);
+    # precision made the factors' gradients the fused training's loss, growing with the rank);
     # `held`, whether the scaled update's cotangent is a normal value of the narrow width or zero, else the
     # input gradient's product of it takes the wide operands.
     narrow = jnp.dtype(work).itemsize < 4
@@ -175,7 +190,8 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
     gradients = tuple(None if d is None else summed_to(d, operand).astype(operand.dtype) for d, operand in
                       zip((d_kernel, d_a, d_b, d_scale), (kernel, a, b, scale), strict=True))
     d_lhs, gradients = with_gradients_formed(d_lhs, gradients)
-    return d_lhs, *gradients, zero_from_primal(group_sizes)
+    every = (d_lhs, *gradients, None if group_sizes is None else zero_from_primal(group_sizes))
+    return tuple(every[index] for index in live)
 
 
 def _kept(precision: PrecisionLike) -> PrecisionLike:
@@ -194,10 +210,36 @@ def _kept(precision: PrecisionLike) -> PrecisionLike:
     return EXACT_FLOAT32 if narrow else precision
 
 
-# The launches' derivative glue (`derivative_kinds.KernelGlue`): an operand no reverse pass reaches is a
-# symbolic zero, whose gradient is never formed.
-_low_rank = bind(
-    Statement("test_an_adapted_product_holds_every_reverse_order",
-              law=Reverse(_forward, _backward, symbolic_zeros=True), nondiff_argnums=(6, 7, 8)),
-    Realization(_value, kind=KernelGlue()),
-)
+def _low_rank(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
+    return _launched(jnp.dtype(out_dtype), precision, interpret_on_cpu)(lhs, kernel, a, b, scale, group_sizes)
+
+
+@functools.cache
+def _launched(out_dtype, precision: PrecisionLike, interpret_on_cpu: bool):
+    """The adapted product at its statics, bound by its meaning (`derivatives.bind`'s launch): its value the
+    fused launch's (`_extended`), its first reverse order its own (`_gradients`, reading the forward's `t`),
+    every other derivative, forward mode's among them (a target's JVP through an adapted layer), XLA's of its
+    meaning, the same joined product in JAX's arithmetic."""
+    def value(lhs, kernel, a, b, scale, group_sizes):
+        return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)[0]
+
+    def forward(lhs, kernel, a, b, scale, group_sizes):
+        return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)
+
+    def pulled(saved, operands, cotangent, live):
+        return _gradients(precision, interpret_on_cpu, operands, saved, live, cotangent)
+
+    def meaning(lhs, kernel, a, b, scale, group_sizes):
+        wide = at_least_fp32(lhs.dtype)
+        t = _rank_product(lhs, a, scale, precision, group_sizes)
+        rows = jnp.concatenate([lhs, t.astype(lhs.dtype)], axis=-1)
+        matrix = jnp.concatenate([kernel.astype(lhs.dtype), b.astype(lhs.dtype)], axis=-2)
+        if group_sizes is None:
+            out = jnp.dot(rows, matrix, precision=precision, preferred_element_type=wide)
+        else:
+            out = xla_products.xla_ragged_dot(rows, matrix, group_sizes, precision=precision,
+                                              preferred_element_type=wide)
+        return out.astype(out_dtype)
+
+    return bind(Statement("test_an_adapted_product_holds_every_reverse_order", meaning=meaning),
+                Realization(value, launch=True, forward=forward, pulled=pulled))

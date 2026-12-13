@@ -657,13 +657,14 @@ FP32_MEASURED: frozenset[str] = frozenset({"sm80"})
 rule (an A100's at 2560 x 9216, both orientations; a 1024 x 2560 Gram, short of a wave, behind it)."""
 
 
-def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype, *, transpose: bool,
-             out_dtype=None, polynomial: bool = False) -> bool:
-    """Whether a symmetric product `(target, shape, transpose, dtype, out_dtype)`, a Gram or its polynomial
-    (`polynomial`: `shape` the square `[g, m, m]`), is admitted by the derived whole-tile bf16 shape-class
-    rule on measured generations (`MEASURED_GENERATIONS`, rows 11941, 12163, 5972): whole square super-tile
-    `m` and step `k`, filling at least one SM wave of upper-triangle CTAs; bf16 stored, or fp32 where a
-    receipt timed it (`FP32_MEASURED`)."""
+def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype,
+             plan: Callable[[], Tiles | None], *, transpose: bool, out_dtype=None) -> bool:
+    """Whether a symmetric product `(target, shape, transpose, dtype, out_dtype)`, a Gram or its polynomial,
+    at the tile its launch derives for it (`plan`'s, `MosaicSyrk.derivable`, the one derivation its
+    selector and its launch read, asked only once the generation and dtypes qualify), is admitted by the
+    derived whole-tile bf16 shape-class rule on measured generations (`MEASURED_GENERATIONS`, rows 11941,
+    12163, 5972): whole square super-tile `m` and step `k`, filling at least one SM wave of upper-triangle
+    CTAs; bf16 stored, or fp32 where a receipt timed it (`FP32_MEASURED`)."""
     if targets.tpu(target) or target.generation not in MEASURED_GENERATIONS:
         return False
     in_dtype = jnp.dtype(dtype)
@@ -672,8 +673,7 @@ def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype, *, t
     if in_dtype != jnp.bfloat16 or resolved_out not in stored:
         return False
     g, m, k = (shape[0], shape[2], shape[1]) if transpose else shape
-    tile = derive_syrk((g, m, k), in_dtype, resolved_out, target, transpose=transpose, polynomial=polynomial)
-    if tile is None:
+    if (tile := plan()) is None:
         return False
     side = tile_rows(tile, family_of(tile, in_dtype, target))
     if m % side != 0 or k % tile.block_k != 0:

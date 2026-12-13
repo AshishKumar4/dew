@@ -431,6 +431,19 @@ class PairedScaleRing(PairedRing, ScaleRing):
         return tile, self.topology.replicated()
 
 
+def block_scale_views(row_scales: Ref, matrix_scales: Ref, step: Callable[[jax.Array], jax.Array], *,
+                      paired: bool = False) -> dict[str, tuple]:
+    """A block-scaled product's scale rings' views (`ScaleRing`'s, `PairedScaleRing`'s, by their names): its
+    rows' and its matrix's scale tiles at the tile's (`row_scales`, `matrix_scales`, `scales_tiled`'s), a
+    step j's whole tiles at `step(j)`; a pair's rows' split as its rows are (`rings.Paired`), each CTA its own
+    128-row tile's, its matrix's loaded whole by each CTA."""
+    def at(j):
+        return 0, step(j), 0, 0
+
+    return {'a_scales': (row_scales, (lambda j: rings.Paired(at(j), 0)) if paired else at),
+            'b_scales': (matrix_scales, at)}
+
+
 CHUNK_COLUMNS = 64
 """The accumulator columns an epilogue reads out of tensor memory at once: 64 fp32 registers a thread of its
 warpgroup, the GEMM epilogue's chunk (`chunk_columns`)."""
@@ -1071,11 +1084,10 @@ class Tcgen05PairRings(Tcgen05Rings):
     operand's columns: a CTA stages half of the product's columns of the right operand (`widest_product`, a
     CTA's block of them) and holds all of them for its own rows in tensor memory, as the product it shares
     writes them. A block-scaled product's scales (`PairedScaleRing`): the rows' split as its rows are, the
-    matrix's the pair's columns' in each CTA, both copied to tensor memory by the leader. A pinned tile runs
-    one; no derivation offers it: at 128 columns a CTA, the derivation's least offer, two accumulator turns of
-    the pair's 256 fill tensor memory before any scale ring, and E2M1's staged unit is 128 columns, so an
-    MXFP8 tile of 64 a CTA is its block-scaled tile. No gathered rows (a pair's step block is copied
-    partitioned, whole)."""
+    matrix's the pair's columns' in each CTA, both copied to tensor memory by the leader: at 128 columns a
+    CTA two accumulator turns of the pair's 256 fill tensor memory before any scale ring, so its block-scaled
+    tile is 64 a CTA (`derivation.derived`'s narrower offer), an MXFP8 one; E2M1's staged unit, 128 columns,
+    leaves NVFP4 none. No gathered rows (a pair's step block is copied partitioned, whole)."""
 
     name = "tcgen05.pair"
     topology = PAIRED
