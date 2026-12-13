@@ -659,8 +659,11 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             axes.append(tuple(dims))
             inputs.append(jax.ShapeDtypeStruct(tuple(extents), side.dtype))
         def make():
+            from .hooks import StatedEpilogue
             from .quantized import QuantizedRows
             source = hook.source if isinstance(hook, tuning.Prepared) else hook
+            # A stated epilogue's own function (`StatedEpilogue.fn`: a fused region's quantizing stage).
+            source = source.fn if isinstance(source, StatedEpilogue) else source
             if ba.get('dense') and isinstance(source, QuantizedRows):
                 recipe = source.fragment(rows, columns, inputs)
                 if recipe is not None:
