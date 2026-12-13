@@ -707,19 +707,21 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dty
     block's matrix, `dew.nn.backbones.looping`); None where a read computes with it as it is, converts it
     to another dtype or returns it, and where nothing reads it. Its reads are followed through what moves
     its elements unchanged (a rearrangement, a placement, a name: `MOVES`) and into the programs `jaxpr`
-    runs: a call's, a loop's constants and inputs, a branch's operands, a per-shard map's. A custom
-    derivative's operand is read as its primal reads it (`called`): its rule differentiates what its
-    primal computes, so handed the rounded copy its primal reads it differentiates that (a Dew product's
-    declared tangent). Each program's reads are indexed once and each value's followed once, however many
-    inputs reach it (an unrolled block's layers)."""
+    runs: a call's, a loop's constants and inputs, a branch's operands, a per-shard map's, and out of what
+    a call, a branch or a map returns into what reads its result. A custom derivative's operand is read as
+    its primal reads it (`called`): its rule differentiates what its primal computes, so handed the
+    rounded copy its primal reads it differentiates that (a Dew product's declared tangent). Each
+    program's reads are indexed once and each value's followed once, however many inputs reach it (an
+    unrolled block's layers)."""
     indexed = functools.cache(_readers)
 
     @functools.cache
     def reads(body: jcore.Jaxpr, var: jcore.Var) -> frozenset:
+        # Beside the dtypes, `_Returned(k)` where `body` returns `var` as its `k`th result: its caller's.
         found = set()
         for equation, positions in indexed(body).get(var, ()):
             if equation is None:
-                found.add(None)
+                found |= {_Returned(index) for index, out in enumerate(body.outvars) if out is var}
             elif equation.primitive is jax.lax.convert_element_type_p:
                 wide, narrow = dtype_of(var), np.dtype(equation.params["new_dtype"])
                 if narrow == wide:
@@ -735,15 +737,30 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dty
             elif (inner := _within(equation, positions)) is None:
                 found.add(None)
             else:
+                # A call's, a branch's or a per-shard map's result is its equation's own, which the program
+                # reads on; a loop's is its carry or its stacked output, read whole.
+                passes = equation.primitive is not jax.lax.scan_p
                 for program, held in inner:
-                    found |= reads(program, held)
+                    for read in reads(program, held):
+                        if not isinstance(read, _Returned):
+                            found.add(read)
+                        else:
+                            found |= reads(body, equation.outvars[read.index]) if passes else {None}
         return frozenset(found)
 
     return [_narrowest(reads(jaxpr, var)) for var in invars]
 
 
+class _Returned(NamedTuple):
+    """A program's read of a value that it returns as its `index`th result (`narrow_reads`)."""
+
+    index: int
+
+
 def _narrowest(found: frozenset) -> np.dtype | None:
-    return next(iter(found)) if len(found) == 1 and None not in found else None
+    """The one narrower dtype every read takes, None where a read takes none or the program returns it."""
+    held = {None if isinstance(read, _Returned) else read for read in found}
+    return next(iter(held)) if len(held) == 1 and None not in held else None
 
 
 def _readers(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, list[tuple[jcore.JaxprEqn | None, tuple[int, ...]]]]:
