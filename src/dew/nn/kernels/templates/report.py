@@ -120,17 +120,11 @@ class _Pending:
 
     @functools.cached_property
     def context(self) -> "PriceContext | None":
-        """Read the caller's state before any settings the launch itself introduced."""
+        """The caller's state before any settings the launch introduced, as its kernels' names key it
+        (`options.kernel_context`), a held body's (`held_body`) as its launch's."""
         from dew.nn.kernels import options
 
-        return self.entered.run(options.price_context)
-
-    @functools.cached_property
-    def body_context(self) -> "PriceContext | None":
-        """A held body always traces inside its own program, including in a plain jit."""
-        from dew.nn.kernels import options
-
-        return self.entered.run(options.kernel_body_context)
+        return self.entered.run(options.kernel_context)
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
@@ -570,9 +564,8 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     traced = f"{identity if body is None else body}|{part!r}|{form!r}"
     own = _digest(traced)
     took = launch_name(kernel, own)
-    context = pending.context if body is None else pending.body_context
-    stated = None if context is None or not pending.stated else (
-        hashlib.sha256(f"{traced}|{kernel}|{context!r}".encode()).hexdigest(), provenance)
+    stated = None if pending.context is None or not pending.stated else (
+        hashlib.sha256(f"{traced}|{kernel}|{pending.context!r}".encode()).hexdigest(), provenance)
     with _GUARD:
         launch = _LAUNCHES[digest]
         if model is not None:

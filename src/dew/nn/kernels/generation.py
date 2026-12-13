@@ -1164,36 +1164,38 @@ def kernel_named(choice: Choice) -> str | None:
 
 
 @_fact
-def cutlass_built() -> dict[str, str | None]:
-    """The generation of the installed dew_cutlass's kernels each CUDA GPU Dew names runs, as the wheel
-    dispatches on its compute capability (`dew_cutlass.architecture`, the one statement of it), None for
-    one it runs none on or where the wheel is not installed: what CUTLASS's eligibility reads
-    (`cutlass_build`). A call's route reads the wheel's presence and its build, so a
-    program lowered without it, or with another build, is another program, which no executable kept for the
-    first is handed for (training.md §6)."""
+def cutlass_architecture(major: int, minor: int) -> str | None:
+    """The generation of the installed dew_cutlass's kernels a GPU of compute capability `major`.`minor` runs,
+    as the wheel dispatches on it (`dew_cutlass.architecture`, the one statement of it), None where it runs
+    none or the wheel is not installed: what CUTLASS's eligibility reads (`cutlass_build`). A call's route
+    reads the wheel's presence and its build, so a program lowered without it, or with another build, is
+    another program, which no executable kept for the first is handed for (training.md §6)."""
     import importlib.util
 
     spec = importlib.util.find_spec('dew_cutlass')
-    return _cutlass_built_by(None if spec is None else spec.origin)
+    return _cutlass_architecture_of(None if spec is None else spec.origin, major, minor)
+
+
+def cutlass_built() -> dict[str, str | None]:
+    """`cutlass_architecture` of each CUDA GPU Dew names, by its generation."""
+    return {name: cutlass_architecture(*found) for name in sorted(TARGETS) if (found := capability(name))}
 
 
 def cutlass_build(target: GpuTarget) -> str | None:
-    """The generation of the installed dew_cutlass's kernels `target` runs (`cutlass_built`'s), None where it
-    runs none or the wheel is not installed: what CUTLASS's eligibility and tile read."""
-    return cutlass_built().get(target.generation)
+    """The generation of the installed dew_cutlass's kernels `target` runs (`cutlass_architecture` of its
+    compute capability, a GPU no target names among them), None where it runs none or the wheel is not
+    installed: what CUTLASS's eligibility and tile read."""
+    found = capability(target.generation)
+    return None if found is None else cutlass_architecture(*found)
 
 
 @functools.cache
-def _cutlass_built_by(origin: str | None) -> dict[str, str | None]:
-    """`cutlass_built`'s map for the dew_cutlass found at `origin` (None, none installed): read once a
-    build."""
+def _cutlass_architecture_of(origin: str | None, major: int, minor: int) -> str | None:
+    """`cutlass_architecture` for the dew_cutlass found at `origin` (None, none installed): read once a
+    build and capability."""
     import importlib
 
-    capabilities = {name: found for name in sorted(TARGETS) if (found := capability(name)) is not None}
-    if origin is None:
-        return dict.fromkeys(capabilities)
-    wheel = importlib.import_module('dew_cutlass')
-    return {name: wheel.architecture(*found) for name, found in capabilities.items()}
+    return None if origin is None else importlib.import_module('dew_cutlass').architecture(major, minor)
 
 
 @_fact

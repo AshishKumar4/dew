@@ -1614,10 +1614,12 @@ class PriceContext:
     deterministic: bool
 
 
-def kernel_body_context() -> PriceContext | None:
-    """The state a held, fixed-tile kernel sees when traced by `owned_program`.
-    Its assembler judges a tile after lowering and may select a different tile.
-    The selected tile already belongs to the kernel's key, as in `report.replayed`."""
+def kernel_context() -> PriceContext | None:
+    """The state a launch's kernels are traced in, as their names key it (`report.named`), whether a
+    program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
+    kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
+    judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
+    never the module a kernel lowers to."""
     with _records.scoped(_PASSING, value=True), _cache.KERNEL_JUDGED(None):
         return price_context()
 
