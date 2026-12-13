@@ -476,6 +476,33 @@ def test_calls_compiled_together_run_their_executables_after_and_compile_nothing
     _competing(two, reselect=True, spill=True)
     _competing(two, reselect=False, spill=False)
 
+    # A fact reader can resolve another call, as a peer would, between looking
+    # for the exact snapshot and checking variants under the new refusals.
+    from dew import _facts
+
+    reading = []
+
+    @_facts.traced_fact
+    def amount():
+        if reading:
+            reading.pop()
+            shift(two)
+        return current
+
+    shift = owned_program(lambda x: x + amount())
+    with report.refusals():
+        report.refuse([("unrelated", "tile", {"other"})])
+        current = 2
+        with collecting():
+            shift(two)
+        current = 1
+        with report.refusals(), collecting() as fresh:
+            shift(two)
+        reading.append(True)
+        with collecting() as reused:
+            shift(two)
+        assert not reading and list(reused.live.values()) == list(fresh.live.values())
+
     def update(cell):
         cell[...] += 1
 
@@ -757,31 +784,24 @@ def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
 
 
 def _triton_launch(kernel, shape: tuple[int, int], name: str, *, warps: int):
-    """A program of one Pallas-Triton launch of `kernel` over an fp32 block of `shape`, named `name`, at
-    `warps` warps, for a compile-only H100: a maker of its lowering and its mesh."""
+    from kernel_compile import lowered_for
+
     block = jax.ShapeDtypeStruct(shape, jnp.float32)
-
-    def program(x):
-        return pl.pallas_call(kernel, out_shape=block, grid=(1,), name=name,
-                              compiler_params=pltriton.CompilerParams(num_warps=warps, num_stages=1))(x)
-
-    devices = _device("sm90")
-    spec = jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
-    return (lambda: jax.jit(program).trace(spec).lower()), devices
+    program = pl.pallas_call(kernel, out_shape=block, grid=(1,), name=name,
+                             compiler_params=pltriton.CompilerParams(num_warps=warps, num_stages=1))
+    return functools.partial(lowered_for, program, (block,), "sm90"), _device("sm90")
 
 
 def _paired(launch):
-    """A compile-only H100's mesh, a maker of one paired SwiGLU step through `launch` (a function of its own
-    each call, which JAX's trace cache keys anew), and its operands placed on the mesh."""
+    """Give each relowering a fresh jit so that JAX sees the current refusal snapshot."""
     devices = _device("sm90")
-    operands = paired_inputs(devices, ROWS, FEATURES, WIDTH, EXPERTS)
 
     def made():
         def stepped(x, gate, up):
             return paired_projection(launch, x, gate, up)
         return stepped
 
-    return devices, made, operands
+    return devices, made, paired_inputs(devices, ROWS, FEATURES, WIDTH, EXPERTS)
 
 
 def _paired_step(launch):
@@ -834,24 +854,6 @@ def test_a_launch_spilling_at_two_configs_steps_down_alone_and_its_program_compi
     assert compiles.count == 1
 
 
-def _aside(devices, lowered_first, relowered):
-    """`report.lowered_aside` of a lowering's first call `lowered_first` and its retry `relowered` over
-    `devices`, its launches certified aside on a compile-only H100 within a `refusals` scope of its own and
-    over a verdict store of its own (`tuning.verdicts_kept_in`): its misses, its refused launches and the
-    retries it made. A host's store keeps
-    an earlier run's verdict of the same launch, which certification reads in place of compiling it again, so
-    a second run on the host retried nothing (row 12915)."""
-    retries: list[int] = []
-
-    def retried():
-        retries.append(1)
-        return relowered()
-
-    with _on_an_h100(devices, store=True):
-        report.lowered_aside(lowered_first, retried, lambda value: value)
-        return report.misses(), report.refused_launches(), retries
-
-
 class UncountedTwice(Uncounted):
     """`Uncounted` as a launch of its own identity: a process certifies a launch once (`report._CERTIFIED`),
     so one an earlier test certified would read its verdict, its retry never taken."""
@@ -873,7 +875,15 @@ def test_a_launch_taken_in_two_recordings_of_one_aside_block_records_its_miss_in
                 value = lowered()
         return value
 
-    misses, _, retries = _aside(devices, twice, lowered)
+    retries = []
+
+    def retraced():
+        retries.append(1)
+        return lowered()
+
+    with _on_an_h100(devices, store=True):
+        report.lowered_aside(twice, retraced, lambda value: value)
+        misses = report.misses()
     assert misses and all(miss.stepped for miss in misses) and retries, (misses, retries)
     assert [tuple(recorded.missed) for recorded in queued] == [misses, misses], queued
 
@@ -920,18 +930,13 @@ class Reoffered(Unread):
         return self.offered_again(ba, config)
 
 
-class ReofferedUntilAnother(Uncounted):
-    """`Reoffered` until a compile has refused it at a second tile: its derivation then reads its refusals,
-    stepping past both, as one whose offer reads its refusals together does."""
+class ReofferedUntilAnother(Reoffered):
+    """Only read refusals once a second tile has also been refused."""
 
     def remaining(self, ba):
         if len(report.refused_launches()) < 2:
-            with report.reading(()):
-                return super().remaining(ba)
-        return super().remaining(ba)
-
-    def keeps(self, ba, config):
-        return self.offered_again(ba, config)
+            return super().remaining(ba)
+        return Uncounted.remaining(self, ba)
 
 
 @COMPILE_ONLY
@@ -1082,27 +1087,59 @@ class TwoKernels(grouped_matmul.MosaicGmm):
 
 @COMPILE_ONLY
 @lowers("sm90")
-def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
+def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_path):
     """A launch of two kernels its template names alike (the grouped forward and its re-launch over half its
     rows, both `dew_gmm`, as a training call's keys-alone re-forming beside its weighted launch were both
     `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
     so a start certifying it on a compile-only H100 reads each kernel's evidence on its own
     (`report.certified`, whose read of one, the names alike, missed the other's 8-byte spill) and a step-down
     compiles each alone (`lowered.compiled_alone`)."""
-    from dew.nn.kernels.lowered import compiled_alone, kernel_calls
+    from jax._src.pallas.mosaic_gpu import lowering_provider
 
-    op = TwoKernels()
-    devices, lowered = _paired_step(op)
+    from dew.algebra import terms
+    from dew.nn.kernels.lowered import compiled_alone, kernel_calls
+    from dew.nn.kernels.templates.kept_lowerings import MosaicLowerings
+
+    written = []
+
+    class Capture:
+        def lookup(self, request):
+            return None
+
+        def store(self, request, artifact):
+            written.append((request, artifact))
+    devices, lowered = _paired_step(TwoKernels())
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-        with report.certifying(devices.devices.flat[0]):
-            program = lowered()
+        previous = lowering_provider.set_provider(Capture())
+        try:
+            with report.certifying(devices.devices.flat[0]):
+                program = lowered()
+        finally:
+            lowering_provider.set_provider(previous)
         names = [assembled.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
                  if call.kind == "mosaic_gpu"]
         alone = compiled_alone(program, None, lambda call: True)
     # Certification lowers the launch in a program of its own, whose launch it names by its own placement.
-    [certified] = [each for each in report.certifications() if each.op == type(op).__name__]
+    [certified] = [each for each in report.certifications() if each.op == TwoKernels.__name__]
     assert len(set(names)) == len(names) == len(certified.kernels) == 2, (names, certified.kernels)
     assert set(alone) == set(names), alone
+
+    # The same kernel compiled for an operand laid out differently cannot read this lowering.
+    request, artifact = next(pair for pair in written if pair[0].name in names)
+    first, *rest = request.in_shapes
+    changed = first.update(layout=Layout(tuple(reversed(range(first.ndim)))))
+    # TwoKernels is defined outside Dew. Fix its code identity for the isolated store,
+    # leaving the actual program's types, device facts and artifact unchanged.
+    stored = MosaicLowerings(str(tmp_path), identity=str)
+    stored.store(request, artifact)
+    assert stored.lookup(request) == artifact
+    assert stored.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None
+    sized = terms.plain_key(first)
+    with terms.unsized():
+        assert sized is not None and terms.plain_key(first, sized=True) == sized
+        assert stored.lookup(request) == artifact
+        other = dataclasses.replace(request.inputs, arch=(10, 0))
+        assert stored.lookup(dataclasses.replace(request, inputs=other)) is None
     # Padded calls share a kernel at one placement, but pricing outside a manual map
     # must not alias the body inside it.
     def two(x, narrow, wide):
@@ -1220,13 +1257,8 @@ def test_a_launchs_rungs_traced_under_a_compile_only_gpus_mesh_are_certified_on_
 @lowers("sm90")
 @pytest.mark.parametrize("constant", [False, True], ids=["no-constant", "a-constant"])
 def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(constant):
-    """A program of a Pallas-Triton launch feeding a Mosaic GPU kernel and an XLA fusion, compiled for an
-    H100, with or without a constant: `assembled.binaries` reads the launch once, its cubin from its custom
-    kernel's proto (a program holding a constant gives every thunk that constant's module alone as its
-    binary, which states no registers: row 3858), and the Mosaic kernel once, from its kernel proto, each
-    stating its registers; the fusion, whose thunk carries its cubin too, names no launch and is no
-    template's."""
-    from kernel_compile import staged_copy
+    """An XLA fusion's cubin is unrelated to either Pallas launch, even beside a constant."""
+    from kernel_compile import lowered_for, staged_copy
 
     def added(x_ref, y_ref, o_ref):
         o_ref[...] = x_ref[...] + y_ref[...]
@@ -1240,10 +1272,7 @@ def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(consta
                                   compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=1))(x, y)
         return jnp.concatenate([copy(launched), jnp.sin(x) + table]).sum(axis=1)
 
-    devices = _device("sm90")
-    spec = jax.ShapeDtypeStruct((128, 128), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-        compiled = jax.jit(program).trace(spec, spec).lower().compile()
+    compiled = lowered_for(program, (shape, shape), "sm90").compile()
     found = assembled.binaries(compiled)
     assert len(found) == 2 and all(binary.registers > 0 and not binary.spills for binary in found)
     launched = [(binary.kernel, binary.launch) for binary in found if binary.launch]

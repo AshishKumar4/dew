@@ -414,11 +414,10 @@ def compiled_once() -> Iterator[None]:
 
     held = CompiledOnce()
     held_until_release(held)
-    token = _COMPILED_ONCE.set(held)
     try:
-        yield
+        with _records.scoped(_COMPILED_ONCE, held):
+            yield
     finally:
-        _COMPILED_ONCE.reset(token)
         held.released()
 
 

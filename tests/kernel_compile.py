@@ -517,7 +517,7 @@ def _executable_binaries(entries: list[tuple[assembled.Binary, bytes]], modules:
         mapped = [modules.get(item.traced) for item, _ in entries
                   if item.kind == "mosaic_gpu"]
         if len(mapped) == len(entries) and all(module in PTX for module in mapped):
-            binaries = _assemblies(mapped, judge.generation, judge.build)
+            binaries = judge.assemble(mapped)
             supplied = [_rebuilt(item, binary)
                         for (item, _), module in zip(entries, mapped, strict=True)
                         if module is not None and (binary := binaries[module].binary) is not None]
@@ -604,16 +604,14 @@ def _named(collective: tuple[str, frozenset[str]]) -> str:
     return f"{op} over {'/'.join(sorted(axes)) or 'no axis'}"
 
 
-def mosaic_kernels(record: dict, judge: report.Judge) -> list[Report]:
-    """Read binaries in program order. Distinct compilers may use the same kernel name."""
-    modules = record.get("modules") or {}
+def _judged_binaries(record: dict, modules: dict, judge: report.Judge) -> list[assembled.Binary]:
+    """Keep program order. Distinct compilers may use the same kernel name."""
     entries = {}
     for index, item in enumerate(record.get("binaries", ())):
         notes = tuple(assembled.AssemblerNote(**note) for note in item.get("notes", ()))
         binary = assembled.Binary(**{**item, "notes": notes})
         entries[str(index)] = (modules.get(binary.traced), binary)
-    binaries = [binary for _, binary in judge(entries).values()]
-    return reports(record.get("estimates", {}), binaries, modules, allocated=record.get("allocated"))
+    return [binary for _, binary in judge(entries).values()]
 
 
 _DUMPING = threading.Lock()
@@ -701,7 +699,7 @@ def compile_mosaic_kernels(cases, generation: str, builds: tuple[str, ...] | Non
     """Each Mosaic GPU case (`name`, `call()` giving the kernel and abstract operands) compiled as
     `compile_kernels` compiles Triton's, for a compile-only device of the CUDA `generation`, with Mosaic's
     own reports dumped (`_dumped`): its name, the generation's shared-memory and tensor-memory limits
-    (`GpuTarget.tmem_columns`, 0 where it has none), and each of its kernels' report (`mosaic_kernels`),
+    (`GpuTarget.tmem_columns`, 0 where it has none), and each of its kernels' report (`_read_kernels`),
     or the error. A process compiles for every capability, each module's PTX assembled for the target its
     module names (jaxlib's binary pass, `ObjectCapability`), so a gate's cells of several GPUs share one
     process. Where a module of its kernels was compiled in this process before the gate's, outside it, so
@@ -906,11 +904,46 @@ def _ptxas_cubin(ptx: str, generation: str, relocatable: bool, ptxas: Path) -> t
         return text, target.read_bytes() if took and target.exists() else None
 
 
-def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -> dict[str, dict]:
-    """Each printed body's verdict, using the assembled cubin for figures omitted from verbose output."""
-    made = _assemblies(modules.values(), generation, build, decoded=build not in cuda_builds())
+def _native_reports(modules: Mapping[str, str], generation: str, build: str,
+                    binaries: list[assembled.Binary]) -> dict[str, dict]:
+    """Reuse the installed toolchain's own cubin and typed ptxas report. The fork records
+    per-entry spills only for a single entry with no shared-memory spilling. An ambiguous
+    dump, unmeasured spill count or different assembly mode still needs a separate run."""
+    if (not binaries or cuda_builds() != [build] or RELOCATABLE
+            or os.getenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")):
+        return {}
+    ptxas_of(build)  # Check the selected provider against the deployment lock.
     found = {}
-    for name, module in modules.items():
+    for binary in binaries:
+        if binary.kind != "mosaic_gpu" or binary.spilled is None or binary.blocked is not None:
+            continue
+        name = binary.traced
+        ptx = PTX.get(modules.get(name, ""), "")
+        if not ptx or not re.search(rf"(?m)^\s*\.target\s+{_arch(generation)}\b", ptx):
+            continue
+        entries = compile_records.PTX_ENTRY.findall(ptx)
+        if len(entries) != 1 or assembled.launch_name(*assembled.kernel_of(entries[0])) != name:
+            continue
+        # A verbose report takes the worst function. A typed spill total may include callees.
+        if binary.spilled and ".func" in ptx:
+            continue
+        found[name] = {"registers": binary.registers, "spilled": binary.spilled,
+                       "losses": tuple(note.code for note in binary.notes if note.code in LOSSES),
+                       "ptxas": "its executable's binary"}
+    return found
+
+
+def _compiled_reports(modules: Mapping[str, str], generation: str, build: str, *,
+                      binaries: list[assembled.Binary] | None = None,
+                      judge: report.Judge | None = None) -> dict[str, dict]:
+    """Assemble only bodies whose build has not already supplied a complete verdict."""
+    found = _native_reports(modules, generation, build, binaries or [])
+    pending = {name: module for name, module in modules.items() if name not in found}
+    if not pending:
+        return found
+    made = (judge.assemble(pending.values()) if isinstance(judge, _Rebuilt) else
+            _assemblies(pending.values(), generation, build, decoded=build not in cuda_builds()))
+    for name, module in pending.items():
         if module not in made:
             continue
         read, binary, text = made[module]
@@ -1055,8 +1088,10 @@ def _compiling_case(build: str, generation: str, judge: report.Judge) -> Iterato
 def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge) -> None:
     """Associate each judged body with every caller's model, even on a reused executable."""
     target = gpu_target(generation)
-    entries = mosaic_kernels(record, judge)
-    compiled = _compiled_reports(record.get("modules") or {}, generation, build)
+    modules = record.get("modules") or {}
+    binaries = _judged_binaries(record, modules, judge)
+    entries = reports(record.get("estimates", {}), binaries, modules, allocated=record.get("allocated"))
+    compiled = _compiled_reports(modules, generation, build, binaries=binaries, judge=judge)
     models, kernels = {}, []
     with assumed(target):
         for entry in entries:
@@ -1175,11 +1210,16 @@ class _Rebuilt(_Bound):
     unjudged: list[str] = dataclasses.field(default_factory=list)
     rejected: dict[str, str] = dataclasses.field(default_factory=dict)
     unqualified: list[str] = dataclasses.field(default_factory=list)
+    made: dict[str, "Assembly"] = dataclasses.field(default_factory=dict, init=False)
+
+    def assemble(self, modules: Iterable[str | None]) -> dict[str, "Assembly"]:
+        """Certification, the executable and its report use this build's same assembly."""
+        return _assemblies(modules, self.generation, self.build, held=self.made)
 
     def __call__(self, kernels: dict[str, tuple[str | None, assembled.Binary]]
                  ) -> dict[str, tuple[str | None, assembled.Binary]]:
         modules = self._bind(kernels)
-        binaries = _assemblies(modules.values(), self.generation, self.build)
+        binaries = self.assemble(modules.values())
         return {name: (module, self._assembled(binaries.get(module) if module else None, binary))
                 for name, (module, binary) in kernels.items()}
 
@@ -1215,20 +1255,23 @@ class Assembly(NamedTuple):
 
 
 def _assemblies(modules: Iterable[str | None], generation: str, build: str, *,
-                decoded: bool = True) -> dict[str, Assembly]:
-    """Assemble each distinct dump once. Report and certification readers use identical cache keys."""
-    printed = list(dict.fromkeys(module for module in modules if module is not None and module in PTX))
-    made = compiling.independent(printed, lambda module: _assembly(module, generation, build, decoded))
-    return dict(zip(printed, made, strict=True))
+                decoded: bool = True, held: dict[str, Assembly] | None = None) -> dict[str, Assembly]:
+    """Within one build share exact PTX, even across different module names or call sites."""
+    printed = {m: PTX[m] for m in modules if m is not None and m in PTX}
+    index = {} if held is None else held
+    fresh = tuple(dict.fromkeys(ptx for ptx in printed.values() if ptx not in index))
+    if fresh:
+        made = compiling.independent(fresh, lambda ptx: _assembly(ptx, generation, build, decoded))
+        index.update(zip(fresh, made, strict=True))
+    return {module: index[ptx] for module, ptx in printed.items()}
 
 
 @functools.cache
-def _assembly(module: str, generation: str, build: str, decoded: bool) -> Assembly:
-    """The PTX printed of `module` (`PTX`) as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
+def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
+    """The exact PTX as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
     `generation` as the GPU does (`RELOCATABLE`), once a process: its report, read (`ptxas_read`), and its
     cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
     ptxas took none."""
-    ptx = PTX[module]
     ptxas = ptxas_of(build)
     disassembler = sass.disassembler() if decoded else None
 

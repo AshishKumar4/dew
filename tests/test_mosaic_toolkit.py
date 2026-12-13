@@ -125,13 +125,11 @@ def _exercise(kernel, *args, native, name, **settings):
     return ahead_arm(jax.jit(functools.partial(kernel, interpret=False, **settings)), name)(*args)
 
 
-def _stream():
-    return np.random.default_rng(0).integers(-64, 64, (_first_step(TILES) * BLOCK[0], BLOCK[1])).astype(
-        jnp.bfloat16)
+STREAM = jax.ShapeDtypeStruct((_first_step(TILES) * BLOCK[0], BLOCK[1]), jnp.bfloat16)
 
 
 def _check_ring(consumers, *, native):
-    x = _stream()
+    x = np.random.default_rng(0).integers(-64, 64, STREAM.shape).astype(STREAM.dtype)
     summed = _exercise(_ring_sums, x, native=native, name=f"a ring's tile sums: {consumers} consumers",
                        consumers=consumers)
     blocks = np.asarray(x, np.float32).reshape(-1, *BLOCK)
@@ -155,14 +153,15 @@ def test_the_ring_lowers_for_an_h100(consumers):
             total = sum(read("a") for _ in range(consumers + 1)) + read("b") + read("c")
             o_ref[...] = jax.lax.broadcast(total, (128,))
 
-    x = jax.ShapeDtypeStruct(_stream().shape, jnp.bfloat16)
     read = plgpu.kernel(fresh, out_type=jax.ShapeDtypeStruct((128,), jnp.int32), grid=(2, 3, 4),
                         grid_names=("a", "b", "c"), cluster=(2,), cluster_names=("pair",))
+    def both(x):
+        return _ring_sums(x, interpret=False, consumers=consumers), read()
+
     kept: list = []
-    lowered_for(functools.partial(_ring_sums, interpret=False, consumers=consumers), (x,), "sm90")
-    lowered_for(read, (), "sm90", kept=kept)
-    reads = [equation.params["mgpu_fn"] for equation in programs.equations(kept[0].jaxpr.jaxpr)
-             if equation.primitive.name == "inline_mgpu"]
+    lowered_for(both, (STREAM,), "sm90", kept=kept)
+    reads = [fn for equation in programs.equations(kept[0].jaxpr.jaxpr)
+             if isinstance(fn := equation.params.get("mgpu_fn"), block_reads.BlockRead)]
     # Mosaic GPU reverses a grid (its last axis the block's x) and its cluster's extents alike.
     block = block_reads.BlockRead
     expected = [block(2, 1)] * (consumers + 1) + [block(1, 1), block(0, 2)]
@@ -590,10 +589,13 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
                          interpret=interpret, name="persisted", resident=resident)(x, w)
 
 
-def _persisted_shapes(rows: int):
-    depth = PERSISTED_STEPS * PERSISTED_DEPTH
-    return (jax.ShapeDtypeStruct((PERSISTED_TILES * rows, depth), jnp.bfloat16),
+def _product_shapes(rows, depth):
+    return (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
             jax.ShapeDtypeStruct((depth, 128), jnp.bfloat16))
+
+
+def _persisted_shapes(rows: int):
+    return _product_shapes(PERSISTED_TILES * rows, PERSISTED_STEPS * PERSISTED_DEPTH)
 
 
 def _persisted_operands(rows: int):
@@ -796,13 +798,16 @@ def _relayed_operands():
                  for shape in ((128, 64), (64, 128), (128, 64)))
 
 
+def _check_relay(products, operands):
+    left, right, *statistics, values = (np.asarray(x, np.float32) for x in operands)
+    scores = left @ right
+    weights = scores - statistics[0][None, :] if statistics else 2 * scores
+    np.testing.assert_array_equal(products(*operands, interpret=INTERPRETED), weights @ values)
+
+
 @INTERPRETS
 def test_a_role_relays_scores_through_tensor_memory_into_a_product_that_reads_them_there():
-    """Scores relayed through tensor memory into tcgen05's TS product: exactly `2 (q k) v`."""
-    q, k, v = _relayed_operands()
-    got = np.asarray(_relayed_products(q, k, v, interpret=INTERPRETED))
-    weights = 2 * (np.asarray(q, np.float32) @ np.asarray(k, np.float32))
-    np.testing.assert_array_equal(got, weights @ np.asarray(v, np.float32))
+    _check_relay(_relayed_products, _relayed_operands())
 
 
 
@@ -823,12 +828,7 @@ def _keys_first_operands():
 
 @INTERPRETS
 def test_a_keys_first_role_takes_each_querys_statistic_from_its_column_into_a_product_from_tensor_memory():
-    """The keys-first relay with each query's statistic from its column (`native_column`): exactly
-    `(k qᵀ - l) dO`."""
-    k, q_t, statistic, do = _keys_first_operands()
-    got = np.asarray(_keys_first_products(k, q_t, statistic, do, interpret=INTERPRETED))
-    weights = np.asarray(k, np.float32) @ np.asarray(q_t, np.float32) - np.asarray(statistic)[None, :]
-    np.testing.assert_array_equal(got, weights @ np.asarray(do, np.float32))
+    _check_relay(_keys_first_products, _keys_first_operands())
 
 
 @pytest.mark.parametrize("relay", ["scores", "keys_first"])
@@ -1184,8 +1184,7 @@ CHUNK_DEPTH = 64
 
 
 def _chunk_shapes(steps):
-    depth = steps * CHUNK_DEPTH
-    return jax.ShapeDtypeStruct((64, depth), jnp.bfloat16), jax.ShapeDtypeStruct((depth, 128), jnp.bfloat16)
+    return _product_shapes(64, steps * CHUNK_DEPTH)
 
 
 def _chunk_operands(steps, seed):
