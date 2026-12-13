@@ -14,6 +14,7 @@ from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic
+from dew.nn.kernels.templates.hooks import Hook
 
 pytestmark = pytest.mark.kernel
 
@@ -292,40 +293,31 @@ def test_the_forward_on_tcgen05s_rows_streams_values_its_keys_columns_as_handed_
 
 
 @INTERPRETS
-def test_a_training_or_hooked_forward_on_tcgen05s_rows_holds_check_1_interpreted():
-    """A training forward from sinks under a softcap, keeping its output rows (`Kept.OUTPUT`), and an
-    inference forward whose epilogue takes an output gate, each on `tcgen05.rows`, hold Check 1 against the
-    reference under the interpreter: the consumer's hooks, initial state and kept rows its own."""
-    from dew.nn.kernels.templates.hooks import Hook, Side
-
+def test_a_training_or_score_hooked_forward_on_tcgen05s_rows_holds_check_1_interpreted():
+    """A training forward under a softcap keeping its output rows (`Kept.OUTPUT`), the gated models' training
+    walk whose gate the route applies past it, and an inference forward storing an fp32 output, each on
+    `tcgen05.rows`, hold Check 1 against the reference under the interpreter."""
     shape, kv = (1, 256, 2, 64), (1, 256, 1, 64)
     spans = template.spans(shape[1], shape[1], shape[0], causal=True)
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
 
     def draw(seed: int):
-        streams = jax.random.split(jax.random.key(seed), 4)
+        streams = jax.random.split(jax.random.key(seed), 3)
         return tuple(jax.random.normal(stream, size, jnp.float32).astype(jnp.bfloat16)
-                     for stream, size in zip(streams, (shape, kv, kv, shape), strict=True))
+                     for stream, size in zip(streams, (shape, kv, kv), strict=True))
 
-    def hooks(gate):
-        sunk = template.Hooks(score=Hook(template.Capped(30.0)),
-                              initial=template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, shape[1], 64))
-        gated = template.Hooks(output=Hook(lambda o, g: o * jax.nn.sigmoid(g.astype(o.dtype)),
-                                           (Side(gate, template.Kind.OUTPUT),)))
-        return sunk, gated
-
-    def ours(q, k, v, gate):
-        sunk, gated = hooks(gate)
+    def ours(q, k, v):
         with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: ROWS_TILES}):
-            return {"trained": attention_mosaic.forward(q, k, v, spans, sunk, residuals=template.Kept.OUTPUT,
-                                                        interpret=True)[0],
-                    "gated": attention_mosaic.forward(q, k, v, spans, gated, interpret=True)}
+            trained = attention_mosaic.forward(q, k, v, spans, capped, residuals=template.Kept.OUTPUT,
+                                               interpret=True)[0]
+            wide = attention_mosaic.forward(q, k, v, spans, None, interpret=True, out_dtype="float32")
+            return {"trained": trained, "wide": wide}
 
-    def reference(q, k, v, gate):
-        sunk, gated = hooks(gate)
-        return {"trained": template.reference(q, k, v, spans, sunk),
-                "gated": template.reference(q, k, v, spans, gated)}
+    def reference(q, k, v):
+        return {"trained": template.reference(q, k, v, spans, capped),
+                "wide": template.reference(q, k, v, spans, out_dtype="float32")}
 
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows training and gated forwards",
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows training and fp32 forwards",
                     seeds=SEEDS)
 
 

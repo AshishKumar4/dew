@@ -1298,15 +1298,19 @@ class MosaicForward(_Mainloop[Tiles]):
                         ) -> Refusal | None:
         """Refusal reason for role-placed (`tcgen05.rows`) forwards: its consumer hands its issuer a step's
         weights alone, the values' tiles the issuer's, so no walk whose weights read a value tile (a dropping,
-        scaled, bounded or rounded one) or split sums; its hooks, initial state and kept output rows its own."""
+        scaled, bounded or rounded one) or split sums, and its sums stay in tensor memory, so no initial state
+        merged into them nor output hook read from them; a score hook, kept output rows and an fp32 output its
+        own."""
         arguments = ba.arguments
         value = arguments["value"]
-        given = (hooks.drop, arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
+        given = (arguments.get("initial"), hooks.drop, arguments.get("table"), arguments.get("sources"),
+                 arguments.get("scales"), hooks.output.fn, self.query_mod)
         walked = (self.scaled or self.bounded or self.masked or self.subtracted or self.splits > 1
                   or self.rounds is not None or arguments.get("residuals") is Kept.SPLIT)
         if any(each is not None for each in given) or walked or self.parts > 1:
-            return Refusal('hooks', f"{family.name}'s consumer gives its issuer a step's weights alone, the "
-                           "values its issuer's: no dropout, cache, scaled, bounded, rounded or split walk")
+            return Refusal('hooks', f"{family.name}'s consumer gives its issuer a step's weights alone, its "
+                           "sums in tensor memory: no initial state, output hook, query prologue, dropout, "
+                           "cache, scaled, bounded, rounded or split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
         return None
