@@ -1644,7 +1644,7 @@ class Trainer(Generic[Loss, Effects]):
         return (current, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
                 start.abstract, start if start.restoring is not None else None)
 
-    def _data_resume(self, run: FitRun) -> str:
+    def _data_resume(self, run: FitRun) -> DataResume:
         """How the run's data resumes: exactly where it replays an update (`FitRun.replays_to`), whose
         batches are the ones its save's run read, a plan changed refused on every share alike; else as the
         trainer states."""
