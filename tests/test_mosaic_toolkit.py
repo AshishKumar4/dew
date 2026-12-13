@@ -2026,3 +2026,112 @@ def test_a_launch_claiming_pending_tiles_lowers_and_is_counted():
     # and its query's read of the answer.
     _, asking = _counted(claimed, "sm100", warpgroups=2, axis="wg").roles
     assert asking.fixed.shared_bytes == 16
+
+
+def test_a_scheduler_hands_the_tiles_it_claims_to_its_roles():
+    """`persistent.claiming` claims a launch's tiles as its program frees them (a B200's cluster launch
+    control) and hands each to the launch's other roles through an `AsyncRef` (`claimed`), each visiting
+    each tile once: it lowers for a B200 and is counted, the scheduler's claims priced (row 16566 D: MPK's
+    scheduler and its workers)."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import persistent
+
+    row = (128,)
+    buffers = persistent.claims(1)
+
+    def body(out_gmem):
+        def scoped(out_smem, slots, full, empty, **allocations):
+            tiles = buffers.opened(slots, full, empty)
+            wg = jax.lax.axis_index("wg")
+
+            @pl.when(wg == 1)
+            def _():
+                persistent.claiming(("x",), tiles, allocations)
+
+            @pl.when(wg == 0)
+            def _():
+                def visit(counter, scheduled, done):
+                    del counter, done
+                    out_smem[...] = jnp.full(row, 1, jnp.int32) * scheduled.tile
+                    plgpu.commit_smem()
+                    plgpu.copy_smem_to_gmem(out_smem, out_gmem.at[scheduled.tile])
+                    plgpu.wait_smem_to_gmem(0)
+
+                def schedule(index):
+                    return persistent.Scheduled(active=True, steps=1, views={}, tile=index[0])
+
+                persistent.claimed(tiles, schedule, visit)
+
+        pl.run_scoped(scoped, plgpu.SMEM(row, jnp.int32), *buffers.scratch(),
+                      **persistent.claiming_scratch(("x",)), collective_axes="wg")
+
+    scheduled = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((8, *row), jnp.int32), grid=(8,),
+                             grid_names=("x",), num_threads=2, thread_name="wg",
+                             compiler_params=mosaic.compiler_params())
+    lowered = lowered_for(scheduled, (), "sm100")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    # The scheduler's ask and read of each claim's answer, beside its hand-offs' stores.
+    _, scheduler = _counted(scheduled, "sm100", warpgroups=2, axis="wg").roles
+    assert scheduler.fixed.shared_bytes >= 2 * 16
+
+
+def test_a_pairs_parts_total_on_both_of_its_ctas():
+    """`across.total_across_pair` lowers for a B200's CTA pair and is counted: the partner's part crosses to
+    the leader and the leader's total back, each the tile's bytes in the role that stores it (row 16566 C1:
+    a row wider than one CTA's shared memory reduced over a pair, each half then mapped by its total)."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    shape = (64, 128)
+
+    def body(out_gmem):
+        def scoped(out_smem, **scratch):
+            rank = jax.lax.axis_index("cluster").astype(jnp.float32)
+            part = plgpu.layout_cast(jnp.full(shape, 1.0, jnp.float32), plgpu.Layout.WGMMA) * (rank + 1.0)
+            out_smem[...] = across.total_across_pair(part, scratch)
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(out_smem, out_gmem.at[jax.lax.axis_index("cluster")])
+            plgpu.wait_smem_to_gmem(0)
+
+        pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_totaling(shape))
+
+    totaled = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, *shape), jnp.float32), grid=(1,),
+                           grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
+                           compiler_params=mosaic.compiler_params())
+    lowered = lowered_for(totaled, (), "sm100")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    leader, partner = _counted(totaled, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2}).roles
+    tile = 64 * 128 * 4
+    assert (leader.fixed.shared_bytes >= tile, partner.fixed.shared_bytes >= tile) == (True, True)
+
+
+def test_a_signal_over_a_pair_completes_once_both_ctas_arrive():
+    """`mosaic_sm100.Signals` over a CTA pair (`topology`) is the cluster's barrier, which each CTA's role
+    arrives at and the leader waits on: it lowers for a B200 (row 16566: a 2-CTA backward's hand-offs, its
+    leader issuing once both CTAs' compute warpgroups have written their halves)."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    signals = mosaic_sm100.Signals(1, tensor_core=False, topology=mosaic_sm100.PAIRED)
+    row = (128,)
+
+    def body(out_gmem):
+        def scoped(barriers, out_smem):
+            signal = signals.opened(barriers)
+            turn = signal.turn(0)
+            plgpu.barrier_arrive(barriers.at[turn.slot])
+
+            @pl.when(jax.lax.axis_index("cluster") == 0)
+            def _():
+                signal.wait(turn)
+                out_smem[...] = jnp.ones(row, jnp.float32)
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(out_smem, out_gmem)
+                plgpu.wait_smem_to_gmem(0)
+
+        pl.run_scoped(scoped, signals.scratch(), plgpu.SMEM(row, jnp.float32))
+
+    signaled = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(row, jnp.float32), grid=(1,),
+                            grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
+                            compiler_params=mosaic.compiler_params())
+    lowered = lowered_for(signaled, (), "sm100")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]

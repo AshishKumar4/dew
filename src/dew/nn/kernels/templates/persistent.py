@@ -1,8 +1,9 @@
 """A persistent kernel's tile loop (`mosaic.Family.persist`'s): its tiles spread over the launch's programs,
 each tile's schedule (`Scheduled`), the step its streams are at and the accumulator turn each tile takes
 counted across them (`tiled`), a consumer role's tiles issued and finished in turn (`consumed`), a tile's
-walk (`PersistentWalk`: its steps or segments, its once streams' slots) and a tile's walk of no steps
-(`unwalked`)."""
+walk (`PersistentWalk`: its steps or segments, its once streams' slots), a tile's walk of no steps
+(`unwalked`), and tiles a scheduler role claims as the launch runs and hands its roles (`claiming`,
+`claimed`)."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import derivative_kinds, derivatives
+from dew.nn.kernels.templates import handoffs
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.mosaic import Family, Turns
@@ -158,6 +160,68 @@ def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: 
         return counter + jnp.where(active, scheduled.steps, 0), done + jnp.where(active, taken, 0)
 
     return ended
+
+
+def claims(ndim: int) -> handoffs.Buffers:
+    """The hand-off a launch's scheduler gives its roles the tiles it claims through (`claiming`, `claimed`):
+    two buffers of a grid index each, its `ndim` places int32."""
+    return handoffs.Buffers(2, (ndim,), jnp.int32)
+
+
+def claiming_scratch(grid_names: tuple, *, cluster_axes: tuple = ()) -> dict:
+    """`claiming`'s own allocations (the cluster launch control's answers and barriers, its scheduler their
+    one asker), which a launch scopes across its warpgroups beside `claims`' (`collective_axes`)."""
+    return plgpu.dynamic_scheduling_loop(grid_names, cluster_axes=cluster_axes).get_allocations()
+
+
+def claiming(grid_names: tuple, tiles: handoffs.AsyncRef, allocations: Mapping, *,
+             cluster_axes: tuple = ()) -> None:
+    """A launch's scheduler (MPK's; a warpgroup, as the cluster launch control's asks lower at a warpgroup's
+    semantics and no warp role's): each tile its program claims (its own grid index, then each
+    pending program's it cancels before its launch: `plgpu.dynamic_scheduling_loop`, a B200's cluster launch
+    control, over `allocations`, `claiming_scratch`'s) put to `tiles` in turn for every other role
+    (`claimed`), then one put of -1s past them (none left), its buffers drained. Its roles agree on the
+    tiles by what it hands them, as no fixed order does for a grid launched whole; it visits none, so it
+    claims as far ahead as `tiles` holds while they work."""
+    def claim(loop, carry):
+        tiles.put(tiles.turn(carry), tuple(loop.index))
+        return carry + 1
+
+    count = plgpu.dynamic_scheduling_loop(grid_names, cluster_axes=cluster_axes, init_carry=jnp.int32(0),
+                                          allocations=dict(allocations))(claim)
+    tiles.put(tiles.turn(count), (jnp.int32(-1),) * len(grid_names))
+    tiles.drain(count + 1)
+
+
+def claimed(tiles: handoffs.AsyncRef, schedule: Callable, visit: Callable,
+            turns: Callable | None = None) -> tuple[jax.Array, ...]:
+    """A role's walk of the tiles its scheduler claims (`claiming`), as `tiled` walks a fixed order: each
+    taken from `tiles` in turn and given back once read, until the -1s past the last; each tile's
+    `schedule(index)` visited as `visit(counter, scheduled, done)` at the step and the accumulator turn the
+    tiles before it reached (`tiled`'s). Returns both past the last tile."""
+    places = tiles.shape.block[0]
+
+    def visited(index, counter, done):
+        scheduled = Scheduled(*schedule(index))
+        scheduled = scheduled._replace(active=jnp.asarray(scheduled.active, jnp.bool_))
+        visit(tile_index(counter), scheduled, done)
+        taken = 1 if turns is None else turns(scheduled.steps)
+        return (counter + jnp.where(scheduled.active, scheduled.steps, 0).astype(jnp.int32),
+                done + jnp.where(scheduled.active, taken, 0).astype(jnp.int32))
+
+    def taken(carry):
+        counter, done, n, _ = carry
+        turn = tiles.turn(n)
+        slot = tiles.get(turn)
+        index = tuple(slot[place] for place in range(places))
+        tiles.release(turn)
+        live = index[0] >= 0
+        counter, done = jax.lax.cond(live, lambda: visited(index, counter, done), lambda: (counter, done))
+        return counter, done, n + 1, live
+
+    counter, done, _, _ = jax.lax.while_loop(
+        lambda carry: carry[3], taken, (jnp.int32(0), jnp.int32(0), jnp.int32(0), jnp.ones((), jnp.bool_)))
+    return counter, done
 
 
 def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,

@@ -8,7 +8,6 @@ import jax
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels.templates import handoffs, resources
-from dew.nn.kernels.templates.handoffs import Role, Schedule
 from dew.nn.kernels.templates.ring_family import RingFamily
 from dew.nn.kernels.templates.rings import Ring, drain, loaded_once, one_depth, stepped_in, unread
 
@@ -71,6 +70,7 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
     # A walk reading no step ahead (`walk`), whatever its issuer issues ahead (`Issuer.issues_ahead`).
     issues_ahead = False
     feeds_itself = True
+    loads_on_role = False  # every warpgroup a consumer, its value the program's (`roles`)
     gathers_rows = True  # the loading consumer, a whole warpgroup, gathers a step's rows (`gathered.Ring`)
     walks_streamed = True  # every consumer walks each streamed step over its own feed (`walk_own`)
     loader = 0
@@ -87,10 +87,6 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
         handoffs.runs_alone(self.name, joined)
         return resources.entry_registers(consumers, programs)
 
-
-    def roles(self, consumers: int, producer: int | None = None) -> Schedule:
-        # Every warpgroup a consumer, its value the program's, for a scope after the walk's.
-        return Schedule((Role("consumer", consumers),))
 
     def stream(self, streams, views: dict, lo, hi, *, again=None) -> None:
         raise NotImplementedError(f"{self.name}'s consumers feed their own rings (`fed`)")

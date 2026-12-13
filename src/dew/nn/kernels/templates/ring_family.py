@@ -14,7 +14,7 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import after_walk, bodies, handoffs, persistent, resources, stores, swizzling
+from dew.nn.kernels.templates import after_walk, bodies, persistent, resources, stores, swizzling
 from dew.nn.kernels.templates.mosaic import (
     Family,
     Product,
@@ -102,6 +102,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     operands from the rings, a block's rows staged at the widest swizzle, 128 bytes. Composed with an issuer
     (`Issuer`) its walks read the home of (`accumulated`, `settled`)."""
 
+    loads_on_role = True  # its producer warpgroup's TMA loads (`roles`)
+
     bulk_exchange: bool = False
     """Whether a balanced tail's fp32 partials move through shared memory by TMA (`fixed_up`'s exchange):
     its accumulator's layout written to and read back from a swizzled chunk (WGMMA's); mma.sync's layouts
@@ -154,10 +156,6 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     def program_scoped(self, body, *allocations, streams):
         return swizzling.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations,
                                     **streams, collective_axes="wg")
-
-    def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
-        return handoffs.Schedule((handoffs.Role("consumer", consumers), handoffs.Role("producer", weight=0)),
-                                 floor=producer)
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,

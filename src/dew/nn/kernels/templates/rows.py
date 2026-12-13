@@ -18,7 +18,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as gpu, triton
 
 from dew.nn.kernels import generation, launches, targets
-from dew.nn.kernels.templates import bundles, mosaic, outputs, resources, scan
+from dew.nn.kernels.templates import across, bundles, mosaic, outputs, resources, rings, scan
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.sharding import varied_alike
 
@@ -40,7 +40,7 @@ def _capacity(target, vectors: int) -> int:
     return scan.THREADS << (available.bit_length() - 1)
 
 
-def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=()):
+def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1):
     target = _target()
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
     if family is None:
@@ -69,7 +69,7 @@ def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpr
     axes = ("rows", "columns")[:len(grid)]
     kernel = mosaic.kernel(issue, out_type=tuple(written), grid=grid, grid_names=axes, warpgroups=1,
                            interpret=interpret, family=family.name, compiled=compiled, scratch=scratch,
-                           name=name)
+                           name=name, cluster=cluster)
     return structure.unflatten(kernel(*given))
 
 
@@ -317,18 +317,57 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
             None if reverse else outputs.output(jnp.float32, m))
     out_type = (*(None if dt is None else outputs.output(dt, m, n) for dt in dtypes), side)
 
-    entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish)
+    # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
+    # its map reading them back, where they fit beside the reduction's scratch.
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True) if direct else None
+    staged = tuple(staged_row(width, a.dtype) for a in arrays if a is not None) if direct else ()
+    staging = family is not None and width > columns and _fits(family, target, staged)
+    # A forward row too wide for one CTA's shared memory split over a pair where the GPU runs pairs, each
+    # CTA staging its half and the pair's total handed between them (`across.total_across_pair`, QuACK's
+    # cluster reduction); never interpreted, whose interpreter signals no peer's barrier.
+    scratch = staged if staging else ()
+    if (family is not None and not staging and not interpret and statistics is None
+            and width % (2 * columns) == 0 and target.architecture.cluster >= 2):
+        halves = (*(staged_row(width // 2, a.dtype) for a in arrays if a is not None),
+                  *across.pair_totaling(PAIRED_TILE).values())
+        scratch = halves if _fits(family, target, halves) else ()
+    paired = bool(scratch) and not staging
+    entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
+                       staged=sum(a is not None for a in arrays) if scratch else 0, scratched=len(scratch),
+                       paired=paired)
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
-                          interpret=interpret)
+                          interpret=interpret, scratch=scratch, cluster=2 if paired else 1)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
+
+
+PAIRED_TILE = (64, 8)
+"""The tile a row's sum crosses a CTA pair in (`across.total_across_pair`): a warpgroup's smallest tile in
+the product layout distributed shared memory stores move whole (64 rows of 8 fp32 columns, 2 KiB)."""
+
+
+def staged_row(width: int, dtype):
+    """A row of a source a warpgroup's reduction stages whole in shared memory (`reduce_rows`)."""
+    return gpu.SMEM((1, width), dtype)
+
+
+def _fits(family, target, scratch: tuple) -> bool:
+    """Whether `scratch` (staged rows, a pair's buffers and barriers) fits one program's shared memory
+    beside a warpgroup's reduction scratch, aligned as the launch allocates it."""
+    reduction = scan.THREADS * jnp.dtype(jnp.float32).itemsize
+    held = resources.shared_bytes(family, resources.Scope(program=scratch))
+    return held + resources.allocated(reduction) <= targets.shared_budget(target)
 
 
 @dataclasses.dataclass(frozen=True)
 class _Reduction:
-    """One program visits the rows of one residue in order and owns one partial row."""
+    """One program visits the rows of one residue in order and owns one partial row. A row of several
+    tiles a warpgroup reduces (`staged` sources, in shared memory) is read from device memory once: its sum
+    stages each tile it reads, its map reads them back. A `paired` program is a CTA pair, each CTA its half
+    of each row's tiles, the halves' sums totaled across the pair (`across.total_across_pair`); `scratched`,
+    the launch's scratch refs past its outputs."""
 
     size: int
     width: int
@@ -340,6 +379,9 @@ class _Reduction:
     direct: bool
     terms: Callable
     finish: Callable
+    staged: int = 0
+    scratched: int = 0
+    paired: bool = False
 
     def load(self, ref, row, start):
         if self.direct:
@@ -357,7 +399,8 @@ class _Reduction:
             cols = start + jnp.arange(self.columns)
             triton.store(ref.at[row, cols], value.astype(ref.dtype), mask=cols < self.width)
 
-    def tile(self, sources, scale, saved, row, residue, c):
+    def tile(self, sources, scale, saved, row, residue, c, stages=None, staging: bool = False,
+             held_from: jax.Array | int = 0):
         start = c * self.columns
         if self.direct:
             # Keep the hook's [1, columns] tile at both boundaries. Reshaping each blocked
@@ -370,21 +413,29 @@ class _Reduction:
             mask = (at[0] < self.size) & (at[1] < self.width)
             statistic = None if saved is None else triton.load(saved.at[row], mask=row < self.size, other=1)
 
-        def read(ref):
+        def read(ref, stage):
             if ref is None:
                 return None
             if self.direct:
                 layout = gpu.Layout.WG_STRIDED((1, self.columns), vec_size=self.columns // scan.THREADS)
-                value = gpu.load(ref.at[at], layout=layout, optimized=False)
+                held = (None if stage is None
+                        else stage.at[pl.ds(0, 1), pl.ds(start - held_from, self.columns)])
+                # Each thread writes its own elements and reads them back: no barrier between them.
+                value = gpu.load(ref.at[at] if held is None or staging else held, layout=layout,
+                                 optimized=False)
+                if held is not None and staging:
+                    gpu.store(held, value, optimized=False)
             else:
                 value = triton.load(ref.at[at], mask=mask, other=0)
             return value.astype(jnp.float32)
 
+        given = iter(stages or ())
+        held_stages = [None if ref is None or not stages else next(given) for ref in sources]
         weights = None
         if scale is not None:
             weight_row = None if len(scale.shape) == 1 else residue
             weights = self.load(scale, weight_row, start).astype(jnp.float32)
-        values, carry = self.terms(*map(read, sources), weight=weights, statistic=statistic,
+        values, carry = self.terms(*map(read, sources, held_stages), weight=weights, statistic=statistic,
                                    mask=True if mask is None else mask)
         total = (jnp.sum(values, dtype=jnp.float32)[None] if mask is None else
                  jnp.sum(jnp.where(mask, values, 0), axis=1, dtype=jnp.float32))
@@ -392,19 +443,32 @@ class _Reduction:
 
     def run(self, inputs, *refs):
         *sources, scale, saved = refs[:inputs + 2]
-        *destinations, extra = refs[inputs + 2:]
+        scratch = refs[len(refs) - self.scratched:]
+        stages = scratch[:self.staged] or None
+        totaling = dict(zip(across.pair_totaling(PAIRED_TILE), scratch[self.staged:], strict=True)
+                        ) if self.paired else None
+        *destinations, extra = refs[inputs + 2:len(refs) - self.scratched]
         index = lax.axis_index("rows") if self.direct else pl.program_id(0)
         group, residue = index // self.period, index % self.period
         steps = pl.cdiv(self.width, self.columns)
         partial = saved is not None and scale is not None
+        # A pair's CTA walks its half of each row's tiles, staged from the half's first column.
+        rank = lax.axis_index(rings.CLUSTER) if self.paired else 0
+        lo, hi = (rank * (steps // 2), (rank + 1) * (steps // 2)) if self.paired else (0, steps)
+        held_from = lo * self.columns
 
         def step(i, accumulated):
             first = (i * self.groups + group) * self.height * self.period + residue
             row = first if self.direct else first + jnp.arange(self.height) * self.period
-            tile = functools.partial(self.tile, sources, scale, saved, row, residue)
+            tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,
+                                     held_from=held_from)
             single = tile(0) if steps == 1 else None
             total = (single[0] if single is not None else lax.fori_loop(
-                0, steps, lambda c, a: a + tile(c)[0], jnp.zeros((self.height,), jnp.float32)))
+                lo, hi, lambda c, a: a + tile(c, staging=True)[0], jnp.zeros((self.height,), jnp.float32)))
+            if totaling is not None:
+                # The pair's halves' sums, each spread over a tile a store across the pair moves whole.
+                spread = gpu.layout_cast(jnp.full(PAIRED_TILE, total[0], jnp.float32), gpu.Layout.WGMMA)
+                total = jnp.max(across.total_across_pair(spread, totaling))[None]
 
             def store(c, held):
                 _, carry, start, at, mask = single if single is not None else tile(c)
@@ -416,7 +480,12 @@ class _Reduction:
                         else:
                             triton.store(out.at[at], value.astype(out.dtype), mask=mask)
                 if saved is None:
-                    if self.direct:
+                    if self.direct and self.paired:
+                        # A pair's two CTAs hold the row's statistic alike: its leader writes it.
+                        @pl.when(rank == 0)
+                        def leader_writes():
+                            extra[row] = other[0]
+                    elif self.direct:
                         extra[row] = other[0]
                     else:
                         triton.store(extra.at[row], other, mask=row < self.size)
@@ -431,7 +500,7 @@ class _Reduction:
 
             if single is not None:
                 return store(0, accumulated)
-            return lax.fori_loop(0, steps, store, accumulated)
+            return lax.fori_loop(lo, hi, store, accumulated)
 
         if partial and steps > 1:
             def clear(c, _):

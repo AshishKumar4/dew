@@ -136,10 +136,13 @@ def accumulator_columns(rows: int, columns_: int):
 class Signals:
     """`count` one-phase-a-turn barriers between a program's roles, a turn's slot its remainder (`Signal`):
     tensor-core ordered where a product's commit arrives at it or a role's tensor-memory stores precede its
-    arrival (`tensor_core`), else a load's; `arrivals` arrive at a turn (`handoffs.HandOff`'s producer's)."""
+    arrival (`tensor_core`), else a load's; `arrivals` arrive at a turn (`handoffs.HandOff`'s producer's), on
+    each CTA of a pair (`topology`) where its products span one, whose leader waits for both CTAs' roles
+    (the cluster's barrier, as `Accumulators`' read barrier over a pair)."""
     count: int = 1
     tensor_core: bool = True
     arrivals: int = 1
+    topology: Topology = SINGLE
 
     def arrived(self, produced: int, released: int) -> "Signals":
         del released  # a signal is only filled
@@ -147,6 +150,9 @@ class Signals:
 
     def scratch(self, target: targets.GpuTarget | None = None):
         del target
+        if self.topology.paired:
+            return plgpu.ClusterBarrier(collective_axes=(rings.CLUSTER,), num_arrivals=self.arrivals,
+                                        num_barriers=self.count, orders_tensor_core=self.tensor_core)
         return plgpu.Barrier(num_arrivals=self.arrivals, num_barriers=self.count,
                              orders_tensor_core=self.tensor_core)
 
