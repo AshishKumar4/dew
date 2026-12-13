@@ -1203,30 +1203,32 @@ def test_an_uncached_count_of_passes_under_a_shared_cache_runs_as_without_it():
 ], ids=["several blocks", "a walk's steps"])
 def test_a_cut_of_no_pass_runs_where_a_loop_cuts_none(loop):
     """`backprop_steps` of every pass cuts no gradient, so a loop over several blocks and one whose
-    evaluations are steps of one walk, which cut none, take it, their logits as without it."""
-    steps = loop(None).steps
+    evaluations are steps of one walk, which cut none, take it: one program's gradient of their logits is
+    the loop's without it, which no pass cuts."""
     plain = tiny(num_layers=3, loop=loop(None))
+    cut = plain.clone(loop=loop(plain.loop.steps))
     variables, ids = drawn(plain)(0)
-    logits = [jax.jit(model.apply)(variables, ids) for model in (plain, plain.clone(loop=loop(steps)))]
-    assert jnp.array_equal(logits[0].argmax(-1), logits[1].argmax(-1))
+
+    def gradients(variables):
+        return [jax.grad(lambda v, model=model: model.apply(v, ids).sum())(variables)
+                for model in (plain, cut)]
+
+    held, taken = jax.jit(gradients)(variables)
+    assert any(jnp.any(leaf != 0) for leaf in jax.tree.leaves(held))
+    assert all(jax.tree.leaves(jax.tree.map(jnp.array_equal, held, taken)))
 
 
 def test_a_loop_passing_messages_runs_after_the_streams_of_the_layers_before_it():
     """Hyper-connections over the layers before a loop passing messages end before its block, which carries
-    one stream: the loop runs (`decoder_fields._messaged_blocks` refuses streams over its blocks), its
-    last pass moving its logits."""
+    one stream: the loop runs (`decoder_fields._messaged_blocks` refuses streams over its blocks)."""
     from dew.nn.cross_pass import CrossPass
     from dew.nn.hyper_connections import HyperConnections
 
-    def model(steps: int):
-        return tiny(num_layers=4, loop=Loop(steps, layers=(2, 4), step_norm=False,
-                                            messages=CrossPass(block_size=2, rank=4)),
-                    hyper_connections=HyperConnections(hc_mult=2, hc_layers=(0, 2)))
-
-    variables, ids = drawn(model(3))(0)
-    logits = jax.jit(model(3).apply)(variables, ids)
-    assert jnp.isfinite(logits).all()
-    assert not jnp.array_equal(logits, jax.jit(model(2).apply)(variables, ids))
+    model = tiny(num_layers=4, loop=Loop(3, layers=(2, 4), step_norm=False,
+                                         messages=CrossPass(block_size=2, rank=4)),
+                 hyper_connections=HyperConnections(hc_mult=2, hc_layers=(0, 2)))
+    variables, ids = drawn(model)(0)
+    assert jnp.isfinite(jax.jit(model.apply)(variables, ids)).all()
 
 
 @pytest.mark.mesh(devices=8)

@@ -401,7 +401,7 @@ class NativeRolloutServer:
         ids = {token for criterion in eos for token in np.asarray(criterion.eos).reshape(-1).tolist()}
         # The policy's EOS ids, in however many criteria, and the criterion its stop strings compile to, and
         # nothing beside them.
-        if ids != set(sampling.stops) or bool(strings) != bool(sampling.stop) or (
+        if ids != set(sampling.stops) or len(strings) != int(bool(sampling.stop)) or (
                 len(ending) != len(eos) + len(strings)):
             raise ValueError("a rollout's draws end on its policy's EOS ids or stop strings, or are cut "
                              "short; this server's task also ends rows on criteria of its own, which no "
