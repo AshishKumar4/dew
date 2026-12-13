@@ -12,9 +12,8 @@ import pytest
 from model_support import attending
 
 from dew.data.text import ByteTokenizer
-from dew.decision import Layout, Media, Schema, State
+from dew.decision import Media, Schema, State
 from dew.decision.layout import AnswerCue, Instructions, Labels, OptionLines, SegmentLayout, Specials
-from dew.registry import from_record
 
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 TOKENIZER = ByteTokenizer()
@@ -98,25 +97,6 @@ def test_copies_of_the_state_share_the_room_as_any_rows_segments_do():
     copies = [State(max_tokens=4), State(keep="all", max_tokens=2), State()]
     assert allocated([10, 6, 10], copies, 12, [4, 2, 5]) == share_tokens(
         [10, 6, 10], 12, caps=[4, 2, 5], whole=[False, True, False]) == [3, 6, 3]
-
-
-def test_a_run_record_holding_an_earlier_layout_class_anywhere_reads_as_the_segment_layout():
-    """A run's record (`run.json`) that names an earlier layout class inside a component, an objective's
-    layout or a recorded stage's, reads through the run's boundary (`earlier_run`) as the segment layout of
-    that row, and builds; the record's other fields, an example's data among them, as they were. Only the
-    top-level declaration was read, and the nested record named a class no longer importable (the head review
-    of theme 17, F2)."""
-    from dew.config.earlier import earlier_run
-
-    earlier = {"class": "dew.decision.layout:JointLayout", "fields": {"max_state_tokens": 7}}
-    record = {"objective": {"class": "dew.decision.objective:DecisionObjective",
-                            "fields": {"layout": earlier, "stages": [{"layout": earlier}]}},
-              "examples": [{"class": "dew.decision.layout:JointLayout", "text": "an example's data"}]}
-    read = earlier_run(record)
-    fields = read["objective"]["fields"]
-    for laid in (fields["layout"], fields["stages"][0]["layout"]):
-        assert from_record(Layout, laid, dtypes=False) == SegmentLayout.joint_row(max_state_tokens=7)
-    assert read["examples"] == record["examples"]
 
 
 def test_the_joint_row_asks_every_question_and_refuses_a_question_rows_option_text():

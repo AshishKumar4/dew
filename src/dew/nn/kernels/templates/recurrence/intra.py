@@ -50,6 +50,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     limb_views,
     lowered_once,
     masks,
+    plain_memory,
     product_fragments,
     shared_allocation,
     staging_tiles,
@@ -74,6 +75,24 @@ def inverse_form(call: Call) -> Operand:
     return _merged(sub_chunked(call))
 
 
+def own_shape(call: Call, form: Operand):
+    """The own pairs' compact blocks' output in `form` (`own_pairs.intra_own`'s, a sub-chunk's `[C, SUB]`
+    each): the heads side by side, `[R, HV * SUB]`; on a core whose bodies address no thread (a TPU core's)
+    each head's apart, `[HV, R, SUB]` (`own_at`)."""
+    if call.family.addresses_threads:
+        return form.shape(call.heads * algebra.SUB)
+    return jax.ShapeDtypeStruct((call.heads, form.parts * form.rows, algebra.SUB), form.stored)
+
+
+def own_at(call: Call, ref, head) -> tuple:
+    """Head `head`'s own blocks in their output `ref` (`own_shape`) and their first column there: `ref` at
+    the head's columns, or on a TPU core the head's own `[R, SUB]`, whose copies take whole rows of lanes (a
+    16-column window at a head's columns starts at no whole lane tile, which no DMA of a core takes)."""
+    if call.family.addresses_threads:
+        return ref, head * algebra.SUB
+    return ref.at[head], 0
+
+
 @building(lambda launch: ("recurrence_intra", "recurrence_intra_scores"))
 def _intra(q, k, prefix: tuple, beta, taken, own: tuple, call: Call, *, scale: float, products: tuple,
            reads=None):
@@ -95,7 +114,11 @@ def sub_chunked(call: Call) -> Call:
     rows: mma.sync's on every target, an H100's and a B200's among them, as a decode step's 8 rows take it),
     the intra walk's: a sub-chunk's row of pairs a product, fla_kda's inter-sub-chunk blocks
     (chunk_kda_fwd_kernel_inter_solve_fused), not warpgroup MMA's 64 rows, each a whole chunk's rows masked
-    to a sub-chunk's own."""
+    to a sub-chunk's own. A core whose bodies address no thread (a TPU core's) keeps its own, which takes
+    any rows (a GPU's bundle there, its registers read against a TPU's facts, raised: no CUDA
+    multiprocessor)."""
+    if not call.family.addresses_threads:
+        return call
     family = pairs_family(call.target.generation, call.given.dtype) or call.family
     if family.rows <= algebra.SUB:
         # Its warps along a sub-chunk's row of pairs' columns, its sums' layout `[SUB, C]`'s (`specialized`).
@@ -270,7 +293,7 @@ def _prefix(g, taken, call: Call):
                          grid=(call.chunks, call.heads, width // keys),
                          grid_names=("chunks", "heads", "blocks"), blocks=blocks, stages=1,
                          live=chunk_liveness(1), steps=steps, model=chunk * keys, held=held,
-                         staging=_prefix_staging(chunk, keys, running=running), landing=landing,
+                         staging=_prefix_staging(call.family, chunk, keys, running=running), landing=landing,
                          # A program a tile: persistent (its prologue each tile's, `mosaic.Walk.persisted`) is
                          # no faster.
                          issues=False, swizzles=_plain_decays(running=running))(g, taken)
@@ -301,19 +324,20 @@ def _running(call: Call) -> bool:
     chunk, keys, gates = call.chunk, scan.THREADS, call.gates
     rows = _running_rows(chunk)
     _, scope, _, _ = shared_allocation(call, stream_blocks(decays=((rows, keys), gates)),
-                                       _prefix_staging(chunk, keys, running=True), {}, issues=False,
+                                       _prefix_staging(call.family, chunk, keys, running=True), {},
+                                       issues=False,
                                        swizzles=_plain_decays(running=True))
     return resources.shared_bytes(call.family, scope(1)) <= targets.shared_budget(call.target)
 
 
-def _prefix_staging(chunk: int, keys: int, *, running: bool) -> tuple:
+def _prefix_staging(family: mosaic.Family, chunk: int, keys: int, *, running: bool) -> tuple:
     """`_prefix`'s staging: the running sum's two halves' rows a step's `(2, _running_rows, keys)` and
     each column's running pair `(2, keys)`, or the doubling scan's, each half's zero rows before its own
     (`_scan_zeroed`)."""
     if running:
-        return (swizzling.plain((2, _running_rows(chunk), keys), jnp.float32),
-                swizzling.plain((2, keys), jnp.float32))
-    return (swizzling.plain((2, 2 * chunk, keys), jnp.float32),)
+        return (plain_memory(family, (2, _running_rows(chunk), keys), jnp.float32),
+                plain_memory(family, (2, keys), jnp.float32))
+    return (plain_memory(family, (2, 2 * chunk, keys), jnp.float32),)
 
 
 def _running_prefix(call: Call, rows, running, decays: jax.Array, keys: int) -> None:
@@ -329,27 +353,27 @@ def _running_prefix(call: Call, rows, running, decays: jax.Array, keys: int) -> 
     before they are summed: a product held in registers into a sum was contracted into an FMA, its rounding
     counted twice (`algebra.scanned_prefix`)."""
     chunk, sub = decays.shape[0], algebra.SUB
-    mosaic.synced(call.interpret)
-    plgpu.store(rows.at[0], decays, optimized=False)
-    mosaic.synced(call.interpret)
+    mosaic.synced(call.whole_tiles)
+    call.family.written(rows.at[0], decays, optimized=False)
+    mosaic.synced(call.whole_tiles)
     for start in range(0, chunk, sub):
         # Each thread its own elements of a sub-chunk's rows: read, formed and written back in one layout.
         terms = algebra.prefix_terms(_rows_of(call.family, rows.at[0, pl.ds(start, sub)], keys))
         for half, term in enumerate(terms):
-            plgpu.store(rows.at[half, pl.ds(start, sub)], term, optimized=False)
-    mosaic.synced(call.interpret)
+            call.family.written(rows.at[half, pl.ds(start, sub)], term, optimized=False)
+    mosaic.synced(call.whole_tiles)
     layout = scan.striped(keys)
 
-    if call.interpret:
+    if call.whole_tiles:
         # Interpreted, a row at a time in XLA's terms.
-        pair = tuple(plgpu.load(running.at[half], layout=layout, optimized=False) for half in (0, 1))
+        pair = tuple(call.family.tile_of(running.at[half], layout) for half in (0, 1))
         for t in range(chunk):
-            terms = tuple(plgpu.load(rows.at[half, t], layout=layout, optimized=False) for half in (0, 1))
+            terms = tuple(call.family.tile_of(rows.at[half, t], layout) for half in (0, 1))
             pair = compensated_add(pair, terms)
             for half, value in enumerate(pair):
-                plgpu.store(rows.at[half, t], value, optimized=False)
+                call.family.written(rows.at[half, t], value, optimized=False)
         for half, value in enumerate(pair):
-            plgpu.store(running.at[half], value, optimized=False)
+            call.family.written(running.at[half], value, optimized=False)
     else:
         # The warpgroup met when it is done (`compensated_columns`' own barrier).
         scan.compensated_columns(rows, running)
@@ -393,10 +417,10 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
             # Laid in the family's layout (`Family.tile_of`), as the scan lays it.
             limbs = tuple(family.tile_of(tile.refs[0]) for tile in limb_tiles(call, slots))
             whole = algebra.decay_form(limbs, plain=call.plain_decays)
-            mosaic.synced(call.interpret)
+            mosaic.synced(call.whole_tiles)
             for half, value in enumerate(whole):
-                plgpu.store(formed.at[half], value, optimized=False)
-            mosaic.synced(call.interpret)
+                family.written(formed.at[half], value, optimized=False)
+            mosaic.synced(call.whole_tiles)
 
             def at_token(token):
                 """The prefix at the chunk's `token` in its decays' form, a column's vectors, from its staged
@@ -499,9 +523,9 @@ def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence,
     blocks = chunk // sub
     solving = "system" in products
     # Each sub-chunk's own block in its columns of the row block's tile, and the own inverses' tiles.
-    own_loaded(call, own_refs, wide, own_tiles[0] if solving else (), row=row, col=head * sub)
-    mosaic.synced(call.interpret)
-    own = (wide[...] if call.interpret else family.tile_of(wide)).astype(jnp.float32)
+    own_loaded(call, own_refs, wide, own_tiles[0] if solving else (), row=row, head=head)
+    mosaic.synced(call.whole_tiles)
+    own = (wide[...] if call.whole_tiles else family.tile_of(wide)).astype(jnp.float32)
     for b in range(blocks):
         # The row block's own block in its columns, the later ones' past them masked.
         placed = jnp.where(columns_of < (b + 1) * sub, own, 0.0)
@@ -565,9 +589,10 @@ def _sub_chunk_held(call: Call, block: int, outputs: int = 1) -> Held:
         read))
 
 
-def own_loaded(call: Call, own_refs: Sequence, wide, inverse_tiles: tuple, *, row, col) -> None:
-    """The own blocks (`own_pairs.intra_own`'s base refs at `row` and `col`, each sub-chunk's own scores
-    and, where `inverse_tiles` is non-empty, each part of its own inverses) read into `wide` `[SUB, C]` and
+def own_loaded(call: Call, own_refs: Sequence, wide, inverse_tiles: tuple, *, row, head) -> None:
+    """The own blocks (`own_pairs.intra_own`'s base refs at `row`, head `head`'s place in them, `own_at`: each
+    sub-chunk's own scores and, where `inverse_tiles` is non-empty, each part of its own inverses) read into
+    `wide` `[SUB, C]` and
     `inverse_tiles` (`[C, SUB]` a part), each thread its run of words, every source read before any tile is
     written: a launch's tiles read once, after its walk. Base refs and scalar offsets alone pass through
     `inline_mgpu`, leaving no mutable `NDIndexer` in the lowering cache key. The walk's products are
@@ -578,15 +603,20 @@ def own_loaded(call: Call, own_refs: Sequence, wide, inverse_tiles: tuple, *, ro
     resource gate)."""
     chunk, sub = call.chunk, algebra.SUB
     inverted = inverse_form(call)
-    if call.interpret:
-        (scores_view,) = placed_form(call).views(own_refs[0], row, chunk, col, sub)
-        for b in range(chunk // sub):
-            wide.at[:, pl.ds(b * sub, sub)][...] = scores_view.at[pl.ds(b * sub, sub)][...]
+    if call.whole_tiles:
+        # Read through the family (a TPU core's copy into VMEM: its operands lie in HBM, which no load
+        # reads), each sub-chunk's block laid beside the last.
+        family = call.family
+        scores, col = own_at(call, own_refs[0], head)
+        (scores_view,) = placed_form(call).views(scores, row, chunk, col, sub)
+        family.written(wide, jnp.concatenate([family.tile_of(scores_view.at[pl.ds(b * sub, sub)])
+                                              for b in range(chunk // sub)], axis=1), optimized=False)
         if inverse_tiles:
-            for view, tile in zip(inverted.views(own_refs[1], row, chunk, col, sub), inverse_tiles,
-                                  strict=True):
-                tile[...] = view[...]
+            inverses, col = own_at(call, own_refs[1], head)
+            for view, tile in zip(inverted.views(inverses, row, chunk, col, sub), inverse_tiles, strict=True):
+                family.written(tile, family.tile_of(view), optimized=False)
         return
+    col = own_at(call, own_refs[0], head)[1]
     scalar = plgpu.Layout.WG_SPLAT(())
     refs = (own_refs[0], wide, *((own_refs[1], *inverse_tiles) if inverse_tiles else ()))
     # Each base ref only read (`mosaic.READ`, as a launch's read-only input is declared), each tile written.
@@ -722,7 +752,7 @@ def _sub_chunk_staged(call: Call, keys: int, *, products: tuple[str, ...]) -> tu
     lefts = tuple(staging_tiles(call.family, pairing, (chunk, keys))[0] for _ in products)
     raised = staging_tiles(call.family, pairing,
                            *((chunk, keys),) * (_later(call) if call.family.products_overlap else 1))
-    formed = swizzling.plain((call.decay_halves, chunk, keys), jnp.float32)
+    formed = plain_memory(call.family, (call.decay_halves, chunk, keys), jnp.float32)
     return (lefts, raised, formed), landing
 
 
@@ -734,10 +764,10 @@ def _read_out_staged(call: Call, products: tuple[str, ...]) -> tuple:
     in the merges' form, scoped apart from the walk's staging so the two share no bytes (row 13507)."""
     chunk, sub = call.chunk, algebra.SUB
     inverted = inverse_form(call)
-    wide = swizzling.plain((sub, chunk), placed_form(call).stored)
+    wide = plain_memory(call.family, (sub, chunk), placed_form(call).stored)
     if "system" not in products:
         return wide, (), (), (), ()
-    own = (tuple(swizzling.plain((chunk, sub), inverted.stored) for _ in range(inverted.parts)),)
+    own = (tuple(plain_memory(call.family, (chunk, sub), inverted.stored) for _ in range(inverted.parts)),)
     return wide, own, *staging_tiles(call.family, inverted, (sub, chunk), (sub, chunk), (chunk, chunk))
 
 

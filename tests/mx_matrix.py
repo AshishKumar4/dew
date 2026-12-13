@@ -35,7 +35,7 @@ SEEDS = 8
 CHOICES = frozenset({"mxfp8", "nvfp4_block", "mx_quantize", "nvfp4_quantize"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run its
 format's choice `mosaic_gpu` and every choice outside `CHOICES` at XLA; a cell's operands quantized by its
-format's launch where its selector defaults to it (`mx_quantize.takes_launch`, `nvfp4_quantize.RECEIVED`)."""
+format's launch where its selector defaults to it (`mx_quantize.takes_launch`)."""
 KERNELS = {"mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}),
            "mx_quantize": frozenset({"pallas"}), "nvfp4_quantize": frozenset({"pallas"})}
 """The kernels under test of each choice the cells run: the template's block-scaled products and each

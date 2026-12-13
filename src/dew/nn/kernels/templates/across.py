@@ -227,20 +227,30 @@ def summed_across_pair(value, scratch: dict, store: Callable) -> None:
     barrier are the scope's, not an earlier scope's allocations over the same shared memory. A collective
     backward's partials (dQ's of a 2-CTA dK/dV walk) reach one global add instead of two. One sum a scope
     (`pair_summing`'s): a scope's buffer holds one tile's part."""
-    rank = jax.lax.axis_index(rings.CLUSTER)
-    plgpu.barrier_arrive(scratch['entered'])
-    plgpu.barrier_wait(scratch['entered'])
+    def stored(total) -> None:
+        store(total)
 
-    @pl.when(rank == 1)
-    def _():
+    _across_pair(value, scratch, stored, lambda: None)
+
+
+def _across_pair(value, scratch: dict, leader: Callable, partner: Callable):
+    """The pair's one protocol, `summed_across_pair`'s and `total_across_pair`'s: once both CTAs are in the
+    scope (`entered`), the partner's part stored into the leader's `part` through distributed shared memory,
+    its bytes completing the leader's `landed`, which the leader waits on before it adds; then the leader's
+    continuation on the total (`leader(total)`), the partner's on nothing (`partner()`), each's value
+    returned in its CTA."""
+    def leading():
+        plgpu.barrier_wait(scratch['landed'].at[0])
+        return leader(value + scratch['part'][...])
+
+    def partnering():
         plgpu.async_store_smem(value, scratch['part'], scratch['landed'].at[0], cluster_idx=jnp.int32(0),
                                cluster_dim=rings.CLUSTER)
+        return partner()
 
-    @pl.when(rank == 0)
-    def _():
-        plgpu.barrier_wait(scratch['landed'].at[0])
-        store(value + scratch['part'][...])
-
+    plgpu.barrier_arrive(scratch['entered'])
+    plgpu.barrier_wait(scratch['entered'])
+    return jax.lax.cond(jax.lax.axis_index(rings.CLUSTER) == 0, leading, partnering)
 
 
 def pair_totaling(shape: tuple[int, ...]) -> dict:
@@ -257,24 +267,17 @@ def total_across_pair(value, scratch: dict) -> jax.Array:
     reduction), each CTA then mapping its own half by the row's total. Its scratch (`pair_totaling`'s) serves
     total after total: the partner stores its next part only once the leader's total for this one, sent after
     the leader read this part, has landed, and the leader its next total only once that part has."""
-    rank = jax.lax.axis_index(rings.CLUSTER)
-    plgpu.barrier_arrive(scratch['entered'])
-    plgpu.barrier_wait(scratch['entered'])
-
-    def leader():
-        plgpu.barrier_wait(scratch['landed'].at[0])
-        total = value + scratch['part'][...]
+    def leader(total):
         plgpu.async_store_smem(total, scratch['total'], scratch['returned'].at[0],
                                cluster_idx=jnp.int32(1), cluster_dim=rings.CLUSTER)
         return total
 
     def partner():
-        plgpu.async_store_smem(value, scratch['part'], scratch['landed'].at[0], cluster_idx=jnp.int32(0),
-                               cluster_dim=rings.CLUSTER)
         plgpu.barrier_wait(scratch['returned'].at[0])
         return scratch['total'][...]
 
-    return jax.lax.cond(rank == 0, leader, partner)
+    return _across_pair(value, scratch, leader, partner)
+
 
 MERGED_REGISTERS = 64
 """The registers a thread of a merging role holds the partials it reads ahead of combining them in

@@ -175,6 +175,20 @@ def test_a_window_product_decoded_in_its_stages_is_its_weights_product(grouped):
                                       err_msg=kernel)
 
 
+def test_a_window_product_runs_its_launch_unnamed_where_no_receipt_measured_it_behind():
+    """`gemm.window_product`'s selector (`window.WINDOW`) at 128 output columns: the template's launch on an
+    H100, where no receipt measured it, and XLA's decoded dot on an A100, whose receipt measured the launch
+    behind (row 13647)."""
+    weights = _two_steps()
+    window = Bf16Window.of(np.concatenate([weights, weights[:, ::-1]], axis=1))
+    rows = jax.ShapeDtypeStruct((64, weights.shape[0]), jnp.bfloat16)
+    for gpu, kernel in (("sm90", "mosaic"), ("sm80", "xla")):
+        with generation.assumed(gpu), generation.routes() as seen:
+            jax.eval_shape(lambda rows: gemm.window_product(rows, window, out_dtype=jnp.float32), rows)
+        taken = [route.kernel for route in seen if route.choice == generation.Choice.GROUPED_MATMUL]
+        assert taken == [kernel], (gpu, seen)
+
+
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_windows_columns_multiply_as_its_products_columns(kernel):
     """`Bf16Window.columns`, each column's groups, bases and escapes its own; row 15047: a width of no
@@ -570,12 +584,13 @@ def test_a_grouped_window_products_value_and_tangent_state_one_algorithm():
                          ids=["omitted: the run's narrowing algorithm", "the default over a narrowing run",
                               "the default over a whole run"])
 def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, stated, algorithm):
-    """`gemm.gemm` (row 13686): the run's algorithm where the call states no precision, none where it
-    states the default (overriding the run's); on decoded fallback the window's own dot reads the run's."""
+    """`gemm.gemm`'s XLA route (row 13686): the run's algorithm where the call states no precision, none
+    where it states the default (overriding the run's); on decoded fallback the window's own dot reads the
+    run's. The H100's template takes the default's product, which states no dot."""
     from kernel_compile import lowered_for
 
     window = Bf16Window.of(jnp.zeros((128, 64), jnp.bfloat16).at[0, 0].set(1.0)).checked()
-    with jax.default_matmul_precision(run):
+    with jax.default_matmul_precision(run), generation.chosen(grouped_matmul="xla"):
         found = _dot_arithmetics(lowered_for(
             lambda x: gemm.gemm(x, window, None, out_dtype=jnp.float32, precision=stated),
             (jax.ShapeDtypeStruct((2, 128), jnp.bfloat16),), "sm90"))

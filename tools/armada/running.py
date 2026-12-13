@@ -256,10 +256,12 @@ def judging(python: str, name: str, site: re.Match | None, row: str, seconds: fl
     task = ci.run_keys.site_task(python, name, site["test"])
     if site["inline"]:
         # Under its own word (`costs.INLINE`): its row's name, which its judge's pooling is timed under too,
-        # prices neither kind of run by the other's; the judge's own seconds seeded where the plan read none
+        # prices neither kind of run by the other's; as the slowest class would take it (`costs.on_slowest`),
+        # which the plan holds to its cap; the judge's own seconds seeded where the plan read none
         # (`costs.seeded_judgement`), before its row's are this run's.
         files = ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES)
-        return {"timings": {ci.costs.costed(task, ci.costs.INLINE): seconds,
+        slow = ci.costs.on_slowest(seconds, ci.run_keys.cpu_class(), ci.costs.planned(files))
+        return {"timings": {ci.costs.costed(task, ci.costs.INLINE): slow,
                             **ci.costs.seeded_judgement(task, row, files)}, "inline": True}
     classes = ci.site_classes(python, name, site["test"])
     return {"timings": {row: seconds, ci.costs.costed(task, ci.costs.JUDGED): seconds,

@@ -409,3 +409,29 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
     compare((functools.partial(plain, jnp.float32), fused, functools.partial(plain, jnp.float64)),
             lambda draw: norm_operands((2, 3, 31), jnp.float32, jnp.float32, draw), ("y", "x", "weight"),
             SEEDS[(2, 3, 31)])
+
+
+@pytest.mark.parametrize("width", [2560, 4096])
+def test_a_pre_norm_seams_forward_and_reverse_each_run_one_warpgroup_launch(width):
+    """A pre-norm's fused seam (`norms.stream_rms_normalized`: the residual stream and its RMS norm) at a 4B's
+    and an 8B's hidden width on an H100, forward and reverse: each a Mosaic GPU launch (`rows.reduce_rows`'
+    warpgroup walk: 2560 wide in five tiles, each row staged in shared memory; 4096 wide in one), no masked
+    Triton tile; the reverse at the walk's own warps and programs (`rows.whole_programs`: eight warps, or a
+    count of programs no rows divided, kept it masked)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def step(x, branch, scale, cotangent):
+        def seam(x, branch, scale):
+            return stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                         scale_after_cast=False, fp32_statistics=True,
+                                         implementation="pallas")
+        _, pull = jax.vjp(seam, x, branch, scale)
+        return pull((cotangent, cotangent))
+
+    rows = jax.ShapeDtypeStruct((1024, width), jnp.bfloat16)
+    specs = (rows, rows, jax.ShapeDtypeStruct((width,), jnp.float32), rows)
+    with generation.assumed("sm90"):
+        lowered = lowered_for(step, specs, "sm90")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2

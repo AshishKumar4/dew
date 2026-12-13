@@ -6,7 +6,7 @@ with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile
 accurate forms), and whose
 E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is XLA's whole-tensor reduction
 first, so its quantization stays XLA's (`formats.NvFp4Block.quantized`). Its selector (`QUANTIZE`) takes the
-launch where a receipt measured it (`RECEIVED`, none yet) or a call names it, else XLA's arithmetic."""
+launch where the products it feeds run block-scaled (`mx_quantize.takes_launch`), else XLA's arithmetic."""
 
 
 import jax
@@ -16,22 +16,19 @@ from dew.algebra import bits
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.mx_quantize import QuantizeCase, interpreted, launched, supports
+from dew.nn.kernels.mx_quantize import QuantizeCase, interpreted, launched, supports, takes_launch
 from dew.nn.kernels.selection import Kernel, Op
 from dew.nn.kernels.templates.product import NVFP4
 
 TILE, WARPS = (64, 128), 4
 """A program's tile of the source (rows, columns: whole 16-value blocks along either axis) and its warps."""
 
-RECEIVED: frozenset[str] = frozenset()
-"""The generations a receipt measured the launch faster than XLA's passes or at parity, its bytes theirs:
-none yet, so XLA's stays the default and the launch runs where a call names it."""
-
 QUANTIZE: Op[QuantizeCase] = Op(
     Choice.NVFP4_QUANTIZE, (Kernel('pallas', supports(NVFP4.depth)), Kernel('xla', (), generic=True)),
-    lambda case: 'pallas' if generation.device_generation() in RECEIVED else 'xla')
-"""The NVFP4 quantization's selector: the launch where a receipt measured it (`RECEIVED`) or a call names
-it, else XLA's passes (`formats.NvFp4Block.quantized`)."""
+    lambda case: 'pallas' if takes_launch(generation.device_generation()) else 'xla')
+"""The NVFP4 quantization's selector: the launch where the products it feeds run block-scaled
+(`mx_quantize.takes_launch`), as MXFP8's, or a call names it, else XLA's passes
+(`formats.NvFp4Block.quantized`)."""
 
 
 def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, live: jax.Array | None = None

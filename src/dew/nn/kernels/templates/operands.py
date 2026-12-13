@@ -57,10 +57,10 @@ def staged_all(call: Issuing, operands: Sequence[tuple[jax.Array, Sequence[mosai
         return [_stage(call, *entry) for entry in parts]
 
 
-def _in_memory(x) -> bool:
+def in_memory(x) -> bool:
     """Whether operand `x` is a tile in shared memory already (`Parts`, or one read transposed), which its
     product reads staging nothing."""
-    return isinstance(x, Parts) or (isinstance(x, product.Transposed) and _in_memory(x.value))
+    return isinstance(x, Parts) or (isinstance(x, product.Transposed) and in_memory(x.value))
 
 
 def _transposed(ref):
@@ -249,12 +249,12 @@ class Issuer:
         for found in entries:
             for at, entry in enumerate(found):
                 if (isinstance(entry, product.Blocks) or isinstance(entry[1], product.Scaled)
-                        or (isinstance(self.buffers.get(entry[0]), int) and not _in_memory(entry[1]))):
+                        or (isinstance(self.buffers.get(entry[0]), int) and not in_memory(entry[1]))):
                     return tuple(functools.partial(self.summed, group) for group in entries)
                 _, lhs, rhs = entry
                 if at == 0:
                     shapes.append((lhs.shape[0], rhs.shape[1]))
-                staged |= not (_in_memory(lhs) and _in_memory(rhs))
+                staged |= not (in_memory(lhs) and in_memory(rhs))
         issues = tuple(functools.partial(self._issue, found) for found in entries)
         return self.call.family.summed_together(tuple(shapes), issues, apart=staged)
 

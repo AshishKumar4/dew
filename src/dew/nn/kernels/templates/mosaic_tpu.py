@@ -194,6 +194,21 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         del layout
         return value
 
+    def row_shifted(self, tile, shift, *, period: int, interpret: bool) -> jax.Array:
+        # No register shuffle on a core: the rows moved by a product with the shift's 0/1 matrix within each
+        # `period`-row group (a power of two), at fp32's whole precision, each row one input row exactly and
+        # zero where its source leaves its group.
+        from dew.algebra.error import mosaic_tpu_fp32_precision
+
+        del interpret
+        assert period & (period - 1) == 0, period
+        rows, columns = tile.shape
+        row = lax.broadcasted_iota(jnp.int32, (rows, rows), 0)
+        source = lax.broadcasted_iota(jnp.int32, (rows, rows), 1)
+        moved = ((source == row - shift) & ((source & -period) == (row & -period))).astype(jnp.float32)
+        return lax.dot(moved, tile.astype(jnp.float32),
+                       precision=mosaic_tpu_fp32_precision(rows, rows, columns)).astype(tile.dtype)
+
     def scalar_of(self, ref) -> jax.Array:
         # A scalar a core's scalar unit reads: its first entry copied into SMEM.
         return swizzling.run_scoped(lambda held: (pltpu.sync_copy(ref.at[pl.ds(0, 1)], held), held[0])[1],

@@ -107,8 +107,10 @@ class Allocations:
         consumers = tiles.warpgroups
         staging = tuple(family.output_staging(self.outputs, consumers, tiles.staging, whole=self.whole))
         rewrites = tuple(tiles.stages for _ in self.blocks) if rewritten else ()
+        # A claimed tile's launch scopes its claims and the launch control's answers (`Tiles.claimed`).
+        claimed = ("tiles",) if tiles.claimed else ()
         persisted, addresses = family.persist_scratch(consumers, rewrites, pingpong=tiles.pingpong,
-                                                      exchanged=self.exchanged)
+                                                      exchanged=self.exchanged, claimed=claimed)
         streams = family.streams(self.blocks, tiles.stages, tiles.sharing,
                                  multicast=multicast(tiles, family, self.shared), gathered=self.gathered,
                                  joined=operand_streams(rewritten))

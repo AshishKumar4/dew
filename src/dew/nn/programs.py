@@ -28,6 +28,7 @@ from jax._src import (
     dtypes,
     effects as jax_effects,
     mesh as mesh_lib,
+    util as jax_util,
     xla_metadata as jax_xla_metadata,
 )
 from jax._src.callback import io_callback_p, pure_callback_p
@@ -41,6 +42,7 @@ from jax.core import ShapedArray, Tracer
 from jax.extend.backend import backends
 
 from dew._devices import _lowering_target
+from dew.nn.derivative_kinds import Ordered, marked_call_p
 
 
 def holes[Tree, Leaf](tree: Tree, selected: Callable[[Leaf], bool] | Sequence[bool],
@@ -704,7 +706,8 @@ MOVES = frozenset({"name", "sharding_constraint", "mesh_cast", "reshard", "devic
 on as it is: a name a checkpoint saves it by, a placement."""
 
 
-def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dtype | None]:
+def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
+                 alone: bool = False) -> list[np.dtype | None]:
     """For each of `invars`, the one float dtype narrower than its own that every read of it converts it to
     before it computes with it, so a copy of it rounded to that dtype reads alike bit for bit (a gathered
     block's matrix, `dew.nn.backbones.looping`); None where a read computes with it as it is, converts it
@@ -715,43 +718,142 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dty
     its primal reads it (`called`): its rule differentiates what its primal computes, so handed the
     rounded copy its primal reads it differentiates that (a Dew product's declared tangent). Each
     program's reads are indexed once and each value's followed once, however many inputs reach it (an
-    unrolled block's layers)."""
-    indexed = functools.cache(_readers)
+    unrolled block's layers).
+
+    `alone`: the copy's cotangent is also the input's whole gradient, the cast's (a trainer's narrow copies,
+    `dew.training.narrow`), so no cotangent of it may sum in the narrow dtype: each value its reads reach is
+    read once and never returned; a loop reads it as its stacked input, each iteration a slice, or as a
+    constant or carry of one iteration alone; it moves only as a stack of layers is built (`_STACKING`),
+    neither its elements repeated nor joined with any value but another of `invars` read alike; no
+    per-shard map reads it; and a custom derivative's operand is followed out of the output its rule
+    returns it at (`formed_outputs`), never into its primal, whose cotangent is the rule's."""
+    indexed = readers
+
+    def grown(held: frozenset, out: jcore.Var) -> frozenset:
+        return held | {out} if alone else held
+
+    bound: dict[tuple[int, frozenset], frozenset] = {}
+
+    def held_within(body: jcore.Jaxpr, equation: jcore.JaxprEqn, held: frozenset) -> frozenset:
+        # The values of `held` the programs `equation` runs bind, each an operand read there alone: once a
+        # call and its held values (several weights entering one call read it alike). A branch binds none:
+        # another branch may keep one of them in its own dtype, beside whose copy this one would join it.
+        if equation.primitive is jax.lax.cond_p:
+            return frozenset()
+        key = (id(equation), held)
+        if key not in bound:
+            bound[key] = frozenset(
+                inner for index, operand in enumerate(equation.invars)
+                if isinstance(operand, jcore.Var) and operand in held and _read_once(indexed(body), operand)
+                for _, inner in _within(equation, (index,), alone=True) or ())
+        return bound[key]
 
     @functools.cache
-    def reads(body: jcore.Jaxpr, var: jcore.Var) -> frozenset:
+    def reads(body: jcore.Jaxpr, var: jcore.Var, held: frozenset) -> frozenset:
         # Beside the dtypes, `_Returned(k)` where `body` returns `var` as its `k`th result: its caller's.
+        # Under `alone`, `held` is the values of `invars` in `body` and what moved them whole.
+        readers = indexed(body).get(var, ())
+        if alone and readers and not _read_once(indexed(body), var):
+            return frozenset({None})
         found = set()
-        for equation, positions in indexed(body).get(var, ()):
+        for equation, positions in readers:
             if equation is None:
                 found |= {_Returned(index) for index, out in enumerate(body.outvars) if out is var}
             elif equation.primitive is jax.lax.convert_element_type_p:
                 wide, narrow = dtype_of(var), np.dtype(equation.params["new_dtype"])
                 if narrow == wide:
-                    found |= reads(body, equation.outvars[0])
+                    found |= reads(body, equation.outvars[0], grown(held, equation.outvars[0]))
                 else:
                     found.add(narrow if wide is not None and narrower(narrow, wide) else None)
             elif (_is("rearranges", equation.primitive) and equation.primitive is not jax.lax.sort_p) or (
                     equation.primitive.name in MOVES):
+                if alone and (equation.primitive not in _STACKING or not _moved_whole(equation, held,
+                                                                                     indexed(body))):
+                    found.add(None)
+                    continue
                 moved = ([equation.outvars[index] for index in positions]
                          if len(equation.outvars) == len(equation.invars) else equation.outvars)
                 for out in moved:
-                    found |= reads(body, out)
-            elif (inner := _within(equation, positions)) is None:
+                    found |= reads(body, out, grown(held, out))
+            elif alone and own_derivative(equation.primitive):
+                position = formed_outputs(equation).get(positions[0])
+                returned = None if position is None else equation.outvars[position]
+                found |= {None} if returned is None else reads(body, returned, grown(held, returned))
+            elif (inner := _within(equation, positions, alone=alone)) is None:
                 found.add(None)
             else:
                 # A call's, a branch's or a per-shard map's result is its equation's own, which the program
                 # reads on; a loop's is its carry or its stacked output, read whole.
                 passes = equation.primitive is not jax.lax.scan_p
-                for program, held in inner:
-                    for read in reads(program, held):
+                within = held_within(body, equation, held) if alone else held
+                for program, value in inner:
+                    for read in reads(program, value, within):
                         if not isinstance(read, _Returned):
                             found.add(read)
                         else:
-                            found |= reads(body, equation.outvars[read.result]) if passes else {None}
+                            found |= reads(body, equation.outvars[read.result], held) if passes else {None}
         return frozenset(found)
 
-    return [_narrowest(reads(jaxpr, var)) for var in invars]
+    weights = frozenset(invars) if alone else frozenset()
+    return [_narrowest(reads(jaxpr, var, weights)) for var in invars]
+
+
+_STACKING = frozenset({jax.lax.stack_p, jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p,
+                       jax.lax.concatenate_p, jax.lax.optimization_barrier_p})
+"""The moves `narrow_reads` follows `alone`: those a scanned run builds its layers' weights' stack with, each
+element of the result one of its operands', so a cast of the result is the stack of their casts and its
+cotangent's slices are theirs, and a barrier, which hands each operand on as it is."""
+
+
+def _moved_whole(equation: jcore.JaxprEqn, held: frozenset, readers: Mapping) -> bool:
+    """Whether `equation`, which moves elements (`narrow_reads`), moves each of its operands' elements once
+    into its results, and joins none with a value outside `held` or one read elsewhere: the cotangent of
+    each element is then the one of the result it moved to (`narrow_reads`' `alone`)."""
+    operands = [atom for atom in equation.invars if isinstance(atom, jcore.Var)]
+    avals = [atom.aval for atom in (*operands, *equation.outvars)]
+    sizes = [math.prod(aval.shape) for aval in avals if isinstance(aval, ShapedArray)]
+    if len(operands) != len(equation.invars) or len(sizes) != len(avals):
+        return False
+    if len(equation.outvars) != len(operands) and len(operands) > 1 and not all(
+            operand in held and _read_once(readers, operand) for operand in operands):
+        return False
+    return sum(sizes[:len(operands)]) == sum(sizes[len(operands):])
+
+
+def formed_outputs(equation: jcore.JaxprEqn) -> dict[int, int]:
+    """The outputs tied to each operand, empty for an ordinary call."""
+    body = called(equation) if own_derivative(equation.primitive) else None
+    return {} if body is None else _formed_outputs(body)
+
+
+@jax_util.weakref_lru_cache
+def _formed_outputs(body: jcore.Jaxpr) -> dict[int, int]:
+    """Map a layer tie's operands to the surviving results of its custom derivative.
+
+    JAX keeps every input to a custom JVP for its tangent rule. Dead-code elimination can drop
+    arbitrary primal results and the corresponding inputs of the inner ordered span.
+    """
+    if len(body.eqns) != 1:
+        return {}
+    span, = body.eqns
+    if span.primitive is not marked_call_p or not isinstance(span.params["kind"], Ordered):
+        return {}
+    inner = called(span)
+    if inner is None:
+        return {}
+    inputs = dict(zip(inner.invars, span.invars, strict=True))
+    returned = {out: inputs[value] for out, value in zip(span.outvars, inner.outvars, strict=True)
+                if isinstance(value, jcore.Var) and value in inputs}
+    positions = {returned[value]: index for index, value in enumerate(body.outvars)
+                 if isinstance(value, jcore.Var) and value in returned}
+    return {index: positions[var] for index, var in enumerate(body.invars) if var in positions}
+
+
+def _read_once(readers: Mapping, var: jcore.Var) -> bool:
+    """Whether one operand of one equation reads `var` (`readers`'), its program returning it
+    nowhere."""
+    held = readers.get(var, ())
+    return len(held) == 1 and held[0][0] is not None and len(held[0][1]) == 1
 
 
 class _Returned(NamedTuple):
@@ -766,9 +868,11 @@ def _narrowest(found: frozenset) -> np.dtype | None:
     return next(iter(held)) if len(held) == 1 and None not in held else None
 
 
-def _readers(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, list[tuple[jcore.JaxprEqn | None, tuple[int, ...]]]]:
+@jax_util.weakref_lru_cache
+def readers(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, list[tuple[jcore.JaxprEqn | None, tuple[int, ...]]]]:
     """Each variable `jaxpr` reads, with each equation reading it and the operand positions it takes it at,
-    and a None reader where `jaxpr` returns it (`narrow_reads`)."""
+    and a None reader where `jaxpr` returns it (`narrow_reads`), once a program: the keys every value it
+    reads at all (`dew.training.narrow.program_reads`' `read`). Read, never written."""
     readers: dict = {}
     for out in jaxpr.outvars:
         if isinstance(out, jcore.Var):
@@ -789,16 +893,21 @@ def narrower(narrow: np.dtype, wide: np.dtype) -> bool:
             and narrow.itemsize < wide.itemsize)
 
 
-def _within(equation: jcore.JaxprEqn, positions: Sequence[int]) -> list[tuple[jcore.Jaxpr, jcore.Var]] | None:
+def _within(equation: jcore.JaxprEqn, positions: Sequence[int], *,
+            alone: bool = False) -> list[tuple[jcore.Jaxpr, jcore.Var]] | None:
     """The values each of `equation`'s operands at `positions` is within the programs it runs, each with its
     program, where each is read there as it is given: a call's operand, a loop's constant or input (each
     iteration's slice of it), a branch's operand, a per-shard map's (each shard's part); None for a loop's
-    carry, a branch's index or any other operation."""
+    carry, a branch's index or any other operation. `alone` (`narrow_reads`'): a loop's constant or carry
+    where it runs one iteration alone, and no per-shard map's operand."""
     if (body := called(equation)) is not None:
         return [(body, body.invars[index]) for index in positions]
     if equation.primitive is jax.lax.scan_p:
         body, (consts, carry) = scan_body(equation).jaxpr, scan_counts(equation)
-        if any(consts <= index < consts + carry for index in positions):
+        # Every iteration reads a constant or a carry whole, summing their cotangents across iterations.
+        looped = [index for index in positions if index < consts + carry]
+        if (any(index >= consts for index in looped) if not alone
+                else looped and equation.params["length"] != 1):
             return None
         return [(body, body.invars[index]) for index in positions]
     if equation.primitive is jax.lax.cond_p:
@@ -806,7 +915,7 @@ def _within(equation: jcore.JaxprEqn, positions: Sequence[int]) -> list[tuple[jc
             return None
         return [(branch.jaxpr, branch.jaxpr.invars[index - 1]) for branch in branches(equation)
                 for index in positions]
-    if equation.primitive.name == "shard_map":
+    if equation.primitive.name == "shard_map" and not alone:
         body = equation.params["jaxpr"]
         return [(body, body.invars[index]) for index in positions]
     return None

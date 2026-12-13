@@ -52,7 +52,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn, traverse_util
 from flax.core import meta
-from flax.linen.dtypes import promote_dtype
+from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.linen.module import Interceptor
 from flax.nnx import bridge
 
@@ -93,6 +93,8 @@ from dew.nn.flops import (
 )
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
+from dew.nn.kernels.projections import recipe_takes
+from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import accumulated, at_least_fp32, biased, exact_float32, float32_dot_general
 from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
 from dew.nn.protocols import (
@@ -967,11 +969,11 @@ class _Branch:
 
     def _fused(self, module: nn.Module, x: jax.Array, target: Target) -> jax.Array | None:
         """The site's adapted output as one template product (`low_rank.low_rank`, row 1304) where its
-        selector names it (`low_rank.LOW_RANK`: by name until a receipt qualifies it) and the site is a plain
-        dense layer it takes: initialized, its kernel a matrix, a product of its own (no quantizing product
-        class), no adapter set's rows, no dropout drawn on the branch; its operands promoted as the layer
-        promotes them, its bias added after. None everywhere else, where the base product and the update run
-        apart."""
+        selector takes it (`low_rank.LOW_RANK`: wherever the run's recipe takes none of it) and the site is a
+        plain dense layer it takes: initialized, its kernel a matrix, a product of its own (no quantizing
+        product class), no adapter set's rows, no dropout drawn on the branch; its operands promoted as the
+        layer promotes them, its bias added after. None everywhere else, where the base product and the
+        update run apart."""
         if (self.bound.names or not _plain_dense(module) or module.is_initializing()
                 or not module.has_variable("params", "kernel")):
             return None
@@ -982,13 +984,16 @@ class _Branch:
         if (kernel.ndim != 2
                 or not all(module.has_variable("params", factor) for factor in LOW_RANK_FACTORS)
                 or module.dot_general_cls is not None
-                or module.dot_general not in (None, float32_dot_general)):
-            return None
-        if selection.select(low_rank.LOW_RANK, None).kernel != "fused":
+                or module.dot_general not in (None, float32_dot_general)
+                or module.promote_dtype is not promote_dtype):
             return None
         a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
-        # Promoted as the layer promotes its operands and bias, and the adapter its factors (`_low_rank`).
+        # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
+        dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
+        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, launched_whole(x, kernel, a, b, bias))
+        if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
+            return None
         x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
         rows = x.reshape(-1, x.shape[-1])
         out = low_rank.low_rank(rows, kernel, a, b, _scale(target, self.rslora), out_dtype=x.dtype,

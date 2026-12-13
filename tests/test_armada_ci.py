@@ -44,6 +44,36 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
     assert (tmp_path / "artifacts" / stall).read_text().endswith("blocked read")
 
 
+def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
+    """A stalled pytest's record tells a process still computing from a stalled one (`stalls.activity`): its
+    main thread waiting on another's result, as pytest waits on an XLA computation's buffer, sleeps in the
+    kernel and uses next to no CPU over the watch, the thread computing it does (rows 5452, 5454: a dump of
+    Python threads alone showed the wait, never whether XLA's threads computed). The computing thread is named
+    past the kernel's 15 bytes (prctl's PR_SET_NAME, 15), its name cut mid-character, as a thread's may be."""
+    source = ("import ctypes, sys, threading\n\n\ndef spin(started):\n"
+              "    ctypes.CDLL(None).prctl(15, ('\\u00e9' * 9).encode())\n    started.set()\n"
+              "    while True:\n        pass\n\n\n"
+              "started = threading.Event()\n"
+              "spinning = threading.Thread(target=spin, args=(started,), daemon=True)\n"
+              "spinning.start()\nstarted.wait()\nprint(spinning.native_id, flush=True)\nsys.stdin.read()\n")
+    process = subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               text=True)
+    try:
+        computing = int(process.stdout.readline())
+        pid = tmp_path / "pid"
+        pid.write_text(str(process.pid))
+        threads = {thread.tid: thread for thread in ci.stalls.activity(pid)}
+    finally:
+        process.kill()
+        process.wait()
+    # The waiting thread sleeps in the kernel, and the computing one used ten times its CPU at least: a
+    # sleeping thread may be charged a clock tick (0.01 s) on a busy host, so no reading of its time is
+    # exactly none (train 805: 0.01 s against the computing thread's 1.0).
+    waiting, spinning = threads[process.pid], threads[computing]
+    assert (waiting.state, waiting.waits != "0") == ("S", True), waiting
+    assert spinning.cpu >= 10 * max(waiting.cpu, 0.01), (spinning, waiting)
+
+
 def test_a_collect_task_rows_each_file_red_where_it_would_not_import(ci, tmp_path):
     """The newest Python's collect-only task turns a file's row red where
     the file does not import or skips on a missing import, and keeps one
@@ -968,3 +998,33 @@ def test_gpu_prepare_planning_collects_without_markexpr_and_replays_broken_files
     assert base_row["name"] == miss_entry["rows"][0] and base_row["exitCode"] == 0
 
 
+
+
+def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(
+        ci, tmp_path, monkeypatch, capsys):
+    """`ci.py partition VERDICT COLLECTED...`: a whole run's rows on the floor Python against what pytest
+    collects: green where each collected test is in one row (a split file's groups and a site's judge
+    together, a file CI runs apart left out), and exit 1 naming the file and the tests where one is in no row,
+    in two, or in a row and not collected."""
+    listed = tmp_path / "collected.txt"
+    # A file CI runs apart, as ci.py names them (`SKIPPED`), whichever files those are.
+    apart = sorted(ci.SKIPPED)[0]
+    listed.write_text("tests/test_a.py::test_one\ntests/test_a.py::test_two[x]\ntests/test_b.py::test_site\n"
+                      f"{apart}::test_apart\n\n3 tests collected in 1.0s\n")
+
+    def judged(rows: list[dict]) -> tuple[int, list[str]]:
+        (tmp_path / "verdict.json").write_text(json.dumps({"rows": rows}))
+        monkeypatch.setattr(sys, "argv", ["ci.py", "partition", str(tmp_path / "verdict.json"), str(listed)])
+        return ci.main(), capsys.readouterr().out.splitlines()[1:]
+
+    whole = [{"name": "3.12:tests/test_a.py#1/2", "tests": {"tests/test_a.py::test_one": 1.0}},
+             {"name": "3.12:tests/test_a.py#2/2", "tests": {"tests/test_a.py::test_two[x]": 1.0}},
+             {"name": "3.12:tests/test_b.py#test_site", "tests": {"tests/test_b.py::test_site": 9.0}},
+             {"name": "3.14:tests/test_a.py", "tests": {"tests/test_a.py::test_one": 1.0}},
+             {"name": "3.12-test_b-0123456789ab-draws-0-8"}]
+    assert judged(whole) == (0, [])
+    assert judged([whole[0], whole[0], *whole[2:], {"name": "3.12:tests/test_c.py", "tests": {
+        "tests/test_c.py::test_gone": 1.0}}]) == (1, [
+            "tests/test_a.py: 1 of its 2 tests collected and in no row: test_two[x]",
+            "tests/test_a.py: 1 of its 2 tests in two rows: test_one",
+            "tests/test_c.py: 1 of its 0 tests in a row and not collected: test_gone"])

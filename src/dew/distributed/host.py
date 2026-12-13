@@ -327,6 +327,14 @@ class Held:
         """Keep the copy for the next placement."""
 
 
+def released(trees) -> None:
+    """Delete every buffer of `trees`, which nothing reads again: what a step lets go of before the next is
+    planned or built, so the devices hold none of it beside what replaces it. An array already deleted stays
+    so (`Array.delete` returns at once)."""
+    for leaf in jax.tree.leaves(trees):
+        leaf.delete()
+
+
 def snapshot[T](tree: T) -> Callable[[], T]:
     """Copy `tree`'s arrays, this process's shards of each, to host memory
     (`Held`), a random key as its key data, and return what puts a fresh copy

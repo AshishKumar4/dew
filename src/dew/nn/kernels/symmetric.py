@@ -6,7 +6,8 @@ rows 11941, 12485), each with its reverse mode."""
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING
+import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -19,25 +20,23 @@ from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import at_least_fp32, exact_products
 from dew.nn.sharding import explicit_spec
 
-if TYPE_CHECKING:
-    from .templates import base
-
-
 SYRK_ROW = 'ledger 11941'
 
 
 @dataclasses.dataclass(frozen=True)
 class SyrkCase:
-    """A symmetric Gram or polynomial product as `SYRK` reads it: operand/output dtypes, bound `Template`
-    call, and trace flags (`no_x64`, `no_auto`, `precision_ok`)."""
+    """A symmetric Gram or polynomial product as `SYRK` reads it: operand/output dtypes, trace flags
+    (`no_x64`, `no_auto`, `precision_ok`), and its launch's two questions over one derived tile, each asked
+    only once the requirements before it take the call: whether the measured rule admits it (`measured`,
+    `syrk.measured`) and whether the launch certifies it (`certified`, `MosaicSyrk.holding`)."""
 
     dtype: jnp.dtype
     out_dtype: jnp.dtype
-    call: base.Call
+    measured: Callable[[], bool]
+    certified: Callable[[], bool]
     no_x64: bool = True
     no_auto: bool = True
     precision_ok: bool = True
-    measured: bool = False
 
 SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
     selection.Kernel('mosaic', (
@@ -57,11 +56,11 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
             'sharding', lambda case: case.no_auto,
             "automatic mesh axes keep XLA's dot outside per-shard launch", SYRK_ROW),
         selection.Requirement(
-            'measured', lambda case: case.measured, "no receipt has Mosaic SYRK beat XLA's batched dot at "
+            'measured', lambda case: case.measured(), "no receipt has Mosaic SYRK beat XLA's batched dot at "
             "this product's generation, dtype and shape class (`syrk.measured`: whole-tile "
             "bf16 Grams and polynomials on sm80 and sm90)", SYRK_ROW, kind='measured'),
         selection.Requirement(
-            'launch', lambda case: case.call.eligible('mosaic'),
+            'launch', lambda case: case.certified(),
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
     selection.Kernel('xla', (), generic=True)))
 """Symmetric Gram/polynomial selector (`symmetric_gram`, `symmetric_polynomial`), its own choice (`syrk`, row
@@ -145,7 +144,6 @@ def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpo
     polynomial's (its `coeffs`) admitted unnamed only where its caller states its operand `symmetric`, a
     Gram always; whole where its launch reads the operand and the coefficients whole (`launched_whole`)."""
     has_poly = coeffs is not None
-    from .templates import base
     from .templates.gemm import syrk as syrk_mod
 
     out_dtype = jnp.dtype(out_dtype)
@@ -157,15 +155,25 @@ def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpo
     launched = (operand,) if coeffs is None else (operand, coeffs)
     with xla_products.committed_context(launched), xla_products.interpreted_context(interpret_on_cpu):
         interpreting = xla_products.interpreted(interpret_on_cpu)
-        call = base.call((syrk_mod.MOSAIC_SYRK,), flat, poly_spec, transpose=transpose,
-                         out_dtype=out_dtype.name, interpret=interpreting)
-        admitted = (not interpreting and symmetric
-                    and syrk_mod.measured(generation.gpu_target(), flat.shape, op_dtype, transpose=transpose,
-                                          out_dtype=out_dtype, polynomial=has_poly))
-        case = SyrkCase(op_dtype, out_dtype, call, no_x64=not jax.config.jax_enable_x64,
-                        no_auto=launched_whole(*launched),
-                        precision_ok=exact_products(precision, op_dtype),
-                        measured=admitted)
+        target = generation.gpu_target()
+        bound = syrk_mod.MOSAIC_SYRK.bind(flat, poly_spec, transpose=transpose, out_dtype=out_dtype.name,
+                                          interpret=interpreting)
+
+        # The launch's tile, derived once for both questions (`derivable`), and only where one is asked.
+        @functools.cache
+        def plan():
+            return syrk_mod.MOSAIC_SYRK.derivable(bound, target)
+
+        def measured() -> bool:
+            return (not interpreting and symmetric
+                    and syrk_mod.measured(target, flat.shape, op_dtype, plan, transpose=transpose,
+                                          out_dtype=out_dtype))
+
+        def certified() -> bool:
+            return syrk_mod.MOSAIC_SYRK.holding(bound, target, plan()) is not None
+
+        case = SyrkCase(op_dtype, out_dtype, measured, certified, no_x64=not jax.config.jax_enable_x64,
+                        no_auto=launched_whole(*launched), precision_ok=exact_products(precision, op_dtype))
         return selection.select(SYRK, case).kernel == 'mosaic'
 
 

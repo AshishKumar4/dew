@@ -146,7 +146,7 @@ def training():
         execute(client, CAPS)
         lines = execute(client, TRAINING_PROBE).splitlines()
         assert lines[0] == "Live run: batch 64 -> 8, so it fits a shared 4-vCPU host.", lines
-        assert lines[1] == ("Live run: steps 1000 -> 20, log_every 100 -> 5, "
+        assert lines[1] == ("Live run: steps 1000 -> 20, log_every (its default) -> 5, "
                             "so it finishes in about two minutes."), lines
     finally:
         client.stop_channels()

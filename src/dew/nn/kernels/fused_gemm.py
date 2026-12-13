@@ -40,7 +40,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
@@ -53,7 +53,7 @@ from jax.extend import core as jax_core
 from jax.extend.core import primitives
 
 from dew import _cache, algebra
-from dew.algebra import cost as algebra_cost, program as algebra_program
+from dew.algebra import bits, cost as algebra_cost, program as algebra_program
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -61,8 +61,9 @@ from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, 
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import base, cost, emission
-from dew.nn.kernels.templates.gemm import pricing, rows_permuted
+from dew.nn.kernels.templates.gemm import locality, pricing, quantized, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import (
+    ColumnLocal,
     StatedEpilogue,
     StatedPrologue,
     consumer_form,
@@ -70,6 +71,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     prologue_form,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels.templates.product import declared as declared_product
 from dew.nn.sharding import computed_from
 
 if TYPE_CHECKING:
@@ -159,10 +161,12 @@ def _fuse(region, inputs):
         _FUSING.reset(fusing)
 
 
-_FUSIBLES: contextvars.ContextVar[list | None] = contextvars.ContextVar('fused_gemm_fusibles', default=None)
+_FUSIBLES: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_fusibles', default=None))
 """The fusible products a region makes while `fused` traces it."""
 
-_FUSING: contextvars.ContextVar[bool] = contextvars.ContextVar('fused_gemm_fusing', default=False)
+_FUSING: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_fusing', default=False))
 """Whether `fused` fuses the region traced here (`fuser.fuse`): its trace of the region reads the fusible's
 output types alone, and the fuser calls the fusible's function afresh with the fusions it finds
 (`fuse_jaxpr`), so the product traced within the region is unbuilt (`gemm.unbuilt`), its launch built by
@@ -270,7 +274,8 @@ class Formed:
     side_bytes: float
 
 
-_PRICED: contextvars.ContextVar[list | None] = contextvars.ContextVar('fused_gemm_priced', default=None)
+_PRICED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_priced', default=None))
 """The regions `_product` traces while `analysis` collects them."""
 
 
@@ -413,36 +418,33 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     if out_fusion is None:
         return plain()
-    consumer, values, prefetch = fuser.get_fusion_values(out_fusion, acc)
+    consumer, given, prefetch = fuser.get_fusion_values(out_fusion, acc)
+    # A consumer ending in a stated block-scaled quantize (`_quantizing`): the epilogue its program before
+    # the quantize, the stage's codec after it, over the captured values that program reads.
+    traced = jax.make_jaxpr(consumer, return_shape=True)(given, acc)
+
+    def summed(outputs: tuple) -> bool:
+        # Whether the product sums exactly when its launch's outputs are `outputs` (`product.declared`).
+        operands = (lhs.dtype, rhs.dtype)
+        return declared_product(lhs.dtype, precision, outputs=outputs, operands=operands).promoted
+
+    quantizing = None if prefetch else _quantizing(
+        *traced, acc, dense=dense and gather is None and scatter is None)
+    staged, values, traced = ((quantizing.head, quantizing.read(given), None)
+                              if isinstance(quantizing, Quantizing) else (consumer, given, traced))
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
-    named_consumer = consumer
-    consumer, names = _named(consumer, values, acc)
-    written, consumer, program = _rewritten_consumer(consumer, values, acc)
-    leaves, treedef = jax.tree.flatten(values)
-    axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch")
-                  if prefetch else _axes(consumer, values, acc))
+    staged, names = _named(staged, values, acc, traced)
+    quantizing = _summed_alike(quantizing, staged, values, acc, summed)
+    written, staged, program = _rewritten_consumer(staged, values, acc)
+    axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch") if prefetch
+                  else quantizing if isinstance(quantizing, Refusal) else _axes(staged, values, acc))
     if axes is None:
         # A consumer the launch takes not runs after the plain product, XLA's, unpriced, the program's
         # names where it wrote them.
-        return _rewritten_consumer(named_consumer, values, acc)[0](values, plain())
-    out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(consumer, values, acc))
-    value_types = tuple(jax.typeof(leaf) for leaf in leaves)
-    # Its stage and declared derivative, from the consumer's program the algebra pass rewrote
-    # (`_rewritten_consumer`), the launch takes as they are (`tuning.prepared_as`), stating what it
-    # computes (`hooks.consumer_form`), which a receipt keys the product's cell by.
-    # A dimension of one a captured array broadcasts its side drops, its tiles given it back (`_expanded`).
-    kept = tuple(tuple(dim for dim, axis in enumerate(leaf_axes) if axis is not None) for leaf_axes in axes)
-    epilogue = tuning.prepared_as(StatedEpilogue(_declared(
-        functools.partial(_tiled, consumer, treedef, value_types, kept, out_treedef, acc), written, treedef,
-        out_treedef, acc, value_types, kept), consumer_form(program, len(leaves))))
-    dtypes = tuple(leaf.dtype for leaf in out_leaves)
+        return _rewritten_consumer(consumer, given, acc)[0](given, plain())
+    epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef = _launched_epilogue(
+        staged, written, program, values, axes, names, acc, quantizing, given)
     several = len(dtypes) > 1
-    # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
-    # derivative under that name (`gemm`'s `named`), the consumer's outputs then the named values (`_named`).
-    outputs = len(out_leaves) - len(names)
-    sides = tuple(Side(leaf.reshape(tuple(leaf.shape[dim] for dim in dims)),
-                       tuple(axis for axis in leaf_axes if axis is not None))
-                  for leaf, leaf_axes, dims in zip(leaves, axes, kept, strict=True))
     if scatter is not None:
         # Epilogue runs before scatter: align post-scatter `'rows'` sides to pre-scatter row order.
         sides = _indexed_rows(sides, scatter)
@@ -462,13 +464,208 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         consumed, resident, forms = weighed(hooked)
         collected.append(Region(
             rows_count, lhs.shape[-1], width, jnp.dtype(lhs.dtype), jnp.dtype(out_dtype), precision,
-            operand_bytes, program,
-            float(sum(leaf.size * leaf.dtype.itemsize for leaf in leaves)),
-            float(sum(math.prod(out.shape) * out.dtype.itemsize for out in out_leaves)), formed, forms=forms,
+            operand_bytes, program, float(sum(side.value.size * side.value.dtype.itemsize for side in sides)),
+            float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
             resident=resident, permuted_bytes=0.0 if scatter is None else float(sum(
                 2 * side.value.size * side.value.dtype.itemsize + scatter.size * scatter.dtype.itemsize
                 for side in sides if 'rows' in side.axes))))
-    return jax.tree.unflatten(out_treedef, consumed if several else (consumed,))[0]
+    consumed = tuple(consumed) if isinstance(consumed, tuple) else (consumed,)
+    if isinstance(quantizing, Quantizing):
+        return quantizing.assembled(consumed[:outputs], *scale)
+    return jax.tree.unflatten(out_treedef, consumed)[0]
+
+
+def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, quantizing, given):
+    """The consumer as the launch's epilogue (`_product`'s): its hook, side operands, outputs' dtypes and
+    forms, the count of its outputs before the named values, the tensor scale it reads (NVFP4's quantizing
+    stage; none else), the program its launch prices and states, and its outputs' tree. Its stage and
+    declared derivative from the consumer's program the algebra pass rewrote (`_rewritten_consumer`), the
+    launch takes as they are (`tuning.prepared_as`), stating what it computes (`hooks.consumer_form`), which a
+    receipt keys the product's cell by; a quantizing one's (`Quantizing`) with the stage's codec after it
+    (`QuantizeStage.rows`), its outputs stored in the stage's forms."""
+    leaves, treedef = jax.tree.flatten(values)
+    out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(staged, values, acc))
+    value_types = tuple(jax.typeof(leaf) for leaf in leaves)
+    # A dimension of one a captured array broadcasts its side drops, its tiles given it back (`_expanded`).
+    kept = tuple(tuple(dim for dim, axis in enumerate(leaf_axes) if axis is not None) for leaf_axes in axes)
+    sides = tuple(Side(leaf.reshape(tuple(leaf.shape[dim] for dim in dims)),
+                       tuple(axis for axis in leaf_axes if axis is not None))
+                  for leaf, leaf_axes, dims in zip(leaves, axes, kept, strict=True))
+    dtypes = tuple(leaf.dtype for leaf in out_leaves)
+    # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
+    # derivative under that name (`gemm`'s `named`), the consumer's outputs then the named values (`_named`).
+    outputs = len(out_leaves) - len(names)
+    declared = _declared(functools.partial(_tiled, staged, treedef, value_types, kept, out_treedef, acc),
+                         written, treedef, out_treedef, acc, value_types, kept)
+    out_forms, scale = None, ()
+    if isinstance(quantizing, Quantizing):
+        # The quantize's values, the consumer's outputs' last, its codes and block scales in its forms;
+        # NVFP4's supplied tensor scale a side one a row (`quantized.QuantizedRows`').
+        stage, held = quantizing.stage, quantizing.held
+        dtypes = quantizing.stored(dtypes)
+        out_forms = (None,) * held + stage.forms + (None,) * len(names)
+        outputs += 1
+        if quantizing.scale is not None:
+            scale = (bits.nvfp4_given_scale(quantizing.scale(given)),)
+            sides = (*sides, Side(jnp.broadcast_to(scale[0], (acc.shape[0],)), ('rows',)))
+        program = _quantized_program(stage.rows(functools.partial(_head_outputs, staged, treedef), held,
+                                                acc.dtype), leaves, scale, acc)
+        # The consumer tiles itself at any block its analysis took (`_axes`: every captured array follows the
+        # tile, nothing reads its position), so it is column-local, rows too, and the launch reads its
+        # codec's blocks a chunk at a time (`hooks.ColumnLocal`, `QuantizedRows.fragment`).
+        declared = stage.rows(ColumnLocal(functools.partial(_last_first, declared), rows_local=True), held,
+                              acc.dtype)
+    epilogue = tuning.prepared_as(StatedEpilogue(declared, consumer_form(program, len(sides)), out_forms))
+    return epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef
+
+
+@dataclasses.dataclass(frozen=True)
+class Quantizing:
+    """A consumer whose last stage is a stated block-scaled quantize of a value it computes from the product
+    (`quantized.quantize_stage`: `formats.MxFp8.quantized`'s, `NvFp4Block.quantized`'s at a supplied tensor
+    scale), which the launch's epilogue takes whole (`_quantizing`): `head`, the consumer's program before
+    the quantize over the captured values it reads (`read`), its outputs the consumer's others (`held` of
+    them) then the quantize's values; the stage's codec after it in the launch (`QuantizeStage.rows`), its
+    codes and block scales stored in the stage's forms and read back as the quantize's own outputs
+    (`QuantizeStage.outputs`); `scale`, its tensor scale of the captured values (NVFP4's; None for none);
+    `places`, each of the consumer's outputs' place among the head's, or `-1 - k` for the quantize's `k`th;
+    `structure`, the consumer's outputs' tree."""
+
+    stage: quantized.QuantizeStage
+    head: Callable
+    reads: tuple[int, ...]
+    scale: Callable | None
+    places: tuple[int, ...]
+    structure: Any
+
+    @property
+    def held(self) -> int:
+        """The head's outputs before the quantize's values: the consumer's others."""
+        return sum(place >= 0 for place in self.places)
+
+    def stored(self, dtypes: tuple) -> tuple:
+        """The launch's outputs' dtypes from the head's (`dtypes`, the names' values past them, `_named`):
+        the quantize's value's place its codes' and its block scales' bytes."""
+        return (*dtypes[:self.held], jnp.dtype(jnp.uint8), jnp.dtype(jnp.uint8), *dtypes[self.held + 1:])
+
+    def read(self, values) -> tuple:
+        """The captured values the head reads, of the consumer's (`fuser.get_fusion_values`')."""
+        leaves = jax.tree.leaves(values)
+        return tuple(leaves[at] for at in self.reads)
+
+    def assembled(self, stored: Sequence[jax.Array], *scale: jax.Array):
+        """The consumer's outputs from the launch's (`stored`: the head's others, then the codes and block
+        scales as its forms store them) at the supplied tensor `scale` where it reads one."""
+        span = self.stage.outputs(stored[-2], stored[-1], *scale)
+        return jax.tree.unflatten(self.structure, [stored[place] if place >= 0 else span[-1 - place]
+                                                   for place in self.places])
+
+
+def _quantizing(closed, shapes, acc, *, dense: bool) -> Quantizing | Refusal | None:
+    """A consumer (`closed`, its program over its captured values then the product, `shapes` its outputs')
+    as a quantizing epilogue (`Quantizing`) where its program's last stage is a
+    stated block-scaled quantize of a value it computes from the product; the refusal where the launch takes
+    no such stage (a product or a quantized value wider than fp32, which the codec reads; a grouped
+    product's, whose scales no transposed store takes; a tensor scale reading the product, a reduction over
+    its whole first; the quantize's outputs read again, or a second quantize); None where it has none, its
+    program the epilogue as written."""
+    jaxpr = closed.jaxpr
+    product = jaxpr.invars[-1]
+    found = [(place, stage) for place, equation in enumerate(jaxpr.eqns)
+             if (stage := quantized.quantize_stage(equation, acc.shape)) is not None
+             and product in programs.read_by(jaxpr, equation.invars[:1])]
+    if not found:
+        return None
+    if len(found) > 1:
+        return Refusal('quantized_twice', "the consumer quantizes the product more than once")
+    [(place, stage)] = found
+    quantize = jaxpr.eqns[place]
+    made = set(quantize.outvars)
+    if max(jnp.dtype(acc.dtype).itemsize, jnp.dtype(programs.dtype_of(quantize.invars[0])).itemsize) > 4:
+        return Refusal('quantized_width', "the codec reads fp32 at most, not the product or the value it "
+                                          "quantizes")
+    if not dense:
+        return Refusal('quantized_grouped', "a quantizing epilogue stores its block scales transposed, as a "
+                                            "dense product's launch alone does")
+    if product in programs.read_by(jaxpr, quantize.invars[1:]):
+        return Refusal('quantized_scale',
+                       "the quantize's tensor scale reads the product, whole before a tile")
+    if any(var in made for equation in jaxpr.eqns[place + 1:] for var in equation.invars
+           if programs.computed(var)):
+        return Refusal('quantized_read', "the consumer reads the quantize's outputs past it")
+    returned = [var for var in jaxpr.outvars if not (programs.computed(var) and var in made)]
+    outvars = [*returned, quantize.invars[0]]
+    rest = programs.live([equation for at, equation in enumerate(jaxpr.eqns) if at != place], outvars)
+    needed = programs.read_by(jaxpr.replace(eqns=rest), outvars)
+    reads = tuple(at for at, var in enumerate(jaxpr.invars[:-1]) if var in needed)
+    debug = jax_core.DebugInfo("gemm_epilogue", "a quantizing consumer's stage", None, None)
+    head = jax_core.Jaxpr(programs.with_equations(jax_core.Jaxpr(
+        jaxpr.constvars, [*(jaxpr.invars[at] for at in reads), product], outvars, [], debug_info=debug),
+        rest), closed.consts)
+    scale = None
+    if stage.scaled:
+        given = quantize.invars[1]
+        scaled = jax_core.Jaxpr(jaxpr.constvars, jaxpr.invars[:-1], [given], [], debug_info=debug)
+        scale = functools.partial(_scaled, jax_core.Jaxpr(
+            programs.with_equations(scaled, programs.live(jaxpr.eqns[:place], [given])), closed.consts))
+    places, at = [], 0
+    for var in jaxpr.outvars:
+        if programs.computed(var) and var in made:
+            places.append(-1 - quantize.outvars.index(var))
+        else:
+            places.append(at)
+            at += 1
+    return Quantizing(stage, functools.partial(_head, head), reads, scale, tuple(places),
+                      jax.tree.structure(shapes))
+
+
+def _summed_alike(quantizing, staged, values, acc, summed: Callable[[tuple], bool]):
+    """A quantizing stage (`Quantizing`) whose launch's outputs, the names' values among them (`staged`'s,
+    `_named`), sum the product as its declared dtype does (`summed` of their dtypes, `product.declared`'s
+    exact sums), as it is; its refusal where they would sum it otherwise (an fp32 product above the default
+    precision read only through the quantize; a 16-bit one an fp32 named value would promote); any other
+    stage as given."""
+    if not isinstance(quantizing, Quantizing):
+        return quantizing
+    launched = quantizing.stored(tuple(leaf.dtype for leaf in jax.tree.leaves(jax.eval_shape(staged, values,
+                                                                                              acc))))
+    if summed((acc.dtype,)) == summed(launched):
+        return quantizing
+    return Refusal('quantized_sums', "the launch's outputs would sum the product otherwise than its declared "
+                                     "dtype does")
+
+
+def _head(closed, values: tuple, acc):
+    """A quantizing consumer's program before its quantize (`Quantizing.head`) over the captured values it
+    reads and the product: its other outputs, then the quantize's values."""
+    return tuple(jax_core.jaxpr_as_fun(closed)(*values, acc))
+
+
+def _scaled(closed, values):
+    """A quantizing consumer's tensor scale (`Quantizing.scale`) of its captured values."""
+    return jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves(values))[0]
+
+
+def _last_first(function, *args):
+    """`function` of its last argument first, then the others: an epilogue of the product then its side tiles
+    (`_declared`'s) as a quantizing stage calls its consumer, its sides then the product
+    (`quantized.QuantizedRows`)."""
+    return function(args[-1], *args[:-1])
+
+
+def _head_outputs(staged, treedef, *args) -> tuple:
+    """A quantizing consumer's program before its quantize (`staged`, its calls opened) over its captured
+    values and the product last, its outputs as a tuple: what its launch prices (`_quantized_program`)."""
+    *values, product = args
+    return tuple(jax.tree.leaves(staged(jax.tree.unflatten(treedef, values), product)))
+
+
+def _quantized_program(epilogue: quantized.QuantizedRows, leaves: list, scale: tuple, acc) -> jax_core.Jaxpr:
+    """A quantizing epilogue's program on whole arrays (its captured arrays, its tensor scale one a row where
+    it reads one, then the product), the consumer's before the quantize then the codec's: the work its launch
+    prices (`Region.consumers`) and the consumers it states (`hooks.consumer_form`)."""
+    scales = tuple(jax.ShapeDtypeStruct((acc.shape[0],), jnp.float32) for _ in scale)
+    return jax.make_jaxpr(lambda *arrays: epilogue(arrays[-1], *arrays[:-1]))(*leaves, *scales, acc).jaxpr
 
 
 @dataclasses.dataclass(frozen=True)
@@ -615,13 +812,14 @@ def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct,
                 Realization(tiled, kind=KernelGlue()))
 
 
-def _named(consumer, values, acc):
+def _named(consumer, values, acc, traced: tuple | None = None):
     """`consumer` with the values its program names (`checkpoint_name`, a gate's projection before its
     SwiGLU) as outputs after its own, unnamed in it, and their names in order: `consumer(values, acc)` gives
     `(outputs, named)`. A launch's body runs no name (Mosaic's lowering has no rule for one); the launch's
     derivative names its outputs (`gemm`'s `named`), so a remat policy keeping a name keeps that output and
-    the reverse pass recomputes no product (row 7131)."""
-    closed, shapes = jax.make_jaxpr(consumer, return_shape=True)(values, acc)
+    the reverse pass recomputes no product (row 7131). `traced`, where given, the consumer's program and
+    outputs' shapes as its caller traced it (`jax.make_jaxpr`'s), read in place of a trace of its own."""
+    closed, shapes = traced or jax.make_jaxpr(consumer, return_shape=True)(values, acc)
     jaxpr = closed.jaxpr
     aliases, eqns, names, kept = {}, [], [], []
     for eqn in jaxpr.eqns:
@@ -662,9 +860,11 @@ def _split(producer, values):
     def flat(*leaves):
         return producer(jax.tree.unflatten(treedef, list(leaves)))
 
-    # The producer as the algebra pass rewrites it, before the fuser stages it (docs/design/algebra.md §2).
+    # The producer as the algebra pass rewrites it, before the fuser stages it (docs/design/algebra.md §2);
+    # a fused norm's launch it reads opened to its meaning where its rows are the operand's (`_opened`).
     source = jax.make_jaxpr(algebra.rewritten(flat))(*leaves)
-    closed = jax.make_jaxpr(functools.partial(_inlined, source))(*leaves)
+    operand = tuple(programs.shape_of(source.jaxpr.outvars[0])) if len(source.jaxpr.outvars) == 1 else None
+    closed = jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves)
     jaxpr = closed.jaxpr
     [out] = jaxpr.outvars
     shape = programs.shape_of(out)
@@ -778,13 +978,30 @@ def _whole_value(flat, leaves: tuple, places: tuple, shapes: tuple, base, *sides
     return flat(*inputs)
 
 
-def _inlined(closed, *args):
+def _inlined(closed, *args, operand: tuple | None = None):
     """`closed` evaluated with every call (`dew.nn.programs.called`: a jitted, checkpointed or
     custom-derivative call, as Dew's own norms are) run in its caller (`dew.nn.programs.flattened`, the one
     opener of calls the region's pricing reads too), so the split sees a norm's statistics however its
-    producer wraps them: their values are their bodies'; their derivatives stay the producer's
+    producer wraps them: their values are their bodies', a fused norm's launch normalizing the product's
+    `operand` rows (its shape, `_split`'s) its meaning's (`_opened`); their derivatives stay the producer's
     (`_whole_value`)."""
-    return _evaluated(programs.flattened(closed.jaxpr)[0], closed.consts, args)
+    opened = functools.partial(_opened, operand=operand)
+    return _evaluated(programs.flattened(closed.jaxpr, opened)[0], closed.consts, args)
+
+
+def _opened(equation, *, operand: tuple | None) -> tuple | None:
+    """`_inlined`'s opening of a call (`programs.flattened`'s): a fused RMS norm's launch whose rows are the
+    product's `operand`'s as its meaning (`norm_swiglu.norm_stage`, XLA's arithmetic of the norm), so a
+    product's prologue takes the norm's scaling on each loaded tile and its statistic in XLA where the
+    launch's body is a kernel; every other call its body, as XLA runs it."""
+    from dew.nn.kernels import norm_swiglu
+
+    stage = None if operand is None else norm_swiglu.norm_stage(equation, operand)
+    inner, consts = ((programs.called(equation), None) if stage is None
+                     else (stage.program.jaxpr, stage.program.consts))
+    if inner is None:
+        return None
+    return inner, tuple(inner.consts if consts is None else consts), list(equation.invars), None
 
 
 def _evaluated(program, consts, args):
@@ -874,23 +1091,9 @@ def _prologue_axes(whole, arrays: list, shape: tuple) -> tuple | Refusal:
     tiled, specs, _ = pulled
     if not _is_tile(specs[0], probe):
         return Refusal('base_untiled', "the producer reads its base at other than the tile")
-    axes = []
-    for array, side_spec in zip(arrays[1:], specs[1:], strict=True):
-        block_shape, index_map = _block_and_map(side_spec)
-        if block_shape is None or index_map is None:
-            return Refusal('value_unblocked', f"a {array.shape} side array has no block")
-        named = []
-        for block, axis, size in zip(block_shape, _followed(index_map), array.shape, strict=True):
-            if axis is not None and block == probe[axis] and size == shape[axis]:
-                named.append(PROLOGUE_AXES[axis])
-            elif size == 1 and block == 1:
-                named.append(None)
-            else:
-                return Refusal(
-                    'value_off_axes', f"a {array.shape} side array follows no launch axis tile by tile")
-        if all(axis is None for axis in named):
-            return Refusal('value_off_axes', f"a {array.shape} side array follows no launch axis")
-        axes.append(tuple(named))
+    axes = _named_axes(arrays[1:], specs[1:], probe, shape, PROLOGUE_AXES, "side")
+    if isinstance(axes, Refusal):
+        return axes
     blocks = [jax.ShapeDtypeStruct(block.block_shape, array.dtype)
               for block, array in zip(specs, arrays, strict=True)]
     ids = (jnp.int32(0), jnp.int32(0))
@@ -899,6 +1102,30 @@ def _prologue_axes(whole, arrays: list, shape: tuple) -> tuple | Refusal:
         closed = jax.make_jaxpr(lambda ids, *blocks: tiled(ids, (), *blocks))(ids, *blocks)
     if any(var in programs.read_by(closed.jaxpr, closed.jaxpr.outvars) for var in closed.jaxpr.invars[:2]):
         return Refusal('reads_position', "the producer reads its tile's position")
+    return axes
+
+
+def _named_axes(arrays, specs, probe: tuple, extent: tuple, names: tuple, what: str) -> tuple | Refusal:
+    """The launch axes (`names`') each of `arrays` follows by its block spec at the `probe` tile of an
+    `extent` operand, one per dimension (None for a dimension of one the tile broadcasts); the refusal where
+    one has no block or follows no launch axis tile by tile."""
+    axes = []
+    for array, spec in zip(arrays, specs, strict=True):
+        block_shape, index_map = _block_and_map(spec)
+        if block_shape is None or index_map is None:
+            return Refusal('value_unblocked', f"a {what} {array.shape} array has no block")
+        named = []
+        for block, axis, size in zip(block_shape, _followed(index_map), array.shape, strict=True):
+            if axis is not None and block == probe[axis] and size == extent[axis]:
+                named.append(names[axis])
+            elif size == 1 and block == 1:
+                named.append(None)
+            else:
+                return Refusal(
+                    'value_off_axes', f"a {what} {array.shape} array follows no launch axis tile by tile")
+        if all(axis is None for axis in named):
+            return Refusal('value_off_axes', f"a {what} {array.shape} array follows no launch axis")
+        axes.append(tuple(named))
     return tuple(axes)
 
 
@@ -907,10 +1134,9 @@ def _prologue_tile(whole, types: tuple, axes: tuple, tile, *side_tiles):
     each side tile given back the dimensions of one the template squeezed (`_split`), by a broadcast:
     Mosaic GPU's layout inference finds a layout for a broadcast's dimension of one, and none for a
     reshape's. Its block spec pulled at the tile, read as `_on_tiles` reads it."""
-    shaped = [jax.lax.broadcast_in_dim(
-        side, tuple(1 if axis is None else tile.shape[PROLOGUE_AXES.index(axis)] for axis in side_axes),
-        tuple(index for index, axis in enumerate(side_axes) if axis is not None))
-        for side, side_axes in zip(side_tiles, axes, strict=True)]
+    shaped = [locality.restored(side, tuple(None if axis is None else PROLOGUE_AXES.index(axis)
+                                            for axis in side_axes), *tile.shape)
+              for side, side_axes in zip(side_tiles, axes, strict=True)]
     on_tiles = _on_tiles()
     with _unchecked(on_tiles):
         tiled, _, _ = fuser.pull_block_spec(whole, pl.BlockSpec(tile.shape, lambda row, depth: (row, depth)),
@@ -929,29 +1155,14 @@ def _axes(consumer, values, acc) -> tuple | Refusal:
         return pulled
     tiled, (value_specs, acc_spec), _ = pulled
     if not _is_tile(acc_spec, probe):
-        return Refusal('product_untiled',
-                                  "the consumer reads the product at other than its tile")
-    axes = []
-    specs = jax.tree.leaves(value_specs, is_leaf=_is_spec)
-    for leaf, leaf_spec in zip(jax.tree.leaves(values), specs, strict=True):
-        block_shape, index_map = _block_and_map(leaf_spec)
-        if block_shape is None or index_map is None:
-            return Refusal('value_unblocked', f"a captured {leaf.shape} array has no block")
-        named = []
-        for block, axis, size in zip(block_shape, _followed(index_map), leaf.shape, strict=True):
-            if axis is not None and block == probe[axis] and size == acc.shape[axis]:
-                named.append(AXES[axis])
-            elif size == 1 and block == 1:
-                named.append(None)
-            else:
-                return Refusal(
-                    'value_off_axes', f"a captured {leaf.shape} array follows no launch axis tile by tile")
-        if all(axis is None for axis in named):
-            return Refusal('value_off_axes', f"a captured {leaf.shape} array follows no launch axis")
-        axes.append(tuple(named))
+        return Refusal('product_untiled', "the consumer reads the product at other than its tile")
+    axes = _named_axes(jax.tree.leaves(values), jax.tree.leaves(value_specs, is_leaf=_is_spec), probe,
+                       acc.shape, AXES, "captured")
+    if isinstance(axes, Refusal):
+        return axes
     if _reads_position(tiled, value_specs, values, probe, acc.dtype):
         return Refusal('reads_position', "the consumer reads its tile's position")
-    return tuple(axes)
+    return axes
 
 
 def _pulled(function, specs, *args):
@@ -1082,10 +1293,12 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
     it still holds its residency and stays spill-free; row 9032): the programs a
     multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
     `mosaic.Family.kernel` launches at, its registers within the family's budget) at least those of the
-    tile it derives for the product unhooked, whatever launch that call selects. A hooked launch that
-    derives no tile holds none; any other launch, or no product unhooked, is not judged. On an A100 an
-    epilogue reading four float32 arrays of the product's shape derived 64 x 64 at one program a
-    multiprocessor, where the product alone takes two (FS-HOOKED-RES)."""
+    tile it derives for the product unhooked on the same bundle, whatever launch that call selects. A
+    hooked launch that derives no tile holds none; any other launch, no product unhooked, or a bare tile on
+    another bundle (a quantizing epilogue's tcgen05 where the bare product's few rows take mma.sync, each
+    bundle's programs its own) is not judged: the region price decides. On an A100 an epilogue reading
+    four float32 arrays of the product's shape derived 64 x 64 at one program a multiprocessor, where the
+    product alone takes two."""
     launched = _mosaic_launch(hooked)
     if launched is None:
         return True
@@ -1099,7 +1312,7 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
         return True
     plain_template, plain_ba = bare[-1][0].bound[kernel]
     plain = plain_template.derived(plain_ba, target)
-    return plain is None or config.programs >= plain.programs
+    return plain is None or plain.family != config.family or config.programs >= plain.programs
 
 
 def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:

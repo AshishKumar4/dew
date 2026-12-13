@@ -12,6 +12,7 @@ import sys
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from dew import communicators
@@ -401,3 +402,51 @@ def a_program_loaded_from_the_compilation_cache_is_admitted_from_its_kept_commun
     assert requests and hits == requests
 
 
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_program_whose_module_goes_unread_is_admitted_by_its_shardings_and_its_own_collectives():
+    """A compiled step whose module is beyond what XLA serializes (a large model's) is admitted by what it is
+    estimated to make (`split_over`): a group along its weights' axis, one along its batch's and every
+    device together, the collectives its partitioner writes, which hold those its module states; and the
+    all-to-all its manual region states (an expert exchange's), read off the lowering Dew compiled it from.
+    One whose lowering went unread (a compilation cache's) has each group taken as an exchange's too."""
+    from jax.extend.mlir import ir
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"))
+    devices = tuple(range(4))
+
+    def step(weights, batch):
+        def exchanged(rows):
+            return jax.lax.all_to_all(rows, "fsdp", 0, 0, tiled=True)
+
+        routed = jax.shard_map(exchanged, mesh=mesh, in_specs=PartitionSpec("fsdp"),
+                               out_specs=PartitionSpec("fsdp"))(batch)
+        return jnp.sum(routed @ weights)
+
+    weights = jax.ShapeDtypeStruct((8, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("fsdp")))
+    batch = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("data")))
+    program = jax.jit(step).lower(weights, batch)
+    compiled = program.compile()
+    place = {device: position for position, device in enumerate(mesh.devices.flat)}
+    fsdp = {tuple(sorted(place[device] for device in row)) for row in mesh.devices}
+    along = fsdp | {tuple(sorted(place[device] for device in row)) for row in mesh.devices.T} | {devices}
+    unread = communicators.split_over(compiled, devices)
+    assert unread.estimated and {tuple(sorted(group)) for group in unread.groups} == along
+    assert {tuple(sorted(group)) for group in unread.exchanges} == along
+    # As a GPU compile reads its lowering, an operation at a time (`compiling._requirements`).
+    read = communicators.Stated()
+
+    def visit(op):
+        if op.name in communicators.STATED:
+            read.read(op)
+        return ir.WalkResult.ADVANCE
+
+    program.compiler_ir("stablehlo").operation.walk(visit)
+    assert read.collectives() is not None, read
+    communicators.lowered(compiled, read)
+    stated = communicators.split_over(compiled, devices)
+    assert {tuple(sorted(group)) for group in stated.exchanges} == fsdp, stated
+    made = communicators.collectives_of(compiled, devices)
+    assert {tuple(sorted(group)) for group in made.groups | made.exchanges} <= along, (made, stated)

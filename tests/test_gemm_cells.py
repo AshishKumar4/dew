@@ -2,6 +2,7 @@
 a split launch's fp32 partials within `GpuTarget.reference_workspace` (row 12850)."""
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -102,12 +103,13 @@ def _route(case: grouped_matmul.GroupedCase) -> str:
 @pytest.mark.parametrize("board", grouped_cells.SCOREBOARDS, ids=lambda board: board.evidence.split()[0])
 def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_elsewhere(board):
     """`grouped_cells.Scoreboard`: parity in time and temporaries, its step holding no more
-    (kernel-templates.md §1); one lagging product keeps its kind on XLA's dot."""
+    (kernel-templates.md §1); a kind's route its products' as a whole (`Scoreboard.winner`), a lagging
+    product a cell of its own."""
     untimed = (3 * 1024 + 64, 8 * 1024 + 64)
     for made, projections in board.times.items():
-        lags = any(timing.winner == "xla" for timing in grouped_cells.timings()
-                   if (timing.generation, timing.made, timing.dense) == (board.generation, made, True))
-        kind = "xla" if lags else board.winner(made)
+        # Its kind the template's where its products' medians over XLA's are within 5% as a whole.
+        ratios = [template[1] / reference[1] for template, reference, _ in projections.values()]
+        kind = "mosaic" if math.prod(ratios) ** (1 / len(ratios)) <= 1.05 else "xla"
         assert _route(_dense_case(board.generation, made, untimed, board.rows)) == kind, made
         for name in projections:
             route = _route(_dense_case(board.generation, made, grouped_cells.PROJECTIONS[name], board.rows))
@@ -125,22 +127,19 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 
 
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
-    """`grouped_cells.GH200_DENSE`, the template where no slower (`Measured`: no temporaries measured beside
-    the times); untimed rows XLA's per `GH200_KINDS` (input gradients since row 15799), a 2560 -> 1024 one
-    timed apart keeping its route."""
+    """`grouped_cells.GH200_DENSE`, the template within parity (`Measured`, `generation.PARITY`); untimed
+    rows the template's (no blanket kind on XLA's dot), a 2560 -> 1024 one timed apart keeping its route."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
             for rows, ratio in timed.items():
                 case = _dense_case("sm90", made, matrix, rows)
                 assert (case.kind.matrix, case.kind.span) == (matrix, (rows, rows)), (made, matrix, rows)
-                won = ratio <= 1
-                assert _route(case) == ("mosaic" if won else "xla"), (made, matrix, rows)
+                assert _route(case) == ("mosaic" if ratio <= 1.05 else "xla"), (made, matrix, rows)
                 stated = grouped_cells.timed_ratio("sm90", made, matrix, rows, dtype="bfloat16",
                                                    stored=grouped_cells.STORED[made])
                 assert stated == (rows, ratio), (made, matrix, rows)
             untimed = _dense_case("sm90", made, matrix, 6144)
-            kind = "xla" if made in grouped_cells.GH200_KINDS else "mosaic"
-            assert untimed.kind.matrix is None and _route(untimed) == kind, (made, matrix)
+            assert untimed.kind.matrix is None and _route(untimed) == "mosaic", (made, matrix)
     kept = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 1024), 24576)
     assert kept.kind.span == (24576, 24576) and _route(kept) == "mosaic"
 
@@ -210,13 +209,13 @@ def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products
     for name, (timed, matrix) in RECEIPTS.items():
         case = _dense_case("sm90", forward, matrix, timed.fewest, epilogue=timed.epilogue)
         assert (case.kind.epilogued, _route(case)) == (True, "mosaic"), name
-    # The 4B's MLP up at 12,288 tokens with its convert fused: the template 0.909x XLA's, whose bare dot its
-    # kind's scoreboard has XLA's.
+    # The 4B's MLP up at 12,288 tokens with its convert fused: the template 0.909x XLA's, recognized as the
+    # epilogued product its receipt timed.
     up = _dense_case("sm90", forward, (2560, 9216), 12288, epilogue=grouped_cells.CONVERTED)
-    assert _route(up) == "mosaic", up.cell
+    assert up.kind.epilogued and _route(up) == "mosaic", up.cell
     for rows, epilogue, matrix, ratio in grouped_cells.EPILOGUED_GH200:
         case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
-        winner = "mosaic" if ratio <= 1 else "xla"
+        winner = "mosaic" if ratio <= 1.05 else "xla"
         assert (case.kind.epilogued, _route(case)) == (True, winner), (rows, matrix)
     # The 4B's MLP up with GELU's tanh form before its convert (row 15741): the template's where timed.
     for rows, epilogue, matrix in grouped_cells.EPILOGUED_FORMS_GH200:
@@ -260,7 +259,9 @@ def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_time
     def region(x, matrix):
         return activation(fused_gemm.product(x, matrix, out_dtype=jnp.float32)).astype(jnp.bfloat16)
 
-    rows, _, (width_in, width_out) = grouped_cells.EPILOGUED_FORMS_GH200[0]
+    # 24,576 rows, whose bare product is XLA's (1.076x), so a receipt's fused cell and the bare route differ.
+    rows, _, (width_in, width_out) = next(form for form in grouped_cells.EPILOGUED_FORMS_GH200
+                                          if form[0] == 24576)
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     with (generation.assumed("sm90"), generation.chosen(gemm_epilogue="fused"),
           grouped_matmul.weighed() as weighed):
@@ -292,11 +293,12 @@ def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
 
 def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
     """`templates.product.promoted`: XLA's dot sums as the tensor cores do, not each partial apart, so
-    no declaration holds `Kind.promoted` cells; unpromoted, FOUR_B_CELLS'/GH200_DENSE' XLA (row 15757)."""
+    no declaration holds `Kind.promoted` cells; unpromoted, a reference kind's XLA (an A10's, `BEHIND`;
+    row 15757)."""
     forward, highest = grouped_cells.Made.FORWARD, jax.lax.Precision.HIGHEST
     for matrix, rows in (((9216, 2560), 24576), ((4096, 2560), 12288)):
-        plain = _dense_case("sm90", forward, matrix, rows, stored=jnp.float32)
-        promoted = _dense_case("sm90", forward, matrix, rows, stored=jnp.float32, precision=highest)
+        plain = _dense_case("sm86", forward, matrix, rows, stored=jnp.float32)
+        promoted = _dense_case("sm86", forward, matrix, rows, stored=jnp.float32, precision=highest)
         assert (_route(plain), _route(promoted)) == ("xla", "mosaic"), matrix
         assert promoted.kind.promoted and promoted.cell not in grouped_matmul.DECLARED, promoted.cell
     # A B300's and an A100's fp32 product of one group XLA's, of eight the template's (`FP32_ALONE`).

@@ -373,10 +373,10 @@ def fixes_up(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> 
     accumulator in registers, which `fixed_up` leaves and adds whole, or in tensor memory where its family
     moves the partials a chunk of columns at a time (`Family.fixes_up_in_tensor_memory`: tcgen05's, M-HS-60's
     B200 tail of 13.5% at 4096 x 4096); not a ping-pong tile's, whose consumers each finish their own tiles,
-    which no last wave's partials share."""
+    which no last wave's partials share, nor a claimed one's, a program a tile."""
     family = family_of(tiles, dtype, target)
     in_tensor_memory = bool(family.tensor_columns(tiles.block_n, 1))
-    return (family.fixes_up and not tiles.pingpong
+    return (family.fixes_up and not tiles.pingpong and not tiles.claimed
             and (not in_tensor_memory or family.fixes_up_in_tensor_memory))
 
 

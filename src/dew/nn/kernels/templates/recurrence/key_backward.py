@@ -230,7 +230,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
                 for start in range(0, chunk, keys):
                     square.store(da_ref, d_system[:, start:start + keys], row, chunk, h * chunk + start, keys,
                                  family=family, smem=landing["block"])
-                db_ref.at[h, span][...] = d_betas
+                call.family.vector_written(db_ref.at[h, span], d_betas)
 
             return (d_system, d_betas, *sums_carried()), accumulators
 
@@ -396,7 +396,7 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
             d_system = stream_tile(slots, "system", square).value() + summed
             square.store(da_ref, algebra.key_system_back(d_system, lower, held.dtype, issue), row, chunk,
                          h * chunk, chunk, family=family, smem=landing["square"])
-            db_ref.at[h, span][...] = d_betas
+            call.family.vector_written(db_ref.at[h, span], d_betas)
             return carry, accumulators
 
         if not walked:
@@ -628,7 +628,7 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
 
             @pl.when(index == steps - 1)
             def _():
-                db_ref.at[h, span][...] = d_betas
+                call.family.vector_written(db_ref.at[h, span], d_betas)
 
             return d_betas, accumulators
 

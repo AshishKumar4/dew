@@ -172,8 +172,8 @@ def microbatches() -> int:
     return pipeline_stages() if schedule.count is None else schedule.count
 
 
-_STAGED: contextvars.ContextVar[tuple[tuple[str, ...], StackView] | None] = contextvars.ContextVar(
-    'pipeline_stage', default=None)
+_STAGED: contextvars.ContextVar[tuple[tuple[str, ...], StackView] | None] = _cache.outside_pricing(
+    contextvars.ContextVar('pipeline_stage', default=None))
 
 
 @contextlib.contextmanager
@@ -1180,16 +1180,6 @@ def _holds_sum(placed: jax.sharding.NamedSharding | None) -> bool:
     return placed is not None and bool(placed.spec.reduced or placed.spec.unreduced)
 
 
-def resolved_sum(x: jax.Array) -> jax.Array:
-    """Materialize a partial sum before nonlinear arithmetic, keeping its Explicit dimension partitions."""
-    placed = explicit_placement(jax.typeof(x))
-    if placed is None or not _holds_sum(placed):
-        return x
-    ordinary = placed.spec.update(reduced=frozenset(), unreduced=frozenset(), unreduced_kind=None)
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, ordinary,
-                                                             memory_kind=placed.memory_kind))
-
-
 def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
                      ) -> tuple[jax.Array, jax.Array, jax.sharding.NamedSharding | None]:
     """`lhs` and `rhs`, and where a product of them over `dimension_numbers` lands, where Explicit axes split
@@ -1589,9 +1579,11 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     return (*(None,) * stacked, *axes[len(axes) - (ndim - stacked):])
 
 
-_STORED_AT: contextvars.ContextVar[Suffix] = contextvars.ContextVar("stored_at", default=())
-_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = contextvars.ContextVar(
-    "scanned_runs", default=())
+# Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and name.
+_STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_pricing(
+    contextvars.ContextVar("stored_at", default=()))
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_pricing(
+    contextvars.ContextVar("scanned_runs", default=()))
 
 
 @contextlib.contextmanager

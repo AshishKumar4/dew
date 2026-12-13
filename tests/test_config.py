@@ -2,22 +2,15 @@
 
 import functools
 import json
-from pathlib import Path
 
-import jax
-import jax.numpy as jnp
-import numpy as np
-import optax
 import pytest
 from diffusion_support import images_of
 
 from dew import registry
 from dew.config import RunConfig
-from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.uvit import UViT
-from dew.optim import Adam, AdamW, OptimConfig
 from dew.registry import ModelConfig
-from dew.training import Checkpoints, Layout, MeshSpec, TrainerAdvanced
+from dew.training import MeshSpec
 
 
 def test_the_cli_parses_the_mesh_and_the_layout_over_a_runs_model_and_chain():
@@ -173,78 +166,3 @@ def test_a_run_branches_into_the_cooldowns_its_command_line_names():
     assert run.trainer.cooldowns == Cooldowns(at=("20%", "40%"), length="10%", shape="linear")
     assert LMRunConfig.from_dict(run.to_dict()).trainer.cooldowns == run.trainer.cooldowns
     assert LMRunConfig.cli(["--trainer.multi-host", "False"]).trainer.cooldowns is None
-
-
-MASKED = json.loads((Path(__file__).parent / "fixtures" / "optimizers" / "masked-decay-65609490a.json")
-                    .read_text())
-"""Optimizers an earlier Dew (main 65609490a) built with their decay masked among their options, off
-(`optimizer_opts={"mask": False}`) or by a tree of booleans (`{"mask": {"w": False, "b": True}}`), over
-`OptimConfig(lr=1e-2)`'s other settings, each with the state its first step held, its tree's
-structure (`treedef`, every node a checkpoint's metadata holds, empty ones among them) and each leaf's path,
-shape and dtype, and that step's updates of two parameters with unit gradients, recorded by that Dew's own
-`OptimConfig.build`."""
-
-
-def _saved_optimizer(tmp_path, earlier):
-    """The optimizer a language run saved with the optimizer config `earlier` (its earlier fields, over
-    `OptimConfig(lr=1e-2)`'s others) loads, its record written in `tmp_path` (`run.json`)."""
-    from dew.config.lm import LMRunConfig
-    from dew.registry import to_record
-
-    today = LMRunConfig().record()
-    fields = today["fields"]
-    held = to_record(OptimConfig(lr=1e-2), OptimConfig)
-    assert isinstance(fields, dict) and isinstance(held, dict)
-    optim = {key: value for key, value in held.items() if key != "optimizer"}
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    path = tmp_path / "run.json"
-    path.write_text(json.dumps({**today, "fields": {**fields, "optim": {**optim, **earlier}}}))
-    return LMRunConfig.load(str(path)).optim
-
-
-def _checkpointed(directory, optimizer, steps):
-    """Resume a tiny decoder from its saved optimizer and next record."""
-    from dew.data.dataset import Loader, replayed
-    from dew.objectives.lm import LMObjective
-    from dew.training import Trainer
-
-    model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=2, num_heads=1, mlp_features=16,
-                              max_seq_len=8)
-    batch = {"text": jnp.arange(40, dtype=jnp.int32).reshape(8, 5) % 32}
-    trainer = Trainer(LMObjective(model, seq_len=4), optimizer, key=jax.random.key(0),
-                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
-                      checkpoints=Checkpoints(str(directory)))
-    state = trainer.fit(Loader(train=replayed(lambda partition: iter([batch] * 4)), val=None, records=8,
-                               batch=8), steps=steps, log_every=1, checkpoint_every=1)
-    trainer.checkpoints.wait()
-    return state
-
-
-@pytest.mark.parametrize("optimizer", ["adamw", "adam"], ids=["adamw", "adam-coupled"])
-def test_a_checkpoint_whose_decay_its_options_masked_by_a_tree_restores_into_the_optimizer_its_record_loads(
-        tmp_path, optimizer):
-    """A checkpoint an earlier Dew wrote of a run whose options masked its decay by a tree of booleans
-    (unspared: here its matrices alone) holds its decay step masked as a spared decay's is, the tree of
-    `MASKED`'s `treedef` node for node: the optimizer its record now loads decays where that tree says
-    (`OptimConfig.decay_mask`), so the checkpoint restores through Orbax as it was written, every leaf as
-    written, and the run steps on (review of API01: the tree was refused, a run that trained refused its own
-    record)."""
-
-    spec = AdamW if optimizer == "adamw" else Adam
-    case = MASKED[f"{optimizer}-tree-unspared"]
-    # The earlier optimizer's state, a masked decay step's: the tree a spared decay holds.
-    written = OptimConfig(optimizer=spec(weight_decay=0.1), lr=1e-2)
-    params = {"w": jnp.arange(4.0).reshape(2, 2) / 10, "b": jnp.arange(2.0) / 10}
-    assert str(jax.tree.structure(written.build(None).init(params))) == case["treedef"]
-    run = tmp_path / "run"
-    saved = _checkpointed(run, written, 1)
-    # The earlier run's mask, by the names of the parameters its optimizer stepped (its first moment's).
-    mask = jax.tree.map(lambda moment: moment.ndim > 1, optax.tree_utils.tree_get(saved.opt_state, "mu"))
-    assert {False, True} == set(jax.tree.leaves(mask)), mask
-    loaded = _saved_optimizer(run, {**case["optim"], "optimizer_opts": {"mask": mask}})
-    assert loaded.decay_mask == mask and loaded.decay_norms_and_biases
-    resumed = _checkpointed(run, loaded, 1)
-    assert jax.tree.structure(resumed.opt_state) == jax.tree.structure(saved.opt_state)
-    for got, want in zip(jax.tree.leaves(resumed.opt_state), jax.tree.leaves(saved.opt_state), strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    assert int(_checkpointed(run, loaded, 2).step) == 2

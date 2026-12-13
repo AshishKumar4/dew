@@ -19,6 +19,7 @@ from process_support import (
     drained,
     output,
     run_pool,
+    run_pools,
     running,
     start_process,
     terminate,
@@ -134,6 +135,32 @@ def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_
     with pytest.raises(Stuck if case == "stalled" else AssertionError):
         run_pool("none", tmp_path, 2, timeout=3 if case == "stalled" else 60, start=start)
     assert time.monotonic() - began < 30
+
+
+QUEUED = """\
+import sys, time
+sys.path.insert(0, {tests!r})
+from process_support import serve_mode, worker_parser
+MODES = {{"stall": lambda args: time.sleep(120) or {{}}, "quick": lambda args: {{}}}}
+serve_mode(MODES, worker_parser(MODES, None).parse_args())
+"""
+"""A shared pool's worker of two modes: one that stalls, marking no milestone, one that returns at once."""
+
+
+def test_a_run_queued_on_a_shared_pool_behind_one_that_stalls_aborts_the_pool_once(tmp_path):
+    """Two runs of one shape on one shared pool, in turn (`shared_runs`): the first stalls, and the pool is
+    stuck within its timeout, aborted once, its one worker's exit once among the failure's (`Stuck.exits`),
+    the run queued behind it never itself stalled (review of train 1763: both runs' deadlines read the one
+    pool's ranks, which aborted it twice)."""
+    worker = tmp_path / "queued_worker.py"
+    worker.write_text(QUEUED.format(tests=str(REPO_ROOT / "tests")))
+    flags = {"script": worker, "devices": 1}
+    began = time.monotonic()
+    with pytest.raises(Stuck) as stuck:
+        run_pools(("stall", tmp_path / "first", 1, flags), ("quick", tmp_path / "second", 1, flags),
+                  timeout=3)
+    assert len(stuck.value.exits) == 1, stuck.value.exits
+    assert time.monotonic() - began < 90
 
 
 FORKED_REPORT = """\

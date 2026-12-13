@@ -64,7 +64,7 @@ from dew.distributed.batches import (
     shard_batch,
     split_fields,
 )
-from dew.distributed.host import snapshot
+from dew.distributed.host import released, snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
@@ -165,6 +165,7 @@ from dew.training.distributed import (
     transferred_copy,
 )
 from dew.training.evaluation import EvalSuite, Evaluator, episodic
+from dew.training.guided import Trials
 from dew.training.inspection import Inspection
 from dew.training.interval import Interval, TokenClock, committed_tokens, copied, leaf_paths
 from dew.training.memory import (
@@ -179,7 +180,7 @@ from dew.training.memory import (
 from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes, prepare_counts, uncounted
 from dew.training.observe import Observe
 from dew.training.phase_passes import PhasePasses, SampledPasses
-from dew.training.planning import Planned, Trials, read_whole, released, splits
+from dew.training.planning import Planned, read_whole, splits
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed
@@ -1944,13 +1945,13 @@ class Trainer(Generic[Loss, Effects]):
         if isinstance(plan.checkpoint_every, datetime.timedelta):
             # The clock is read at the log interval, where the step is already waited on, so a pool's
             # processes agree on it there rather than gathering behind every step.
-            run.checkpoint_due = False
+            run.checkpoint_due = run.owed
             if logged:
                 elapsed = time.perf_counter() - run.last_checkpoint
                 due = elapsed >= plan.checkpoint_every.total_seconds()
-                run.checkpoint_due = agree_process_phase(None, phase="checkpoint clock", available=due) > 0
+                run.checkpoint_due |= agree_process_phase(None, phase="checkpoint clock", available=due) > 0
         else:
-            run.checkpoint_due = plan.falls(plan.checkpoint_every, current, counts)
+            run.checkpoint_due = run.owed or plan.falls(plan.checkpoint_every, current, counts)
         run.local_due = plan.falls(plan.local_every, current, counts)
         due = plan.due(current, counts)
         evaluation_due = bool(due) or plan.falls(plan.eval_every, current, counts)
@@ -1959,6 +1960,10 @@ class Trainer(Generic[Loss, Effects]):
         ending = plan.finished(current, real, interval.consumed) or (
             (evaluation_due or pausing) and run.ends_here(interval))
         paused = not ending and pausing
+        # A save its cadence fell on inside an update's window waits for the window to close, the window's
+        # gradient sum no checkpoint's; one a run ends or pauses on is written whole where it falls.
+        run.owes(owed=run.checkpoint_due and not ending and not paused
+                 and occupied(state.window, phase="checkpoint window") > 0)
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
         if saving and (evaluation_due or scored) and checkpoints is not None:
@@ -2185,6 +2190,9 @@ class Trainer(Generic[Loss, Effects]):
         a pause, which a resume continues), then ranked by its scores: a budget's last step, a stream's that
         ran out and a plateau's (`_between_steps`)."""
         profile, checkpoints, current, loss = self.profile, self.checkpoints, run.current, run.loss
+        # A save its cadence owes is written as the run ends, whole (`FitRun.owes`), owed no more.
+        run.checkpoint_due |= run.owed
+        run.owes(owed=False)
         self._take(plan, run, interval, state, unlogged=True)
         read_taken(self, run)
         if run.notice is not None and run.cooling is None:

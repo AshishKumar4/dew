@@ -843,6 +843,40 @@ def test_a_norm_of_a_row_an_effect_reads_keeps_the_effect():
     assert jax.make_jaxpr(functools.partial(_norms_rewritten, program))(x, w).effects == written
 
 
+def _through_a_ref(value):
+    """`value` held in a ref and read back (`jax.new_ref`): a ref's making and its read, stateful equations
+    over a value of no array type, between the value and what reads it."""
+    return jax.new_ref(value)[...]
+
+
+READ_THROUGH_REFS = {
+    "a norm's rows": (lambda x, w: _norm_of(_through_a_ref(x), w), ((256, 256), (256,))),
+    "a norm's weight": (lambda x, w: _norm_of(x, _through_a_ref(w)), ((256, 256), (256,))),
+    "a gated product's up projection": (lambda g, u: gated_product_of(g, _through_a_ref(u)),
+                                        ((256, 256), (256, 256))),
+}
+"""An RMSNorm and a SwiGLU an operand of which the program reads back from a ref."""
+
+
+@pytest.mark.parametrize("case", list(READ_THROUGH_REFS))
+def test_a_norm_or_gated_product_read_back_from_a_ref_is_written_and_computes_as_written(case):
+    """An RMSNorm's rows or weight, or a SwiGLU's up projection, read back from a ref: the search for the
+    region's operands stops at the ref's read, a stateful equation over a ref, and takes the value read as
+    the operand; the region is written and holds check 1."""
+    from contract_support import normal_draw
+    from reference_error import as_given, assert_as_exact
+
+    from dew.parity import FEWEST_SEEDS
+
+    program, extents = READ_THROUGH_REFS[case]
+    shapes = (jax.ShapeDtypeStruct(extent, jnp.bfloat16) for extent in extents)
+    written, found = _norms_written(program, *shapes)
+    assert found == 1
+    assert_as_exact(as_given(lambda *operands: tuple(written(*operands))),
+                    lambda *operands: (program(*operands),),
+                    lambda seed: normal_draw(seed, *extents, dtype=jnp.bfloat16), case, seeds=FEWEST_SEEDS)
+
+
 @pytest.mark.parametrize("program", list(NEAR_NORMS))
 def test_a_plain_program_near_a_norm_computes_as_written(program):
     """A program resembling an RMSNorm or SwiGLU without being one holds check 1 through the compile point."""
