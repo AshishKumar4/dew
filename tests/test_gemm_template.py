@@ -530,7 +530,11 @@ def _balanced_gradient(rows: int, depth: int, width: int, out_dtype, generation_
         call = gradient.bind(spec((rows, depth)), spec((rows, width)), jax.ShapeDtypeStruct((1,), jnp.int32),
                              interpret=False, out_dtype=jnp.dtype(out_dtype).name, dense=True,
                              exact_sums=exact)
-        tile = gradient.derived(call, target) if tile is None else tile
+        if tile is None:
+            # Its derived tile unswapped: where the derivation weighs a swapped tile cheaper (one wave and a
+            # transpose), the tile its balanced tail runs at is the unswapped one it weighed it against.
+            tile = gradient.derived(call, target)
+            tile = gradient._split_tile(call, target) if tile.swapped else tile
         assert gradient.legal(call, tile, target) and gradient.balanced(call, tile, target), tile
 
     def dew(x, w, dy):
