@@ -4,7 +4,7 @@ import contextlib
 import dataclasses
 import functools
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import jax
@@ -1139,43 +1139,20 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
 @pytest.mark.mesh(devices=4)
 def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
     """A gathered loop's block of eight like layers on four devices under the scanned layer scan (row 16551):
-    its passes run them as one scan, a scan carrying the gathered copies' reduced placements, where its
-    region once ran every layer of every pass unrolled, and its step is on par with one device's (check 1)."""
-    import optax
-    from placement_parity import layouts_agree, widened_start, x64
-    from token_support import token_rows
+    its passes run them as one scan whose parameters are the gathered copies, their FSDP sums still to take
+    (reduced), where its region once ran every layer of every pass unrolled, and its step is on par with one
+    device's (check 1)."""
+    from jax.core import ShapedArray
 
-    from dew import kernels
-    from dew.distributed.batches import shard_batch
     from dew.nn.programs import equations
-    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    @functools.cache
-    def trainer(devices: int, *, wide: bool) -> Trainer:
-        model = tiny(num_layers=12, loop=Loop(2, layers=(2, 10), gathered=True),
-                     dtype="float64" if wide else "float32")
-        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0,
-                       mesh=MeshSpec(fsdp=devices).build(jax.devices()[:devices]), checkpoints=None,
-                       tracker=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1),
-                                                              param_dtype="float64" if wide else None))
-
-    steps = {}
-
-    def run(devices: int, seed):
-        wide = x64()
-        stepping = trainer(devices, wide=wide)
-        state = widened_start(trainer(devices, wide=False) if wide else stepping)
-        batch = shard_batch(stepping.device_mesh, token_rows(VOCAB, 8, 17, seed=int(seed)))
-        if (devices, wide) not in steps:
-            with kernels.use(layer_scan="scanned"):
-                steps[devices, wide] = stepping.compile(state, batch)
-        state, loss, *_ = steps[devices, wide](state, batch)
-        return state.variables["params"], loss
-
-    layouts_agree(run, lambda seed: (np.int32(seed),), "a gathered loop's scanned block", 4, 1)
-    lengths = [equation.params["length"] for equation in equations(
-        trainer(4, wide=False)._compiled.planned.candidate.traced) if equation.primitive is jax.lax.scan_p]
-    assert 8 in lengths, lengths
+    stepping = gathered_steps(lambda wide: tiny(num_layers=12, loop=Loop(2, layers=(2, 10), gathered=True),
+                                                dtype="float64" if wide else "float32"),
+                              {"fsdp": 4}, 4, "a gathered loop's scanned block", layer_scan="scanned")
+    scans = [equation for equation in equations(stepping._compiled.planned.candidate.traced)
+             if equation.primitive is jax.lax.scan_p and equation.params["length"] == 8]
+    assert any(isinstance(var.aval, ShapedArray) and "fsdp" in var.aval.sharding.spec.reduced
+               for equation in scans for var in equation.invars), scans
 
 
 @pytest.mark.mesh(devices=8)
@@ -1236,37 +1213,24 @@ def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(ax
     gathered_matrices_move_once(axes, 8)
 
 
-def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
-    """A bf16 step over fp32 parameters in a gathered block, a layer of experts and a layer of a dense
-    feed-forward, on `devices` devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
-    gathers each matrix every read of which computes it in bf16 once, in bf16 (each bank, each attention and
-    dense feed-forward kernel), and reduce-scatters its gradient once, in fp32, every pass's partial sum
-    added first, and the router's fp32 kernel, which its gate reads in fp32, moves in fp32
-    (`looping.read_dtypes`); an exchange reads each device's own experts of the copy. Each step on par with
-    one device's. Its two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
+def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,
+                   label: str, *, layer_scan: str | None = None):
+    """Check 1 of a gathered loop's training step on `devices` devices, `axes` the mesh's counts
+    (`MeshSpec`'s), against one device's: `model(wide)` the decoder, its float64 twin where `wide`, an SGD
+    step over each draw's own batch from one start, each arm compiled once (under `layer_scan` where
+    given). The trainer on `devices` devices, its step compiled, for what the caller reads of it."""
     import optax
-    from jax.core import ShapedArray
     from placement_parity import layouts_agree, widened_start, x64
-    from sharded import between_devices
     from token_support import token_rows
 
+    from dew import kernels
     from dew.distributed.batches import shard_batch
-    from dew.nn.backbones.decoder_block import Mixture
-    from dew.nn.programs import equations
-    from dew.telemetry.trace import collective
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    # No other array of the model leads with as many rows as a bank's experts, whole or a shard's.
-    experts = 16
-
     @functools.cache
-    def trainer(spec: tuple, devices: int, *, wide: bool) -> Trainer:
-        # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
-        # arms.
-        model = tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
-                     else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)))
-        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0,
-                       mesh=MeshSpec(**dict(spec)).build(jax.devices()[:devices]), checkpoints=None,
+    def trainer(spec: tuple, count: int, *, wide: bool) -> Trainer:
+        return Trainer(LMObjective(model(wide), 16), optax.sgd(0.1), key=0,
+                       mesh=MeshSpec(**dict(spec)).build(jax.devices()[:count]), checkpoints=None,
                        tracker=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1),
                                                               param_dtype="float64" if wide else None))
 
@@ -1279,16 +1243,43 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
         batch = shard_batch(stepping.device_mesh, token_rows(VOCAB, 8, 17, seed=int(seed)))
         # One program an arm, each draw a batch of its own over the one start.
         if (placed, wide) not in steps:
-            steps[placed, wide] = stepping.compile(state, batch)
+            with contextlib.nullcontext() if layer_scan is None else kernels.use(layer_scan=layer_scan):
+                steps[placed, wide] = stepping.compile(state, batch)
         state, loss, *_ = steps[placed, wide](state, batch)
         return state.variables["params"], loss
 
     layout = (tuple(axes.items()), devices)
-    layouts_agree(run, lambda seed: (np.int32(seed),), f"a gathered loop's experts over {axes}", layout,
-                  ((), 1))
+    layouts_agree(run, lambda seed: (np.int32(seed),), label, layout, ((), 1))
+    return trainer(*layout, wide=False)
+
+
+def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
+    """A bf16 step over fp32 parameters in a gathered block, a layer of experts and a layer of a dense
+    feed-forward, on `devices` devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
+    gathers each matrix every read of which computes it in bf16 once, in bf16 (each bank, each attention and
+    dense feed-forward kernel), and reduce-scatters its gradient once, in fp32, every pass's partial sum
+    added first, and the router's fp32 kernel, which its gate reads in fp32, moves in fp32
+    (`looping.read_dtypes`); an exchange reads each device's own experts of the copy. Each step on par with
+    one device's. Its two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
+    from jax.core import ShapedArray
+    from sharded import between_devices
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.programs import equations
+    from dew.telemetry.trace import collective
+
+    # No other array of the model leads with as many rows as a bank's experts, whole or a shard's.
+    experts = 16
+
+    def model(wide: bool):
+        # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
+        # arms.
+        return tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
+                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)))
+
+    stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}")
     if axes.get("fsdp", 1) == 1:
         return
-    stepping = trainer(*layout, wide=False)
     # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered along
     # each axis that splits it once, whole or as a device's own experts' shard.
     whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
