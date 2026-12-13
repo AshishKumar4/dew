@@ -18,6 +18,8 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_mosaic_forward as fwd,
     axes,
+    cost as costs,
+    exponentials,
     handoffs,
     mosaic,
     persistent as persisting,
@@ -464,8 +466,29 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     return family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
                          interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
                          model_flops=model, registers=resources.Counted(registers), shared=shared, tmem=tmem,
-                         reducing_warpgroups=reduced, reduces=reduces, joined=joined)(
+                         reducing_warpgroups=reduced, reduces=reduces, joined=joined,
+                         emulated=emulated_exponentials(spec, tiles, query.dtype, parts))(
                              query_in, key, value, *leaves)
+
+
+SOFTMAX_WORK = costs.Work(operations=3, conversions=0.5)
+"""A logit's work in a forward step beside its exponential: its scaled difference from the row's maximum, its
+part of that maximum and of the row's sum, and half a conversion of its weight to 16 bits (two a pack)."""
+
+EMULATED_UNIT = 16
+"""The columns of a step's logits whose exponentials move onto the fp32 lanes together: a whole column group
+of every family's accumulator layout."""
+
+
+def emulated_exponentials(spec: algebra.Forward, tiles: Tiles, dtype, parts: int) -> int:
+    """The columns of each step's logits whose exponentials a launch emulates on the fp32 lanes
+    (`exponentials.emulated_columns`, FlashAttention 4's mix): a fast form's base-2 walk over 16-bit operands
+    alone, whose weights its products read in 16 bits; an accurate form, fp32 operands and their parts keep
+    the special-function units' exponential."""
+    if not (spec.approximate and spec.base2 and parts == 1 and jnp.dtype(dtype).itemsize == 2):
+        return 0
+    return exponentials.emulated_columns(generation.gpu_target(), tiles.block_k, other=SOFTMAX_WORK,
+                                         unit=EMULATED_UNIT)
 
 def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,
                          training: bool, certified: bool, decides: bool, flags: bool, splits: int,

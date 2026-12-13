@@ -321,6 +321,30 @@ def test_a_training_or_score_hooked_forward_on_tcgen05s_rows_holds_check_1_inter
                     seeds=SEEDS)
 
 
+def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
+    """A B200's 16-bit forward, whose step its special-function units bound, splits each step's exponentials
+    with the fp32 lanes (`attention_mosaic_launch.emulated_exponentials`, FlashAttention 4's mix): its kernel
+    body takes 2^x of fewer columns than a key tile on those units and builds the rest's exponents; an H100's,
+    whose lanes are the busier unit, and an fp32 call keep every column on them."""
+    spans = template.spans(1024, 1024, 1, causal=True)
+
+    def exponentials(target: str, dtype) -> tuple[set, bool]:
+        q, k = _sd(1, 1024, 4, 128, dtype=dtype), _sd(1, 1024, 2, 128, dtype=dtype)
+        with generation.assumed(target):
+            traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
+        found = list(programs.equations(traced.jaxpr))
+        widths = {eqn.outvars[0].aval.shape[-1] for eqn in found
+                  if eqn.primitive is jax.lax.exp2_p and eqn.outvars[0].aval.ndim == 2}
+        # The emulation places each exponent's integer part in an fp32's exponent bits (`emulated_exp2`).
+        return widths, any(eqn.primitive is jax.lax.shift_left_p and eqn.outvars[0].aval.ndim == 2
+                           for eqn in found)
+
+    widths, built = exponentials("sm100", jnp.bfloat16)
+    assert built and min(widths) < max(widths), widths
+    for target, dtype in (("sm90", jnp.bfloat16), ("sm100", jnp.float32)):
+        assert not exponentials(target, dtype)[1], (target, dtype)
+
+
 @INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
     """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
