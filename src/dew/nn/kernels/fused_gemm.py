@@ -1290,10 +1290,12 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
     it still holds its residency and stays spill-free; row 9032): the programs a
     multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
     `mosaic.Family.kernel` launches at, its registers within the family's budget) at least those of the
-    tile it derives for the product unhooked, whatever launch that call selects. A hooked launch that
-    derives no tile holds none; any other launch, or no product unhooked, is not judged. On an A100 an
-    epilogue reading four float32 arrays of the product's shape derived 64 x 64 at one program a
-    multiprocessor, where the product alone takes two (FS-HOOKED-RES)."""
+    tile it derives for the product unhooked on the same bundle, whatever launch that call selects. A
+    hooked launch that derives no tile holds none; any other launch, no product unhooked, or a bare tile on
+    another bundle (a quantizing epilogue's tcgen05 where the bare product's few rows take mma.sync, each
+    bundle's programs its own) is not judged: the region price decides. On an A100 an epilogue reading
+    four float32 arrays of the product's shape derived 64 x 64 at one program a multiprocessor, where the
+    product alone takes two."""
     launched = _mosaic_launch(hooked)
     if launched is None:
         return True
@@ -1307,7 +1309,7 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
         return True
     plain_template, plain_ba = bare[-1][0].bound[kernel]
     plain = plain_template.derived(plain_ba, target)
-    return plain is None or config.programs >= plain.programs
+    return plain is None or plain.family != config.family or config.programs >= plain.programs
 
 
 def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:

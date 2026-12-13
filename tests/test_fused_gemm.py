@@ -118,8 +118,9 @@ def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs
     `NvFp4Block.quantized` at a supplied tensor scale): its epilogue fused, the quantize's codec in the launch
     and its codes and block scales stored in the stage's forms, read back bitwise the quantize's own beside
     the epilogue's other output (fp32, so the launch sums as the product declares at any precision), whose
-    gradients hold check 1 against the region unfused; 64 rows priced too; a grouped product's refused, its
-    block scales a dense launch's alone to store transposed."""
+    gradients hold check 1 against the region unfused; resident, its launch's residency judged on its own
+    bundle (`hooked_resident`); 64 rows priced too; a grouped product's refused, its block scales a dense
+    launch's alone to store transposed."""
     given = jnp.float32(0.75)
     quantizers = {"mxfp8": formats.MxFp8.quantized,
                   "nvfp4": lambda y, scale: formats.NvFp4Block.quantized(y, scale)}
@@ -162,7 +163,9 @@ def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs
             # Rows no tcgen05 tile's 128 divides price their codec on whole tiles, never at the share's rows.
             fewer = fused_gemm.analysis(region(recipe), x[:64], w, bias, given)
         assert (fewer.epilogue.kernel, fewer.refused) == ("fused", None), fewer
-        assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
+        # Resident: its tcgen05 launch's programs its own, the bare product's 128 rows mma.sync's.
+        assert (found.epilogue.kernel, found.launch.kernel, found.refused, found.resident) == (
+            "fused", "mosaic", None, True), found
         assert found.fused_seconds < found.unfused_seconds, found
         refused = (grouped.epilogue.kernel, grouped.epilogue.refusal.code)
         assert refused == ("xla", "quantized_grouped"), grouped
