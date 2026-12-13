@@ -657,7 +657,7 @@ def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_coun
     cost = (stated(spec, batch, heads,
                    tile_walk=TileWalk((queries, keys_count), (tiles.block_q, tiles.block_k), tiles.consumers,
                                       common=family.feeds_itself, splits=splits), segmented=segmented,
-                   programs=programs, alike=alike)
+                   programs=programs, alike=alike, on_role=family.places_on_role)
             if counted else estimate(0))
     query_share = modelled(spec, batch, heads, spec.queries or queries, owned_query)
     value_share = modelled(spec, batch, heads, spec.queries or queries, owned_value)

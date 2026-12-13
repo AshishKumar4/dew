@@ -1366,22 +1366,26 @@ def alike_places(family: mosaic.Family, consumers: int, *, turning: bool = False
 
 def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk,
            segmented: bool = False, programs: int | None = None,
-           alike: tuple[tuple[int, ...], ...] | None = None) -> Stated | None:
-    """Launch cost statement (`cost.Stated`) over `tile_walk`, segmented or persistent when requested."""
+           alike: tuple[tuple[int, ...], ...] | None = None, on_role: bool = False) -> Stated | None:
+    """Launch cost statement (`cost.Stated`) over `tile_walk`, segmented or persistent when requested; a
+    walk `on_role` (`Family.places_on_role`, whose issuer walks beside its consumers) states the steps its
+    producers stream, each program's union of its holders' (`Walked.streamed`, a pair's CTAs' each)."""
     walked = walks(spec, tile_walk, whole=segmented)
     if walked is None:
         return None
-    steps = walked.steps * batch * heads
-    whole = walked.whole * batch * heads
-    segments = SegmentSteps((whole, steps - whole)) if segmented else None
-    if programs is None:
-        return Stated(steps, longest=walked.longest, segments=segments, alike=alike)
-    order = walked.streamed[::-1] if spec.form == "causal" else walked.streamed
     width = batch * heads
+    steps = walked.steps * width
+    whole = walked.whole * width
+    segments = SegmentSteps((whole, steps - whole)) if segmented else None
+    streamed = sum(walked.streamed) * width if on_role else None
+    if programs is None:
+        return Stated(steps, longest=walked.longest, segments=segments, alike=alike, streamed=streamed)
+    order = walked.streamed[::-1] if spec.form == "causal" else walked.streamed
     visits = [0] * programs
     for index in range(len(order) * width):
         visits[index % programs] += order[index // width]
-    return Stated(steps, longest=max(visits), tiles=len(order) * width, segments=segments, alike=alike)
+    return Stated(steps, longest=max(visits), tiles=len(order) * width, segments=segments, alike=alike,
+                  streamed=streamed)
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:
