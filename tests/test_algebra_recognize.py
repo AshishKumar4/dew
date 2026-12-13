@@ -1241,6 +1241,34 @@ def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten(
     assert routes and not any(refusal and refusal.code == fusion.UNWRITTEN for refusal in routes), routes
 
 
+@pytest.mark.mesh(devices=2)
+def test_attention_over_keys_resharded_onto_its_regions_mesh_is_written_at_them():
+    """Keys and values typed on the step's Auto mesh and resharded onto the Explicit mesh a gathered region
+    traces under (`explicit_over`) are bound as the region reads them, not read back past the reshard to
+    values of the other mesh: the attention is written and its route reported (row 16568)."""
+    from jax.sharding import PartitionSpec
+
+    import dew
+    from dew.algebra import fusion
+    from dew.nn.sharding import explicit_over
+    from dew.training import MeshSpec
+
+    attend = written_out()
+
+    def gathered(q, k, v):
+        def region(q):
+            rows = PartitionSpec(*jax.typeof(q).sharding.spec.partitions[:2])
+            return attend(q, *(jax.sharding.reshard(each, rows) for each in (k, v)))
+        return explicit_over(region, q)
+
+    shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),) * 3
+    with (jax.set_mesh(MeshSpec(fsdp=2).build(jax.devices()[:2])), generation.assumed("sm90"),
+          generation.routes() as found):
+        dew.jit(gathered).trace(*shapes)
+    routes = [route.refusal for route in found if route.choice == "attention"]
+    assert routes and not any(refusal and refusal.code == fusion.UNWRITTEN for refusal in routes), routes
+
+
 @pytest.mark.parametrize("taken", ["kernel", "xla"])
 def test_a_region_whose_call_makes_other_types_is_reported_as_each_route_ran(taken):
     """A written call making other types than its region's is not written, and every route its call took is

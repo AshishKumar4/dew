@@ -40,7 +40,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
-from dew.algebra.forms import aval, meshed, typed
+from dew.algebra.forms import aval, meshed, meshes_named, typed
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.precision_values import dtype_lossless_in
@@ -863,9 +863,11 @@ def _summed_rows(index: fusion.Index, anchor: jcore.Var) -> list[jcore.Var]:
 def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]:
     """`var` and the values it is made from by up to `reach` equations of one operand each (a scale by a
     constant, a cast, a layout, an activation), farthest first: a value made from the body's constants and
-    literals alone (a mask of iotas, a table it closed over, `_constants`) none of them. Read nearest first,
-    the values an operand a region reads may be bound as, the call's own casts and layouts of it the
-    region's equations (a weight cast and broadcast along the rows, a gate's activation)."""
+    literals alone (a mask of iotas, a table it closed over, `_constants`) none of them, nor one typed on
+    another mesh than the value made from it (a reshard onto the mesh a region is typed on: a call reading
+    its source would mix the two, `forms.mesh_named`). Read nearest first, the values an operand a region
+    reads may be bound as, the call's own casts and layouts of it the region's equations (a weight cast and
+    broadcast along the rows, a gate's activation)."""
     chain, current = [var], var
     for _ in range(reach):
         place = index.producer.get(current)
@@ -873,7 +875,7 @@ def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]
             break
         operands = list(dict.fromkeys(atom for atom in index.jaxpr.eqns[place].invars
                                       if isinstance(atom, jcore.Var) and atom not in _constants(index)))
-        if len(operands) != 1:
+        if len(operands) != 1 or len(meshes_named((current, operands[0]))) > 1:
             break
         current = operands[0]
         chain.append(current)
