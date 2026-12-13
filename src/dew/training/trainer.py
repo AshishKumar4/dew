@@ -108,6 +108,7 @@ from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, S
 from dew.training import streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
+    CHECKPOINT_OWED,
     Emptied,
     FitArguments,
     FitPlan,
@@ -1944,13 +1945,14 @@ class Trainer(Generic[Loss, Effects]):
         if isinstance(plan.checkpoint_every, datetime.timedelta):
             # The clock is read at the log interval, where the step is already waited on, so a pool's
             # processes agree on it there rather than gathering behind every step.
-            run.checkpoint_due = run.checkpoint_owed
+            run.checkpoint_due = bool(run.stop_control.get(CHECKPOINT_OWED))
             if logged:
                 elapsed = time.perf_counter() - run.last_checkpoint
                 due = elapsed >= plan.checkpoint_every.total_seconds()
                 run.checkpoint_due |= agree_process_phase(None, phase="checkpoint clock", available=due) > 0
         else:
-            run.checkpoint_due = run.checkpoint_owed or plan.falls(plan.checkpoint_every, current, counts)
+            run.checkpoint_due = (bool(run.stop_control.get(CHECKPOINT_OWED))
+                                  or plan.falls(plan.checkpoint_every, current, counts))
         run.local_due = plan.falls(plan.local_every, current, counts)
         due = plan.due(current, counts)
         evaluation_due = bool(due) or plan.falls(plan.eval_every, current, counts)
@@ -1961,9 +1963,12 @@ class Trainer(Generic[Loss, Effects]):
         paused = not ending and pausing
         # A save its cadence fell on inside an update's window waits for the window to close, the window's
         # gradient sum no checkpoint's; one a run ends or pauses on is written whole where it falls.
-        run.checkpoint_owed = run.checkpoint_due and not ending and not paused and occupied(
+        owed = run.checkpoint_due and not ending and not paused and occupied(
             state.window, phase="checkpoint window") > 0
-        run.checkpoint_due &= not run.checkpoint_owed
+        run.stop_control.pop(CHECKPOINT_OWED, None)
+        if owed:
+            run.stop_control[CHECKPOINT_OWED] = True
+        run.checkpoint_due &= not owed
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
         if saving and (evaluation_due or scored) and checkpoints is not None:
@@ -2190,6 +2195,8 @@ class Trainer(Generic[Loss, Effects]):
         a pause, which a resume continues), then ranked by its scores: a budget's last step, a stream's that
         ran out and a plateau's (`_between_steps`)."""
         profile, checkpoints, current, loss = self.profile, self.checkpoints, run.current, run.loss
+        # A save its cadence owes is written as the run ends, whole (`CHECKPOINT_OWED`).
+        run.checkpoint_due |= bool(run.stop_control.pop(CHECKPOINT_OWED, None))
         self._take(plan, run, interval, state, unlogged=True)
         read_taken(self, run)
         if run.notice is not None and run.cooling is None:

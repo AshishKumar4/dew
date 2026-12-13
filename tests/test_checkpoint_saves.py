@@ -4,6 +4,7 @@ whose stored data a restore types as the key it was (row 3512); and a state the 
 its numbers are not finite, never for an optimizer's control values."""
 
 import dataclasses
+import itertools
 import math
 
 import jax
@@ -11,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import dataset
+from affine_run import Counting, dataset
 from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
@@ -94,10 +95,12 @@ def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path
 
 
 def test_a_save_its_cadence_falls_on_inside_an_update_waits_for_the_update_to_close(tmp_path):
-    """A run whose updates pool three batches, saving every fourth step, saves each where the update its
-    cadence fell inside closes (steps 6 and, the run's last, 9), never a window part filled, whose gradient
-    sum, a trainable-size float32 tree, a save there holds beside the state (a lab's 175 GB step wrote 291 GB
-    and its retention ran its disk out); and its last update's state, as an unstopped run's."""
-    state = make_trainer(tmp_path, accumulation=3).fit(dataset(), steps=9, log_every=100, checkpoint_every=4)
-    assert [kept.step for kept in Checkpoints(str(tmp_path / "run")).kept()] == [6, 9]
-    assert int(state.updates) == 3
+    """A run whose updates pool three batches, saving every fourth step and none for its end, saves each where
+    the update its cadence fell inside closes (step 6), never a window part filled, whose gradient sum, a
+    trainable-size float32 tree, a save there holds beside the state (a lab's 175 GB step wrote 291 GB and
+    its retention ran its disk out); one its data ends before the update closes (its eighth batch its
+    last) is written as it ends."""
+    eight = dataset(train=lambda: itertools.islice(Counting(), 8))
+    make_trainer(tmp_path, accumulation=3).fit(eight, steps=12, log_every=100, checkpoint_every=4,
+                                               checkpoint_final=False)
+    assert [kept.step for kept in Checkpoints(str(tmp_path / "run")).kept()] == [6, 8]

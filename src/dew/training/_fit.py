@@ -435,6 +435,12 @@ def settled_heap(run: FitRun, *, compiled: bool = False) -> None:
     if not _FULL or blocks - _FULL[0] > _FULL[0] // 4:
         gc.collect()
 
+CHECKPOINT_OWED = "checkpoint_owed"
+"""A run's control (`FitRun.stop_control`) where a save its cadence fell on inside an update's window waits
+for the window to close, a save there holding the window's gradient sum, a trainable-size float32 tree
+(`dew.state.without_empty_window`): kept with a local save, so a resume from it owes the save too."""
+
+
 @dataclasses.dataclass
 class FitRun:
     """One `Trainer.fit` call's progress: what its loop carries from step
@@ -457,14 +463,13 @@ class FitRun:
     evaluation: Evaluation | None = None
     last_checkpoint: float = 0.0
     checkpoint_due: bool = False
-    checkpoint_owed: bool = False
-    """Whether a save its cadence fell on inside an update's window waits for the window to close: a save
-    there holds the window's gradient sum, a trainable-size float32 tree (`without_empty_window`)."""
     local_due: bool = False
     """Whether the local checkpoint cadence falls on the run's latest step (`FitPlan.local_every`)."""
     clock: TokenClock = dataclasses.field(default_factory=TokenClock)
     """The run's committed tokens as its budget, cadences and schedule read them (`FitPlan.committed`)."""
     stop_control: dict = dataclasses.field(default_factory=dict)
+    """The run's control a save records and a resume restores: its stopping's, and a save its cadence owes
+    (`CHECKPOINT_OWED`)."""
     last_local_saved: int | None = None
     stopped: bool = False
     training: dict[str, jax.Array] = dataclasses.field(default_factory=dict)
