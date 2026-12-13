@@ -178,7 +178,7 @@ from dew.parity import (
     modelled_heavy_masks,
     recorded_kinds,
 )
-from dew.parity_stages import REDRAW, staged_units
+from dew.parity_stages import REDRAW, looks, staged_units
 from dew.telemetry.compiles import Compiles
 
 PRECISION = "precision"
@@ -898,6 +898,15 @@ def _conditioning(reference_fn, truth_fn, draw, seeds, scale=None) -> Conditioni
     return Conditioning(scale_of, modelled_heavy_masks(modelled()))
 
 
+def _classing(conditioning: int, base: int = 0) -> range:
+    """The draws a weighed check of `conditioning` declared seeds classes its heavy elements over
+    (`_conditioning`), from `base`: its first look's (`looks`), so every map task, the judge and a null run
+    class alike whichever look the check reaches, and no task models the reference's rounding at every draw
+    of the check before its own (row 16635: a weighed site's tasks each paid its whole budget's truths and
+    walks again)."""
+    return range(base, base + looks(conditioning)[0])
+
+
 def _truth_and_terms(truth_fn, terms_fn, inputs):
     """The float64 truth of `inputs` (`truth_fn` on them widened, unrewritten, as every truth the gate runs:
     one taken from a reference of Dew's own path, `dew_path`, which runs under the rewrite, included) and,
@@ -1352,8 +1361,7 @@ def _measure(measure, draw, label, seeds, terms, conditioning, scale):
 
     # Map tasks for the weighed check start after all possible ordinary draws. Every task
     # classifies the same heavy elements, independent of the range assigned to it.
-    weighing = functools.partial(_conditioning, draw=draw, seeds=range(staged_units(conditioning)),
-                                 scale=scale)
+    weighing = functools.partial(_conditioning, draw=draw, seeds=_classing(conditioning), scale=scale)
     try:
         measure(deferred, seeds=conditioning, terms=False, weighing=weighing, offset=staged_units(seeds))
     finally:
@@ -1789,8 +1797,7 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
         over, unresolved, stage = judged(None, seeds)
         verdict = _verdict(over, unresolved)
         if conditioning is not None and verdict == "inconclusive":
-            weighing = _conditioning(reference_fn, truth_fn, draw,
-                                     range(base, base + staged_units(conditioning)))
+            weighing = _conditioning(reference_fn, truth_fn, draw, _classing(conditioning, base))
             over, unresolved, stage = judged(weighing, conditioning)
             verdict = f"{_verdict(over, unresolved)}, conditioned"
         verdicts.append((verdict, stage, [str(finding) for finding in over + unresolved]))
