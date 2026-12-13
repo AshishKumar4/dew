@@ -3,6 +3,8 @@ row 26, ledger 1304), supporting both dense and grouped MoE adapters, and its se
 
 from __future__ import annotations
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
@@ -21,21 +23,35 @@ from dew.nn.sharding import excess_axes, summed_to
 LOW_RANK_ROW = 'ledger 1304'
 """The adapted product's fused form (docs/design/kernel-templates.md, Appendix C row 26)."""
 
-LOW_RANK: selection.Op[bool] = selection.Op(generation.Choice.LOW_RANK, (
+@dataclasses.dataclass(frozen=True)
+class LowRankCase:
+    """An adapted projection as its selector reads it: whether the run's recipe takes it
+    (`projections.recipe_takes`), and its operands' dtype as the layer promotes them."""
+
+    quantized: bool
+    dtype: jnp.dtype
+
+
+LOW_RANK: selection.Op[LowRankCase] = selection.Op(generation.Choice.LOW_RANK, (
     selection.Kernel('fused', (
         selection.Requirement(
-            'host', lambda quantized: generation.backend() == 'gpu',
+            'host', lambda case: generation.backend() == 'gpu',
             "a host's: no template launches there, and the base product and the update apart are the "
             "adapter's own program", LOW_RANK_ROW, kind='measured'),
         selection.Requirement(
-            'recipe', lambda quantized: not quantized,
+            'narrow', lambda case: case.dtype != jnp.dtype(jnp.float16),
+            "an fp16 adapter's: the fused form rounds its scaled rank projection to fp16 before B, where a "
+            "large x·A overflows and B's zeros make NaN; apart the update stays the adapter's", LOW_RANK_ROW,
+            kind='measured'),
+        selection.Requirement(
+            'recipe', lambda case: not case.quantized,
             "the run's low-precision recipe takes this projection: its base product is the recipe's, the "
             "update apart", LOW_RANK_ROW))),
     selection.Kernel('xla', (), generic=True)))
-"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`), its case whether the run's recipe
-takes the projection (`projections.recipe_takes`): one template product over the depth the rank extends
-(`low_rank`), its rounding one product's, on a GPU wherever the recipe takes none of it; else its base product
-and its update apart, the adapter's own program."""
+"""An adapted projection's selector (`low_rank`'s caller, `dew.lora`, `LowRankCase`): one template product
+over the depth the rank extends (`low_rank`), its rounding one product's, on a GPU for a bf16 or fp32 adapter
+wherever the recipe takes none of it; else its base product and its update apart, the adapter's own
+program."""
 
 
 def low_rank(lhs: jax.Array, kernel: jax.Array, a: jax.Array, b: jax.Array, scale,

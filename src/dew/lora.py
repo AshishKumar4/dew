@@ -983,14 +983,16 @@ class _Branch:
         if (kernel.ndim != 2
                 or not all(module.has_variable("params", factor) for factor in LOW_RANK_FACTORS)
                 or module.dot_general_cls is not None
-                or module.dot_general not in (None, float32_dot_general)):
-            return None
-        if selection.select(low_rank.LOW_RANK, recipe_takes(*kernel.shape)).kernel != "fused":
+                or module.dot_general not in (None, float32_dot_general)
+                or getattr(module, "promote_dtype", promote_dtype) is not promote_dtype):
             return None
         a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
         # Promoted as the layer promotes its operands and bias, and the adapter its factors (`_low_rank`).
         x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
+        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), jnp.dtype(x.dtype))
+        if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
+            return None
         rows = x.reshape(-1, x.shape[-1])
         out = low_rank.low_rank(rows, kernel, a, b, _scale(target, self.rslora), out_dtype=x.dtype,
                             precision=module.precision)

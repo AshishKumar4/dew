@@ -65,12 +65,18 @@ def test_chunked_linear_ce_non_gated_cases_take_existing_path_untouched():
         got_def, _, _ = chunked.chunked_cross_entropy(x, OutputTable(w, vocab_major=True), t,
                                                       chunks=2, tile=(64, 64), predict=False)
     assert not any(r.kernel == "mosaic" for r in seen), seen
-    # Unnamed, a bf16 head the kernel takes takes its launch: no generation or vocabulary allowlist.
+    # Unnamed, a bf16 head the kernel takes takes its launch on a GPU (no generation or vocabulary
+    # allowlist), and on a host, where it would run interpreted, chunked XLA.
+    def bf16_loss(x, w, t):
+        return chunked.chunked_cross_entropy(x, OutputTable(w, vocab_major=True, precision=chunked.BF16), t,
+                                             chunks=2, tile=(64, 64), predict=False)
+
     with generation.assumed("sm90"), generation.routes() as taken:
-        jax.eval_shape(lambda x, w, t: chunked.chunked_cross_entropy(
-            x, OutputTable(w, vocab_major=True, precision=chunked.BF16), t, chunks=2, tile=(64, 64),
-            predict=False), x, w, t)
+        jax.eval_shape(bf16_loss, x, w, t)
     assert any(r.choice == "linear_ce" and r.kernel == "mosaic" for r in taken), taken
+    with generation.routes() as hosted:
+        jax.eval_shape(bf16_loss, x, w, t)
+    assert not any(r.kernel == "mosaic" for r in hosted), hosted
     with generation.assumed("sm90"), generation.chosen(linear_ce="xla"):
         ref_def, _, _ = chunked.chunked_cross_entropy(x, OutputTable(w, vocab_major=True), t,
                                                       chunks=2, tile=(64, 64), predict=False)

@@ -354,8 +354,8 @@ class _ScaledTgmm(MosaicTgmm):
         out = mosaic_tgmm.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
                               multiprocessors=self._launched(config, interpret, target),
                               interpret=INTERPRETED if interpret else False, exact_sums=exact_sums,
-                              dense=dense, k_major=True, step_scales=tuple(step_scales),
-                              mx_scales=tuple(mx_scales), **self._stated(bound, config, target))
+                              dense=dense, k_major=True, step_scales=tuple(step_scales) or None,
+                              mx_scales=tuple(mx_scales) or None, **self._stated(bound, config, target))
         return out, None
 
 

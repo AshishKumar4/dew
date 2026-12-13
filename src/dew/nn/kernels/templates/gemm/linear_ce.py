@@ -439,6 +439,9 @@ class LinearCECase:
     exact_products: bool
     dtype_ok: bool
     plan: Callable[[], Tiles | None]
+    on_gpu: bool
+    """Whether the call's code is chosen for a GPU (`generation.backend`), read before an interpreted host
+    call assumes the interpreted target's."""
 
     @functools.cached_property
     def tile(self) -> Tiles | None:
@@ -457,7 +460,7 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             "precision", lambda case: case.exact_products,
             "precision does not match bf16/fp16 exact fp32 accumulation", LINEAR_CE_ROW),
         selection.Requirement(
-            "host", lambda case: generation.backend() == "gpu",
+            "host", lambda case: case.on_gpu,
             "a host's: the fused loss runs interpreted there, far behind chunked XLA", LINEAR_CE_ROW,
             kind="measured"),
         selection.Requirement(
@@ -485,6 +488,8 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
     exact = exact_products(precision, x.dtype) if dtype_ok else False
     # A bf16 head's algorithm (`chunked.BF16`), whose every logit rounds to bf16.
     round_logits = precision is jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+    with xla_products.committed_context((x, weight, targets)):
+        on_gpu = generation.backend() == "gpu"
     with (xla_products.committed_context((x, weight, targets)),
           xla_products.interpreted_context(interpret_on_cpu=True)):
         interpreting = xla_products.interpreted(interpret_on_cpu=True)
@@ -500,7 +505,7 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                 *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits,
                 interpret=False))
 
-        case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan)
+        case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan, on_gpu)
         if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":
             return None
         return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
