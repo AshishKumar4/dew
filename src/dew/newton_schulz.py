@@ -238,11 +238,10 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
                            stated: bool, splits: Sequence[frozenset[str] | None]) -> optax.Updates:
     """Spread groups within each model replica when a network boundary separates them.
     If replica axes split the matrices, preserve that split. Replicated weights may otherwise use
-    the whole host. Each device's shard_map body iterates its local matrices without collectives:
-    a set's stacks whose matrices its devices divide where they lie, each device joining its own
-    shares (`_in_place`), and the rest joined whole and padded (`_joined`), their result gathered
-    once where every device holds each of them whole (`splits`: each update's placement's axes,
-    None where unknown)."""
+    the whole host. Each device's shard_map body iterates its own matrices: a set's stacks whose
+    matrices its devices divide where they lie, each device joining its own shares (`_in_place`),
+    and the rest joined whole and padded (`_joined`), their result gathered once where every device
+    holds each of them whole (`splits`: each update's placement's axes, None where unknown)."""
     mesh = jax.sharding.get_abstract_mesh()
     axes = () if mesh.empty else tuple(axis for axis in mesh.auto_axes
                                        if mesh.shape[axis] > 1 and axis != STAGE_AXIS)
@@ -298,7 +297,7 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
                                          strict=True):
                 done[index] = stacks[index][1](orthogonal.reshape(stacks[index][0].shape))
         if uneven:
-            whole = bool(over) and all(splits[index] is not None and not splits[index] & set(over)
+            whole = bool(over) and all((split := splits[index]) is not None and not split & set(over)
                                        for index in uneven)
             orthogonal = _joined([mine[index] for index in uneven], spec, axes, within, solved,
                                  over if whole else ())
