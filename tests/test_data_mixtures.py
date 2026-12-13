@@ -1342,16 +1342,22 @@ def test_a_ramped_run_lands_where_the_fixed_batch_runs_stitched_together_land(tm
     The stitched runs are the definition of what a ramp should do, and they
     are only comparable because a saved data position is a record count over
     an order the batch does not enter: run two opens where run one stopped
-    while reading twice as many records a step.
+    while reading twice as many records a step. The ramp's position is the data
+    position, so a restart from its checkpoint inside the second stage continues
+    the schedule where it was: same stage, same records, same parameters.
     """
+    from scenario_contract import kept_until
+
     records, seed = 4096, 3
     stages = RAMP.stages(FINAL)
     lengths = [(stages[1].records - stages[0].records) // stages[0].batch,
                (stages[2].records - stages[1].records) // stages[1].batch, 3]
 
-    ramped_run = regression_trainer(tmp_path / "ramped").fit(
-        ramped(indexed_data(records, FINAL, seed), RAMP),
-        steps=sum(lengths), log_every=100, checkpoint_every=None)
+    def data():
+        return ramped(indexed_data(records, FINAL, seed), RAMP)
+
+    ramped_run = regression_trainer(tmp_path / "ramped").fit(data(), steps=sum(lengths), log_every=100,
+                                                             checkpoint_every=5)
 
     stitched = [regression_trainer(tmp_path / "stitched").fit(
                     stitched_data(records, batch, seed), steps=sum(lengths[:stage + 1]),
@@ -1364,25 +1370,11 @@ def test_a_ramped_run_lands_where_the_fixed_batch_runs_stitched_together_land(tm
     assert int(ramped_run.updates) == sum(lengths), "one update a step, at every stage"
     assert_same(parameters(ramped_run), parameters(stitched),
                 "the ramp trained something other than the stitched runs")
-
-
-def test_a_ramped_run_killed_mid_ramp_lands_where_the_run_nobody_stopped_lands(tmp_path):
-    """The ramp's position is the data position, so a restart continues the
-    schedule where it was: same stage, same records, same parameters."""
-    from scenario_contract import kept_until
-
-    directory = tmp_path / "whole"
-    steps = 8
-    def data():
-        return ramped(indexed_data(4096, FINAL, 5), RAMP)
-
-    whole = regression_trainer(directory).fit(data(), steps=steps, log_every=100, checkpoint_every=5)
-    # The retained checkpoint is inside the second stage, at the same five-step stop as the killed run.
-    resumed = regression_trainer(kept_until(directory, "resumed")).fit(data(), steps=steps, log_every=100,
-                                                                       checkpoint_every=3)
-
-    assert int(resumed.step) == steps
-    assert_same(parameters(whole), parameters(resumed),
+    # The retained checkpoint is inside the second stage (steps five and six), the run killed after it.
+    resumed = regression_trainer(kept_until(tmp_path / "ramped", "resumed")).fit(
+        data(), steps=sum(lengths), log_every=100, checkpoint_every=3)
+    assert int(resumed.step) == sum(lengths)
+    assert_same(parameters(ramped_run), parameters(resumed),
                 "the resumed ramp did not land on the uninterrupted run")
 
 

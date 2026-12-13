@@ -375,6 +375,23 @@ def named(batches) -> list[dict[int, int]]:
     return rows
 
 
+def test_a_numbered_packs_published_generation_reads_as_its_chain_does(tmp_path):
+    """A numbered pack's chain published (its unbatched rows, `publish`), and read back through the same
+    preset with the generation as its cache: its documents' ids are stamped inside the cached prefix, so the
+    generation stands for that prefix and its packing plan for the pack, and the rows name the documents the
+    uncached chain's do (a stamp after the cache left the generation refused)."""
+    from dew.data.cache import Cache
+    from dew.data.compile import publish
+
+    url = documents_store(tmp_path / "store", 12)
+    generation = publish(numbered_chain(url, 8), Cache(str(tmp_path / "cache")), read="indexed")
+    cached = TokenFiles(url).pipe(presets.lm, None, seq_len=8, batch=None, pack="first-fit", bins=2,
+                                  numbered=True, cache=generation)
+    rows = compile(cached.batch(2), read="memory", loading=READ).train(DataPartition())
+    assert named(itertools.islice(rows, 4)) == named(itertools.islice(
+        numbered_windows(url, 8)(DataPartition()), 4))
+
+
 @pytest.mark.parametrize("pack, read", [("first-fit", "memory"), ("first-fit", "streamed"),
                                         ("concat", "memory")])
 def test_a_numbered_packs_documents_keep_their_ids_however_packed_and_resumed(tmp_path, pack, read):

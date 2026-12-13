@@ -113,7 +113,7 @@ if TYPE_CHECKING:
     from dew.data.handed import Handed
     from dew.data.pipeline import Dataset
     from dew.state import TrainState
-    from dew.training._fit import FitArguments, FitPlan, Start
+    from dew.training._fit import FitArguments, FitPlan, Resumed, Start
     from dew.training.compiler import HostStartup
     from dew.training.planning import Planned
     from dew.training.trainer import Trainer
@@ -1220,12 +1220,14 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
                          "persistent cache its run reads, whole: name no path and no phases")
     # Refused before its first batch is read and its state traced, where its GPUs state no memory.
     stated_limit(list(trainer.device_mesh.devices.flat))
-    batch = first_step_batch(trainer, loader, steps, examples, resume)
+    # The first batch read where a step is built over it, or the input declared from it: named phases each
+    # read their own, and a model that declares its inputs reads none (row 16562).
+    first, known = _first_step(trainer, loader, steps, examples, resume)
     if trainer.host_master:
         # Into a cache a device run reads as tuned, as a device step's (below): a program no device run
         # has tuned is counted, its run compiling it on its GPU, never a traceback (row 9693).
         try:
-            return CompiledAhead(None, None, startup=prepare_host_step(trainer, batch))
+            return CompiledAhead(None, None, startup=prepare_host_step(trainer, first(), known=known))
         except compiling.Untuned as refused:
             # Named as every untuned program is (`program_name`), a host step's VJP results stating no
             # form.
@@ -1239,8 +1241,8 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
         # kernels, which its record and its save say and a run compiles in its place (`runnable`).
         with compiling.for_devices() if target.topology is not None else contextlib.nullcontext():
             try:
-                ahead = _compiled_ahead(trainer, batch, frontier=target.frontier, plan=plan,
-                                        topology=topology)
+                ahead = _compiled_ahead(trainer, first(), frontier=target.frontier, plan=plan,
+                                        topology=topology, known=known)
             except compiling.CompiledOnDevice as refused:
                 raise ValueError(f"this step is compiled on its GPU, not ahead: {refused}") from refused
             except compiling.Untuned as untuned:
@@ -1264,21 +1266,21 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
     else:
-        start, key = phase_of(batch), phase_key(trainer, partition, batch)[0]
+        start, key = phase_of(first()), phase_key(trainer, partition, first())[0]
         phased = ((phase, delivered)
                   for phase, _, delivered in later_phases(trainer, loader, partition, start, key))
     # Each later phase's batch read as its step is compiled, none held past it.
-    batches = itertools.chain([] if target.phases else [batch], _delivered(phased))
+    batches = itertools.chain([] if target.phases else [first()], _delivered(phased))
     ahead, untuned = None, []
     for index, stepped in enumerate(batches):
-        first = not index and not target.phases
-        if not first:
+        first_step = not index and not target.phases
+        if not first_step:
             trainer._planned_afresh()
         try:
             # Into a cache a device run reads as tuned: every choice the GPU kind's runs tuned, or none.
             with compiling.for_devices():
-                ahead = _compiled_ahead(trainer, stepped, frontier=False, plan=plan if first else None,
-                                        topology=topology)
+                ahead = _compiled_ahead(trainer, stepped, frontier=False, plan=plan if first_step else None,
+                                        topology=topology, known=known)
         except compiling.Untuned as refused:
             # Its run compiles it on the device, which tunes it (and the next prepare finds it), or makes
             # the choice a compile without it cannot (`compiling.CompiledOnDevice`).
@@ -1317,11 +1319,23 @@ def stated_limit(devices: Sequence) -> int | None:
 
 def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, steps: int | None,
                                       examples: int | None = None, resume: Resume = "auto") -> Batch:
-    """Read the first batch as fit would, including a relaxed restart and any phase skipped
-    by committed tokens. Declare the objective's input and validate it before building the step."""
+    """Read the first batch as fit would, including a relaxed restart and any phase skipped by committed
+    tokens (`_first_step`)."""
+    return _first_step(trainer, loader, steps, examples, resume)[0]()
+
+
+def _first_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, steps: int | None,
+                                 examples: int | None = None, resume: Resume = "auto"
+                                 ) -> tuple[Callable[[], Batch], Resumed]:
+    """The first batch as fit would read it, including a relaxed restart and any phase skipped by committed
+    tokens, read on first use and once, and the step the run resumes, chosen and admitted here (its rung
+    installed, `admit_checkpoint`) for every start traced after it to take (`Trainer._started`'s `known`). The
+    objective's input is declared over that batch and its optimizer's horizon set by `steps`; the start that
+    builds the step validates its state, under its target (row 16562: validated here too, its state was
+    traced twice)."""
     from dew.data.dataset import DataPartition
     from dew.mesh import bound_rules
-    from dew.training._fit import committed_place, first_batch, resumed_first
+    from dew.training._fit import Resumed, committed_place, first_batch, resumed_first
     from dew.training.interval import committed_tokens
     from dew.training.restoring import admit_checkpoint
     from dew.training.startup import resumed_step
@@ -1336,20 +1350,25 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     trainer._reading(loader, examples=examples, steps=steps)
     with bound_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition(loader)
-        if checkpoints is None or resumed is None:
-            batch = first_batch(loader, partition)
-        else:
+
+    @functools.cache
+    def first() -> Batch:
+        with bound_rules(trainer.layout.axis_rules):
+            if checkpoints is None or resumed is None:
+                return first_batch(loader, partition)
+            held, step = checkpoints, resumed
+
             def placed(position: bytes) -> bytes:
                 # Its phases its checkpoint's commits reached ended, as the run's resume ends them.
-                return committed_place(loader, partition, position,
-                                       committed_tokens(checkpoints.control(resumed)))
+                return committed_place(loader, partition, position, committed_tokens(held.control(step)))
 
             saved = DataPartition.of(trainer.device_mesh)
-            batch = resumed_first(loader, partition, lambda: checkpoints.position(resumed, saved),
-                                  resume=trainer.data_resume, step=resumed, placed=placed)
-    trainer._declare_input(lambda: batch)
-    trainer.validate(steps=steps)
-    return batch
+            return resumed_first(loader, partition, lambda: held.position(step, saved),
+                                 resume=trainer.data_resume, step=step, placed=placed)
+
+    trainer._declare_input(first)
+    trainer._horizon(None if steps is None else steps // trainer.accumulation)
+    return first, Resumed(resumed)
 
 
 class CompiledAhead(SystemExit):
@@ -1489,7 +1508,7 @@ class LaterPlans:
     host-master or rollout run, one that tunes its kernels or runs PGLE plans its phases at their
     boundaries."""
 
-    def __init__(self, futures: Mapping[int, Future[tuple[Hashable, Release] | None]],
+    def __init__(self, futures: Mapping[int, Future[Speculated]],
                  stop: threading.Event, pool: concurrent.futures.ThreadPoolExecutor) -> None:
         self.futures, self._stop, self._pool = dict(futures), stop, pool
 
@@ -1522,18 +1541,26 @@ class LaterPlans:
         # hold per thread), its context variables copied.
         entered = carried()
 
-        def planned(phase: int) -> tuple[Hashable, Release] | None:
+        def planned(phase: int) -> Speculated:
             # `seen` is this one thread's alone, its phases planned in their order.
             if stop.is_set():
                 return None
-            laid = laid_like(trainer, batch, phase)
-            device = split_fields(laid)[0]
-            held = trainer.phase_passes.key_of(laid, batch_signature(device))
+            try:
+                laid = laid_like(trainer, batch, phase)
+                device = split_fields(laid)[0]
+                held = trainer.phase_passes.key_of(laid, batch_signature(device))
+            except Exception as unlaid:
+                # The first batch laid out as the phase's (`laid_like`) is a guess its own steps may not take
+                # (a field the phase alone supplies): it keys no step, so no boundary takes its failure.
+                return None, unlaid
             if held in seen:
                 return None
             seen.add(held)
-            with entered():
-                return held, _phase_plan(trainer, shapes, device, phase)
+            try:
+                with entered():
+                    return held, _phase_plan(trainer, shapes, device, phase)
+            except Exception as failed:
+                return held, failed
 
         later = range(first + 1, phases)
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
@@ -1550,24 +1577,23 @@ class LaterPlans:
         (`FitSearch.executables`), are there for the boundary's plan: what drops every one of them but those
         the boundary's plan takes, which the boundary calls once it takes one
         (`FitSearch.released_unplanned`). None where the phase's step was planned by an earlier phase of it,
-        or is not of `key` (its programs dropped), or failed, which is said; the boundary plans it as it
-        would have."""
+        or is not of `key` (its programs dropped, or its failure: a guess at another step's). A plan of `key`
+        that failed raises its failure here, at the boundary that would have planned it: planning it again
+        there would fail alike or hide why it failed."""
         future = self.futures.pop(phase, None)
         if future is None:
             return None
-        try:
-            made = future.result()
-        except Exception as error:  # the boundary plans the phase as it would have
-            _log.warning("planning data phase %d's step off the loop failed; its boundary plans it: %r",
-                         phase, error)
-            return None
+        made = future.result()
         if made is None:
             return None
-        held, release = made
+        held, planned = made
         if held != key:
-            release(None)
+            if not isinstance(planned, BaseException):
+                planned(None)
             return None
-        return release
+        if isinstance(planned, BaseException):
+            raise planned
+        return planned
 
     def stopped(self) -> None:
         """Every phase's plan waited for as the run ends, one not begun never begun, one that failed said,
@@ -1577,15 +1603,22 @@ class LaterPlans:
         for phase, future in self.futures.items():
             if future.cancel():
                 continue
-            if (error := future.exception()) is not None:
-                _log.warning("planning data phase %d's step off the loop failed: %r", phase, error)
-            elif (made := future.result()) is not None:
-                made[1](None)
+            if (made := future.result()) is None:
+                continue
+            if isinstance(failed := made[1], BaseException):
+                _log.warning("planning data phase %d's step off the loop failed: %r", phase, failed)
+            else:
+                failed(None)
         self.futures.clear()
         self._pool.shutdown(wait=True)
 
 
 type Release = Callable[[Planned | None], None]
+
+type Speculated = tuple[Hashable | None, Release | Exception] | None
+"""A later phase's plan off the loop (`LaterPlans`): its key and what drops its programs, or the failure that
+planned it none, the key None where its batch, laid out from the first, keyed no step; None where an earlier
+phase of its key planned it or the run stopped first."""
 """What drops every program a later phase's plan off the loop held (`FitSearch.released_unplanned`) but the
 plan its boundary took, all of them where none (a phase its run never reached)."""
 
@@ -1673,14 +1706,15 @@ def fit_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], dataset: Datase
 
 
 def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, frontier: bool,
-                                     plan: FitPlan | None, topology: bytes | None = None) -> AheadOfTime:
+                                     plan: FitPlan | None, topology: bytes | None = None,
+                                     known: Resumed | None = None) -> AheadOfTime:
     """`compile_ahead`'s step and programs, the evaluations' with `plan`, what the run's `fit` is asked for
     (`Trainer._fit_plan`), over its own data or a configured run's loader (`AheadTarget.compiled`), with its
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
     from dew.training.distributed import START_PROGRAM
 
     with report.recording() as recorded, Ledger(None) as work, stepping_whole():
-        ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology)
+        ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known)
     parts = {"start": 0., "algebra": sum(recorded.passes)}
     for event in work.programs:
         key = "start" if event.called == START_PROGRAM else event.kind
@@ -1703,9 +1737,11 @@ class _Targeted(NamedTuple):
 
 @contextlib.contextmanager
 def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, what: str,
-                               platforms: tuple[frozenset[str], ...]) -> Iterator[_Targeted]:
+                               platforms: tuple[frozenset[str], ...],
+                               known: Resumed | None = None) -> Iterator[_Targeted]:
     """Select a compile-only target for a step or host companion. Hold the same numerics, phase,
-    saved rung, device generation and shardings that a live run uses for verification."""
+    saved rung, device generation and shardings that a live run uses for verification: the resume `known`
+    where its caller chose and admitted it (`_first_step`), its rung installed, else chosen here."""
     if trainer.tune_kernels or pgle_runs():
         raise ValueError(f"{what} cannot run kernel tuning or AutoPGLE on absent GPUs")
     devices = list(trainer.device_mesh.devices.flat)
@@ -1742,13 +1778,14 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     from dew.training.distributed import under_numerics
 
     with under_numerics(trainer.numerics):
-        start = trainer._started() if trainer.host_master else None
+        start = trainer._started(known=known) if trainer.host_master else None
     with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
-        start = trainer._started() if start is None else start
+        start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             from dew.training.restoring import resume_shape
 
-            trainer._compiler.resume_rung(trainer.checkpoints._rung(start.resume))
+            if known is None:
+                trainer._compiler.resume_rung(trainer.checkpoints._rung(start.resume))
             resume_shape(trainer, start)
         # The first step's pass count, the phase its batch was read in (`Trainer`'s `phase_passes`).
         trainer.phase_passes.at(batch)
@@ -1757,13 +1794,14 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
 
 
 def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, frontier: bool,
-                                    plan: FitPlan | None, topology: bytes | None) -> AheadOfTime:
+                                    plan: FitPlan | None, topology: bytes | None,
+                                    known: Resumed | None = None) -> AheadOfTime:
     """`_compiled_ahead`'s planning and compile: the step's plan, its programs and their record."""
     if trainer.host_master or trainer.rollout is not None or trainer.lower_for is not None:
         raise ValueError("compile-ahead needs a device-resident step over its loader, with no lower_for")
     began = time.perf_counter()
     try:
-        with _targeted(trainer, batch, what="compile_ahead",
+        with _targeted(trainer, batch, what="compile_ahead", known=known,
                        platforms=(frozenset({"gpu"}), frozenset({"tpu"}))) as targeted:
             devices, start = targeted.devices, targeted.start
             target = gpu_target()
@@ -1860,7 +1898,8 @@ def _sampled_ahead(planned: Planned) -> AheadProgram | None:
     return AheadProgram.of(_fingerprint(planned.sampled.lowered, planned.options), planned.sampled.executable)
 
 
-def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch) -> HostStartup:
+def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *,
+                                       known: Resumed | None = None) -> HostStartup:
     """Compile the programs `trainer`'s host step calls (`Layout(host=("variables",))`) for the GPUs its mesh
     is built over (compile-only GPUs of a generation, or a host's own topology's, `host_gpus`), over its
     fresh state's and `batch`'s shapes as its run's startup does (`StepCompiler._compile_host`), its CPU
@@ -1876,7 +1915,7 @@ def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch:
     # For a device to run, as its run compiles them there (`compiling.for_devices`): every option a device's
     # compile takes, so each program keys the persistent cache alike (rows 8372, 8446: compiled as read
     # offline, its programs took no CUB sort mode, which the run's took, and the run missed them).
-    with compiling.for_devices(), _targeted(trainer, batch, what="prepare_host_step",
+    with compiling.for_devices(), _targeted(trainer, batch, what="prepare_host_step", known=known,
                                          platforms=(frozenset({"gpu"}),)) as targeted:
         return trainer._compiler.prepared_host(trainer._stepping(), targeted.start.abstract,
                                                step_batch(trainer, batch))

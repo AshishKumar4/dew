@@ -75,6 +75,7 @@ from dew.mesh import (
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, formed_together_at
 from dew.nn.nested import staged
+from dew.nn.programs import narrower
 from dew.nn.residuals import GATHERED_WEIGHTS
 
 if TYPE_CHECKING:
@@ -739,14 +740,9 @@ def narrowly(move: Callable[[jax.Array], jax.Array], operand: jax.Array,
     gather's reduce-scatter), in `operand`'s dtype, never rounded to `dtype`. `move(operand)` elsewhere. The
     one narrow move: an expert dispatch's banks (`dew.nn.moe`) and a looped block's gathered copy
     (`gathered_over`)."""
-    if dtype is None or not _narrower(jnp.dtype(dtype), operand.dtype):
+    if dtype is None or not narrower(jnp.dtype(dtype), operand.dtype):
         return move(operand)
     return _narrow_move(move, operand, jnp.dtype(dtype))
-
-
-def _narrower(dtype: jnp.dtype, wide: jnp.dtype) -> bool:
-    return (jnp.issubdtype(dtype, jnp.floating) and jnp.issubdtype(wide, jnp.floating)
-            and dtype.itemsize < wide.itemsize)
 
 
 def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dtype: jnp.dtype) -> jax.Array:
@@ -1551,6 +1547,18 @@ def factor_axes(kernel: LogicalAxes, factor: str, ndim: int) -> LogicalAxes | No
     if factor == "lora_A":
         return (*kernel[:sides], ADAPTER_RANK)
     return (ADAPTER_RANK, *kernel[len(kernel) - sides:])
+
+
+def looked_up(path, ndim: int) -> bool:
+    """Whether the parameter at `path` (its whole path from its module's scope, a tree's keys, a packed bank's
+    field among them, or its names, read where it is stored: `stored_path`), of `ndim` dimensions, is a
+    table its module looks rows up in, an embedding's or a lookup layer's: the first axis it declares is
+    `vocab`. A row lookup reads its rows where they lie, on each shard, so a gathered region reads such a
+    table as placed (`dew.nn.backbones.looping`) and a plan sizing what it gathers counts none
+    (`dew.training.memory`), where gathering it whole would move the table for a few rows."""
+    keys = tuple(jax.tree_util.DictKey(entry) if isinstance(entry, str) else entry for entry in path)
+    axes = declared_axes(stored_path(keys), ndim) or ()
+    return next((axis for axis in axes if axis is not None), None) == "vocab"
 
 
 def declared_axes(path, ndim: int) -> LogicalAxes | None:

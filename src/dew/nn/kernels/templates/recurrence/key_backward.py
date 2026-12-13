@@ -222,7 +222,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
                 betas, d_system, scale, held.dtype, issue, emit=stored,
                 columns=column_sums(call, scratch) if call.decayed else None,
                 read=stream_tile(slots, "reads", given) if reading else None, memory_scale=load_scale,
-                decayed=call.decayed)
+                decayed=call.decayed, plain=call.plain_decays)
             d_betas = d_betas + beta_terms
             # Store the inverse's gradient a key block's columns at a time (row 12890).
             @pl.when(index == steps - 1)
@@ -617,7 +617,7 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
             algebra.key_decayed_pairs_back(
                 d_pairs, [query, lambda c: algebra.write_gated(rows(c), betas)], key, 1,
                 gated, reference, Issuer(call).summed_together, staged, raised, chunk=chunk,
-                emit=lambda kind, p, c, grad: found.__setitem__((kind, p), grad))
+                emit=lambda kind, p, c, grad: found.__setitem__((kind, p), grad), plain=call.plain_decays)
             d_query, d_keyed, d_key = found["rows", 0], found["rows", 1], found["keys", 0]
             refs = (dq_ref, dk_ref, *((dg_ref,) if call.decayed else ()), *((dr_ref,) if reading else ()))
             d_betas = d_betas + own_pairs.pairs_back_stored(
@@ -805,7 +805,7 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
     prefix = run.prefix
     query = call.given.joined(run.q) if call.given.parts > 1 else run.q
     query = jnp.repeat(query.reshape(rows, heads // group, width), group, axis=1).reshape(rows, heads * width)
-    gated = held.split(algebra.key_gated(query, run.prefix, run.scale))
+    gated = held.split(algebra.key_gated(query, run.prefix, run.scale, plain=call.plain_decays))
     d_scores, local = _key_scores_back(run.scores, laid_do, run.corrected, run.taken, call)
     dh, dv2, dh0, *rev_rest = _reverse(gated, run.keys, run.w, laid_do, local, run.prefix, dht,
                                        run.sequences, call, tiles, scale=run.scale,
@@ -832,8 +832,8 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
         # The memory decay's term on each chunk's last token, `sum(h dh) exp2(g_last)`, the reverse walk's
         # value blocks' sums added: each suffix sum's start in `own_pairs.key_pairs_own`.
         assert decayed is not None
-        last = (limb.reshape(call.chunks, call.chunk, heads * width)[:, -1] for limb in prefix)
-        ending = decayed.sum(0).reshape(call.chunks, -1) * algebra.raised(*last)
+        last = tuple(limb.reshape(call.chunks, call.chunk, heads * width)[:, -1] for limb in prefix)
+        ending = decayed.sum(0).reshape(call.chunks, -1) * algebra.raised_decay(last, plain=call.plain_decays)
         decays = (dg_f, dg_m)
     else:
         ending, decays = None, ()

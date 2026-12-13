@@ -18,6 +18,7 @@ import jax
 import numpy as np
 from jax.experimental import mesh_utils
 from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec as P
+from jax.tree_util import KeyPath
 
 from dew._devices import device_memory
 from dew.batch import FROZEN, Variables, unboxed
@@ -799,13 +800,14 @@ class Layout:
         # The axes of `mesh` that split some variable, a mixture's experts' own split on their dimension
         # apart: each device holds its experts whole, which no step gathers (`dew.nn.moe`).
         split: set[str] = set()
-        # A variable's declared axes alone (`_within_variables`), as `_unbound` reads them: a leaf outside the
+        # A variable's declared axes alone (`_within_variables`), read once for the experts' banks, the axes
+        # no rule names (`_unbound`) and the parameters placed by shape (`_by_shape`): a leaf outside the
         # variables mirrors a parameter's path with dimensions no declaration names (a DiLoCo outer copy, a
-        # loop's gathered layers).
+        # loop's gathered layers). None where its module declares none.
         with boxed({**current_boxes(), **boxed_axes(state)}):
-            declared = [(self._axes(path, leaf.ndim) or ()) if _within_variables(path) is not None else ()
-                        for path, leaf in flat]
-        banks = {index: axes.index(EXPERTS) for index, axes in enumerate(declared) if EXPERTS in axes}
+            stated = [self._axes(path, leaf.ndim) if _within_variables(path) is not None else None
+                      for path, leaf in flat]
+        banks = {index: axes.index(EXPERTS) for index, axes in enumerate(stated) if axes and EXPERTS in axes}
         for index, (path, leaf) in enumerate(flat):
             sharding = leaf.sharding
             if sharding.mesh == mesh and _within_variables(path) is not None:
@@ -834,34 +836,29 @@ class Layout:
         _refuse_overfull(held, device_bytes, limits)
         with bound_rules(self.axis_rules):
             rows = batch_axes(mesh)
+        paths = [path for path, _ in flat]
         return Validation(leaves, device_bytes, limits, rows, _implied_collectives(mesh, rows, split),
-                          self._unbound(state), self._by_shape(state))
+                          self._unbound(paths, stated), _by_shape(paths, stated))
 
-    def _by_shape(self, state) -> tuple[str, ...]:
-        """The parameters of `state` its modules declared no logical axes for, which `shardings` places
-        by the shape heuristic, by their paths."""
-        found = []
-        with boxed({**current_boxes(), **boxed_axes(state)}):
-            for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]:
-                inner = _within_variables(path)
-                if inner and _variable_path(inner[:1]) == "params" and self._axes(path, leaf.ndim) is None:
-                    found.append(_variable_path(inner))
-        return tuple(found)
-
-    def _unbound(self, state) -> dict[str, tuple[str, ...]]:
-        """The logical axes the variables of `state` declare that no rule names, each with
-        the leaves that declare it, read from every declaration: a box none of whose names
-        a rule places too, which `shardings` leaves to the shape heuristic (`ruled_boxes`)."""
+    def _unbound(self, paths: list[KeyPath], stated: list[LogicalAxes | None]) -> dict[str, tuple[str, ...]]:
+        """The logical axes the variables at `paths` declare (`stated`) that no rule names, each with the
+        leaves that declare it, read from every declaration: a box none of whose names a rule places too,
+        which `shardings` leaves to the shape heuristic (`ruled_boxes`)."""
         named = {name for name, _ in self.axis_rules}
         found: dict[str, list[str]] = collections.defaultdict(list)
-        with boxed({**current_boxes(), **boxed_axes(state)}):
-            for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]:
-                if _within_variables(path) is None:
-                    continue
-                for name in self._axes(path, leaf.ndim) or ():
-                    if name is not None and name not in named:
-                        found[name].append(_variable_path(path))
-        return {name: tuple(paths) for name, paths in found.items()}
+        for path, axes in zip(paths, stated, strict=True):
+            for name in axes or ():
+                if name is not None and name not in named:
+                    found[name].append(_variable_path(path))
+        return {name: tuple(held) for name, held in found.items()}
+
+
+def _by_shape(paths: list[KeyPath], stated: list[LogicalAxes | None]) -> tuple[str, ...]:
+    """The parameters at `paths` whose modules declared no logical axes (`stated` None), which `shardings`
+    places by the shape heuristic, by their paths."""
+    return tuple(_variable_path(inner) for path, axes in zip(paths, stated, strict=True)
+                 if axes is None and (inner := _within_variables(path))
+                 and _variable_path(inner[:1]) == "params")
 
 
 def _implied_collectives(mesh: Mesh, rows: tuple[str, ...], split: set[str]) -> dict[str, tuple[str, ...]]:

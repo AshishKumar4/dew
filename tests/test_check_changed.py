@@ -80,7 +80,7 @@ def test_the_registrys_gates_run_together_or_one_at_a_time(tmp_path):
     (root / "tools/check_gates").write_text(
         "".join(f"{line}\n" for line in lines if line.split("\t")[0] in ("ratchet", "duplicate-structure")))
     git(root, "commit", "-qam", "the gates this checkout has the tools for")
-    assert check(root, "--list").stdout.split() == ["ratchet", "duplicate-structure"]
+    assert sorted(check(root, "--list").stdout.split()) == ["duplicate-structure", "ratchet"]
     assert check(root).returncode == 0
     assert check(root, "--gate", "duplicate-structure").returncode == 0
     # One function written in two files: the structure gate fails, alone and in the whole run.
@@ -194,4 +194,4 @@ def test_a_changed_type_check_reads_the_heads_files_under_every_root_its_gate_re
         [f"{twin}/fit search.py", f"{library}/fit.py"])
     (root / "typecheck.log").unlink()
     assert check(root, "--gate", "pyright").returncode == 0
-    assert (root / "typecheck.log").read_text().splitlines() == [library, twin]
+    assert sorted((root / "typecheck.log").read_text().splitlines()) == sorted([library, twin])

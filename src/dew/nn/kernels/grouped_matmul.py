@@ -73,6 +73,16 @@ class GroupedCase:
     extents: tuple[int, int, int]
     """Its product's rows, depth and width (`_extents_of`): a kernel gradient's rows the ones it sums over,
     a product's those it walks (`_rows_of`)."""
+
+    @functools.cached_property
+    def taken_whole(self) -> bool:
+        """Whether a Mosaic GPU family bundle takes the call whole, paired and tabled as it is
+        (`_Mosaic._families` of its bound launch), its families searched once a case."""
+        bound = self.call.bound.get(MosaicGmm.name)
+        if bound is None:
+            return False
+        op, ba = bound
+        return isinstance(op, _Mosaic) and bool(op._families(ba, self.call.target))
     paired: bool = False
     """Whether it is several products in one launch (`_compound`): a pair's (`gmm_call`'s `paired`), matrices
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
@@ -193,12 +203,9 @@ _TGMMS = tuple(gradient for _, gradient in IMPLEMENTATIONS)
 
 
 def _mosaic_takes(name: str, case: GroupedCase) -> bool:
-    """Whether `name` (Mosaic GPU) has a family bundle taking `case` whole (paired and/or tabled)."""
-    bound = case.call.bound.get(name)
-    if name != MosaicGmm.name or bound is None:
-        return False
-    op, ba = bound
-    return isinstance(op, _Mosaic) and bool(op._families(ba, case.call.target))
+    """Whether `name` (Mosaic GPU) has a family bundle taking `case` whole (paired and/or tabled): asked once
+    a case (`GroupedCase.taken_whole`), whichever of its kernel's requirements asks."""
+    return name == MosaicGmm.name and case.taken_whole
 
 
 class Apart:

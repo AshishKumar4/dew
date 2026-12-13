@@ -1372,14 +1372,18 @@ def _capabilities(pipelines: Sequence[Pipeline], read: Read, provision: bool,
         measured = [source for pipeline in ending for source in _measured_members(pipeline)]
         indexed: Read = "indexed"
         missing.extend((source, indexed) for source in measured if not source.supports(indexed))
+    prepared = False
     if provision:
         for source, needed in missing:
             preparer = provisioner(source, needed)
             if preparer is not None:
                 preparer.provision()
+                prepared = True
     refused: dict[str, list[str]] = {}
     for source, needed in missing:
-        if not source.supports(needed):
+        # Asked again only where a preparer ran, which may have made any of them readable (a concatenation
+        # of the source it prepared among them); else nothing it was asked has changed.
+        if not prepared or not source.supports(needed):
             why = _refusal(source, needed, provision=provision)
             if needed != read:
                 why = f"an unseeded mix's end needs its length, from an indexed read: {why}"

@@ -48,6 +48,7 @@ from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training._candidates import (
     RunShape,
     Stepping,
+    StepSettings,
     _shaped,
     candidate_for,
     copies_narrow,
@@ -945,20 +946,29 @@ class StepCompiler[L, E](Ladder[L, E]):
                 before = probes[own]["headroom"]
                 more = (room.headroom - before
                         if room.headroom is not None and isinstance(before, int) else None)
-                short = [(probe, -missed) for probe in probes
-                         if probe["fits"] is False and isinstance(missed := probe["headroom"], int)]
-                covered = [] if more is None else [probe for probe, by in short if by <= more]
-                _log.info("placement freed %s bytes beside the step, earlier shortfalls were %s", more,
-                          [by for _, by in short])
-                # All processes enter the search together, including ranks without allocator readings.
-                if not any(from_every_process(bool(covered))):
+                # Each probe that missed, as this process saw it: None where it fell short here by nothing (it
+                # missed on another process), else whether what placement freed here covers its shortfall.
+                coverage = [None if probe["fits"] is not False
+                            or not isinstance(missed := probe["headroom"], int) or missed >= 0
+                            else more is not None and -missed <= more for probe in probes]
+                _log.info("placement freed %s bytes beside the step, the probes short here by %s", more,
+                          [probe["headroom"] for probe, covers in zip(probes, coverage, strict=True)
+                           if covers is not None])
+                # A probe is searched again where some process fell short at it and placement covered every
+                # such process's shortfall; all processes enter the search together, including ranks without
+                # allocator readings.
+                every = from_every_process(coverage)
+                reopened = [] if len({len(each) for each in every}) != 1 else [
+                    probes[index] for index, column in enumerate(zip(*every, strict=True))
+                    if any(covers is not None for covers in column) and False not in column]
+                if not reopened:
                     held.keep()
                     compiled = placed_plan(held.compiled, held.planned, probes, own, room,
                                            judging.charged, settings.device_mesh)
                     return self._taken(stepping, held.planned, compiled)
                 _log.warning("searching again after placement freed %s bytes, enough for %s", more,
                              "; ".join(f"split {probe['split']} at remat {probe['remat']}"
-                                       for probe in covered) or "another process's misses")
+                                       for probe in reopened))
                 judging.release()
                 self._plans.pop(self._plan_key(batch), None)
         return self._taken(stepping, *self.plan(stepping, state, batch, trials))
@@ -1020,11 +1030,17 @@ class StepCompiler[L, E](Ladder[L, E]):
             planned, compiled, keep = self._plan(stepping, state, batch, None, unplaced=unplaced,
                                                  placed=placed)
         except BaseException as raised:
-            # Its search's programs dropped where it took no plan, refused or not (`_provisional`).
-            if (settle := self._provisional()) is not None:
-                settle(None)
+            settle = self._provisional()
             if not isinstance(raised, PlanRefused):
+                # Its search's programs dropped where it failed (`_provisional`).
+                if settle is not None:
+                    settle(None)
                 raise
+            # A refusal the placed devices may overturn (`refuse_unplaced`): the misses its search retained
+            # for them (`FitSearch._retain`) are kept for the placed search to reuse, released with the plan a
+            # compile takes, or with none where it refuses or the run turns from it (`_settles`).
+            if settle is not None:
+                self._settles.append(settle)
             _log.info(UNPLACED_REFUSED, raised)
             self._unplaced, self._refused = None, (signature, raised)
             return signature
@@ -1265,6 +1281,32 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         return dataclasses.replace(stepping, loss_shape=loss_shape)
 
+    def _search_start(self, state: TrainState, batch: Batch, candidates: Sequence[int], mesh: Mesh,
+                      settings: StepSettings
+                      ) -> tuple[Path | None, dict[str, JSON], JSON, Path | str | None, tuple]:
+        """Where the step's search starts: the plan compiled ahead, else this process's own search of the
+        step, else the rung record its key keeps (`recorded_rung`, read only where neither is held), each a
+        measured split reused only under the policy that measured it (`search_policy`); with where that record
+        is kept and its key, which the search's rung is kept under (`keep_rung`), the start's source and the
+        policy."""
+        policy = search_policy()
+        ahead = None if self.ahead is None else self.ahead.plan
+        searched = self._plan_of(batch) if ahead is None else None
+        own = searched is not None and searched.policy == policy
+        record_path, key, recorded = recorded_rung(self.objective.program_key(), (state, batch), candidates,
+                                                   mesh, settings.step, self.remat, settings=settings,
+                                                   policy=policy, device=self.phase_passes.device,
+                                                   consult=ahead is None and not own)
+        source: Path | str | None = record_path
+        if ahead is not None:
+            recorded, source = ahead, "the ahead step"
+        elif own:
+            assert searched is not None
+            recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
+            source = "this process's search of the step"
+        _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
+        return record_path, key, recorded, source, policy
+
     def _planned(self, stepping: Stepping, state: TrainState, batch: Batch,
                  mesh: Mesh, schedule: Schedule, resumed: JSON, trials: Trials | None,
                  frontier: bool, unplaced: int | Restoring | None, provisional: bool,
@@ -1285,18 +1327,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                 stepping.settings, ns_group=ns_group, gathered=gathered, loop_gathered=loop_gathered))
             return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
 
-        # Reuse a measured split only under the policy that measured it.
-        policy = search_policy()
-        record_path, key, recorded = recorded_rung(self.objective.program_key(), (state, batch), candidates,
-                                                   mesh, settings.step, self.remat, settings=settings,
-                                                   policy=policy, device=self.phase_passes.device)
-        source = record_path
-        if self.ahead is not None and self.ahead.plan is not None:
-            recorded, source = self.ahead.plan, "the ahead step"
-        elif (searched := self._plan_of(batch)) is not None and searched.policy == policy:
-            recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
-            source = "this process's search of the step"
-        _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
+        record_path, key, recorded, source, policy = self._search_start(state, batch, candidates, mesh,
+                                                                         settings)
         before = self.current()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a

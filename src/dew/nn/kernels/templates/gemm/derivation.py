@@ -239,7 +239,10 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
                or [block_n for block_n in range(widest - widest % unit, 0, -unit) if width % block_n == 0])
     odd = family.operands_in_registers and width % swizzled == 0 and width // swizzled % 2 == 1
     half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
-    narrower = family.staged_column_unit(dtype) if staged else half if odd else swizzled
+    # A pair's block-scaled call stages narrower too: at 128 columns a CTA two accumulator turns of the pair's
+    # 256 fill tensor memory before its scale rings (64 a CTA of an MXFP8 matrix's rows).
+    scaled_pair = family.pairs_product and jnp.dtype(dtype) in family.block_formats
+    narrower = family.staged_column_unit(dtype) if staged or scaled_pair else half if odd else swizzled
     if narrower < swizzled:
         columns = sorted({*columns, *(block_n for block_n in range(widest - widest % narrower, 0, -narrower)
                                       if width % block_n == 0)}, reverse=True)
