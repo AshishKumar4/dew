@@ -54,7 +54,7 @@ def _same_block(spec, axes, shape) -> bool:
     return True
 
 
-def _restored(tile, axes: tuple, rows: int, columns: int):
+def restored(tile, axes: tuple, rows: int, columns: int):
     """A side tile as its hook's whole program takes it: the singleton dimensions the launch squeezed
     (`axes`' None) given back, each real one its fragment's `rows` or `columns`."""
     if None not in axes:
@@ -147,7 +147,7 @@ class RowProgram(FieldHook):
         # The launch squeezed the singleton dimensions recorded in axes, keeping each real vector in
         # its layout. Broadcast its block to the shape the whole function accepted, not to a full tile.
         def restored(tile, axes):
-            return _restored(tile, axes, rows, columns)
+            return restored(tile, axes, rows, columns)
         tiled = self._pull(rows, columns)
         if tiled is not None:
             return tiled((0, 0), (), *(restored(x, dims) for x, dims in zip(tiles, self.axes, strict=True)))
@@ -278,7 +278,7 @@ class DenseProgram(FieldHook):
 
     def _row_block(self, *tiles):
         rows, columns = tiles[0].shape
-        actual = tuple(_restored(t, ds, rows, columns) for t, ds in zip(tiles, self.row.axes, strict=True))
+        actual = tuple(restored(t, ds, rows, columns) for t, ds in zip(tiles, self.row.axes, strict=True))
         if rows == self.row.inputs[0].shape[0]:
             return self.row.function(*actual)
         # Evaluate the whole-shape branch; only an independent row extent in a broadcast changes.
