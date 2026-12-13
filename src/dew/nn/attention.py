@@ -1566,7 +1566,8 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
             # An arm this host lowers for no GPU of the target (`attention_kernels.unlowered`) stages its
             # output's shapes (`unlowered_launch`), refused if kept and eliminated under `nn.remat`.
             if fallback is not None and (why := unlowered(implementation)) is not None:
-                like = jax.eval_shape(on(fallback), query, key, value, bias, sinks, *extra, *given, *held)
+                like = jax.eval_shape(on(fallback), query, key, value, bias, sinks, *extra, *given, *held,
+                                      *alive)
                 return unlowered_launch(generation.Choice.ATTENTION, implementation, why, like)
             out = arms.call(query, key, value, bias=bias, sinks=sinks, implementation=implementation,
                             mask_fill=mask_fill, output=hook if takes else None, prologues=taken,
