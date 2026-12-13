@@ -38,11 +38,11 @@ dependencies = [
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
     "jax>=0.12.2.post20,<0.12.3",
-    # Its jaxlib is 0.12.2.post20 on Linux x86_64, whose native fix a GPU program compiled ahead with no GPU
-    # attached needs (a cuDNN convolution, row 16088), and 0.12.2.post18 on every other machine until its
-    # post20 build is verified (docs/installation.md).
-    "jaxlib==0.12.2.post20; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "jaxlib==0.12.2.post18; sys_platform != 'linux' or platform_machine != 'x86_64'",
+    # Its jaxlib is 0.12.2.post20 on Linux (x86_64 and aarch64), whose native fix a GPU program compiled ahead
+    # with no GPU attached needs (a cuDNN convolution, row 16088), and 0.12.2.post18 on macOS and Windows until
+    # their post20 builds are verified (docs/installation.md).
+    "jaxlib==0.12.2.post20; sys_platform == 'linux'",
+    "jaxlib==0.12.2.post18; sys_platform != 'linux'",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -148,18 +148,14 @@ dew = "dew._cli.main:main"
 # release jax posts, with Mosaic GPU's fixes (docs/installation.md), which only Dew's package index serves,
 # beside its jaxlib (the dependencies above), which reads a program's buffer assignment from them. Named
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
-# each machine's jaxlib's build: 0.12.2.post20 on x86_64, 0.12.2.post18 on aarch64. Each GPU lock resolves
-# for every machine at once, carrying each machine's pins under its markers (tools/lock_environment.sh).
-cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post20; platform_machine == 'x86_64'",
-          "jax-cuda12-pjrt==0.12.2.post20; platform_machine == 'x86_64'",
-          "jax-cuda12-plugin[with-cuda]==0.12.2.post18; platform_machine != 'x86_64'",
-          "jax-cuda12-pjrt==0.12.2.post18; platform_machine != 'x86_64'",
+# Linux's jaxlib's build, 0.12.2.post20, on x86_64 and aarch64 alike. Each GPU lock resolves for every machine
+# at once, carrying each machine's pins under its markers (tools/lock_environment.sh).
+cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post20",
+          "jax-cuda12-pjrt==0.12.2.post20",
           "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post20; platform_machine == 'x86_64'",
-          "jax-cuda13-pjrt==0.12.2.post20; platform_machine == 'x86_64'",
-          "jax-cuda13-plugin[with-cuda]==0.12.2.post18; platform_machine != 'x86_64'",
-          "jax-cuda13-pjrt==0.12.2.post18; platform_machine != 'x86_64'",
+cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post20",
+          "jax-cuda13-pjrt==0.12.2.post20",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu13~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
 tpu = ["libtpu==0.0.53.*", "requests"]

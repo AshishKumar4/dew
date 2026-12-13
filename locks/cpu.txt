@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post20/c2b2998fe3cf1ba3/simple/
+--extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post20/89bd0247a2d227d4/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -2701,16 +2701,20 @@ jax==0.12.2.post20 \
     #   qwix
     #   tokamax
 jax-cuda12-pjrt==0.12.2.post20 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:0edfae4e94fba2d2c67b59d0319da4e5f2332f78a3e959cc02ac8c1c016c2dff
+    --hash=sha256:0edfae4e94fba2d2c67b59d0319da4e5f2332f78a3e959cc02ac8c1c016c2dff \
+    --hash=sha256:cf6daa9126347f155070c8636611cf2dc7c1d9a5924bb96753a253a38f2df4b8
     # via
     #   dewml (pyproject.toml)
     #   jax-cuda12-plugin
 jax-cuda12-plugin==0.12.2.post20 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
     --hash=sha256:0d3754d266abafcb732b0896bccfb1aaa519f13b116ede966273cfa7ffc798f4 \
+    --hash=sha256:17a5e8e7e570ef1652166f5ae3f71725df58e55cb842ceb1a66db232c3bc92c2 \
+    --hash=sha256:493aa6f77e0fd06183b82b8de60ce50b8eb7b11659ca28aef4a755101ff44cc7 \
     --hash=sha256:ce19165121bb463a489b68dd01b411dd6ab438cb93e11a32a34f2baba5c90136 \
-    --hash=sha256:e5c405262eadeddd2c930d69d480ce6fabe7aebf32c49e002ffa1647045e2bae
+    --hash=sha256:e5c405262eadeddd2c930d69d480ce6fabe7aebf32c49e002ffa1647045e2bae \
+    --hash=sha256:f2ab561c96c0d272e030909497a8ac6770f73cf4962d4e11741168bd68226974
     # via dewml (pyproject.toml)
-jaxlib==0.12.2.post18 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
+jaxlib==0.12.2.post18 ; sys_platform != 'linux' \
     --hash=sha256:08797c11e319edae7b4c15003c686eac93a750c6008a6a3b785849b26679ea94 \
     --hash=sha256:1f7170f97ab1edd6aa189096e7b29a2123fd9d1479faa52e52c86af3aa857c21 \
     --hash=sha256:313496fb1e589f5bb73303728f6777a0ccdab5f681a11ab1d1701f66c1c52062 \
@@ -2729,9 +2733,12 @@ jaxlib==0.12.2.post18 ; platform_machine != 'x86_64' or sys_platform != 'linux' 
     #   optax
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post20 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+jaxlib==0.12.2.post20 ; sys_platform == 'linux' \
     --hash=sha256:17d6bc4ea4363dc9e471323373fc0df284f819f9c88776e672b65a923985efcb \
+    --hash=sha256:4fd197564ac8b0fc17c224242903a36ee14dc9426dd6e3404ccbe88771a4dffc \
+    --hash=sha256:61a81351789e843273b9dc8ad65215940aa5ce869848eb589fa54db009b76361 \
     --hash=sha256:626f1c8fce4bdaac2346cc4386517f5c085a6fc8fded77b4d4331a713f26538b \
+    --hash=sha256:b47de097ca99060acc2281e208d44e8e87dc83e071e1b02e863313c6fcaf4b59 \
     --hash=sha256:c60dd72241b1004887310e6278c16f4890342f5f5f909a954b9f8baa82a7e2da
     # via
     #   dewml (pyproject.toml)
