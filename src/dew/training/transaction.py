@@ -1575,9 +1575,12 @@ class Transaction:
 
         def retain(acc):
             if acc.started is not None:
-                # The state as the window's first microbatch found it, which a save inside the window writes.
+                # The state as the window's first microbatch found it, which a save inside the window writes:
+                # unknown (its step below 0) where that microbatch was not its step's first part (a window
+                # dropped inside a step), whose step's replay would train the parts before it again.
                 first = pending.fill == 0
                 now = started_fields(state)
+                now = dataclasses.replace(now, step=jnp.where(attempt % self.split == 0, now.step, -1))
                 acc = dataclasses.replace(acc, started=jax.tree.map(
                     lambda held, value: jnp.where(first, value, held), acc.started, now))
             acc = dataclasses.replace(acc, fill=occupancy(acc) + 1)

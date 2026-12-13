@@ -1398,6 +1398,9 @@ class Trainer(Generic[Loss, Effects]):
             if cut:
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
+        if run.replays_to is not None and run.restarted is not None:
+            raise ValueError(f"the save of step {run.replays_to} holds the start of an update, whose steps "
+                             "its resume replays over the batches the run read, and its data started again")
         run.placed(interval, position, self.accumulation)
         while not plan.ended(run.current, run.clock.read, interval.consumed):
             # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
@@ -1483,6 +1486,10 @@ class Trainer(Generic[Loss, Effects]):
                                                            loss, aux, accepted)
             if stopped:
                 break
+        if run.replays_to is not None:
+            raise ValueError(f"the run ended at step {run.current}, inside the update its save of step "
+                             f"{run.replays_to} holds the start of, whose steps its resume replays: its data "
+                             "or its budget reads otherwise than the run that saved it")
         return self._wind_down(plan, run, interval, state, shardings, position, profiler)
 
     def _interval(self, run: FitRun, current: int, checkpoints: Checkpoints | None,
@@ -1601,7 +1608,11 @@ class Trainer(Generic[Loss, Effects]):
         current = start.resume
         if (began := run.stop_control.pop(WINDOW_FROM, None)) is not None:
             # A save inside an update holds the state as the update began, which the run replays to the step
-            # saved (`_written.window_started`).
+            # saved (`_written.window_started`), over the batches it read then alone.
+            if resumed.differs:
+                raise ValueError(f"the save of step {current} holds the start of an update at step {began}, "
+                                 "whose steps its resume replays over the batches the run read, and the "
+                                 f"data's plan changed ({', '.join(resumed.differs)}): resume it as it read")
             current, run.replays_to = int(began), current
         start = restoring(self, run, start, scope)
         if resumed.differs:
@@ -1664,8 +1675,9 @@ class Trainer(Generic[Loss, Effects]):
         the start compiles or restores. Return the placed state, shardings and completion status."""
         mesh, checkpoints, steps = self.device_mesh, self.checkpoints, plan.steps
         begun: Compiling | None = None
-        if steps is not None and current > steps:
-            raise ValueError(f"the run is at step {current}, past the {steps} asked for")
+        reached = current if run.replays_to is None else run.replays_to  # A replay's, the step it saved.
+        if steps is not None and reached > steps:
+            raise ValueError(f"the run is at step {reached}, past the {steps} asked for")
         if (bound := self._shape.examples) is not None and interval.consumed > bound:
             raise ValueError(f"the run consumed {interval.consumed} examples, past the {bound} asked for")
         if plan.checkpoint_every and checkpoints is None:

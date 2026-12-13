@@ -127,16 +127,26 @@ def test_a_save_inside_an_update_holds_the_state_the_update_began_with_and_its_r
     began, with no window, whose gradient sum, a trainable-size float32 tree, a save holding it held beside
     the state (a lab's 175 GB step wrote 291 GB and its retention ran its disk out), its control naming the
     step the update began at; a run resumed from one replays the update's step, saving nothing at it again,
-    and lands where the run nobody stopped does."""
+    and lands where the run nobody stopped does. One asked for fewer steps than the save's, or whose data
+    ends before the replay reaches it, is refused, never handed the state the update began with."""
     from dew.checkpoints._step_records import WINDOW_FROM
 
-    def run(name: str, steps: int):
+    class Two(Counting):
+        def __next__(self):
+            if self.index == 2:
+                raise StopIteration
+            return super().__next__()
+
+    def run(name: str, steps: int, data=Counting):
         trainer = make_trainer(tmp_path / name, accumulation=2)
-        return trainer.fit(dataset(), steps=steps, log_every=100, checkpoint_every=1)
+        return trainer.fit(dataset(data), steps=steps, log_every=100, checkpoint_every=1)
 
     whole = run("whole", 4)
     run("cut", 3)
     cut = Checkpoints(str(tmp_path / "cut" / "run"))
     assert (cut.stored(3)["accumulation"], cut.control(3)[WINDOW_FROM]) == (None, 2)
+    for steps, data in ((2, Counting), (4, Two)):
+        with pytest.raises(ValueError):
+            run("cut", steps, data)
     resumed = run("cut", 4)
     jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
