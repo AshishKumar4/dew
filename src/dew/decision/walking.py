@@ -35,6 +35,7 @@ from dew.nn.kernels.options import calls_staged, compiling_together, program
 from dew.nn.protocols import Looped, WalksInPieces
 
 if TYPE_CHECKING:
+    from dew._records import JSON
     from dew.batch import Batch, Variables
     from dew.data.pipeline import Pack
     from dew.decision.task import ConfidenceExit, Decide
@@ -193,11 +194,14 @@ def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
         return max(0.0, (moving + headroom) / moving)
 
     def least(shares: Sequence[float | None]) -> float | None:
-        return None if None in shares else min(shares, default=1.0)
+        known = [share for share in shares if share is not None]
+        return min(known, default=1.0) if len(known) == len(shares) else None
 
-    local = [least([share(*call) for call in calls]) for calls in plans]
+    local: list[JSON] = [least([share(*call) for call in calls]) for calls in plans]
     _, every = agreed_values("scoring room", lambda: local, lambda shares: shares)
-    return [least(each) for each in zip(*every, strict=True)]
+    ranks = [[share if isinstance(share, float) else None for share in rank]
+             for rank in every if isinstance(rank, list)]
+    return [least(each) for each in zip(*ranks, strict=True)]
 
 
 type Window = tuple[Batch, tuple[int, ...]]
