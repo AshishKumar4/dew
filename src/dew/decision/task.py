@@ -2165,7 +2165,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                         raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
                                           f"memory than its devices hold: its compile reads room for "
                                           f"{share:.0%} of it")
-                    rows = min(max(math.floor(count * share) // least * least, 1), count - least)
+                    rows = min(max(math.floor(count * share) // least * least, least), count - least)
                     held = rows * shape.length
                     _log.warning("a scoring pass of %d windows of %d tokens needs more memory than its "
                                  "devices hold; by its compile's memory it holds %d, and every pass on its "
