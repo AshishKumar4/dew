@@ -209,8 +209,9 @@ class TilesTemplate(base.Template[Tiles]):
         """The family a one-pass tile of a plain GEMM-family launch (`MosaicSyrk`, `MosaicLinearCE`) runs on,
         where it admits `config`: not refused on `target` (`report.refused`), its named bundle among the
         target's for the operand dtype, within its family's cluster and pair rule (`mosaic_gpu.pair_takes`),
-        unsplit, no ping-pong or swap, a pair's product never interpreted, and its stream blocks
-        (`blocks(family)`) granular (`pricing.granular_tile`); None elsewhere."""
+        unsplit, no ping-pong, swap or claim (its launch a fixed wave of programs, `Tiles.claimed`), a pair's
+        product never interpreted, and its stream blocks (`blocks(family)`) granular
+        (`pricing.granular_tile`); None elsewhere."""
         from dew.nn.kernels.templates import bundles, report
 
         from . import mosaic_gpu, pricing
@@ -221,7 +222,7 @@ class TilesTemplate(base.Template[Tiles]):
         groups = bundles.groups(target.generation, dtype, stated=True, tpu=targets.tpu(target))
         family = next((each for group in groups for each in group if each.name == config.family), None)
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
-                or config.splits != 1 or config.pingpong or config.swapped
+                or config.splits != 1 or config.pingpong or config.swapped or config.claimed
                 or (family.pairs_product and ba.arguments["interpret"])):
             return None
         granular = pricing.granular_tile(family, config, dtype, target=target,

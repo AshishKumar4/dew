@@ -96,6 +96,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     STEPS: ClassVar[tuple[int, ...] | None] = None
     """The depths its stage takes where its stage is its own (a packed matrix's decode,
     `MosaicPackedGmm`); None: its family's (`mosaic.Family.depths`)."""
+    CLAIMS: ClassVar[bool] = True
+    """Whether its launch schedules a claimed tile through its grid and `persist` (`Tiles.claimed`,
+    `mosaic_gpu.gmm`'s); else a fixed wave of programs walks its tiles, a claimed tile refused (the kernel
+    gradient's, `mosaic_tgmm.tgmm`)."""
 
     def eligible_tile(self, ba, target) -> tiling.Tiles | None:
         """The tile the launch takes the call at on `target` (`derived`), None where it takes no tile or the
@@ -1000,11 +1004,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                     or self._scaled or config.swapped)
 
     def _claimed_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
-        """Whether a claimed tile (`Tiles.claimed`) is one the launch does not run: a gathered call's, whose
-        ring spreads its rows' loads over every load warp, where a claiming launch loads on its first alone,
-        an exactly summed one's or one whose stage its family's role rewrites, none of which a claiming
-        `persist` takes (`mosaic_sm100.persist_schedule`'s `claims`)."""
-        return config.claimed and (ba.arguments.get('gather') is not None
+        """Whether a claimed tile (`Tiles.claimed`) is one the launch does not run: one of a launch claiming
+        none (`CLAIMS`), a gathered call's, whose ring spreads its rows' loads over every load warp, where a
+        claiming launch loads on its first alone, an exactly summed one's or one whose stage its family's
+        role rewrites, none of which a claiming `persist` takes (`mosaic_sm100.persist_schedule`'s
+        `claims`)."""
+        return config.claimed and (not self.CLAIMS or ba.arguments.get('gather') is not None
                                    or bool(ba.arguments.get('exact_sums')) or self.rewritten(ba, family))
 
     def _pair_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
@@ -1890,6 +1895,7 @@ class MosaicTgmm(_Mosaic):
 
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True
+    CLAIMS: ClassVar[bool] = False
     BLOCK_SCALED: ClassVar[bool] = False
     """Whether its rows-contiguous operands' block scales stream beside its rings (`MosaicMxTgmm`); a
     rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
