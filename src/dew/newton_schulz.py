@@ -328,9 +328,11 @@ def _in_place(mine: Sequence[jax.Array], spec: jax.sharding.PartitionSpec, axes:
     them as one stack and parts them back, so a stack laid out as `spec` splits it (an expert bank over its
     experts' axis) moves no matrix."""
     def own(*shares: jax.Array) -> tuple[jax.Array, ...]:
-        joined = shares[0] if len(shares) == 1 else jnp.concatenate(shares, axis=1)
-        cuts = list(itertools.accumulate(share.shape[1] for share in shares[:-1]))
-        return tuple(jnp.split(solved(joined), cuts, axis=1))
+        if len(shares) == 1:
+            return (solved(shares[0]),)
+        done = solved(jnp.concatenate(shares, axis=1))
+        starts = itertools.accumulate((share.shape[1] for share in shares), initial=0)
+        return tuple(done[:, start:end] for start, end in itertools.pairwise(starts))
 
     if axes:
         own = jax.shard_map(own, in_specs=(spec,) * len(mine), out_specs=(spec,) * len(mine),
@@ -342,23 +344,36 @@ def _joined(mine: Sequence[jax.Array], spec: jax.sharding.PartitionSpec, axes: t
             solved: Callable[[jax.Array], jax.Array], gathered: tuple[str, ...]) -> jax.Array:
     """`mine`, each `[replicas, matrices, rows, columns]`, joined into one stack, padded with zero matrices to
     a multiple of the `within` devices of `spec`'s second entry and split across them, orthogonalized, its
-    padding cut: gathered whole over the axes `gathered` in one collective where every device holds each
-    of `mine` whole, so each is then sliced where it lies (none moves alone)."""
+    padding cut. Where every device holds each of `mine` whole (`gathered`, the axes it spreads over), each
+    device joins and pads them where they lie, iterates its own share and gathers the result in one
+    collective, so each is then sliced where it lies: none moves alone, on its way in or out."""
+    if gathered and axes:
+        whole = jax.sharding.PartitionSpec(spec[0])
+
+        def own(*parts: jax.Array) -> jax.Array:
+            joined = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
+            padded = _padded(joined, within)
+            shares = padded.reshape(joined.shape[0], within, -1, *joined.shape[2:])
+            share = jax.lax.dynamic_slice_in_dim(shares, jax.lax.axis_index(gathered), 1, axis=1)
+            done = jax.lax.all_gather(solved(share), gathered, axis=1, tiled=True).reshape(padded.shape)
+            return done[:, :joined.shape[1]]
+
+        return jax.shard_map(own, in_specs=(whole,) * len(mine), out_specs=whole, axis_names=set(axes),
+                             check_vma=False)(*mine)
     joined = mine[0] if len(mine) == 1 else jnp.concatenate(mine, axis=1)
-    count = joined.shape[1]
-    padded = joined if not count % within else jnp.pad(joined, ((0, 0), (0, -count % within), (0, 0), (0, 0)))
+    padded = _padded(joined, within)
     shared = padded.reshape(joined.shape[0], within, -1, *joined.shape[2:])
-
-    def own(share: jax.Array) -> jax.Array:
-        done = solved(share)
-        return jax.lax.all_gather(done, gathered, axis=1, tiled=True) if gathered else done
-
-    if axes:
-        own = jax.shard_map(own, in_specs=spec,
-                            out_specs=jax.sharding.PartitionSpec(spec[0]) if gathered else spec,
-                            axis_names=set(axes), check_vma=False)
+    own = solved if not axes else jax.shard_map(solved, in_specs=spec, out_specs=spec,
+                                                axis_names=set(axes), check_vma=False)
     done = own(shared).reshape(padded.shape)
-    return done if padded is joined else done[:, :count]
+    return done if padded is joined else done[:, :joined.shape[1]]
+
+
+def _padded(joined: jax.Array, within: int) -> jax.Array:
+    """`joined`, `[replicas, matrices, rows, columns]`, its matrices padded with zeros to a multiple of
+    `within`."""
+    count = joined.shape[1]
+    return joined if not count % within else jnp.pad(joined, ((0, 0), (0, -count % within), (0, 0), (0, 0)))
 
 
 def spread_stacks(stacks: Sequence[jax.Array | jax.ShapeDtypeStruct], group: int | None) -> list[list[int]]:
