@@ -342,12 +342,15 @@ class Work:
         """This work's and `other`'s units summed, their span the longer one's (a chain of works' span is its
         path's sum, which the term that chains them states: `dew.algebra.linear_scan`), their reads buffer by
         buffer, and `chains` their paths."""
-        summed = {name: getattr(self, name) + getattr(other, name) for name in SUMMED_UNITS}
-        summed["span"] = max(self.span, other.span)
+        # Read from each work's own dictionary, every field's (`_work_of`): a count joins its equations' works
+        # some 200k times a cold step, each field's `getattr` a lookup through the class first.
+        mine, theirs = self.__dict__, other.__dict__
+        summed = {name: mine[name] + theirs[name] for name in SUMMED_UNITS}
+        summed["span"] = max(mine["span"], theirs["span"])
         summed["chains"] = chains
-        summed["device_reads"] = (by_buffer(operator.add, self.device_reads, other.device_reads)
-                                  if self.device_reads and other.device_reads
-                                  else self.device_reads or other.device_reads)
+        reads, other_reads = mine["device_reads"], theirs["device_reads"]
+        summed["device_reads"] = (by_buffer(operator.add, reads, other_reads) if reads and other_reads
+                                  else reads or other_reads)
         return _work_of(summed)
 
 

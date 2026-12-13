@@ -442,10 +442,11 @@ def _unreffed(aval) -> jax_core.ShapedArray:
     return found
 
 
-def _transformed(aval, tree, leaves: Sequence) -> jax_core.ShapedArray:
-    """A ref's aval through its transforms (`tree` of `leaves`), applied in order by JAX's own walk of a
-    transform sequence (`state_types.transform_type`, Mosaic GPU's); a member of a ref union (whose own
-    value is none) taken from the union first (`ExtractAliasedRef`)."""
+@functools.lru_cache(maxsize=4096)
+def _transformed(aval, tree, leaves: tuple) -> jax_core.ShapedArray:
+    """A ref's aval through its transforms (`tree` of `leaves`' avals, which alone decide it: walked once for
+    them, as a count reads a product or copy at each place, trip and arm), applied in order by JAX's walk
+    (`state_types.transform_type`), a ref union's member taken from the union first (`ExtractAliasedRef`)."""
     transforms = () if tree is None else tuple(jax.tree.unflatten(tree, leaves))
     if transforms and isinstance(transforms[0], pallas_core.ExtractAliasedRef):
         aval, transforms = transforms[0].transform_type(aval), transforms[1:]
@@ -453,7 +454,7 @@ def _transformed(aval, tree, leaves: Sequence) -> jax_core.ShapedArray:
     return _unreffed(state_types.transform_type(transforms, shaped)) if transforms else shaped
 
 
-def _logical(aval, tree, leaves: Sequence) -> tuple[int, ...]:
+def _logical(aval, tree, leaves: tuple) -> tuple[int, ...]:
     """A ref's shape as a product reads it: its aval through its transforms (`_transformed`)."""
     return tuple(_transformed(aval, tree, leaves).shape)
 
@@ -509,8 +510,8 @@ def _shape(equation) -> tuple[int, int, int]:
     trees, split = _transforms(equation)
     avals = [variable.aval for variable in equation.invars]
 
-    def leaves(name: str) -> list:
-        return [atom.aval for atom in split.get(name, ())]
+    def leaves(name: str) -> tuple:
+        return tuple(atom.aval for atom in split.get(name, ()))
 
     m, n = _logical(avals[0], trees.get("acc_transforms_tree"), leaves("acc_transforms_tree"))[-2:]
     k = _logical(avals[1], trees.get("a_transforms_tree"), leaves("a_transforms_tree"))[-1]
@@ -520,7 +521,7 @@ def _shape(equation) -> tuple[int, int, int]:
 def _left_dtype(equation):
     """A tensor-core product's left operand's dtype as its transforms read it (a ref union's member's)."""
     trees, split = _transforms(equation)
-    left = [atom.aval for atom in split.get("a_transforms_tree", ())]
+    left = tuple(atom.aval for atom in split.get("a_transforms_tree", ()))
     return _transformed(equation.invars[1].aval, trees.get("a_transforms_tree"), left).dtype
 
 
@@ -564,21 +565,20 @@ def _copied(equation) -> int:
     """A copy's bytes between memories: its shared-memory side's, as its transforms slice it; the operands
     after its source and destination are its barrier (`has_barrier`), then its source's and its destination's
     transforms' leaves."""
-    params, avals = equation.params, [variable.aval for variable in equation.invars]
+    params, avals = equation.params, tuple(variable.aval for variable in equation.invars)
     at = 2 + bool(params.get("has_barrier"))
     sources = params["src_transforms_treedef"].num_leaves
     leaves = {"src": avals[at:at + sources],
               "dst": avals[at + sources:at + sources + params["dst_transforms_treedef"].num_leaves]}
     side = "dst" if equation.primitive is gpu.copy_gmem_to_smem_p else "src"
-    shaped = _transformed(avals[0 if side == "src" else 1], params[f"{side}_transforms_treedef"],
-                          leaves[side])
+    shaped = _transformed(avals[side == "dst"], params[f"{side}_transforms_treedef"], leaves[side])
     return stored_bytes(shaped.shape, shaped.dtype)
 
 
 def _smem_to_tmem_bytes(equation) -> int:
     """A copy into tensor memory's shared-memory read bytes (`_TO_TENSOR_MEMORY`): its SMEM source's, as its
     transforms slice it (`smem_tree` leaves after `(smem_ref, tmem_ref)`, rows 9106, 9476)."""
-    params, avals = equation.params, [variable.aval for variable in equation.invars]
+    params, avals = equation.params, tuple(variable.aval for variable in equation.invars)
     smem_tree = params["smem_tree"]
     shaped = _transformed(avals[0], smem_tree, avals[2:2 + smem_tree.num_leaves])
     return stored_bytes(shaped.shape, shaped.dtype)
