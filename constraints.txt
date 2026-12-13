@@ -9,11 +9,6 @@
 # one a family.
 # Every CI and development install takes this one build.
 # Return to a release once one ships the fixes.
-# A release under test: the index's staging of it, the fork's projects' pages of the index with the release's
-# files at their GitHub assets and their sha256s, which /simple lists only once a pin locking them has passed
-# main's train (row 6829). Named before the index, so it answers for the fork's projects and the index for
-# every other; the next pin removes it.
---extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post20/89bd0247a2d227d4/simple/
 # BEGIN package index (site/scripts/gen_install.py)
 --extra-index-url https://pypi.dewml.dev/simple
 # END package index
