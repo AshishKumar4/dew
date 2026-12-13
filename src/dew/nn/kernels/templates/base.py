@@ -71,23 +71,42 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
     if key is None:
         return derive(op, ba, target)
     if isinstance(stored := tuning.stored_choice(target.generation, key), tuple):
-        return stored[0]
+        config, *kept = stored
+        # Each read again as its derivation read it, for a holding around this one: none refused since, it
+        # holds.
+        refused = [report.refusals_of(identity) for identity in (kept[0] if kept else ())]
+        return config if not any(refused) else derive(op, ba, target)
     with _facts.recording() as reads:
         config = derive(op, ba, target)
     # Kept only where its key states every fact it read, each answering as the key holds it: its own
     # launch's refusals as its snapshot (`report.refusals_of`; a refusal another compile records meanwhile
     # would step it to a config the key does not state, row 15491) and the settings as its contexts
-    # (`SETTINGS`); another fact's answer would hold it where that answer no longer does.
+    # (`SETTINGS`); another fact's answer would hold it where that answer no longer does. Another launch's
+    # refusals read as none (a GEMM's rungs, each read at its own launch: `gemm.producers._spilled`) are kept
+    # with it by that launch's identity, read again where it is read (row 6593: a warm start derived each
+    # such GEMM launch afresh, seconds of its tracing).
     keyed: dict[Hashable, Hashable] = {_fact(report.refusals_of, inputs[0]): _facts.stated(inputs[2]),
              **{_fact(setting): _facts.stated(value)
                 for setting, value in zip(SETTINGS, contexts[-len(SETTINGS):], strict=True)}}
-    if all(keyed.get(read, _UNKEYED) == answer for read, (_, answer) in reads.items()):
-        tuning.store_choice(target.generation, key, (config,))
+    besides = []
+    for read, (_, answer) in reads.items():
+        if keyed.get(read, _UNKEYED) == answer:
+            continue
+        match read, answer:
+            case (str(reader), ((str(identity),), ())), frozenset() if reader == _REFUSALS and not answer:
+                besides.append(identity)
+            case _:
+                return config
+    tuning.store_choice(target.generation, key, (config, tuple(sorted(besides))))
     return config
 
 
 _UNKEYED = object()
 """A fact's answer a stored derivation's key does not state (`_kept_derivation`): equal to no answer."""
+
+_REFUSALS = f"{report.refusals_of.__module__}.{report.refusals_of.__qualname__}"
+"""A launch's refusals as a recording reads them (`report.refusals_of`): another launch's read as none, a
+stored derivation keeps by its identity (`_kept_derivation`)."""
 
 
 def _fact(fact: Callable, *question) -> tuple[str, Hashable]:
