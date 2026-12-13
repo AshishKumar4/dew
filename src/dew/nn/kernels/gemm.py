@@ -496,6 +496,10 @@ class BatchedCase:
 BATCHED: selection.Op[BatchedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
     selection.Kernel('mosaic', (
         selection.Requirement(
+            'host', lambda case: generation.backend() == 'gpu',
+            "a host's: the template's grouped product would run XLA's arithmetic there by another order",
+            BATCHED_ROW, kind='measured'),
+        selection.Requirement(
             'dtype', lambda case: case.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)),
             lambda case: f"a batched product of {case.dtype} operands, where the template's grouped products "
             "take 16-bit ones (a complex or wider one keeps XLA's dot, uncast)", BATCHED_ROW),

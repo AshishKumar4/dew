@@ -457,6 +457,10 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             "precision", lambda case: case.exact_products,
             "precision does not match bf16/fp16 exact fp32 accumulation", LINEAR_CE_ROW),
         selection.Requirement(
+            "host", lambda case: generation.backend() == "gpu",
+            "a host's: the fused loss runs interpreted there, far behind chunked XLA", LINEAR_CE_ROW,
+            kind="measured"),
+        selection.Requirement(
             "launch", lambda case: case.tile is not None,
             "no legal Mosaic linear-CE tile holds this shape/dtype on the target", LINEAR_CE_ROW),
     )),
