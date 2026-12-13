@@ -129,7 +129,7 @@ def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_
     handed.fit(dataset(lambda: iter(())), state=handed.initial_state(), steps=4, log_every=100)
     assert handed.checkpoints.latest == 2 and handed.checkpoints.committed() == []
     local_trainer(tmp_path).fit(dataset(Two, val_batches()), steps=4, log_every=100, checkpoint_every=10,
-                                stop=Plateau("val/loss", evals=1))
+                                eval_every=10, stop=Plateau("val/loss", evals=1))
     durable = Checkpoints(str(tmp_path / "run"))
     assert durable.committed() == [2]
     assert local_trainer(tmp_path).checkpoints.control(2) == durable.control(2)
