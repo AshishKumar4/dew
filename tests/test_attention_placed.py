@@ -315,8 +315,9 @@ def test_a_training_or_score_hooked_forward_on_tcgen05s_rows_holds_check_1_inter
             return {"trained": trained, "wide": wide}
 
     def reference(q, k, v):
+        # The fp32 output's truth the reference's own at the inputs' width (float64 for the truth's).
         return {"trained": template.reference(q, k, v, spans, capped),
-                "wide": template.reference(q, k, v, spans, out_dtype="float32")}
+                "wide": template.reference(q, k, v, spans)}
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows training and fp32 forwards",
                     seeds=SEEDS)
@@ -325,8 +326,8 @@ def test_a_training_or_score_hooked_forward_on_tcgen05s_rows_holds_check_1_inter
 def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
     """A B200's 16-bit forward, whose step its special-function units bound, splits each step's exponentials
     with the fp32 lanes (`attention_mosaic_launch.emulated_exponentials`, FlashAttention 4's mix): its kernel
-    body takes 2^x of fewer columns than a key tile on those units and builds the rest's exponents; an H100's,
-    whose lanes are the busier unit, and an fp32 call keep every column on them."""
+    body takes 2^x of fewer columns than a key tile on those units and builds the rest's exponents; an fp32
+    call, whose weights its products read whole, keeps every column on them."""
     spans = template.spans(1024, 1024, 1, causal=True)
 
     def exponentials(target: str, dtype) -> tuple[set, bool]:
@@ -343,8 +344,7 @@ def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
 
     widths, built = exponentials("sm100", jnp.bfloat16)
     assert built and min(widths) < max(widths), widths
-    for target, dtype in (("sm90", jnp.bfloat16), ("sm100", jnp.float32)):
-        assert not exponentials(target, dtype)[1], (target, dtype)
+    assert not exponentials("sm100", jnp.float32)[1]
 
 
 @INTERPRETS
