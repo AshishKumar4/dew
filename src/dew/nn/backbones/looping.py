@@ -1063,9 +1063,9 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
                 {**model.variables, 'params': unflatten_dict(tree)}, x, method=_one_pass, span=span,
                 train=train, inputs=inputs, store=None if held is None else dict(held), mutable=True,
                 rngs=rngs)
-            # What the pass computes and writes, the parameters it reads apart: a matrix it returns
-            # unchanged is no read of it.
-            return out, {name: value for name, value in written.items() if name != 'params'}
+            # What the pass computes and the collections it makes: a collection it was handed comes back
+            # whole under `mutable=True`, its matrices unchanged, which is no read of them.
+            return out, {name: value for name, value in written.items() if name not in model.variables}
 
         traced = jax.make_jaxpr(one_pass)(*(jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed))
         narrowed = programs.narrow_reads(traced.jaxpr, traced.jaxpr.invars)
