@@ -212,9 +212,9 @@ def site_child(environment: dict[str, str], site: re.Match | None) -> dict[str, 
 
 def site_environment(site: re.Match | None, tests: Sequence[str] = ()) -> dict[str, str]:
     """What a check-1 site's own task runs its test under (`site`, its group's match of `invocation.SITE`): a
-    map task draws its seeds into its artifacts, a cell's alone saying which (CELL, `drawn_cell`), and its
-    judge pools every map task's from its inputs, its ask for its later map tasks (LATER) none before it
-    runs; nothing for any other group."""
+    map task draws its seeds into its artifacts, a cell's alone saying which (CELL, `run_keys.drawn_cell`),
+    and its judge pools every map task's from its inputs, its ask for its later map tasks (LATER) none before
+    it runs; nothing for any other group."""
     if site is None or site["inline"]:
         # A site run inline draws and judges in its own process (`split_site`): no draws handed it, no pool
         # read, no ask for more.
@@ -230,7 +230,7 @@ def site_environment(site: re.Match | None, tests: Sequence[str] = ()) -> dict[s
         return {wire.POOL: str(ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS)),
                 wire.LATER: str(ci.later_file()), wire.STAGES: str(ci.stages_file())}
     wire = ci.check1_wire()
-    cell = drawn_cell(site, tests)
+    cell = ci.run_keys.drawn_cell(site["test"], tests)
     return {wire.DRAWS: f"{site['start']}:{site['stop']}",
             wire.RECORDS: str(ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)),
             **({wire.CELL: cell} if cell is not None else {})}
@@ -238,25 +238,13 @@ def site_environment(site: re.Match | None, tests: Sequence[str] = ()) -> dict[s
 
 def cell_selected(tests: Sequence[str], split: str, site: re.Match | None) -> tuple[str, list[str]]:
     """The split a task's pytest selects by (`invocation.selection`) and the options beside it: `split` as
-    it is, but for a cell's own map task (`drawn_cell`) the site's test whole and the cells plugin keeping
-    its one cell (cells.py), so a cell the test no longer holds is skipped, never a node pytest finds none
-    of (row 15550)."""
-    cell = None if site is None or site["start"] is None else drawn_cell(site, tests)
+    it is, but for a cell's own map task (`run_keys.drawn_cell`) the site's test whole and the cells plugin
+    keeping its one cell (cells.py), so a cell the test no longer holds is skipped, never a node pytest finds
+    none of (row 15550)."""
+    cell = None if site is None or site["start"] is None else ci.run_keys.drawn_cell(site["test"], tests)
     if cell is None:
         return split, []
     return split.replace(f"[{cell}]", "", 1), ["-p", "cells", f"--ci-cell={cell}"]
-
-
-def drawn_cell(site: re.Match, tests: Sequence[str]) -> str | None:
-    """The cell a site's map task draws alone (planning.py's `cell_entries`): its split's `test[id]`, its
-    parameter id, where its file (`tests`) marks `test` the site and not `test[id]`, a parameter's own site
-    (`run_keys.sites`); None otherwise."""
-    test, bracket, cell = site["test"].partition("[")
-    marked = [ci.run_keys.sites(name) for name in tests]
-    if not bracket or any(site["test"] in held for held in marked) or not any(
-            test in held for held in marked):
-        return None
-    return cell.removesuffix("]")
 
 
 def judging(python: str, name: str, site: re.Match | None, row: str, seconds: float) -> dict:
@@ -756,7 +744,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
         log, unrecorded = files
         unlisted = set(json.loads(unrecorded.read_text())) if unrecorded.is_file() else set()
         unnamed = ci.run_keys.record(python, ran, log, common, network, opened, unlisted, carried, began_in,
-                                     until)
+                                     until, ci.pinned_classes())
     else:
         # No record kept (a suspect's run, `RECORDS`), but the baselines the land queue's stale-row pass
         # asks of the commit it tests (`run_keys.BASELINES`).

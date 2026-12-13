@@ -355,7 +355,8 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
     here, as that red kept them (`records.red_key`), so none of them ran on what this green ran on. A red
     of another tree's change (a train's breaking head) never revokes main's green, where a red on these
     inputs, whatever path it took (a flaky test's early exit), a red that kept nothing, or one past the
-    chain, still does. Unplaced (the planner, a kept task), a limit read here is no destination's
+    chain, still does, as does a red whose evidence names no input this lookup reads otherwise (its digests
+    lost or none kept). Unplaced (the planner, a kept task), a limit read here is no destination's
     (`deferred_limits`): a red differing only there ran on these inputs as far as can be known, and
     revokes."""
     since, reds = record.get("epoch"), getattr(epoch, "reds", ())
@@ -378,7 +379,9 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
             now = ci.run_keys.part_digests(ci.run_keys.key_parts(name, split, kept["depends"], reading))
         except (OSError, ValueError):
             return False
-        if not set(ci.run_keys.changed_parts(kept["parts"], now)) - unknown:
+        # Proof it ran on other inputs: an input both name whose digests differ; one missing is no proof.
+        if not {part for part, digest in now.items() if part not in unknown and isinstance(
+                kept["parts"].get(part), str) and kept["parts"][part] != digest}:
             return False
     return True
 
@@ -491,37 +494,17 @@ def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[
                    measured, timings.get("files", {}), weighed=weighed)
 
 
-def site_records(python: str, name: str, test: str, *, include_cells: bool = False) -> list[dict]:
-    """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
-    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS). Cell-only
-    records (`site_entries`, drawing one cell alone) are excluded by default so cost estimation prices whole
-    sites, and kept when `include_cells=True` for CPU-class provenance (`site_classes`)."""
-    held = ci.run_keys.sites(name)
-    if test not in held:
-        return []
-    found = []
-    for path in ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS).rglob("*.seconds.json"):
-        record = json.loads(path.read_text())
-        # A cell's own map task (check1_wire's CELL) drew its one cell: exclude from whole-site pricing.
-        if not include_cells and "cell" in record:
-            continue
-        python_, _, rest = record["site"].partition("::")
-        node = rest.rpartition("::")[0]
-        if (python_, ci.grading.owning(node)) == (python, name) and ci.session.site_name(node, held) == test:
-            found.append(record)
-    return found
-
-
 def site_costs(python: str, name: str, test: str) -> dict[str, float]:
-    """A judge's timings of its site's map tasks (`costs.timed`), from their records (`site_records`), an
-    earlier run's told rate and cold rate kept (`costs.kept_told`, `costs.kept_cold`); nothing where its
-    inputs hold none of the site's."""
+    """A judge's timings of its site's map tasks (`costs.timed`), from their records
+    (`run_keys.site_records`), an earlier run's told rate and cold rate kept (`costs.kept_told`,
+    `costs.kept_cold`); nothing where its inputs hold none of the site's."""
     held = ci.run_keys.sites(name)
     if test not in held:
         return {}
     # Each record's own words, those of what its draws paid once among them where it keeps them.
-    records = [ci.costs.Drawn(**{word: record[word] for word in ci.costs.Drawn.__annotations__
-                                 if word in record}) for record in site_records(python, name, test)]
+    words = ci.costs.Drawn.__annotations__
+    records = [ci.costs.Drawn(**{word: record[word] for word in words if word in record})
+               for record in ci.run_keys.site_records(python, name, test)]
     task = ci.run_keys.site_task(python, name, test)
     before = ci.costs.planned(ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES))
     found = ci.costs.timed(task, records, held[test].units)
@@ -530,11 +513,11 @@ def site_costs(python: str, name: str, test: str) -> dict[str, float]:
 
 def site_classes(python: str, name: str, test: str) -> list[str]:
     """The CPU classes the draws a judge pooled were drawn on, each as `host.cpu_class` names it, from its map
-    tasks' records (`site_records(..., include_cells=True)`, their `host`): what its verdict's numerics belong
-    to, never its own host's, which the queue's isolation grades the site on where they are one. None where
-    any record names none (one of a client from before), as a part of the pool's classes is no account of
-    them."""
-    records = site_records(python, name, test, include_cells=True)
+    tasks' records (`run_keys.site_records(..., include_cells=True)`, their `host`): what its verdict's
+    numerics belong to, never its own host's, which the queue's isolation grades the site on where they are
+    one. None where any record names none (one of a client from before), as a part of the pool's classes is
+    no account of them."""
+    records = ci.run_keys.site_records(python, name, test, include_cells=True)
     if not records or any("host" not in record for record in records):
         return []
     return sorted({record["host"] for record in records})

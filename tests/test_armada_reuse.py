@@ -306,7 +306,7 @@ def test_a_green_outlasts_a_red_of_another_trees_change_and_falls_to_one_on_its_
     """A red of a row on another tree, whose change it executed (a train's breaking head), leaves this tree's
     earlier green standing: every input that red ran on is kept with it (`records.red_key`), and here one of
     them differs. A red on these very inputs revokes it, though it took another path (a flaky early exit), as
-    does a red that kept no evidence."""
+    does a red that kept no evidence, or kept no digest of an input to tell them apart."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     flaky_row(tmp_path)
@@ -326,6 +326,10 @@ def test_a_green_outlasts_a_red_of_another_trees_change_and_falls_to_one_on_its_
     assert evidence
     for key in evidence:
         del stored[key]
+    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    # Its evidence kept with no digests: nothing proves it ran on other inputs, and it revokes.
+    for key, body in evidence.items():
+        stored[key] = json.dumps({**json.loads(body), "parts": {}}).encode()
     assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
     stored.update(evidence)
     assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]

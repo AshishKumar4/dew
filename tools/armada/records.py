@@ -294,6 +294,18 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
     return UNREAD
 
 
+def revoked(python: str, row_name: str, held: str, common: str, token: str) -> str:
+    """A red run's revocation of row `row_name` on class `held` (`begun`): its next epoch begun over the one
+    read, whatever the time, or, where that read went unanswered, as where none stands, whose conflict with
+    the one that does reads it again (`begun`), so one dropped read never leaves an earlier green standing.
+    The new epoch's name; `UNREAD` where the Worker took none."""
+    try:
+        prior, tag = epoch(python, row_name, held, common, token)
+    except Unread:
+        prior, tag = None, None
+    return begun(python, row_name, held, common, token, after=tag, prior=prior)
+
+
 MISSED = {"unread": "its records were not read", "shared": "no green run on these shared inputs",
           "none": "no record of its last run", "blind": "its last run recorded no inputs",
           "red": "a red run since its green one", "inputs": "an executed input changed",

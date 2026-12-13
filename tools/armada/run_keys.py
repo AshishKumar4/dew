@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Collection, Container, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -43,10 +43,10 @@ session, records, followed, digests, grading, costs, cuts, rows = (
     for name in ("session", "records", "followed", "digests", "grading", "costs", "cuts", "rows"))
 invocation = session.invocation
 (store, record_key, green_key, main_key, baseline_key, Unread, UNREAD, epoch, begun, recorded, written,
- red_key) = (
+ red_key, revoked) = (
     records.store, records.record_key, records.green_key, records.main_key, records.baseline_key,
     records.Unread, records.UNREAD, records.epoch, records.begun, records.recorded, records.written,
-    records.red_key)
+    records.red_key, records.revoked)
 parsed_row, cut_of, units = rows.parsed_row, rows.cut_of, digests.units
 prepares = loaded(HERE / "prepares.py")
 VARIED = rows.VARIED
@@ -583,10 +583,10 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     test = site["test"]
     if site["start"] is not None:
         span = (int(site["start"]), int(site["stop"]))
-        judged, cell = drawn_site(name, test)
-        named = (f"{site_task(python, name, test, span)}.inputs.json" if cell is None
-                 else f"{cell_task(python, name, judged, cell)}-draws-{span[0]}-{span[1]}.inputs.json")
-        kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / named
+        cell = drawn_cell(test, [name])
+        task = (site_task(python, name, test, span) if cell is None
+                else f"{cell_task(python, name, test.partition('[')[0], cell)}-draws-{span[0]}-{span[1]}")
+        kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / f"{task}.inputs.json"
         kept.parent.mkdir(parents=True, exist_ok=True)
         kept.write_text(json.dumps(depends))
         return depends
@@ -604,55 +604,84 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     if (depends is None or not spans or not drawn_whole(spans, 0, spans[-1][1]) or spans[-1][1] not in ends
             or any(found[span] is None for span in spans)):
         return None
-    # Each cell's draws, its later waves drawn by it alone (planning.py's `cell_entries`): its spans end to
-    # end, from where the site's own draws end to a look.
-    cells: dict[str, dict[tuple[int, ...], list[str] | None]] = {}
+    # Each cell's map tasks' inputs, drawn by the cell alone (planning.py's `cell_entries`), by the cell's
+    # digest and the span each drew (`cell_task`).
+    cells: dict[tuple[str, tuple[int, ...]], list[str] | None] = {}
     prefix = f"{site_task(python, name, test)}-cell-"
     for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{prefix}*{suffix}"):
         cell, _, drawn = path.name[len(prefix):-len(suffix)].partition("-draws-")
-        cells.setdefault(cell, {})[tuple(int(end) for end in drawn.split("-"))] = json.loads(path.read_text())
-    for drawn_alone in cells.values():
-        ordered = sorted(drawn_alone)
-        if (ordered[0][0] not in {stop for _, stop in spans} or ordered[-1][1] not in {*ends, mark.units}
-                or not drawn_whole(ordered, ordered[0][0], ordered[-1][1])
-                or any(drawn_alone[span] is None for span in ordered)):
+        cells[cell, tuple(int(end) for end in drawn.split("-"))] = json.loads(path.read_text())
+    # Every draw its pool holds keyed: each record its map tasks wrote beside their draws (`site_records`),
+    # a cell's among them, has its task's inputs here, or the judge keys nothing (a map task's inputs lost,
+    # or a tail of draws past an earlier look).
+    for record in site_records(python, name, test, include_cells=True):
+        span = (record["task_start"], record["task_stop"])
+        if (span not in found if "cell" not in record else (cell_digest(record["cell"]), span) not in cells):
             return None
-    alone = (path for drawn_alone in cells.values() for paths in drawn_alone.values() for path in paths or ())
+    if any(paths is None for paths in cells.values()):
+        return None
+    alone = (path for paths in cells.values() for path in paths or ())
     return sorted({*depends, *(path for span in spans for path in found[span]), *alone})
 
 
-def drawn_site(name: str, test: str) -> tuple[str, str | None]:
-    """The check-1 site of test file `name` a map task drawing `test` (`invocation.SITE`'s) draws for, and the
-    cell it draws alone, None where it draws the site whole: `site[cell]`, a cell its judge stopped past the
-    site's others (planning.py's `cell_entries`), where `test` is no site of the file itself (a parameter's
-    own mark, `sites`)."""
+def site_records(python: str, name: str, test: str, *, include_cells: bool = False) -> list[dict]:
+    """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
+    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS). Cell-only
+    records (planning.py's `cell_entries`, drawing one cell alone) are excluded by default so cost estimation
+    prices whole sites, and kept when `include_cells=True` for CPU-class provenance (planning.py's
+    `site_classes`) and the judge's key (`site_inputs`)."""
+    held = sites(name)
+    if test not in held:
+        return []
+    found = []
+    for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob("*.seconds.json"):
+        record = json.loads(path.read_text())
+        # A cell's own map task (check1_wire's CELL) drew its one cell: exclude from whole-site pricing.
+        if not include_cells and "cell" in record:
+            continue
+        python_, _, rest = record["site"].partition("::")
+        node = rest.rpartition("::")[0]
+        if (python_, grading.owning(node)) == (python, name) and session.site_name(node, held) == test:
+            found.append(record)
+    return found
+
+
+def drawn_cell(test: str, names: Sequence[str]) -> str | None:
+    """The cell a site's map task drawing `test` (`invocation.SITE`'s) draws alone (planning.py's
+    `cell_entries`): `test[id]`'s parameter id, where its files (`names`) mark `test` the site and not
+    `test[id]`, a parameter's own site (`sites`); None otherwise."""
     site, bracket, cell = test.partition("[")
-    if not bracket or test in sites(name):
-        return test, None
-    return site, cell.removesuffix("]")
+    marked = [sites(name) for name in names]
+    if not bracket or any(test in held for held in marked) or not any(site in held for held in marked):
+        return None
+    return cell.removesuffix("]")
+
+
+def cell_digest(cell: str) -> str:
+    """Cell `cell`'s name in its map tasks' inputs (`cell_task`)."""
+    return hashlib.sha256(cell.encode()).hexdigest()[:12]
 
 
 def cell_task(python: str, name: str, test: str, cell: str) -> str:
     """Where the map tasks of site `test`'s cell `cell` drawn alone keep their inputs for its judge
     (`site_inputs`): under the judge's task name (`site_task`), which finds them by it, the cell by its
-    digest."""
-    return f"{site_task(python, name, test)}-cell-{hashlib.sha256(cell.encode()).hexdigest()[:12]}"
+    digest (`cell_digest`)."""
+    return f"{site_task(python, name, test)}-cell-{cell_digest(cell)}"
 
 
-def revoke_site(python: str, row_name: str, held: str, common: str, token: str) -> str:
-    """A red map task's revocation of its site's verdict on class `held`: the judge's row (`drawn_site`)
-    begins its next epoch, as a red run of that row would (`record`), so no green of the site recorded before
-    stands, though its judge, its draws failing, never ran (running.py's `afforded`), and its name;
-    `UNREAD` where the Worker did not answer, as for a red run of the row."""
+def revoke_site(python: str, row_name: str, classes: Iterable[str], common: str, token: str) -> list[str]:
+    """A red map task's revocation of its site's verdict on each of `classes` (its own host's and every
+    class a lookup reads, planning.py's `pinned_classes`, as a judge on any of them pools its draws): the
+    judge's row begins its next epoch on each, as a red run of that row does (`records.revoked`), so no green
+    of the site recorded before stands, though its judge, its draws failing, never ran (running.py's
+    `afforded`). The judge's row on each class whose epoch the Worker did not take."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
     assert site is not None and site["start"] is not None, row_name
-    judge = rows.row(python, name, drawn_site(name, site["test"])[0])
-    try:
-        tag = epoch(python, judge, held, common, token)[1]
-    except Unread:
-        return UNREAD
-    return begun(python, judge, held, common, token, after=tag)
+    test = site["test"]
+    judge = rows.row(python, name, test.partition("[")[0] if drawn_cell(test, [name]) else test)
+    return [f"{judge} on {each}" for each in dict.fromkeys(classes)
+            if revoked(python, judge, each, common, token) == UNREAD]
 
 
 def drawn_whole(spans: Sequence[tuple[int, ...]], start: int, stop: int) -> bool:
@@ -708,7 +737,7 @@ def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
            opened: set[str] | None = None, unkeyed: Container[str] = (),
            changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-           until: float | None = None) -> set[str]:
+           until: float | None = None, classes: Sequence[str] = ()) -> set[str]:
     """`_record`, its rows' keys made on this commit's table of module units where one is kept, the table
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
@@ -716,7 +745,7 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
         return {r["name"] for r in rows if due(r) and head_commit() is not None}
     kept = digest_table(token, until)
     try:
-        return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until)
+        return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until, classes)
     finally:
         kept()
 
@@ -724,7 +753,7 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
 def _record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
             opened: set[str] | None = None, unkeyed: Container[str] = (),
             changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-            until: float | None = None) -> set[str]:
+            until: float | None = None, classes: Sequence[str] = ()) -> set[str]:
     """Keep each row a task ran with the files its tests executed and read, every data file the task's
     processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
     they read the backend and its peak memory on a GPU and its children's pools: `gpu_tier` reads the
@@ -736,8 +765,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     row is written only within the epoch it began in (`began_in`, `epochs_of`): one a red run rotated while
     it ran is an older verdict, and is kept nowhere (row 12180). Every green row's read and write within
     `until` where one is given (a dry prepare's task's shared budget, row 13014), a write past it not made; a
-    red row's epoch revoked whatever the time. Returns the
-    green rows whose baseline the store did not take (`baselined`), which stand stale (`unbaselined`)."""
+    red row's epoch revoked whatever the time, a red map task's its judge's on this host's class and each of
+    `classes` (`revoke_site`), and `Unread` raised where the Worker took a red's revocation nowhere. Returns
+    the green rows whose baseline the store did not take (`baselined`), which stand stale (`unbaselined`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         return set()
@@ -745,6 +775,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     # epoch): a prepare's main pointer cannot precede its required baseline.
     held = device_class(network)
     unnamed = baselines(python, rows, held)
+    unrevoked: list[str] = []
     # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
     executed = followed.recorded(log, invocation.MIRRORED)
     if opened is not None:
@@ -773,10 +804,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         judged = ran["depends"] if row_.get("inline") else site_inputs(python, row_["name"], ran["depends"])
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
         # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
-        # A red one revokes its site's verdict (`revoke_site`).
         if site is not None and site["start"] is not None:
             if row_["exitCode"] != 0:
-                revoke_site(python, row_["name"], held, common, token)
+                unrevoked += revoke_site(python, row_["name"], [held, *classes], common, token)
             continue
         if ran["depends"] is not None and judged is None:
             why.append("its check-1 site's judge ran over map tasks not drawn whole")
@@ -798,6 +828,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         if ran_in is None:
             continue
         current, revoker = ran_in
+        if revoker == UNREAD:
+            unrevoked.append(row_["name"])
+            continue
         if parts is None and ran["depends"] is not None:
             parts = key_parts(name, split, ran["depends"])
         if revoker is not None and parts is not None:
@@ -832,29 +865,29 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
                     unnamed.add(row_["name"])
             elif current not in (None, UNREAD):
                 result_pointer(row_, held, key, retry=None if kept_green else body)
+    if unrevoked:
+        # A red the Worker took no revocation of leaves an earlier green standing: the task fails for it, so
+        # its run is tried again, never taken for one whose revocation stands.
+        raise Unread(f"no epoch revoked for {', '.join(unrevoked)}: an earlier green of each may stand")
     return unnamed
 
 
 def epoch_ran_in(python: str, row_: dict, held: str, common: str, token: str,
                  began_in: Mapping[str, str | None] | None,
                  until: float | None) -> tuple[str | None, str | None] | None:
-    """The epoch run `row_` records and the epoch its red began (`epoch`, `begun`), or None where it records
-    none that stands. A red run begins the row's next epoch first, so every green run recorded before it
-    stands no more but where it ran on other inputs (planning.py's `outlasts`); a green one keeps the epoch
-    it ran in, begun where the row has none, none where neither was read or written, or where it is not the
-    epoch it began in (a red's rotation while it ran, or one unread: `began_in`). A red run's revocation is
-    never cut off by `until`: a red not rotating its row's epoch would leave an earlier green standing,
-    reused as if no red had run."""
-    red = row_["exitCode"] != 0
+    """The epoch run `row_` records and the epoch its red began (`epoch`, `records.revoked`; `UNREAD` where
+    the Worker took none), or None where it records none that stands. A red run begins the row's next epoch
+    first, so every green run recorded before it stands no more but where it ran on other inputs
+    (planning.py's `outlasts`); a green one keeps the epoch it ran in, begun where the row has none, none
+    where neither was read or written, or where it is not the epoch it began in (a red's rotation while it
+    ran, or one unread: `began_in`). A red run's revocation is never cut off by `until`: a red not rotating
+    its row's epoch would leave an earlier green standing, reused as if no red had run."""
+    if row_["exitCode"] != 0:
+        return None, revoked(python, row_["name"], held, common, token)
     try:
-        current, tag = epoch(python, row_["name"], held, common, token, None if red else until)
+        current = epoch(python, row_["name"], held, common, token, until)[0]
     except Unread:
-        current, tag = UNREAD, None
-    if red:
-        if current == UNREAD:
-            return None
-        revoker = begun(python, row_["name"], held, common, token, after=tag, prior=current)
-        return None if revoker == UNREAD else (None, revoker)
+        current = UNREAD
     if began_in is not None and (began_in.get(row_["name"], UNREAD) == UNREAD
                                  or began_in[row_["name"]] != current):
         return None

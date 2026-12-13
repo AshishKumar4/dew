@@ -1285,7 +1285,7 @@ def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_lo
     assert alone
     assert {(record["cell"], f"[{SLOW}]" in record["site"]) for record in alone} == {(SLOW, True)}
     monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-2"))
-    assert {record["task_start"] for record in ci.planning.site_records("3.12", name, "test_cells")} == {0}
+    assert {record["task_start"] for record in ci.run_keys.site_records("3.12", name, "test_cells")} == {0}
     # The halved cell renamed since its judge stopped it: the plan still names it off that row, and its task
     # selects the site's test whole, skips every cell it holds and draws nothing, where pytest found no node
     # of the name and the task failed (row 15550).
@@ -1376,11 +1376,13 @@ FLAKY = SITE.replace('.split(":"))\n',
 """The same file, its draws failing where SITE_FLAKES is set, on the same inputs: a flaky draw."""
 
 
-def test_a_red_map_task_revokes_its_sites_green_so_the_next_plan_draws_and_judges_it_again(
+def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_draws_and_judges_it_again(
         ci, tmp_path, monkeypatch, cache_worker):
     """A check-1 site kept whole on its green verdict, then one of its map tasks red on those same inputs (a
-    flaky draw, in a run with the cache off): its judge, its draws failing, never runs to say so, so the map
-    task's red revokes the site's verdict, and the next plan draws and judges the site again."""
+    flaky draw, in a run with the cache off) on another class than the green's: its judge, its draws failing,
+    never runs to say so, so the map task's red revokes the site's verdict on every class a lookup reads, a
+    read of its epoch the Worker drops once notwithstanding, and the next plan draws and judges the site
+    again. A revocation the Worker takes nowhere fails its task, never taken for one that stands."""
     first = site_task(ci, span=(0, 4))
     run_cached(ci, tmp_path, monkeypatch, cache_worker, FLAKY, later=True, target=30,
                timings={"rows": {first: 35.0}})
@@ -1389,42 +1391,69 @@ def test_a_red_map_task_revokes_its_sites_green_so_the_next_plan_draws_and_judge
         return {key for entry in planned(ci).values() for key in ci.kept_of(entry["tests"].split())[1]}
 
     assert ("tests/test_site.py", "test_site") in kept()
+    config = json.loads((tmp_path / ".armada.json").read_text())
+    config["task"]["cpu"] = [config["task"]["cpu"], {"vendor": "AuthenticAMD", "family": 25, "model": 1}]
+    (tmp_path / ".armada.json").write_text(json.dumps(config))
+    assert ("tests/test_site.py", "test_site") in kept()
+    monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: "AuthenticAMD-25-1")
+    read, dropped = ci.run_keys.records.epoch, []
+
+    def dropping(python: str, row_name: str, *rest, **named):
+        if row_name.endswith("#test_site") and not dropped:
+            dropped.append(row_name)
+            raise ci.run_keys.Unread("dropped")
+        return read(python, row_name, *rest, **named)
+
     monkeypatch.setenv("DEW_TEST_CACHE", "off")
     [draw, *_] = [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
+    monkeypatch.setattr(ci.run_keys.records, "epoch", dropping)
     monkeypatch.setenv("SITE_FLAKES", "1")
     out = tmp_path / ".verdict/flaky.json"
     entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/flaky")
-    assert row_of(out)["exitCode"] != 0
+    assert row_of(out)["exitCode"] != 0 and dropped
+    monkeypatch.setattr(ci.run_keys.records, "epoch", read)
     monkeypatch.delenv("SITE_FLAKES")
     monkeypatch.delenv("DEW_TEST_CACHE")
     assert kept() == {("tests/test_site.py", "")}
     assert [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
+    monkeypatch.setenv("SITE_FLAKES", "1")
+    monkeypatch.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
+    with pytest.raises(ci.run_keys.Unread):
+        entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/unrevoked")
 
 
-def test_a_sites_judge_keys_the_draws_of_each_cell_drawn_alone_and_none_where_one_is_unknown(
+def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_them(
         ci, tmp_path, monkeypatch):
-    """A check-1 site's judge keys on what each of its map tasks ran, those of a cell drawn alone among them
-    (`cell_entries`): a module only that cell's later draws ran is among its inputs, so a change to it misses
-    the site's green. A cell's map task whose inputs are unknown, or a cell whose draws leave a gap, keys
-    none."""
+    """A check-1 site's judge keys on what each map task whose draws its pool holds ran, those of a cell drawn
+    alone among them (`cell_entries`): a module only that cell's draws ran is among its inputs, so a change to
+    it misses the site's green. A draw its pool holds whose map task's inputs are not among its own (a cell's
+    only map task's lost, or the site's later wave's, though its draws before end at a look), or a map task's
+    inputs unknown, keys none."""
     site_checkout(tmp_path, CELLED)
     name, drawn = "tests/test_site.py", tmp_path / ".verdict/drawn"
     monkeypatch.setenv("ARMADA_ARTIFACTS", str(drawn))
-    for group, depends in (("test_cells.draws-0-16", ["src/draws.py"]),
-                           (f"test_cells[{SLOW}].draws-16-48", ["src/halved.py"]),
-                           (f"test_cells[{SLOW}].draws-48-80", ["src/late.py"])):
+    for group, cell, depends in (("test_cells.draws-0-16", None, ["src/draws.py"]),
+                                 ("test_cells.draws-16-80", None, ["src/later.py"]),
+                                 (f"test_cells[{SLOW}].draws-16-80", SLOW, ["src/halved.py"])):
         ci.run_keys.site_inputs("3.12", ci.row("3.12", name, group), depends)
+        start, stop = (int(end) for end in group.rpartition(".draws-")[2].split("-"))
+        # The record its draws are written beside (map_judge's `record_units`), which the judge pools.
+        record = {"site": f"3.12::{name}::test_cells[{cell or 'par'}]::a product", "task_start": start,
+                  "task_stop": stop, **({"cell": cell} if cell else {})}
+        (drawn / f"{group}.seconds.json").write_text(json.dumps(record))
     monkeypatch.setenv("ARMADA_INPUTS", str(drawn))
     judge = ci.row("3.12", name, "test_cells")
     assert ci.run_keys.site_inputs("3.12", judge, [name]) == sorted(
-        [name, "src/draws.py", "src/halved.py", "src/late.py"])
-    [late] = drawn.glob("*-draws-48-80.inputs.json")
-    late.write_text("null")
-    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
-    late.write_text(json.dumps(["src/late.py"]))
-    [middle] = drawn.glob("*-draws-16-48.inputs.json")
-    middle.unlink()
-    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+        [name, "src/draws.py", "src/later.py", "src/halved.py"])
+    for lost in (f"{ci.run_keys.cell_task('3.12', name, 'test_cells', SLOW)}-draws-16-80",
+                 site_task(ci, "test_cells", (16, 80))):
+        sidecar = drawn / f"{lost}.inputs.json"
+        held = sidecar.read_text()
+        sidecar.unlink()
+        assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+        sidecar.write_text("null")
+        assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+        sidecar.write_text(held)
 
 
 def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded(ci):
