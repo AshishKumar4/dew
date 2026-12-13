@@ -1835,3 +1835,34 @@ def test_a_persistent_launch_hands_each_program_its_heaviest_tiles_first(tiles, 
     for program in range(5):
         weights = [index[axis] for index in visited[program::5]]
         assert weights == sorted(weights, reverse=True), (program, weights)
+
+
+def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
+    """`exponentials.split_exponentials` splits each fp32 tile's exponential a body binds directly, inside a
+    loop's program too, as `exp2_split` computes it, bit for bit, and leaves a narrower one (a row's
+    statistic) to the special-function units (row 16566: the derived softmax binds its exponential
+    itself, past any call site a template could swap)."""
+    from dew.nn.kernels.templates import exponentials
+
+    def body(tile, column):
+        def step(_, carry):
+            tile, column = carry
+            return jnp.exp2(tile - 1.0), jnp.exp2(column)
+        return jax.lax.fori_loop(0, 2, step, (tile, column))
+
+    shapes = (jax.ShapeDtypeStruct((8, 128), jnp.float32), jax.ShapeDtypeStruct((8, 1), jnp.float32))
+    closed = jax.make_jaxpr(body)(*shapes)
+    split = exponentials.split_exponentials(closed.jaxpr, 32)
+    exponentials_bound = [eqn.invars[0].aval.shape for eqn in programs.equations(split)
+                          if eqn.primitive is jax.lax.exp2_p]
+    assert sorted(exponentials_bound) == [(8, 1), (8, 96)], exponentials_bound
+    tile = np.linspace(-20, 4, 8 * 128, dtype=np.float32).reshape(8, 128)
+    column = np.full((8, 1), -3.0, np.float32)
+    from jax.extend import core as jcore
+
+    got = jcore.jaxpr_as_fun(type(closed)(split, closed.consts))(tile, column)
+    wanted = tile
+    for _ in range(2):
+        wanted = exponentials.exp2_split(wanted - 1.0, emulated=32)
+    np.testing.assert_array_equal(np.asarray(got[0]), np.asarray(wanted))
+    np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(jnp.exp2(jnp.exp2(column))))

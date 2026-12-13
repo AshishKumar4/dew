@@ -7,6 +7,7 @@ them onto the lanes.
 Fast defaults only: an accurate form keeps its exact exponential."""
 
 import functools
+import operator
 
 import jax
 import jax.numpy as jnp
@@ -90,3 +91,37 @@ def _emulation_work(target: targets.GpuTarget) -> cost.Work:
 def _emulation() -> jcore.Jaxpr:
     """`emulated_exp2` of one element, traced once a process."""
     return jax.make_jaxpr(emulated_exp2)(jax.ShapeDtypeStruct((1,), jnp.float32)).jaxpr
+
+
+def split_exponentials(jaxpr: jcore.Jaxpr, emulated: int) -> jcore.Jaxpr:
+    """`jaxpr` (a kernel's body) with each exponential of an fp32 tile at least `emulated` columns wide, in it
+    or in any program it runs (a loop's, a branch's), split as `exp2_split` splits it, in place of the
+    exponential a form it was traced from binds directly (the derived softmax's); `jaxpr` itself where
+    `emulated` is 0 or no exponential is split."""
+    from dew.nn import programs
+
+    if emulated <= 0:
+        return jaxpr
+
+    def equations(eqn):
+        aval = eqn.invars[0].aval if eqn.primitive is lax.exp2_p else None
+        if aval is None or aval.dtype != jnp.float32 or aval.ndim != 2 or aval.shape[-1] < emulated:
+            return [eqn]
+        split = jax.make_jaxpr(functools.partial(exp2_split, emulated=emulated))(
+            jax.ShapeDtypeStruct(aval.shape, aval.dtype))
+        made, (result,) = programs.inlined(split.jaxpr, eqn.invars, split.consts)
+        # The split's result is the exponential's own variable, which the body reads on.
+        return [each if result not in each.outvars else each.replace(outvars=eqn.outvars) for each in made]
+
+    def program(inner: jcore.Jaxpr) -> jcore.Jaxpr:
+        eqns = []
+        for eqn in inner.eqns:
+            if not programs.opaque(eqn):
+                params = programs.with_bodies(eqn.params, program)
+                if any(params[name] is not value for name, value in eqn.params.items()):
+                    eqn = programs.with_bodies_of(eqn, params)
+            eqns.extend(equations(eqn))
+        return inner if len(eqns) == len(inner.eqns) and all(map(operator.is_, eqns, inner.eqns)) else (
+            programs.with_equations(inner, eqns))
+
+    return program(jaxpr)
