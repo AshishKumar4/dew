@@ -416,18 +416,28 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
 
 
 @COMPILES_ON_CPU
-def test_a_kernel_named_again_under_another_sites_route_choice_reads_the_first_lowering():
-    """A launch's kernel named under one set of route choices and again under another choosing an unrelated
-    site's kernel, within the rewritten program's lowering (`generation.chosen` and
-    `fusion.LOWERED_AS_REWRITTEN`, which pick launches and their configs, a part of every kernel's name, and
-    no launch's body) keeps one name, so the second program reads the lowering the first made (a grouped
-    matmul named under its explicit choice and under none was keyed by neither, and lowered again at every
-    call)."""
+def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
+    """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
+    certification's capture and a routes block record its trace (`report.certifying`,
+    `compiling.kernels_read`, `tuning.seen`, `generation.routes`) under one route choice, then again on no
+    certifying device, recording nothing, under another choosing an unrelated site's kernel, within the
+    rewritten program's lowering (`generation.chosen`, `fusion.LOWERED_AS_REWRITTEN`: each picks the device,
+    launches or configs its name holds, or records them, and changes no launch's body) keeps one name, so the
+    second program reads the lowering the first made (a grouped matmul a test certified on a compile-only
+    GPU named its kernel from a second context to every later program in its process, which then lowered it
+    unkeyed)."""
     import contextlib
 
     from dew import _records
     from dew.algebra import fusion
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, tuning
+    from dew.nn.kernels.templates import compiling
+
+    @contextlib.contextmanager
+    def recorded():
+        with (generation.chosen(grouped_matmul="mosaic"), report.certifying(kc.compile_only_gpus("sm90")[0]),
+              compiling.kernels_read(), tuning.seen(), generation.routes()):
+            yield
 
     @contextlib.contextmanager
     def rewritten_choosing_another():
@@ -435,5 +445,5 @@ def test_a_kernel_named_again_under_another_sites_route_choice_reads_the_first_l
               _records.scoped(fusion.LOWERED_AS_REWRITTEN, value=True)):
             yield
 
-    first, second = _lowered_twice(generation.chosen(grouped_matmul="mosaic"), rewritten_choosing_another())
+    first, second = _lowered_twice(recorded(), rewritten_choosing_another())
     assert "miss" in first and second and set(second) == {"hit"}, (first, second)
