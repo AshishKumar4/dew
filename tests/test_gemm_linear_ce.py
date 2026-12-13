@@ -11,7 +11,7 @@ from fla_gdn_support import KernelCase
 from generation_support import lowers
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-from dew.nn.kernels import generation, selection
+from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
 from dew.nn.protocols import OutputTable
 from dew.objectives.lm import chunked
@@ -110,3 +110,27 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, with_bias: bool):
     assert all(any(k["kernel"] == linear_ce.LINEAR_CE for k in rec["kernels"]) for rec in records), records
 
 
+
+
+@lowers("sm90")
+def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
+    """`MOSAIC_LINEAR_CE` at a 4B model's head (8192 tokens of 2560 features into 151936 words, bf16) compiled
+    for a compile-only sm90 at the tile its derivation takes, a wgmma one, no compile refusing it (spilling,
+    or its warpgroup MMAs serialized: `report.refused`): its summaries written from registers, where a staged
+    bulk copy's alignment check between its tiles serialized every wgmma tile's MMAs (C7520) and the launch
+    stepped down to a spilling mma.sync tile."""
+    x = jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((8192,), jnp.int32)
+
+    def fn(x, w, t):
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False)[0]
+
+    with generation.assumed("sm90"), tuning.seen() as derived:
+        jax.eval_shape(fn, x, w, t)
+    with generation.assumed("sm90"), tuning.seen() as compiled:
+        records = compile_mosaic_kernels([KernelCase("linear_ce 4b head", lambda: (fn, (x, w, t)))], "sm90")
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
+    taken = {each.config for each in derived}
+    assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
+    assert {config.family for config in taken} == {"wgmma"}, taken

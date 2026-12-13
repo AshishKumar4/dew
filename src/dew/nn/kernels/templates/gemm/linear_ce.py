@@ -53,8 +53,8 @@ def supports_dtype(dtype) -> bool:
 def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpose_rhs: bool,
                           has_bias: bool = False, interpret: bool = False) -> Allocations:
     """Operand ring and side-vector staging allocations for `linear_ce`: rows `[block_m, block_k]`, vocab
-    weights `[block_n, block_k]` (transposed) or `[block_k, block_n]`, staged `targets` / optional `bias`,
-    and 1D per-row summary staging (`family.vector_stage`)."""
+    weights `[block_n, block_k]` (transposed) or `[block_k, block_n]`, and staged `targets` / optional
+    `bias`; its per-row summaries are written from registers (`_linear_ce_finish_tile`), staged nowhere."""
     del interpret
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     columns = tile_columns(tiles, family)
@@ -64,8 +64,7 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     if has_bias:
         side_specs.append(((columns,), typed(jnp.float32)))
     sides = family.staging("side", side_specs)
-    row_stage = tuple(family.vector_stage((tiles.warpgroups, tiles.share), jnp.float32))
-    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"], row_stage), (),
+    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), (),
                        (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
 
 
@@ -108,13 +107,13 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
     return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(LINEAR_CE))
 
 
-def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers, row_stage,
+def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers,
                            out_m, out_l, out_t, out_r, vocab: int, columns: int,
                            family: mosaic.Family, tiles: Tiles, round_logits: bool = False) -> None:
     """Reduce one `[share, columns]` fp32 logit tile into per-row `(m, l, target_logit, rest)` summaries
-    through the toolkit's native side-operand staging (`family.loaded`/`side_tile`) and vector store
-    (`family.stored`/`as_row`); with `round_logits` each logit rounds to bf16 before its bias and softmax,
-    as a bf16 head's product does (`precision.bf16_product`)."""
+    through the toolkit's native side-operand staging (`family.loaded`/`side_tile`), each written from its
+    registers (`family.vector_written`/`as_row`); with `round_logits` each logit rounds to bf16 before its
+    bias and softmax, as a bf16 head's product does (`precision.bf16_product`)."""
     row_start, ni, col_tile = tile
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
@@ -157,11 +156,11 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
             t_acc = t_acc + t_chunk
 
     assert m_acc is not None and l_acc is not None and t_acc is not None and r_acc is not None
-    row_smem = row_stage[0].at[wg] if row_stage else None
-    family.stored((family.as_row(m_acc), family.as_row(l_acc), family.as_row(t_acc), family.as_row(r_acc)),
-                  (out_m.at[ni, row_slice], out_l.at[ni, row_slice],
-                   out_t.at[ni, row_slice], out_r.at[ni, row_slice]),
-                  smem=row_smem)
+    # From registers, not by a staged bulk copy: a copy's alignment check (a `trap` under a branch) between
+    # a persistent launch's tiles put ptxas's warpgroup arrive in a divergent path, serializing every
+    # wgmma of an sm90 launch (C7520) and stepping its derivation down to a spilling mma.sync tile.
+    for summary, out in ((m_acc, out_m), (l_acc, out_l), (t_acc, out_t), (r_acc, out_r)):
+        family.vector_written(out.at[ni, row_slice], family.as_row(summary))
 
 
 def _merge_summaries(out_m: jax.Array, out_l: jax.Array, out_t: jax.Array, out_r: jax.Array
@@ -272,7 +271,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                 }
             return jnp.ones((), jnp.bool_), steps, views, (row_start, ni, col_start)
 
-        def scope(side_smems, side_barriers, row_stage, *, streams):
+        def scope(side_smems, side_barriers, *, streams):
             def issue(wg, tile, walk, *, active):
                 del tile, active
                 mine_rows = pl.ds(tiles.share_row(wg), tiles.share)
@@ -287,7 +286,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                 del store, active
                 _linear_ce_finish_tile(
                     wg, tile, accs, targets_gmem=targets_gmem, bias_gmem=bias_gmem,
-                    side_smems=side_smems, side_barriers=side_barriers, row_stage=row_stage,
+                    side_smems=side_smems, side_barriers=side_barriers,
                     out_m=out_m, out_l=out_l, out_t=out_t, out_r=out_r, vocab=vocab,
                     columns=block_n, family=family, tiles=tiles, round_logits=round_logits)
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
@@ -299,8 +298,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
         if bias_gmem is not None:
             side_specs.append(((block_n,), bias_gmem))
         sides = family.staging("side", side_specs)
-        row_stage = family.vector_stage((consumers, tiles.share), jnp.float32)
-        family.scoped(scope, sides["side_smems"], sides["side_barriers"], row_stage,
+        family.scoped(scope, sides["side_smems"], sides["side_barriers"],
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared)))
 
