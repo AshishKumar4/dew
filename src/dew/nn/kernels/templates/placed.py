@@ -26,10 +26,12 @@ from dew.nn.kernels.templates import (
     walks,
 )
 from dew.nn.kernels.templates.mosaic_sm100 import (
+    PAIRED,
     STORED,
     TMEM,
     Accumulator,
     Signal,
+    Signals,
     Tcgen05ChunksIssuer,
     Tcgen05Rings,
     column_span,
@@ -379,14 +381,17 @@ class Tcgen05Placed(Tcgen05Rings):
 
         def each(index, turn: int, consumer: int, issue: Callable[[jax.Array, int], None]) -> None:
             # A consumer's product of step `index`: at the program's own turn where it walks every step (one
-            # consumer's), else where its walk takes the step, at its own step's parity.
+            # consumer's), else where its walk takes the step, at its own step's parity: one branch of the two
+            # parities, which a count of its work takes once (`emission`'s envelope of a conditional's arms,
+            # where two guarded issues each counted their product: a B200's two-consumer step read twice its
+            # products a key tile).
             start, end = reaches[consumer]
             if len(lefts) == 1:
                 issue(index - start, turn)
                 return
             n = index - start
-            for own in (0, 1):
-                pl.when((index >= start) & (index < end) & (n % 2 == own))(lambda own=own: issue(n, own))
+            pl.when((index >= start) & (index < end))(
+                lambda: lax.cond(n % 2 == 0, lambda: issue(n, 0), lambda: issue(n, 1)))
 
         def score(index, turn: int) -> None:
             ring = keys.turn(index - first)
@@ -425,7 +430,7 @@ class Tcgen05Placed(Tcgen05Rings):
                 start, end = reaches[c]
                 pl.when(start < end)(
                     lambda c=c: plgpu.async_copy_smem_to_tmem(lefts[c][scores.left], found[QUERY][c]))
-        rings.looped(issued(score, weigh, lo, hi), None, ())
+        rings.looped(issued(score, weigh, lo, hi, marks=len(lefts)), None, ())
 
     def stored_row(self, vector: jax.Array, smem) -> jax.Array:
         """`vector` `[rows]` in the epilogue's row layout (`STORED.reduce(1)`), relayed through `smem` once
@@ -482,37 +487,43 @@ def placed_products(products: Sequence[mosaic.Product]) -> tuple[mosaic.Product,
     return ahead[0], given[0]
 
 
-def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[rings.Loop, ...]:
+def issued(score: Callable, weigh: Callable, lo, hi, *, marks: int = 1) -> tuple[rings.Loop, ...]:
     """The issuer's walk of steps `lo` to `hi` (`Tcgen05Placed.issuing`) as the loops it runs in turn
     (`rings.Loop`): each step's next logits `score(index + 1, turn)` before its weighted values
     `weigh(index, turn)`, its turn (its parity among its two tiles) a constant; the first step with its own
     logits too, then two steps a trip, an odd count's step before its last, the last's weighted values alone.
-    Each step's weighted values marked (`mosaic.stepped`) so a count of work by emission reads a step a mark,
-    the first step's two logits and the last's none read as its steady step's (`emitted.Role.step`)."""
+    Each step's weighted values marked (`mosaic.step_index`) so a count of work by emission reads a step a
+    mark, `marks` of them where a step issues as many consumers' products (a step of each consumer's walk, as
+    the launch states its steps, `TileWalk.holders`); the first step's two logits and the last's none read as
+    its steady step's (`emitted.Role.step`)."""
     count = hi - lo
-    ((weigh, _, _),) = mosaic.stepped(((weigh, lo, hi),))
+
+    def weighed(index, turn: int) -> None:
+        for _ in range(marks):
+            index = mosaic.step_index(index)
+        weigh(index, turn)
 
     def opening(index, carry, accumulators):
         score(index, 0)
         pl.when(index + 1 < hi)(lambda: score(index + 1, 1))
-        weigh(index, 0)
+        weighed(index, 0)
         return carry, accumulators
 
     def trip(pair, carry, accumulators):
         index = lo + 1 + 2 * pair
         score(index + 1, 0)
-        weigh(index, 1)
+        weighed(index, 1)
         score(index + 2, 1)
-        weigh(index + 1, 0)
+        weighed(index + 1, 0)
         return carry, accumulators
 
     def odd(_, carry, accumulators):
         score(hi - 1, 0)
-        weigh(hi - 2, 1)
+        weighed(hi - 2, 1)
         return carry, accumulators
 
     def last(_, carry, accumulators):
-        lax.cond(count % 2 == 0, lambda: weigh(hi - 1, 1), lambda: weigh(hi - 1, 0))
+        lax.cond(count % 2 == 0, lambda: weighed(hi - 1, 1), lambda: weighed(hi - 1, 0))
         return carry, accumulators
 
     return (rings.Loop(opening, lo, jnp.minimum(lo + 1, hi)),
@@ -599,13 +610,16 @@ def walked_products(products: Sequence[mosaic.Product], kept: tuple[str, ...]) -
     return WalkedProducts(ahead, summed, fused[0] if fused else None)
 
 
-def walked_swizzles(products: Sequence[mosaic.Product], dtype, walked: int) -> dict[str, int]:
+def walked_swizzles(products: Sequence[mosaic.Product], dtype, walked: int, blocks: Mapping[str, tuple]
+                    ) -> dict[str, int]:
     """The swizzles of the streams a walk tcgen05 places reads as its kept products' right operands, the
     walked tile their depth (`walked_products`): the widest whose MMA depth group (Mosaic GPU's `K` of `8 x
     swizzle bytes` bits) divides the walked tile (32 bf16 keys or queries a step at 64 bytes, where 128
-    took 64; a 64-row step at width 256 passed a B200's block, et-walked-d256)."""
-    return dict.fromkeys((product.right for product in products if product.accumulate),
-                         swizzling.swizzle_for(dtype, walked))
+    took 64; a 64-row step at width 256 passed a B200's block) and whose row its slot's
+    columns hold (`blocks`, each stream's `(shape, dtype)`: a pair's CTA holds half a share's columns,
+    32 at a 64-wide head)."""
+    return {product.right: swizzling.swizzle_for(dtype, walked, blocks[product.right][0][-1])
+            for product in products if product.accumulate}
 
 
 def ahead_alone(products: Sequence[mosaic.Product]) -> tuple[str, ...]:
@@ -662,11 +676,17 @@ class Tcgen05Walked(Tcgen05Placed):
                          for _ in range(TURNS))
 
         fused = {"dq_ready": self.signals(TURNS).scratch(), "freed": self.signals(TURNS).scratch()}
-        return {"scored": self.signals(TURNS).scratch(), "formed": self.signals(TURNS).scratch(),
+        return {"scored": self.signals(TURNS).scratch(), "formed": self._formed().scratch(),
                 "finished": self.signals(1).scratch(), **(fused if widths else {}),
                 SCORES: turns(scores, widths[:1]), COTANGENTS: turns(cotangents, widths[1:2]),
                 **{name: self.tensor_memory((rows, width))
                    for name, width in zip(self.kept_sums, sums, strict=True)}}
+
+    def _formed(self) -> Signals:
+        """The given lefts' hand-off (`HandOffs.formed`): a compute warpgroup's arrival a turn, over a pair
+        (`topology`) both CTAs' at the leader's barrier alone (`Signals.leader`), which the leader's product
+        warp alone waits on (`issuing`)."""
+        return dataclasses.replace(self.signals(TURNS), topology=self.topology, leader=self.topology.paired)
 
     def product_columns(self, products: tuple | None) -> int:
         # Its scratch's tensor memory as it allocates it (`product_scratch`): each turn's union the widest of
@@ -836,7 +856,7 @@ class Tcgen05Walked(Tcgen05Placed):
                 self.products(self.turn_of(product.into, turn), given[product.left],
                               slot.T if product.transposed else slot, accumulate=False)
                 released.append(release)
-            scored.committed(scored.turn(index - lo))
+            scored.committed(scored.turn(index - lo), self.topology)
             for release in released:
                 release()
 
@@ -858,7 +878,7 @@ class Tcgen05Walked(Tcgen05Placed):
                     columns = acc.shape[1]
                     self.products(acc, staged, keys.at[:, pl.ds(half * columns, columns)], accumulate=False)
                 dq_ready, _ = hand_offs.fused()
-                dq_ready.committed(dq_ready.turn(n))
+                dq_ready.committed(dq_ready.turn(n), self.topology)
 
         for barrier in ready:
             plgpu.barrier_wait(barrier)
@@ -869,7 +889,7 @@ class Tcgen05Walked(Tcgen05Placed):
             _, freed = hand_offs.fused()
             for back in range(TURNS, 0, -1):
                 pl.when(hi - lo >= back)(lambda back=back: freed.wait(freed.turn(hi - lo - back)))
-        finished.committed(finished.turn(0))
+        finished.committed(finished.turn(0), self.topology)
 
 
 def walked_launch(family: mosaic.Family) -> str:
@@ -897,6 +917,51 @@ class Tcgen05KeysFirst(Tcgen05Walked):
     kept_sums = (DK, DV)
 
 
+class Tcgen05PairedKeys(Tcgen05KeysFirst):
+    """tcgen05's keys first over a pair of CTAs (`mosaic_sm100.PAIRED`, FlashAttention 4's 2-CTA backward on
+    CUTLASS's 2-SM UMMA): each CTA a key block of its own as `Tcgen05KeysFirst` holds it, the pair's products
+    over both's rows (`Sᵀ` and `dPᵀ` over the pair's keys, each CTA holding half of a step's queries and
+    output cotangents; dV and dK onto both's sums, each CTA holding half of the queries' and cotangents'
+    columns: `rings.Paired` views), issued by the leader's product warp alone (`issuing`) into both CTAs'
+    tensor memory, allocated together (`Tcgen05Issuer.tensor_memory`), its commits arriving at both CTAs'
+    barriers (`Topology.issued`). Each CTA's compute warpgroups read and give their own rows' turns, their
+    given lefts arriving at the leader's barrier (`_formed`). A CTA's walk reads half the bytes of its step's
+    queries and output cotangents, and its products half the shared memory of each right operand. Its
+    resident keys and values each CTA's own block, copied partitioned (`loading`). It fuses no dQ: a kernel's
+    tcgen05 instructions take one `.cta_group` (PTX ISA), and a CTA's dQ `= dS K` over its own keys is no
+    product over the pair."""
+
+    name = "tcgen05.keys.pair"
+    topology = PAIRED
+    cluster = PAIRED.ctas
+    pairs_product = True
+
+    def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
+                lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None,
+                shares: Mapping | None = None) -> None:
+        # The leader's product warp alone: every product, commit and slot release spans the pair.
+        issue = functools.partial(super().issuing, streams, products, lo, hi, first=first, lefts=lefts,
+                                  ready=ready, reaches=reaches, shares=shares)
+        pl.when(self.topology.leads())(issue)
+
+    def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
+                ) -> Callable[[], None]:
+        # Its resident blocks the pair's (`rings.Split`: the pair's keys, each CTA's block its own), each
+        # CTA's copy partitioned and tracked by the leader's barrier, which the leader's product warp alone
+        # awaits (`issuing`'s `ready`): no role here awaits them, the partner's barrier never completing.
+        del axes
+        copies = list(copies)
+        if not all(isinstance(view, rings.Split) for view, _, _ in copies):
+            raise ValueError(f"{self.name}'s resident blocks are the pair's (`rings.Split`), not {copies}")
+
+        @pl.when(issued)
+        def _():
+            for view, ref, barrier in copies:
+                plgpu.copy_gmem_to_smem(view.ref, ref, barrier, **self.topology.copied(view.along))
+
+        return lambda: None
+
+
 class Tcgen05QueriesFirst(Tcgen05Walked):
     """tcgen05's queries first: the attention backward's dQ walk placed (`Tcgen05Walked`), a query a row,
     each step a tile of keys, one compute warpgroup whose registers carry the rows' sums across the walk,
@@ -910,6 +975,9 @@ class Tcgen05QueriesFirst(Tcgen05Walked):
 
 KEYS = Tcgen05KeysFirst()
 """tcgen05's keys first: the attention backward's dK/dV walk on 128-row products a warp issues (row 4839)."""
+
+PAIRED_KEYS = Tcgen05PairedKeys()
+"""tcgen05's keys first over a pair of CTAs: the dK/dV walk's products spanning the pair (row 16564)."""
 
 QUERIES = Tcgen05QueriesFirst()
 """tcgen05's queries first: the attention backward's dQ walk on 128-row products a warp issues (row 4839)."""

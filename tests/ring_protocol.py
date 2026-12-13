@@ -77,18 +77,25 @@ from dew.nn.kernels.templates import (
     inline_forms,
     mosaic,
     mosaic_sm80,
+    rings,
 )
 from dew.nn.programs import called
 
 THREAD_AXIS = "wg"
 """The axis a launch's warpgroups are indexed along (`mosaic.kernel`'s `thread_name`)."""
 
+PAIR, LEADER = "pair", "leader"
+"""A cluster barrier's arrivals over a launch's CTAs (`Ref.cluster`): each CTA's on every CTA's barrier, or
+on the leader's alone (`plgpu.ClusterBarrier`'s `leader_tracked`)."""
+
 
 @dataclasses.dataclass(frozen=True)
 class Ref:
     """A shared-memory allocation of the kernel: a block of `slots` (its leading axis) or of barriers, each
     `num_arrivals` arrivals a phase, of `shape`; or a global operand, its `value` where the caller states it
-    (`programs`' `known`), which its reads give."""
+    (`programs`' `known`), which its reads give. Over a cluster of CTAs (`programs`' `cluster`) each CTA
+    allocates its own, named for its CTA (`_named_in`), a cluster barrier's arrivals landing as `cluster`
+    states (`PAIR`, `LEADER`; "" for a CTA's own barrier)."""
 
     name: str
     barrier: bool
@@ -99,6 +106,7 @@ class Ref:
     """The transforms its allocation lays its memory out by (`run_scoped`'s `ref_transforms`: a tiling and a
     swizzle), where its scope states them: its ref is of its logical shape, its memref of the shape they make
     (`_physical`)."""
+    cluster: str = dataclasses.field(default="", compare=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -126,12 +134,18 @@ class _Interpreter:
     program of its own (`warps`), its warp's index along the warps' axis (`warp`); the arrivals a phase
     each barrier its inlined bodies initialize takes (`initialized`, by name); and each load warp's logical
     step over a gathered ring's entries (`entry_steps`, by the entries' ref and the warp: its awaits so far,
-    `_started`), which tags its fills and reads."""
+    `_started`), which tags its fills and reads. Over a cluster of `ctas` CTAs, the warpgroup is CTA `cta`'s
+    (its index along `rings.CLUSTER`), its allocations its CTA's (`_named_in`)."""
 
-    def __init__(self, thread: int, rare: bool = False, moves: Callable[[int, int], bool] | None = None):
+    def __init__(self, thread: int, rare: bool = False, moves: Callable[[int, int], bool] | None = None, *,
+                 cta: int = 0, ctas: int = 1):
         self.thread, self.events, self.refs, self.allocated, self.rare = thread, [], 0, [], rare
         self.warp, self.warps, self.initialized, self.entry_steps = None, [], {}, {}
-        self.moves, self.decided = moves, 0
+        self.moves, self.decided, self.cta, self.ctas = moves, 0, cta, ctas
+
+    def across(self, location, ctas: range | None = None) -> list:
+        """`location` in each CTA of `ctas` (every CTA of the cluster where None): one CTA's own alone."""
+        return [_in_cta(location, cta) for cta in (range(self.ctas) if ctas is None else ctas)]
 
     def programs(self) -> list[list[Event]]:
         """The warpgroup's program, or its warps' each, where it runs warp roles: those alone, a warpgroup's
@@ -160,6 +174,8 @@ class _Interpreter:
             axis = params["axis_name"]
             if self.warp is not None and axis is self.warp[0]:
                 return [np.int32(self.warp[1])]
+            if axis == rings.CLUSTER:
+                return [np.int32(self.cta)]
             return [np.int32(self.thread if axis == THREAD_AXIS else 0)]
         if name == "layout_cast":
             # A register layout's statement (`plgpu.layout_cast`), its value its operand's.
@@ -284,10 +300,18 @@ class _Interpreter:
             # holds no value of its own (JAX 0.12.2.post17's union, no dtype or shape) and no barrier.
             union = any(isinstance(each, tuple) for each in layout)
             barrier = not union and hasattr(inner.dtype, "num_arrivals")
-            allocated.append(Ref(f"{'barrier' if barrier else 'smem'}{self.refs}", barrier=barrier,
-                                 num_arrivals=inner.dtype.num_arrivals if barrier else 0,
+            # A cluster barrier over the launch's CTAs takes every CTA's arrivals a phase
+            # (`CollectiveBarrierRef.initialize`), on each CTA's or the leader's alone.
+            paired = (barrier and self.ctas > 1
+                      and rings.CLUSTER in jax.tree.leaves(getattr(inner.dtype, "collective_axes", ())))
+            cluster = (LEADER if inner.dtype.leader_tracked else PAIR) if paired else ""
+            allocated.append(Ref(_named_in(f"{'barrier' if barrier else 'smem'}{self.refs}", self.cta,
+                                           self.ctas),
+                                 barrier=barrier,
+                                 num_arrivals=inner.dtype.num_arrivals * (self.ctas if paired else 1)
+                                 if barrier else 0,
                                  shape=() if union else tuple(inner.shape),
-                                 layout=() if union else tuple(layout)))
+                                 layout=() if union else tuple(layout), cluster=cluster))
         self.allocated += allocated
         before = len(self.events)
         found = self.run(jaxpr, [], [*values, *allocated])
@@ -299,6 +323,24 @@ class _Interpreter:
     def emit(self, kind: str, at: tuple = (), argument=None, covers=None) -> list:
         self.events.append(Event(kind, at, argument, covers))
         return []
+
+
+def _named_in(name: str, cta: int, ctas: int) -> str:
+    """An allocation's name in CTA `cta` of a cluster of `ctas` CTAs (its CTA's prefix before it), as it is
+    in a launch of one CTA alone."""
+    return name if ctas == 1 else f"c{cta}.{name}"
+
+
+def _in_cta(location, cta: int):
+    """`location` (`_located`'s) at CTA `cta`'s allocation of the same ref (`_named_in`): a global operand's,
+    or one CTA's alone, as it is."""
+    if isinstance(location, frozenset):
+        return frozenset(_in_cta(block, cta) for block in location)
+    if not location:
+        return location
+    name, *rest = location
+    prefix, dot, base = name.partition(".")
+    return (f"c{cta}.{base}", *rest) if dot and prefix.startswith("c") else location
 
 
 def _physical(aval, value):
@@ -522,14 +564,22 @@ def _wait(self: _Interpreter, equation, values) -> list:
 
 def _arrival(tree_name: str, kind: str = "arrive") -> Callable:
     """An arrival at its barrier's slot, an event of `kind`, its transforms' tree the equation's `tree_name`:
-    a `barrier_arrive`, or a tcgen05 commit's (`committed`: `tcgen05_commit_arrive`, asynchronous)."""
+    a `barrier_arrive`, or a tcgen05 commit's (`committed`: `tcgen05_commit_arrive`, asynchronous). Over a
+    cluster, a cluster barrier's on each CTA's slot or the leader's (`Ref.cluster`), a collective commit's on
+    each CTA's (its `collective_axis`, a multicast arrival); one CTA's own elsewhere."""
     def arrive(self: _Interpreter, equation, values) -> list:
         tree = equation.params[tree_name]
         count = tree.num_leaves
         if equation.params.get("has_user_predicate") and not bool(
                 np.asarray(_governing(values[1 + count], "an arrival's predicate"))):
             return []
-        return self.emit(kind, _slot(values[0], tree, values[1:1 + count]))
+        at, barrier = _slot(values[0], tree, values[1:1 + count]), values[0]
+        cluster = barrier.cluster if isinstance(barrier, Ref) else ""
+        if self.ctas == 1 or not (cluster or equation.params.get("collective_axis") is not None):
+            return self.emit(kind, at)
+        for each in self.across(at, range(1) if cluster == LEADER else None):
+            self.emit(kind, each)
+        return []
 
     return arrive
 
@@ -553,7 +603,18 @@ def _load(self: _Interpreter, equation, values) -> list:
         self.emit("cp_copy", destination, covers=frozenset() if written is None else written)
         return self.emit("cp_commit")
     barrier = _slot(refs[2], trees[2], leaves[split[2]:split[3]])
-    return self.emit("load", destination, barrier)
+    if self.ctas == 1:
+        return self.emit("load", destination, barrier)
+    if params.get("leader_tracked") is None:
+        if params.get("collective_axes"):
+            raise ValueError("a multicast copy over a cluster: the checker models leader-tracked ones alone")
+        return self.emit("load", destination, barrier)
+    # Leader-tracked (Mosaic GPU's 2-CTA copy, partitioned or replicated): each CTA copies into its own slot,
+    # its bytes completing the leader's barrier, which the leader's copy arrives at expecting every CTA's.
+    (leader,) = self.across(barrier, range(1))
+    if self.cta == 0:
+        self.emit("expect", leader, self.ctas)
+    return self.emit("copy", destination, leader)
 
 
 def _store(self: _Interpreter, equation, values) -> list:
@@ -640,11 +701,19 @@ def _tcgen05_product(self: _Interpreter, equation, values) -> list:
     acc_count = acc_tree.num_leaves if acc_tree is not None else 0
     destination = _slot(acc, acc_tree, leaves[:acc_count]) if isinstance(acc, Ref) else ()
     slots = _operand_slots(params, lhs, rhs, leaves)
+    lefts = slots[:1]
+    if self.ctas > 1 and params["collective_axis"] is not None:
+        # Over a cluster, a collective product (issued by the leader's thread) reads every CTA's left operand
+        # rows and right operand columns, each at its CTA's allocation, and writes every CTA's accumulator.
+        destination = frozenset(self.across(destination)) if destination else destination
+        slots = tuple(each for slot in slots for each in self.across(slot))
+        lefts = tuple(each for slot in lefts for each in self.across(slot))
     if isinstance(lhs, Ref) and equation.invars[1].aval.memory_space == plgpu.TMEM:
         # Its left operand in tensor memory, its thread's or another's stores' (`_tmem_store`): a read of
         # what a store or copy must have written last, landed before it (no store's, or overwritten since by
         # an MMA through an aliased view, a read of nothing).
-        self.emit("read", slots[0], "tmem_filled")
+        for left in lefts:
+            self.emit("read", left, "tmem_filled")
     return self.emit("product", destination, slots)
 
 
@@ -1021,7 +1090,7 @@ register form) takes a reader that emits nothing, its reason beside it; one of n
 
 def programs(kernel: Callable, *operands, threads: int, launch: int = 0, rare: bool = False,
              moves: Callable[[int, int], bool] | None = None,
-             known: Callable[[int, Any], np.ndarray | None] = lambda index, aval: None
+             known: Callable[[int, Any], np.ndarray | None] = lambda index, aval: None, cluster: int = 1
              ) -> tuple[list[list[Event]], dict[str, int]]:
     """Each program of `kernel`'s `launch`-th Mosaic GPU launch (one the toolkit built, `mosaic.kernel`, in
     the order its trace makes them: a chained input gradient's flagged walk, then its bounded one) over
@@ -1032,12 +1101,16 @@ def programs(kernel: Callable, *operands, threads: int, launch: int = 0, rare: b
     each barrier's arrivals a phase, by name: a barrier allocation's, or a shared `uint64`'s its inlined
     initialization states (`gathered.Initialized`).
     `known(index, aval)`, a global operand's value where the caller states it (a bounded walk's flags, which
-    decide the tiles it walks), else None: its reads give it."""
+    decide the tiles it walks), else None: its reads give it. A launch of a `cluster` of CTAs (tcgen05's
+    pair) is each CTA's programs in turn, every CTA's allocations its own (`_named_in`): a cluster barrier's
+    arrivals on each CTA's barrier or the leader's (`Ref.cluster`), a collective product's reads and writes
+    and its commit's arrivals on each CTA's (`_tcgen05_product`, `_arrival`), a leader-tracked copy's bytes
+    at the leader's barrier (`_load`)."""
     closed = jax.make_jaxpr(kernel)(*operands)
     body = list(_bodies(closed.jaxpr))[launch]
     found, arrivals = [], {}
-    for thread in range(threads):
-        interpreter = _Interpreter(thread, rare, moves)
+    for cta, thread in itertools.product(range(cluster), range(threads)):
+        interpreter = _Interpreter(thread, rare, moves, cta=cta, ctas=cluster)
         interpreter.run(body.jaxpr, body.consts, [
             Ref(f"gmem{index}", barrier=False, num_arrivals=0, value=known(index, variable.aval.inner_aval))
             for index, variable in enumerate(body.jaxpr.invars)])

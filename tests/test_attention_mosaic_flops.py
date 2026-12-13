@@ -102,6 +102,46 @@ def test_an_anchored_rows_walk_counts_its_model_flops_once():
         assert _counted(trained, query, key, key, generation_name="sm100")[0] == forward
 
 
+def test_a_two_consumer_rows_walk_counts_each_product_once():
+    """A B200's forward on `tcgen05.rows` over two consumers, its issuer issuing both's products a key tile
+    and marking each consumer's step (the steps its launch states, `TileWalk.holders`), states its hardware
+    FLOPs as its products issue them: each consumer's logits and weighted values once a key tile."""
+    rows, queries, keys, heads, width = 1, 512, 256, 2, 64
+    query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((rows, keys, heads, width), jnp.bfloat16)
+    spans = template.spans(queries, keys, rows)
+    issued = 2 * rows * heads * queries * keys * (2 * width)
+    with generation.assumed("sm100"), _pinned(attention_mosaic.Tiles(128, 64, 2, 2, family="tcgen05.rows")):
+        assert _counted(lambda q, k, v: attention_mosaic.forward(q, k, v, spans), query, key, key,
+                        generation_name="sm100") == (issued, issued)
+
+
+def test_a_walked_dkv_launch_reads_each_query_tile_its_producer_streams():
+    """A B200's walked dK/dV launch (`tcgen05.keys`, its issuer walking beside its two compute warpgroups)
+    states its queries' and output cotangents' reads as its producer streams them, each query tile of a key
+    block's walk once (`cost.Stated.streamed`), where a walking warpgroup's share of its steps read a third,
+    less than either buffer."""
+    from test_attention_mosaic import _bound_backward
+
+    from dew.nn.kernels.templates import emission
+
+    rows, tokens, width = 1, 512, 64
+    query, key = (jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16) for heads in (2, 1))
+    spans = template.spans(tokens, tokens, rows, causal=True)
+    tiles = attention_mosaic.BackwardTiles(128, 64, 2, 1, family="tcgen05.queries", dkv_family="tcgen05.keys",
+                                           dkv_consumers=2, dkv_blocks=(64, 128))
+    with generation.assumed("sm100"):
+        op, ba = _bound_backward(query, key, spans)
+        traced = jax.make_jaxpr(lambda *args: op._fwd(*args, interpret=False, config=tiles)[0])(*ba.args)
+        (dkv,) = (launched for eqn, launched in emission.launched_kernels(traced.jaxpr)
+                  if eqn.params.get("name") == "attention_dkv")
+    # Each 128-key block's walk from its diagonal's 64-query tile, 8, 6, 4 and 2 of them, on both query heads:
+    # the queries' and the output cotangents' streams each read every tile of it, their reads past each
+    # buffer's own bytes read again from the L2 (`Work.l2_bytes`, each buffer's rereads), beside any other's.
+    streamed = 2 * (8 + 6 + 4 + 2) * 64 * width * query.dtype.itemsize
+    assert dkv.work.l2_bytes >= 2 * (streamed - np.prod(query.shape) * query.dtype.itemsize)
+
+
 def test_common_persistent_and_fp32_mosaic_flops():
     """Common-walk `wgmma.fed` backward, persistent visit counts, and fp32 bf16-part hardware FLOPs."""
     block, width = 64, 64

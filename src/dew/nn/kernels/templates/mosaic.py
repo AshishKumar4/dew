@@ -81,13 +81,13 @@ def _nothing() -> None:
 def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int | None,
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
-           model_flops: int | None = None, prefetched: Callable | None = None,
-           model: resources.RegisterModel | None = None, roles: bool = False, emulated: int = 0) -> Callable:
+           model_flops: int | None = None, prefetched: Callable | None = None, roles: bool = False,
+           model: resources.RegisterModel | None = None, emulated: exponentials.Emulation | None = None
+           ) -> Callable:
     """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
     axis even at size one. A single consumer using the lane-level pipeline has no such axis
-    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated`, the
-    column group its body's fp32 tiles' exponentials split at between the special-function units and the
-    lanes, as many groups as its step derives (`exponentials.split_launch`); 0 splits none."""
+    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated` splits
+    its body's exponentials over the special-function units and lanes (`exponentials.Emulation`)."""
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
@@ -99,7 +99,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
                             cost_estimate=emission.built_with(cost), **axes)
-    built = exponentials.split_launch(built, emulated)
+    built = built if emulated is None else exponentials.split_launch(built, *emulated)
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
@@ -2112,13 +2112,13 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: handoffs.Joined = (), roles: bool = False,
-               emulated: int = 0) -> Callable:
+               emulated: exponentials.Emulation | None = None) -> Callable:
         """Launch a program over `grid` with the family's roles and any joined roles.
         Resident programs share the register file, scratch and accumulator storage. The
         entry issues prefetched views before its launch wait. The first `scalars` inputs
         are tables, staged in scalar memory on TPU. Report emitted work separately from
-        `model_flops`, the work attributable to the model. `emulated`, the column group the body's fp32
-        tiles' exponentials split at (`kernel`'s)."""
+        `model_flops`, the work attributable to the model. `emulated`, the split of the body's
+        exponentials (`kernel`'s)."""
         del scalars  # GPU programs read tables directly from global memory.
         groups, budget = self._launch_roles(consumers, cluster, joined, producer=producer, moves=moves,
                                             programs=resident, tmem=tmem)

@@ -366,7 +366,8 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
                                  common=family.feeds_itself, splits=2)
             turns = family.takes_pingpong and config.turns is not False
             stated_2 = stated(spec, batch, heads, tile_walk=tile_walk,
-                              alike=alike_places(family, config.consumers, turning=turns))
+                              alike=alike_places(family, config.consumers, turning=turns),
+                              on_role=family.places_on_role)
             if stated_2 is None:
                 return False
             counted = emission.emitted_of(kernel, stated_2)
@@ -374,7 +375,8 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
                                       mosaic=True) != traced_launched:
                 return False
             templates.append((counted, base_programs, math.prod(mesh.cluster), buffers, output_avals,
-                              emission.held_of(kernel, target), spec, batch, heads, tile_walk))
+                              emission.held_of(kernel, target), spec, batch, heads, tile_walk,
+                              family.places_on_role))
         return tuple(templates)
 
 
@@ -412,8 +414,9 @@ def forward_price_work(
                 splits = hookless.splits
                 priced_launches = []
                 for (counted, base_programs, cluster_size, buffers, output_avals, held, spec, batch, heads,
-                     tile_walk) in templates:
-                    stated_s = stated(spec, batch, heads, tile_walk=tile_walk._replace(splits=splits))
+                     tile_walk, on_role) in templates:
+                    stated_s = stated(spec, batch, heads, tile_walk=tile_walk._replace(splits=splits),
+                                      on_role=on_role)
                     if stated_s is None:
                         return _trace_forward_direct(hookless, ba, operands, residuals, config, target)
                     programs_s = (base_programs // 2) * splits

@@ -79,25 +79,27 @@ class Emitted:
         """A step of its producers' streams, every warpgroup's (`Role.streamed`)."""
         return sum((role.streamed for role in self.roles), Work())
 
-    def streams(self, steps: float, programs: int) -> float:
-        """The steps its producers stream, every program's: a walking consumer's share of `steps`, as its
-        consumers share the stream's ring, each reading every step it loads (a causal walk's programs stream
-        the union of their consumers' ranges, within `(consumers - 1) block_q / 2 block_k` tiles of it); one
-        a program where no warpgroup walks a step."""
-        return steps / self.walking if self.walking else programs
+    def streams(self, stated: Stated, programs: int) -> float:
+        """The steps its producers stream, every program's: those its launch states (`cost.Stated.streamed`,
+        a role-placed walk's, whose issuer walks beside its consumers), else a walking consumer's share of its
+        steps, as its consumers share the stream's ring, each reading every step it loads (a causal walk's
+        programs stream the union of their consumers' ranges, within `(consumers - 1) block_q / 2 block_k`
+        tiles of it); one a program where no warpgroup walks a step."""
+        if stated.streamed is not None:
+            return stated.streamed
+        return stated.steps / self.walking if self.walking else programs
 
-    def issued(self, unit: Callable[[Work], float], steps: float, programs: int,
-               tiles: float | None = None) -> float:
+    def issued(self, unit: Callable[[Work], float], stated: Stated, programs: int) -> float:
         """A launch's whole work in `unit`: a step of its walk (the most a walking warpgroup's takes) its
-        `steps` times, the steps every warpgroup walks (`cost.Stated.steps`), a step of its producers'
-        streams as many times as they stream (`streams`), each of its `programs`' work outside its walks and
-        its walks' ends (`ended`), and a tile's work its `tiles` times, the tiles its programs visit together
+        steps' times, the steps every warpgroup walks (`cost.Stated.steps`), a step of its producers' streams
+        as many times as they stream (`streams`), each of its `programs`' work outside its walks and its
+        walks' ends (`ended`), and a tile's work its tiles' times, the tiles its programs visit together
         (`cost.Stated.tiles`; one a program where None)."""
         stepping = [unit(step) for step in self.stepped if step is not None]
-        return (max(stepping, default=0) * steps + unit(self.fixed) * programs
-                + unit(self.streamed) * self.streams(steps, programs)
-                + unit(self.tiled) * (programs if tiles is None else tiles)
-                + self.ended(unit, steps, programs))
+        return (max(stepping, default=0) * stated.steps + unit(self.fixed) * programs
+                + unit(self.streamed) * self.streams(stated, programs)
+                + unit(self.tiled) * (programs if stated.tiles is None else stated.tiles)
+                + self.ended(unit, stated.steps, programs))
 
     @functools.cached_property
     def walking(self) -> int:
@@ -143,7 +145,7 @@ class Emitted:
             return work.device_reads[at] if at < len(work.device_reads) else 0.0
 
         walked = self._walked(of, stated, programs)
-        return (walked + of(self.fixed) * programs + of(self.streamed) * self.streams(stated.steps, programs)
+        return (walked + of(self.fixed) * programs + of(self.streamed) * self.streams(stated, programs)
                 + of(self.tiled) * (stated.tiles or 0))
 
     def _walked(self, of: Callable[[Work], float], stated: Stated, programs: int) -> float:

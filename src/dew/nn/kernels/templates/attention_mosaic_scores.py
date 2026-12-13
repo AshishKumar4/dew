@@ -22,6 +22,7 @@ from dew.nn.kernels.templates import (
     mosaic,
     placed,
     resources,
+    rings,
 )
 from dew.nn.kernels.templates.attention import DQ_GRADS, Draw, Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import (
@@ -125,8 +126,11 @@ class _Backward:
         """Charge each launch for the products it owns and the tiles its programs walk."""
         family = self.program.family
         batch, queries, heads, _ = query.shape
-        cost = stated(self.spec, batch, heads, tile_walk=tile_walk,
-                      alike=alike_places(family, self.consumers, asymmetric=asymmetric))
+        # A walked placement's first compute warpgroup alone copies its resident tile and stores its sums
+        # (`placed.Tcgen05Walked`): its warpgroups no class.
+        alike = alike_places(family, self.consumers, asymmetric=asymmetric or family.places_on_role)
+        cost = stated(self.spec, batch, heads, tile_walk=tile_walk, alike=alike,
+                      on_role=family.places_on_role)
         # Grouped dK/dV walks query heads serially. Their total step count stays the same.
         if group > 1 and cost is not None and cost.longest is not None:
             cost = dataclasses.replace(cost, longest=cost.longest * group)
@@ -134,6 +138,7 @@ class _Backward:
             reduced = reducing(family, self.consumers, self.reduces)
         return family.kernel(
             entry, out_type=out_type, grid=grid, grid_names=grid_names, name=name, consumers=self.consumers,
+            cluster=family.cluster if family.pairs_product else 1,
             interpret=self.interpret, approx_math=self.approx_math, tmem=tmem, reduces=reduces,
             reducing_warpgroups=reduced, registers=resources.Counted(self.registers(dq=not tile_walk.keyed)),
             cost=cost, model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
@@ -435,13 +440,18 @@ def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tu
 
 def _query_tile_loaded(family: mosaic.Family, refs: tuple, smem: tuple, loaded: tuple, place: tuple, first,
                        index, *, issued=True) -> None:
-    """Load each resident query-side `(ref, smem)` tile at `(row, head, first)` against its barrier."""
+    """Load each resident query-side `(ref, smem)` tile at `(row, head, first)` against its barrier: over a
+    pair (`pairs_product`) the pair's rows from `first`, each CTA its own block of them (`rings.Split`)."""
     row, head = place
-    family.loaded(tuple(
-        (ref.at[head_slice(family, row, head, pl.ds(first, stage.shape[1]), ref.dtype,
-                           width=stage.shape[-1])],
-         stage.at[index], barrier.at[index])
-        for ref, stage, barrier in zip(refs, smem, loaded, strict=True)), issued=issued)
+    pair = family.cluster if family.pairs_product else 1
+
+    def view(ref, stage):
+        found = ref.at[head_slice(family, row, head, pl.ds(first, pair * stage.shape[1]), ref.dtype,
+                                  width=stage.shape[-1])]
+        return rings.Split(found, 0) if pair > 1 else found
+
+    family.loaded(tuple((view(ref, stage), stage.at[index], barrier.at[index])
+                        for ref, stage, barrier in zip(refs, smem, loaded, strict=True)), issued=issued)
 
 
 def _peak_live_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> int:
