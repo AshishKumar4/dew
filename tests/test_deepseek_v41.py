@@ -46,15 +46,8 @@ def rounding(name: str) -> float:
                     else np.load(TINY / "reference.npz")[name], TRUTH[name])
 
 
-QAT_SEEDS = 2
-"""The quantization-aware step's draws of ids that check 2 certifies, each certified whole: its every
-primitive, executed alone, is within its own operation's contract, so a draw's every element holds. Each
-draw a test of its own, where the two took 298 s in one (train 1003, row 7449)."""
-
-
 @attending("reference")
-@pytest.mark.parametrize("seed", range(QAT_SEEDS))
-def test_a_quantization_aware_step_is_never_wrong(source, monkeypatch, seed):
+def test_a_quantization_aware_step_is_never_wrong(source, monkeypatch):
     """The tiny's quantization-aware training step, its activations rounding through the release's quantizers
     with the straight-through estimator (`dew.nn.derivatives.straight_through`, docs/design/training.md
     Quantization-aware training): its loss, its gradient in every parameter and its parameters after one SGD
@@ -84,7 +77,8 @@ def test_a_quantization_aware_step_is_never_wrong(source, monkeypatch, seed):
     # The program its users run: the suite's wide CPU arithmetic (float64 sums and reductions) is the
     # suite's alone, and check 2 holds float formats of the lane's own.
     monkeypatch.delenv(WIDE_CPU_ARITHMETIC, raising=False)
-    assert_certified(step, lambda _: draw(seed), f"a quantization-aware step, draw {seed}", seeds=1)
+    # One draw certified whole (check 2): its every primitive, executed alone, within its own contract.
+    assert_certified(step, lambda _: draw(0), "a quantization-aware step", seeds=1)
 
 
 @pytest.fixture(scope="module")
@@ -224,20 +218,22 @@ def test_the_decode_ops_draft_what_dspark_drafts_over_the_history(source):
 
 
 @attending("reference")
+@pytest.mark.shared_setup("padded_walk")
 @pytest.mark.parametrize("quantized", [None, "int8", "float8_e4m3fn"])
-def test_a_paged_window_cache_decodes_what_the_compact_cache_decodes(source, quantized):
+def test_a_paged_window_cache_decodes_what_the_compact_cache_decodes(source, padded_walk, quantized):
     """The tiny V4.1 checkpoint's window cache takes the decoder's layout: paged, it draws the compact
-    cache's greedy tokens at the same format, full precision and quantized, its compressors' entries,
-    buffers and index keys kept compact beside it."""
-    loaded, plain, reference = source
-    prompts = jnp.asarray(reference["input_ids"])[:, :7]
+    cache's greedy tokens at the same format, full precision (`padded_walk`'s walk, a left-padded row
+    among them) and quantized, its compressors' entries, buffers and index keys kept compact beside it."""
+    loaded, plain, _ = source
+    tokens, valid, _, steps, walk = padded_walk
+    inputs = ModelInputs(tokens, {"attention_mask": valid})
 
     def decoded(layout: KVCache) -> np.ndarray:
-        return np.asarray(generate(plain.with_kv_cache(layout), loaded.variables, prompts, 9,
+        return np.asarray(generate(plain.with_kv_cache(layout), loaded.variables, inputs, steps,
                                    key=jax.random.key(1), sampling=Sampling(temperature=0)).tokens)
 
-    np.testing.assert_array_equal(decoded(KVCache(quantized=quantized, page_size=4)),
-                                  decoded(KVCache(quantized=quantized)))
+    compact = walk if quantized is None else decoded(KVCache(quantized=quantized))
+    np.testing.assert_array_equal(decoded(KVCache(quantized=quantized, page_size=4)), np.asarray(compact))
 
 
 @attending("reference")

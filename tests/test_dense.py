@@ -156,9 +156,13 @@ def test_a_bias_sums_its_gradient_over_every_position_at_fp32(layer, shape):
     """A bias broadcast over 8192 positions receives the sum of their cotangents; the sum is
     taken at fp32 and rounded once into the bfloat16 bias, as torch's addmm and convolution sum
     it, where a bfloat16 sum, which JAX gives a broadcast's transpose (jax-ml/jax#30310), lands
-    several times further from float64."""
+    several times further from float64. Under `jax_numpy_rank_promotion='raise'`, which flax's layers
+    run under, the layer adds its bias reshaped to its output's rank, forward and backward."""
     variables = layer.init(jax.random.key(0), jnp.zeros(shape, jnp.bfloat16))
     out = jax.eval_shape(layer.apply, variables, jnp.zeros(shape, jnp.bfloat16)).shape
+    with jax.numpy_rank_promotion("raise"):
+        jax.eval_shape(jax.grad(lambda params: jnp.sum(layer.apply({"params": params}, jnp.zeros(
+            shape, jnp.bfloat16)).astype(jnp.float32))), variables["params"])
 
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -314,35 +318,14 @@ def test_a_bias_gradient_is_as_exact_however_its_positions_are_split(site):
         return {"bias": np.asarray(cotangent, np.float64).reshape(-1, out[-1]).sum(0)}
 
     assert_as_exact(split, alone, draw, f"{site} bias gradient", seeds=seeds, truth_fn=truth)
-
-
-def test_a_bias_over_no_positions_has_a_zero_gradient_under_fp32_sums():
-    """A Dense over an empty batch adds its bias to no position, and its gradient, a sum over none, is zero
-    under check 1's stated fp32 sums (`FP32_SUMS`), whose spread sums its positions in blocks (row 4520)
-    as it is without them."""
-    layer = Dense(3)
-    variables = layer.init(jax.random.key(0), jnp.zeros((2, 4), jnp.float32))
-    x = jnp.zeros((0, 4), jnp.float32)
+    # Over no positions its gradient, a sum over none, is zero, under check 1's stated fp32 sums
+    # (`FP32_SUMS`), whose spread sums its positions in blocks (row 4520), as without them.
+    x = jnp.zeros((0, *shape[1:]), jnp.float32)
     for stated in (False, True):
         with jax.default_matmul_precision(FP32_SUMS if stated else None):
             grads = jax.jit(jax.grad(lambda params: jnp.sum(layer.apply({"params": params}, x))))(
                 variables["params"])
         np.testing.assert_array_equal(np.asarray(grads["bias"]), np.zeros(3, np.float32))
-
-
-@pytest.mark.parametrize("layer", [
-    Dense(8, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16),
-    DenseGeneral((2, 4), dtype=jnp.bfloat16, param_dtype=jnp.bfloat16),
-    Conv(8, (3, 3), dtype=jnp.bfloat16, param_dtype=jnp.bfloat16),
-], ids=["dense", "general", "conv"])
-def test_a_layer_adds_its_bias_at_its_outputs_rank(layer):
-    """Under `jax_numpy_rank_promotion='raise'`, which flax's layers run under, a layer adds its
-    bias reshaped to its output's rank, forward and backward, as flax's own does."""
-    x = jnp.ones((2, 7, 7, 6) if isinstance(layer, Conv) else (4, 6), jnp.bfloat16)
-    with jax.numpy_rank_promotion("raise"):
-        variables = layer.init(jax.random.key(0), x)
-        jax.grad(lambda params: jnp.sum(layer.apply({"params": params}, x).astype(jnp.float32)))(
-            variables["params"])
 
 
 BIASED_SEEDS = {False: 8, True: 8}

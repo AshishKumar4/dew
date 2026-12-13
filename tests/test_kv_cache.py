@@ -124,20 +124,16 @@ def greedy(layout):
     return TextGeneration(model(layout), params, sampling=Sampling(temperature=0))(prompts, 40, key=0).tokens
 
 
-def test_a_pool_too_small_for_every_row_is_refused_where_no_server_assigns_pages():
-    """Outside a server nobody hands out pages, so a pool that cannot give
-    every row its default block is refused before anything runs, rather
-    than dropping the writes of the rows past it."""
+def test_a_pool_draws_what_the_dense_cache_draws_and_one_too_small_for_every_row_is_refused():
+    """Outside a server nobody hands out pages, so a pool that cannot give every row its default block is
+    refused before anything runs, rather than dropping the writes of the rows past it. A pool whole, or in
+    two parts, one per row (each row's table counting pages from the start of its own part, every read and
+    write mapped over the parts), draws what the dense cache draws."""
     with pytest.raises(ValueError):
         greedy(KVCache(page_size=16, pages=10))
-    np.testing.assert_array_equal(greedy(KVCache(page_size=16)), greedy(KVCache()))
-
-
-def test_a_pool_split_into_groups_reads_what_each_row_wrote():
-    """A pool in two parts, one per row: each row's table counts pages from
-    the start of its own part, and every read and write runs mapped over the
-    parts. Decoding through it draws what the dense cache draws."""
-    np.testing.assert_array_equal(greedy(KVCache(page_size=16, groups=2)), greedy(KVCache()))
+    dense = greedy(KVCache())
+    for layout in (KVCache(page_size=16), KVCache(page_size=16, groups=2)):
+        np.testing.assert_array_equal(greedy(layout), dense)
 
 
 class Decoder(nn.Module):
