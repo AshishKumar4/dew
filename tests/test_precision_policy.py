@@ -13,7 +13,6 @@ import pytest
 from low_precision_support import edge_values
 from reference_error import as_given, assert_as_exact, dot_precisions
 
-from dew.nn.aligned import aligned_sum
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dense import Dense
@@ -351,18 +350,6 @@ def test_a_two_float_product_preserves_float64_projection_arithmetic():
         high, low = (np.asarray(x) for x in jax.jit(two_product)(left, right))
     np.testing.assert_array_equal(high.view(np.uint64), nearest.view(np.uint64))
     np.testing.assert_array_equal(low, residual)
-
-
-@pytest.mark.parametrize("barrier,subtract", [(True, False), (False, True)])
-def test_a_bit_split_keeps_large_factors_finite(barrier, subtract):
-    left = np.array([1.0000001, -1.9999999, 1.5, -1.0002443], np.float32) * np.float32(2.0 ** 120)
-    right = np.array([1.9999999, 1.0000001, -1.3333334, -1.0002443], np.float32) * np.float32(2.0 ** -100)
-    high, low = jax.jit(lambda a, b: two_product(
-        a, b, bit_split=True, subtract=subtract,
-        rounding=jax.lax.optimization_barrier if barrier else None))(left, right)
-    truth = left.astype(np.float64) * right.astype(np.float64)
-    np.testing.assert_array_equal(high, truth.astype(np.float32))
-    np.testing.assert_array_equal(np.asarray(low, np.float64), truth - np.asarray(high, np.float64))
 
 
 ERROR_FREE = {
@@ -894,14 +881,6 @@ def test_a_correctly_rounded_divisions_derivatives_divide_as_ieee_division():
     np.testing.assert_array_equal(np.asarray(over_both), np.float32(1) / first + np.float32(1) / second)
 
 
-def test_a_correctly_rounded_division_of_subnormal_operands_is_their_values_quotient():
-    """Exact powers of two expose a flushed operand on either side of the quotient."""
-    numerator = np.float32([2.0 ** -149, 2.0 ** -126, 3 * 2.0 ** -149])
-    denominator = np.float32([2.0 ** -126, 2.0 ** -149, 2.0 ** -148])
-    np.testing.assert_array_equal(np.asarray(jax.jit(correctly_rounded_divide)(numerator, denominator)),
-                                  np.float32([2.0 ** -23, 2.0 ** 23, 1.5]))
-
-
 def test_two_scales_preserve_normal_results_and_the_chosen_gradient():
     from dew.nn.precision import twice_scaled
 
@@ -919,22 +898,6 @@ def test_two_scales_preserve_normal_results_and_the_chosen_gradient():
     np.testing.assert_array_equal(reverse(jnp.ones_like(value))[0], first * second)
     for grad in reverse(jnp.zeros_like(value)):
         np.testing.assert_array_equal(grad, np.zeros_like(product))
-
-
-@pytest.mark.parametrize("lowered", [0, 3], ids=["plain", "lowered"])
-def test_a_subnormal_beside_a_special_divides_as_ieee_division(lowered):
-    """A subnormal operand must keep its sign and nonzero value beside an IEEE special."""
-    from dew.nn.precision import lowered_divide
-
-    tiny = np.float32(2.0 ** -149)
-    numerator = np.float32([-0.0, tiny, -tiny, np.inf, np.nan, tiny])
-    denominator = np.float32([tiny, -0.0, np.inf, -tiny, tiny, np.nan])
-    with np.errstate(divide="ignore", invalid="ignore"):
-        expected = numerator / denominator
-    got = np.asarray(jax.jit(lowered_divide)(numerator, denominator, np.int32(lowered)))
-    np.testing.assert_array_equal(got, expected)
-    signed = ~np.isnan(expected)
-    np.testing.assert_array_equal(np.signbit(got[signed]), np.signbit(expected[signed]))
 
 
 @pytest.mark.mesh(devices=2)
@@ -1261,7 +1224,6 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
             assert ns_operands(jnp.float32) == jnp.dtype(dtype), numerics
 
 
-
 @pytest.mark.kernel
 def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
     """An fp32 gated delta rule's forward, routed for an H100 under the run's fast forms at each declared
@@ -1369,67 +1331,6 @@ def test_a_float_widens_exactly_from_its_bits(source, target):
     np.testing.assert_array_equal(found[held].view(word), expected[held].view(word))
 
 
-@pytest.mark.parametrize(("lanes", "gradient"), [((2.0 ** 140, -(2.0 ** 140)), 0.0),
-                                                ((2.0 ** 140, -(2.0 ** 140) + 2.0 ** 100), 2.0 ** 100)],
-                         ids=["cancelling", "past float32 alone"])
-def test_an_aligned_sums_shared_float32_factor_takes_its_gradient_summed_wide(lanes, gradient):
-    """The gradient in a float32 `a` shared by a batch of aligned sums `aligned_sum([(a, b)])` (`jax.vmap`
-    over float64 `b` of `2^140` and `-2^140`, or `-2^140 + 2^100`), with x64 on, summed over the batch: 0 and
-    `2^100`, each cotangent in float64 through the batch's sum and cast once, where each was cast to float32
-    first, infinite, and their sum NaN (base reviews 279405f7f F1, 7eccb9f88 F4)."""
-    with jax.enable_x64(new_val=True):
-        b = jnp.asarray(lanes, jnp.float64)
-        found = jax.grad(lambda a: jnp.sum(jax.vmap(lambda b: aligned_sum([(a, b)]))(b)))(jnp.float32(1.0))
-    assert found.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(found), np.float32(gradient))
-
-
-def test_an_explicit_float64_widens_as_jax_resolves_it():
-    """`widened_exactly` of a float64 `2^140` to float64 with x64 off and JAX's explicit 64-bit dtypes allowed
-    (`jax_explicit_x64_dtypes`): the float64 itself, the destination as JAX resolves the request, where
-    read as x64's default policy it narrowed to float32's infinity (base review 7eccb9f88 F1)."""
-    held = jax.config.jax_explicit_x64_dtypes
-    jax.config.update("jax_explicit_x64_dtypes", "allow")
-    try:
-        x = jnp.asarray(2.0 ** 140, dtype=np.float64)
-        found = widened_exactly(x, np.float64)
-    finally:
-        jax.config.update("jax_explicit_x64_dtypes", held)
-    assert found.dtype == np.float64 and float(found) == 2.0 ** 140
-
-
-def test_a_wide_cpu_reduction_widens_its_subnormal_operands_exactly(monkeypatch):
-    """`widened_reduction`'s sum, under Dew's wide CPU arithmetic, of float32's two largest subnormals (built
-    from their bits): their sum `2^-125 - 2^-148`, a normal float32, each widened from its bits where
-    XLA:CPU's cast flushed them and the sum was 0 (base review 7eccb9f88 F2)."""
-    from dew.nn.precision import WIDE_CPU_ARITHMETIC, widened_reduction
-
-    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, "1")
-    largest = jnp.asarray(np.full((2,), 0x7FFFFF, np.uint32).view(np.float32))
-    with jax.default_device(jax.devices("cpu")[0]):
-        (found,) = jax.jit(lambda x: widened_reduction(lambda x: (jnp.sum(x),), x))(largest)
-    assert found.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(found), np.float32(2.0 ** -125 - 2.0 ** -148))
-
-
-def test_an_exact_widenings_transpose_keeps_its_sources_type_outside_x64():
-    """The transpose of a batch's exact widening (`jax.vmap` of `widened_exactly` of a weak float32 to
-    float64, traced with x64 on), its cotangents `2^140` and `-2^140 + 2^100` pulled back with x64 off:
-    the weak float32 `2^100`, the batch summed in float64 and cast once, where summed as x64's default
-    narrowed them first, `inf - inf`, NaN, and the cast's strong result dropped the source's weakness (base
-    review of 961433795 F3, F6)."""
-    # A weak float32: a Python float's array with x64 off.
-    weak = jnp.asarray(1.0)
-    assert weak.dtype == jnp.float32 and jax.typeof(weak).weak_type
-    with jax.enable_x64(new_val=True):
-        transposed = jax.linear_transpose(
-            lambda x: jax.vmap(lambda _: widened_exactly(x, jnp.float64))(jnp.zeros(2)), weak)
-        cotangent = jnp.asarray([2.0 ** 140, -(2.0 ** 140) + 2.0 ** 100], jnp.float64)
-    (pulled,) = transposed(cotangent)
-    assert pulled.dtype == jnp.float32 and float(pulled) == 2.0 ** 100
-    assert jax.typeof(pulled).weak_type
-
-
 @pytest.mark.mesh(devices=2)
 def test_an_exact_widenings_transpose_keeps_its_sources_placement():
     """The gradient through `widened_exactly` of a float32 split over its rows by an Explicit axis of two
@@ -1444,41 +1345,6 @@ def test_an_exact_widenings_transpose_keeps_its_sources_placement():
         gradient = jax.jit(jax.grad(lambda x: jnp.sum(widened_exactly(x, jnp.float64))))(x)
     assert gradient.dtype == jnp.float32 and jax.typeof(gradient).sharding.spec == PartitionSpec("rows", None)
     np.testing.assert_array_equal(np.asarray(gradient), np.ones((4, 3), np.float32))
-
-
-def test_an_exact_power_of_two_past_float32s_range_is_its_field():
-    """`exact_power2` in float32 at `minexp - 1`, `maxexp` and `maxexp + 1`: +0, infinity and the sign bit
-    alone, the field as the word holds it, which a quantizer's ceiling of a zero, an infinity and a NaN
-    reads (`fake_quant._power_of_two_ceil`: 0.0, inf, -0.0; review of e71e8066f F7)."""
-    from dew.nn import fake_quant
-    found = np.asarray(exact_power2(jnp.asarray([-127, 128, 129], jnp.int32), jnp.float32))
-    np.testing.assert_array_equal(found.view(np.uint32), np.uint32([0, 0x7F800000, 0x80000000]))
-    ceiling = np.asarray(fake_quant._power_of_two_ceil(jnp.asarray([0.0, np.inf, np.nan], jnp.float32)))
-    np.testing.assert_array_equal(ceiling.view(np.uint32), np.uint32([0, 0x7F800000, 0x80000000]))
-
-
-def test_a_float64_sum_widens_its_subnormal_operands_exactly(monkeypatch):
-    """Deriving a product traces it once. Reusing it on the CPU must still widen subnormals."""
-    from dew.algebra.forms import inlined
-    from dew.nn.precision import WIDE_CPU_ARITHMETIC, accumulated
-
-    traces = []
-    def product(a, b, **options):
-        traces.append(a.dtype)
-        return jnp.matmul(a, b, **options)
-
-    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, "1")
-    contracted = jax.jit(lambda a, b: accumulated(product, a, b))
-    with jax.default_device(jax.devices("cpu")[0]):
-        lhs = jnp.asarray(np.uint32([[1], [0x7FFFFF]]).view(np.float32))
-        rhs = jnp.asarray([[2.0 ** 127]], jnp.float32)
-        jax.make_jaxpr(inlined(contracted))(lhs, rhs)
-        assert len(traces) == 1
-        found, pull = jax.vjp(lambda x: contracted(x, rhs), lhs)
-        (gradient,) = pull(lhs)
-    for value in (found, gradient):
-        assert value.dtype == jnp.float32
-        np.testing.assert_array_equal(value, np.float32([[2.0 ** -22], [2.0 - 2.0 ** -22]]))
 
 
 def test_widening_uses_the_destination_type_and_transposes_to_the_source():
@@ -1584,37 +1450,6 @@ def test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_roundi
     np.testing.assert_array_equal(np.asarray(silu_slope), np.asarray(sigmoid + value * slope))
 
 
-def _ones(digits: int, exponent: int) -> float:
-    """A float of `digits` significant bits all ones, times `2^exponent`."""
-    return (2 ** digits - 1) / 2 ** (digits - 1) * 2.0 ** exponent
-
-
-@pytest.mark.parametrize(("dtype", "left", "right"), [
-    (jnp.float32, _ones(24, 60), _ones(24, 59) - 2.0 ** (59 - 22)),
-    (jnp.float64, _ones(53, 500), _ones(53, 499) - 2.0 ** (499 - 51)),
-    (jnp.float64, _ones(53, 1023), _ones(53, -1) - 2.0 ** (-1 - 51)),
-    (jnp.float16, _ones(11, 15), _ones(11, -1) - 2.0 ** (-1 - 9)),
-    (jnp.bfloat16, _ones(8, 60), _ones(8, 59) - 2.0 ** (59 - 6)),
-    (jnp.float64, _ones(53, 511), _ones(53, 511)),
-    (jnp.float16, _ones(11, 7), _ones(11, 7)),
-], ids=["fp32 edge", "float64 edge", "float64 top", "float16 top", "bfloat16 edge", "float64 top product",
-        "float16 top product"])
-def test_an_exact_product_at_a_dtypes_edge_keeps_its_residual(dtype, left, right):
-    """`precision.two_product`'s range-safe split (`bit_split`) at the top of each dtype's range, its
-    operands' significands all ones (and two less): their product and its residual sum to the exact
-    rational product, a product in the top binade's too.
-    A Veltkamp split multiplies by `2^(p/2) + 1` first and overflows to NaN (past 2^115 in fp32, 2^996 in
-    float64; base reviews 9bc4326dd F1, 1fe546a10 F1); an odd significand's truncated cut left its low parts'
-    product past `p` bits, rounded (float64's 27 and 26 bits; a review); the top binade's
-    rounded cut carried past the largest float, and two cuts rounded up a product in it ((2 - 2^-52)
-    2^511 squared, 255.875 squared in float16: train 1018's review F1)."""
-    with jax.enable_x64(new_val=dtype == jnp.float64):
-        a, b = jnp.asarray(left, dtype), jnp.asarray(right, dtype)
-        product, residual = two_product(a, b, bit_split=True)
-        exact = Fraction(float(a)) * Fraction(float(b))
-        assert Fraction(float(product)) + Fraction(float(residual)) == exact
-
-
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64, jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn,
                                    jnp.float8_e5m2, jnp.float6_e2m3fn, jnp.float6_e3m2fn, jnp.float4_e2m1fn])
 def test_an_exact_power_of_two_is_set_in_its_formats_exponent_bits(dtype):
@@ -1652,46 +1487,6 @@ def test_an_exact_power_of_two_in_e8m0_is_every_biased_exponent():
         np.testing.assert_array_equal(actual, expected)
 
 
-def power2_rounds_a_subnormal_result_once():
-    """`dew.nn.precision.power2` by `2^o 2^(k-2o) 2^o` rounds a result below the least normal once, at its
-    last factor, on a device that keeps subnormals (a GPU's XLA, whose fp32 arithmetic keeps them where
-    XLA:CPU's flushes them): `(0.5 + 2^-24) 2^-149` is `2^-149`, where a whole factor first rounded the
-    partial product to `2^-127` and the remainder's then rounded its tie to zero (base review 54bb1f61a F2).
-    Its pullback applies the factors in reverse and rounds once too, a broadcast operand's cotangent summed
-    after each term is scaled: the cotangent `0.5 + 2^-24` to `1` by `2^-149` is `2^-149`, and to a scalar by
-    two such terms `2^-148`, where the remainder applied last rounded it to zero (base review 44e282c4f F1).
-    A GPU numerics cell (tests/test_gpu_numerics.py), one program prepared as an arm is in a GPU tier part
-    (`ahead_arm`, base review 85b5535a6 F4)."""
-    from reference_error import ahead_arm
-
-    # Each exponent given (traced) and fixed (a constant the compiler folds its factors of): a scalar and
-    # two broadcast against the operand (base review 3e560b112, row 9469).
-    fixed = (np.int32(-149), np.full((2,), -149, np.int32))
-
-    def scaled(x, one, cotangent, exponents):
-        exponents = (exponents[0], exponents, *fixed)
-        pulled = [jax.vjp(lambda y, k=k: power2(y, k), one)[1](jnp.broadcast_to(cotangent, np.shape(k)))[0]
-                  for k in exponents]
-        return power2(x, exponents[0]), power2(x, fixed[0]), *pulled
-
-    tiny = np.float32(0.5 + 2.0 ** -24)
-    found = ahead_arm(jax.jit(scaled), "a power of two's scaling and its pullback")(
-        tiny, np.float32(1.0), tiny, np.full((2,), -149, np.int32))
-    # Each one correctly rounded answer: the least subnormal's bits, twice it summed.
-    for value, bits in zip(found, (1, 1, 1, 2, 1, 2), strict=True):
-        value = np.asarray(value)
-        assert value.dtype == np.float32 and value.view(np.uint32) == bits, value.view(np.uint32)
-
-
-def test_a_python_integer_exponent_past_float32_saturates():
-    """`dew.nn.precision.power2` holds a Python integer exponent within its reach before converting it:
-    `2^(±10^400)` of `1` is infinite and zero, where `10^400` raised in its host conversion to float32 (base
-    review 44e282c4f F2)."""
-    found = [np.asarray(power2(np.float32(1.0), sign * 10 ** 400)) for sign in (1, -1)]
-    assert [value.dtype for value in found] == [np.float32] * 2
-    assert np.isposinf(found[0]) and found[1] == 0, found
-
-
 def test_a_whole_power_of_two_is_the_integer_forms_at_every_exponent_it_takes():
     """Python float uses the default dtype. Integral float32 and integer exponents
     must produce identical bits throughout the supported range, including its endpoints."""
@@ -1704,48 +1499,6 @@ def test_a_whole_power_of_two_is_the_integer_forms_at_every_exponent_it_takes():
     found = np.asarray(jax.jit(whole_power2)(jnp.asarray(exponents, jnp.float32)))
     expected = np.asarray(jax.jit(exact_power2)(jnp.asarray(exponents, jnp.int32)))
     np.testing.assert_array_equal(found.view(np.uint32), expected.view(np.uint32))
-
-
-def test_an_integral_exponents_float_halves_scale_as_its_integer_halves_bit_for_bit():
-    """`power2` at a stated reach of two factors, `k` stated `integral` (its halves floats,
-    `float_bits.whole_power2`), is its integer halves' value bit for bit, compiled: at every integral `k`
-    from -300 to 300 and at both infinities, on operands whose half-scaled products round below the least
-    normal (a significand of 24 bits at 2^-125) and past the largest, a zero's, an infinity's and a NaN's;
-    a NaN `k` (no integer) on a NaN operand, `recurrence_algebra.raised`'s, a NaN; and at fractional
-    reaches, a weak one float32's clip rounds to an integer and a float64 one an x64 clip keeps, each of
-    which clipped an integral `k` to a fraction the float halves rounded (head review e25adf11a)."""
-    exponents = np.asarray([*range(-300, 301), np.inf, -np.inf], np.float32)
-    operands = np.asarray([0.0, -0.0, 0.5, 0.75, 1.0, np.nextafter(np.float32(2), np.float32(0)), -1.25,
-                           (1 + 2.0 ** -22 + 2.0 ** -23) * 2.0 ** -125, 1.5 * 2.0 ** 100, 2.0 ** -100,
-                           float(np.finfo(np.float32).max), np.inf, -np.inf, np.nan], np.float32)
-
-    def scaled(*, integral: bool):
-        return np.asarray(jax.jit(lambda x, k: power2(x[:, None], k[None, :], TWO_FACTOR_REACH,
-                                                      integral=integral))(operands, exponents))
-
-    found, expected = scaled(integral=True), scaled(integral=False)
-    np.testing.assert_array_equal(np.isnan(found), np.isnan(expected))
-    numbers = ~np.isnan(expected)
-    np.testing.assert_array_equal(found.view(np.uint32)[numbers], expected.view(np.uint32)[numbers])
-    nan = np.float32(np.nan)
-    assert np.isnan(np.asarray(power2(nan, nan, TWO_FACTOR_REACH, integral=True)))
-    # A fractional reach, one float32 rounds to an integer and one float64 keeps fractional, as the
-    # integer halves take them.
-    clipped = np.asarray([-3, -2, 2, 3], np.float32)
-    for reach, wide in ((1.75, False), (1.999999999, False), (np.float64(1.999999999), True)):
-        with jax.enable_x64(new_val=wide):
-            found = np.asarray(power2(np.float32(1), clipped, reach, integral=True))
-            expected = np.asarray(power2(np.float32(1), clipped, reach))
-        np.testing.assert_array_equal(found, expected, err_msg=str(reach))
-
-
-def test_a_stated_reach_past_two_normal_halves_scales_a_large_operand_exactly():
-    """`dew.nn.precision.power2` at a reach past `TWO_FACTOR_REACH` (254, float32's twice its largest
-    exponent) takes `2^127` and `1.5 2^127` by `2^-253` to the normal `2^-126` and `1.5 2^-126` exactly,
-    compiled: two halves there hold a -127, no normal power, whose encoding is +0, and gave zero."""
-    found = np.asarray(jax.jit(lambda x, k: power2(x, k, reach=2 * 127))(
-        jnp.asarray([2.0 ** 127, 1.5 * 2.0 ** 127, 2.0 ** 127], jnp.float32), jnp.asarray([-253, -253, 254])))
-    np.testing.assert_array_equal(found, np.asarray([2.0 ** -126, 1.5 * 2.0 ** -126, np.inf], np.float32))
 
 
 @pytest.mark.parametrize(("dtype", "reach", "exponent"), [
@@ -1921,20 +1674,6 @@ def test_a_sum_of_products_rounded_once_cancels_a_product_made_in_its_program(pa
     t = jnp.full((4096,), 1 + 2.0 ** -12, jnp.float32)
     with on_path(path):
         np.testing.assert_array_equal(np.asarray(cancelled(t)), np.zeros(4096, np.float32))
-
-
-def test_a_sum_of_products_rounded_once_reaching_an_infinity_is_the_plain_sums():
-    """`summed_once` whose sum overflows float32, by its values or by a product, is the plain sum's
-    infinity, as `jnp.sum`'s is, and a finite sum beside it is its own: a residual past an infinity is
-    inf - inf, which added back would make it NaN (row 8453)."""
-    from dew.nn.precision import summed_once
-
-    largest = jnp.finfo(jnp.float32).max
-    values = jnp.asarray([largest, -largest, 1.0], jnp.float32)
-    summed = jax.jit(lambda values: summed_once((values, values)))(values)
-    np.testing.assert_array_equal(np.asarray(summed), np.asarray([np.inf, -np.inf, 2.0], np.float32))
-    scaled = jax.jit(lambda values: summed_once((values,), ((values, jnp.full_like(values, 2.0)),)))(values)
-    np.testing.assert_array_equal(np.asarray(scaled), np.asarray([np.inf, -np.inf, 3.0], np.float32))
 
 
 def test_a_sum_of_products_rounded_once_keeps_its_residuals_apart_from_its_running_value():

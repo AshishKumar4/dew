@@ -50,10 +50,11 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
         return 0.0
     span, width = loop.span(model.num_layers), model.emb_features if features is None else features
     reads = loop.rule
-    columns = sum(reads.sources(span, layer) for layer in range(*span))
-    columns += 2 * len(range(*span)) * reads.read_at.rows * reads.adapter_rank
+    # Each layer's read as its site counts it, its sources' scores and its adapter's projections.
+    site = DepthAttention(width, rows=reads.read_at.rows, adapter_rank=reads.adapter_rank, parent=None)
+    columns = sum(site.read_columns(reads.sources(span, layer)) for layer in range(*span))
     lanes = reads.memory_lanes
-    # Input and update gate, then lane readout, write rates and mixing logits.
+    # The loop's own, once a pass: input and update gate, then lane readout, write rates and mixing logits.
     columns += 2 * reads.step_gate + lanes * (2 + lanes)
     if not trained:
         columns += lanes * (1 + lanes)  # read and mix values using the computed weights

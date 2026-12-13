@@ -1236,16 +1236,13 @@ def head_divergence(hidden, head: OutputTable, reference, reference_head: Output
     `temperature` (a scalar or `[B, S]`); and `kept` where the reference's logits are all finite too, the
     reference's logits 0 at a position it leaves out, whose KL is so finite (row 10984).
 
-    Each row is taken whole over the vocabulary through `dew.nn.categorical.kl_divergence`, whose derivative
-    (arXiv:2610.31642, eq. 9) reads a whole row (`q`'s most probable class, the rows' difference's mean
-    under `q`, its normalizer): a vocabulary tile, the cross entropy's (`chunked_cross_entropy`), would take
-    a plain `p - q`, which cancels where the two near each other, or three more passes of the vocabulary,
-    so the positions are sliced instead, over every row at a time, each slice recomputed in the backward
-    (row 10978). A slice holds as many positions as `tile`'s area allows logits of (`tile[0] * tile[1]`
-    over the vocabulary, every local row at least one position): neither model's `[B, S, vocab]` logits are
-    held. A logit is the head's tiles' (`_tile_logits`, the per-column terms, the cap). On a mesh each device
-    scores its own tokens against both tables gathered whole, which a whole row reads, the head's gradient
-    reduce-scattered (`_sharded_head`)."""
+    Each row is taken whole over the vocabulary through `dew.nn.categorical.kl_divergence` (Optax's, its
+    derivative autodiff's `p - q`), the positions sliced, over every row at a time, each slice recomputed in
+    the backward (row 10978). A slice holds as many positions as `tile`'s area allows logits of (`tile[0] *
+    tile[1]` over the vocabulary, every local row at least one position): neither model's `[B, S, vocab]`
+    logits are held. A logit is the head's tiles' (`_tile_logits`, the per-column terms, the cap). On a mesh
+    each device scores its own tokens against both tables gathered whole, which a whole row reads, the head's
+    gradient reduce-scattered (`_sharded_head`)."""
     hidden, reference = head.states(hidden), jax.lax.stop_gradient(reference_head.states(reference))
     if hidden.shape[:-1] != kept.shape or reference.shape[:-1] != kept.shape:
         raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {kept.shape} positions")
