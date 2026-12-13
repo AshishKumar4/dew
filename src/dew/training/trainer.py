@@ -1408,10 +1408,7 @@ class Trainer(Generic[Loss, Effects]):
             if cut:
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
-        if run.replays_to is not None and agree_process_phase(
-                None, phase="replayed data", available=run.restarted is not None) > 0:
-            raise ValueError(f"the save of step {run.replays_to} holds the start of an update, whose steps "
-                             "its resume replays over the batches the run read, and its data started again")
+        run.replayable()
         noted = (lambda: None) if self.checkpoints is None else (
             lambda: run.placed(interval, position, self.accumulation))
         noted()
@@ -1499,10 +1496,7 @@ class Trainer(Generic[Loss, Effects]):
                                                            loss, aux, accepted)
             if stopped:
                 break
-        if run.replays_to is not None:
-            raise ValueError(f"the run ended at step {run.current}, inside the update its save of step "
-                             f"{run.replays_to} holds the start of, whose steps its resume replays: its data "
-                             "or its budget reads otherwise than the run that saved it")
+        run.replayed()
         return self._wind_down(plan, run, interval, state, shardings, position, profiler)
 
     def _interval(self, run: FitRun, current: int, checkpoints: Checkpoints | None,
@@ -1695,6 +1689,16 @@ class Trainer(Generic[Loss, Effects]):
         self.objective.inputs = InputSpec(Field(named, tuple(agreed_same("training input shape",
                                                                        lambda: list(shape)))))
 
+    def _replay_resolved(self, plan: FitPlan, run: FitRun, interval: Interval, current: int,
+                         pending: bool) -> int:
+        """The step a fit resumed from a save inside an update starts at: the update's start (`current`),
+        which it replays to the step saved, or that step where the save completes the run, whose state then
+        stands as saved, nothing replayed."""
+        if (run.replays_to is not None and not pending
+                and plan.ended(run.replays_to, interval.real_tokens, interval.consumed)):
+            current, run.replays_to = run.replays_to, None
+        return current
+
     def _opened(self, plan: FitPlan, run: FitRun, interval: Interval, current: int, position,
                 placed: Callable[[Compiling | None], tuple[TrainState, Placement[TrainState]]],
                 abstract: TrainState, *, resumed: bool, fresh: Start | None = None,
@@ -1703,8 +1707,7 @@ class Trainer(Generic[Loss, Effects]):
         the start compiles or restores. Return the placed state, shardings and completion status."""
         mesh, checkpoints, steps = self.device_mesh, self.checkpoints, plan.steps
         begun: Compiling | None = None
-        reached = current if run.replays_to is None else run.replays_to  # A replay's, the step it saved.
-        if steps is not None and reached > steps:
+        if steps is not None and (reached := run.replays_to or current) > steps:  # A replay's: its save's.
             raise ValueError(f"the run is at step {reached}, past the {steps} asked for")
         if (bound := self._shape.examples) is not None and interval.consumed > bound:
             raise ValueError(f"the run consumed {interval.consumed} examples, past the {bound} asked for")
@@ -1714,18 +1717,14 @@ class Trainer(Generic[Loss, Effects]):
                 "checkpointer; pass Checkpoints(directory) to write any")
         # A cooldown a preemption cut short, which a resume from its step runs first, as every process
         # agrees it, its last step's too (`_cooled`).
-        saved = current if run.replays_to is None else run.replays_to  # The step a replay's save holds.
-        kept = None if checkpoints is None else agreed(
-            "cooldown record", lambda: checkpoints.cooldown(saved) if jax.process_index() == 0 else None)
+        kept = None if checkpoints is None else agreed("cooldown record", lambda: checkpoints.cooldown(
+            run.replays_to or current) if jax.process_index() == 0 else None)
         run.cooling = broadcast_from_process_zero(kept)
         pending = run.cooling is not None
         # Refused before the stream opens and the start's program begins to compile: what branches read is
         # the optimizer state's structure.
         check_branches(bool(plan.branches) or pending, plan.suites, settable=settable_rates(rated(abstract)))
-        if run.replays_to is not None and not pending and plan.ended(run.replays_to, interval.real_tokens,
-                                                                      interval.consumed):
-            # A run its save inside an update completes: its state stands as saved, nothing replayed.
-            current, run.replays_to = run.replays_to, None
+        current = self._replay_resolved(plan, run, interval, current, pending)
         continuing = pending or not plan.ended(current, interval.real_tokens, interval.consumed)
         complete = (not continuing and checkpoints is not None
                     and self._continued(run, checkpoints) is not None)
@@ -1780,14 +1779,14 @@ class Trainer(Generic[Loss, Effects]):
                 self._shape = staged(self._shape, stages_of(opened))
         with run.startup.phase("place", "placing the state"):
             state, shardings = placed(begun)
-            # A save inside an update: the update's start where the run replays it, else the state as saved.
-            state = rolled_back(state) if run.replays_to is not None else state
+            state = rolled_back(state) if run.replays_to is not None else state  # A replay's: its start.
         if begun is not None:
             run.startup.overlapped = begun.taken.is_set()
         if int(state.step) != current:
             raise ValueError(f"the checkpoint of step {current} holds a state at step {int(state.step)}")
         started = FitStarted(current, steps,
-            checkpoints.source(saved) if checkpoints is not None and position is not None else None,
+            None if checkpoints is None or position is None else checkpoints.source(run.replays_to or
+                                                                                   current),
             sum(leaf.size for leaf in jax.tree.leaves(state.variables["params"])), mesh.devices.size,
             jax.devices()[0].device_kind, jax.process_count(), dict(mesh.shape),
             split_share(state.variables),

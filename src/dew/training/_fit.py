@@ -30,7 +30,15 @@ from flax.training.early_stopping import EarlyStopping
 from jax.sharding import Mesh
 
 from dew import _position
-from dew._coordination import agreed, agreed_next, agreed_reads, agreed_same, from_every_process, pool_size
+from dew._coordination import (
+    agree_process_phase,
+    agreed,
+    agreed_next,
+    agreed_reads,
+    agreed_same,
+    from_every_process,
+    pool_size,
+)
 from dew._records import JSON, integers
 from dew.batch import (
     CLOSES_WINDOW,
@@ -586,6 +594,22 @@ class FitRun:
             taken()
             self.replays_to = None
         return True
+
+    def replayable(self) -> None:
+        """Refuse a replay (`replays_to`) whose data started again on any process: its steps are the batches
+        the run that saved it read, which no other reads."""
+        if self.replays_to is not None and agree_process_phase(
+                None, phase="replayed data", available=self.restarted is not None) > 0:
+            raise ValueError(f"the save of step {self.replays_to} holds the start of an update, whose steps "
+                             "its resume replays over the batches the run read, and its data started again")
+
+    def replayed(self) -> None:
+        """Refuse a run that ended before its replay reached the step its save holds (`replays_to`): its data
+        or budget reads otherwise than the run that saved it."""
+        if self.replays_to is not None:
+            raise ValueError(f"the run ended at step {self.current}, inside the update its save of step "
+                             f"{self.replays_to} holds the start of, whose steps its resume replays: its "
+                             "data or its budget reads otherwise than the run that saved it")
 
     def placed(self, interval: Interval, position, steps: int) -> None:
         """Note where the run's current step leaves its data and clocks (`places`), the latest `steps` kept:
