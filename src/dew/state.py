@@ -23,8 +23,8 @@ if TYPE_CHECKING:
     from dew.nn.numerics import Numerics
     from dew.objectives.base import Objective
 
-__all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "TrainState", "WindowStart", "rolled_back",
-           "started_fields"]
+__all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "TrainState", "WindowStart", "refuse_unreplayed",
+           "rolled_back", "started_fields"]
 
 
 @struct.dataclass
@@ -52,6 +52,15 @@ def started_fields(state, mutable: Iterable[str] | None) -> WindowStart:
     written = {name: state.variables[name] for name in mutable or ()}
     return WindowStart(step=state.step, microstep=state.microstep, consumed=state.consumed, scale=state.scale,
                        deferred=state.deferred, mutable=written or None)
+
+
+def refuse_unreplayed(state, use: str) -> None:
+    """Refuse to `use` a state a save inside an update holds (`TrainState.began`): no window, the update's
+    start beside it, whose steps only `fit`'s resume replays; stepped as it is, it would commit an update of
+    the steps after it alone."""
+    if state.began is not None:
+        raise ValueError(f"the state stands inside an update its save holds the start of, whose steps a "
+                         f"resume replays: {use} it once `fit` has resumed it from its checkpoint")
 
 
 def rolled_back(state):

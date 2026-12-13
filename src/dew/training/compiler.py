@@ -179,7 +179,11 @@ def unknown_start(state: TrainState, pending: Accumulation | None,
         return state
     assert placement is not None and placement.started is not None
 
+    shaped = isinstance(window.fill, jax.ShapeDtypeStruct)  # A state of shapes (a build host's) holds shapes.
+
     def made(fill):
+        if shaped:
+            return lambda leaf, sharding: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding)
         return lambda leaf, sharding: jax.device_put(np.full(leaf.shape, fill, leaf.dtype), sharding)
 
     started = jax.tree.map(made(0), pending.started, placement.started)
@@ -1627,7 +1631,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         run.counted = lambda: self._counted
         held = state if empty is None else dataclasses.replace(
             state, accumulation=empty, window_size=jax.device_put(np.int32(window)))
-        return run, held, cpu_batch
+        # A window a checkpoint held, its start unknown, as the startup's programs read it (`unknown_start`).
+        return run, unknown_start(held, prepared.window, placement.window), cpu_batch
 
     # ------------------------------------------------------------------ The loop
     # ------------------------------------------------------------------

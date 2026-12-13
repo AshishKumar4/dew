@@ -13,7 +13,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._records import JSON
 from dew.checkpoints import Checkpoints
-from dew.checkpoints._step_records import WINDOW_FROM
+from dew.checkpoints._step_records import WINDOW_COLLECTIONS, WINDOW_FROM
 from dew.data.dataset import DataPartition
 from dew.data.plan import PlanChanged, environment_changes
 from dew.distributed.placement import placed_shapes
@@ -110,15 +110,16 @@ def replay_start[L, E](trainer: Trainer[L, E], step: int, template: TrainState) 
     replicated, which the resume rolls back to (`dew.state.rolled_back`); as it is for any other save."""
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
-    if WINDOW_FROM not in checkpoints.control(step):
+    control = checkpoints.control(step)
+    if WINDOW_FROM not in control:
         return template
-    stored = checkpoints.stored(step).get("began") or {}
     replicated = NamedSharding(trainer.state_mesh, PartitionSpec())
 
     def placed(leaf, sharding=replicated):
         return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding)
 
-    began = started_fields(template, (stored.get("mutable") or {}).keys())
+    named = control.get(WINDOW_COLLECTIONS)
+    began = started_fields(template, [str(name) for name in named] if isinstance(named, list) else ())
     held = dataclasses.replace(jax.tree.map(placed, dataclasses.replace(began, mutable=None)),
                                mutable=None if began.mutable is None else jax.tree.map(
                                    lambda leaf: placed(leaf, leaf.sharding), began.mutable))

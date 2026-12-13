@@ -38,7 +38,7 @@ from dew._coordination import agree_process_phase, agreed, agreed_same, broadcas
 from dew._records import JSON
 from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._step_records import WINDOW_FROM, selecting
+from dew.checkpoints._step_records import WINDOW_ACCUMULATION, WINDOW_COLLECTIONS, WINDOW_FROM, selecting
 from dew.data.dataset import (
     Checkpointable,
     Closeable,
@@ -107,6 +107,7 @@ from dew.state import (
     apart,
     drawn_in,
     occupied,
+    refuse_unreplayed,
     rolled_back,
     together,
 )
@@ -1074,6 +1075,7 @@ class Trainer(Generic[Loss, Effects]):
         prioritized keys nor a concurrent transfer limit. The loader's batch is not donated. The plan takes
         the fewest microbatches at least recomputation, a compile-only GPU holding the memory stated for it,
         at the pass count of the phase its batch was read in (`PhasePasses.scoped`)."""
+        refuse_unreplayed(state, "step")
         self._update_known()
         self._handed_ahead()
         with self.phase_passes.scoped(self, self._compiler):
@@ -1406,7 +1408,8 @@ class Trainer(Generic[Loss, Effects]):
             if cut:
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
-        if run.replays_to is not None and run.restarted is not None:
+        if run.replays_to is not None and agree_process_phase(
+                None, phase="replayed data", available=run.restarted is not None) > 0:
             raise ValueError(f"the save of step {run.replays_to} holds the start of an update, whose steps "
                              "its resume replays over the batches the run read, and its data started again")
         noted = (lambda: None) if self.checkpoints is None else (
@@ -1578,15 +1581,29 @@ class Trainer(Generic[Loss, Effects]):
         if checkpoints is not None and resumed is not None and resumed.step is not None:
             step = resumed.step
             run.stop_control = checkpoints.control(step)
+            if WINDOW_FROM in run.stop_control:
+                # A save inside an update: its resume replays the update from its start, at its save's
+                # accumulation, over the batches the run read then alone (`_written.window_started`).
+                run.replays_to = step
+                run.stop_control.pop(WINDOW_COLLECTIONS, None)  # The restore's to read (`replay_start`).
+                if (saved := run.stop_control.pop(WINDOW_ACCUMULATION, None)) != self.accumulation:
+                    raise ValueError(f"the save of step {step} holds the start of an update of {saved} "
+                                     f"steps, whose steps its resume replays, and this run updates every "
+                                     f"{self.accumulation}: resume it at the accumulation it saved")
+                if resumed.differs:
+                    raise ValueError(f"the save of step {step} holds the start of an update, whose steps "
+                                     "its resume replays over the batches the run read, and the data's plan "
+                                     f"changed ({', '.join(resumed.differs)}): resume it as it read")
             if dataset.token_ends is not None:
                 resumed = committed_resume(dataset, self._stream_partition(dataset), resumed,
                                            committed_tokens(run.stop_control),
-                                           exact=self.data_resume == "exact")
+                                           exact=self._data_resume(run) == "exact")
                 run.resumed = resumed
             self.phase_passes.resumed(resumed.training)
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
         if initial is not None:
+            refuse_unreplayed(initial, "fit")
             # A supplied state's trees are held as dicts too (`initial_state`), its optimizer's and
             # accumulation's mirrors of the parameters with them, each pipelined run stacked by stage. Its
             # run reads its data afresh: a clock of examples starts at none consumed, a run on another clock
@@ -1617,18 +1634,19 @@ class Trainer(Generic[Loss, Effects]):
             return 0, None, placed, start.abstract, start
         current = start.resume
         if (began := run.stop_control.pop(WINDOW_FROM, None)) is not None:
-            # A save inside an update holds the state as the update began, which the run replays to the step
-            # saved (`_written.window_started`), over the batches it read then alone.
-            if resumed.differs:
-                raise ValueError(f"the save of step {current} holds the start of an update at step {began}, "
-                                 "whose steps its resume replays over the batches the run read, and the "
-                                 f"data's plan changed ({', '.join(resumed.differs)}): resume it as it read")
-            current, run.replays_to = int(began), current
+            # The update's start, which the run replays from to the step saved.
+            current = int(began)
         start = restoring(self, run, start, scope)
         if resumed.differs:
             run.restarting(resumed.differs)
         return (current, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
                 start.abstract, start if start.restoring is not None else None)
+
+    def _data_resume(self, run: FitRun) -> str:
+        """How the run's data resumes: exactly where it replays an update (`FitRun.replays_to`), whose
+        batches are the ones its save's run read, a plan changed refused on every share alike; else as the
+        trainer states."""
+        return "exact" if run.replays_to is not None else self.data_resume
 
     def _stream_partition(self, dataset: Loader) -> DataPartition:
         """The share of `dataset` this process's stream reads: the mesh's, its ramp's stages where updates
@@ -1641,7 +1659,7 @@ class Trainer(Generic[Loss, Effects]):
         stream = dataset.train(partition)
         try:
             if saved is not None and isinstance(stream, Checkpointable):
-                run.restarting(restored_or_restarted(stream, saved, resume=self.data_resume,
+                run.restarting(restored_or_restarted(stream, saved, resume=self._data_resume(run),
                                                      step=run.current))
             # Its stages as its restore left them (`dew.data.staging.PhaseStaging.earlier`).
             run.stages = stages_of(stream)
@@ -1763,8 +1781,7 @@ class Trainer(Generic[Loss, Effects]):
         with run.startup.phase("place", "placing the state"):
             state, shardings = placed(begun)
             # A save inside an update: the update's start where the run replays it, else the state as saved.
-            state = (rolled_back(state) if run.replays_to is not None
-                     else dataclasses.replace(state, began=None))
+            state = rolled_back(state) if run.replays_to is not None else state
         if begun is not None:
             run.startup.overlapped = begun.taken.is_set()
         if int(state.step) != current:
@@ -1908,7 +1925,7 @@ class Trainer(Generic[Loss, Effects]):
         elif position is not None and isinstance(source, PhasedStream):
             # A schedule's stage opens where the position stands, or where it starts again: the pool
             # agrees on the one it reads.
-            position, differs = resumed_on(source, lambda: position, resume=self.data_resume,
+            position, differs = resumed_on(source, lambda: position, resume=self._data_resume(run),
                                            step=run.current)
             run.restarting(differs)
             # Keep the admitted cursor as the prefetcher's initial position. Only a relaxed restart
@@ -1917,7 +1934,7 @@ class Trainer(Generic[Loss, Effects]):
 
         def restore(stream: Checkpointable, saved: bytes) -> None:
             if not sought:
-                run.restarting(restored_or_restarted(stream, saved, resume=self.data_resume,
+                run.restarting(restored_or_restarted(stream, saved, resume=self._data_resume(run),
                                                      step=run.current))
         if jax.process_count() > 1:
             # Each process opened its own stream over its own copy of the

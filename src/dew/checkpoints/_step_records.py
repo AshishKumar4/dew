@@ -35,10 +35,14 @@ CONSUMED_COMMITTED = "consumed_committed"
 CONSUMED_EXAMPLES = "consumed_examples"
 DISPATCHED_MICROBATCHES = "dispatched_microbatches"
 WINDOW_FROM = "window_from"
-"""Where a save inside an update holds the state as the update began: that step, which a resume replays on
-from to the step saved (`dew.training._written.window_started`)."""
+"""Where a save inside an update holds the start of the update beside the state: the step it began at, which
+a resume replays on from to the step saved (`dew.training._written.window_started`)."""
+WINDOW_ACCUMULATION = "window_accumulation"
+"""The steps such an update pools, which its replay pools alike."""
+WINDOW_COLLECTIONS = "window_collections"
+"""The collections such an update's start holds (`dew.state.WindowStart.mutable`), which its restore reads."""
 PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAMPLES,
-                             DISPATCHED_MICROBATCHES, WINDOW_FROM))
+                             DISPATCHED_MICROBATCHES, WINDOW_FROM, WINDOW_ACCUMULATION, WINDOW_COLLECTIONS))
 
 
 def step_header(path: epath.Path):
