@@ -267,35 +267,48 @@ def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
 
 
 _PAGED_COMPILED = {
-    "sm80": ((16, decode_attention.MAX_SPLITS), (32, 1)),
-    "sm90": ((16, 1), (16, decode_attention.MAX_SPLITS), (32, 1), (32, decode_attention.MAX_SPLITS)),
-    "sm120": ((16, 1), (32, decode_attention.MAX_SPLITS)),
+    "sm80": ((16, decode_attention.MAX_SPLITS, 128), (32, 1, 128), (64, 1, 64)),
+    "sm90": ((16, 1, 128), (16, decode_attention.MAX_SPLITS, 128), (32, 1, 128),
+             (32, decode_attention.MAX_SPLITS, 128)),
+    "sm120": ((16, 1, 128), (32, decode_attention.MAX_SPLITS, 128)),
 }
 
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm120"])
 def test_the_paged_decode_kernel_compiles_on_tritons_compiler_within_each_gpus_block(target):
-    """Triton paged decode compiles within SMEM for pages 16/32 and unsplit/max-split across generations."""
+    """Triton paged decode compiles within SMEM for pages 16/32 and unsplit/max-split across generations, and
+    for a page of a whole step's keys (64 at width 64, `step_keys`), which the paged selector gives it."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_kernels, failures
 
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import generation, selection, tuning
+    from dew.nn.kv_cache import PAGED, PagedCase
 
-    def paged(page_size, splits):
+    def paged(page_size, splits, width):
         per_row = 1024 // page_size
-        pages = jax.ShapeDtypeStruct((8, 8 * per_row + 3, page_size, 128), jnp.bfloat16)
+        pages = jax.ShapeDtypeStruct((8, 8 * per_row + 3, page_size, width), jnp.bfloat16)
 
         def run(*args):
             with tuning.pinned({decode_launch.PagedDecodeAttention: decode_attention.Split(splits)}):
                 return decode_attention.attend_paged(*args)
 
-        return run, (jax.ShapeDtypeStruct((8, 16, 128), jnp.bfloat16), pages, pages,
+        return run, (jax.ShapeDtypeStruct((8, 16, width), jnp.bfloat16), pages, pages,
                      jax.ShapeDtypeStruct((8, per_row), jnp.int32), jax.ShapeDtypeStruct((8,), jnp.int32))
 
-    cases = [KernelCase(f"paged/{page_size}/{splits}",
-                        lambda ps=page_size, sp=splits: paged(ps, sp))
-             for page_size, splits in _PAGED_COMPILED[target]]
+    cases = [KernelCase(f"paged/{page_size}/{splits}/{width}",
+                        lambda ps=page_size, sp=splits, w=width: paged(ps, sp, w))
+             for page_size, splits, width in _PAGED_COMPILED[target]]
     found = compile_kernels(cases, target)
     assert len(found) == len(cases) and not failures(found), "\n".join(failures(found))
     assert all(record["shared"] > 0 for record in found), found
+
+    def stepped(page_size, width):
+        return PagedCase(heads=8, kv_heads=2, head_dim=width, value_dim=width, dtype=jnp.bfloat16,
+                         pool=jnp.bfloat16, page_size=page_size, quantized=None, groups=1, head_shards=1,
+                         softcap=None, arithmetic=False, named="triton", rows=8, queries=1, keys=1024)
+
+    with generation.assumed(target):
+        assert selection.select(PAGED, stepped(64, 64), "triton").kernel == "triton"
+        with pytest.raises(selection.KernelRefused):
+            selection.select(PAGED, stepped(64, 128), "triton")
