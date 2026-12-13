@@ -211,3 +211,23 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
 
     assert_as_exact(paired(lambda g: scan._decays_value(g, base2=False).between), paired(_plain_between),
                     draw, "the decays' tangent paired", seeds=8)
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_chunked_compensated_prefix_of_rows_an_explicit_axis_splits_stays_split(restarted):
+    """A chunked compensated prefix (`scan.compensated(chunk=...)`, Mamba-3's turned frames) along a sequence
+    whose rows an Explicit mesh axis splits, as a gathered loop's region splits a batch over fsdp, traces and
+    makes its sums split as its values are: its walks carry sums typed as the values they sum."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    mesh = AbstractMesh((4,), ("fsdp",), axis_types=(AxisType.Explicit,))
+    split = NamedSharding(mesh, PartitionSpec("fsdp"))
+    values = jax.ShapeDtypeStruct((4, 16, 8), jnp.float32, sharding=split)
+    restarts = jax.ShapeDtypeStruct((4, 16, 8), jnp.bool_, sharding=split) if restarted else None
+
+    def prefixes(values, restarts):
+        return scan.compensated(values, axis=1, restarts=restarts, chunk=4)
+
+    with jax.sharding.use_abstract_mesh(mesh):
+        high, low = jax.eval_shape(prefixes, values, restarts)
+    assert high.sharding.spec == low.sharding.spec == PartitionSpec("fsdp", None, None), (high, low)
