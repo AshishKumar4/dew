@@ -15,6 +15,7 @@ the stability suite holds the mainloop under its regimes there (tests/test_recur
 
 import collections
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import types
@@ -54,6 +55,7 @@ from test_recurrence_chunk import (
     draw as hooked_draw,
     formed,
     hosted,
+    on_route,
     routed,
     sigmoid,
     softplus,
@@ -163,28 +165,40 @@ ROWS_WITNESSES = (
     {'route': 'sm100', 'case': 'one sequence', 'dtype': 'fp32', 'pass': 'forward'},
     {'route': 'sm80', 'case': 'a decay a key dimension, packed', 'dtype': 'bf16', 'pass': 'forward'},
     {'route': 'sm100', 'case': 'a decay a key dimension, packed', 'dtype': 'fp32', 'pass': 'forward'})
-"""The interpreted sites that keep their GPU geometry on each routed bundle (`narrowed`), which every covering
-keeps: what only two rows show, one site each on mma.sync's and tcgen05's routes, whose interpreted cells are
-tcgen05's only routine check (no native tier runs a B200's). One sequence's fp32 forward under the fast
-forms: programs over rows by heads, a row past the first (its launches' value tiles the GPU's too, which its
-narrowed values would not reach); its accurate forms' check
-(the pass 'accurate') draws the narrowed geometry. A decay a key dimension's packed forward: a packed
-row continuing its entering memory (`draw`'s second row, its first document from token 9)."""
+"""The interpreted sites whose witness keeps their GPU geometry on each routed bundle
+(`test_a_rows_witness_keeps_its_gpus_geometry_interpreted`), which every covering keeps: what only two rows
+show, one site each on mma.sync's and tcgen05's routes, whose interpreted cells are tcgen05's only routine
+check (no native tier runs a B200's). One sequence's fp32 forward under the fast forms: programs over rows by
+heads, a row past the first (its launches' value tiles the GPU's too, which its narrowed values would not
+reach). A decay a key dimension's packed forward: a packed row continuing its entering memory (`draw`'s
+second row, its first document from token 9). Each site's own draws on the route are narrowed, its
+arithmetic's every draw at the cost of the narrowed grid."""
+
+
+ROWS_SEEDS = 8
+"""The draws a rows witness takes at its GPU geometry (`ROWS_WITNESSES`): its programs' rows and heads a
+layout a wrong offset breaks on any draw, judged in check 1's two looks; the route's arithmetic its site's
+own every draw, narrowed. At its site's 64 draws a rows witness was most of the fp32 forward's CPU."""
+
+
+_AT_GPU_GEOMETRY: contextvars.ContextVar[bool] = contextvars.ContextVar("at_gpu_geometry", default=False)
+"""Whether a rows witness runs (`test_a_rows_witness_keeps_its_gpus_geometry_interpreted`): its site, on its
+route, keeps the GPU's geometry (`narrowed`)."""
 
 
 def narrowed(case: str, dtype=None, passed: str | None = None) -> bool:
     """Whether the draws of `case` in `dtype` at its pass `passed` ('forward', or the gradient's remat rung)
     are shortened and narrowed here: off a GPU of a family a bundle claims, and on a route the CPU checks
     (`on_route`, Mosaic GPU's interpreter running the route's bundle, `mainloop.issued`) but at a rows
-    witness, which keeps its GPU geometry there (`ROWS_WITNESSES`: its route, case, dtype and pass, so no
-    other routed site of its case takes it). A narrowed site's launches run at the configs its GPU
-    geometry's do, their grids alone smaller, on every route; a routed draw at the GPU's geometry
-    interprets its larger grid's every program."""
+    witness while it runs (`ROWS_WITNESSES`, `_AT_GPU_GEOMETRY`: its route, case, dtype and pass), which keeps
+    its GPU geometry there. A narrowed site's launches run at the configs its GPU geometry's do, their grids
+    alone smaller, on every route; a routed draw at the GPU's geometry interprets its larger grid's every
+    program."""
     if mainloop.family_of() is None:
         return True
     site = {'route': generation.device_generation(), 'case': case,
             'dtype': None if dtype is None else dtype_label(dtype), 'pass': passed}
-    return mainloop.issued()[1] and site not in ROWS_WITNESSES
+    return mainloop.issued()[1] and not (_AT_GPU_GEOMETRY.get() and site in ROWS_WITNESSES)
 
 
 def dtype_label(dtype) -> str:
@@ -424,10 +438,9 @@ def drawn_forward(case: str, dtype: str) -> Callable:
 @drawn_forward('one sequence', 'fp32')
 def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call over one sequence, under either
-    forms. On sm80's and sm100's routes the witness of programs over rows by heads, a row past the first, at
-    the GPU's geometry (`ROWS_WITNESSES`): eight draws a task, an fp32 draw over its three routes (None, sm80,
-    sm100) its two arms interpreted each, beside the setup that compiles those six programs, most of a cold
-    task: at four a task a cold run paid it twice as often for the same draws."""
+    forms, narrowed on every route; its programs over rows by heads at the GPU's geometry are its rows
+    witnesses' (`ROWS_WITNESSES`). Eight draws a task: an fp32 draw over its three routes (None, sm80, sm100)
+    its two arms interpreted each, beside the setup that compiles those six programs."""
 
 
 @pytest.mark.check1_shards(seeds=256, per_task=6)
@@ -441,8 +454,8 @@ def test_the_mosaic_forward_over_packed_documents_is_as_exact_as_its_reference()
 @drawn_forward('a decay a key dimension, packed', 'bf16')
 def test_the_packed_mosaic_forward_over_a_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at a 16-bit call of packed documents under a decay a
-    key dimension. On sm80's route the witness of a packed row continuing its entering memory, at the GPU's
-    geometry (`ROWS_WITNESSES`)."""
+    key dimension, narrowed on every route; its packed row continuing its entering memory at the GPU's
+    geometry on sm80's route its rows witness's (`ROWS_WITNESSES`)."""
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=8)
@@ -458,8 +471,8 @@ def test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_it
 def test_the_packed_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call of packed documents under a decay a
     key dimension, as `test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_
-    reference`, recorded fla-core's at its 128 seeds. On sm100's route the witness of a packed row continuing
-    its entering memory, at the GPU's geometry (`ROWS_WITNESSES`)."""
+    reference`, recorded fla-core's at its 128 seeds, narrowed on every route; its packed row continuing its
+    entering memory at the GPU's geometry on sm100's route its rows witness's (`ROWS_WITNESSES`)."""
 
 
 def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
@@ -488,6 +501,14 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
         drawn = ShapedAlike(functools.partial(draw, dtype, **geometry(case, dtype, 'accurate')))
         assert_as_exact(jax.jit(exact), truth, drawn, f'{label} under the accurate forms', seeds=SEEDS,
                         truth_fn=truth)
+    the_fast_forward_is_as_exact_as_fla(case, dtype, label)
+
+
+def the_fast_forward_is_as_exact_as_fla(case: str, dtype, label: str, seeds: int | None = None) -> None:
+    """`the_mosaic_forward_is_as_exact_as_its_reference`'s fast forms' check: the template's output and final
+    memory (or the mainloop's rule's where it refuses the call, `on_the_mainloop`) on par from float64 with
+    recorded fla-core's at the case's site (`recorded_site`), at its declared seeds or `seeds`."""
+    hooks = case_hooks(case)
     on = on_the_mainloop(hooks, case, dtype)
     unbounded = SHAPES[case].get('per_key') and dtype != jnp.float32
     if on is not None and SHAPES[case].get('packed') and not unbounded:
@@ -498,7 +519,26 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
         # eight-draw packed template sites (no delta rule's); a layout's slots are no dtype's.
         on = functools.partial(on, max_segments=PACKED_DOCUMENTS)
     if on is not None:
-        the_template_is_as_exact_as_fla(on, recorded_site(case, dtype, 'forward'), ('out', 'final'), label)
+        the_template_is_as_exact_as_fla(on, recorded_site(case, dtype, 'forward'), ('out', 'final'), label,
+                                        seeds=seeds)
+
+
+@pytest.mark.parametrize('site', [pytest.param(site, id=f"{site['route']}-{site['case']}-{site['dtype']}")
+                                  for site in ROWS_WITNESSES])
+def test_a_rows_witness_keeps_its_gpus_geometry_interpreted(site):
+    """A rows witness (`ROWS_WITNESSES`) on its route's bundle at the GPU's geometry, its fast forward on par
+    from float64 with recorded fla-core's there (`the_fast_forward_is_as_exact_as_fla`, `ROWS_SEEDS` draws):
+    programs over rows by heads, a row past the first, and a packed row continuing its entering memory, on
+    mma.sync's and tcgen05's routes; its site's every draw there narrowed."""
+    case, dtype = site['case'], DTYPES[site['dtype']]
+    token = _AT_GPU_GEOMETRY.set(True)
+    try:
+        with on_route(site['route']):
+            assert not narrowed(case, dtype, 'forward'), site
+            the_fast_forward_is_as_exact_as_fla(case, dtype, f"a rows witness on {site['route']}, {case}",
+                                                seeds=ROWS_SEEDS)
+    finally:
+        _AT_GPU_GEOMETRY.reset(token)
 
 
 UNSEEN = targets.GpuTarget("sm87", "NVIDIA Jetson AGX Orin", 163 * 1024, multiprocessors=16,
