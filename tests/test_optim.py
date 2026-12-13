@@ -25,7 +25,6 @@ from dew.optim import (
 from dew.optim_schedules import learning_rate, rates_of
 from tools.muonclip_reference import clip_scale
 
-
 GATED_CLIP_SEEDS = 128
 """Check 1's declared seeds for the gated query's clip against the paper's, sized paired (`seeds_for` with
 Dew's clip as `dew_fn`) on armada at base 7853cfdf6 (job 20261109062353-1a4d7ce5): its two maxima a draw
