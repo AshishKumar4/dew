@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import operator
@@ -21,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew import newton_schulz
+from dew import _cache, newton_schulz
 from dew.algebra.program import traced_as
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
@@ -239,6 +240,9 @@ program let go drops its steps without reading any other's (`forget_program`).""
 _BY_LOWERING: dict[int, Hashable] = {}
 """The key of each kept step by its lowering's identity (`forget_unplanned`)."""
 _KEEPING = threading.Lock()
+_MADE: contextvars.ContextVar[list[Hashable] | None] = _cache.untraced(
+    contextvars.ContextVar("made_steps", default=None))
+"""The keys of the steps kept while `keeping_last` runs, its caller's: no trace reads it (`untraced`)."""
 _LOWERABLE: collections.OrderedDict[Hashable, tuple[Candidate, _Traced]] = collections.OrderedDict()
 """The kept steps whose lowerings were let go (`forget_unplanned`, `forget_program`), the latest
 `KEPT_CANDIDATES`, each its candidate without its program and its trace: a candidate an equal trainer asks for
@@ -268,6 +272,8 @@ def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
     _LOWERABLE.pop(key, None)
     lowerable = traced is not None and _bufferless(traced)
     _CANDIDATES[key] = _Held(candidate, traced if lowerable else None)
+    if (made := _MADE.get()) is not None:
+        made.append(key)
     _BY_PROGRAM.setdefault(program_key(candidate.lowered), set()).add(key)
     _BY_LOWERING[id(candidate.lowered)] = key
     while len(_CANDIDATES) > KEPT_CANDIDATES:
@@ -293,6 +299,29 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
                            traced._replace(traced=_detached(traced.traced)))
         while len(_LOWERABLE) > KEPT_CANDIDATES:
             _LOWERABLE.popitem(last=False)
+
+
+def keeping_last[T](make: Callable[[], T], kept: Callable[[T], jax.stages.Lowered | None]) -> T:
+    """`make()`, every step it kept (`_kept`) but the one whose lowering `kept` reads off its value let go
+    (`_dropped`, its trace kept to lower it again): a lowering its launches' refusals replaced, a relowering
+    after a spill, whose module holds every kernel's, gigabytes a step of a large model's, which no reader
+    asks again; the one it leaves counted its caller's, where one keeps the steps it makes too."""
+    made: list[Hashable] = []
+    token, last = _MADE.set(made), None
+    try:
+        value = make()
+        last = kept(value)
+        return value
+    finally:
+        # Every step it made let go where it raised.
+        _MADE.reset(token)
+        with _KEEPING:
+            for key in made:
+                held = _CANDIDATES.get(key)
+                if held is not None and (last is None or held.candidate.program is not last):
+                    _dropped(key, lowerable=True)
+                elif held is not None and (outer := _MADE.get()) is not None:
+                    outer.append(key)
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
@@ -474,17 +503,15 @@ def forget_program(target: Hashable) -> None:
             _dropped(key, lowerable=True)
 
 
-def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
-                     planned: jax.stages.Lowered | None) -> None:
+def forget_unplanned(lowerings: Sequence[jax.stages.Lowered]) -> None:
     """Drop every step this process keeps for a trainer built anew (`candidate_for`) whose program is one of
-    `lowerings` but `planned`'s (every one, where None), by the lowering itself: a search's losing and
-    frontier rungs, whose lowerings key their executables while they live
-    (`dew.training.planning.FitSearch.released_unplanned`). Each one's trace is kept to lower it again
-    (`_LOWERABLE`): a later fit in the process that asks for it, a refit or a resume after a refused plan,
-    traces none of them again."""
+    `lowerings`, by the lowering itself: a search's candidates once it settles, its misses as they miss
+    (`dew.training.planning.FitSearch.released_unplanned`), whose lowerings hold every kernel's module and key
+    their executables while they live. Each one's trace is kept to lower it again (`_LOWERABLE`): a later fit
+    in the process that asks for it, a refit or a resume after a refused plan, traces none of them again."""
     with _KEEPING:
         for lowered in lowerings:
-            if lowered is not planned and (key := _BY_LOWERING.get(id(lowered))) is not None:
+            if (key := _BY_LOWERING.get(id(lowered))) is not None:
                 _dropped(key, lowerable=True)
 
 

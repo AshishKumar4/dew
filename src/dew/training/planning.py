@@ -606,9 +606,8 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
     remat saves by name inside their fusions (`Held.fused`: a short convolution fused into its projection's
     readers at the start, which a rung saving 'conv' makes a buffer of its own) holds that value in its place,
     made at the buffer's forward's last read and held to the buffer's end, at its share of a finer split where
-    the rows scale it by its own provenance, whole otherwise (row 15547). None where `kept_at` reads none, or
-    where `rung` tiles a head whose whole logits the schedule names no buffer of under the head's scope
-    (`HEAD_SCOPE`), or whose tile `tiled` does not price."""
+    the rows scale it by its own provenance, whole otherwise (row 15547). None where `kept_at` reads none,
+    or `rung` tiles a head its schedule names no whole logits of (`HEAD_SCOPE`) or `tiled` does not price."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
@@ -763,15 +762,18 @@ class Planned:
         feedback-directed `fdo_profile`, which JAX shares across a pool's processes under AutoPGLE), and held
         to the fit check the plan passed: a schedule the profile guides may keep more alive at once, and one
         that no longer fits is refused. It compiles through the kernel templates' reports (`report.compiled`),
-        the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`). An empty profile, of a
-        backend XLA profiles none of, leaves the executable as it is. The plan given up holds the executable
-        it replaces, which goes with it and its program (`released`)."""
+        the plan's step lowered afresh where a kernel spills (`relower`, `Relowered`). An empty profile (a
+        backend XLA profiles none of) leaves the executable as it is."""
         if not profile:
             return dataclasses.replace(self, profiled=(runs, 0))
+        from dew.training._candidates import keeping_last
+
         relowered = Relowered(relower)
         # Whole, never stopped at the limit the plan's compile read before its profile ran (`unlimited`): the
-        # fit check below judges it, its runnable binary alone handed on.
-        executable = guided_compile(self.candidate.lowered, unlimited(self.options), profile, relowered)
+        # fit check below judges it, its runnable binary alone handed on; each step a spill relowered let go,
+        # the plan holding its last to its admission (`keeping_last`).
+        executable = keeping_last(lambda: guided_compile(self.candidate.lowered, unlimited(self.options),
+                                                         profile, relowered), lambda _: None)
         candidate = relowered.candidate(self.candidate)
         room = dataclasses.replace(self, executable=executable).fits(mesh, candidate.held)
         if not room.fit:
@@ -1099,24 +1101,24 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.required = compiler_options() or None
 
     def released_unplanned(self, planned: Planned | None, *, settled: bool = False) -> None:
-        """Once a provisional plan settles, release executable and trace entries for the losing
-        candidates. A live executable reserves communication space even before its first dispatch."""
+        """Once a provisional plan settles, release the losing candidates' executables (a live one reserves
+        communication space before its first dispatch), and every candidate's lowering, the plan's too (it
+        holds its program until admitted, `Planned.released`): each kept as its trace alone, which a trainer
+        built anew lowers again (`forget_unplanned`), its module every kernel's, GBs a large step's."""
         if self.provisional and not settled:
             return
         from dew.training._candidates import forget_unplanned
 
-        winner = None
         stepped = set()
         if planned is not None:
-            winner = planned.candidate.lowered
-            stepped.add(self.compiled_key(winner, planned.options))
+            stepped.add(self.compiled_key(planned.candidate.lowered, planned.options))
             for companion in (planned.sampled, planned.commit):
                 if companion is not None and companion.lowered is not None:
                     stepped.add(self.compiled_key(companion.lowered, planned.options))
         for key in self.holding - stepped:
             self.executables.pop(key, None)
         self.holding &= stepped
-        forget_unplanned([each.program for each in self.lowered.values() if each.program is not None], winner)
+        forget_unplanned([each.program for each in self.lowered.values() if each.program is not None])
 
     def past_selective(self) -> bool:
         """Whether a "selective" run's climb has put a module at the top of its ladder (`remat_topped`), its
@@ -1203,9 +1205,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return candidate.held + (self.unplaced or 0)
 
     def lowering(self, split: int) -> Candidate:
-        """Lower once, certifying launches and replacing any refused configuration."""
+        """Lower once, certifying launches; one refused configurations replaced let go (`keeping_last`)."""
+        from dew.training._candidates import keeping_last
+
         lower = functools.partial(self.relowering, split)
-        return report.lowered_aside(lower, lower, lambda candidate: candidate.program)
+        return keeping_last(lambda: report.lowered_aside(lower, lower, lambda candidate: candidate.program),
+                            lambda candidate: candidate.program)
 
     def relowering(self, split: int) -> Candidate:
         """The step at `split` lowered afresh past a kernel that spilled (`Relowered`), its commit in its own
@@ -1284,6 +1289,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             jax.stages.Compiled | None]:
         """Compile or load a candidate. Admission includes its sampled step and any separate commit.
         Return the actual lowering and executable after spill handling, along with the measured program."""
+        from dew.training._candidates import forget_unplanned, keeping_last
+
         options = self.compiled_options(candidate)
         taken, ahead = self.ahead is not None, self.ahead
         began = time.perf_counter()
@@ -1304,10 +1311,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             early = None if candidate.sampled is None or missed else candidate.sampled()
             firsts = compiling.attempts([(candidate.lowered, options)]
                                      + ([] if early is None else [(early, options)]))
-            relowered = Relowered(lambda: self.relowering(split))
-            executable = compiled_if_it_fits(candidate.lowered, options, self.refusals, relower=relowered,
-                                             first=firsts[0])
-            candidate = relowered.candidate(candidate)
+            relower, first = Relowered(lambda: self.relowering(split)), candidate
+            # Each step a spill relowered but the last let go (`keeping_last`), every one where it raises.
+            executable = keeping_last(lambda: compiled_if_it_fits(first.lowered, options, self.refusals,
+                                                                  relower=relower, first=firsts[0]),
+                                      lambda _: relower.candidate(first).program)
+            relowered, candidate = relower, relower.candidate(first)
+            if candidate is not first:  # Its first lowering let go too.
+                forget_unplanned([first.lowered])
         fit, headroom, admitted = self.fitting(executable, candidate, options)
         judged = executable
         # Its lowering's own key, derived again only where a spill relowered it.
@@ -1346,6 +1357,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 # commit's alone (row 15740).
                 self.whole.add((split, self.rung()))
                 self.commit = None
+                forget_unplanned([candidate.lowered])  # Its step whole another program, this let go.
                 retry = self.measured(split, self.lowering(split))
                 retried = dataclasses.replace(retry[3], compile_seconds=time.perf_counter() - began)
                 return *retry[:3], retried, retry[4]
@@ -1378,7 +1390,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
         def again():
             nonlocal lowered, key
-            step = self.relowering(split)
+            from dew.training._candidates import keeping_last
+
+            step = keeping_last(lambda: self.relowering(split), lambda _: None)  # For its companion alone.
             lower = step.sampled if sampled else step.commit
             assert lower is not None
             lowered = lower()
@@ -1457,7 +1471,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return True
         from dew.training._candidates import forget_unplanned
 
-        forget_unplanned([candidate.lowered], None)  # A miss's MLIR holds each kernel's module: GBs.
+        forget_unplanned([candidate.lowered])  # A miss's MLIR holds each kernel's module: GBs.
         self.lowered[key] = candidate = dataclasses.replace(candidate, program=None, commit=None)
         self.held_alone(split, candidate)
         if self.resumed is not None:
@@ -1468,15 +1482,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def held_alone(self, split: int, candidate: Candidate) -> None:
         """Rule out `split`, a compile of which missed, where some process's devices cannot hold its arguments
-        alone (`alone`): the bytes its prepared state places on a device (`placed_bytes` of the state's own
-        placed leaves: its trees and the update window this split keeps, no narrow copy, which a rung may
-        drop, and no batch), past that device's allocator limit (`bytes_limit`), what it can give a step
-        whatever else it holds now: buffers a start frees as it places its state (`Start.freed`) and every
-        other reading of the devices aside, so a search before the state is placed rules out only what no
-        later reading can fit. No remat or parting of its stacks frees an argument, so no rung fits at that
-        split, and, read over at the whole batch, at no split (row 15669). Another split holds other
-        arguments, an objective's microbatch records among them, so each is ruled out by its own. Every
-        process reads every miss, so each rules out the same splits."""
+        alone (`alone`): the bytes its prepared state places on a device (`placed_bytes`: its trees and this
+        split's update window, no narrow copy or batch) past that device's allocator limit (`bytes_limit`),
+        whatever else it holds now, which no later reading can fit. No remat or parting of its stacks frees
+        an argument, so no rung fits at that split, and, read at the whole batch, at none (row 15669); each
+        split by its own arguments, every process alike."""
         over = None
         devices = local_devices(self.mesh)
         limits = [(device, limit) for device in devices
@@ -1706,15 +1716,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def repriced(self, candidates: Sequence[int], start: Rung, split: int, named: list[str]) -> int:
         """The split the search fit at (`split`, at the place it stands on), or another place's where its
-        update is the faster (row 16509): the search takes the lightest remat that fits at its coarsest split,
-        by what it reads of memory alone, where fewer microbatches read and gather the weights fewer times and
-        more recompute more. A coarser split at the heavier remat its miss there reads as fitting
+        update is the faster (row 16509): a coarser split at the heavier remat its miss there reads as fitting
         (`by_shortfall`), then finer splits at the lighter remats that keep a recurrence the fit replays
         (`lighter`); each compiled only where its update's roofline is below the fit's (`Priced`), every
-        process alike, the first that fits taken. A GPU's step alone is priced: on another device, one whose
-        rates its target does not state, or a mesh whose weights split over other axes beside a stated FSDP
-        link (`parameter_axes`), the fit as it is. Asked after every search's fit, a start's walk's, the
-        cold forecast's (`prospective`) and a climb's."""
+        process alike, the first that fits taken. A GPU's step alone is priced, on a mesh whose weights split
+        over no other axes than a stated FSDP link (`parameter_axes`). Asked after every search's fit."""
         from dew.nn.kernels.generation import device_target
         from dew.training._candidates import step_weights
 
@@ -2193,19 +2199,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def below(self, candidates: Sequence[int], origin: Rung, plan: Rung) -> tuple[Probe, ...]:
         """Each rung the ladder reads before the plan's from `origin`, the rung the run was configured at,
-        cheapest first, that no search asked (`asked`; a plan taken from its record asked none), at the
-        coarsest of `candidates` it fits at, compiled: the copies' drop at `origin`'s rung, then each rung the
-        one climb visits (`ladder`) before the plan's, a head's tile or XLA's defaults at less recomputation,
-        which a run settled recomputing in its fewest compiles (`searched`) leaves for a plan made offline to
-        tell (`dew.training.ahead.compile_ahead`'s frontier). `plan` is the admitted rung, whatever the
-        frontier above it asked since (`above`). Every rung's twin under XLA's defaults is read, whichever
-        split's options it differs from (`step_options` reads a microbatch's size): where it is the step's own
-        program at its split, its entry states the same figures as the own one's. None where the plan is no
-        rung of that climb (the run's own, or one past a release the climb does not read). Where the step
-        joins Newton-Schulz stacks its run states no group for, each place is read joined and then with them
-        parted (`Parting`), the configured rung's own parted step among them, as the search may settle joined
-        above a parted step that fits (row 12463). The objective is left at the last rung read, the run's to
-        restore."""
+        cheapest first, that no search asked (`asked`), at the coarsest of `candidates` it fits at, compiled:
+        the copies' drop at `origin`'s rung, then each rung the one climb visits (`ladder`) before the plan's,
+        for a plan made offline to tell (`dew.training.ahead.compile_ahead`'s frontier). `plan` is the
+        admitted rung (`above`). Every rung's twin under XLA's defaults is read. None where the plan is no
+        rung of that climb. Where the step joins Newton-Schulz stacks its run states no group for, each place
+        is read joined and parted (`Parting`, row 12463). The objective is left at the last rung read."""
         self.at(origin)
         # The climb as the configured run reads it: one that set its own remat climbs its head alone, whatever
         # remat a record then moved it to (`stated_remat`, the configured run's where its compiler states it).
