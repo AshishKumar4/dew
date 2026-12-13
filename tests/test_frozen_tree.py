@@ -70,7 +70,7 @@ def test_a_runs_frozen_tree_is_its_objectives_held_arrays_through_every_step(pla
 
 @attending("reference")
 def test_trial_runs_of_a_plan_leave_the_frozen_tree_whole():
-    """Two trial runs of a plan's step, as AutoPGLE's profile takes them (`planning.Trials.run`), each
+    """Two trial runs of a plan's step, as AutoPGLE's profile takes them (`guided.Trials.run`), each
     step a copy of the moving state and delete it, then restore it: the frozen tree the run and its
     objective share is the same arrays after the trials, none deleted."""
     objective = adapted(placed=True)
@@ -78,7 +78,7 @@ def test_trial_runs_of_a_plan_leave_the_frozen_tree_whole():
     state = trainer.place()[0]
     held = objective.held_variables()
     assert held is not None
-    from dew.training.planning import Trials
+    from dew.training.guided import Trials
 
     rows = batch()
     trials = Trials(state, rows)
