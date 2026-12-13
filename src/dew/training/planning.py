@@ -128,15 +128,13 @@ def read_whole(split: int | None, step: Callable[..., StepFn] | None, layout: La
 
 
 def typed_axes(mesh: MeshSpec | Mesh) -> tuple[str, ...]:
-    """`mesh`'s Explicit axes (`explicit_axes`) of more than one device, a spec's data axis sized by the
-    devices its build takes (`MeshSpec.build`): those an array's type splits. One of one device splits
-    nothing."""
-    if not isinstance(mesh, MeshSpec):
-        return tuple(axis for axis in explicit_axes(mesh) if mesh.shape[axis] > 1)
-    stated = {axis: getattr(mesh, axis)
-              for axis in ("diloco", "expert", "fsdp", "tensor", "sequence", "stage")}
-    sizes = {**stated, "data": jax.device_count() // math.prod(stated.values())}
-    return tuple(axis for axis in explicit_axes(mesh) if sizes.get(axis, 1) > 1)
+    """`mesh`'s Explicit axes (`explicit_axes`) that split its devices, those an array's type splits: a built
+    mesh's of more than one device; a spec's that state more, or its data axis, whose devices its build
+    counts (`MeshSpec.build`), which a trainer's construction reads no backend for. One of one device
+    splits nothing."""
+    if isinstance(mesh, MeshSpec):
+        return tuple(axis for axis in explicit_axes(mesh) if getattr(mesh, axis, 2) > 1)
+    return tuple(axis for axis in explicit_axes(mesh) if mesh.shape[axis] > 1)
 
 
 def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, microbatches: int,
