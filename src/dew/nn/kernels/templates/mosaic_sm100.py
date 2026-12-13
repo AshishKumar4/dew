@@ -1422,35 +1422,31 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         return width >= PADDED
 
     def corrects(self, consumers: int, tmem_columns: int, tmem_limit: int) -> bool:
-        # A walk's kept sums (`keeps_sums`, which its walk asks) rescaled by the correction warpgroup in place
-        # (`update`), where it costs the launch no residency (`corrections.residency_free`): the recurrence's
-        # states walk, its decay a step's factor.
-        return corrections.residency_free(consumers, tmem_columns, tmem_limit)
+        # A walk's kept sums (`keeps_sums`) rescaled in place by the correction warpgroup where its family
+        # takes their rescales (`rescales_kept`: the recurrence's states walk, its decay a step's factor,
+        # `CHUNKS_RESCALED`) at no cost to its launch's residency (`corrections.takes_correction`).
+        return corrections.takes_correction(self, consumers, tmem_columns, tmem_limit)
 
     def write(self, acc: Accumulator, value: jax.Array, *, first: int = 0) -> None:
         """`value` into the tile's columns from `first` in tensor memory, from the WGMMA layout it was read
         in: the whole half-lane tile stored, read first where `value` is part of it (its columns are no
         column slice of the tile's tensor memory, `keeps_sums`), the rest of it as it lies. Awaits any
         in-flight load of this thread before overwriting tensor memory."""
-        tmem, width = _tensor_memory(acc), acc.shape[1]
-        if first or value.shape[-1] != width:
-            whole = _read(tmem)
-            pieces = [whole[:, :first], value.astype(whole.dtype), whole[:, first + value.shape[-1]:]]
-            value = jnp.concatenate([piece for piece in pieces if piece.shape[1]], axis=1)
+        tmem = _tensor_memory(acc)
+        if first or value.shape[-1] != acc.shape[1]:
+            value = _spliced(_read(tmem), value, first)
         plgpu.wait_load_tmem()
         plgpu.async_store_tmem(tmem, value.astype(jnp.dtype(acc.dtype)))
 
     def update(self, acc: Accumulator, fn: Callable[[jax.Array], jax.Array], *, first: int = 0,
                columns: int | None = None) -> None:
         """The tile's columns from `first` rewritten in place by `fn` (`corrections.rescaled`'s rescale of a
-        walk's kept sums by a step's factor): the whole tile read once its products are done (`_awaited`),
-        `fn` taking its columns, the whole tile stored back (`write`) and committed before a later product
-        adds onto it."""
-        whole = _read(_tensor_memory(self._awaited(acc)))
+        walk's kept sums by a step's factor), the whole tile read once its products are done, stored back
+        with those columns replaced and committed before a later product adds onto it (`_updated`), once
+        however many columns `fn` takes."""
         count = acc.shape[1] - first if columns is None else columns
-        pieces = [whole[:, :first], fn(whole[:, first:first + count]), whole[:, first + count:]]
-        self.write(acc, jnp.concatenate([piece for piece in pieces if piece.shape[1]], axis=1))
-        plgpu.commit_tmem()
+        self._updated(acc, lambda whole: _spliced(whole, fn(whole[:, first:first + count]), first),
+                      interpret=False)
 
     def read(self, acc: Accumulator | jax.Array, *, first: int = 0, columns: int | None = None,
              pending: int = 0) -> jax.Array:
@@ -1665,6 +1661,12 @@ PADDED = 32
 """The fewest columns a 64-row tcgen05 product takes (`Tcgen05ChunksIssuer._padded`)."""
 
 
+def _spliced(whole: jax.Array, value: jax.Array, first: int) -> jax.Array:
+    """`whole`, a tile read from tensor memory, its columns from `first` replaced by `value`'s."""
+    pieces = [whole[:, :first], value.astype(whole.dtype), whole[:, first + value.shape[-1]:]]
+    return jnp.concatenate([piece for piece in pieces if piece.shape[1]], axis=1)
+
+
 def _left_key(depth: int, dtype) -> str:
     """A staged left operand's tile's name in a program's product scratch (`product_scratch`'s lefts)."""
     return f"{depth}:{jnp.dtype(dtype).name}"
@@ -1683,6 +1685,19 @@ def _addressed_here(ref, *, axis: int):
 
 CHUNKS = Tcgen05Chunks()
 """tcgen05's bundle for the recurrence's 64-row chunks."""
+
+
+class Tcgen05ChunksRescaled(Tcgen05Chunks):
+    """tcgen05's chunks whose walk's kept sums take a step's factor in their tensor memory (`rescales_kept`,
+    `update`), by a correction warpgroup where its launch's residency leaves it free (`corrects`): the
+    recurrence's states walk, its decay a step's factor."""
+
+    name = "tcgen05.chunks.rescaled"
+    rescales_kept = True
+
+
+CHUNKS_RESCALED = Tcgen05ChunksRescaled()
+"""tcgen05's chunks for a walk rescaling the sums it keeps (`Tcgen05ChunksRescaled`)."""
 
 _TOGETHER: contextvars.ContextVar[bool] = contextvars.ContextVar("summed_together", default=False)
 """Whether groups summed together are being issued (`Tcgen05ChunksIssuer.summed_together`): a product that

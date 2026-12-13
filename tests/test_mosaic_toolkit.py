@@ -1345,13 +1345,13 @@ def test_a_walks_sums_kept_in_tcgen05s_tensor_memory_are_its_products_onto_its_i
 
 
 @INTERPRETS
-def test_a_walks_sums_kept_in_tcgen05s_chunks_take_a_factor_in_place_beside_a_correction_warpgroup():
-    """tcgen05's chunks rescale a walk's sums kept in their tensor memory in place (`update`, which
-    `corrections.rescaled` takes a block of columns at a time): one sum's block of 32 columns doubled after
-    each step's products, the rest of it and the other sum as they lie, exactly (the recurrence's states
-    walk, its decay a step's factor); and a launch of one consumer whose tensor memory already holds its
-    multiprocessor to one CTA joins the correction warpgroup, of two consumers or a small allocation none."""
-    from dew.nn.kernels.templates import mosaic_sm100
+def test_a_walks_sums_kept_in_tcgen05s_chunks_take_a_factor_in_place():
+    """tcgen05's chunks rescale a walk's sums kept in their tensor memory in place (`update`): one sum's block
+    of 32 columns doubled after each step's products, the rest of it and the other sum as they lie, exactly
+    (the recurrence's states walk, its decay a step's factor); and only chunks rescaling their kept sums
+    (`CHUNKS_RESCALED`) join the correction warpgroup, at one consumer whose tensor memory already holds its
+    multiprocessor to one CTA: attention's chunks, two consumers or a small allocation none."""
+    from dew.nn.kernels.templates import corrections, mosaic_sm100
 
     def doubled(family, sums):
         family.update(sums[0], lambda value: value * 2, first=32, columns=32)
@@ -1371,11 +1371,14 @@ def test_a_walks_sums_kept_in_tcgen05s_chunks_take_a_factor_in_place_beside_a_co
     expected[:, 32:64] = block
     np.testing.assert_array_equal(sums, expected)
     np.testing.assert_array_equal(twice, 5 + 2 * product_)
-    chunks = mosaic_sm100.CHUNKS
     with generation.assumed("sm100"):
         limit = generation.gpu_target().tmem_columns
-        assert (chunks.corrects(1, limit // 2 + 1, limit), chunks.corrects(2, limit, limit),
-                chunks.corrects(1, 32, limit)) == (True, False, False)
+        joined = [corrections.joined(family, consumers, columns, limit)
+                  for family, consumers, columns in ((mosaic_sm100.CHUNKS_RESCALED, 1, limit // 2 + 1),
+                                                     (mosaic_sm100.CHUNKS, 1, limit // 2 + 1),
+                                                     (mosaic_sm100.CHUNKS_RESCALED, 2, limit),
+                                                     (mosaic_sm100.CHUNKS_RESCALED, 1, 32))]
+    assert joined == [((corrections.CORRECTION, 1),), (), (), ()], joined
     # As a B200 lowers it: the tile read in the WGMMA layout, its pieces joined and stored back.
     lowered_for(functools.partial(_chunk_products, groups=2, keep=True, after=doubled, interpret=False),
                 tuning.shapes((x, w)), "sm100")
