@@ -1,7 +1,7 @@
 """The derivative contracts' harness (ledger 2641): each custom-derivative seam's orders (`orders`), the
-contract a seam is held to (`assert_contract`), the draws at float32's exponent edges (`EDGES`,
-`normal_draw`) and the orders a seam may not take (`FORWARD_ORDERS`, `REVERSE_ONLY` and the rest). The
-contracts themselves are tests/test_contracts_*.py, one an owning area, and each seam names its own at
+contract a seam is held to (`assert_contract`), its draws (`normal_draw`, at the scales `SCALES` names)
+and the orders a seam may not take (`FORWARD_ORDERS`, `REVERSE_ONLY` and the rest). The contracts
+themselves are tests/test_contracts_*.py, one an owning area, and each seam names its own at
 the seam (`dew.nn.derivatives.contracted`, held by tools/lint_slop.py's SLOP028).
 
 Float-range and nested-derivative contracts of Dew's custom-derivative seams (ledger row 2283, theme
@@ -568,22 +568,20 @@ def _compiled_ahead(runs: list[_Run]) -> None:
 @functools.lru_cache(maxsize=256)
 def _mesh_program(fn, name: str, result_leaf: Callable | None):
     """Order `name` of `fn` (`orders`) as one jitted program of its primals, direction and cotangent, made
-    once a function and an order: compiled once a shape, each seed's draw and each of a cell's edges (`EDGES`,
-    one shape at three scales) running it (rows 9806, 9807, 10132: the convex mean's mesh runs compiled each
-    order again at every edge, a third of its cell)."""
+    once a function and an order: compiled once a shape, each seed's draw and each of a cell's scales
+    (`SCALES`, one shape at three) running it (rows 9806, 9807, 10132: the convex mean's mesh runs compiled
+    each order again at every edge, a third of its cell)."""
     def applied(primals, direction, cotangent):
         return _order_result(orders(fn, primals, direction, cotangent)[name], result_leaf)
 
     return jax.jit(applied)
 
 
-EDGES = {"normal": 1.0}
-"""The contract cells' draws' scale: unit values, an ordinary run's."""
-
-SCALES = {**EDGES, "near the largest": 2.0**63, "near the least normal": 2.0**-63}
-"""`EDGES` and the scales whose products (a squared distance, a second derivative's pairs) reach float32's
-largest or its least normal: drawn by a stated guarantee's one witness for each mechanism it covers (the
-fast default finite at adversarial inputs, an accurate form's gate there), its owner's to name."""
+SCALES = {"normal": 1.0, "near the largest": 2.0**63, "near the least normal": 2.0**-63}
+"""The contract cells' draws' scales: unit values, an ordinary run's, which every cell draws, and the scales
+whose products (a squared distance, a second derivative's pairs) reach float32's largest or its least
+normal: drawn by a stated guarantee's one witness for each mechanism it covers (the fast default finite at
+adversarial inputs, an accurate form's gate there), its owner's to name."""
 
 
 def assert_drawn_contract(fn, inputs, scale: float, label: str, **options) -> None:

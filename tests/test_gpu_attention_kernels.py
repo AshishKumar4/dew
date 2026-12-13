@@ -35,12 +35,10 @@ def _paged_cells() -> list[Cell]:
 
 
 def _contract_or_verify_cells() -> list[Cell]:
-    """Declared paged-decode contract edges (`contracts.EDGES`, Hopper) plus verify fallback on GPUs without
-    small-page gathers."""
+    """The paged-decode contract's cell (Hopper) plus verify fallback on GPUs without small-page gathers."""
     held = contracts.test_the_paged_decode_kernel_holds_every_order
-    edges = [Cell(f"the template's paged decode holds every order: {edge}",
-                  functools.partial(held, edge, "template_paged"), "sm90")
-             for edge in contracts.EDGES]
+    edges = [Cell("the template's paged decode holds every order",
+                  functools.partial(held, None, "template_paged"), "sm90")]
     if decode_template.served_small_pages():
         return edges
     return [*edges, Cell("a verify block of 16 through the route is on par",

@@ -8,7 +8,6 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from attention_oracle import plain_merged
 from contract_support import (
-    EDGES,
     INTERPRETED_REMAT,
     ORDER_SETS,
     REVERSE_ONLY,
@@ -56,17 +55,16 @@ _SPARSE_ORDERS = tuple(
                          [("tpu", None), *(("template", group) for group in _ORDER_QUADS)],
                          ids=["tpu", *(f"template-{'+'.join(group)}" for group in _ORDER_QUADS)])
 def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group):
-    """Template route and splash attention hold every derivative order across `EDGES`."""
+    """Template route and splash attention hold every derivative order."""
     def fused(query, key, value):
         return attention.scaled_dot_product_attention(query, key, value, implementation=implementation)
 
     shape = (1, 128, 2, 64) if implementation == "tpu" else (1, 16, 2, 16)
     taking = None if taken_group is None else tuple(o for name in taken_group for o in ORDER_SETS[name])
     seeds = None if implementation == "tpu" else FEWEST_SEEDS
-    for edge, scale in EDGES.items():
-        assert_drawn_contract(fused, attention_inputs(2657, shape), scale,
-                              f"{implementation} attention {edge}", truth_fn=plain_attention,
-                              plain_fn=plain_attention, seeds=seeds, taking=taking)
+    assert_drawn_contract(fused, attention_inputs(2657, shape), 1.0,
+                          f"{implementation} attention", truth_fn=plain_attention,
+                          plain_fn=plain_attention, seeds=seeds, taking=taking)
 
 
 def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kernel: str = "gpu_paged"):
@@ -104,7 +102,7 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
         weights = jax.nn.softmax(jnp.concatenate([logits, sunk], axis=-1), axis=-1)[..., :-1]
         return jnp.einsum("rhk,rkhd->rhd", weights, values)
 
-    for edge_name in (EDGES if edge is None else (edge,)):
+    for edge_name in (("normal",) if edge is None else (edge,)):
         assert_drawn_contract(paged, inputs, SCALES[edge_name],
                               f"the paged decode kernel {edge_name} {kernel}",
                               truth_fn=plain, plain_fn=plain, seeds=8)
@@ -127,9 +125,8 @@ def test_a_padded_merges_derivatives_are_the_laws(taken_group):
 
     plain = functools.partial(plain_merged, rate=1.0, queries=2, width=8)
     taking = tuple(order for taken in taken_group for order in ORDER_SETS[taken])
-    for edge, scale in EDGES.items():
-        assert_drawn_contract(merge, inputs, scale, f"a padded merge {edge} ({'+'.join(taken_group)})",
-                              truth_fn=plain, plain_fn=plain, seeds=FEWEST_SEEDS, taking=taking)
+    assert_drawn_contract(merge, inputs, 1.0, f"a padded merge ({'+'.join(taken_group)})",
+                          truth_fn=plain, plain_fn=plain, seeds=FEWEST_SEEDS, taking=taking)
 
 
 def test_the_sparse_latent_kernel_holds_every_order():
@@ -159,13 +156,12 @@ def test_the_sparse_latent_kernel_holds_every_order():
         return jnp.einsum("bqhk,bqkr->bqhr", jax.nn.softmax(logits, axis=-1), keys)
 
     with generation.assumed("sm80"):
-        for edge, size in EDGES.items():
-            assert_drawn_contract(sparse, inputs, size, f"the sparse latent kernel {edge}",
-                                  truth_fn=plain, plain_fn=plain, seeds=8, taking=_SPARSE_ORDERS)
+        assert_drawn_contract(sparse, inputs, 1.0, "the sparse latent kernel",
+                              truth_fn=plain, plain_fn=plain, seeds=8, taking=_SPARSE_ORDERS)
 
 
 def test_parallax_holds_every_order():
-    """Parallax attention holds every derivative order across `EDGES`, its keys over two walked tiles
+    """Parallax attention holds every derivative order, its keys over two walked tiles
     (`attention_parallax.KEY_TILE`), the second partial."""
     queries, keys = 16, attention_parallax.KEY_TILE + 32
     shape, keyed = (1, queries, 2, 16), (1, keys, 2, 16)
@@ -187,13 +183,12 @@ def test_parallax_holds_every_order():
     def parallax(query, second, key, second_key, value):
         return attention_parallax.attend(query, second, key, second_key, value, spans)
 
-    for edge, scale in EDGES.items():
-        assert_drawn_contract(parallax, p_inputs, scale, f"parallax {edge}",
-                              truth_fn=plain_parallax, plain_fn=plain_parallax, seeds=FEWEST_SEEDS)
+    assert_drawn_contract(parallax, p_inputs, 1.0, "parallax",
+                          truth_fn=plain_parallax, plain_fn=plain_parallax, seeds=FEWEST_SEEDS)
 
 
 def test_a_fused_attention_call_in_forward_mode_holds_every_order():
-    """`attention.forward_differentiable` holds every derivative order across `EDGES`."""
+    """`attention.forward_differentiable` holds every derivative order."""
     shape = (1, 16, 2, 16)
 
     def fwd_diff(query, key, value):
@@ -202,14 +197,13 @@ def test_a_fused_attention_call_in_forward_mode_holds_every_order():
             lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="reference"),
             query, key, value)
 
-    for edge, scale in EDGES.items():
-        assert_drawn_contract(fwd_diff, attention_inputs(2654, shape), scale,
-                              f"a fused call in forward mode {edge}",
-                              truth_fn=plain_attention, plain_fn=plain_attention, seeds=FEWEST_SEEDS)
+    assert_drawn_contract(fwd_diff, attention_inputs(2654, shape), 1.0,
+                          "a fused call in forward mode",
+                          truth_fn=plain_attention, plain_fn=plain_attention, seeds=FEWEST_SEEDS)
 
 
 def test_a_quantized_attention_holds_its_reverse_orders():
-    """Reverse-only `attention_quantized.attend` holds contract reverse orders across `EDGES`."""
+    """Reverse-only `attention_quantized.attend` holds contract reverse orders."""
     shape = (1, 16, 2, 16)
     causal_spans = template.spans(16, 16, 1, causal=True)
 
@@ -222,9 +216,8 @@ def test_a_quantized_attention_holds_its_reverse_orders():
     def quantized(query, key, value):
         return attention_quantized.attend(query, key, value, causal_spans, template.Hooks())
 
-    for edge, scale in EDGES.items():
-        assert_drawn_contract(quantized, attention_inputs(4858, shape), scale, f"quantized attention {edge}",
-                              truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
+    assert_drawn_contract(quantized, attention_inputs(4858, shape), 1.0, "quantized attention",
+                          truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
 
 
 def test_the_narrowing_settle_holds_every_order():
@@ -258,10 +251,9 @@ def test_the_narrowing_settle_holds_every_order():
         return x * jnp.minimum(8.0 / (jnp.sqrt(jnp.sum(jnp.square(x), axis=-1, keepdims=True)) + 1e-6), 1)
 
     cx, cdir, ccot = normal_draw(13137, (4, 8), (4, 8), (4, 8))
-    for edge, scale in EDGES.items():
-        assert_drawn_contract(sinks, sink_inputs, scale, f"sinks {edge}", plain_fn=plain_sinks)
-        assert_drawn_contract(settled, settle_inputs, scale, f"narrowing settle {edge}",
-                              truth_fn=lambda out: out, plain_fn=lambda out: out)
-        assert_contract(clip, (cx * scale,), (cdir * scale,), ccot, f"head clip {edge}", plain_fn=plain_clip)
+    assert_drawn_contract(sinks, sink_inputs, 1.0, "sinks", plain_fn=plain_sinks)
+    assert_drawn_contract(settled, settle_inputs, 1.0, "narrowing settle",
+                          truth_fn=lambda out: out, plain_fn=lambda out: out)
+    assert_contract(clip, (cx,), (cdir,), ccot, "head clip", plain_fn=plain_clip)
 
 

@@ -4,7 +4,7 @@
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, assert_drawn_contract, contract_draw, normal_draw
+from contract_support import assert_drawn_contract, contract_draw, normal_draw
 
 from dew.diffusion.schedules.flow import time_shift
 
@@ -23,7 +23,7 @@ def test_a_time_shift_holds_every_order():
         along = jnp.asarray(drawn.standard_normal(9) * scale, jnp.float32)
         return (times,), (along,), jnp.asarray(drawn.standard_normal(9), jnp.float32)
 
-    assert_drawn_contract(lambda t: time_shift(3.0, t), inputs, EDGES["normal"], "a time shift",
+    assert_drawn_contract(lambda t: time_shift(3.0, t), inputs, 1.0, "a time shift",
                           truth_fn=plain, plain_fn=plain)
 
 
@@ -45,12 +45,11 @@ def test_a_tabled_steps_linear_form_holds_every_order():
 
     drawn = contract_draw(1519, ((2,), (9,), (9,), (9,)), (9,))
 
-    assert_drawn_contract(linear, drawn, EDGES["normal"], "a tabled step's linear form", truth_fn=plain,
+    assert_drawn_contract(linear, drawn, 1.0, "a tabled step's linear form", truth_fn=plain,
                           plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_guided_prediction_holds_every_order(edge):
+def test_a_guided_prediction_holds_every_order():
     """`guidance.guide` (`_guided`, a custom JVP: the conditional exactly at a unit scale, the affine
     combination's derivative at every scale): every order finite wherever float64 is a normal float32 and the
     combination as written, unconditional + scale (conditional - unconditional), is, a row's scale one."""
@@ -67,5 +66,5 @@ def test_a_guided_prediction_holds_every_order(edge):
         along = (*normal_draw((2299, seed), (4, 5), (4, 5), scale=at), *normal_draw((2300, seed), (4,)))
         return (drawn, unguided, scale), along, normal_draw((2301, seed), (4, 5))[0]
 
-    assert_drawn_contract(guidance.guide, inputs, EDGES[edge], f"a guided prediction {edge}", truth_fn=affine,
+    assert_drawn_contract(guidance.guide, inputs, 1.0, "a guided prediction", truth_fn=affine,
                           plain_fn=affine)
