@@ -637,6 +637,8 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
     d_loss = loss_cotangent.reshape(-1)
     d_partition = partition_cotangent.reshape(-1)
     count = labels.shape[0]
+    fused = _fused_gradients(flat.astype(operands), table.astype(operands), labels, excluded, softcap,
+                             columns, precision, temperature, picked, group)
 
     def vocabulary(first, gradients, width):
         d_states, d_table, d_cap, d_columns = gradients
@@ -646,6 +648,18 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
         # rather than once per token tile: the same values, as `matrix` is
         # exact in bf16 under the bf16 algorithm.
         product_matrix = stored.astype(jnp.bfloat16) if precision is BF16 else matrix
+        if fused:
+            from dew.nn.kernels.templates.gemm import linear_ce
+
+            # Every token at once, the template's products (`linear_ce.head_tile_gradients`): the states'
+            # share and the tile's own summed over the tokens in the kernels' order, not the paired token
+            # tiles' (`_token_sum`); the tile's fp32 gradient rounded once to the head's dtype.
+            states_tile, matrix_tile = linear_ce.head_tile_gradients(
+                flat.astype(operands), product_matrix, labels - first, peaks, masses, rests, d_loss,
+                d_partition)
+            d_table = jax.lax.dynamic_update_slice_in_dim(d_table, matrix_tile.astype(table.dtype), first,
+                                                          axis=0)
+            return added_to(d_states, states_tile), d_table, d_cap, d_columns
         columns_tile = columns.sliced(first, width)
 
         def tokens(start, carry, size):
@@ -705,6 +719,20 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
         d_states.reshape(hidden.shape).astype(hidden.dtype), (d_table, d_cap, d_columns))
     return _live((d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns),
                  live)
+
+
+def _fused_gradients(states, table, labels, excluded, softcap, columns: _Columns, precision,
+                     temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
+    """Whether a head's gradients take the template's products a vocabulary tile at a time
+    (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): a plain bf16 head's (no cap, exclusion,
+    temperature, picked target, per-column terms or vocabulary split) wherever its fused loss takes it
+    (`linear_ce.takes_head_gradients`). Read once a call, as it traces."""
+    if (softcap is not None or excluded is not None or temperature != 1.0 or picked or group
+            or columns.scale is not None or columns.bias is not None):
+        return False
+    from dew.nn.kernels.templates.gemm import linear_ce
+
+    return linear_ce.takes_head_gradients(states, table, labels, precision=precision)
 
 
 def _live(cotangents, live: tuple[int, ...]) -> tuple:
