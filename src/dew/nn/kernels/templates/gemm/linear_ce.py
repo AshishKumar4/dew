@@ -429,25 +429,16 @@ MOSAIC_LINEAR_CE = MosaicLinearCE()
 
 LINEAR_CE_ROW = "ledger 6103"
 
-MEASURED: frozenset[str] = frozenset({"sm80"})
-"""Generations where a receipt timed the fused loss on par with chunked XLA, its forward and training step
-alike: an A100's at a 151936-word head over 8192 x 2560 and 16384 x 4096 rows."""
-
-MEASURED_VOCAB = 100_000
-"""The least vocabulary of the measured class (Qwen's, Llama 3's and Gemma's heads): a smaller head's walk
-is no receipt's."""
-
-
 @dataclasses.dataclass(eq=False)
 class LinearCECase:
     """Facts deciding whether `chunked._forward` runs Mosaic GEMM-fused CE or chunked XLA: its operands'
     dtypes, sharding and precision, and its tile (`plan`'s), planned only once the requirements before
-    `launch` take the call, so a call the `measured` gate keeps on chunked XLA plans no tile."""
+    `launch` take the call (an A100's receipt timed the fused loss on par with chunked XLA at a 151936-word
+    head, its forward and training step alike, never materializing the logits)."""
     whole: bool
     exact_products: bool
     dtype_ok: bool
     plan: Callable[[], Tiles | None]
-    vocab: int = 0
 
     @functools.cached_property
     def tile(self) -> Tiles | None:
@@ -465,11 +456,6 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
         selection.Requirement(
             "precision", lambda case: case.exact_products,
             "precision does not match bf16/fp16 exact fp32 accumulation", LINEAR_CE_ROW),
-        selection.Requirement(
-            "measured", lambda case: (generation.device_generation() in MEASURED
-                                      and case.vocab >= MEASURED_VOCAB),
-            "no receipt has Mosaic linear-CE on par with chunked XLA at this generation and vocabulary "
-            "(`MEASURED`, `MEASURED_VOCAB`)", LINEAR_CE_ROW, kind="measured"),
         selection.Requirement(
             "launch", lambda case: case.tile is not None,
             "no legal Mosaic linear-CE tile holds this shape/dtype on the target", LINEAR_CE_ROW),
@@ -510,8 +496,7 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                 *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits,
                 interpret=False))
 
-        case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan,
-                            weight.shape[0] if transpose_rhs else weight.shape[1])
+        case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan)
         if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":
             return None
         return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,

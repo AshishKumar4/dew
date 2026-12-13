@@ -501,13 +501,11 @@ BATCHED: selection.Op[BatchedCase] = selection.Op(generation.Choice.GROUPED_MATM
             "take 16-bit ones (a complex or wider one keeps XLA's dot, uncast)", BATCHED_ROW),
         selection.Requirement(
             'rows', lambda case: case.rows, "its left operand contracts an axis other than its last: the "
-            "template's rows would be a transposed copy", BATCHED_ROW),
-        selection.Requirement(
-            'measured', lambda case: False, "no receipt yet has the template's grouped product beat XLA's "
-            "batched dot", BATCHED_ROW, kind='measured'))),
+            "template's rows would be a transposed copy", BATCHED_ROW))),
     selection.Kernel('xla', (), generic=True)))
 """A batched product's selector (`batched_product`): the template's grouped product, its batches the groups,
-where a receipt names it; else XLA's dot as the caller wrote it."""
+wherever its operands are 16-bit and its left operand's rows its own; else XLA's dot as the caller wrote
+it."""
 
 
 def joined_depths(products: Sequence[tuple[jax.Array, jax.Array]], group_sizes: jax.Array | None = None, *,
