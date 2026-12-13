@@ -79,7 +79,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_halves
+from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_widths
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -1625,15 +1625,16 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         width, value_width = (_width(ba.arguments[name].shape[-1], family, query.dtype) // tiles.columns
                               for name in ("query", "value"))
         # A pair's products (`placed.Tcgen05PairedKeys`): none the interpreter runs (Pallas's interpreted
-        # tcgen05 takes no collective product), no fused dQ (one `.cta_group` a kernel), each CTA's half of a
-        # product's columns tcgen05's 2-CTA unit (16) apart (`_paired_blocks`: the step's queries' and its
-        # share of the head's columns).
+        # tcgen05 takes no collective product), each CTA's half of a product's columns tcgen05's 2-CTA unit
+        # (16) apart (`_paired_blocks`: the step's queries' and its share of the head's columns), a fused dQ
+        # collective too (one `.cta_group` a kernel), dQᵀ's rows the head's width, tcgen05's 2-CTA M=128.
         if family.pairs_product and (
-                ba.arguments["interpret"] or config.fused
+                ba.arguments["interpret"]
                 or any(columns % (family.cluster * mosaic_sm100.PAIRED_COLUMNS)
-                       for columns in (walked, width, value_width))):
+                       for columns in (walked, width, value_width))
+                or (config.fused and width != placed.PAIRED_DQ_WIDTH)):
             return False
-        halves = dq_halves(width * tiles.columns) if config.fused else ()
+        halves = dq_widths(family, width * tiles.columns, walked) if config.fused else ()
         products = placed_scratch(family, walked, query.dtype, halves,
                                   (width, value_width) if family.holds_keys else (width,))["products"]
         return family.product_columns(products) <= (target.tmem_columns or 0)
@@ -1727,10 +1728,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
     def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
         """The configs whose launches tcgen05's walked placements take for the call (`walked_layouts`,
-        `placed.Tcgen05Walked`): the fused keys-first launch at the largest fitting query step where one fits;
-        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares, the dK/dV
-        launch's on one CTA and over a pair (`placed.Tcgen05PairedKeys`), each where one fits, which `derived`
-        prices. Empty where the device has none or none fits."""
+        `placed.Tcgen05Walked`), on one CTA and over a pair (`placed.Tcgen05PairedKeys`), each where one fits,
+        which `derived` prices: the fused keys-first launch at the largest fitting query step where one fits;
+        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares. Empty
+        where the device has none or none fits."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
@@ -1744,12 +1745,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             return BackwardTiles(**tiles, dkv_family=dkv.name, dkv_consumers=dkv.consumers,
                                  dkv_blocks=(step, dkv.rows))
 
+        launches = (keys, found.get(placed.PAIRED_KEYS.name))
         if base is not None:
-            for step in steps:
-                fused = keys_first(step, block_q=step, block_k=step, stages=2, consumers=1, fused=True,
-                                   family=base.name)
-                if self.takes(ba, fused, target):
-                    return (fused,)
+            fused = (next((config for step in steps for config in (keys_first(
+                step, dkv, block_q=step, block_k=step, stages=2, consumers=1, fused=True, family=base.name),)
+                if self.takes(ba, config, target)), None) for dkv in launches if dkv is not None)
+            if taken := tuple(config for config in fused if config is not None):
+                return taken
         if queries is None:
             return ()
         extents = walked_extents(queries, query.dtype, key.shape[1])
@@ -1763,7 +1765,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                        for dq_cols, dkv_cols in column_pairs for walked in extents for step in steps)
             return next((config for config in configs if self.takes(ba, config, target)), None)
 
-        launches = (keys, found.get(placed.PAIRED_KEYS.name))
         return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
                      if config is not None)
 

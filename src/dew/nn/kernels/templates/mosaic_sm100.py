@@ -558,7 +558,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
             yield first, tuple(self.read(acc, first=first, columns=columns) for acc in accumulators)
 
     def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
-             layout=STORED) -> jax.Array:
+             layout: plgpu_core.SomeLayout = STORED) -> jax.Array:
         # Its columns out of tensor memory in `layout` (an epilogue's, `STORED`, or tensor memory's own,
         # `TMEM`), the load in flight until `wait_load_tmem` (`write` before overwriting tensor memory,
         # `Tensor.release` before releasing an accumulator); zeros for a tile that multiplies nothing. Its
