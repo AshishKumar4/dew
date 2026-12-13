@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import operator
@@ -239,6 +240,8 @@ program let go drops its steps without reading any other's (`forget_program`).""
 _BY_LOWERING: dict[int, Hashable] = {}
 """The key of each kept step by its lowering's identity (`forget_unplanned`)."""
 _KEEPING = threading.Lock()
+_MADE: contextvars.ContextVar[list[Hashable] | None] = contextvars.ContextVar("made_steps", default=None)
+"""The keys of the steps kept while `keeping_last` runs, its caller's."""
 _LOWERABLE: collections.OrderedDict[Hashable, tuple[Candidate, _Traced]] = collections.OrderedDict()
 """The kept steps whose lowerings were let go (`forget_unplanned`, `forget_program`), the latest
 `KEPT_CANDIDATES`, each its candidate without its program and its trace: a candidate an equal trainer asks for
@@ -268,6 +271,8 @@ def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
     _LOWERABLE.pop(key, None)
     lowerable = traced is not None and _bufferless(traced)
     _CANDIDATES[key] = _Held(candidate, traced if lowerable else None)
+    if (made := _MADE.get()) is not None:
+        made.append(key)
     _BY_PROGRAM.setdefault(program_key(candidate.lowered), set()).add(key)
     _BY_LOWERING[id(candidate.lowered)] = key
     while len(_CANDIDATES) > KEPT_CANDIDATES:
@@ -293,6 +298,28 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
                            traced._replace(traced=_detached(traced.traced)))
         while len(_LOWERABLE) > KEPT_CANDIDATES:
             _LOWERABLE.popitem(last=False)
+
+
+def keeping_last[T](make: Callable[[], T], kept: Callable[[T], jax.stages.Lowered | None]) -> T:
+    """`make()`, every step it kept (`_kept`) but the one whose lowering `kept` reads off its value let go
+    (`_dropped`, its trace kept to lower it again): a lowering its launches' refusals replaced, a relowering
+    after a spill, whose module holds every kernel's, gigabytes a step of a large model's, which no reader
+    asks again; the one it leaves counted its caller's, where one keeps the steps it makes too."""
+    made: list[Hashable] = []
+    token = _MADE.set(made)
+    try:
+        value = make()
+    finally:
+        _MADE.reset(token)
+    last = kept(value)
+    with _KEEPING:
+        for key in made:
+            held = _CANDIDATES.get(key)
+            if held is not None and held.candidate.program is not last:
+                _dropped(key, lowerable=True)
+            elif held is not None and (outer := _MADE.get()) is not None:
+                outer.append(key)
+    return value
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
