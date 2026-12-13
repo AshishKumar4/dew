@@ -303,13 +303,13 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         # every red since it ran on inputs some part of which differs here (`outlasts`).
         hint = ci.recorded(ci.last_green_key(python, place, each, common), token)
         last_key = hint.get("key") if isinstance(hint, dict) else None
-        last = (ci.recorded(ci.green_key(python, place, each, last_key), token)
-                if isinstance(last_key, str) and last_key != key else None)
-        if (usable_record(last, placed=placed, inline=inline, why=why, epoch=current)
-                and _valid_green(last, place, last_key, current, placed=placed, inline=inline,
-                                 lookup=(each, token, reading))
-                and ci.run_keys.cache_key(common, name, split, last["depends"], reading) == last_key):
-            return last, each
+        if isinstance(last_key, str) and last_key != key:
+            last = ci.recorded(ci.green_key(python, place, each, last_key), token)
+            if (usable_record(last, placed=placed, inline=inline, why=why, epoch=current)
+                    and _valid_green(last, place, last_key, current, placed=placed, inline=inline,
+                                     lookup=(each, token, reading))
+                    and ci.run_keys.cache_key(common, name, split, last["depends"], reading) == last_key):
+                return last, each
         # A direct-main gate has no result of its own yet. Its last graded ancestor is the lookup hint;
         # the epoch, executed inputs and key still decide the hit. Prepare baselines keep their own mainline.
         graded_base = None if ci.prepared_row(place) else os.environ.get("DEW_GRADED_RESULT_BASE")

@@ -574,8 +574,8 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     for its judge, which reads every one of its map tasks' among its inputs and keys on them with its own
     (`cache_key`), so the site's key covers what its draws ran, which the judge runs none of (an arm run as
     given, a branch of a later seed): its first wave's map tasks', and its later waves' where they ran
-    (`costs.waves_of`), and each cell's drawn alone, end to end (`cell_task`); None where one of those is not
-    known or not found. Any other row's, as it is."""
+    (`costs.waves_of`), and each cell's drawn alone (`cell_task`), every draw its pool holds keyed; None where
+    one of those is not known or not found. Any other row's, as it is."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
     if site is None:
@@ -590,59 +590,58 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
         kept.parent.mkdir(parents=True, exist_ok=True)
         kept.write_text(json.dumps(depends))
         return depends
-    # Its map tasks' inputs by the spans they drew, whatever cut the plan made of its units (`cut_draws`).
-    prefix, suffix = f"{site_task(python, name, test)}-draws-", ".inputs.json"
-    found = {tuple(int(end) for end in path.name[len(prefix):-len(suffix)].split("-")):
-             json.loads(path.read_text())
-             for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{prefix}*{suffix}")}
+    # Each map task's inputs, an attempt again's beside the first's, by the directory its artifacts are in,
+    # the cell it drew alone ("" for the site whole, `cell_task`) and the span it drew, whatever cut the plan
+    # made of its units (`cut_draws`).
+    task, suffix = site_task(python, name, test), ".inputs.json"
+    attempts: dict[tuple[Path, str, tuple[int, ...]], list[str] | None] = {}
+    for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{task}-*{suffix}"):
+        drawn = path.name[len(task) + 1:-len(suffix)]
+        cell, _, span = drawn.removeprefix("cell-").partition("-draws-") if drawn.startswith("cell-") else (
+            "", "", drawn.removeprefix("draws-"))
+        attempts[path.parent, cell, tuple(int(end) for end in span.split("-"))] = json.loads(path.read_text())
     mark = sites(name).get(test)
     # A judge's waves past its first ran only where it asked for them (`site_entries`), each whole: one that
     # judged without some judged over the waves before alone, its units drawn end to end from 0 to a look,
     # or to its last unit, its weighed check's among them. A map task missing from those is not known.
-    spans = sorted(found)
+    spans = sorted({span for _, cell, span in attempts if not cell})
     ends = {*(look for look in mark.looks if look < mark.units), mark.units + mark.weighed} if mark else set()
     if (depends is None or not spans or not drawn_whole(spans, 0, spans[-1][1]) or spans[-1][1] not in ends
-            or any(found[span] is None for span in spans)):
+            or any(paths is None for paths in attempts.values())):
         return None
-    # Each cell's map tasks' inputs, drawn by the cell alone (planning.py's `cell_entries`), by the cell's
-    # digest and the span each drew (`cell_task`).
-    cells: dict[tuple[str, tuple[int, ...]], list[str] | None] = {}
-    prefix = f"{site_task(python, name, test)}-cell-"
-    for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{prefix}*{suffix}"):
-        cell, _, drawn = path.name[len(prefix):-len(suffix)].partition("-draws-")
-        cells[cell, tuple(int(end) for end in drawn.split("-"))] = json.loads(path.read_text())
-    # Every draw its pool holds keyed: each record its map tasks wrote beside their draws (`site_records`),
-    # a cell's among them, has its task's inputs here, or the judge keys nothing (a map task's inputs lost,
-    # or a tail of draws past an earlier look).
-    for record in site_records(python, name, test, include_cells=True):
-        span = (record["task_start"], record["task_stop"])
-        if (span not in found if "cell" not in record else (cell_digest(record["cell"]), span) not in cells):
+    # Every draw its pool holds keyed: each record a map task wrote beside its draws (`drawn_records`), a
+    # cell's among them, has that task's own inputs beside it, or the judge keys nothing (a map task's inputs
+    # lost, a tail of draws past an earlier look, an attempt again whose inputs another's would stand for).
+    for path, record in drawn_records(python, name, test):
+        cell = cell_digest(record["cell"]) if "cell" in record else ""
+        if (path.parent, cell, (record["task_start"], record["task_stop"])) not in attempts:
             return None
-    if any(paths is None for paths in cells.values()):
-        return None
-    alone = (path for paths in cells.values() for path in paths or ())
-    return sorted({*depends, *(path for span in spans for path in found[span]), *alone})
+    return sorted({*depends, *(path for paths in attempts.values() for path in paths or ())})
 
 
 def site_records(python: str, name: str, test: str, *, include_cells: bool = False) -> list[dict]:
-    """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
-    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS). Cell-only
-    records (planning.py's `cell_entries`, drawing one cell alone) are excluded by default so cost estimation
-    prices whole sites, and kept when `include_cells=True` for CPU-class provenance (planning.py's
-    `site_classes`) and the judge's key (`site_inputs`)."""
+    """The records a judge's site's map tasks wrote among their artifacts beside their draws
+    (`drawn_records`). Cell-only records (planning.py's `cell_entries`, drawing one cell alone) are excluded
+    by default so cost estimation prices whole sites, and kept when `include_cells=True` for CPU-class
+    provenance (planning.py's `site_classes`)."""
+    return [record for _, record in drawn_records(python, name, test)
+            if include_cells or "cell" not in record]
+
+
+def drawn_records(python: str, name: str, test: str) -> list[tuple[Path, dict]]:
+    """Each record a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
+    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS), with where
+    it is, a cell's drawn alone among them (check1_wire's CELL): what the judge's key keys (`site_inputs`)."""
     held = sites(name)
     if test not in held:
         return []
     found = []
     for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob("*.seconds.json"):
         record = json.loads(path.read_text())
-        # A cell's own map task (check1_wire's CELL) drew its one cell: exclude from whole-site pricing.
-        if not include_cells and "cell" in record:
-            continue
         python_, _, rest = record["site"].partition("::")
         node = rest.rpartition("::")[0]
         if (python_, grading.owning(node)) == (python, name) and session.site_name(node, held) == test:
-            found.append(record)
+            found.append((path, record))
     return found
 
 

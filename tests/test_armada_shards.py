@@ -1425,28 +1425,33 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
 def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_them(
         ci, tmp_path, monkeypatch):
     """A check-1 site's judge keys on what each map task whose draws its pool holds ran, those of a cell drawn
-    alone among them (`cell_entries`): a module only that cell's draws ran is among its inputs, so a change to
-    it misses the site's green. A draw its pool holds whose map task's inputs are not among its own (a cell's
-    only map task's lost, or the site's later wave's, though its draws before end at a look), or a map task's
-    inputs unknown, keys none."""
+    alone among them (`cell_entries`) and of each attempt again: a module only that cell's draws ran is among
+    its inputs, so a change to it misses the site's green. A draw its pool holds whose own map task's inputs
+    are not beside it (a cell's only map task's lost, the site's later wave's though its draws before end at
+    a look, or an attempt's though another's of that span are there), or a map task's inputs unknown, keys
+    none."""
     site_checkout(tmp_path, CELLED)
     name, drawn = "tests/test_site.py", tmp_path / ".verdict/drawn"
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(drawn))
-    for group, cell, depends in (("test_cells.draws-0-16", None, ["src/draws.py"]),
-                                 ("test_cells.draws-16-80", None, ["src/later.py"]),
-                                 (f"test_cells[{SLOW}].draws-16-80", SLOW, ["src/halved.py"])):
+
+    def draw(where: Path, group: str, cell: str | None, depends: list[str]) -> None:
+        """A map task's run of `group` (its `cell` drawn alone) whose artifacts are `where`: its inputs, and
+        the record its draws are written beside (map_judge's `record_units`), which the judge pools."""
+        monkeypatch.setenv("ARMADA_ARTIFACTS", str(where))
         ci.run_keys.site_inputs("3.12", ci.row("3.12", name, group), depends)
         start, stop = (int(end) for end in group.rpartition(".draws-")[2].split("-"))
-        # The record its draws are written beside (map_judge's `record_units`), which the judge pools.
         record = {"site": f"3.12::{name}::test_cells[{cell or 'par'}]::a product", "task_start": start,
                   "task_stop": stop, **({"cell": cell} if cell else {})}
-        (drawn / f"{group}.seconds.json").write_text(json.dumps(record))
+        (where / f"{group}.seconds.json").write_text(json.dumps(record))
+
+    draw(drawn, "test_cells.draws-0-16", None, ["src/draws.py"])
+    draw(drawn, "test_cells.draws-16-80", None, ["src/later.py"])
+    draw(drawn, f"test_cells[{SLOW}].draws-16-80", SLOW, ["src/halved.py"])
     monkeypatch.setenv("ARMADA_INPUTS", str(drawn))
     judge = ci.row("3.12", name, "test_cells")
     assert ci.run_keys.site_inputs("3.12", judge, [name]) == sorted(
         [name, "src/draws.py", "src/later.py", "src/halved.py"])
-    for lost in (f"{ci.run_keys.cell_task('3.12', name, 'test_cells', SLOW)}-draws-16-80",
-                 site_task(ci, "test_cells", (16, 80))):
+    cell = f"{ci.run_keys.cell_task('3.12', name, 'test_cells', SLOW)}-draws-16-80"
+    for lost in (cell, site_task(ci, "test_cells", (16, 80))):
         sidecar = drawn / f"{lost}.inputs.json"
         held = sidecar.read_text()
         sidecar.unlink()
@@ -1454,6 +1459,16 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
         sidecar.write_text("null")
         assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
         sidecar.write_text(held)
+    # The cell's map task again, in artifacts of its own: both its attempts' inputs keyed, neither standing
+    # for the other's.
+    draw(drawn / "again", f"test_cells[{SLOW}].draws-16-80", SLOW, ["src/retried.py"])
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) == sorted(
+        [name, "src/draws.py", "src/later.py", "src/halved.py", "src/retried.py"])
+    first = drawn / f"{cell}.inputs.json"
+    first.write_text("null")
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+    first.unlink()
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
 
 
 def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded(ci):
