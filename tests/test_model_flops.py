@@ -302,3 +302,61 @@ def test_decision_heads_match_every_forward_product_including_pooling(kind):
     # over its 2 option slots.
     scalar_cosine = 2 * (2 * 8 * 2) if kind == "joint" else 0
     assert count == forward_products(model.apply, variables, states, inputs, table) + scalar_cosine
+
+
+def test_a_residual_read_loops_counted_work_moves_with_its_streams_as_its_program_does():
+    """A residual-read loop beside hyper-connections over the whole stack runs each read on every stream
+    (`pass_rules.over_streams`): between two streams and four, its counted work moves as its traced
+    program's products do (`traced_flops`) and by each read's scores beside them, which it forms entrywise
+    (a source's sum of its products with the query, no product a trace counts): a score a source a layer, as
+    wide as the stream, each later evaluation, each stream."""
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.flops import traced_flops
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    ids, lengths = jnp.ones((2, 8), jnp.int32), np.array([8, 8])
+    reads, steps = ResidualReads(1, TimeReads(3)), 3
+
+    def work(streams: int) -> tuple[float, float]:
+        model = CausalTransformer(vocab_size=37, **TINY_DECODER,
+                                  hyper_connections=HyperConnections(hc_mult=streams, head="weighted"),
+                                  loop=Loop(steps, step_norm=False, rule=reads))
+        variables = jax.eval_shape(model.init, jax.random.key(0), ids)
+        return model.model_flops(lengths), traced_flops(model.apply, variables, ids)
+
+    (counted_two, traced_two), (counted_four, traced_four) = work(2), work(4)
+    span = (0, TINY_DECODER["num_layers"])
+    scores = 2 * lengths.sum() * TINY_DECODER["emb_features"] * sum(
+        reads.sources(span, layer) for layer in range(*span)) * (steps - 1) * (4 - 2)
+    assert counted_four - counted_two == traced_four - traced_two + scores
+
+
+@pytest.mark.parametrize("exit_at", ["block", "coda"])
+def test_a_looped_decoders_stream_head_is_counted_at_every_collapse_of_its_streams(exit_at):
+    """A residual-read loop under an exit gate collapses its streams for the head, for its last pass's gate
+    and, for each earlier pass, for its exit and, where the gate reads the block, for its gate apart: its
+    learned stream head (`head='weighted'`) counted at each collapse beside one that learns none."""
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.hyper_connections import HyperConnections, stream_head
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    lengths, steps = np.array([8, 8]), 3
+    loop = Loop(steps, step_norm=False, rule=ResidualReads(1, TimeReads(3)), exit_gate=True, exit_at=exit_at)
+
+    def model(streams: HyperConnections) -> CausalTransformer:
+        return CausalTransformer(vocab_size=37, **TINY_DECODER, hyper_connections=streams, loop=loop)
+
+    weighted = HyperConnections(hc_mult=2, head="weighted")
+    learned = model(weighted)
+    collapses = 1 + 1 + (steps - 1) * (2 if exit_at == "block" else 1)
+    head = stream_head(weighted, learned.emb_features, learned.norm_eps, parent=None).model_flops(lengths)
+    plain = model(HyperConnections(hc_mult=2, head="mean"))
+    assert learned.model_flops(lengths) - plain.model_flops(lengths) == collapses * head
+

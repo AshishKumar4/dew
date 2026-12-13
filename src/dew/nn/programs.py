@@ -22,6 +22,7 @@ import jax.extend.core.primitives as jax_primitives
 import jax.numpy as jnp
 import numpy as np
 from jax._src import (
+    ad_checkpoint as jax_ad_checkpoint,
     config as jax_config,
     core as jax_core,
     dtypes,
@@ -534,6 +535,7 @@ def inlined(body: jcore.Jaxpr, operands: Sequence[jcore.Var | jcore.Literal],
 _LAX = jax.lax
 _EXTENDED = jax_primitives
 _XLA_METADATA = jax_xla_metadata
+_AD_CHECKPOINT = jax_ad_checkpoint
 _LAX_INTERNAL = jax_lax_internal
 
 _KINDS: dict[str, tuple[tuple[ModuleType, tuple[str, ...]], ...]] = {
@@ -567,8 +569,9 @@ _KINDS: dict[str, tuple[tuple[ModuleType, tuple[str, ...]], ...]] = {
         (_EXTENDED, ("random_bits_p", "random_clone_p", "random_fold_in_p", "random_gamma_p", "random_seed_p",
                      "random_split_p", "random_unwrap_p", "random_wrap_p")),
         # The identity `jax.experimental.xla_metadata.set_xla_metadata` tags a value with, which JAX
-        # defines in its private module alone and batches as a vectorized operation (train 1368's review).
-        (_XLA_METADATA, ("xla_metadata_value_p",))),
+        # defines in its private module alone and batches as a vectorized operation (train 1368's review),
+        # and the one `jax.ad_checkpoint.checkpoint_name` names a value by for a remat policy, likewise.
+        (_XLA_METADATA, ("xla_metadata_value_p",)), (_AD_CHECKPOINT, ("name_p",))),
     "rearranges": ((_LAX, ("broadcast_in_dim_p", "concatenate_p", "copy_p", "dynamic_slice_p",
                            "dynamic_update_slice_p", "gather_p", "optimization_barrier_p", "pad_p",
                            "reshape_p", "rev_p", "select_n_p", "slice_p", "sort_p", "split_p", "squeeze_p",
