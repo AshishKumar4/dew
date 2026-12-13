@@ -263,3 +263,20 @@ def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past
     roots = [root for root in region.outputs if root is not None]
     found = factored.normalized(region, roots) or roots
     assert divisions(found) <= factored.DEGREE, divisions(found)
+
+
+def test_a_programs_portable_description_grows_with_its_depth_not_its_calls():
+    """A program calling one jitted program twice at each of its levels shares each level's body: its portable
+    description (`terms.opaque` resolving its nested programs, as a hooked kernel's key does) states each body
+    once, so it grows with its depth, where stating a body at each call of it doubled it at each level."""
+    from dew.algebra import terms
+
+    def described(depth):
+        level = jax.jit(jnp.sin)
+        for _ in range(depth):
+            level = jax.jit(lambda x, inner=level: inner(inner(x)))
+        closed = jax.make_jaxpr(level)(jnp.float32(1.0))
+        described = terms.opaque(terms.parameter_key(closed), resolve=lambda value: type(value).__name__)
+        return len(repr(described))
+
+    assert described(12) < 3 * described(6)
