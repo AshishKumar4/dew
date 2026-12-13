@@ -1465,8 +1465,10 @@ def roofline(program: jax.stages.Lowered, target: "GpuTarget") -> float | None:
     from jax._src import xla_bridge
 
     peak, rate, client = target.bf16_peak, target.memory_rate, xla_bridge.backends().get("cpu")
+    if not (peak and rate) or client is None:
+        return None
     module = program.compiler_ir("hlo")
-    if not (peak and rate) or client is None or module is None:
+    if module is None:
         return None
     # XLA's bindings, whose cost analysis JAX's own Lowered.cost_analysis calls: jaxlib ships no stub of them.
     bindings = importlib.import_module("jaxlib._jax")
