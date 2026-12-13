@@ -3,6 +3,7 @@
 import functools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -411,19 +412,23 @@ def test_a_launchs_errors_are_read_past_log_lines_written_amid_a_traceback():
     assert raised(done) == {"dew._coordination.PeerFailure": [failure], "RuntimeError": ["gone"]}
 
 
-@pytest.mark.mesh(devices=2)
+@pytest.mark.mesh(devices=3)
 def test_a_rank_whose_leaf_cannot_be_read_reports_at_the_gather_preflight():
-    """Rank 1 has lost one of its shards (deleted, as a failed or donated
-    computation leaves it). The gather's preflight finds it on rank 1 before
-    either rank enters a gather computation, and both ranks end there with
-    rank 1's error rather than waiting in a collective rank 1 never joins.
-    Rank 1 reports its error a second late, its program's own excepthook
-    first (an error tracker's upload, say): process 0, which holds the pool's
-    coordination service, leaves after it, so rank 1's coordination agent
-    does not end it before it has (train 1743: rank 0's error alone read)."""
-    program = ("import dew.training.runtime as runtime\n"
+    """Rank 2 has lost one of its shards (deleted, as a failed or donated
+    computation leaves it). The gather's preflight finds it on rank 2 before
+    any rank enters a gather computation, and every rank ends there with
+    rank 2's error rather than waiting in a collective rank 2 never joins.
+    Rank 2 reports its error a second late, its program's own excepthook
+    first (an error tracker's upload, say), in a pool running no preemption
+    service, so a launcher's SIGTERM ends a rank: no rank leaves before it
+    has reported, neither process 0, whose exit ends the coordination
+    service and with it, by its coordination agent, rank 2, nor rank 1,
+    whose exit has the launcher stop the others."""
+    program = ("import jax\n"
+               "jax.config.update('jax_enable_preemption_service', False)\n"
+               "import dew.training.runtime as runtime\n"
                "runtime.prepare_process()\n"
-               "import sys, time, jax, numpy as np\n"
+               "import sys, time, numpy as np\n"
                "from jax.sharding import NamedSharding, PartitionSpec\n"
                "from dew import distributed as coordination\n"
                "from dew.training import MeshSpec\n"
@@ -431,14 +436,18 @@ def test_a_rank_whose_leaf_cannot_be_read_reports_at_the_gather_preflight():
                "value = np.arange(4 * jax.device_count(), dtype=np.float32)\n"
                "tree = [jax.make_array_from_callback(value.shape, NamedSharding(mesh, PartitionSpec('fsdp')),"
                " lambda index: value[index]) for _ in range(2)]\n"
-               "if jax.process_index() == 1:\n"
+               "if jax.process_index() == 2:\n"
                "    tree[1].delete()\n"
                "    pool_hook = sys.excepthook\n"
                "    sys.excepthook = lambda *error: (time.sleep(1), pool_hook(*error))\n"
                "coordination.collective_host(tree, phase='t')\n")
-    done = launch("--processes-per-host", "2", "--", sys.executable, "-c", program, devices=1, timeout=300)
-    # Rank 1 ends with its own error, rank 0 with its peer's: neither waits in the gather.
-    assert {"RuntimeError", "dew._coordination.PeerFailure"} <= raised(done).keys(), done.stdout + done.stderr
+    done = launch("--processes-per-host", "3", "--", sys.executable, "-c", program, devices=1, timeout=300)
+    # Rank 2 ends with its own error, ranks 0 and 1 each with its peer's: none waits in the gather. Read by
+    # rank, as the launcher prints again the last lines of the rank that ended first.
+    closing = dict(re.findall(r"^\[(\d+)\] (RuntimeError|dew\._coordination\.PeerFailure): ",
+                              done.stdout + done.stderr, re.MULTILINE))
+    assert closing == {"0": "dew._coordination.PeerFailure", "1": "dew._coordination.PeerFailure",
+                       "2": "RuntimeError"}, done.stdout + done.stderr
 
 
 def a_rank_that_holds_nothing_copies_none_of_the_tree_to_its_host():

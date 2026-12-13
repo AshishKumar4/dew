@@ -372,12 +372,12 @@ FAILURE_POLL_SECONDS = 5.0
 """How often a pool's failure watch reads the coordination service."""
 
 LEFT_DIRECTORY = "dew/left/"
-"""Where each process but process 0, leaving the program on an error it has printed, says so under its rank
+"""Where each process, leaving the program on an error it has printed, says so under its rank
 (`end_pool_on_failure`)."""
 
 LEAVING_SECONDS = 10.0
-"""How long process 0, leaving on a failure its pool heard at an agreement, keeps the pool's coordination
-service for its peers, which leave on that failure too, to print theirs and say so (`LEFT_DIRECTORY`)."""
+"""How long a process leaving on a failure its pool heard at an agreement waits for the others, which leave on
+that failure too, to print theirs and say so (`LEFT_DIRECTORY`)."""
 
 
 WATCHED_SECONDS = (60.0, 300.0, 1800.0, 3600.0)
@@ -601,9 +601,9 @@ def end_pool_on_failure(grace: float | None = None) -> None:
     exception prints, publishes and leaves at once, and a watch thread ends
     the process `grace` seconds (`FAILURE_GRACE_SECONDS` as it is at the
     call, by default) after any published failure no agreement withdrew;
-    `dew launch`, srun and a pod's scheduler then stop the rest. Process 0,
-    which holds the pool's coordination service, leaving on a failure the
-    pool heard at an agreement, leaves after its peers (`_left`).
+    `dew launch`, srun and a pod's scheduler then stop the rest. A process
+    leaving on a failure the pool heard at an agreement, which every process
+    leaves on, leaves once the others have printed theirs (`_left`).
 
     It needs only the coordination service, so it goes in before the backend
     opens, and its watch ends with the program (`stop_at_exit`).
@@ -660,25 +660,26 @@ def end_pool_on_failure(grace: float | None = None) -> None:
 
 def _left(client, *, heard: bool) -> None:
     """Say that this process, leaving the program on an error it has printed, has left (`LEFT_DIRECTORY`);
-    process 0, leaving on one its pool heard at an agreement (`heard`), which every peer took and so leaves on
-    too, first waits up to `LEAVING_SECONDS` for each peer to have said so. Process 0 holds the pool's
-    coordination service, and a peer that outlives it is ended by its coordination agent wherever it is, as
-    one still withdrawing its published failure at the agreement was, before it printed its own error
-    (train 1743: its peer's error alone read)."""
+    leaving on one its pool heard at an agreement (`heard`), which every process took and so leaves on too,
+    wait up to `LEAVING_SECONDS` for every other to have said so first. A process that left before the rest
+    had printed theirs would end them: process 0 holds the pool's coordination service, and a process that
+    outlives it is ended by its coordination agent wherever it is, as one still withdrawing its published
+    failure at the agreement was, before it printed its own error; and any process's exit has `dew launch`,
+    srun or a pod's scheduler stop the others, by a SIGTERM that ends a pool running no preemption service."""
     state = _distributed()
-    if state.process_id:
-        with contextlib.suppress(jax.errors.JaxRuntimeError):  # the service gone: no process 0 to wait
-            client.key_value_set(f"{LEFT_DIRECTORY}{state.process_id}", "")
-        return
+    with contextlib.suppress(jax.errors.JaxRuntimeError):  # the service gone: no process left to wait for it
+        client.key_value_set(f"{LEFT_DIRECTORY}{state.process_id}", "")
     if not heard:
         return
-    deadline, silent = time.monotonic() + LEAVING_SECONDS, list(range(1, state.num_processes))
-    # A read that ends unsaid ends the wait: a peer that caught the failure, or died.
+    deadline = time.monotonic() + LEAVING_SECONDS
+    silent = [rank for rank in range(state.num_processes) if rank != state.process_id]
+    # A read that ends unsaid ends the wait: a process that caught the failure, or died.
     with contextlib.suppress(jax.errors.JaxRuntimeError):
         while silent and (remaining := deadline - time.monotonic()) > 0:
             client.blocking_key_value_get(f"{LEFT_DIRECTORY}{silent[0]}", max(int(remaining * 1000), 1))
             del silent[0]
-    if not silent:
+    if not silent or state.process_id:
+        # Process 0 alone names the silent: the service is its own, where another's read may meet it gone.
         return
     # The wait is over: one read names the peers still unsaid, with no call that waits.
     with contextlib.suppress(jax.errors.JaxRuntimeError):
