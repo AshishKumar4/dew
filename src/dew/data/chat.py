@@ -576,10 +576,6 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     return np.asarray(full, np.int32), roles
 
 
-ENCODING = {"add_special_tokens": False, "padding": False, "truncation": False, "max_length": None}
-"""The encoding `apply_chat_template` tokenizes its render with, which `_Tokenized` repeats."""
-
-
 @dataclasses.dataclass(frozen=True)
 class _Ids:
     """A render's token ids: the whole conversation's first `shared`, then `tail`."""
@@ -613,7 +609,7 @@ class _Tokenized:
     def __init__(self, tokenizer: PreTrainedTokenizerBase, text: str):
         self.tokenizer, self.text = tokenizer, text
         fast = tokenizer.is_fast
-        encoded = tokenizer(text, return_offsets_mapping=fast, **ENCODING)
+        encoded = _encoding(tokenizer, text, offsets=fast)
         self.ids: list[int] = list(encoded["input_ids"])
         self.anchors: list[tuple[int, int, int]] = []
         if fast and not tokenizer.split_special_tokens:
@@ -643,7 +639,14 @@ class _Tokenized:
         return _Ids(0, self.encoded(text))
 
     def encoded(self, text: str) -> list[int]:
-        return list(self.tokenizer(text, **ENCODING)["input_ids"])
+        return list(_encoding(self.tokenizer, text)["input_ids"])
+
+
+def _encoding(tokenizer: PreTrainedTokenizerBase, text: str, *, offsets: bool = False) -> BatchEncoding:
+    """`text` tokenized as `apply_chat_template` tokenizes its render, with each id's characters where
+    `offsets`."""
+    return tokenizer(text, add_special_tokens=False, padding=False, truncation=False, max_length=None,
+                     return_offsets_mapping=offsets)
 
 
 def _shared_text(first: str, second: str) -> int:
