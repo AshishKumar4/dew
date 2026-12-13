@@ -452,7 +452,8 @@ def test_a_batched_products_training_step_launches_its_three_products_alone():
         return (out, *pull(cotangent))
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        (record,) = compile_mosaic_kernels([KernelCase("batched step", lambda: (step, (operand,) * 3))], "sm90")
+        cases = [KernelCase("batched step", lambda: (step, (operand,) * 3))]
+        (record,) = compile_mosaic_kernels(cases, "sm90")
     assert not mosaic_failures([record]), mosaic_failures([record])
     assert record["thunks"] == ["mosaic_gpu_v2"] * 3, record["thunks"]
 
