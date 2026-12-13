@@ -639,8 +639,6 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
     count = labels.shape[0]
     fused = _fused_gradients(flat, table, labels, operands, excluded, softcap, columns, precision,
                              temperature, picked, group)
-    # The states as the template's products read them, once (`_fused_gradients`' tiles).
-    held = flat.astype(operands) if fused else None
 
     def vocabulary(first, gradients, width):
         d_states, d_table, d_cap, d_columns = gradients
@@ -665,7 +663,7 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                 # The tile's product with its logits' cotangent formed in its epilogue, then its two backward
                 # products, on the template (`linear_ce.head_tile_gradients`): no fp32 logits held.
                 states_tile, matrix_tile = linear_ce.head_tile_gradients(
-                    jax.lax.dynamic_slice_in_dim(held, start, size), product_matrix,
+                    jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), product_matrix,
                     jax.lax.dynamic_slice_in_dim(labels, start, size) - first, token_peak, token_mass,
                     token_rest, token_loss, token_partition)
                 cap_tile, terms_tile = None, d_tile
@@ -688,7 +686,7 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
             prior = jax.lax.dynamic_slice_in_dim(d_states, start, size, axis=1)
             d_states = jax.lax.dynamic_update_slice_in_dim(
                 d_states, added_to(prior, states_tile), start, axis=1)
-            if d_cap is not None:
+            if d_cap is not None and cap_tile is not None:
                 d_cap = added_to(d_cap, cap_tile)
             return d_states, added_to(d_matrix, matrix_tile), d_cap, d_tile
 
