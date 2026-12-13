@@ -273,7 +273,7 @@ def cutlass_runs_the_projection_as_exactly_as_xla_where_chosen(sizes, stacked=Fa
     # The wheel is optional: a process without it, or whose wheel holds no kernel for its GPU, runs the
     # template's launches, which the suite checks apart.
     here = generation.gpu_target().generation
-    if generation.cutlass_built().get(here) is None:
+    if generation.cutlass_build(generation.gpu_target()) is None:
         pytest.skip(f"no installed dew-cutlass holds kernels for {here}")
     group_sizes = np.asarray(SIZES[sizes], np.int32)
 
@@ -292,7 +292,7 @@ def cutlass_runs_the_projection_as_exactly_as_xla_where_chosen(sizes, stacked=Fa
                                               implementation, None)
     # Its build's kernel pinned, as a tuned pick names it: the pin taken as legal for the wheel's one kernel
     # (`_Cutlass.legal`), where a template's shared-memory model, which CUTLASS has none of, raised.
-    built = generation.cutlass_built().get(here)
+    built = generation.cutlass_build(generation.gpu_target())
     pinned = {grouped_cutlass.CutlassGmm: grouped_cutlass.cutlass_tile(built, jnp.bfloat16)}
 
     def layer_of_a_stack(x, stack):
@@ -379,17 +379,16 @@ def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names
     """CUTLASS's eligibility asks the installed wheel how it dispatches a GPU's own compute capability, so a
     GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
     family takes (row 16562: a whitelist of the named generations refused it)."""
-    if generation.cutlass_built().get("sm86") is None:
-        pytest.skip("no installed dew-cutlass holds kernels for an 8.x GPU")
+    wheel = pytest.importorskip("dew_cutlass")
     unnamed = dataclasses.replace(generation.gpu_target("sm86"), generation="sm87")
-    assert generation.cutlass_build(unnamed) == generation.cutlass_built()["sm86"]
+    assert generation.cutlass_build(unnamed) == wheel.architecture(8, 7) is not None
 
 
 def cutlass_runs_a_mapped_projection_as_exactly_as_xla_where_chosen(shared):
     """`jax.vmap` over CUTLASS's launches: their FFI calls' sequential batching, each map one launch in turn
     (row 4389)."""
     here = generation.gpu_target().generation
-    if generation.cutlass_built().get(here) is None:
+    if generation.cutlass_build(generation.gpu_target()) is None:
         pytest.skip(f"no installed dew-cutlass holds kernels for {here}")
     group_sizes = np.asarray(SIZES["ragged"], np.int32)
 

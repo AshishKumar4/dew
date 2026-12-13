@@ -1176,11 +1176,6 @@ def cutlass_architecture(major: int, minor: int) -> str | None:
     return _cutlass_architecture_of(None if spec is None else spec.origin, major, minor)
 
 
-def cutlass_built() -> dict[str, str | None]:
-    """`cutlass_architecture` of each CUDA GPU Dew names, by its generation."""
-    return {name: cutlass_architecture(*found) for name in sorted(TARGETS) if (found := capability(name))}
-
-
 def cutlass_build(target: GpuTarget) -> str | None:
     """The generation of the installed dew_cutlass's kernels `target` runs (`cutlass_architecture` of its
     compute capability, a GPU no target names among them), None where it runs none or the wheel is not
