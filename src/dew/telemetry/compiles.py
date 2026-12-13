@@ -16,7 +16,7 @@ import jax
 from dew import _cache
 
 
-def executable_device(executable: jax.stages.Compiled) -> jax.Device | None:
+def executable_device(executable: jax.stages.Compiled):
     """A device a compiled `executable` targets: a loaded one's first (`communicators.loaded_program`, its
     runtime's, no tree of its rebuilt), else, for one compiled for devices this process has not (a
     compile-only GPU's), its arguments' or results' first placement's, whose reading rebuilds its trees (whose

@@ -34,7 +34,7 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     # A shard_map's axes are manual within it alone: the replay's own shard_map makes them so again, over
     # axes of the mesh held's type, or `Auto`.
     unmapped = (AxisType.Auto,) * len(abstract.axis_types) if found is None else found.axis_types
-    placed = zip(*(mesh.axis_types for mesh in meshes))
+    placed = zip(*(mesh.axis_types for mesh in meshes), strict=True)
     kinds = tuple(AxisType.Explicit if AxisType.Explicit in types else given if AxisType.Manual in types
                   else AxisType.Auto for types, given in zip(placed, unmapped, strict=True))
     if found is not None:
