@@ -7,6 +7,7 @@ import collections
 import functools
 import hashlib
 import importlib.util
+import logging
 import re
 import shutil
 import subprocess
@@ -14,47 +15,93 @@ import tempfile
 import threading
 from pathlib import Path
 
-_LISTINGS: collections.OrderedDict[tuple[Path, bytes], str] = collections.OrderedDict()
+_log = logging.getLogger(__name__)
+
+_LISTINGS: collections.OrderedDict[tuple[Path, bytes], str | None] = collections.OrderedDict()
 _LISTINGS_LOCK = threading.Lock()
 _MAX_LISTINGS = 512
+
+
+_RELEASE = re.compile(r"\bV(\d+(?:\.\d+)+)\b")
+_UNREAD_ARCHITECTURE = re.compile(r"Cannot decode architecture '(SM\w+)'")
+"""What nvdisasm says, exiting 1, of a cubin for an architecture its release predates (CUDA 12.8's of an
+sm_103a cubin: `nvdisasm fatal   : Cannot decode architecture 'SM103'`)."""
 
 
 @functools.cache
 def disassembler() -> Path | None:
     """NVIDIA's nvdisasm, which the SASS rules read a kernel's machine code through (`sass_listing`): the
-    nvdisasm wheel's (`nvidia/cu13/bin`), which the `ci` extra installs in every lock the suite runs on, or
-    the PATH's; None where neither is installed, a user's install among them."""
+    newest release among an nvdisasm wheel's (`nvidia/cu13/bin`, which the `ci` extra installs in every lock
+    the suite runs on), JAX's CUDA directory's and the PATH's, which reads every architecture an older one
+    does (a host's older toolkit on the PATH reads no Blackwell Ultra cubin), passing over one that states
+    no release (logged); None where none is installed, a user's install among them. Where every one
+    installed fails to state its release, the first's failure is raised."""
+    from jax._src.lib import cuda_path
+
     spec = importlib.util.find_spec("nvidia")
-    for root in (spec.submodule_search_locations or ()) if spec else ():
-        if (found := Path(root) / "cu13" / "bin" / "nvdisasm").is_file():
-            return found
-    found = shutil.which("nvdisasm")
-    return None if found is None else Path(found)
+    roots = [Path(root) for root in (spec.submodule_search_locations or ())] if spec else []
+    found = [*(tool for root in roots for tool in sorted(root.glob("*/bin/nvdisasm"))),
+             *([Path(cuda_path) / "bin" / "nvdisasm"] if cuda_path else []),
+             *([Path(path)] if (path := shutil.which("nvdisasm")) else [])]
+    released: dict[Path, tuple[int, ...]] = {}
+    failed: list[Exception] = []
+    for tool in dict.fromkeys(tool.resolve() for tool in found if tool.is_file()):
+        try:
+            released[tool] = _release(tool)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            _log.warning("the SASS rules pass over %s, which states no release: %s", tool, error)
+            failed.append(error)
+    if failed and not released:
+        raise failed[0]
+    return max(released, key=released.__getitem__, default=None)
+
+
+def _release(tool: Path) -> tuple[int, ...]:
+    """The CUDA release `tool` states itself of (`--version`'s `V13.4.92`); a ValueError where it runs
+    stating none."""
+    stated = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=60,
+                            check=True).stdout
+    if (release := _RELEASE.search(stated)) is None:
+        raise ValueError(f"{tool} --version states no CUDA release: {stated.strip()!r}")
+    return tuple(map(int, release[1].split(".")))
 
 
 def sass_listing(elf: bytes) -> str | None:
     """nvdisasm's listing of the machine code of the cubin `elf` without dataflow analysis (`--no-dataflow`),
-    memoized per process by cubin digest; None where no disassembler is installed (`disassembler`)."""
+    memoized per process by cubin digest; None where no disassembler is installed (`disassembler`) or the
+    newest installed predates the cubin's architecture, whose machine code then reads as no disassembler's."""
     tool = disassembler()
     if tool is None:
         return None
     key = (tool, hashlib.blake2b(elf, digest_size=16).digest())
     with _LISTINGS_LOCK:
-        cached = _LISTINGS.get(key)
-        if cached is not None:
+        if key in _LISTINGS:
             _LISTINGS.move_to_end(key)
-            return cached
+            return _LISTINGS[key]
     with tempfile.NamedTemporaryFile(suffix=".cubin") as cubin:
         cubin.write(elf)
         cubin.flush()
-        listing = subprocess.run([str(tool), "-c", "--no-dataflow", cubin.name],
-                                 capture_output=True, text=True, check=True).stdout
+        ran = subprocess.run([str(tool), "-c", "--no-dataflow", cubin.name], capture_output=True, text=True)
+    listing = None
+    if ran.returncode and (said := _UNREAD_ARCHITECTURE.search(ran.stderr)):
+        _predating(tool, said[1])
+    else:
+        ran.check_returncode()
+        listing = ran.stdout
     with _LISTINGS_LOCK:
         _LISTINGS[key] = listing
         _LISTINGS.move_to_end(key)
         while len(_LISTINGS) > _MAX_LISTINGS:
             _LISTINGS.popitem(last=False)
     return listing
+
+
+@functools.cache
+def _predating(tool: Path, architecture: str) -> None:
+    """Says, once a process for each architecture, that `tool` predates `architecture`, which kernels this
+    process assembles are for: the SASS rules read none of their machine code."""
+    _log.warning("%s predates %s, which kernels this process assembles are for: the SASS rules read none of "
+                 "their machine code", tool, architecture)
 
 
 PRODUCER, CONSUMERS = "producer", "consumers"

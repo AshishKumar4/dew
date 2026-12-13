@@ -999,45 +999,48 @@ class UncountedStepped(Uncounted):
     """`Uncounted` as a launch of its own identity, certified first by its own test."""
 
 
+@pytest.fixture(scope="module")
+def stepped_projection(tmp_path_factory):
+    """Both traces start from the same compiled spill. Build under the test's active oracle settings."""
+    @functools.cache
+    def prepare():
+        store = str(tmp_path_factory.mktemp("stepped"))
+        op = UncountedStepped()
+        devices, step, operands = _paired(op)
+        with tuning.verdicts_kept_in(store), _on_an_h100(devices):
+            owned_program(step).compiled(*operands)
+            [(_, tile, _)] = report.refusal_snapshot()
+        pinned = functools.partial(paired_projection, op.replace(config=tile))
+        return store, devices, operands, step, pinned
+
+    return prepare
+
+
 @COMPILE_ONLY
 @lowers("sm90")
 @pytest.mark.parametrize("given", [False, True], ids=["derived", "given-then-derived"])
-def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_launched_it(given):
-    """A program traced again within its own refusals scope reads the first trace's verdict, steps past the
-    refused tile in place and is traced once (`report.refusals_held`); a program given the refused tile as its
-    config is traced again, where the call now refuses it (`Unpinnable`)."""
+def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_launched_it(
+        given, stepped_projection):
+    """Reading an earlier refusal needs no retrace unless this program launched the refused tile."""
+    store, devices, operands, step, pinned = stepped_projection()
+    traced = []
 
     def added(x_ref, o_ref):
         o_ref[...] = x_ref[...] + 1.0
 
-    op = UncountedStepped()
-    devices, step, operands = _paired(op)
-    traced = []
+    def counted(x, gate, up):
+        traced.append(1)
+        # Give the refused tile first, then derive a tile beside an unrelated Pallas call.
+        launched = pinned(x, gate, up) if given else 0
+        unlaunched = pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+                                    compiler_params=pltriton.CompilerParams(num_warps=1, num_stages=1))(
+            jnp.zeros((16, 128), jnp.float32))
+        return launched + step(x, gate, up), unlaunched
 
-    with tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store):
-        with _on_an_h100(devices):
-            owned_program(step).compiled(*operands)
-            [(_, tile, _)] = report.refusal_snapshot()
-        pinned = functools.partial(paired_projection, op.replace(config=tile))
-
-        def counted(x, gate, up):
-            traced.append(1)
-            # Given the tile first, its call launching it before the derived call reads its verdict; beside
-            # them a Pallas call of no launch, which names none.
-            launched = pinned(x, gate, up) if given else 0
-            unlaunched = pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
-                                        compiler_params=pltriton.CompilerParams(num_warps=1, num_stages=1))(
-                jnp.zeros((16, 128), jnp.float32))
-            return launched + step(x, gate, up), unlaunched
-
-        with _on_an_h100(devices):
-            if given:
-                with pytest.raises(tuning.Unpinnable):
-                    owned_program(counted).trace(*operands)
-            else:
-                owned_program(counted).trace(*operands)
-            refused = report.refusal_snapshot()
-    # The second trace's own refusal of the first tile: one trace where its program launches it nowhere.
+    with tuning.verdicts_kept_in(store), _on_an_h100(devices):
+        with pytest.raises(tuning.Unpinnable) if given else contextlib.nullcontext():
+            owned_program(counted).trace(*operands)
+        refused = report.refusal_snapshot()
     assert len(refused) == 1 and len(traced) == (2 if given else 1), (refused, traced)
 
 
@@ -1187,6 +1190,60 @@ def test_a_launch_is_certified_on_the_compile_only_gpu_its_trace_is_placed_on(pl
     [certified] = [each for each in report.certifications()
                    if id(each) not in before and each.op == type(op).__name__]
     assert certified.kernels and certified.device == devices.devices.flat[0], certified
+
+
+def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
+    """A launch replays each mesh axis as `Explicit` where any of its operands is placed on it so, though
+    another operand of the same shape is placed on it as `Auto`, or the run targets an `Auto` mesh, whose
+    devices it then takes (row 16549: a captured launch of an Explicit-mesh step replayed on its run's Auto
+    mesh)."""
+    from jax.sharding import AxisType
+
+    from dew.nn.kernels.templates.replay import replay_mesh
+
+    explicit, auto = AxisType.Explicit, AxisType.Auto
+    first, second, plain = (jax.make_mesh((1, 1), ("data", "model"), axis_types=kinds)
+                            for kinds in ((explicit, auto), (auto, explicit), (auto, auto)))
+    placed = [jax.ShapeDtypeStruct((8,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+              for mesh in (first, second)]
+    beside = jax.make_jaxpr(lambda *operands: operands)(*placed)
+    alone = jax.make_jaxpr(lambda operand: operand)(placed[0])
+    device = jax.devices()[0]
+    assert replay_mesh(beside, device).axis_types == (explicit, explicit)
+    with report.targeting(plain):
+        replayed = replay_mesh(alone, device)
+    assert replayed.axis_types == (explicit, auto) and replayed.devices.tolist() == plain.devices.tolist()
+
+
+@lowers("sm90")
+def test_a_gated_call_traced_under_remat_lowers_alone_with_its_own_arguments():
+    """A gradient through a call whose declared output gate rides the template's arms, the rows that see a
+    key read from its documents inside a remat, traced once and then again, lowers with its own arguments
+    alone: no tracer of the first trace rides the second as an argument hoisted ahead of them (row 16549: a
+    gated, document-packed decoder's step lowered with one more argument than its tree, and its compile
+    ahead failed)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import attention as template, attention_route
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    gate = attention_route.epilogue_hook(lambda out, side: out * jax.nn.sigmoid(side))
+
+    def gated(q, k, v, g, documents):
+        return scaled_dot_product_attention(q, k, v, causal=True, implementation="template",
+                                            segment_ids=documents,
+                                            output_hook=Hook(gate, (Side(g, template.Kind.OUTPUT),)))
+
+    shapes = (*(jax.ShapeDtypeStruct((2, 64, heads, 64), jnp.bfloat16) for heads in (4, 2, 2, 4)),
+              jax.ShapeDtypeStruct((2, 64), jnp.int32))
+    def loss(*arguments):
+        return gated(*arguments).astype(jnp.float32).sum()
+
+    stepped = jax.grad(jax.checkpoint(loss), argnums=(0, 1, 2, 3))
+    with generation.assumed("sm90"):
+        jax.jit(stepped).trace(*shapes)
+        lowered = lowered_for(stepped, shapes, "sm90")
+    assert len(jax.tree.leaves(lowered.in_avals)) == len(shapes)
 
 
 def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_path):
@@ -1454,6 +1511,50 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     (found,) = kc.reports({}, [unread])
     assert "machine code" in found.unread
     assert found.failure(232448, 0) is not None
+
+
+def test_an_older_disassembler_is_passed_over_and_reads_no_newer_cubin(tmp_path, monkeypatch):
+    """The SASS rules read machine code through the newest nvdisasm installed, JAX's CUDA directory's over a
+    host's older one on the PATH; where the only one predates a kernel's architecture (CUDA 12.8's of an
+    sm_103a cubin) its machine code is unread, as with no disassembler, while one stating no release, or a
+    cubin no nvdisasm reads (no ELF), still fails (row 16549: an older host nvdisasm failed a Blackwell Ultra
+    compile)."""
+    import importlib.util
+
+    import jax._src.lib
+
+    def tool(directory, script):
+        directory.mkdir(parents=True)
+        (found := directory / "nvdisasm").write_text(f"#!/bin/sh\n{script}\n")
+        found.chmod(0o755)
+        return found
+
+    def stating(release):
+        return f"[ \"$1\" = --version ] && echo 'Cuda compilation tools, V{release}.0' && exit 0"
+
+    refusal = "echo \"nvdisasm fatal   : Cannot decode architecture 'SM103'\" >&2; exit 1"
+    older, newer = tool(tmp_path / "bin", f"{stating('12.8')}\n{refusal}"), tool(tmp_path / "cuda" / "bin",
+                                                                                stating("13.4"))
+    broken = tool(tmp_path / "broken", "exit 1")
+    elf = b"\x7fELF" + os.urandom(60)
+    try:
+        with monkeypatch.context() as hidden:
+            hidden.setenv("PATH", str(older.parent))
+            hidden.setattr(importlib.util, "find_spec", lambda name: None)
+            hidden.setattr(jax._src.lib, "cuda_path", str(newer.parent.parent))
+            sass.disassembler.cache_clear()
+            assert sass.disassembler() == newer.resolve()
+            hidden.setattr(jax._src.lib, "cuda_path", None)
+            sass.disassembler.cache_clear()
+            assert sass.sass_listing(elf) is None
+            hidden.setenv("PATH", str(broken.parent))
+            sass.disassembler.cache_clear()
+            with pytest.raises(subprocess.CalledProcessError):
+                sass.disassembler()
+    finally:
+        sass.disassembler.cache_clear()
+    with pytest.raises(subprocess.CalledProcessError):
+        sass.sass_listing(elf)
 
 
 RECONFIGURING_PTX = """

@@ -133,7 +133,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def registers(self, consumers: int, programs: int = 1, producer: int | None = None,
                   joined: tuple = ()) -> int:
-        return resources.consumer_registers(consumers, programs, producer, self.joined_shares(joined))
+        return resources.raised_registers(consumers, programs, producer, self.joined_shares(joined))
 
     def column_unit(self, dtype) -> int:
         return swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)

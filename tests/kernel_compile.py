@@ -866,42 +866,21 @@ PROGRAMS = re.compile(r"\.minnctapersm (\d+)")
 ptxas bounds its registers by them (`cap`)."""
 
 
-RELOCATABLE = not resources.RAISES_HONORED
-"""Whether the GPU compiles a Mosaic GPU kernel's PTX relocatably, as jaxlib's Mosaic GPU does through
-nvJitLink, where ptxas ignores a warpgroup's register raise (`resources.RAISES_HONORED`). The gate compiles
-the PTX as the GPU does: a container without nvJitLink compiles Mosaic's whole-program, honoring raises the
-GPU ignores."""
-
-
 def _arch(generation: str) -> str:
     """ptxas's target for the CUDA `generation`: its capability, architecture-specific from Hopper on."""
     major, minor = capability(generation) or (0, 0)
     return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
 
 
-def _ptxas_text(ptx: str, generation: str, relocatable: bool, ptxas: Path | None = None, *,
-                output: Path | None = None) -> tuple[str, bool]:
-    """ptxas's own report (`-v`) on the kernel `ptx` for the CUDA `generation`, compiled relocatably or
-    whole-program (`relocatable`, `RELOCATABLE`) by `ptxas` (`assemblers`' first by default) into `output`
-    (nowhere by default), and whether it took the kernel."""
-    arch = _arch(generation)
-    with tempfile.NamedTemporaryFile("w", suffix=".ptx") as source:
-        source.write(ptx)
-        source.flush()
-        relocating = ("--compile-only",) if relocatable else ()
-        ran = subprocess.run([str(ptxas or assemblers(generation)[0]), f"-arch={arch}", "-v", *relocating,
-                              source.name, "-o", str(output or os.devnull)], capture_output=True, text=True,
-                             check=False)
-    return ran.stdout + ran.stderr, ran.returncode == 0
-
-
-def _ptxas_cubin(ptx: str, generation: str, relocatable: bool, ptxas: Path) -> tuple[str, bytes | None]:
-    """`_ptxas_text`'s report of the kernel `ptx`, and the cubin ptxas made of it (None where it took
-    none)."""
+def _ptxas_cubin(ptx: str, generation: str, ptxas: Path) -> tuple[str, bytes | None]:
+    """Assemble a whole PTX module as Mosaic does so ptxas honors register transfers."""
     with tempfile.TemporaryDirectory(prefix="dew-ptxas-") as directory:
-        target = Path(directory, "kernel.cubin")
-        text, took = _ptxas_text(ptx, generation, relocatable, ptxas, output=target)
-        return text, target.read_bytes() if took and target.exists() else None
+        source, target = Path(directory, "kernel.ptx"), Path(directory, "kernel.cubin")
+        source.write_text(ptx)
+        ran = subprocess.run([str(ptxas), f"-arch={_arch(generation)}", "-v", str(source),
+                              "-o", str(target)], capture_output=True, text=True, check=False)
+        cubin = target.read_bytes() if ran.returncode == 0 and target.exists() else None
+        return ran.stdout + ran.stderr, cubin
 
 
 def _native_reports(modules: Mapping[str, str], generation: str, build: str,
@@ -909,8 +888,7 @@ def _native_reports(modules: Mapping[str, str], generation: str, build: str,
     """Reuse the installed toolchain's own cubin and typed ptxas report. The fork records
     per-entry spills only for a single entry with no shared-memory spilling. An ambiguous
     dump, unmeasured spill count or different assembly mode still needs a separate run."""
-    if (not binaries or cuda_builds() != [build] or RELOCATABLE
-            or os.getenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")):
+    if not binaries or cuda_builds() != [build] or os.getenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS"):
         return {}
     ptxas_of(build)  # Check the selected provider against the deployment lock.
     found = {}
@@ -1269,21 +1247,22 @@ def _assemblies(modules: Iterable[str | None], generation: str, build: str, *,
 @functools.cache
 def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
     """The exact PTX as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
-    `generation` as the GPU does (`RELOCATABLE`), once a process: its report, read (`ptxas_read`), and its
+    `generation` as the GPU does, once a process: its report, read (`ptxas_read`), and its
     cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
     ptxas took none."""
     ptxas = ptxas_of(build)
     disassembler = sass.disassembler() if decoded else None
 
     def made() -> compile_evidence.Evidence:
-        text, cubin = _ptxas_cubin(ptx, generation, RELOCATABLE, ptxas)
+        text, cubin = _ptxas_cubin(ptx, generation, ptxas)
         listing = None if (cubin is None or not decoded) else sass.sass_listing(cubin)
         return compile_evidence.Evidence(text, cubin, listing)
 
     # What ptxas and nvdisasm say of it, kept by what decides it (`compile_evidence`): read where a run made
     # it before, every check below reading it afresh.
     text, cubin, listing = compile_evidence.evidence(
-        compile_evidence.key(ptx, _arch(generation), RELOCATABLE, ptxas, disassembler), made)
+        compile_evidence.key(ptx, _arch(generation), relocatable=False, ptxas=ptxas,
+                             disassembler=disassembler), made)
     entry = compile_records.PTX_ENTRY.search(ptx)
     read = ptxas_read(text)
     if cubin is None or entry is None:

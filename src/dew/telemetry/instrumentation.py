@@ -283,10 +283,9 @@ def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
     """The HLO module `source` holds: a compiled executable's optimized one (its first, as JAX's own
     `Compiled.as_text` prints it), or one written as text (an XLA dump, whole or as its lines; a module a
     test writes), read by XLA's own parser (`dew.telemetry.hlo.module_from_text`). None for an executable
-    that holds no module."""
+    that holds no module or one beyond the 2 GiB XLA serializes (`hlo.compiled_modules`)."""
     if isinstance(source, jax.stages.Compiled):
-        executable = source.runtime_executable()
-        modules = [] if executable is None else executable.hlo_modules()
+        modules = hlo.compiled_modules(source)
         return modules[0] if modules else None
     return hlo.module_from_text(source if isinstance(source, str) else '\n'.join(source))
 

@@ -2310,7 +2310,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """The most programs of one launch a multiprocessor's registers hold at once, each `consumers`
         consumer roles holding `registers` (None: the family's budget, `registers`) beside a producer
         lowered to `producer`: at warpgroup MMA's budget, one, its consumers raised to the register file's
-        share beside its producer (`resources.consumer_registers`). Each stages its share of the
+        share beside its producer (`resources.raised_registers`). Each stages its share of the
         multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many."""
         return resources.register_programs(self, consumers, registers, producer, joined)
 

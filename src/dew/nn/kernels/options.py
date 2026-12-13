@@ -1614,6 +1614,14 @@ class PriceContext:
     deterministic: bool
 
 
+def kernel_body_context() -> PriceContext | None:
+    """The state a held, fixed-tile kernel sees when traced by `owned_program`.
+    Its assembler judges a tile after lowering and may select a different tile.
+    The selected tile already belongs to the kernel's key, as in `report.replayed`."""
+    with _records.scoped(_PASSING, value=True), _cache.KERNEL_JUDGED(None):
+        return price_context()
+
+
 def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
     """Portable selector options and semantic placement, or None where any live state is unknown.
 

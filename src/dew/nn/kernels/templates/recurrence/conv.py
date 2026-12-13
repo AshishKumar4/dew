@@ -33,7 +33,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import vector as vector_dialect
 
 from dew.nn.kernels import generation, short_conv, targets, tuning
-from dew.nn.kernels.templates import cost, mosaic, outputs, rings, scan, swizzling
+from dew.nn.kernels.templates import cost, mosaic, outputs, resources, rings, scan, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.precision import compensated_add, logistic_and_slope, logistic_value
 
@@ -79,12 +79,12 @@ def backward_unrolled(lanes_: int, count: int, *, registers: int, normed: bool =
     (`_norm_sums`), or at a stage's end each tap's two halves read at once (`_summed_into`); and its scalars,
     its window's and later tokens' documents (`_Piece.read`) and `WALK_SCALARS`. None where a turn of one
     token passes them: the conv's taps more than its walk carries (`short_conv.CONV`'s 'taps')."""
-    value = lanes_ // scan.THREADS
     walk = 2 * (count - 1) + 1 + 2 * count
-    flight = max(6 + 2 * normed, 2 * count)
     scalars = 2 * (count - 1) + WALK_SCALARS
-    return next((unrolled for unrolled in (UNROLLED, 4, 2, 1)
-                 if (2 * unrolled + walk + flight) * value + scalars <= registers), None)
+    phases = (6 + 2 * normed) * lanes_, 2 * count * lanes_
+    return next((n for n in (UNROLLED, 4, 2, 1)
+                 if resources.peak_registers((2 * n + walk) * lanes_, *phases, overhead=scalars)
+                 <= registers), None)
 
 
 def lanes(parts, dtype) -> int:
@@ -394,8 +394,6 @@ def _shared_bytes(staging: tuple | None, normed: bool, family: mosaic.Family, st
                   lanes_: int) -> int:
     """The shared memory a backward program allocates (`_scratch`), as Mosaic GPU lays it
     (`resources.shared_bytes`)."""
-    from dew.nn.kernels.templates import resources
-
     scratch = _scratch(staging, normed, staged, count, lanes_)
     return resources.shared_bytes(family, resources.Scope(program=tuple(scratch)))
 
@@ -521,8 +519,6 @@ def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target
     its tokens one after another, each token's loads and products waiting on the last, a warp a scheduler:
     each further program's warps hide its issue intervals (`cost.latency_bound`). One program, unstaged at
     the narrowest, where none fits."""
-    from dew.nn.kernels.templates import resources
-
     with generation.as_target(target):
         budget = targets.shared_budget(target)
         for resident in range(resources.resident_warpgroups(), 0, -1):
