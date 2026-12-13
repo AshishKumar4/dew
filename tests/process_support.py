@@ -280,9 +280,13 @@ def device_flags(devices: int, flags: str | None = None) -> str:
 
 
 def worker_env(devices: int) -> dict[str, str]:
-    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker."""
+    """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker, which
+    reaches this host's own servers (a test's, `serving`) past any proxy its environment names: so a worker
+    reading one needs no environment of its own, and runs on a shared pool (`shares`)."""
+    loopback = {name: ",".join(filter(None, (os.environ.get(name), "127.0.0.1")))
+                for name in ("NO_PROXY", "no_proxy")}
     return {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(REPO_ROOT / "src"),
-            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices)}
+            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices), **loopback}
 
 
 class Drained:
@@ -855,6 +859,11 @@ class Waited:
             return path.stat().st_mtime_ns
         return None
 
+    def advanced(self, rank: int) -> None:
+        """`rank` advanced past what its milestones mark (one of several runs asked of it, finished): its
+        deadline from now."""
+        self.since[rank] = time.monotonic()
+
     def stalled(self, running: Sequence[int]) -> list[int]:
         """The ranks of `running` whose deadline has passed, none of their own milestones within it."""
         now = time.monotonic()
@@ -918,8 +927,8 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
               start: Callable[..., Worker] = spawn) -> list[list[dict]]:
     """Each pool `(mode, directory, processes, flags)` launched at once, each its own coordinator, and
     each one's reports in rank order (`run_pool`): runs that read nothing of one another's, as a resumed
-    run and the run nobody stopped that it is compared with, take the longer one's time, not the sum.
-    Pools of `spawn`'s workers run on shared pools (`shared_runs`), each its own where they run at once."""
+    run and the run nobody stopped that it is compared with. Pools of `spawn`'s workers run on shared pools
+    (`shared_runs`), runs of one shape on one pool in turn, the later taking what the earlier compiled."""
     if start is spawn and all(shares(flags) for *_, flags in pools):
         return shared_runs([(mode, [directory / f"process{index}.json" for index in range(processes)],
                              processes, flags) for mode, directory, processes, flags in pools], timeout)
@@ -1047,46 +1056,64 @@ def shared_pool(script: Path, processes: int, devices: int) -> SharedPool:
 
 def shared_runs(runs: Sequence[tuple[str | Path, Sequence[Path], int, Mapping[str, object]]],
                 timeout: float) -> list[list[dict]]:
-    """Each run `(mode, outs, processes, flags)` on a shared pool of its own (`shared_pool`), asked at once,
-    and each one's reports in rank order, once all have run: a worker that exits fails its run at once, with
-    its output, and a run one of whose ranks has marked no milestone of its own for `timeout` seconds
+    """Each run `(mode, outs, processes, flags)` on a shared pool (`shared_pool`), asked at once, runs of one
+    shape on one pool in turn, and each one's reports in rank order, once all have run: a second pool of a
+    shape would start its processes and trace and compile again what the first holds, where the run after
+    another on its pool takes what that one compiled. A worker that exits fails its run at once, with its
+    output, and a run one of whose ranks has marked no milestone of its own for `timeout` seconds
     (`Waited`) aborts its pool for its stacks (`stuck`), its peers' and the other runs' work no reprieve;
     either pool is let go, the rest kept."""
     asked: list[tuple[SharedPool, int, Sequence[Path]]] = []
+    shaped: dict[tuple[Path, int, int], SharedPool] = {}
     try:
         for mode, outs, processes, flags in runs:
             devices = flags.get("devices")
-            pool = shared_pool(Path(str(flags.get("script", WORKER))), processes,
-                               MESH_DEVICES // processes if devices is None else int(str(devices)))
+            shape = (Path(str(flags.get("script", WORKER))), processes,
+                     MESH_DEVICES // processes if devices is None else int(str(devices)))
+            pool = shaped.get(shape) or shared_pool(*shape)
+            shaped[shape] = pool
             for out in outs:
                 out.parent.mkdir(parents=True, exist_ok=True)
             given = {name: value for name, value in flags.items() if name not in ("devices", "script")}
             asked.append((pool, pool.ask(mode, outs, given), outs))
-        waits = [Waited([pool.directory / f"rank{index}" for index in range(pool.processes)], timeout)
-                 for pool, _, _ in asked]
-        while not all(pool.done(number) for pool, number, _ in asked):
-            for pool, number, outs in asked:
+        # Each pool's ranks waited on once, through every run asked of it in turn: a rank's deadline runs from
+        # its last milestone or the last run it finished, so a run queued behind one that stalls is not
+        # reported stalled beside it, and each pool stuck is aborted once.
+        last = {pool: number for pool, number, _ in asked}
+        waits = {pool: Waited([pool.directory / f"rank{index}" for index in range(pool.processes)], timeout)
+                 for pool in last}
+        finished = {pool: [0] * pool.processes for pool in last}
+        while not all(pool.done(number) for pool, number in last.items()):
+            for pool, number in last.items():
                 exits = [worker.poll() for worker in pool.workers]
                 failed = next((index for index, code in enumerate(exits) if code is not None), None)
                 if failed is not None and not pool.done(number):
                     _let_go(pool)
                     terminate(pool.workers)
+                    outs = next(outs for held, ran, outs in asked if held is pool and not pool.done(ran))
                     raise AssertionError(f"{outs[failed].name} exited {exits[failed]}\n"
                                          f"{output(pool.workers[failed], 60)}")
-            stalled = [(number, ranks) for (pool, number, _), waited in zip(asked, waits, strict=True)
-                       if (ranks := waited.stalled([index for index in range(pool.processes)
-                                                    if not pool.ran(number, index)]))]
+            stalled = []
+            for pool, number in last.items():
+                for rank in range(pool.processes):
+                    ran = sum(pool.ran(each, rank) for held, each, _ in asked if held is pool)
+                    if ran > finished[pool][rank]:
+                        finished[pool][rank] = ran
+                        waits[pool].advanced(rank)
+                if ranks := waits[pool].stalled([rank for rank in range(pool.processes)
+                                                 if not pool.ran(number, rank)]):
+                    stalled.append((pool, ranks))
             if stalled:
-                running = [pool for pool, number, _ in asked if not pool.done(number)]
+                running = [pool for pool, number in last.items() if not pool.done(number)]
                 for pool in running:
                     _let_go(pool)
                 raise stuck([worker for pool in running for worker in pool.workers],
-                            f"progress on its shared pool: run and ranks {stalled} marked no milestone in "
-                            f"{timeout}s")
+                            f"progress on its shared pool: ranks {[ranks for _, ranks in stalled]} marked no "
+                            f"milestone in {timeout}s")
             time.sleep(POLL_SECONDS)
         return [[json.loads(out.read_text()) for out in outs] for _, _, outs in asked]
     finally:
-        for pool, _, _ in asked:
+        for pool in shaped.values():
             pool.busy = False
 
 

@@ -886,15 +886,30 @@ class RmsBackward(_Relieved):
             epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> ReverseConfig:
-        # Four warps a `ROW_ELEMENTS` of a program's row elements, the nearest power of two, from four up to
-        # `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at 255 registers, eight held it in
-        # 165 (row 16057); a 2560-wide one four hold, and four a narrow one's, whose share is a fraction of
-        # four (no shift by a negative count).
+        from dew.nn.kernels.templates import rows as row_engine
+
         rows, width = ba.arguments['x'].shape
         block = _row_block(width)
+        programs = max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS)))
+        if block == 1:
+            # One row a program the row engine's warpgroup walk takes (`rows.whole_programs`: each row of its
+            # sources staged in shared memory and read once, its tile within its registers at any width): its
+            # programs, at the walk's own four warps (eight are the masked launch's spill relief,
+            # `_relieving`); its hook asked last, the costliest question.
+            scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
+            period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+            target = generation.interpreted_target() if interpret else generation.gpu_target()
+            whole = row_engine.whole_programs(target, rows, width, period, programs, mosaic=True)
+            if whole is not None and _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=True,
+                                                       interpret=interpret):
+                return ReverseConfig(1, whole, 4)
+        # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
+        # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
+        # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
+        # whose share is a fraction of four (no shift by a negative count).
         share = 4 * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
-        return ReverseConfig(block, max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS))), warps)
+        return ReverseConfig(block, programs, warps)
 
     def variants(self, ba) -> tuple[ReverseConfig, ...]:
         rows = max(1, 2 * ROW_ELEMENTS // pl.next_power_of_2(ba.arguments['x'].shape[1]))
@@ -1163,73 +1178,56 @@ class _Rows(tuning.KernelOp):
         return tuple(dict.fromkeys((*_neighbours(config, **steps), *_neighbours(doubled, **steps))))
 
 
+def _apart_or_packed(gate: jax.Array, up: jax.Array | None) -> tuple[tuple, tuple[int, ...]]:
+    """A SwiGLU launch's inputs and the column ranges each holds: `gate` and `up` apart, one each, or with no
+    `up` one packed projection's `[rows, 2 * width]` output (`gate`, gate then up), its two halves read in
+    place."""
+    return ((gate,), (2,)) if up is None else ((gate, up), (1, 1))
+
+
 @dataclasses.dataclass(frozen=True)
 class SwigluForward(_Rows):
-    """SwiGLU's forward launch over `[rows, width]` `gate` and `up` (`_swiglu_arithmetic`)."""
+    """SwiGLU's forward launch (`_swiglu_arithmetic`) over `[rows, width]` `gate` and `up`, or a packed
+    projection's output (`_apart_or_packed`)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate', 'up')
 
-    def _fwd(self, gate: jax.Array, up: jax.Array, *, interpret: bool, config: BlockConfig,
+    def _width(self, ba) -> int:
+        # Its programs tile a row's up, a packed row's half.
+        return ba.arguments['gate'].shape[-1] // (2 if ba.arguments['up'] is None else 1)
+
+    def _fwd(self, gate: jax.Array, up: jax.Array | None = None, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
         # Mixed operands' product in their promoted dtype, as XLA's product promotes them; SiLU rounded to
         # the gate's (`_product`).
-        (y,) = _pointwise(gate, up, name="swiglu_forward", parts=(1, 1), output_parts=(1,),
-                          dtypes=(jnp.result_type(gate, up),), gate_dtype=gate.dtype, up_dtype=up.dtype,
-                          reverse=False, config=config, interpret=interpret)
+        inputs, parts = _apart_or_packed(gate, up)
+        (y,) = _pointwise(*inputs, name="swiglu_forward", parts=parts, output_parts=(1,),
+                          dtypes=(jnp.result_type(*inputs),), gate_dtype=gate.dtype,
+                          up_dtype=inputs[-1].dtype, reverse=False, config=config, interpret=interpret)
         return y, None
 
 
 @dataclasses.dataclass(frozen=True)
 class SwigluBackward(_Rows):
-    """SwiGLU's reverse launch (`_swiglu_arithmetic`): both inputs' gradients."""
+    """SwiGLU's reverse launch (`_swiglu_arithmetic`): both inputs' gradients, each written where its input
+    lies (`_apart_or_packed`: a packed projection's gradient in its layout)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate', 'up', 'dy')
 
-    def _fwd(self, gate: jax.Array, up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
-             return_residuals: bool = False):
-        return _pointwise(gate, up, dy, name="swiglu_backward", parts=(1, 1, 1), output_parts=(1, 1),
-                          dtypes=(gate.dtype, up.dtype), gate_dtype=gate.dtype, up_dtype=up.dtype,
-                          reverse=True, config=config, interpret=interpret), None
-
-
-@dataclasses.dataclass(frozen=True)
-class PackedSwigluForward(_Rows):
-    """SwiGLU's forward launch over a packed projection's output, read in place (`_swiglu_arithmetic`,
-    `packed`)."""
-
-    ROWS: ClassVar[tuple[str, ...]] = ('gate_up',)
-
     def _width(self, ba) -> int:
-        # Its programs tile a row's up half, the packed row's half.
-        return ba.arguments['gate_up'].shape[-1] // 2
+        return ba.arguments['dy'].shape[-1]
 
-    def _fwd(self, gate_up: jax.Array, *, interpret: bool, config: BlockConfig,
-             return_residuals: bool = False):
-        (y,) = _pointwise(gate_up, name="swiglu_forward", parts=(2,), output_parts=(1,),
-                          dtypes=(gate_up.dtype,), gate_dtype=gate_up.dtype, up_dtype=gate_up.dtype,
-                          reverse=False, config=config, interpret=interpret)
-        return y, None
-
-
-@dataclasses.dataclass(frozen=True)
-class PackedSwigluBackward(_Rows):
-    """The packed SwiGLU's reverse launch (`_swiglu_arithmetic`, `packed`): the gradient in its input's
-    layout."""
-
-    ROWS: ClassVar[tuple[str, ...]] = ('gate_up', 'dy')
-
-    def _fwd(self, gate_up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
-             return_residuals: bool = False):
-        (gradient,) = _pointwise(gate_up, dy, name="swiglu_backward", parts=(2, 1), output_parts=(2,),
-                                 dtypes=(gate_up.dtype,), gate_dtype=gate_up.dtype, up_dtype=gate_up.dtype,
-                                 reverse=True, config=config, interpret=interpret)
-        return gradient, None
+    def _fwd(self, gate: jax.Array, up: jax.Array | None, dy: jax.Array, *, interpret: bool,
+             config: BlockConfig, return_residuals: bool = False):
+        inputs, parts = _apart_or_packed(gate, up)
+        gradients = _pointwise(*inputs, dy, name="swiglu_backward", parts=(*parts, 1), output_parts=parts,
+                               dtypes=tuple(each.dtype for each in inputs), gate_dtype=gate.dtype,
+                               up_dtype=inputs[-1].dtype, reverse=True, config=config, interpret=interpret)
+        return (gradients[0] if up is None else gradients), None
 
 
 _SWIGLU_FORWARD = SwigluForward()
 _SWIGLU_BACKWARD = SwigluBackward()
-_PACKED_FORWARD = PackedSwigluForward()
-_PACKED_BACKWARD = PackedSwigluBackward()
 
 
 def swiglu(gate, up, portable, *, axes=None):
@@ -1261,12 +1259,13 @@ def packed_swiglu(gate_up, portable, *, axes=None):
         return gate_up.reshape(math.prod(gate_up.shape[:-2]), 2 * gate_up.shape[-1])
 
     def forward(gate_up):
-        y = _PACKED_FORWARD(rows(gate_up), interpret=interpret)
+        y = _SWIGLU_FORWARD(rows(gate_up), interpret=interpret)
         return y.reshape(gate_up.shape[:-2] + gate_up.shape[-1:]), ()
 
     def backward(saved, operands, dy):
         (gate_up,) = operands
-        return _PACKED_BACKWARD(rows(gate_up), _by_rows(dy), interpret=interpret).reshape(gate_up.shape),
+        gradient = _SWIGLU_BACKWARD(rows(gate_up), None, _by_rows(dy), interpret=interpret)
+        return gradient.reshape(gate_up.shape),
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))

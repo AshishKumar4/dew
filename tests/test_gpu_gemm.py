@@ -367,6 +367,10 @@ def _toolkit_cells() -> list[Cell]:
                mosaic=True, at_run=EXACT_TANGENT,
                fault="a pair's exchange through distributed shared memory: a hang, a half mapped by its sum")
           for name in ("sm90", "sm100")),
+        Cell("a claimed dense product stores each tile its programs claim",
+             gemm_tcgen05.a_claimed_dense_product_stores_each_tile_its_programs_claim_on_a_b200, "sm100",
+             mosaic=True, at_run=EXACT_TANGENT,
+             fault="a claim from the cluster launch control: a tile skipped, stored twice, a hang"),
         *(Cell(f"every warpgroup read lands its products: {path}",
                functools.partial(mosaic_toolkit.every_warpgroup_read_lands_its_products_on_an_h100, path),
                "sm90", fault="ptxas's fold of a read path's sign op (row 4346)")

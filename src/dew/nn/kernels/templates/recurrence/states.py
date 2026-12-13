@@ -102,16 +102,26 @@ def _write_terms(call: Call, loaded, *, load_scale=None):
     return [remembered(memory)] * (call.width // call.block), factors
 
 
-def _last_write(call: Call, keys: Operand, k_ref, row, final_token, key_columns, columns, gated) -> tuple:
+def _last_write(call: Call, keys: Operand, k_ref, key_tile, row, final_token, key_columns, columns,
+                gated) -> tuple:
     """`algebra.carried`'s `last` for a chunk at `row` whose last real token is its `final_token`-th: that
     token's key slices as rows' vectors (its parts' rows summed, exactly, from `key_columns` on), its gated
     write's row as a column's (`columns`, `column_sums`), and its row, held to the fp32 recurrence outside the
     write product, as the portable math peels it (`_peeled_chunk_inputs`). A chunk past its document's end
     holds zeros after its tokens: its last slot's write would leave the last real one in the product, which
-    loses the final memory's precision under a steep decay."""
+    loses the final memory's precision under a steep decay. On a family whose copies start at whole tiles of
+    its layout (`copies_tiled_rows`, a TPU core's, which copies no row off a tile's first) the row is taken
+    from the chunk's key slice in its ring slot (`key_tile(i)`): the tile of rows holding it, summed whole and
+    the row selected, exactly."""
     family = call.family
 
     def key_rows(i):
+        if family.copies_tiled_rows:
+            unit = family.tiled_rows(keys.stored)
+            start = pl.multiple_of(jax.lax.div(final_token, unit) * unit, unit)
+            window = key_tile(i).rows(start, unit).value().astype(jnp.float32)
+            picked = jax.lax.broadcasted_iota(jnp.int32, window.shape, 0) == final_token - start
+            return jnp.sum(jnp.where(picked, window, 0.0), axis=0)
         views = keys.vectors(k_ref, row + final_token, key_columns + i * call.block, call.block)
         return product.whole([family.rows_of(view) for view in views])
 
@@ -321,7 +331,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                                family=family, smem=lands["corrected"], wait=False)
             gated = corrected if call.per_key else corrected * factors[0][:, None]
             # A chunk's last real token read where its peeled write takes it alone (`_last_write`).
-            separate = (_last_write(call, keys, k_ref, n * chunk, family.entry_of(taken_ref, n) - 1,
+            separate = (_last_write(call, keys, k_ref, key_tile, n * chunk, family.entry_of(taken_ref, n) - 1,
                                     h // keyed * width, column_sums(call, scratch), gated)
                         if held.parts > 1 else None)
             state = algebra.carried(state, key_tile, gated, decay, held.dtype, issue, last=separate)

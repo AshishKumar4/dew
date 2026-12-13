@@ -61,7 +61,7 @@ from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, 
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import base, cost, emission
-from dew.nn.kernels.templates.gemm import pricing, rows_permuted
+from dew.nn.kernels.templates.gemm import locality, pricing, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import (
     StatedEpilogue,
     StatedPrologue,
@@ -877,23 +877,9 @@ def _prologue_axes(whole, arrays: list, shape: tuple) -> tuple | Refusal:
     tiled, specs, _ = pulled
     if not _is_tile(specs[0], probe):
         return Refusal('base_untiled', "the producer reads its base at other than the tile")
-    axes = []
-    for array, side_spec in zip(arrays[1:], specs[1:], strict=True):
-        block_shape, index_map = _block_and_map(side_spec)
-        if block_shape is None or index_map is None:
-            return Refusal('value_unblocked', f"a {array.shape} side array has no block")
-        named = []
-        for block, axis, size in zip(block_shape, _followed(index_map), array.shape, strict=True):
-            if axis is not None and block == probe[axis] and size == shape[axis]:
-                named.append(PROLOGUE_AXES[axis])
-            elif size == 1 and block == 1:
-                named.append(None)
-            else:
-                return Refusal(
-                    'value_off_axes', f"a {array.shape} side array follows no launch axis tile by tile")
-        if all(axis is None for axis in named):
-            return Refusal('value_off_axes', f"a {array.shape} side array follows no launch axis")
-        axes.append(tuple(named))
+    axes = _named_axes(arrays[1:], specs[1:], probe, shape, PROLOGUE_AXES, "side")
+    if isinstance(axes, Refusal):
+        return axes
     blocks = [jax.ShapeDtypeStruct(block.block_shape, array.dtype)
               for block, array in zip(specs, arrays, strict=True)]
     ids = (jnp.int32(0), jnp.int32(0))
@@ -902,6 +888,30 @@ def _prologue_axes(whole, arrays: list, shape: tuple) -> tuple | Refusal:
         closed = jax.make_jaxpr(lambda ids, *blocks: tiled(ids, (), *blocks))(ids, *blocks)
     if any(var in programs.read_by(closed.jaxpr, closed.jaxpr.outvars) for var in closed.jaxpr.invars[:2]):
         return Refusal('reads_position', "the producer reads its tile's position")
+    return axes
+
+
+def _named_axes(arrays, specs, probe: tuple, extent: tuple, names: tuple, what: str) -> tuple | Refusal:
+    """The launch axes (`names`') each of `arrays` follows by its block spec at the `probe` tile of an
+    `extent` operand, one per dimension (None for a dimension of one the tile broadcasts); the refusal where
+    one has no block or follows no launch axis tile by tile."""
+    axes = []
+    for array, spec in zip(arrays, specs, strict=True):
+        block_shape, index_map = _block_and_map(spec)
+        if block_shape is None or index_map is None:
+            return Refusal('value_unblocked', f"a {what} {array.shape} array has no block")
+        named = []
+        for block, axis, size in zip(block_shape, _followed(index_map), array.shape, strict=True):
+            if axis is not None and block == probe[axis] and size == extent[axis]:
+                named.append(names[axis])
+            elif size == 1 and block == 1:
+                named.append(None)
+            else:
+                return Refusal(
+                    'value_off_axes', f"a {what} {array.shape} array follows no launch axis tile by tile")
+        if all(axis is None for axis in named):
+            return Refusal('value_off_axes', f"a {what} {array.shape} array follows no launch axis")
+        axes.append(tuple(named))
     return tuple(axes)
 
 
@@ -910,10 +920,9 @@ def _prologue_tile(whole, types: tuple, axes: tuple, tile, *side_tiles):
     each side tile given back the dimensions of one the template squeezed (`_split`), by a broadcast:
     Mosaic GPU's layout inference finds a layout for a broadcast's dimension of one, and none for a
     reshape's. Its block spec pulled at the tile, read as `_on_tiles` reads it."""
-    shaped = [jax.lax.broadcast_in_dim(
-        side, tuple(1 if axis is None else tile.shape[PROLOGUE_AXES.index(axis)] for axis in side_axes),
-        tuple(index for index, axis in enumerate(side_axes) if axis is not None))
-        for side, side_axes in zip(side_tiles, axes, strict=True)]
+    shaped = [locality.restored(side, tuple(None if axis is None else PROLOGUE_AXES.index(axis)
+                                            for axis in side_axes), *tile.shape)
+              for side, side_axes in zip(side_tiles, axes, strict=True)]
     on_tiles = _on_tiles()
     with _unchecked(on_tiles):
         tiled, _, _ = fuser.pull_block_spec(whole, pl.BlockSpec(tile.shape, lambda row, depth: (row, depth)),
@@ -932,29 +941,14 @@ def _axes(consumer, values, acc) -> tuple | Refusal:
         return pulled
     tiled, (value_specs, acc_spec), _ = pulled
     if not _is_tile(acc_spec, probe):
-        return Refusal('product_untiled',
-                                  "the consumer reads the product at other than its tile")
-    axes = []
-    specs = jax.tree.leaves(value_specs, is_leaf=_is_spec)
-    for leaf, leaf_spec in zip(jax.tree.leaves(values), specs, strict=True):
-        block_shape, index_map = _block_and_map(leaf_spec)
-        if block_shape is None or index_map is None:
-            return Refusal('value_unblocked', f"a captured {leaf.shape} array has no block")
-        named = []
-        for block, axis, size in zip(block_shape, _followed(index_map), leaf.shape, strict=True):
-            if axis is not None and block == probe[axis] and size == acc.shape[axis]:
-                named.append(AXES[axis])
-            elif size == 1 and block == 1:
-                named.append(None)
-            else:
-                return Refusal(
-                    'value_off_axes', f"a captured {leaf.shape} array follows no launch axis tile by tile")
-        if all(axis is None for axis in named):
-            return Refusal('value_off_axes', f"a captured {leaf.shape} array follows no launch axis")
-        axes.append(tuple(named))
+        return Refusal('product_untiled', "the consumer reads the product at other than its tile")
+    axes = _named_axes(jax.tree.leaves(values), jax.tree.leaves(value_specs, is_leaf=_is_spec), probe,
+                       acc.shape, AXES, "captured")
+    if isinstance(axes, Refusal):
+        return axes
     if _reads_position(tiled, value_specs, values, probe, acc.dtype):
         return Refusal('reads_position', "the consumer reads its tile's position")
-    return tuple(axes)
+    return axes
 
 
 def _pulled(function, specs, *args):

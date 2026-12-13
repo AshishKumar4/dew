@@ -49,7 +49,10 @@ class Tiles:
     `Family.persist`'s `pingpong`; on a cluster too, its programs multicasting the blocks they read alike)
     rather than halving each tile's rows; and the registers its kernel's producer lowers to (`producers`,
     by kernel, `GMM` or `TGMM`; setmaxnreg's least where unraised), a rung its derivation raises a compile
-    found spilling at, each a certification's (`grouped_matmul._Mosaic.rungs`)."""
+    found spilling at, each a certification's (`grouped_matmul._Mosaic.rungs`); and whether a persistent
+    launch claims its tiles as it runs (`claimed`, a program a tile, `mosaic.Family.claims_tiles`) rather than
+    walk them in a fixed order over a wave of programs, which a static walk's programs drift apart from
+    (`mosaic_gpu.launched`)."""
     block_m: int
     block_n: int
     block_k: int
@@ -62,6 +65,7 @@ class Tiles:
     splits: int = 1
     swapped: bool = False
     pingpong: bool = False
+    claimed: bool = False
     producers: resources.Producers = dataclasses.field(default_factory=resources.Producers)
     staging: tuple[int, int] | None = None
 
@@ -104,6 +108,12 @@ class Tiles:
             # arrivals a program), as CUTLASS's sm90 ping-pong runs on a 2 x 1 cluster.
             raise ValueError(f"{self}: ping-pong is two consumers of a multiprocessor of a family that "
                              "takes it, its tiles unsplit")
+        if self.claimed and (self.cluster != 1 or self.splits != 1 or self.pingpong
+                             or not family.claims_tiles):
+            # A program a tile, which claims each next as it frees (`mosaic.Family.claims_tiles`): one CTA's,
+            # unsplit, its consumers sharing each tile.
+            raise ValueError(f"{self}: a claimed tile is one multiprocessor's, unsplit, of a family that "
+                             "claims its tiles")
         if self.warpgroups == 2 and self.stages < 2:
             # A stage is released a step late (an MMA in flight), so one stage would wait on itself.
             raise ValueError(f"{self}: two warpgroups stream at least two stages")
@@ -267,7 +277,16 @@ class TilesTemplate(base.Template[Tiles]):
         """The tile the launch takes the call at on `target` (`derived`), None where it takes none or the call
         is none it can run: what `eligible` asks, derived once for a caller that reads the tile too
         (`gemm._planned`)."""
+        return self.holding(ba, target, self.derivable(ba, target))
+
+    def derivable(self, ba, target) -> Tiles | None:
+        """The call's derived tile on `target` (`derived`) where the launch supports the call, None elsewhere:
+        nothing certified (`holding`)."""
         if not self._supports_ba(ba) or not self.tpu_budgeted(target):
             return None
-        tile = self.derived(ba, target)
+        return self.derived(ba, target)
+
+    def holding(self, ba, target, tile: Tiles | None) -> Tiles | None:
+        """`tile`, the call's derivation (`derivable`), where the launch runs it: on the launching device,
+        once the call certifies there (`holds`)."""
         return tile if tile is not None and (target != self.launch_target() or self.holds(ba)) else None

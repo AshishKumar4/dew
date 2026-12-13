@@ -495,13 +495,17 @@ def tril_inverse(diagonal, index):
     """`(I + D)^-1` of a strictly lower square block `D`, row by row: forward substitution. `index` is the
     block's `arange` of rows, which the caller's other masks share."""
     sub = diagonal.shape[0]
+    # The block's row and column numbers as tiles, no mask reshaped from a vector's (Mosaic TPU lays out no
+    # reshape of a boolean).
+    rows = jax.lax.broadcasted_iota(jnp.int32, (sub, sub), 0)
+    columns = jax.lax.broadcasted_iota(jnp.int32, (sub, sub), 1)
     inverse = -diagonal
     for i in range(2, sub):
-        row = jnp.sum(jnp.where((index == i)[:, None], -diagonal, 0.0), axis=0)
+        row = jnp.sum(jnp.where(rows == i, -diagonal, 0.0), axis=0)
         row = jnp.where(index < i, row, 0.0)
         row = row + jnp.sum(row[:, None] * inverse, axis=0)
-        inverse = jnp.where((index == i)[:, None], row[None, :], inverse)
-    return inverse + (index[:, None] == index[None, :])
+        inverse = jnp.where(rows == i, row[None, :], inverse)
+    return inverse + (rows == columns)
 
 
 def system(keys: Load, decay: Callable[[int, int], jax.Array], betas, count: int, columns: int,
@@ -942,9 +946,11 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *,
         return token % SUB - e
 
     def offset(e, carried):
-        bands, pair, following = carried
+        # The pair's decay at `e` carried in and the next offset's carried out, its product with this
+        # offset's decays: a product of two carries started as splats Mosaic TPU lays out replicated, and
+        # takes no relayout of the decays' tile into it.
+        bands, pair = carried
         keys, decays = shifted(e)
-        pair = pair * following
         if unit_pairs:
             keyed = _gated(keys, pair)
             terms = (_gated(row, keyed) for row in rows)
@@ -952,10 +958,10 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *,
             terms = (_band(row, keys, pair) for row in rows)
         bands = tuple(jnp.where(lane == column(e), jnp.sum(term, axis=1)[:, None], band)
                       for band, term in zip(bands, terms, strict=True))
-        return bands, pair, decays
+        return bands, pair * decays
 
     zero, one = jnp.zeros(lane.shape, jnp.float32), jnp.ones(index.shape, jnp.float32)
-    bands = jax.lax.fori_loop(0, SUB, offset, ((zero,) * len(rows), one, one))[0]
+    bands = jax.lax.fori_loop(0, SUB, offset, ((zero,) * len(rows), one))[0]
     # Each column written once, by its offset's select; a column past its row selected out once, at the end.
     return [jnp.where(token % SUB >= lane, band, 0.0) for band in bands]
 
@@ -1169,8 +1175,10 @@ def _read_product(rhs, scale: float, issue: Issue):
     fraction_bits = min(query_bits - 1, (significand - query_bits - carries) // 2)
     words, _, biased, _ = float_bits.raw_fields(rhs)
     nonfinite = biased == jnp.uint32(2 * limits.maxexp - 1)
-    largest = jnp.max(jnp.where(nonfinite, jnp.uint32(0), biased), axis=0).astype(jnp.int32)
-    distance = largest - biased.astype(jnp.int32)
+    # The biased exponents compared as int32 (Mosaic TPU reduces no unsigned integers).
+    signed = biased.astype(jnp.int32)
+    largest = jnp.max(jnp.where(nonfinite, 0, signed), axis=0)
+    distance = largest - signed
     cut = jnp.clip(distance + (significand - 1 - fraction_bits), 0, significand - 1).astype(jnp.uint32)
     grid = jax.lax.bitcast_convert_type(words & (jnp.uint32(0xFFFFFFFF) << cut), jnp.float32)
     leading = jnp.where((distance <= fraction_bits) & ~nonfinite, grid, 0.0)
@@ -1488,9 +1496,9 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
     index, _ = tile_indices(d_keys.shape)
 
     def offset(e, carried):
-        d_rows, d_keys, pair, following = carried
+        # The next offset's decay carried as `key_diagonal_bands`' is.
+        d_rows, d_keys, pair = carried
         keys, decays = behind(e)
-        pair = pair * following
         # A row before its offset reads below its sub-chunk, finite values (the staged rows below the chunk
         # zeroed), its strip zero there (`own_bands`) its terms'. The keys' terms are moved up from the rows
         # `e` below, each within its sub-chunk where selected.
@@ -1508,10 +1516,10 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
         if sheared:
             weighted = jnp.where(jnp.isfinite(summed), weighted,
                                  functools.reduce(jnp.add, (_gated(term, pair) for term in terms)))
-        return (d_rows, d_keys + jnp.where(index % sub + e < sub, lower(e, weighted), 0.0), pair, decays)
+        return (d_rows, d_keys + jnp.where(index % sub + e < sub, lower(e, weighted), 0.0), pair * decays)
 
     one = jnp.ones(index.shape, jnp.float32)
-    d_rows, d_keys, _, _ = jax.lax.fori_loop(0, sub, offset, (d_rows, d_keys, one, one))
+    d_rows, d_keys, _ = jax.lax.fori_loop(0, sub, offset, (d_rows, d_keys, one))
     return d_rows, d_keys
 
 

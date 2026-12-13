@@ -1085,6 +1085,37 @@ def test_the_decode_step_holds_every_order():
                           truth_fn=oracle, plain_fn=oracle, without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_skips_gradient_over_rows_an_explicit_axis_splits_is_placed_as_its_skip():
+    """`recurrence.skip_added`'s pullback with its values' rows split over an Explicit axis of two and its
+    skip `D` replicated: `D`'s gradient (a bias's sum over the split rows, `_skip_backward`) placed as `D` is
+    and the values' as they are, each as the unsplit pullback's."""
+    # Small integers, every product and sum exact: the split's partial sums equal the whole's sum.
+    rng = np.random.default_rng(16511)
+    value, cotangent = (jnp.asarray(rng.integers(-4, 5, (4, 8, 2, 16)), jnp.float32) for _ in range(2))
+    skip = jnp.asarray([3.0, -2.0], jnp.float32)
+
+    @jax.jit
+    def pulled(skip, value, cotangent):
+        def added(skip, value):
+            return recurrence.skip_added(jnp.zeros_like(value), skip, value, jnp.float32)
+
+        return jax.vjp(added, skip, value)[1](cotangent)
+
+    whole = pulled(skip, value, cotangent)
+    rows = jax.sharding.PartitionSpec("data")
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        placed = jax.device_put(skip, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+        values, cotangents = (jax.sharding.reshard(x, rows) for x in (value, cotangent))
+        split = pulled(placed, values, cotangents)
+        assert jax.typeof(split[0]).sharding.spec == jax.typeof(placed).sharding.spec
+        assert jax.typeof(split[1]).sharding.spec == jax.typeof(values).sharding.spec
+    for found, expected in zip(split, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
 def test_deltaformers_corrected_values_hold_every_order():
     """`deltaformer._corrected`, DeltaFormer's corrected values a step of 16 tokens at a time, its pullback a
     reverse walk over the final values (its realization's), every other order its steps' own: every order

@@ -1180,16 +1180,6 @@ def _holds_sum(placed: jax.sharding.NamedSharding | None) -> bool:
     return placed is not None and bool(placed.spec.reduced or placed.spec.unreduced)
 
 
-def resolved_sum(x: jax.Array) -> jax.Array:
-    """Materialize a partial sum before nonlinear arithmetic, keeping its Explicit dimension partitions."""
-    placed = explicit_placement(jax.typeof(x))
-    if placed is None or not _holds_sum(placed):
-        return x
-    ordinary = placed.spec.update(reduced=frozenset(), unreduced=frozenset(), unreduced_kind=None)
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, ordinary,
-                                                             memory_kind=placed.memory_kind))
-
-
 def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
                      ) -> tuple[jax.Array, jax.Array, jax.sharding.NamedSharding | None]:
     """`lhs` and `rhs`, and where a product of them over `dimension_numbers` lands, where Explicit axes split
