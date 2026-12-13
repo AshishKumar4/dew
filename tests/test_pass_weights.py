@@ -35,12 +35,6 @@ PASS_SEEDS = 64
 STEPS = 3
 """Passes the looped block runs."""
 
-INTENT = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
-EXAMPLES = [Example(state, {"team": INTENT}, {"team": label})
-            for state, label in (("charged twice", "billing"), ("site is down", "technical"),
-                                 ("how much is pro", "sales"), ("refund please", "billing"),
-                                 ("error 500", "technical"), ("upgrade cost", "sales"),
-                                 ("double charge", "billing"), ("cannot log in", "technical"))]
 
 
 def drawn(init, *inputs):
