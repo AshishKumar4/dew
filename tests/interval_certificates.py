@@ -141,8 +141,9 @@ class Lane:
     merged: int = 0
     """The parts the doubling's merges take in fp32 (`mainloop._merged`): zero for fp16, else `merged`."""
     rounded_prefix: bool = False
-    """Whether a decay a key dimension's prefix is its rounded sum alone (`mainloop.Call.prefix_limbs`), its
-    exponents half an fp32 unit further (`recurrence_witness.Exponents.of`)."""
+    """Whether a decay's prefix is one fp32 limb (`mainloop.Call.prefix_limbs`): a key dimension's rounded sum
+    alone, its exponents half an fp32 unit further; a rounded call's head decay's plain fp32 sum, each
+    position its adds' roundings (`recurrence_witness.Exponents.of`)."""
     clamped: bool = False
     """Whether its log decays are clamped at its floor before their prefix is summed (`mainloop.Call.clamped`,
     `recurrence_witness.Exponents.of`)."""

@@ -130,8 +130,10 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     (`_states_phases`)."""
     chunk, pair = call.chunk, call.pair
     if call.gated_keys:
-        # The memory, the last prefix's halves and each block's rows' halves and write gates (`_prefetched`).
-        carried = [f32(call.width, bv)] + [f32(pair, 1)] * (2 + 3 * call.pair_blocks)
+        # The memory, the last prefix's limbs and each block's rows' limbs and write gates (`_prefetched`,
+        # `Call.prefix_limbs`).
+        limbs = call.prefix_limbs
+        carried = [f32(call.width, bv)] + [f32(pair, 1)] * (limbs + (limbs + 1) * call.pair_blocks)
         gated = call.write_keys
         # The write's gate on the keys' rows (`algebra.keys_gated_carried`): a key block in fp32 and formed
         # for its product, beside the values' block as they are, and the product's own fp32 sum `[K_i, BV]`
@@ -141,7 +143,8 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
             *held_tile(values, pair, bv),
             # A block's gated keys read transposed against its values (`keys_gated_carried`'s 'write').
             *product_fragments(call, (gated, call.block, pair), (values, pair, bv))],))
-    rows = 0 if call.per_key else (2 if call.delta else 3)
+    # A decay a head's prefix limbs as the chunk's rows' vectors, and without the delta rule its write gates.
+    rows = 0 if call.per_key else call.prefix_limbs + (not call.delta)
     carried = [f32(call.width, bv)] + [f32(chunk, 4)] * rows
     if call.per_key:
         # The next chunk's last prefix, a key slice's row a limb (`_prefetched_ends`), carried across the
