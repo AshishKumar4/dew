@@ -146,7 +146,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     scaled = step_scales is not None or mx_scales is not None
     _pair_refused(tiles, family, transpose_lhs=False, exact_sums=exact_sums, scaled=scaled,
                   parts=(prologue, gather), rewritten=rewrites(family, k_major, unstaged))
-    sizes = np.asarray([k], np.int32) if dense else group_sizes.astype(jnp.int32)  # `row_tiles.static`
+    sizes = np.asarray([k], np.int32) if dense else group_sizes.astype(np.int32)  # `row_tiles.static`
     out_dtype = jnp.dtype(out_dtype)
     # A group's steps from its own first row (`boundaries.step_origin`), a split's runs' too.
     origin = step_origin(family, row_unit(family, lhs.dtype), block_k,

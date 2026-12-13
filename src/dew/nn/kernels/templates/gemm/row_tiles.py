@@ -132,60 +132,64 @@ def grouped_table(group_sizes: jax.Array, m: int, row_tile: int, first: jax.Arra
     one tile reads its matrix once. When every routed row fits one tile, each group's slot is fixed:
     its bounds come from a single running sum of the sizes (`_one_tile`). Otherwise the tiles are
     packed in group order, the slots starting at a prefix sum of the tiles before them (`_packed`).
-    The last group's interval covers any remaining rows to `m`: these tiles multiply nothing."""
-    sizes = group_sizes.astype(jnp.int32)
-    matrix = jnp.int32(0) if first is None else jnp.asarray(first, jnp.int32)
+    The last group's interval covers any remaining rows to `m`: these tiles multiply nothing. On the host
+    where the sizes are known as the call traces (`static`) and its first matrix is (none, or a constant),
+    a constant of the launch."""
+    sizes = group_sizes.astype(np.int32)
+    xp = np if static(sizes) and (first is None or static(first)) else jnp
+    matrix = xp.int32(0) if first is None else xp.asarray(first, np.int32)
     if m <= row_tile and sizes.shape[0]:
-        return _one_tile(sizes, m, matrix)
-    return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix)
+        return _one_tile(sizes, m, matrix, xp)
+    return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix, xp)
 
 
-def _one_tile(sizes: jax.Array, m: int, first: jax.Array) -> jax.Array:
+def _one_tile(sizes: jax.Array, m: int, first: jax.Array, xp=jnp) -> jax.Array:
     """One slot per group plus the tail. Empty group slots stay zero, but the final slot always
     describes the tail, even if the groups cover all rows and its interval is empty."""
-    through = lax.cumsum(sizes)
-    starts = jnp.concatenate((jnp.zeros((1,), sizes.dtype), through))
-    ends = jnp.concatenate((through, jnp.asarray([m], sizes.dtype)))
-    slots = jnp.arange(sizes.shape[0] + 1, dtype=jnp.int32)
-    active = jnp.concatenate((sizes > 0, jnp.ones((1,), jnp.bool_)))
-    entries = TileGroup(slots, starts, starts, ends, first + jnp.minimum(slots, sizes.shape[0] - 1))
-    return jnp.where(active[:, None], tables.packed(entries), 0)
+    through = np.cumsum(sizes, dtype=np.int32) if xp is np else lax.cumsum(sizes)
+    starts = xp.concatenate((xp.zeros((1,), sizes.dtype), through))
+    ends = xp.concatenate((through, xp.asarray([m], sizes.dtype)))
+    slots = xp.arange(sizes.shape[0] + 1, dtype=np.int32)
+    active = xp.concatenate((sizes > 0, xp.ones((1,), np.bool_)))
+    entries = TileGroup(slots, starts, starts, ends, first + xp.minimum(slots, sizes.shape[0] - 1))
+    return xp.where(active[:, None], tables.packed(entries, xp), 0)
 
 
-def _packed(sizes: jax.Array, m: int, tile: int, tiles: int, unit: int, first: jax.Array) -> jax.Array:
+def _packed(sizes: jax.Array, m: int, tile: int, tiles: int, unit: int, first: jax.Array,
+            xp=jnp) -> jax.Array:
     """`grouped_table`'s in general, `[tiles, 5]`: the groups' ends one prefix sum (`prefix_sums`); each
     group's tiles' count and the slots it starts and ends at two more over its tiles; each slot's entry its
     owning group's, summed over the groups (none owning it: zeros). The groups past `sizes` one more, the
-    rows to `m` past the routed ones."""
+    rows to `m` past the routed ones; in `xp`, NumPy's on the host (`grouped_table`)."""
     routed = prefix_sums(sizes)
-    total = routed[-1:] if sizes.shape[0] else jnp.zeros((1,), jnp.int32)
-    lengths = jnp.concatenate([sizes, jnp.maximum(m - total, 0)])
-    ends = jnp.concatenate([routed, jnp.maximum(m, total)])
+    total = routed[-1:] if sizes.shape[0] else xp.zeros((1,), np.int32)
+    lengths = xp.concatenate([sizes, xp.maximum(m - total, 0)]).astype(np.int32)
+    ends = xp.concatenate([routed, xp.maximum(m, total)]).astype(np.int32)
     starts = ends - lengths
-    first_rows = lax.bitwise_and(starts, jnp.int32(-unit))
+    first_rows = (starts & -unit) if xp is np else lax.bitwise_and(starts, jnp.int32(-unit))
     counts = _ceil_divided(ends - first_rows, tile) * (lengths > 0)
-    group = jnp.arange(lengths.shape[0], dtype=jnp.int32)
+    group = xp.arange(lengths.shape[0], dtype=np.int32)
     # Each group's last slot's next and its first: the tiles through it, and before it.
     through = prefix_sums(counts)
     before = through - counts
-    slot = jnp.arange(tiles, dtype=jnp.int32)[:, None, None]
+    slot = xp.arange(tiles, dtype=np.int32)[:, None, None]
     owns = (before[None, None, :] <= slot) & (slot < through[None, None, :])
-    column = jnp.arange(len(TileGroup._fields), dtype=jnp.int32)[None, :, None]
+    column = xp.arange(len(TileGroup._fields), dtype=np.int32)[None, :, None]
     entry = _columned(column, TileGroup(
         group=group[None, None, :],
         block_start=first_rows[None, None, :] + (slot - before[None, None, :]) * tile,
         group_start=starts[None, None, :], group_end=ends[None, None, :],
-        matrix=jnp.minimum(group, lengths.shape[0] - 2)[None, None, :] + first))
-    return jnp.sum(jnp.where(owns, entry, 0), axis=2, dtype=jnp.int32)
+        matrix=xp.minimum(group, lengths.shape[0] - 2)[None, None, :] + first), xp)
+    return xp.sum(xp.where(owns, entry, 0), axis=2, dtype=np.int32)
 
 
-def _columned(column: jax.Array, values: TileGroup) -> tables.Column:
+def _columned(column: jax.Array, values: TileGroup, xp=jnp) -> tables.Column:
     """Each of `values`' columns where `column` (an iota over `TileGroup`'s columns) is its own: selections by
     comparison alone, which XLA fuses into the sum reading them (`jnp.select` picks by an argmax over its
     conditions, a reduction and a selection of its own: two more kernels, row 14177's census)."""
     *rest, last = values
     for at in range(len(rest) - 1, -1, -1):
-        last = jnp.where(column == at, rest[at], last)
+        last = xp.where(column == at, rest[at], last)
     return last
 
 

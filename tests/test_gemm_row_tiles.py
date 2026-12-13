@@ -4,6 +4,7 @@
 from collections import Counter
 
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from dew.nn.kernels.templates.gemm import row_tiles
@@ -26,6 +27,19 @@ def _table_tiles(sizes, row_tile, first, within=None):
     walked = Counter((int(info.group_id), int(info.block_start), int(info.actual_start), int(info.actual_end),
                       int(info.matrix)) for info in infos if int(info.actual_size) > 0)
     return rows, table.shape[0], infos, walked
+
+
+@pytest.mark.parametrize("sizes, row_tile, first", TABLE_CASES)
+def test_a_table_of_sizes_known_as_it_traces_is_the_traced_ones_made_on_the_host(sizes, row_tile, first):
+    """`row_tiles.grouped_table` of NumPy sizes (a batched product's, known as the call traces) is NumPy's
+    own (`row_tiles.static`), entry for entry the table traced sizes make, one-tile and packed."""
+    rows = -(-sum(sizes) // row_tiles.TMA_ROWS) * row_tiles.TMA_ROWS
+    held = None if first is None else np.asarray(first, np.int32)
+    host = row_tiles.grouped_table(np.asarray(sizes, np.int32), rows, row_tile, held)
+    traced = row_tiles.grouped_table(jnp.asarray(sizes, jnp.int32), rows, row_tile,
+                                     None if first is None else jnp.int32(first))
+    assert isinstance(host, np.ndarray) and host.dtype == np.int32
+    np.testing.assert_array_equal(host, np.asarray(traced))
 
 
 @pytest.mark.parametrize("sizes, row_tile, first", TABLE_CASES)

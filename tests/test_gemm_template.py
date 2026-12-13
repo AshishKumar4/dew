@@ -11,7 +11,7 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, generations, runs
+from generation_support import INTERPRETS, generations, lowers, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
@@ -432,6 +432,29 @@ def test_a_named_kernels_derivative_pulled_after_its_block_holds_check_1():
     with generation.assumed("sm80"):
         assert_as_exact(dew, jax.jit(plain), draw, "named kernel's pullback", seeds=SEEDS,
                         truth_fn=functools.partial(plain, wide=jnp.float64))
+
+
+@lowers("sm90")
+def test_a_batched_products_training_step_launches_its_three_products_alone():
+    """A batched product (Muon's Newton-Schulz form, `gemm.batched_product`: 36 batches of 1024 x 1024 x 1024)
+    trained on a compile-only sm90: its step launches its forward, input gradient and kernel gradient and
+    nothing beside them, as XLA's own step does. Its equal groups are known as it traces, so its launches'
+    group tables are constants made on the host (`row_tiles.static`); traced, they took a prefix sum, the
+    tile table's reduction, a sort and two more fusions beside its products."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    batches, side = 36, 1024
+    operand = jax.ShapeDtypeStruct((batches, side, side), jnp.bfloat16)
+
+    def step(a, b, cotangent):
+        out, pull = jax.vjp(lambda a, b: gemm.batched_product(a, b, (2, 1)), a, b)
+        return (out, *pull(cotangent))
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        (record,) = compile_mosaic_kernels([KernelCase("batched step", lambda: (step, (operand,) * 3))], "sm90")
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    assert record["thunks"] == ["mosaic_gpu_v2"] * 3, record["thunks"]
 
 
 def test_each_dense_launch_lowers_once_however_many_layers_call_it():

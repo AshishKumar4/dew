@@ -179,6 +179,11 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     dense = group_sizes is None and layer is None
     before = _prologued(before, prologue_meaning, prologue_tiling)
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
+    # Sizes known as the call traces (NumPy's: a batched product's equal groups) its launches and its reverse
+    # mode read as they are, their tables made on the host (`row_tiles.static`), where the binder takes
+    # every operand traced: traced, a batched training step's tables took a prefix sum, a sort and three
+    # more fusions beside its products.
+    held_sizes = group_sizes if isinstance(group_sizes, np.ndarray) else None
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = out_dtypes is not None or bool(beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
@@ -189,6 +194,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     def value(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
               applied, beside, epilogue=after, dtypes=dtypes):
+        group_sizes = group_sizes if held_sizes is None else held_sizes
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         if applied is not None:
             return _gemm(applied, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
@@ -224,6 +230,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     def backward(saved, operands, cotangent, live):
         # A residual output takes no cotangent: no caller reads it.
         cotangent = (None,) * residuals + tuple(cotangent) if residuals else cotangent
+        operands = operands if held_sizes is None else (*operands[:2], held_sizes, *operands[3:])
         return _pulled(call, operands, cotangent, live, saved)
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
@@ -561,7 +568,7 @@ def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int], *,
     count = int(np.prod(batches, dtype=np.int64))
     matrices = b.reshape(count, *b.shape[-2:])
     out = gemm(a.reshape(count * rows, depth), matrices if batches else matrices[0],
-               jnp.full((count,), rows, jnp.int32) if batches else None,
+               np.full((count,), rows, np.int32) if batches else None,
                transpose_rhs=contract[1] == last, out_dtype=a.dtype, interpret_on_cpu=interpret_on_cpu)
     return out.reshape(*batches, rows, out.shape[-1])
 
@@ -748,10 +755,13 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     dense = group_sizes is None
     compute = jnp.promote_types(lhs.dtype, rhs.dtype)
-    group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+    group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables = (None, None) if gather is None else tuple(gather)
+    # Sizes known as the call traces read as they are past the binder (`gemm`'s `held_sizes`).
+    held_sizes = group_sizes if isinstance(group_sizes, np.ndarray) else None
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, *, interpret):
+        group_sizes = group_sizes if held_sizes is None else held_sizes
         tabled = any(table is not None for table in tables)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
         # An fp32 product asked above the default precision runs as its operands' bf16 parts (`_in_parts`),
@@ -2444,7 +2454,7 @@ def _grouped(lhs, rhs, group_sizes, layer=None) -> tuple[jax.Array, jax.Array | 
     stack's at `layer` (`gemm`) the layer's first, its stored groups a layer apart. Spread over every
     layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8 layers on an
     H100 took a decode step longer over 1024 groups than summing offsets."""
-    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
+    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
     stored = 1 if group_sizes is None else rhs.shape[1]
     return sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
 

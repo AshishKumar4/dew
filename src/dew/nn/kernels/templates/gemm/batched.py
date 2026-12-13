@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.nn.kernels import tuning, xla_products
 
@@ -129,7 +130,7 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
             if before is not None and after is not None:
                 lhs_flat = _broadcast_rows(lhs, axis_size, rows_each, bool(lhs_b))
                 if rhs_b:
-                    rhs_in, sizes_in = rhs[:, 0], jnp.full((axis_size,), rows_each, jnp.int32)
+                    rhs_in, sizes_in = rhs[:, 0], np.full((axis_size,), rows_each, np.int32)
                 else:
                     rhs_in, sizes_in = rhs, jnp.asarray([axis_size * rows_each], jnp.int32)
                 flat_out = run_gemm(lhs_flat, rhs_in, sizes_in, before, after, dense=not rhs_b)
@@ -163,7 +164,7 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
             if before is not None:
                 lhs_flat = _broadcast_rows(lhs, axis_size, rows_each, bool(lhs_b))
                 rhs_flat = _broadcast_rows(rhs, axis_size, rows_each, bool(rhs_b))
-                sizes_in = jnp.full((axis_size,), rows_each, jnp.int32)
+                sizes_in = np.full((axis_size,), rows_each, np.int32)
                 return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before, dense=False)[:, None, :, :], True
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, dense=dense)
 
