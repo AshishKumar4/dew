@@ -271,7 +271,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
                 # set read here against the parts that run kept, so a shared change and an edit of the row's
                 # own files at once name both. Where that run kept neither, its own change is unknown
                 # (`run_keys.UNRECORDED`), and no part is its sole one (train 1562's review: a row file
-                # edited beside constraints.txt was credited to constraints.txt alone).
+                # edited beside a shared file was credited to that file alone).
                 last = ci.recorded(ci.record_key(python, place, each), token) or {}
                 unrecorded = last.get("parts") is None or not usable_record(last, placed=placed, inline=inline)
                 own = ([ci.run_keys.UNRECORDED] if unrecorded else

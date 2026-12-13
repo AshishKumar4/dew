@@ -224,17 +224,17 @@ def test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on(ci
     assert run("GenuineIntel-6-143") == 8
     # Another commit's run between a commit's run and its retry: a file every test process reads
     # (`SHARED`) differs between them, so each has a record of its own.
-    shared = tmp_path / "constraints.txt"
+    shared, options = tmp_path / "pyproject.toml", "[tool.pytest.ini_options]\nmarkers = [\"a\"]\n"
     shared.write_text("")
     assert run("GenuineIntel-6-143") == 9
-    shared.write_text("a-package==1\n")
+    shared.write_text(options)
     assert run("GenuineIntel-6-143") == 10
     shared.write_text("")
     assert run("GenuineIntel-6-143") == 10
     monkeypatch.setenv("FAIL", "1")
     assert run("GenuineIntel-6-143", policy="off") == 11
     monkeypatch.delenv("FAIL")
-    shared.write_text("a-package==1\n")
+    shared.write_text(options)
     assert run("GenuineIntel-6-143") == 11
     shared.write_text("")
     assert run("GenuineIntel-6-143") == 12
@@ -653,10 +653,10 @@ def public_step(job):
 def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path, monkeypatch):
     """Another writer and an older success must not mask the newest trusted failure."""
     gh = tmp_path / "gh"
-    # Every page of the commit's statuses, as one list of pages (`--paginate --slurp`): here, one page.
+    # Every page of the commit's statuses, as one list of pages (`--paginate --slurp`).
     gh.write_text('#!/bin/sh\nset -eu\ntest "$1 $2 $3" = "api --paginate --slurp"\n'
                   'test "$4" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\n'
-                  'printf "[%s]" "$(cat "$RECEIPTS")"\n')
+                  'cat "$RECEIPTS"\n')
     gh.chmod(0o755)
     receipts = tmp_path / "receipts.json"
     monkeypatch.setenv("RECEIPTS", str(receipts))
@@ -669,8 +669,10 @@ def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path, mo
 
     step = public_step("fleet")
     for state in ("failure", "error", "success"):
-        receipts.write_text(json.dumps([item("outside", "success"), item("AshishKumar4", state),
-                                        item("AshishKumar4", "success")]))
+        # A first page of another writer's and another context's alone; the trusted ones next, newest first.
+        other = [item("outside", "success"), {**item("AshishKumar4", "success"), "context": "x"}]
+        trusted = [item("AshishKumar4", state), item("AshishKumar4", "success")]
+        receipts.write_text(json.dumps([other, trusted]))
         result = subprocess.run(["bash", "-c", step], capture_output=True, text=True, timeout=4)
         assert result.returncode == int(state != "success")
 
