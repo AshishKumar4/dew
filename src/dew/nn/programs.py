@@ -804,13 +804,13 @@ def _moved_whole(equation: jcore.JaxprEqn, held: frozenset, readers: Mapping) ->
     into its results, and joins none with a value outside `held` or one read elsewhere: the cotangent of
     each element is then the one of the result it moved to (`narrow_reads`' `alone`)."""
     operands = [atom for atom in equation.invars if isinstance(atom, jcore.Var)]
-    shapes = [atom.aval for atom in (*operands, *equation.outvars)]
-    if len(operands) != len(equation.invars) or not all(isinstance(aval, ShapedArray) for aval in shapes):
+    avals = [atom.aval for atom in (*operands, *equation.outvars)]
+    sizes = [math.prod(aval.shape) for aval in avals if isinstance(aval, ShapedArray)]
+    if len(operands) != len(equation.invars) or len(sizes) != len(avals):
         return False
     if len(equation.outvars) != len(operands) and len(operands) > 1 and not all(
             operand in held and _read_once(readers, operand) for operand in operands):
         return False
-    sizes = [math.prod(aval.shape) for aval in shapes]
     return sum(sizes[:len(operands)]) == sum(sizes[len(operands):])
 
 
