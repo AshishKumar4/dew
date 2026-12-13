@@ -113,7 +113,7 @@ def test_the_models_run_their_gpu_kernels_as_a_users_process_does():
 
 @pytest.mark.mesh(devices=2)
 def test_the_gpus_train_a_gathered_loops_experts_over_nccl():
-    """A gathered loop's experts over the GPUs' NCCL (`test_loop.gathered_experts_move_once`), each cell
+    """A gathered loop's experts over the GPUs' NCCL (`test_loop.gathered_matrices_move_once`), each cell
     skipped where this process sees fewer GPUs than it reads: FSDP's narrow gathers and their reduce-scatters
     and an expert exchange's ragged all-to-all on two, an exchange of a whole copy on four."""
     import jax
@@ -121,12 +121,12 @@ def test_the_gpus_train_a_gathered_loops_experts_over_nccl():
     four = jax.default_backend() == "gpu" and jax.device_count() >= 4
     run_cells([
         Cell("a gathered loop's experts over FSDP on two GPUs",
-             on_two_gpus(functools.partial(loop.gathered_experts_move_once, {"fsdp": 2}, 2))),
+             on_two_gpus(functools.partial(loop.gathered_matrices_move_once, {"fsdp": 2}, 2))),
         Cell("an expert exchange on two GPUs",
-             on_two_gpus(functools.partial(loop.gathered_experts_move_once, {"expert": 2}, 2))),
+             on_two_gpus(functools.partial(loop.gathered_matrices_move_once, {"expert": 2}, 2))),
         Cell("a gathered loop's expert exchange on four GPUs",
              when(four, "needs four GPUs",
-                  functools.partial(loop.gathered_experts_move_once, {"expert": 2, "fsdp": 2}, 4))),
+                  functools.partial(loop.gathered_matrices_move_once, {"expert": 2, "fsdp": 2}, 4))),
     ])
 
 
