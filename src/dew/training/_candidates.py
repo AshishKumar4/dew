@@ -22,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew import newton_schulz
+from dew import _cache, newton_schulz
 from dew.algebra.program import traced_as
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
@@ -240,8 +240,9 @@ program let go drops its steps without reading any other's (`forget_program`).""
 _BY_LOWERING: dict[int, Hashable] = {}
 """The key of each kept step by its lowering's identity (`forget_unplanned`)."""
 _KEEPING = threading.Lock()
-_MADE: contextvars.ContextVar[list[Hashable] | None] = contextvars.ContextVar("made_steps", default=None)
-"""The keys of the steps kept while `keeping_last` runs, its caller's."""
+_MADE: contextvars.ContextVar[list[Hashable] | None] = _cache.untraced(
+    contextvars.ContextVar("made_steps", default=None))
+"""The keys of the steps kept while `keeping_last` runs, its caller's: no trace reads it (`untraced`)."""
 _LOWERABLE: collections.OrderedDict[Hashable, tuple[Candidate, _Traced]] = collections.OrderedDict()
 """The kept steps whose lowerings were let go (`forget_unplanned`, `forget_program`), the latest
 `KEPT_CANDIDATES`, each its candidate without its program and its trace: a candidate an equal trainer asks for
@@ -306,20 +307,21 @@ def keeping_last[T](make: Callable[[], T], kept: Callable[[T], jax.stages.Lowere
     after a spill, whose module holds every kernel's, gigabytes a step of a large model's, which no reader
     asks again; the one it leaves counted its caller's, where one keeps the steps it makes too."""
     made: list[Hashable] = []
-    token = _MADE.set(made)
+    token, last = _MADE.set(made), None
     try:
         value = make()
+        last = kept(value)
+        return value
     finally:
+        # Every step it made let go where it raised.
         _MADE.reset(token)
-    last = kept(value)
-    with _KEEPING:
-        for key in made:
-            held = _CANDIDATES.get(key)
-            if held is not None and held.candidate.program is not last:
-                _dropped(key, lowerable=True)
-            elif held is not None and (outer := _MADE.get()) is not None:
-                outer.append(key)
-    return value
+        with _KEEPING:
+            for key in made:
+                held = _CANDIDATES.get(key)
+                if held is not None and (last is None or held.candidate.program is not last):
+                    _dropped(key, lowerable=True)
+                elif held is not None and (outer := _MADE.get()) is not None:
+                    outer.append(key)
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
