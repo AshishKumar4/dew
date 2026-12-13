@@ -417,7 +417,7 @@ class Stated:
         from jax.extend.mlir import ir
         from jax.extend.mlir.dialects import sdy, stablehlo
 
-        def into(exchange: bool, attribute) -> None:
+        def into(attribute, *, exchange: bool) -> None:
             held, target = attribute.maybe_downcast(), self.exchanges if exchange else self.groups
             if isinstance(held, ir.DenseIntElementsAttr) and np.array(held).ndim == 2:
                 # A group's padding (-1, where its groups are of unequal sizes) is no device.
@@ -432,12 +432,13 @@ class Stated:
             if len(refs) != len(stated) or any(ref.sub_axis_info is not None for ref in refs):
                 self.undecoded = True
                 return
-            axes = tuple(ref.name for ref in refs)
-            if ir.FlatSymbolRefAttr.isinstance(grouped.mesh):
-                self.along.append((exchange, ir.FlatSymbolRefAttr(grouped.mesh).value, axes))
+            axes, named = tuple(ref.name for ref in refs), grouped.mesh.maybe_downcast()
+            if isinstance(named, ir.FlatSymbolRefAttr):
+                self.along.append((exchange, named.value, axes))
                 return
             mesh = stablehlo.MeshAttr(grouped.mesh)
-            sizes = {axis.name: axis.size for axis in map(stablehlo.MeshAxisAttr, ir.ArrayAttr(mesh.axes))}
+            inline = (stablehlo.MeshAxisAttr(each) for each in ir.ArrayAttr(mesh.axes))
+            sizes = {axis.name: axis.size for axis in inline}
             rows = None if mesh.device_ids is not None else _along(sizes, axes)
             self.undecoded |= rows is None
             target.update(rows or ())
@@ -445,12 +446,12 @@ class Stated:
         named, attributes = op.name, op.attributes
         if named == "sdy.mesh":
             mesh = sdy.MeshAttr(attributes["mesh"])
-            sizes = {axis.name: axis.size for axis in map(sdy.MeshAxisAttr, mesh.axes)}
+            sizes = {axis.name: axis.size for axis in (sdy.MeshAxisAttr(each) for each in mesh.axes)}
             self.meshes[ir.StringAttr(attributes["sym_name"]).value] = None if mesh.device_ids else sizes
         elif named in ("stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter"):
-            into(False, attributes["replica_groups"])
+            into(attributes["replica_groups"], exchange=False)
         elif named == "stablehlo.all_to_all":
-            into(True, attributes["replica_groups"])
+            into(attributes["replica_groups"], exchange=True)
         elif named == "stablehlo.collective_permute":
             held = attributes["source_target_pairs"].maybe_downcast()
             if isinstance(held, ir.DenseIntElementsAttr) and np.array(held).ndim == 2:
@@ -461,7 +462,7 @@ class Stated:
             # Its groups in its backend config, a dictionary (`jax.lax.ragged_all_to_all`'s lowering).
             config = attributes["backend_config"].maybe_downcast() if "backend_config" in attributes else None
             if isinstance(config, ir.DictAttr) and "replica_groups" in config:
-                into(True, config["replica_groups"])
+                into(config["replica_groups"], exchange=True)
             else:
                 self.undecoded = True
 
