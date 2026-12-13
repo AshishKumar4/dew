@@ -1350,13 +1350,17 @@ def _chosen(condition: bool, chosen, otherwise):
 
 def alike_places(family: mosaic.Family, consumers: int, *, turning: bool = False,
                  asymmetric: bool = False) -> tuple[tuple[int, ...], ...] | None:
-    """Symmetric warpgroup classes for `Stated.alike` on producer-fed warpgroup MMA launches."""
+    """Symmetric warpgroup classes for `Stated.alike`: the consumers of a producer-fed warpgroup MMA launch,
+    or of a forward whose products a role of their own issues (`placed.Tcgen05Placed`'s rows, its issuer's
+    warp in a warpgroup past them), each walking its own steps, every other warpgroup its own class; a walk
+    whose first consumer alone copies or stores is `asymmetric`."""
     from dew.nn.kernels.templates import mosaic_sm90
 
-    if (consumers <= 1 or turning or asymmetric or not isinstance(family, mosaic_sm90.Wgmma)
-            or family.feeds_itself or family.pairs_product):
+    symmetric = family.places_on_role or (isinstance(family, mosaic_sm90.Wgmma) and not family.feeds_itself)
+    if consumers <= 1 or turning or asymmetric or not symmetric or family.pairs_product:
         return None
-    total = sum(role.count for role in family.roles(consumers).roles if not role.warp)
+    total = (family.warpgroups(consumers) if family.places_on_role
+             else sum(role.count for role in family.roles(consumers).roles if not role.warp))
     return (tuple(range(consumers)), *((index,) for index in range(consumers, total)))
 
 

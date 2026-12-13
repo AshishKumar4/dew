@@ -19,6 +19,7 @@ from dew.nn.kernels.templates import (
     attention_mosaic_forward as fwd,
     axes,
     corrections,
+    exponentials,
     handoffs,
     mosaic,
     persistent as persisting,
@@ -442,16 +443,15 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     if programs is not None:
         grid, grid_names = (min(math.prod(grid), programs),), ("tiles",)
     # Whole tiles segment apart from masked ones on plain causal inference; persistent launches state visits.
+    alike = alike_places(family, consumers, asymmetric=decides or bool(joined),
+                         turning=turns or (fwd.pairs_turns(family, tiles) and program.deferred))
     cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
                                 training=training, counted=counted, shared_by=shared_by, splits=splits,
                                 segmented=(segmented and not (training or peaks or decides or certified
                                                               or programs is not None)
                                            and not program.ahead and spec.form == "causal"), parts=parts,
                                 programs=grid[0] if programs is not None else None, queries=queries,
-                                alike=alike_places(family, consumers,
-                                                   turning=turns or (fwd.pairs_turns(family, tiles)
-                                                                     and program.deferred),
-                                                   asymmetric=decides or bool(joined)))
+                                alike=alike)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
                        magnitudes=(spec.headroom or decides) and not peaks and read.hooked.magnitudes is None,
                        joined=joined)
@@ -466,7 +466,7 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                          interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
                          model_flops=model, registers=resources.Counted(registers), shared=shared, tmem=tmem,
                          reducing_warpgroups=reduced, reduces=reduces, joined=joined,
-                         emulated=emulated_unit(spec, family, query.dtype, parts))(
+                         emulated=emulated_unit(spec, family, query.dtype, parts, alike))(
                              query_in, key, value, *leaves)
 
 
@@ -475,17 +475,19 @@ EMULATED_UNIT = 16
 of every family's accumulator layout."""
 
 
-def emulated_unit(spec: algebra.Forward, family: mosaic.Family, dtype, parts: int) -> int:
-    """The column group a launch's exponentials split at between the special-function units and the fp32
-    lanes (`exponentials.split_launch`, FlashAttention 4's mix), as many groups as its own step derives: a
-    fast form's base-2 walk over 16-bit operands alone, whose weights its products read in 16 bits, on a
-    family whose sums stay in tensor memory (`scopes_products`, tcgen05's); an accurate form, fp32 operands
-    and their parts, and a family carrying its sums in registers keep the special-function units'
-    exponential (0): an H100's width-256 training walk on three consumers asked ptxas 158 of its 128
-    registers once its lanes took the emulation's polynomial (C7602)."""
+def emulated_unit(spec: algebra.Forward, family: mosaic.Family, dtype, parts: int,
+                  alike: tuple[tuple[int, ...], ...] | None) -> exponentials.Emulation | None:
+    """How a launch's exponentials split between the special-function units and the fp32 lanes
+    (`exponentials.split_launch`, FlashAttention 4's mix), at `EMULATED_UNIT` columns, as many groups as its
+    own step derives with its warpgroups' classes `alike` (`alike_places`, its cost's or not): a fast form's
+    base-2 walk over 16-bit operands alone, whose weights its products read in 16 bits, on a family whose
+    sums stay in tensor memory (`scopes_products`, tcgen05's); an accurate form, fp32 operands and their
+    parts, and a family carrying its sums in registers keep the special-function units' exponential (None):
+    an H100's width-256 training walk on three consumers asked ptxas 158 of its 128 registers once its lanes
+    took the emulation's polynomial (C7602)."""
     held = (spec.approximate and spec.base2 and parts == 1 and jnp.dtype(dtype).itemsize == 2
             and scopes_products(family))
-    return EMULATED_UNIT if held else 0
+    return exponentials.Emulation(EMULATED_UNIT, alike) if held else None
 
 
 def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,

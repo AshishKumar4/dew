@@ -102,6 +102,20 @@ def test_an_anchored_rows_walk_counts_its_model_flops_once():
         assert _counted(trained, query, key, key, generation_name="sm100")[0] == forward
 
 
+def test_a_two_consumer_rows_walk_counts_each_product_once():
+    """A B200's forward on `tcgen05.rows` over two consumers, its issuer issuing both's products a key tile
+    and marking each consumer's step (the steps its launch states, `TileWalk.holders`), states its hardware
+    FLOPs as its products issue them: each consumer's logits and weighted values once a key tile."""
+    rows, queries, keys, heads, width = 1, 512, 256, 2, 64
+    query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((rows, keys, heads, width), jnp.bfloat16)
+    spans = template.spans(queries, keys, rows)
+    issued = 2 * rows * heads * queries * keys * (2 * width)
+    with generation.assumed("sm100"), _pinned(attention_mosaic.Tiles(128, 64, 2, 2, family="tcgen05.rows")):
+        assert _counted(lambda q, k, v: attention_mosaic.forward(q, k, v, spans), query, key, key,
+                        generation_name="sm100") == (issued, issued)
+
+
 def test_common_persistent_and_fp32_mosaic_flops():
     """Common-walk `wgmma.fed` backward, persistent visit counts, and fp32 bf16-part hardware FLOPs."""
     block, width = 64, 64

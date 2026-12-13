@@ -372,14 +372,17 @@ class Tcgen05Placed(Tcgen05Rings):
 
         def each(index, turn: int, consumer: int, issue: Callable[[jax.Array, int], None]) -> None:
             # A consumer's product of step `index`: at the program's own turn where it walks every step (one
-            # consumer's), else where its walk takes the step, at its own step's parity.
+            # consumer's), else where its walk takes the step, at its own step's parity: one branch of the two
+            # parities, which a count of its work takes once (`emission`'s envelope of a conditional's arms,
+            # where two guarded issues each counted their product: a B200's two-consumer step read twice its
+            # products a key tile).
             start, end = reaches[consumer]
             if len(lefts) == 1:
                 issue(index - start, turn)
                 return
             n = index - start
-            for own in (0, 1):
-                pl.when((index >= start) & (index < end) & (n % 2 == own))(lambda own=own: issue(n, own))
+            pl.when((index >= start) & (index < end))(
+                lambda: lax.cond(n % 2 == 0, lambda: issue(n, 0), lambda: issue(n, 1)))
 
         def score(index, turn: int) -> None:
             ring = keys.turn(index - first)
@@ -418,7 +421,7 @@ class Tcgen05Placed(Tcgen05Rings):
                 start, end = reaches[c]
                 pl.when(start < end)(
                     lambda c=c: plgpu.async_copy_smem_to_tmem(lefts[c][scores.left], found[QUERY][c]))
-        rings.looped(issued(score, weigh, lo, hi), None, ())
+        rings.looped(issued(score, weigh, lo, hi, marks=len(lefts)), None, ())
 
     def stored_row(self, vector: jax.Array, smem) -> jax.Array:
         """`vector` `[rows]` in the epilogue's row layout (`STORED.reduce(1)`), relayed through `smem` once
@@ -475,37 +478,43 @@ def placed_products(products: Sequence[mosaic.Product]) -> tuple[mosaic.Product,
     return ahead[0], given[0]
 
 
-def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[rings.Loop, ...]:
+def issued(score: Callable, weigh: Callable, lo, hi, *, marks: int = 1) -> tuple[rings.Loop, ...]:
     """The issuer's walk of steps `lo` to `hi` (`Tcgen05Placed.issuing`) as the loops it runs in turn
     (`rings.Loop`): each step's next logits `score(index + 1, turn)` before its weighted values
     `weigh(index, turn)`, its turn (its parity among its two tiles) a constant; the first step with its own
     logits too, then two steps a trip, an odd count's step before its last, the last's weighted values alone.
-    Each step's weighted values marked (`mosaic.stepped`) so a count of work by emission reads a step a mark,
-    the first step's two logits and the last's none read as its steady step's (`emitted.Role.step`)."""
+    Each step's weighted values marked (`mosaic.step_index`) so a count of work by emission reads a step a
+    mark, `marks` of them where a step issues as many consumers' products (a step of each consumer's walk, as
+    the launch states its steps, `TileWalk.holders`); the first step's two logits and the last's none read as
+    its steady step's (`emitted.Role.step`)."""
     count = hi - lo
-    ((weigh, _, _),) = mosaic.stepped(((weigh, lo, hi),))
+
+    def weighed(index, turn: int) -> None:
+        for _ in range(marks):
+            index = mosaic.step_index(index)
+        weigh(index, turn)
 
     def opening(index, carry, accumulators):
         score(index, 0)
         pl.when(index + 1 < hi)(lambda: score(index + 1, 1))
-        weigh(index, 0)
+        weighed(index, 0)
         return carry, accumulators
 
     def trip(pair, carry, accumulators):
         index = lo + 1 + 2 * pair
         score(index + 1, 0)
-        weigh(index, 1)
+        weighed(index, 1)
         score(index + 2, 1)
-        weigh(index + 1, 0)
+        weighed(index + 1, 0)
         return carry, accumulators
 
     def odd(_, carry, accumulators):
         score(hi - 1, 0)
-        weigh(hi - 2, 1)
+        weighed(hi - 2, 1)
         return carry, accumulators
 
     def last(_, carry, accumulators):
-        lax.cond(count % 2 == 0, lambda: weigh(hi - 1, 1), lambda: weigh(hi - 1, 0))
+        lax.cond(count % 2 == 0, lambda: weighed(hi - 1, 1), lambda: weighed(hi - 1, 0))
         return carry, accumulators
 
     return (rings.Loop(opening, lo, jnp.minimum(lo + 1, hi)),

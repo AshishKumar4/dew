@@ -10,6 +10,7 @@ import dataclasses
 import functools
 import operator
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -129,19 +130,29 @@ def split_exponentials(jaxpr: jcore.Jaxpr, emulated: Callable[[int], int]) -> jc
     return program(jaxpr)
 
 
+class Emulation(NamedTuple):
+    """A launch's split of its exponentials (`split_launch`'s arguments, `mosaic.kernel`'s `emulated`): at
+    whole groups of `unit` columns, as many as its step derives with its warpgroups' classes `alike`
+    (`derived_split`), which its launch states whether or not its cost states its walk (a spans call's)."""
 
-def split_launch(launch, unit: int):
+    unit: int
+    alike: tuple[tuple[int, ...], ...] | None = None
+
+
+def split_launch(launch, unit: int, alike: tuple[tuple[int, ...], ...] | None = None):
     """`launch` (a built kernel's call) binding its kernel with the exponentials of its body's tiles split
     (`split_exponentials`) at whole groups of `unit` columns, as many as its own step derives
-    (`derived_split`): the call traced once at its operands, as binding it traces its body, and its kernel
-    bound with that body rewritten, no part of it traced again (a body's products and arrivals issued once,
-    its Python state touched once); `launch` itself where `unit` is 0. `mosaic.kernel` builds every launch
-    through it, so a derived form's own exponential splits where no call site reaches it."""
+    (`derived_split`, its warpgroups' classes `alike`, `Emulation`'s): the call
+    traced once at its operands, as binding it traces its body, and its kernel bound with that body
+    rewritten, no part of it traced again (a body's products and arrivals issued once, its Python state
+    touched once); `launch` itself where `unit` is 0. `mosaic.kernel` builds every launch through it, so a
+    derived form's own exponential splits where no call site reaches it."""
     if unit <= 0:
         return launch
 
     def bodies_split(eqn):
-        if eqn.primitive not in programs.NATIVE_KERNELS or (emulated := derived_split(eqn, unit)) is None:
+        if (eqn.primitive not in programs.NATIVE_KERNELS
+                or (emulated := derived_split(eqn, unit, alike)) is None):
             return None
         return eqn.replace(params=programs.with_bodies(
             eqn.params, functools.partial(split_exponentials, emulated=emulated)))
@@ -156,21 +167,35 @@ def split_launch(launch, unit: int):
     return split
 
 
-def derived_split(kernel, unit: int) -> Callable[[int], int] | None:
+def derived_split(kernel, unit: int, alike: tuple[tuple[int, ...], ...] | None = None
+                  ) -> Callable[[int], int] | None:
     """The columns of a `columns`-wide fp32 tile's exponential in `kernel`'s body (a kernel equation) that
     `exp2_split` emulates (`emulated_columns`, at multiples of `unit`) beside the other work its walk's step
-    does an exponential: that step as the counter counts it (`emission.emitted_of`), its exponentials'
-    special-function work aside, over those exponentials. None where its step takes no exponential (a walk of
-    its peaks alone), or where it runs over a mesh of warps, which the counter reads only nested in a
-    kernel's: either body splits nothing. A function of the body and the target alone, as the kernel's name
-    and identity are."""
+    does an exponential: one of its stated steps as the counter counts it (`emission.emitted_of`), each
+    warpgroup's step at its share of them (`_shares`: a class of `alike` warpgroups walks the steps between
+    them, two consumers each walking its own query tile half of them, and their issuer, marking each
+    consumer's step, every one), its exponentials' special-function work aside, over those exponentials. None
+    where its step takes no exponential (a walk of its peaks alone), or where it runs over a mesh of warps,
+    which the counter reads only nested in a kernel's: either body splits nothing. A function of the body,
+    its classes and the target alone, as the kernel's name and identity are."""
     if kernel.primitive is mpmd.mpmd_map_p and isinstance(kernel.params["meshes"][0], gpu_core.WarpMesh):
         return None
     target = generation.gpu_target()
-    counted = emission.emitted_of(kernel, cost.Stated(steps=1.0), forms=operation_work.APPROXIMATE_FORMS)
-    step = sum((work for work in counted.stepped if work is not None), cost.Work())
+    counted = emission.emitted_of(kernel, cost.Stated(steps=1.0, alike=alike),
+                                  forms=operation_work.APPROXIMATE_FORMS)
+    step = sum((cost.repeated(work, share) for work, share in zip(counted.stepped, _shares(counted, alike),
+                                                                    strict=True) if work is not None),
+               cost.Work())
     if not step.exponentials:
         return None
     other = cost.repeated(dataclasses.replace(step, exponentials=0.0), 1.0 / step.exponentials)
     # Its every step's tile of a width (a peeled, a paired and a last step's alike) derived once.
     return functools.cache(functools.partial(emulated_columns, target, other=other, unit=unit))
+
+
+def _shares(counted, alike: tuple[tuple[int, ...], ...] | None) -> tuple[float, ...]:
+    """Each of `counted`'s places' share of its launch's stated steps (`derived_split`): a place of a class
+    of `alike` (`cost.Stated.alike`) walks one of every as many steps as its class has places, the steps its
+    launch states each's own walk (`TileWalk.holders`); any other place every step."""
+    sizes = {at: len(group) for group in alike or () for at in group}
+    return tuple(1.0 / sizes.get(at, 1) for at in range(len(counted.roles)))

@@ -28,6 +28,7 @@ from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     axes,
     emission,
+    exponentials,
     handoffs,
     mosaic,
     outputs as stated_outputs,
@@ -339,12 +340,12 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = (), roles: bool = False,
-               emulated: int = 0) -> Callable:
+               emulated: exponentials.Emulation | None = None) -> Callable:
         handoffs.runs_alone(self.name, joined)
         # A program a core, its operands and outputs left in HBM for its walks' copies; no cluster, and no
         # view prefetched ahead of a wait (a GPU's dependent launch); its compiler holds its values, no
         # register budget (`budgets_registers`), and a TPU core's exponentials no special-function units to
-        # share with its lanes (`emulated` 0).
+        # share with its lanes (`emulated` none).
         del reducing_warpgroups, resident, registers, producer, shared, tmem, moves, emulated
         del reduces
         if prefetched is not None or roles:
