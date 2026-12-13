@@ -398,8 +398,8 @@ def chunk_fwd_o(q, v, g, a, h, *, scale: float, g_lo, chunk: int = 64, spans: Se
     `[B, T, H, K]`, `v` the corrected values `[B, T, HV, V]`, `g` the base-2 cumulated decay `[B, T, HV,
     K]`, `a` `Aqk` `[B, T, HV, BT]`, `h` the memories the chunks enter at their slots
     (`fla_gdn.chunk_fwd_h`'s), `g_lo` the decay's fraction beside `g`'s whole part (`algebra.separated`)."""
-    return spanned(_CHUNK_FWD_O, q, v, g, g_lo, a, h, chunk=chunk, spans=spans, scale=scale,
-                   interpret=interpret, wide=wide)
+    spans = sequences(*q.shape[:2], chunk=chunk) if spans is None else spans
+    return _CHUNK_FWD_O(q, v, g, g_lo, a, h, *spans, chunk=chunk, scale=scale, interpret=interpret, wide=wide)
 
 
 def _dav_kernel(chunk_ref, v_ref, do_ref, a_ref, dv_ref, da_ref, *, chunk: int, aligned: bool, scale: float,
