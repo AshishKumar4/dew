@@ -610,8 +610,10 @@ def _skip_forward(skip, value):
 def _skip_backward(saved, operands, grad, live):
     del operands
     skip, value = saved
-    # Placed as `D` is where an Explicit axis splits the rows it sums (a data-parallel layout's hybrid).
-    summed = placed_like(fp32_sum(grad * value, (*range(value.ndim - 2), value.ndim - 1)), skip)
+    # Each token's products summed over its values, then over the tokens; placed as `D` is where an Explicit
+    # axis splits the rows it sums (a data-parallel layout's hybrid).
+    tokens = jnp.sum(grad * value, axis=-1)
+    summed = placed_like(fp32_sum(tokens, tuple(range(value.ndim - 2))), skip)
     # `D`'s gradient formed in its dtype before the value's cotangent leaves (row 6027).
     d_value, d_skip = with_gradients_formed((grad * skip[:, None]).astype(value.dtype),
                                             summed.astype(skip.dtype))
@@ -621,12 +623,14 @@ def _skip_backward(saved, operands, grad, live):
 _skip = bind(Statement("test_the_decode_step_holds_every_order", meaning=_skip_product),
              Realization(_skip_product, forward=_skip_forward, pulled=_skip_backward))
 """`D v` (`_skip_product`) bound by its meaning (`derivatives.bind`), its first-order reverse its own
-(`_skip_backward`), forward mode and every higher order the product's: its gradient in `D` a bias's, every
-token's and value's product summed by the backend's reduction (`precision.fp32_sum`), a CPU's in float64
-where Dew's tests widen its arithmetic, rather than XLA:CPU's reduction or a contraction of them in fp32,
-whose roundings grow with the tokens summed (Mamba2's rated decay, test_recurrence_stability; a MIMO call
-through the TPU route, test_ssd_kernel's turned calls). A custom VJP alone refused `jax.jvp` through a
-decode step's reference."""
+(`_skip_backward`), forward mode and every higher order the product's: its gradient in `D` a bias's, each
+token's products summed over its values and those sums over the tokens by the backend's reduction
+(`precision.fp32_sum`, a CPU's in float64 where Dew's tests widen its arithmetic), the template's own form
+(`mainloop_backward._sum_skip_bands`: a token's value columns, then its tokens compensated): neither held to
+a finer sum than its own. XLA:CPU's reduction of every product at once, or a contraction of them in fp32,
+rounds with the tokens summed (Mamba2's rated decay, test_recurrence_stability; a MIMO call through the TPU
+route, test_ssd_kernel's turned calls). A custom VJP alone refused `jax.jvp` through a decode step's
+reference."""
 
 
 def normed(hooks: Hooks, out, given: dict, work, *, dtype=None, axes=None):
