@@ -5,6 +5,7 @@ position saved and resumed as its own; every batch says the phase it was read in
 
 import contextlib
 import dataclasses
+import functools
 import itertools
 import json
 import threading
