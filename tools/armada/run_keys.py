@@ -42,9 +42,11 @@ session, records, followed, digests, grading, costs, cuts, rows = (
     loaded(HERE / f"{name}.py")
     for name in ("session", "records", "followed", "digests", "grading", "costs", "cuts", "rows"))
 invocation = session.invocation
-(store, record_key, green_key, main_key, baseline_key, Unread, UNREAD, epoch, begun, recorded, written) = (
+(store, record_key, green_key, main_key, baseline_key, Unread, UNREAD, epoch, begun, recorded, written,
+ red_key) = (
     records.store, records.record_key, records.green_key, records.main_key, records.baseline_key,
-    records.Unread, records.UNREAD, records.epoch, records.begun, records.recorded, records.written)
+    records.Unread, records.UNREAD, records.epoch, records.begun, records.recorded, records.written,
+    records.red_key)
 parsed_row, cut_of, units = rows.parsed_row, rows.cut_of, digests.units
 prepares = loaded(HERE / "prepares.py")
 VARIED = rows.VARIED
@@ -792,28 +794,19 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         # A dry prepare's group of a file whose collection is not its record's (`unkeyed`, split.py) keeps no key:
         # the plan, which cuts by the record alone, cuts the file otherwise (`prepares.prepared_cut`).
         key = hashed(common, parts) if green and file not in unkeyed and parts is not None else None
-        # A red run begins the row's next epoch first, so every green run recorded before it stands no
-        # more (`epoch`); a green one keeps the epoch it ran in, begun where the row has none, or none where
-        # neither was read or written.
-        # A red run's revocation is never cut off by `until`: a red not rotating its row's epoch would leave
-        # an earlier green standing, reused as if no red had run.
-        bound = until if row_["exitCode"] == 0 else None
-        try:
-            current, tag = epoch(python, row_["name"], held, common, token, bound)
-        except Unread:
-            current, tag = UNREAD, None
-        if row_["exitCode"] != 0:
-            if current == UNREAD or begun(python, row_["name"], held, common, token, after=tag) == UNREAD:
-                continue
-            current = None
-        elif began_in is not None and (began_in.get(row_["name"], UNREAD) == UNREAD
-                                       or began_in[row_["name"]] != current):
-            # Not the epoch it began in (a red's rotation while it ran, or one unread): no green of it stands.
+        ran_in = epoch_ran_in(python, row_, held, common, token, began_in, until)
+        if ran_in is None:
             continue
-        elif current is None:
-            current = begun(python, row_["name"], held, common, token, fresh_only=True, until=until)
+        current, revoker = ran_in
         if parts is None and ran["depends"] is not None:
             parts = key_parts(name, split, ran["depends"])
+        if revoker is not None and parts is not None:
+            # What the red that began this epoch ran on, on its own tree: a later lookup lets an earlier
+            # green stand past it only where some of it differs there (planning.py's `outlasts`); none
+            # kept, it revokes.
+            evidence = {"depends": ran["depends"], "parts": part_digests(parts)}
+            written(red_key(python, row_["name"], held, revoker), token, json.dumps(evidence).encode(),
+                    until=until)
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
         # A pending publication belongs to this execution, not to a reusable stored row.
         kept_row = {k: v for k, v in row_.items() if k != "prepare_publication"} if due(row_) else row_
@@ -829,6 +822,8 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
                            "epoch": current}).encode()
         ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
         kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
+        if kept_green and key is not None:
+            written(records.last_green_key(python, row_["name"], held, common), token, body, until=until)
         if key is not None and row_["name"] not in unnamed:
             if due(row_):
                 if kept_green and not baselined(python, row_["name"], held, row_, green=key):
@@ -836,6 +831,34 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             elif current not in (None, UNREAD):
                 result_pointer(row_, held, key, retry=None if kept_green else body)
     return unnamed
+
+
+def epoch_ran_in(python: str, row_: dict, held: str, common: str, token: str,
+                 began_in: Mapping[str, str | None] | None,
+                 until: float | None) -> tuple[str | None, str | None] | None:
+    """The epoch run `row_` records and the epoch its red began (`epoch`, `begun`), or None where it records
+    none that stands. A red run begins the row's next epoch first, so every green run recorded before it
+    stands no more but where it ran on other inputs (planning.py's `outlasts`); a green one keeps the epoch
+    it ran in, begun where the row has none, none where neither was read or written, or where it is not the
+    epoch it began in (a red's rotation while it ran, or one unread: `began_in`). A red run's revocation is
+    never cut off by `until`: a red not rotating its row's epoch would leave an earlier green standing,
+    reused as if no red had run."""
+    red = row_["exitCode"] != 0
+    try:
+        current, tag = epoch(python, row_["name"], held, common, token, None if red else until)
+    except Unread:
+        current, tag = UNREAD, None
+    if red:
+        if current == UNREAD:
+            return None
+        revoker = begun(python, row_["name"], held, common, token, after=tag, prior=current)
+        return None if revoker == UNREAD else (None, revoker)
+    if began_in is not None and (began_in.get(row_["name"], UNREAD) == UNREAD
+                                 or began_in[row_["name"]] != current):
+        return None
+    if current is None:
+        current = begun(python, row_["name"], held, common, token, fresh_only=True, until=until)
+    return current, None
 
 
 def write_result(python: str, place: str, held: str, common: str, ran_on: str | None, token: str,

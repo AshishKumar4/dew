@@ -301,6 +301,41 @@ def test_a_red_run_of_a_row_revokes_its_earlier_green_runs_by_any_set_token_or_t
     assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
 
 
+def test_a_green_outlasts_a_red_of_another_trees_change_and_falls_to_one_on_its_own_inputs(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A red of a row on another tree, whose change it executed (a train's breaking head), leaves this tree's
+    earlier green standing: every input that red ran on is kept with it (`records.red_key`), and here one of
+    them differs. A red on these very inputs revokes it, though it took another path (a flaky early exit), as
+    does a red that kept no evidence."""
+    _, stored, _ = cache_worker
+    verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    flaky_row(tmp_path)
+    module = tmp_path / "src/flaky.py"
+    here = module.read_text()
+    armada_task(ci, monkeypatch, verdict)
+    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+    # Another tree, its change in the module the red executes: red there, this tree's green stands here.
+    monkeypatch.setenv("FAIL", "1")
+    module.write_text(here + "BROKEN = 1\n")
+    assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
+    module.write_text(here)
+    monkeypatch.delenv("FAIL")
+    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+    # The same red with its evidence gone: it revokes.
+    evidence = {key: body for key, body in stored.items() if "-reds/" in key}
+    assert evidence
+    for key in evidence:
+        del stored[key]
+    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    stored.update(evidence)
+    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+    # A red on these very inputs, by its own path: it revokes.
+    monkeypatch.setenv("FAIL", "1")
+    assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
+    monkeypatch.delenv("FAIL")
+    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+
+
 def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse(
         ci, tmp_path, monkeypatch, cache_worker):
     """`reusable` proves an exact green's key once per planner snapshot without re-hashing through

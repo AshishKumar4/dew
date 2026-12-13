@@ -289,13 +289,24 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
                 probed.append(miss)
         if key is not None:
             if (placed and os.environ.get("DEW_PUBLISH_RESULT_POINTERS") != "1"
-                    and _valid_green(found, place, key, current, placed=placed, inline=inline)):
+                    and _valid_green(found, place, key, current, placed=placed, inline=inline,
+                                 lookup=(each, token, reading))):
                 return found, each
             kept = ci.recorded(ci.green_key(python, place, each, key), token)
-            if (_valid_green(kept, place, key, current, placed=placed, inline=inline)
+            if (_valid_green(kept, place, key, current, placed=placed, inline=inline,
+                             lookup=(each, token, reading))
                     and (kept["depends"] == recorded_set
                          or ci.run_keys.cache_key(common, name, split, kept["depends"], reading) == key)):
                 return kept, each
+        # The last green run on these shared inputs, where the last run, a red, executed another set:
+        # it stands where every red since it ran on inputs some part of which differs here (`outlasts`).
+        last = ci.recorded(ci.last_green_key(python, place, each, common), token)
+        if (usable_record(last, placed=placed, inline=inline) and isinstance(last.get("key"), str)
+                and last["key"] != key
+                and _valid_green(last, place, last["key"], current, placed=placed, inline=inline,
+                                 lookup=(each, token, reading))
+                and ci.run_keys.cache_key(common, name, split, last["depends"], reading) == last["key"]):
+            return last, each
         # A direct-main gate has no result of its own yet. Its last graded ancestor is the lookup hint;
         # the epoch, executed inputs and key still decide the hit. Prepare baselines keep their own mainline.
         graded_base = None if ci.prepared_row(place) else os.environ.get("DEW_GRADED_RESULT_BASE")
@@ -303,7 +314,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         named = {} if base is None else ci.recorded(ci.main_key(base, python, place, each), token) or {}
         main_run = None if not named else ci.recorded(ci.green_key(python, place, each, named["key"]), token)
         if (usable_record(main_run, placed=placed, inline=inline, why=why, epoch=current)
-                and _valid_green(main_run, place, named["key"], current, placed=placed, inline=inline)
+                and _valid_green(main_run, place, named["key"], current, placed=placed, inline=inline,
+                                 lookup=(each, token, reading))
                 and ci.run_keys.cache_key(common, name, split, main_run["depends"], reading) == named["key"]):
             return main_run, each
     return None
@@ -321,18 +333,55 @@ def reused_classes(network: bool = False) -> list[str]:
 
 
 def _valid_green(record, place: str, key: str, epoch: str | None, *, placed: bool,
-                 inline: bool) -> TypeGuard[dict]:
-    """Whether `record` is a standing, admitted green for `place` at `key` on `epoch`."""
+                 inline: bool, lookup: "tuple[str, str, Reading | None] | None" = None) -> TypeGuard[dict]:
+    """Whether `record` is a standing, admitted green for `place` at `key` on `epoch`: recorded in it,
+    or, where `lookup` (its class, the cache's token, the reading) is given, in an earlier one every red
+    since outlasts.
+    """
     return (isinstance(record, dict) and isinstance(record.get("row"), dict)
             and usable_record(record, placed=placed, inline=inline) and record.get("key") == key
             and record["row"].get("name") == place and record["row"].get("exitCode") == 0
-            and ci.standing(record, epoch))
+            and (ci.standing(record, epoch)
+                 or (lookup is not None and outlasts(record, epoch, place, *lookup))))
+
+
+def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
+             reading: "Reading | None") -> bool:
+    """Whether green `record` of row `place`, recorded in an earlier epoch than `epoch`, still stands:
+    each red that began an epoch since (`records.Epoch.reds`) ran on inputs some part of which differs
+    here, as that red kept them (`records.red_key`), so none of them ran on what this green ran on. A red
+    of another tree's change (a train's breaking head) never revokes main's green, where a red on these
+    inputs, whatever path it took (a flaky test's early exit), a red that kept nothing, or one past the
+    chain, still does."""
+    since, reds = record.get("epoch"), getattr(epoch, "reds", ())
+    if not isinstance(since, str) or not reds:
+        return False
+    if since == getattr(epoch, "base", None):
+        after = reds
+    elif since in reds:
+        after = reds[reds.index(since) + 1:]
+    else:
+        return False
+    python, name, split = ci.parsed_row(place)
+    for red in after:
+        kept = ci.recorded(ci.red_key(python, place, held, red), token)
+        if (not isinstance(kept, dict) or not isinstance(kept.get("depends"), list)
+                or not isinstance(kept.get("parts"), dict)):
+            return False
+        try:
+            now = ci.run_keys.part_digests(ci.run_keys.key_parts(name, split, kept["depends"], reading))
+        except (OSError, ValueError):
+            return False
+        if not ci.run_keys.changed_parts(kept["parts"], now):
+            return False
+    return True
 
 
 def exact_hit(record, name: str, place: str, common: str, key: str, epoch: str | None,
-              reading: "Reading | None", *, inline: bool) -> TypeGuard[dict]:
+              reading: "Reading | None", *, inline: bool,
+              lookup: "tuple[str, str, Reading | None] | None" = None) -> TypeGuard[dict]:
     """The keyed green both the planner and the task are entitled to reuse, on the observed epoch."""
-    return (_valid_green(record, place, key, epoch, placed=False, inline=inline)
+    return (_valid_green(record, place, key, epoch, placed=False, inline=inline, lookup=lookup)
             and ci.fresh(record, name, common, reading))
 
 
@@ -372,7 +421,8 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
                 current = ci.epoch(python, place, kept[0], common, token)[0]
             except ci.Unread:
                 found = None
-            if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline):
+            if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline,
+                         lookup=(kept[0], token, reading)):
                 return hit_row(python, place, found, kept[0], token, named)
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
         # A kept task may replace it only with another placement-independent hit. Untagged execution
