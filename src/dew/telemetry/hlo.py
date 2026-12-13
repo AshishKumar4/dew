@@ -31,6 +31,7 @@ import importlib.resources
 import itertools
 import logging
 import re
+import weakref
 from collections.abc import Iterator, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -283,13 +284,21 @@ def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule] | None
     executable = compiled.runtime_executable()
     if executable is None:
         return []
+    if compiled in _UNSERIALIZED:
+        return None
     try:
         return executable.hlo_modules()
     except jax.errors.JaxRuntimeError as error:
         if error.error_code_string != "RESOURCE_EXHAUSTED" or _BEYOND_SERIALIZATION not in str(error):
             raise
         _unread_module()
+        _UNSERIALIZED.add(compiled)
         return None
+
+
+_UNSERIALIZED: weakref.WeakSet[jax.stages.Compiled] = weakref.WeakSet()
+"""The programs whose module is beyond what XLA serializes, each tried once (`compiled_modules`): a try
+serializes it whole before it is refused."""
 
 
 @functools.cache

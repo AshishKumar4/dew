@@ -36,6 +36,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -45,6 +46,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import jax
+import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew import _pool, _xla_flags
@@ -66,6 +68,7 @@ from dew._devices import (
 )
 from dew._isolated import Isolated, IsolatedFailure
 from dew.runtime_calls import RuntimeProbe, program_calls, runtime_probe, runtime_started
+from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_instructions
 from dew.telemetry.trace import collective
 
@@ -347,11 +350,16 @@ def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) ->
     its all-to-alls, however XLA states it, and its permutes' directed pairs on one clique of all its
     devices; a group whose positions lie past the assignment is taken as every device, and a send or a
     receive of no pairs read as connecting every pair. The communicators it read are kept under the digest
-    of Dew's own code, so a change to how it reads a program reads them again (`collectives_kept`)."""
+    of Dew's own code, so a change to how it reads a program reads them again (`collectives_kept`). A
+    program beyond what XLA serializes to read (`hlo.compiled_modules`) is read by its shardings
+    (`split_over`)."""
     groups: set[tuple[int, ...]] = set()
     exchanges: set[tuple[int, ...]] = set()
     pairs: set[tuple[int, int]] = set()
-    for instruction in hlo_instructions(program).values():
+    read_of = hlo_instructions(program)
+    if not read_of and isinstance(program, jax.stages.Compiled) and hlo.compiled_modules(program) is None:
+        return split_over(program, gpus)
+    for instruction in read_of.values():
         kind = collective(instruction.op)
         if kind is None:
             continue
@@ -368,6 +376,34 @@ def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) ->
         if kind in EXCHANGES:
             exchanges.update(taken)
     return Collectives(frozenset(groups), frozenset(exchanges), {gpus: frozenset(pairs)} if pairs else {})
+
+
+def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectives:
+    """The communicators a compiled program whose module goes unread makes on `gpus`, read by the shardings
+    of its arguments and results: a group along each set of its mesh's axes one of them splits a dimension
+    over, each of those axes alone, and every device together (a loss's reduction), the collectives XLA's
+    partitioner writes along them; positions as its device assignment (its mesh's devices) orders them. Its
+    all-to-alls' and permutes' peers, which no sharding states, go unread."""
+    shardings = [sharding for sharding in jax.tree.leaves((program.input_shardings, program.output_shardings))
+                 if isinstance(sharding, NamedSharding)]
+    if not shardings:
+        return Collectives(frozenset({gpus}) if len(gpus) > 1 else frozenset())
+    mesh = shardings[0].mesh
+    place = {device: position for position, device in enumerate(mesh.devices.flat)}
+    axes: set[tuple[str, ...]] = {tuple(mesh.axis_names)}
+    for sharding in shardings:
+        for split in sharding.spec:
+            named = (split,) if isinstance(split, str) else tuple(split) if isinstance(split, tuple) else ()
+            axes.update({named, *((axis,) for axis in named)})
+    groups = set()
+    for along in axes:
+        if math.prod(mesh.shape[axis] for axis in along) < 2:
+            continue
+        moved = [mesh.axis_names.index(axis) for axis in along]
+        rows = np.moveaxis(mesh.devices, moved, range(-len(moved), 0)).reshape(-1, math.prod(
+            mesh.shape[axis] for axis in along))
+        groups.update(tuple(gpus[place[device]] for device in row) for row in rows)
+    return Collectives(frozenset(groups))
 
 
 PROGRAM_FLOOR = 8 << 20

@@ -12,6 +12,7 @@ import sys
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from dew import communicators
@@ -401,3 +402,31 @@ def a_program_loaded_from_the_compilation_cache_is_admitted_from_its_kept_commun
     assert requests and hits == requests
 
 
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_program_whose_module_goes_unread_makes_communicators_along_its_shardings_axes(monkeypatch):
+    """A compiled step whose module is beyond what XLA serializes (`hlo.compiled_modules` None, a large
+    model's) is read by its shardings: a group along its weights' axis, one along its batch's, and every
+    device together, which its admission charges; where read, its own collectives are no more than those."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"))
+    devices = tuple(range(4))
+
+    def step(weights, batch):
+        return jnp.sum(batch @ weights)
+
+    weights = jax.ShapeDtypeStruct((8, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("fsdp")))
+    batch = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("data")))
+    compiled = jax.jit(step).lower(weights, batch).compile()
+    read = communicators.collectives_of(compiled, devices)
+    monkeypatch.setattr(hlo, "compiled_modules", lambda program: None)
+    unread = communicators.collectives_of(compiled, devices)
+    place = {device: position for position, device in enumerate(mesh.devices.flat)}
+    along = {tuple(sorted(place[device] for device in row)) for row in mesh.devices.T} | {
+        tuple(sorted(place[device] for device in row)) for row in mesh.devices} | {devices}
+    assert {tuple(sorted(group)) for group in unread.groups} == along
+    assert {tuple(sorted(group)) for group in read.groups} <= along, (read, unread)
