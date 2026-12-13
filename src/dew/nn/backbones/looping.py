@@ -1209,8 +1209,19 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, g
     mesh = jax.sharding.get_abstract_mesh()
 
     def held(module, x):
-        inside, rest = jax.tree.map(lambda value: jax.sharding.reshard(value, whole)
-                                    if isinstance(value, jax.Array) else value, (inputs, given))
+        rows = jax.sharding.PartitionSpec(*jax.typeof(x).sharding.spec.partitions[:2])
+
+        def placed(value, *, published: bool):
+            if not isinstance(value, jax.Array):
+                return value
+            # A publication's per-token arrays (a provider's keys, values and places) lie as the stream's
+            # rows do, by which the layers reading them place their queries; every other read whole.
+            tokens = published and value.shape[:2] == x.shape[:2]
+            return jax.sharding.reshard(value, rows if tokens else whole)
+
+        inside = jax.tree.map(functools.partial(placed, published=False), inputs)
+        rest = [jax.tree.map(functools.partial(placed, published=store is not None and part is store), part)
+                for part in given]
         return every_pass(module, x, inside, *rest)
 
     def run_inside(x):
