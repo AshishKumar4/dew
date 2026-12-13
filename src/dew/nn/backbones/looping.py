@@ -35,6 +35,7 @@ caches (`_Passes.stopping`). A caller stopping rows by a rule of its own drives 
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -49,14 +50,14 @@ from flax import linen as nn
 from flax.core import lift, meta
 from flax.core.scope import DenyList
 from flax.linen.transforms import lift_direct_transform
-from flax.traverse_util import unflatten_dict
-from flax.typing import Dtype
+from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache
 from dew.batch import FROZEN, merge, part, sows_appended, thaw, unboxed
-from dew.mesh import FSDP_AXIS, LogicalAxes, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
+from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
 
+from .. import programs
 from ..attention_residuals import DepthAttention, ReadBank, shifted_input, unshifted_output
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
@@ -96,10 +97,10 @@ from ..protocols import (
 from ..sharding import (
     RESIDUAL,
     constrained,
-    declared_axes,
     explicit_over,
     gathered_over,
     handed_over,
+    looked_up,
     on_shards,
     parameter_path,
     placed_layout,
@@ -628,7 +629,7 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
         written = _evaluated(module, reads, x, point, weights, loop.span(module.num_layers), stack)[1]
         return written if isinstance(point, MemoryBank) else bank_point(written)
 
-    return _placed_passes(model, query, anchor, inputs, (tau, segments), held)
+    return _placed_passes(model, query, anchor, inputs, (tau, segments), held, train=train)
 
 
 def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
@@ -795,7 +796,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             return x, run.exited, run.left, run.stopped
 
         x, exited, held, stopped = _placed_passes(
-            model, every_pass, x, inputs, (passes, left, refining), gathered)
+            model, every_pass, x, inputs, (passes, left, refining), gathered, train=train)
         left = left if held is None else dict(held)
         if loop.reinject and driven is None:
             x = model.norm(x)
@@ -1017,6 +1018,61 @@ def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim:
     return ndim >= 2 and gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
 
 
+_READS: collections.OrderedDict = collections.OrderedDict()
+"""`read_dtypes`' findings by the trace they were read off: its decoder, the matrices' paths and types, the
+pass's input and inputs, the span, the step's mode and the trace's states (`dew._cache.trace_states`)."""
+
+
+def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
+                ) -> Mapping[tuple[str, ...], np.dtype]:
+    """Each matrix a gathered region sums (`summed_reads`), by its path, and the narrower dtype every read of
+    it computes it in, where every read narrows it to one (`programs.narrow_reads`): read off one pass of the
+    gathered span traced apart, its matrices its inputs (`_one_pass`), whose layers read them as every pass
+    does. A read computing with one as stored keeps it so: a router's fp32 kernel, a low-precision
+    recipe's, a mixer built at a dtype of its own. Held per trace (`_READS`): a step traced again (a plan's
+    next rung) reads its passes' matrices as before and traces no second pass."""
+    params = model.variables.get('params', {})
+    summed = [(path, raw) for where, value in jax.tree_util.tree_leaves_with_path(
+                  params, is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
+              if summed_reads(model.loop, span, path := parameter_path(where), (raw := unboxed(value)).ndim)
+              and jnp.issubdtype(raw.dtype, jnp.floating)
+              and not looked_up(('params', *model.scope.path, *path), raw.ndim)]
+    if not summed:
+        return {}
+    unbound = model.clone(parent=None)
+
+    def typed(leaf):
+        return (jnp.shape(leaf), jnp.result_type(leaf)) if isinstance(leaf, jax.Array) else leaf
+
+    leaves = jax.tree.leaves(inputs)
+    key = (repr(unbound), tuple((path, raw.shape, raw.dtype) for path, raw in summed), typed(x),
+           jax.tree.structure(inputs), tuple(map(typed, leaves)), span, train, _cache.trace_states())
+    if (found := _READS.get(key)) is not None:
+        _READS.move_to_end(key)
+        return found
+    paths = [path for path, _ in summed]
+    rngs = {name: jax.random.key(0) for name in model.scope.rngs}
+
+    def one_pass(*matrices):
+        held = unflatten_dict({**flatten_dict(nn.unbox(params)), **dict(zip(paths, matrices, strict=True))})
+        return unbound.apply({**model.variables, 'params': held}, x, method=_one_pass, span=span, train=train,
+                             inputs=inputs, mutable=True, rngs=rngs)
+
+    traced = jax.make_jaxpr(one_pass)(*(jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed))
+    narrowed = programs.narrow_reads(traced.jaxpr, traced.jaxpr.invars)
+    found = {path: dtype for path, dtype in zip(paths, narrowed, strict=True) if dtype is not None}
+    _READS[key] = found
+    while len(_READS) > 64:
+        _READS.popitem(last=False)
+    return found
+
+
+def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping):
+    """One pass of the gathered span `[first, end)` over its input `x` (`read_dtypes`): the block as its first
+    pass runs it, the coda after it where every pass exits through it."""
+    return module.stack(x, span=span, train=train, decode=False, **inputs)
+
+
 def handed_copy(leaf: jax.Array, axes: Collection[str],
                 mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *, spec=None) -> jax.Array:
     """Hand each shard its own whole matrix. The leading axis partitions the copies
@@ -1109,24 +1165,35 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     return merge(variables, unflatten_dict(tables))
 
 
-def _block_reader(model, *, decode: bool):
+class _Gathering(NamedTuple):
+    """How a training step's gathered passes read their decoder's parameters (`_block_reader`): its layout
+    placing each leaf, its mesh, the decoder's place, its loop and the layers `[first, end)` they run."""
+
+    layout: Any
+    mesh: Any
+    scope: tuple[str, ...]
+    loop: Loop
+    span: tuple[int, int]
+
+
+def _block_reader(model, *, decode: bool) -> _Gathering | None:
     layout = placed_layout()
     if decode or model.is_initializing() or layout is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
     span = gathered_passes(model, model.variables, mesh)
-    return None if span is None else functools.partial(
-        _gathered_params, layout=layout, mesh=mesh, scope=('params', *model.scope.path),
-        loop=model.loop, span=span, read_in=model.gathered_dtype)
+    return None if span is None else _Gathering(layout, mesh, ('params', *model.scope.path), model.loop, span)
 
 
-def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, gathered: Callable | None):
+def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, gathered: _Gathering | None, *,
+                   train: bool):
     """Read the same parameter placement in the walk, teacher and training query.
     The gathered region uses Explicit axes to keep each gradient local until all
     reads are complete. Restore mutable collections on the outer mesh. The block's like layers run as the
     run's layer scan has them, a scan carrying the copies' reduced placements as any other's."""
     if gathered is None:
         return every_pass(model, x, inputs, *given)
+    reads = read_dtypes(model, x, inputs, span=gathered.span, train=train)
     whole = jax.sharding.PartitionSpec()
     mesh = jax.sharding.get_abstract_mesh()
 
@@ -1140,7 +1207,8 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, g
         token_axes = spec_axes(jax.sharding.PartitionSpec(*placed))
         mapped = nn.map_variables(
             held, mapped_collections=True, init=False, mutable=True,
-            trans_in_fn=functools.partial(gathered, axes=gathered_axes(token_axes)),
+            trans_in_fn=functools.partial(_gathered_params, gathering=gathered, reads=reads,
+                                          axes=gathered_axes(token_axes)),
             trans_out_fn=lambda variables: {
                 name: tree if name == 'params' else typed_on(tree, mesh)
                 for name, tree in variables.items()})
@@ -1148,23 +1216,25 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, given: tuple, g
     return explicit_over(run_inside, x)
 
 
-def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: tuple[str, ...], loop: Loop,
-                     span: tuple[int, int],
-                     read_in: Callable[[tuple[str, ...], LogicalAxes | None], Dtype | None],
-                     axes: Collection[str]) -> dict:
+def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
+                     reads: Mapping[tuple[str, ...], np.dtype], axes: Collection[str]) -> dict:
     """Read the caller's copies where available, otherwise gather as the layout
     places each leaf. Unbox without restoring the original shard's constraints.
-    A matrix gathers in the dtype the decoder states its every reader computes it in (`read_in`, its
-    `LoopGathering.gathered_dtype` of its path and declared axes: its own mixture's expert banks), so only
-    those bits move and the copy is what they read, its gradient still summed and reduce-scattered in its
-    own (`sharding.gathered_over`); any other as it is stored, a router's fp32 kernel, which its gate reads
-    in fp32, among them. A handed copy is read as the caller made it: its gradient is its own."""
+    A matrix gathers in the dtype every read of it computes it in where that is narrower (`reads`,
+    `read_dtypes`: an expert bank, an attention or feed-forward kernel of a bf16 decoder), so only those
+    bits move and the copy is what they read, its gradient still summed and reduce-scattered in its own
+    (`sharding.gathered_over`); any other as it is stored, a router's fp32 kernel, which its gate reads in
+    fp32, among them. A handed copy is read as the caller made it: its gradient is its own."""
+    layout, mesh, scope, loop, span = gathering
     handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
 
     def leaf(where, value):
         keys = tuple(jax.tree_util.DictKey(key) for key in scope) + tuple(where)
         raw = unboxed(value)
         path = parameter_path(where)
+        if looked_up(keys, raw.ndim):
+            # A table its layer looks rows up in, read where its rows lie (`sharding.looked_up`).
+            return raw
         summed = summed_reads(loop, span, path, raw.ndim)
         if path in handed and summed:
             return handed_over(handed.pop(path), axes)
@@ -1172,8 +1242,8 @@ def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: t
             return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
         if not gathered_reads(loop, span, path):
             return raw
-        read = read_in(path, declared_axes(keys, raw.ndim)) if summed else None
-        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed, dtype=read)
+        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed,
+                             dtype=reads.get(path) if summed else None)
 
     params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
                                               is_leaf=lambda value: isinstance(value, meta.AxisMetadata))

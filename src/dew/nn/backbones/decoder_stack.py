@@ -359,10 +359,11 @@ class Loop:
     loop, which the block's memory must allow (an opt-in for a block that fits). A loop passing messages
     takes none (`looping.gatherable`). The gradient is the same sum, summed in another order. It
     gathers the parameters as the step reads them: a run's narrow copies (`dew.training.narrow`), the compute
-    dtype's, where it holds them; an expert bank of the decoder's own mixture in its compute dtype, which its
-    dispatch reads it in, its gradient still summed and reduce-scattered in its stored dtype
-    (`LoopGathering.gathered_dtype`, `sharding.narrowly`); else the stored dtype (a router's fp32 kernel,
-    which its gate reads in fp32), a quantized stored kernel's as it is stored. The decoder's own parameters
+    dtype's, where it holds them; a matrix every read of which computes it in a narrower dtype (an expert
+    bank, an attention or feed-forward kernel of a bf16 decoder) in that dtype, its gradient still summed and
+    reduce-scattered in its stored dtype (`looping.read_dtypes`, `sharding.narrowly`); else the stored dtype
+    (a router's fp32 kernel, which its gate reads in fp32), a quantized stored kernel's as it is stored. A
+    table a layer looks rows up in stays where it lies (`sharding.looked_up`). The decoder's own parameters
     the passes read (its step and reinjection norms) are gathered with the block's, and under `exiting`,
     where every pass runs the coda, the final norm and the head, theirs too; the prelude, and the coda,
     final norm and head the last pass alone runs, keep their placement. A decode (a server's step) and a

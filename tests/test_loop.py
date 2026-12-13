@@ -1230,17 +1230,19 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("axes", [{"fsdp": 8}, {"expert": 2, "fsdp": 4}], ids=["fsdp", "expert exchange"])
-def test_a_gathered_loops_expert_banks_move_once_in_their_compute_dtype(axes):
-    """A gathered block's experts on eight devices (`gathered_experts_move_once`)."""
-    gathered_experts_move_once(axes, 8)
+def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes):
+    """A gathered block's experts and dense matrices on eight devices (`gathered_matrices_move_once`)."""
+    gathered_matrices_move_once(axes, 8)
 
 
-def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
-    """A bf16 step over fp32 experts in a gathered block on `devices` devices, `axes` the mesh's counts
-    (`MeshSpec`'s): where FSDP splits them it gathers each bank once, in bf16, and reduce-scatters its
-    gradient once, in fp32, every pass's partial sum added first, and the router's fp32 kernel moves in fp32;
-    an exchange reads each device's own experts of the copy. Each step on par with one device's. Its
-    two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
+def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
+    """A bf16 step over fp32 parameters in a gathered block, a layer of experts and a layer of a dense
+    feed-forward, on `devices` devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
+    gathers each matrix every read of which computes it in bf16 once, in bf16 (each bank, each attention and
+    dense feed-forward kernel), and reduce-scatters its gradient once, in fp32, every pass's partial sum
+    added first, and the router's fp32 kernel, which its gate reads in fp32, moves in fp32
+    (`looping.read_dtypes`); an exchange reads each device's own experts of the copy. Each step on par with
+    one device's. Its two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
     import optax
     from jax.core import ShapedArray
     from placement_parity import layouts_agree, widened_start, x64
@@ -1261,7 +1263,7 @@ def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
         # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
         # arms.
         model = tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
-                     else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1, 2)))
+                     else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)))
         return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0,
                        mesh=MeshSpec(**dict(spec)).build(jax.devices()[:devices]), checkpoints=None,
                        tracker=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1),
@@ -1286,16 +1288,16 @@ def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
     if axes.get("fsdp", 1) == 1:
         return
     stepping = trainer(*layout, wide=False)
-    # Six banks, three a layer, each a step's whole once and its gradient reduce-scattered along each axis
-    # that splits it once, whole or as a device's own experts' shard.
+    # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered along
+    # each axis that splits it once, whole or as a device's own experts' shard.
     whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
 
     def banks(moved):
         return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, experts // split)]
 
-    # What the step moves, as it traced it: a bank's shards in bf16, its gradient in fp32, the router's
-    # fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization); a GPU's moves the
-    # traced program's bits, below.
+    # What the step moves, as it traced it: a bank's shards and a dense kernel's in bf16, its gradient in
+    # fp32, the router's fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization);
+    # a GPU's moves the traced program's bits, below.
     traced = [(eq.primitive.name, tuple(out.shape), read.dtype)
               for eq in equations(stepping._compiled.planned.candidate.traced)
               if eq.primitive.name in ("all_gather", "reduce_scatter")
@@ -1304,16 +1306,22 @@ def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
     held = banks(traced)
     assert all(dtype == (jnp.bfloat16 if name == "all_gather" else jnp.float32)
                for name, _, dtype in held), held
-    assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 6, held
-    assert sum(name == "reduce_scatter" for name, *_ in held) == 6 * split, held
+    assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 3, held
+    assert sum(name == "reduce_scatter" for name, *_ in held) == 3 * split, held
     router = {dtype for name, shape, dtype in traced if name == "all_gather" and shape == (32, experts)}
     assert router == {jnp.dtype(jnp.float32)}, traced
+    # Every other matrix the block reads, its layers' attention kernels and the dense layer's feed-forward
+    # (`[32, 64]` gate and up, `[64, 32]` down), in bf16.
+    dense = {(shape, dtype) for name, shape, dtype in traced
+             if name == "all_gather" and len(shape) == 2 and shape != (32, experts)}
+    assert {(32, 64), (64, 32)} <= {shape for shape, _ in dense}, dense
+    assert {dtype for _, dtype in dense} == {jnp.dtype(jnp.bfloat16)}, dense
     # What the compiled step runs, each collective with its calls a step: none in a pass's loop.
     ran = banks([(kind, shape, element, op.runs) for op in between_devices(stepping.executable)
                  if (kind := collective(op.op)) and not op.op.endswith("-start")
                  for shape, element in zip(op.shapes, op.arrays, strict=True)])
-    assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 6, ran
-    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 6 * split, ran
+    assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 3, ran
+    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 3 * split, ran
     if jax.default_backend() == "gpu":
         assert {element for kind, _, element, _ in ran if kind == "all-gather"} == {"bf16"}, ran
 

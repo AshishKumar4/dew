@@ -914,21 +914,16 @@ class LoopGathering(Protocol):
         (`banked_collections`): the block's, and the coda's where every pass exits through it."""
         ...
 
-    def gathered_reads(self, path: tuple[str, ...]) -> bool:
+    def gathered_reads(self, path: tuple[str, ...], ndim: int | None = None) -> bool:
         """Whether its gathered passes read the parameter at `path` (its keys below the decoder's params,
-        `('layers_14', 'mlp', 'up_proj', 'kernel')`) gathered whole."""
+        `('layers_14', 'mlp', 'up_proj', 'kernel')`) gathered whole: with its `ndim` given, not where it is a
+        table its layer looks rows up in (`dew.nn.sharding.looked_up`), which they read where it lies."""
         ...
 
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
         """Whether its gathered passes read the parameter at `path`, of `ndim` dimensions, as a copy whose
         gradient stays each device's partial sum until their loop ends: the leaves a plan prices a partial
         sum of and a caller may hand a copy of (`GATHERED_COPY`)."""
-        ...
-
-    def gathered_dtype(self, path: tuple[str, ...], axes: tuple[str | None, ...] | None) -> Dtype | None:
-        """The dtype its gathered passes move the parameter at `path` (its declared logical `axes`) in where
-        every reader of it computes it in a narrower dtype than it is stored in, a reader the decoder built
-        at that dtype itself (`dew.nn.sharding.narrowly`); None where it moves as stored."""
         ...
 
 
