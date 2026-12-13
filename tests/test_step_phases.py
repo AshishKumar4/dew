@@ -1626,6 +1626,20 @@ def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_wh
             if not thread.startswith("dew-later-phases") and name in planned] == []
 
 
+def test_a_later_phases_plan_that_failed_off_the_loop_raises_its_failure_at_its_boundary():
+    """A later phase's plan that failed on its planning thread raises its own failure at the boundary that
+    takes it (`LaterPlans.waited`), never planned again there behind a warning."""
+    import concurrent.futures
+
+    from dew.training.ahead import LaterPlans
+
+    failed: concurrent.futures.Future = concurrent.futures.Future()
+    failed.set_exception(RuntimeError("the phase's own failure"))
+    later = LaterPlans({1: failed}, threading.Event(), concurrent.futures.ThreadPoolExecutor(1))
+    with pytest.raises(RuntimeError, match="the phase's own failure"):
+        later.waited(1, "its key")
+    later.stopped()
+
 class _Gate:
     """A gate the test holds: what is asked through it (`asked`) waits until it opens (`opened`), as a stream
     that has not sent its next record, or a host step waiting on a store, does."""
