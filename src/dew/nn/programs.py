@@ -745,16 +745,16 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dty
                         if not isinstance(read, _Returned):
                             found.add(read)
                         else:
-                            found |= reads(body, equation.outvars[read.index]) if passes else {None}
+                            found |= reads(body, equation.outvars[read.result]) if passes else {None}
         return frozenset(found)
 
     return [_narrowest(reads(jaxpr, var)) for var in invars]
 
 
 class _Returned(NamedTuple):
-    """A program's read of a value that it returns as its `index`th result (`narrow_reads`)."""
+    """A program's read of a value that it returns as its `result`th result (`narrow_reads`)."""
 
-    index: int
+    result: int
 
 
 def _narrowest(found: frozenset) -> np.dtype | None:
