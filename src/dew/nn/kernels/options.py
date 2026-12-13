@@ -1620,12 +1620,16 @@ def kernel_context() -> PriceContext | None:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
     judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
-    never the module a kernel lowers to."""
+    never the module a kernel lowers to; under no route choices (`generation.chosen`) and lowered as
+    written (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of
+    its kernels' names, never a launch's body."""
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.templates import report
 
     # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
-          _cache.KERNEL_JUDGED(None)):
+          _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
+          _cache.KERNEL_CHOICES(())):
         return price_context()
 
 

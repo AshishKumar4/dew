@@ -333,13 +333,12 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
         ("mosaic_gpu", True), ("triton", False)}
 
 
+def _lowered_twice(*contexts) -> list[list[str]]:
+    """The lowering events (`lowering_events`) of a grouped matmul's kernel converted by one program and then
+    by another, each within its context, by a provider of its own holding none of what this process lowered
+    before (in a process naming no cache directory)."""
+    import contextlib
 
-
-@COMPILES_ON_CPU
-def test_a_kernel_two_programs_lower_is_lowered_once_in_a_process_with_no_cache_directory():
-    """A launch's kernel, lowered by one program and then by another in a process naming no cache directory,
-    is read from the process's own lowerings the second time (a cold step lowered each certified kernel
-    again, its certification's lowering of it unread): the first conversion lowers it, the second none."""
     from jax._src.pallas.mosaic_gpu import lowering_provider
     from test_certified_capture import lowering_events
 
@@ -351,15 +350,24 @@ def test_a_kernel_two_programs_lower_is_lowered_once_in_a_process_with_no_cache_
                    jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32),
                    out_dtype="bfloat16", trans_rhs=False, interpret=False)
     launch, operands = op.lowering(args, None)
-    # A provider of its own, holding none of what this process lowered before.
     previous = lowering_provider.set_provider(kept_lowerings.MosaicLowerings(None, report.kernel_identity))
+    events = []
     try:
-        with lowering_events() as (_, _, first):
-            kc.lowered_for(launch, operands, "sm90")
-        with lowering_events() as (_, _, second):
-            kc.lowered_for(lambda *values: launch(*values), operands, "sm90")
+        for context, program in zip(contexts, (launch, lambda *values: launch(*values)), strict=True):
+            with context or contextlib.nullcontext(), lowering_events() as (_, _, seen):
+                kc.lowered_for(program, operands, "sm90")
+            events.append(seen)
     finally:
         lowering_provider.set_provider(previous)
+    return events
+
+
+@COMPILES_ON_CPU
+def test_a_kernel_two_programs_lower_is_lowered_once_in_a_process_with_no_cache_directory():
+    """A launch's kernel, lowered by one program and then by another in a process naming no cache directory,
+    is read from the process's own lowerings the second time (a cold step lowered each certified kernel
+    again, its certification's lowering of it unread): the first conversion lowers it, the second none."""
+    first, second = _lowered_twice(None, None)
     assert "miss" in first, first
     assert "hit" in second and "miss" not in second, second
 
@@ -405,3 +413,17 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
     _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
     assert portable
+
+
+@COMPILES_ON_CPU
+def test_a_kernel_named_again_under_another_sites_route_choice_reads_the_first_lowering():
+    """A launch's kernel named under one set of route choices and again under another choosing an unrelated
+    site's kernel (`generation.chosen`, which picks launches and their configs, a part of every kernel's
+    name, and no launch's body) keeps one name, so the second program reads the lowering the first made
+    (a grouped matmul named under its explicit choice and under none was keyed by neither, and lowered again
+    at every call)."""
+    from dew.nn.kernels import generation
+
+    first, second = _lowered_twice(generation.chosen(grouped_matmul="mosaic"),
+                                   generation.chosen(grouped_matmul="mosaic", layer_scan="scanned"))
+    assert "miss" in first and second and set(second) == {"hit"}, (first, second)
