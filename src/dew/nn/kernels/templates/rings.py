@@ -495,8 +495,8 @@ def opaque(slot) -> jax.Array:
     them formed once, ahead of the persistent loop, and held in registers for the whole kernel, its epilogue
     too: 5 to 6 more registers live over most of a 128 x 256 forward than with a traced slot (33 against 28
     at one multiprocessor, 38 against 32 at a cluster's pair), beside an accumulator's 128 and the packed
-    rows' 64 in an epilogue that has 168 (the GPU's compile ignores `setmaxnreg`,
-    `resources.RAISES_HONORED`). It spilled 148 bytes at the one, 2428 at the pair (K40-RING2). The
+    rows' 64 in an epilogue that has 168 with relocatable compilation,
+    which ignored `setmaxnreg`. It spilled 148 bytes at the one, 2428 at the pair (K40-RING2). The
     barrier costs the addresses' arithmetic back, 2.4 instructions an HGMMA of a dense 128 x 256 mainloop's
     10.4 (8.1 with constant slots)."""
     return lax.optimization_barrier(jnp.asarray(slot, jnp.int32))

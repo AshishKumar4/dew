@@ -866,11 +866,8 @@ PROGRAMS = re.compile(r"\.minnctapersm (\d+)")
 ptxas bounds its registers by them (`cap`)."""
 
 
-RELOCATABLE = not resources.RAISES_HONORED
-"""Whether the GPU compiles a Mosaic GPU kernel's PTX relocatably, as jaxlib's Mosaic GPU does through
-nvJitLink, where ptxas ignores a warpgroup's register raise (`resources.RAISES_HONORED`). The gate compiles
-the PTX as the GPU does: a container without nvJitLink compiles Mosaic's whole-program, honoring raises the
-GPU ignores."""
+RELOCATABLE = False
+"""Mosaic GPU assembles a whole module. Relocatable compilation ignores setmaxnreg."""
 
 
 def _arch(generation: str) -> str:
@@ -879,29 +876,16 @@ def _arch(generation: str) -> str:
     return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
 
 
-def _ptxas_text(ptx: str, generation: str, relocatable: bool, ptxas: Path | None = None, *,
-                output: Path | None = None) -> tuple[str, bool]:
-    """ptxas's own report (`-v`) on the kernel `ptx` for the CUDA `generation`, compiled relocatably or
-    whole-program (`relocatable`, `RELOCATABLE`) by `ptxas` (`assemblers`' first by default) into `output`
-    (nowhere by default), and whether it took the kernel."""
-    arch = _arch(generation)
-    with tempfile.NamedTemporaryFile("w", suffix=".ptx") as source:
-        source.write(ptx)
-        source.flush()
-        relocating = ("--compile-only",) if relocatable else ()
-        ran = subprocess.run([str(ptxas or assemblers(generation)[0]), f"-arch={arch}", "-v", *relocating,
-                              source.name, "-o", str(output or os.devnull)], capture_output=True, text=True,
-                             check=False)
-    return ran.stdout + ran.stderr, ran.returncode == 0
-
-
 def _ptxas_cubin(ptx: str, generation: str, relocatable: bool, ptxas: Path) -> tuple[str, bytes | None]:
-    """`_ptxas_text`'s report of the kernel `ptx`, and the cubin ptxas made of it (None where it took
-    none)."""
+    """Assemble the module and return the verbose report and any resulting cubin."""
     with tempfile.TemporaryDirectory(prefix="dew-ptxas-") as directory:
-        target = Path(directory, "kernel.cubin")
-        text, took = _ptxas_text(ptx, generation, relocatable, ptxas, output=target)
-        return text, target.read_bytes() if took and target.exists() else None
+        source, target = Path(directory, "kernel.ptx"), Path(directory, "kernel.cubin")
+        source.write_text(ptx)
+        flags = ("--compile-only",) if relocatable else ()
+        ran = subprocess.run([str(ptxas), f"-arch={_arch(generation)}", "-v", *flags, str(source),
+                              "-o", str(target)], capture_output=True, text=True, check=False)
+        cubin = target.read_bytes() if ran.returncode == 0 and target.exists() else None
+        return ran.stdout + ran.stderr, cubin
 
 
 def _native_reports(modules: Mapping[str, str], generation: str, build: str,

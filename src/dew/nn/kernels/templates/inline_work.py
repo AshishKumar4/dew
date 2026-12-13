@@ -26,11 +26,11 @@ from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.cost import Work, most, repeated
 from dew.nn.kernels.templates.provenance import mgpu_layout
 
-LANES = 128
+LANES = mgpu_utils.WARPGROUP_SIZE
 """The threads of a warpgroup, whose lanes a body's ops issue over: an op issues for each warp a lane of which
 runs it, its 32 lanes all."""
 
-WARP = 32
+WARP = mgpu_utils.WARP_SIZE
 
 WALKED_TRIPS = 64
 """The most trips of a static loop the count walks one at a time, its induction variable known each trip;

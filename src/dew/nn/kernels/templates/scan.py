@@ -26,10 +26,10 @@ from jax.extend.mlir.dialects import arith, memref, vector
 from dew.nn import precision
 from dew.nn.kernels.templates import native
 
-THREADS = 128
+THREADS = utils.WARPGROUP_SIZE
 """A warpgroup's threads, a block's positions spread over them."""
 
-WARP = 32
+WARP = utils.WARP_SIZE
 """A warp's threads, whose aggregates a shuffle combines."""
 
 
