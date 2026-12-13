@@ -388,8 +388,9 @@ positions in its device assignment: what `split_over` reads of a program its mod
 its shardings, the all-to-alls and permutes of its manual regions among them."""
 
 STATED = frozenset({"stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter",
-                    "stablehlo.all_to_all", "stablehlo.collective_permute", "stablehlo.custom_call"})
-"""The StableHLO operations `Stated` reads."""
+                    "stablehlo.all_to_all", "stablehlo.collective_permute", "stablehlo.custom_call",
+                    "sdy.mesh"})
+"""The operations `Stated` reads: the collectives, and the meshes a collective's groups may name."""
 
 
 @dataclasses.dataclass
@@ -398,77 +399,101 @@ class Stated:
     in its device assignment, read an operation at a time (`read`, as a compile's one walk of its module
     visits them, `compiling._requirements`): each all-gather's, all-reduce's and reduce-scatter's groups,
     each all-to-all's and ragged all-to-all's (a custom call) as exchanges as well, and each permute's
-    pairs, a group stated by device or by mesh axes (`_along_mesh_axes`); `undecoded` where one is stated in
-    another form, which leaves them unknown.
-    What its partitioner adds later, its shardings say (`split_over`)."""
+    pairs, a group stated by device or by its mesh's axes (as JAX states them under Shardy, its mesh inline
+    or a module's `sdy.mesh`, `along`); `undecoded` where one is stated in another form, an axis's part or
+    a mesh of devices in their own order, which leaves them unknown. What its partitioner adds later, its
+    shardings say (`split_over`)."""
 
     groups: set[tuple[int, ...]] = dataclasses.field(default_factory=set)
     exchanges: set[tuple[int, ...]] = dataclasses.field(default_factory=set)
     pairs: set[tuple[int, int]] = dataclasses.field(default_factory=set)
+    along: list[tuple[bool, str, tuple[str, ...]]] = dataclasses.field(default_factory=list)
+    """Each group stated by a module's mesh's axes: whether an exchange's, the mesh's name and the axes."""
+    meshes: dict[str, dict[str, int] | None] = dataclasses.field(default_factory=dict)
+    """Each module mesh's axes' sizes by name, in order; None for one of devices in their own order."""
     undecoded: bool = False
 
     def read(self, op) -> None:
         from jax.extend.mlir import ir
+        from jax.extend.mlir.dialects import sdy, stablehlo
 
-        def rows(attribute) -> list[tuple[int, ...]]:
-            held = attribute.maybe_downcast()
+        def into(exchange: bool, attribute) -> None:
+            held, target = attribute.maybe_downcast(), self.exchanges if exchange else self.groups
             if isinstance(held, ir.DenseIntElementsAttr) and np.array(held).ndim == 2:
                 # A group's padding (-1, where its groups are of unequal sizes) is no device.
-                return [tuple(int(each) for each in row if each >= 0) for row in np.array(held)]
-            along = _along_mesh_axes(attribute)
-            self.undecoded |= along is None
-            return along or []
+                target.update(tuple(int(each) for each in row if each >= 0) for row in np.array(held))
+                return
+            if not stablehlo.ReplicaGroupMeshAxesAttr.isinstance(attribute):
+                self.undecoded = True
+                return
+            grouped = stablehlo.ReplicaGroupMeshAxesAttr(attribute)
+            stated = list(ir.ArrayAttr(grouped.axes))
+            refs = [stablehlo.AxisRefAttr(ref) for ref in stated if stablehlo.AxisRefAttr.isinstance(ref)]
+            if len(refs) != len(stated) or any(ref.sub_axis_info is not None for ref in refs):
+                self.undecoded = True
+                return
+            axes = tuple(ref.name for ref in refs)
+            if ir.FlatSymbolRefAttr.isinstance(grouped.mesh):
+                self.along.append((exchange, ir.FlatSymbolRefAttr(grouped.mesh).value, axes))
+                return
+            mesh = stablehlo.MeshAttr(grouped.mesh)
+            sizes = {axis.name: axis.size for axis in map(stablehlo.MeshAxisAttr, ir.ArrayAttr(mesh.axes))}
+            rows = None if mesh.device_ids is not None else _along(sizes, axes)
+            self.undecoded |= rows is None
+            target.update(rows or ())
 
         named, attributes = op.name, op.attributes
-        if named in ("stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter"):
-            self.groups.update(rows(attributes["replica_groups"]))
+        if named == "sdy.mesh":
+            mesh = sdy.MeshAttr(attributes["mesh"])
+            sizes = {axis.name: axis.size for axis in map(sdy.MeshAxisAttr, mesh.axes)}
+            self.meshes[ir.StringAttr(attributes["sym_name"]).value] = None if mesh.device_ids else sizes
+        elif named in ("stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter"):
+            into(False, attributes["replica_groups"])
         elif named == "stablehlo.all_to_all":
-            self.exchanges.update(rows(attributes["replica_groups"]))
+            into(True, attributes["replica_groups"])
         elif named == "stablehlo.collective_permute":
-            self.pairs.update((source, target) for source, target in rows(attributes["source_target_pairs"]))
+            held = attributes["source_target_pairs"].maybe_downcast()
+            if isinstance(held, ir.DenseIntElementsAttr) and np.array(held).ndim == 2:
+                self.pairs.update((int(source), int(target)) for source, target in np.array(held))
+            else:
+                self.undecoded = True
         elif named == "stablehlo.custom_call" and "ragged_all_to_all" in str(attributes["call_target_name"]):
             # Its groups in its backend config, a dictionary (`jax.lax.ragged_all_to_all`'s lowering).
             config = attributes["backend_config"].maybe_downcast() if "backend_config" in attributes else None
             if isinstance(config, ir.DictAttr) and "replica_groups" in config:
-                self.exchanges.update(rows(config["replica_groups"]))
+                into(True, config["replica_groups"])
             else:
                 self.undecoded = True
 
     def collectives(self) -> Collectives | None:
         """What it read, an exchange's group a group too, as the compiled module's reader takes them
         (`collectives_of`); None where a group went undecoded."""
+        groups, exchanges = set(self.groups), set(self.exchanges)
+        for exchange, name, axes in self.along:
+            sizes = self.meshes.get(name)
+            rows = None if sizes is None else _along(sizes, axes)
+            if rows is None:
+                return None
+            (exchanges if exchange else groups).update(rows)
         if self.undecoded:
             return None
-        devices = tuple(range(1 + max((position for group in (*self.groups, *self.exchanges, *self.pairs)
+        devices = tuple(range(1 + max((position for group in (*groups, *exchanges, *self.pairs)
                                        for position in group), default=-1)))
-        return Collectives(frozenset(self.groups | self.exchanges), frozenset(self.exchanges),
+        return Collectives(frozenset(groups | exchanges), frozenset(exchanges),
                            {devices: frozenset(self.pairs)} if self.pairs else {})
 
 
-def _along_mesh_axes(attribute) -> list[tuple[int, ...]] | None:
-    """The groups a collective's groups stated by mesh axes name (`#stablehlo.replica_group_mesh_axes`, as
-    JAX states them under Shardy): the devices along its axes, the others held, as positions in its mesh's
-    device order; None where it states another form, an axis's part, or devices of their own order."""
-    from jax.extend.mlir import ir
-    from jax.extend.mlir.dialects import stablehlo
-
-    if not stablehlo.ReplicaGroupMeshAxesAttr.isinstance(attribute):
+def _along(sizes: dict[str, int], axes: tuple[str, ...]) -> list[tuple[int, ...]] | None:
+    """The groups along a mesh's `axes` (its axes' `sizes` by name, in order), the others held, as positions
+    in its device order; None where it names an axis the mesh holds none of."""
+    names = list(sizes)
+    if any(axis not in names for axis in axes):
         return None
-    held = stablehlo.ReplicaGroupMeshAxesAttr(attribute)
-    mesh = stablehlo.MeshAttr(held.mesh)
-    if mesh.device_ids is not None:
-        return None
-    axes = [stablehlo.MeshAxisAttr(axis) for axis in ir.ArrayAttr(mesh.axes)]
-    names, sizes = [axis.name for axis in axes], [axis.size for axis in axes]
-    stated = list(ir.ArrayAttr(held.axes))
-    refs = [stablehlo.AxisRefAttr(ref) for ref in stated if stablehlo.AxisRefAttr.isinstance(ref)]
-    if (len(refs) != len(stated) or any(ref.sub_axis_info is not None for ref in refs)
-            or any(ref.name not in names for ref in refs)):
-        return None
-    along = [names.index(ref.name) for ref in refs]
-    positions = np.moveaxis(np.arange(math.prod(sizes)).reshape(sizes), along, range(-len(along), 0))
+    along = [names.index(axis) for axis in axes]
+    positions = np.moveaxis(np.arange(math.prod(sizes.values())).reshape(list(sizes.values())), along,
+                            range(-len(along), 0))
     return [tuple(int(position) for position in row)
-            for row in positions.reshape(-1, math.prod(sizes[at] for at in along))]
+            for row in positions.reshape(-1, math.prod(sizes[axis] for axis in axes))]
 
 
 def lowered(compiled: jax.stages.Compiled, stated: Stated) -> None:
