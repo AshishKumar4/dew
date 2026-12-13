@@ -173,10 +173,15 @@ def typed(atom, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStr
                                 sharding=held.sharding if placed else None)
 
 
+def meshes_named(atoms) -> set:
+    """The meshes of axes `atoms`' types name (an unplaced value's none)."""
+    return {mesh for atom in atoms if (mesh := aval(atom).sharding.mesh).axis_names}
+
+
 def mesh_named(atoms):
-    """The one mesh of axes `atoms`' types name, None where they name none; refused where they name
-    several."""
-    meshes = {mesh for atom in atoms if (mesh := aval(atom).sharding.mesh).axis_names}
+    """The one mesh of axes `atoms`' types name (`meshes_named`), None where they name none; refused where
+    they name several."""
+    meshes = meshes_named(atoms)
     if len(meshes) > 1:
         raise Refused(f"a region's values typed under {len(meshes)} meshes")
     return next(iter(meshes), None)
