@@ -1,6 +1,7 @@
-"""Muon's spread Newton-Schulz over a pool of two hosts (`dew.newton_schulz._spread_orthogonalized`): each
-replica's matrices stay on that replica, so the update moves none between the hosts, and every matrix comes
-out as it does on one device."""
+"""Muon's spread Newton-Schulz (`dew.newton_schulz._spread_orthogonalized`): over a pool of two hosts each
+replica's matrices stay on that replica, so the update moves none between the hosts; over an expert-parallel
+mesh each expert bank iterates where it lies and the matrices every device holds whole gather once; and every
+matrix comes out as it does on one device."""
 
 import json
 import os
@@ -169,3 +170,81 @@ def test_a_hosts_replicas_spread_the_matrices_each_holds_alike_over_every_device
         every = products(program)
     assert each * 8 == every
     assert all(np.array_equal(np.asarray(done[name]), np.asarray(whole[name])) for name in names)
+
+
+def expert_layers(mesh):
+    """Three layers' Muon updates on an expert-parallel mesh, by name: their shapes, dimension numbers and
+    placement. Each layer's bank of sixteen experts' 64 x 128 matrices is split over the experts' axis; its
+    shared expert's one matrix of that shape and its 64 x 64 query projection every device holds whole."""
+    import optax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    bank = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=2)
+    plain = optax.contrib.MuonDimensionNumbers(reduction_axis=0, output_axis=1)
+    leaves = {"experts": ((16, 64, 128), bank, P("expert")), "shared": ((64, 128), plain, P()),
+              "query": ((64, 64), plain, P())}
+    layers = [f"layer{index}" for index in range(3)]
+    shapes, numbers, placement = (
+        {layer: {name: leaf[at] for name, leaf in leaves.items()} for layer in layers} for at in range(3))
+    return shapes, numbers, {layer: {name: NamedSharding(mesh, spec) for name, spec in specs.items()}
+                             for layer, specs in placement.items()}
+
+
+def test_an_expert_parallel_muon_update_moves_no_bank_and_gathers_the_rest_once():
+    """Compiled for eight GPUs over the experts' axis, the update of three layers' expert banks, shared
+    experts of the banks' matrix shape and query projections holds no collective-permute and no all-to-all:
+    each bank iterates where it lies, and the shared experts and the projections, which every device holds
+    whole, each join one stack whose result gathers once."""
+    import collections
+
+    import jax
+    import numpy as np
+
+    from dew.newton_schulz import NEWTON_SCHULZ, orthogonalized, spread_on
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(expert=8).build(compile_only_gpus("sm90", 8, 2**36))
+    shapes, numbers, placement = expert_layers(mesh)
+    updates = jax.tree.map(lambda shape, sharding: jax.ShapeDtypeStruct(shape, np.float32, sharding=sharding),
+                           shapes, placement, is_leaf=lambda node: isinstance(node, tuple))
+    coeffs = np.asarray(NEWTON_SCHULZ)
+    with jax.set_mesh(mesh), spread_on(placement):
+        compiled = jax.jit(lambda update: orthogonalized(update, numbers, coeffs, 5, 1e-8),
+                           out_shardings=placement).lower(updates).compile()
+    found = collections.Counter(collective(instruction.op)
+                                for instruction in hlo_instructions(compiled).values()
+                                if not instruction.op.endswith("-done"))
+    assert found["collective-permute"] == found["all-to-all"] == 0 and found["all-gather"] <= 2, found
+
+
+@pytest.mark.mesh(devices=8)
+def test_an_expert_parallel_muon_update_is_one_devices_bit_for_bit():
+    """The update `test_an_expert_parallel_muon_update_moves_no_bank_and_gathers_the_rest_once` compiles,
+    run on eight devices, holds every matrix as one device's update does, to the bit."""
+    import jax
+    import numpy as np
+
+    from dew.newton_schulz import NEWTON_SCHULZ, orthogonalized, spread_on
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(expert=8).build(jax.devices()[:8])
+    shapes, numbers, placement = expert_layers(mesh)
+    rng = np.random.default_rng(0)
+    values = jax.tree.map(lambda shape: rng.standard_normal(shape).astype(np.float32), shapes,
+                          is_leaf=lambda node: isinstance(node, tuple))
+    coeffs = np.asarray(NEWTON_SCHULZ)
+
+    def spread(updates):
+        return orthogonalized(updates, numbers, coeffs, 5, 1e-8)
+
+    with jax.set_mesh(mesh), spread_on(placement):
+        done = jax.jit(spread, out_shardings=placement)(jax.device_put(values, placement))
+    with jax.default_device(jax.devices()[0]):
+        whole = jax.jit(spread)(values)
+    mismatched = [jax.tree_util.keystr(path) for (path, ours), theirs
+                  in zip(jax.tree_util.tree_flatten_with_path(done)[0], jax.tree.leaves(whole), strict=True)
+                  if not np.array_equal(np.asarray(ours), np.asarray(theirs))]
+    assert not mismatched, mismatched

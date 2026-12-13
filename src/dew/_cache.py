@@ -595,6 +595,12 @@ REPLICAS_APART = _context(default_value=(), priced=False)
 set every replica holds alike within each such replica, so a program traced for one mesh's links is never
 run for another's."""
 
+UPDATE_SPLITS = _context(default_value=frozenset(), priced=False)
+"""The mesh axes each update's placement splits, by the update's path (`jax.tree_util.keystr`), as the step
+a trace is for places them (`dew.newton_schulz.spread_on`), keyed on as `REPLICAS_APART` is: Muon's spread
+reads it as it traces, gathering a joined set's result once where every device it spreads over holds each
+of the set's updates whole, so a program traced for one placement is never run for another's."""
+
 RECOMPUTED = _context(None, priced=False)
 """The residuals a decoder block's remat rung has the layers that compute them recompute
 (`dew.nn.residuals.recomputing`), None outside a rung, keyed on as `GATHERED` is: a delta rule, log-linear
