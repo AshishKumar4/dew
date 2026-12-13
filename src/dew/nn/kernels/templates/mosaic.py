@@ -47,8 +47,8 @@ from dew.nn.kernels.templates.bodies import role_waited
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import CLUSTER, Ref, drain, loaded_once, produced, released_once
-from dew.nn.kernels.templates.walks import Walk
 from dew.nn.kernels.templates.stores import Output, column_spans, written
+from dew.nn.kernels.templates.walks import Walk
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
 Operand = Ref | jax.Array
