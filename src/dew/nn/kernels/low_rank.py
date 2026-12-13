@@ -4,14 +4,14 @@ row 26, ledger 1304), supporting both dense and grouped MoE adapters, and its se
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
 from jax.custom_derivatives import zero_from_primal
 
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import gemm_t, joined_depths
 from dew.nn.numerics import refuse_recipe
@@ -92,26 +92,12 @@ def _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, inter
     return out, t
 
 
-def _value(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
-    return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)[0]
-
-
-def _forward(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
-    primals = (lhs, kernel, a, b, scale)
-    values = (lhs.value, kernel.value, a.value, b.value, scale.value)
-    # A dense call's `group_sizes` is None, a tree of no leaves, which reaches the rule as it is.
-    sizes = None if group_sizes is None else group_sizes.value
-    out, t = _extended(*values, sizes, out_dtype, precision, interpret_on_cpu)
-    # Which operands are differentiated, as the residuals' static shapes: a frozen kernel's gradient is
-    # never computed.
-    perturbed = jnp.zeros(tuple(int(primal.perturbed) for primal in primals), jnp.int8)
-    return out, (*values, sizes, t, perturbed)
-
-
-def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
-    del out_dtype
-    lhs, kernel, a, b, scale, group_sizes, t, perturbed = residuals
-    wants_lhs, wants_kernel, wants_a, wants_b, wants_scale = map(bool, perturbed.shape)
+def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tuple:
+    """The adapted product's first reverse order (`_launched`'s `pulled`): each live operand's cotangent
+    (`live`, their positions), the others never formed (a frozen kernel's gradient never computed), `t` the
+    forward's appended operand (`_extended`)."""
+    lhs, kernel, a, b, scale, group_sizes = operands
+    wants_lhs, wants_kernel, wants_a, wants_b, wants_scale = (index in live for index in range(5))
     # Every product takes the cotangent at its own precision where it is wider than the rows (an fp32
     # output's of fp16 rows), the rows' dtype otherwise, as the plain product's input and kernel gradients
     # do (`gemm._worked`): an fp32 cotangent past fp16's largest rounded to fp16 first would be inf.
@@ -197,7 +183,8 @@ def _backward(out_dtype, precision, interpret_on_cpu, residuals, cotangent):
     gradients = tuple(None if d is None else summed_to(d, operand).astype(operand.dtype) for d, operand in
                       zip((d_kernel, d_a, d_b, d_scale), (kernel, a, b, scale), strict=True))
     d_lhs, gradients = with_gradients_formed(d_lhs, gradients)
-    return d_lhs, *gradients, zero_from_primal(group_sizes)
+    every = (d_lhs, *gradients, None if group_sizes is None else zero_from_primal(group_sizes))
+    return tuple(every[index] for index in live)
 
 
 def _kept(precision: PrecisionLike) -> PrecisionLike:
@@ -216,10 +203,36 @@ def _kept(precision: PrecisionLike) -> PrecisionLike:
     return EXACT_FLOAT32 if narrow else precision
 
 
-# The launches' derivative glue (`derivative_kinds.KernelGlue`): an operand no reverse pass reaches is a
-# symbolic zero, whose gradient is never formed.
-_low_rank = bind(
-    Statement("test_an_adapted_product_holds_every_reverse_order",
-              law=Reverse(_forward, _backward, symbolic_zeros=True), nondiff_argnums=(6, 7, 8)),
-    Realization(_value, kind=KernelGlue()),
-)
+def _low_rank(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu):
+    return _launched(jnp.dtype(out_dtype), precision, interpret_on_cpu)(lhs, kernel, a, b, scale, group_sizes)
+
+
+@functools.cache
+def _launched(out_dtype, precision: PrecisionLike, interpret_on_cpu: bool):
+    """The adapted product at its statics, bound by its meaning (`derivatives.bind`'s launch): its value the
+    fused launch's (`_extended`), its first reverse order its own (`_gradients`, reading the forward's `t`),
+    every other derivative, forward mode's among them (a target's JVP through an adapted layer), XLA's of its
+    meaning, the same joined product in JAX's arithmetic."""
+    def value(lhs, kernel, a, b, scale, group_sizes):
+        return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)[0]
+
+    def forward(lhs, kernel, a, b, scale, group_sizes):
+        return _extended(lhs, kernel, a, b, scale, group_sizes, out_dtype, precision, interpret_on_cpu)
+
+    def pulled(saved, operands, cotangent, live):
+        return _gradients(precision, interpret_on_cpu, operands, saved, live, cotangent)
+
+    def meaning(lhs, kernel, a, b, scale, group_sizes):
+        wide = at_least_fp32(lhs.dtype)
+        t = _rank_product(lhs, a, scale, precision, group_sizes)
+        rows = jnp.concatenate([lhs, t.astype(lhs.dtype)], axis=-1)
+        matrix = jnp.concatenate([kernel.astype(lhs.dtype), b.astype(lhs.dtype)], axis=-2)
+        if group_sizes is None:
+            out = jnp.dot(rows, matrix, precision=precision, preferred_element_type=wide)
+        else:
+            out = xla_products.xla_ragged_dot(rows, matrix, group_sizes, precision=precision,
+                                              preferred_element_type=wide)
+        return out.astype(out_dtype)
+
+    return bind(Statement("test_an_adapted_product_holds_every_reverse_order", meaning=meaning),
+                Realization(value, launch=True, forward=forward, pulled=pulled))
