@@ -127,8 +127,8 @@ def module_from_text(text: str) -> NativeModule:
     `instructions` reads as it reads a compiled one.
 
     XLA's printer writes a frontend attribute's key as it is, but its parser reads only a key `_LEXED_KEY`
-    matches, so a module whose keys hold another character reads back from no text XLA writes of it: JAX
-    names a checkpointed value `checkpoint_name/<result>/<name>` (jax/_src/ad_checkpoint.py). Each such key
+    matches, so a module whose keys hold another character (`a/b`) reads back from no text XLA writes of it
+    (JAX's own checkpoint names are keys it reads, `checkpoint_key`). Each such key
     is parsed as `_ENCODED_KEY` and its bytes in hex (`_readable_keys`), and the parsed module is given its
     own keys back through its proto, so a reader finds the names its program stated."""
     # jaxlib's binding of XLA's parser (`jaxlib._hlo`), which no typed module states.
