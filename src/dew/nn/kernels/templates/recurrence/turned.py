@@ -18,6 +18,8 @@ import numpy as np
 
 from dew.algebra import scan
 from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.documents import within_documents
+from dew.nn.kernels import generation
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
 from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add
@@ -47,18 +49,70 @@ def _wide(x) -> jax.Array:
     return x.astype(at_least_fp32(x.dtype))
 
 
-def frames(turn, starts=None) -> tuple[jax.Array, jax.Array]:
+def frames(turn, starts=None, *, plain: bool = False) -> tuple[jax.Array, jax.Array]:
     """Each token's frame `[B, T, ..., A]`: its document's turns through it (`turn` `[B, T, ..., A]`; `starts`
-    `[B, T]` each document's first token, where given), each within pi of zero first (`scan.within_pi`), their
-    compensated prefix (`scan.compensated` walked in chunks of `CHUNK`, its whole turns taken off at every
-    sum, `_wrapped`), a double float `(high, low)` within pi of zero, which holds an angle to 2^-48 of pi, its
-    whole turns' 2 pi each to 2^-48 of itself: past 2^20 tokens' turns, their drift below fp32's rounding of a
-    turned key."""
+    `[B, T]` each document's first token, where given), each within pi of zero first (`scan.within_pi`), as
+    a double float `(high, low)`. Where `plain` (`plain_frames`), mamba_ssm's prefix (`_plain_frames`), its
+    low half zero; else their compensated prefix (`scan.compensated` walked in chunks of `CHUNK`, its whole
+    turns taken off at every sum, `_wrapped`) within pi of zero, which holds an angle to 2^-48 of pi, its
+    whole turns' 2 pi each to 2^-48 of itself: past 2^20 tokens' turns, their drift below fp32's rounding of
+    a turned key."""
     turn = jnp.asarray(turn)
     within = scan.within_pi(turn.astype(at_least_fp32(turn.dtype)))
-    restarts = jnp.zeros(within.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
-    restarts = jnp.reshape(restarts, (*restarts.shape, *(1,) * (within.ndim - 2)))
+    starts = jnp.zeros(within.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
+    if plain:
+        summed = _plain_frames(within, starts)
+        return summed, jnp.zeros_like(summed)
+    restarts = jnp.reshape(starts, (*starts.shape, *(1,) * (within.ndim - 2)))
     return scan.compensated(within, axis=1, restarts=restarts, wrap=_wrapped, chunk=CHUNK)
+
+
+def plain_frames(dtype) -> bool:
+    """Whether a call of `dtype` queries and keys takes its frames plain (`frames`): a 16-bit call's under
+    the run's fast forms, as mamba_ssm's Mamba-3 casts its queries and keys to bf16
+    (mamba3_siso_combined.py:384-392), whose rounding, 2^-8, a plain fp32 prefix's (a chunk's turns within
+    64 pi, 2^-17 of it) stays far below. An fp32 call's frames compensated, as the accurate forms' every
+    call: the fp32 recurrence its oracle, mamba_ssm taking no fp32 form (test_recurrence_chunk's `TURNED`)."""
+    return generation.numerics().forms != 'accurate' and jnp.dtype(dtype).itemsize == 2
+
+
+def _plain_frames(within, starts) -> jax.Array:
+    """mamba_ssm's Mamba-3 angle prefix (its `angle_dt` kernel) of the turns `within` `[B, T, ..., A]`: each
+    chunk of `CHUNK` summed in plain fp32 (`within_documents`, restarting at each document's first token,
+    `starts` `[B, T]`), the sum carried from the chunks before added to its tokens before its first restart,
+    each sum and each carried one less their whole turns (`2 pi floor(x / 2 pi)`). Each array placed as the
+    turns' rows are where an Explicit axis splits them (`rows_like`; the chunks' walk seeded from them):
+    JAX's scan refuses a carry placed apart from the rows it meets."""
+    batch, length = within.shape[:2]
+    chunks = -(-length // CHUNK)
+    # 2 pi in the turns' own dtype: a float64 truth's turns wrapped by fp32's would drift 1.7e-7 a turn.
+    whole = np.asarray(2 * np.pi, within.dtype)
+
+    def wrapped(x):
+        return x - whole * jnp.floor(x / whole)
+
+    def chunked(x):
+        # `[B, CHUNK, chunks, ...]`: each chunk's tokens along the axis `within_documents` sums, the rows'
+        # axis split from none.
+        x = jnp.pad(x, [(0, 0), (0, chunks * CHUNK - length)] + [(0, 0)] * (x.ndim - 2))
+        return jnp.swapaxes(x.reshape(batch, chunks, CHUNK, *x.shape[2:]), 1, 2)
+
+    def carried(entering, chunk):
+        last, restarted = chunk
+        return wrapped(last + jnp.where(restarted, 0.0, entering)), entering
+
+    begins = chunked(rows_like(starts, within))
+    # `[B, chunks, CHUNK, ...]` each token's sum within its chunk, and whether a document began at or
+    # before it there.
+    local = jnp.swapaxes(within_documents(chunked(within), begins), 1, 2)
+    begun = jnp.swapaxes(jnp.cumsum(begins, axis=1) > 0, 1, 2)
+    begun = begun.reshape(*begun.shape, *(1,) * (within.ndim - 2))
+    # Each chunk's sum entering it `[chunks, B, ...]`: the chunk before's last, its own entering one's
+    # where no document began in it.
+    _, entering = jax.lax.scan(carried, jnp.zeros_like(local[:, 0, -1]),
+                               (jnp.moveaxis(local[:, :, -1], 1, 0), jnp.moveaxis(begun[:, :, -1], 1, 0)))
+    out = wrapped(local + jnp.where(begun, 0.0, jnp.moveaxis(entering, 0, 1)[:, :, None]))
+    return out.reshape(batch, chunks * CHUNK, *within.shape[2:])[:, :length]
 
 
 def call(launch: Callable, query, key, value, g, beta, state, skip, turn, starts, *, scale: float,
@@ -159,7 +213,7 @@ def _framed(query, key, state, entry, turn, starts, documents):
     its memory entering (a forked call's table as given) and its entry write's keys, as `(query, key, state,
     entry)`; the load rotation a forked call's walk turns each memory it takes up by (`Forked.turning`, None
     for another call); and the frames' `((cos, sin), owned)` its derivative reads."""
-    local = frames(turn, starts)
+    local = frames(turn, starts, plain=plain_frames(jnp.result_type(query, key)))
     (cos, sin), owned = _in_last_frame(local, starts, documents)
     turned = [scan.rotated(_wide(x), cos, sin).astype(x.dtype) for x in (query, key)]
     turning = None

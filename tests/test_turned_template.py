@@ -18,7 +18,9 @@ from test_recurrence_chunk import (
     DOCUMENTS,
     TURNED,
     chunk_on,
+    cotangents,
     document_by_document,
+    draw,
     entered_draw,
     entering_documents,
     narrowed_draw,
@@ -204,6 +206,27 @@ def test_turned_forked_adds_large_slots_stay_finite_under_first_decay(kernel):
 
     assert_as_exact(jax.jit(ours), jax.jit(truth), draw,
                     f"turned forked adds rotated load scale ({kernel})", seeds=8, truth_fn=jax.jit(truth))
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["one", "packed"])
+def test_a_16_bit_turned_calls_gradient_traces_on_an_explicit_row_axis(packed):
+    """A bf16 turned call under the run's fast forms, its frames plain (`turned.plain_frames`), traced with
+    its gradient on rows an Explicit axis splits, over one sequence and packed documents: its results placed
+    as its rows are. The plain frames' chunk walk seeded whole met the rows it sums split, a carry JAX's scan
+    refuses."""
+    mesh = jax.make_mesh((2,), ("data",), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
+    rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+    (operands,) = draw(TURNED, packed=packed, seed=0)
+    operands = dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
+                                                for name in ("query", "key", "value")})
+    # Every rows-led array split by its rows; the skip, a value head's, whole.
+    placed = jax.tree.map(lambda x: jax.device_put(x, rows) if x.ndim > 1 else x,
+                          (operands, cotangents(operands, 0)))
+    with jax.set_mesh(mesh):
+        (output, final), gradients = jax.eval_shape(
+            jax.jit(with_gradients(lambda given: chunk_on("xla", TURNED, given, chunk_size=CHUNK))), *placed)
+    for result in (output, final, gradients.turn, gradients.key):
+        assert jax.typeof(result).sharding.spec[0] == "data"
 
 
 def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():
