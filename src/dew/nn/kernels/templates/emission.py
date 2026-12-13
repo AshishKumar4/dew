@@ -2287,11 +2287,11 @@ def launched_from(counted: Emitted, stated: Stated, programs: int, buffers: Mapp
     # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
     # Its reads by buffer spent on its L2 bytes, none carried past the launch.
-    work = Work(**{u: counted.issued(operator.attrgetter(u), stated.steps, programs, stated.tiles)
+    work = Work(**{u: counted.issued(operator.attrgetter(u), stated, programs)
                    for u in ISSUED_UNITS if u != "issue_excess"}, device_bytes=compulsory, l2_bytes=rereads,
                 device_reads=(), span=walked, kernels=1, chains=counted.paths(walked, visited))
     # Its walking roles' issue slots, the most one of them issues a step (`Work.issue_excess`).
-    issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
+    issuing = counted.issued(issue_slots, stated, programs)
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); a Triton program's every warp, each issuing its one body (`triton_warps`);
     # another backend's unknown.

@@ -99,6 +99,12 @@ class Stated:
     launch's bounded walk, which walks again the rare tiles its flagged walk flags, `chained.guarded_walk`):
     XLA's scheduler reads that common walk, and its call declares its work its data's
     (`instrumentation.UNSIZED`), which Dew's FLOP count leaves unsized, never exact (row 15428)."""
+    streamed: float | None = None
+    """The steps its producers stream, every program's, summed as `steps` is, where its walking warpgroups
+    do not each read every step they load (a role-placed walk, whose issuer walks its products' steps beside
+    its consumers, each consumer a share of a step's rows or columns: attention's `Walked.streamed`); None
+    where its walking consumers share its producers' ring, each reading every step it loads, a walking
+    consumer's share of `steps` (`emitted.Emitted.streams`)."""
     alike: tuple[tuple[int, ...], ...] | None = None
     """Classes of its programs' places that count alike (`emission.emitted`'s places, CTA by CTA, each CTA's
     warpgroups in turn): each class counted at its first place, its others that count's role. Its template

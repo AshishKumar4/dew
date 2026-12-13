@@ -3,6 +3,7 @@ counted from its body, as each warpgroup runs it."""
 
 
 import functools
+import operator
 
 import jax
 import jax.numpy as jnp
@@ -891,3 +892,16 @@ def test_a_launchs_count_is_kept_for_the_next_start_by_its_kernels_identity(tmp_
     assert len(set(first["counted"])) >= 2 and len(first["estimates"]) >= 2, first
     assert (second["counted"], second["estimates"]) == ([], first["estimates"]), second
     assert first["warps"] == second["warps"] == [1, 8], (first, second)
+
+
+def test_a_launch_stating_its_producers_streamed_steps_reads_and_issues_its_stream_that_often():
+    """A role-placed walk's producer streams the steps its launch states (`Stated.streamed`), however many of
+    its warpgroups walk them (an issuer walking beside two consumers read a third of the stream its consumers
+    read), in its device reads and its issued work alike; unstated, a walking consumer's share of its steps,
+    as consumers sharing one ring each read every step it loads."""
+    stream, step = Work(device_reads=(4096.0,), control=8.0), Work(flops=1.0)
+    counted = emitted.Emitted((emitted.Role(Work(), (), streamed=stream),
+                               *(emitted.Role(Work(), (step,)) for _ in range(3))))
+    for stated, streams in ((Stated(steps=24), 8), (Stated(steps=24, streamed=12), 12)):
+        read, issued = counted.read(0, stated, 2), counted.issued(operator.attrgetter("control"), stated, 2)
+        assert (read, issued) == (4096 * streams, 8 * streams), stated
