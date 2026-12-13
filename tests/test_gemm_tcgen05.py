@@ -164,7 +164,7 @@ def _mxfp8_pair():
     from dew.nn.kernels import formats
 
     rows, depth, width = 12288, 2560, 9216
-    blocks = jnp.asarray([rows // 128], jnp.int32)
+    blocks = np.asarray([rows // 128], np.int32)  # formed on no device: a GPU tier prepare computes on none
 
     def product(x, w):
         with generation.chosen(mxfp8="mosaic"):
@@ -358,7 +358,7 @@ def mxfp8_pair_holds_check_1_on_blackwell():
     from dew.nn.kernels import formats, grouped_quantized
 
     rows, depth, width = 1024, 512, 512
-    blocks = jnp.asarray([rows // 128], jnp.int32)
+    blocks = np.asarray([rows // 128], np.int32)  # formed on no device: a GPU tier prepare computes on none
     tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
 
     def draw(seed):
