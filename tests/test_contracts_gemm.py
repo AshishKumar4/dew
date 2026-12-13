@@ -1114,6 +1114,29 @@ def test_an_expert_softmax_holds_every_order():
                           "an expert softmax", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
+def test_rows_gathered_wide_holds_every_order():
+    """`gemm.rows_gathered_wide`, a gather of bf16 rows bound with its reverse, at every order. Its cotangent
+    is JAX's transpose of the gather of the rows widened, bit for bit: a row read at three places sums its
+    cotangents in fp32 and rounds once (row 16639). A wide array's gather is the plain one, no cast in its
+    program."""
+    from dew.nn.kernels.templates.gemm import rows_gathered_wide
+
+    rows = jnp.asarray([2, 0, 2, 5, 2, 1], jnp.int32)
+    x, direction, cotangent = normal_draw(16639, (6, 8), (6, 8), (6, 8))
+
+    def narrow(x):
+        return rows_gathered_wide(x.astype(jnp.bfloat16), rows).astype(jnp.float32)
+
+    assert_contract(narrow, (x,), (direction,), cotangent, "a gather of bf16 rows",
+                    plain_fn=lambda x: x.astype(jnp.bfloat16)[rows].astype(jnp.float32), taking=BOUND_ORDERS)
+    held, back = x.astype(jnp.bfloat16), cotangent.astype(jnp.bfloat16)
+    ours = jax.vjp(lambda x: rows_gathered_wide(x, rows), held)[1](back)[0]
+    jaxs = jax.vjp(lambda x: x.astype(jnp.float32)[rows].astype(x.dtype), held)[1](back)[0]
+    np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(jaxs, np.float32))
+    program = jax.make_jaxpr(lambda x: rows_gathered_wide(x, rows))(x).jaxpr
+    assert not [eqn for eqn in program.eqns if eqn.primitive is jax.lax.convert_element_type_p]
+
+
 def test_an_expert_permutation_holds_every_order():
     """`moe._permute`, a bijection of rows bound with its reverse, the cotangent's rows at its inverse."""
     from dew.nn import moe
