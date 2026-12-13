@@ -1996,7 +1996,7 @@ def _counted(kernel, target: str, **settings):
 def test_a_launch_claiming_pending_tiles_lowers_and_is_counted():
     """A launch whose programs claim pending tiles as they free (`plgpu.dynamic_scheduling_loop`, a B200's
     cluster launch control) lowers and is counted, each claim's read of its 16-byte answer and its one write
-    a CTA (`emission`'s `_ACROSS_CLUSTER`) priced with the walk (row 16566: a persistent launch's tiles
+    a CTA (`transfer_work.ACROSS_CLUSTER`) priced with the walk (row 16566: a persistent launch's tiles
     balanced as it runs, with no second protocol beside JAX's)."""
     from dew.nn.kernels.lowered import kernel_calls
 

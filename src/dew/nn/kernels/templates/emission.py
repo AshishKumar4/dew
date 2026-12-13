@@ -291,14 +291,6 @@ _CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.barrier_arr
 fences of shared memory."""
 
 _TO_TENSOR_MEMORY = frozenset({gpu.async_copy_smem_to_tmem_p, gpu.async_copy_scales_to_tmem_p})
-
-_CLUSTER_ANSWER = 16
-"""The bytes of a cluster launch control's answer (`plgpu.try_cluster_cancel`'s, which its query reads)."""
-
-_ACROSS_CLUSTER = frozenset({gpu.async_store_smem_p, gpu.try_cluster_cancel_p, gpu.query_cluster_cancel_p})
-"""Shared memory written or read across a cluster: a store of registers into a peer's shared memory, its bytes
-arriving at the peer's barrier (distributed shared memory), and the cluster launch control's ask, its answer
-landing at the asker's barrier, and its read of that answer (`plgpu.dynamic_scheduling_loop`'s)."""
 """Copies from shared into tensor memory, a block-scaled product's scales among them
 (`_smem_to_tmem_bytes`)."""
 
@@ -635,8 +627,7 @@ def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> End
 
 
 def _walked_at(walk: int | None, at: int) -> int | None:
-    """A walk's index among its caller's (`None` where unaligned), whichever of its own (`at`) an ending
-    names."""
+    """A walk's index among its caller's (`None` unaligned), whichever of its own (`at`) an ending names."""
     del at
     return walk
 
@@ -1207,8 +1198,9 @@ class _Counting:
             return self.marked(params, values, given)
         elif (expanded := self.expanded(equation)) is not None:
             return self.expansion(*expanded, values, given)
-        elif primitive in _ACROSS_CLUSTER:
-            self.add(Work(shared_bytes=self.across_cluster(equation)) + self.controlled(equation))
+        elif primitive in transfer_work.ACROSS_CLUSTER:
+            self.add(self.controlled(equation)
+                     + transfer_work.across_cluster(equation, self.place, self.shared.cluster))
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
         elif primitive not in FREE:
@@ -1229,8 +1221,7 @@ class _Counting:
             return Work()
         if primitive is gpu.barrier_wait_p:
             issued = control.wait + (control.turn if self.picked(equation.invars[1:]) else 0.0)
-        elif primitive in (gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p, gpu.async_store_smem_p,
-                           gpu.try_cluster_cancel_p):
+        elif primitive in transfer_work.ARRIVING:
             issued = control.arrival
         elif primitive in (gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p):
             issued = control.retire
@@ -1247,18 +1238,6 @@ class _Counting:
         else:
             return Work()
         return Work(control=issued * self.threads)
-
-    def across_cluster(self, equation) -> int:
-        """The shared-memory bytes this warpgroup's step across a cluster moves (`_ACROSS_CLUSTER`): a peer
-        store its value's; a launch control query its answer's read; an ask its answer's one write into its
-        CTA, which only the first warpgroup along the ask's collective thread axes expects (the others
-        arrive alone, as `plgpu.try_cluster_cancel` lowers)."""
-        if equation.primitive is gpu.async_store_smem_p:
-            return _bytes(equation.invars[0].aval)
-        if equation.primitive is gpu.query_cluster_cancel_p:
-            return _CLUSTER_ANSWER
-        threads = [axis for axis in equation.params["collective_axes"] if axis not in self.shared.cluster]
-        return _CLUSTER_ANSWER if all(self.place(axis) in (0, None) for axis in threads) else 0
 
     @property
     def threads(self) -> int:
