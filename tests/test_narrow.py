@@ -428,12 +428,21 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
     assert casts(other) == {}
 
     def twice(params, x):
-        # Two reads, each cast alike, whose cotangents a narrow copy would sum narrow.
+        # Two reads, each its own cast alike, whose cotangents a narrow copy would sum narrow.
         kernel = params["kernel"]
         return ((x.astype(jnp.bfloat16) @ kernel.astype(jnp.bfloat16)).sum()
-                + (x.astype(jnp.bfloat16) @ kernel.T.astype(jnp.bfloat16)).sum())
+                + (x.astype(jnp.bfloat16) @ kernel.astype(jnp.bfloat16).T).sum())
+
+    def beside_literals(params, x):
+        # Its one cast inside a jitted product scaled by a literal, in a scan from a literal carry.
+        scaled = jax.jit(lambda kernel, scale: (x.astype(jnp.bfloat16) @ kernel.astype(jnp.bfloat16)).sum()
+                         * scale)
+        total, _ = jax.lax.scan(lambda carry, row: (carry + scaled(row, 2.0), None), 0.0,
+                                params["kernel"][None])
+        return total
 
     assert casts(twice) == {}
+    assert casts(beside_literals) == {("kernel",): jnp.dtype(jnp.bfloat16)}
 
     def partial(params, x):
         # The stack ties all its weights, but this pass uses only the last output.

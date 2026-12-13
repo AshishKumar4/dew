@@ -727,6 +727,19 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
     def grown(held: frozenset, out: jcore.Var) -> frozenset:
         return held | {out} if alone else held
 
+    bound: dict[tuple[int, frozenset], frozenset] = {}
+
+    def held_within(body: jcore.Jaxpr, equation: jcore.JaxprEqn, held: frozenset) -> frozenset:
+        # The values of `held` the programs `equation` runs bind, each an operand read there alone: once a
+        # call and its held values (several weights entering one call read it alike).
+        key = (id(equation), held)
+        if key not in bound:
+            bound[key] = frozenset(
+                inner for index, operand in enumerate(equation.invars)
+                if isinstance(operand, jcore.Var) and operand in held and _read_once(indexed(body), operand)
+                for _, inner in _within(equation, (index,), alone=True) or ())
+        return bound[key]
+
     @functools.cache
     def reads(body: jcore.Jaxpr, var: jcore.Var, held: frozenset) -> frozenset:
         # Beside the dtypes, `_Returned(k)` where `body` returns `var` as its `k`th result: its caller's.
@@ -766,11 +779,9 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
                 # A call's, a branch's or a per-shard map's result is its equation's own, which the program
                 # reads on; a loop's is its carry or its stacked output, read whole.
                 passes = equation.primitive is not jax.lax.scan_p
-                within = frozenset(bound for index, operand in enumerate(equation.invars)
-                                   if alone and operand in held and _read_once(indexed(body), operand)
-                                   for _, bound in _within(equation, (index,), alone=True) or ())
-                for program, bound in inner:
-                    for read in reads(program, bound, within):
+                within = held_within(body, equation, held) if alone else held
+                for program, value in inner:
+                    for read in reads(program, value, within):
                         if not isinstance(read, _Returned):
                             found.add(read)
                         else:
