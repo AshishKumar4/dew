@@ -10,11 +10,12 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
-from reference_error import assert_as_exact, with_gradients
+from reference_error import as_given, assert_as_exact, with_gradients
 
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
 from dew.nn.kernels.templates.gemm.tiling import Tiles
+from dew.nn.precision import rounded_to
 from dew.nn.protocols import OutputTable
 from dew.objectives.lm import chunked
 
@@ -143,41 +144,52 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
     """`chunked_cross_entropy`'s gradients of a bf16 head on its fused loss (`linear_ce='mosaic'`, an sm90's
     launches interpreted): a plain head's a vocabulary tile at a time on the template's products
     (`linear_ce.head_tile_gradients`, its logits' cotangent formed in the first's epilogue), a biased one's
-    on the token-tiled body, each on par with the whole head's logits over drawn heads (check 1). Which ran
-    is the loss's routes': the plain head's backward takes the fused choice its forward takes, the biased
-    one's its forward alone."""
+    on the token-tiled body, each on par with the whole head's logits over drawn heads (check 1) against the
+    float64 head whose logits round to bf16 (`rounded_to`, its cotangent rounding with them). Which ran is
+    the loss's routes': the plain head's backward takes the fused choice its forward takes, the biased one's
+    its forward alone. Operands of eighths, so every product's sum is exact in any order."""
     tokens, features, vocab = 96, 64, 97
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 4)
-        hidden = jax.random.normal(keys[0], (tokens, features), jnp.float32).astype(jnp.bfloat16)
-        table = jax.random.normal(keys[1], (vocab, features), jnp.float32).astype(jnp.bfloat16)
-        bias = jax.random.normal(keys[2], (vocab,), jnp.float32) if biased else None
+        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+        bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
         targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
         cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (tokens,), jnp.float32)
-        return hidden, table, bias, targets, cotangent
+        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), bias, targets, cotangent
 
     def head(table, bias):
         return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
 
-    def fused(hidden, table, bias, targets):
-        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
+    def fused(hidden, table, bias, targets, cotangent):
+        def loss(hidden, table):
             return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=(64, 64),
                                                  predict=False)[0]
 
-    def whole(hidden, table, bias, targets):
-        logits = head(table, bias).logits(hidden)
-        picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
-        return jax.nn.logsumexp(logits, axis=-1) - picked
+        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
+            return with_gradients(loss)(hidden, table, cotangent)
 
-    def pulled(fn):
-        def run(hidden, table, bias, targets, cotangent):
-            return with_gradients(lambda h, w: fn(h, w, bias, targets))(hidden, table, cotangent)
-        return run
+    def whole(hidden, table, bias, targets, cotangent):
+        def loss(hidden, table):
+            logits = head(table, bias).logits(hidden)
+            picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
+            return jax.nn.logsumexp(logits, axis=-1) - picked
+
+        return with_gradients(loss)(hidden, table, cotangent)
+
+    def truth(hidden, table, bias, targets, cotangent):
+        def loss(hidden, table):
+            product = jnp.einsum("td,vd->tv", hidden.astype(jnp.float64), table.astype(jnp.float64))
+            logits = rounded_to(product, jnp.bfloat16) + (0.0 if bias is None else bias.astype(jnp.float64))
+            picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
+            return jax.nn.logsumexp(logits, axis=-1) - picked
+
+        return with_gradients(loss)(hidden, table, cotangent)
 
     with generation.routes() as routes:
-        jax.eval_shape(pulled(fused), *draw(0))
+        jax.eval_shape(fused, *draw(0))
     taken = [route.kernel for route in routes if route.choice == "linear_ce"]
     assert taken == ["mosaic"] * (1 if biased else 2), taken
-    assert_as_exact(jax.jit(pulled(fused)), jax.jit(pulled(whole)), draw,
-                    f"bf16 head{' biased' if biased else ''} on the fused loss", seeds=32)
+    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, f"bf16 head{' biased' if biased else ''} fused",
+                    seeds=32, truth_fn=as_given(truth))
