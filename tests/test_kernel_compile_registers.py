@@ -418,12 +418,22 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_another_sites_route_choice_reads_the_first_lowering():
     """A launch's kernel named under one set of route choices and again under another choosing an unrelated
-    site's kernel (`generation.chosen`, which picks launches and their configs, a part of every kernel's
-    name, and no launch's body) keeps one name, so the second program reads the lowering the first made
-    (a grouped matmul named under its explicit choice and under none was keyed by neither, and lowered again
-    at every call)."""
+    site's kernel, within the rewritten program's lowering (`generation.chosen` and
+    `fusion.LOWERED_AS_REWRITTEN`, which pick launches and their configs, a part of every kernel's name, and
+    no launch's body) keeps one name, so the second program reads the lowering the first made (a grouped
+    matmul named under its explicit choice and under none was keyed by neither, and lowered again at every
+    call)."""
+    import contextlib
+
+    from dew import _records
+    from dew.algebra import fusion
     from dew.nn.kernels import generation
 
-    first, second = _lowered_twice(generation.chosen(grouped_matmul="mosaic"),
-                                   generation.chosen(grouped_matmul="mosaic", layer_scan="scanned"))
+    @contextlib.contextmanager
+    def rewritten_choosing_another():
+        with (generation.chosen(grouped_matmul="mosaic", layer_scan="scanned"),
+              _records.scoped(fusion.LOWERED_AS_REWRITTEN, value=True)):
+            yield
+
+    first, second = _lowered_twice(generation.chosen(grouped_matmul="mosaic"), rewritten_choosing_another())
     assert "miss" in first and second and set(second) == {"hit"}, (first, second)
