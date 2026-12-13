@@ -860,29 +860,15 @@ def test_a_corpus_continues_in_its_next_phase_where_it_left_and_a_name_apart_is_
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_corpus_read_through_two_passes_of_a_prefix_continues_in_the_next_phase_at_each_pass_of_it(read):
-    """One corpus of eight records its first phase reads two passes of the first two of (`take(2).repeat()`),
-    a step of two each, and its next phase reads whole, repeated: each pass of the prefix is its records in
-    that pass of the whole, so the next phase reads the first pass on from its third record and the second
-    pass past its first two, every record of each pass trained once (row 15073: the prefix's four rows were
-    four places of the whole, and the next phase read on from its fifth record, its third and fourth never
-    trained)."""
-    rows = Memory(Indexed(1, 8))
-    loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(2).repeat().batch(2), Steps(2)),
-                            DataPhase(Pipeline(rows, name="a").repeat().batch(2))), read=read, loading=READ)
-    assert taken(loader.train(DataPartition()), 9) == [
-        [1000, 1001], [1000, 1001], [1002, 1003], [1004, 1005], [1006, 1007], [1002, 1003], [1004, 1005],
-        [1006, 1007], [1000, 1001]]
-
-
-@pytest.mark.parametrize("read", ["memory", "indexed"])
-def test_a_corpus_read_through_prefixes_spelled_otherwise_continues_at_the_pass_each_left(read):
-    """One corpus of eight records read two passes of its first two (`take(2)`), then one pass of them
-    spelled `take(4).take(2)`, which reads the same two a pass, then whole: the second phase reads the third
-    pass of the two, the fewest any of its bounds keeps, and the whole read then trains the rest of each of
-    the three passes and the fourth from its start (review of row 15073: by its first bound's four, the
-    second phase read the second pass again, and the whole read the first pass's third and fourth as
-    trained)."""
+def test_a_corpus_read_through_prefixes_continues_at_the_pass_each_left(read):
+    """One corpus of eight records read two passes of its first two (`take(2).repeat()`, a step of two each),
+    then one pass of them spelled `take(4).take(2)`, which reads the same two a pass, then whole: each pass
+    of a prefix is its records in that pass of the whole, so the second phase reads the third pass of the
+    two, the fewest any of its bounds keeps, and the whole read then trains the rest of each of the three
+    passes and the fourth from its start, every record of each pass trained once (row 15073: the prefix's
+    rows were places of the whole, and the next phase read on past them, its third and fourth never trained;
+    its review: by its first bound's four, the second phase read the second pass again, and the whole read
+    the first pass's third and fourth as trained)."""
     rows = Memory(Indexed(1, 8))
     loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(2).repeat().batch(2), Steps(2)),
                             DataPhase(Pipeline(rows, name="a").take(4).take(2).repeat().batch(2), Steps(3)),
