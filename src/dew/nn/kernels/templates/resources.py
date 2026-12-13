@@ -376,7 +376,12 @@ def halved_blocks(width: int, unit: int) -> list[int]:
 def shared_programs(most: int, shared: int, block: int) -> int:
     """The most programs, of `most`, a multiprocessor holds at once whose each stages `shared` bytes on a GPU
     whose block holds `block` (`program_shared`'s reservations): 0 where none fits."""
-    return next((count for count in range(most, 0, -1) if shared <= program_shared(block, count)), 0)
+    if shared > block or most <= 0:
+        return 0
+    if not shared or most == 1:
+        return most
+    reserved = facts().reserved_shared
+    return min(most, (block + reserved) // (shared + reserved))
 
 
 def held_area(family: "Family", consumers: int) -> int:
@@ -571,25 +576,6 @@ class Scope:
     addresses: int = 0
 
 
-def _count(barriers) -> int:
-    """The barriers an allocation's `num_barriers` (an int, or a shape of them) states."""
-    return math.prod(barriers) if isinstance(barriers, tuple) else int(barriers)
-
-
-def _barrier(leaf) -> bool:
-    return isinstance(leaf, (plgpu.Barrier, plgpu.ClusterBarrier))
-
-
-def _named_barrier(leaf) -> bool:
-    """Whether a scope's `leaf` is a named CTA barrier (`plgpu.CtaBarrier`, PTX's `barrier.arrive` and
-    `barrier.sync`): the block's hardware barrier, no byte of its shared memory."""
-    return isinstance(leaf, plgpu.CtaBarrier)
-
-
-def _semaphore(leaf) -> bool:
-    """Whether a scope's `leaf` is a semaphore (a TPU core's DMA or regular one, `pltpu.SemaphoreType`): an
-    extended dtype held in the core's semaphore memory, no byte of its VMEM."""
-    return jnp.issubdtype(leaf.dtype, jax.dtypes.extended)
 
 
 def vector_registers(layout, length: int, dtype) -> int:
@@ -603,43 +589,47 @@ def vector_registers(layout, length: int, dtype) -> int:
     return -(-entries * itemsize_bits(dtype) // 32)
 
 
-def scratch_bytes(family: "Family", scope: Scope) -> int:
-    """The shared memory a program of `scope` asks for besides its barriers (`_named_barrier`'s none) and
-    semaphores (`_semaphore`), as Mosaic GPU's resource estimate counts it (its `smem_scratch_bytes`): every
-    array rounded up to `SMEM_ALIGNMENT` (`allocated`), a `plgpu.RefUnion` as large as its largest member
-    (`after_walk`, row 8800), the walks the largest of them, the tiles scoped after the walks the larger of
-    them and the walks on a family that scopes its walks apart (`Family.walks_scoped`), and beside the
-    program's otherwise, and the family's reduction scratch where the program reduces
-    (`Family.reduction_scratch`) and its warpgroups' shares where they reduce implicitly
-    (`Family.warpgroup_reduction_scratch`)."""
-    def arrays(tree) -> list[int]:
-        sizes = []
+def _storage(family: "Family", scope: Scope) -> tuple[int, int]:
+    """Walk each allocation once. A union reuses its widest member's scratch. Walks
+    share space with one another, while barrier slots stay allocated for the program."""
+    barriers = 0
+
+    def size(tree) -> int:
+        nonlocal barriers
+        total = 0
         for leaf in jax.tree.leaves(tree, is_leaf=lambda x: isinstance(x, plgpu.RefUnion)):
             if isinstance(leaf, plgpu.RefUnion):
-                sizes.append(max(allocated(*arrays(member)) for member in leaf.refs))
-            elif not _barrier(leaf) and not _named_barrier(leaf) and not _semaphore(leaf):
-                sizes.append(stored_bytes(leaf.shape, leaf.dtype))
-        return sizes
+                total += max(map(size, leaf.refs))
+            elif isinstance(leaf, plgpu.Barrier | plgpu.ClusterBarrier):
+                count = leaf.num_barriers
+                barriers += math.prod(count) if isinstance(count, Sequence) else int(count)
+            elif not (isinstance(leaf, plgpu.CtaBarrier)
+                      or jnp.issubdtype(leaf.dtype, jax.dtypes.extended)):
+                total += whole(stored_bytes(leaf.shape, leaf.dtype), SMEM_ALIGNMENT)
+        return total
 
-    sizes = arrays(scope.program)
-    walks = [allocated(*arrays(walk)) for walk in scope.walks]
+    fixed = size(scope.program)
+    peak = max(map(size, scope.walks), default=0)
     after = [stored_bytes(shape, dtype) for shape, dtype in scope.after]
     if family.walks_scoped:
-        walks += [allocated(size) for size in after]
+        peak = max(peak, allocated(max(after, default=0)))
     else:
-        sizes += after
-    scratch = [family.reduction_scratch] if scope.reduces and family.reduction_scratch else []
+        fixed += allocated(*after)
+    if scope.reduces:
+        fixed += allocated(family.reduction_scratch)
     if scope.reducing_warpgroups:
-        scratch.append(family.warpgroup_reduction_scratch * scope.reducing_warpgroups)
-    return allocated(*sizes, *scratch) + max([0, *walks])
+        fixed += allocated(family.warpgroup_reduction_scratch * scope.reducing_warpgroups)
+    return fixed + peak, barriers * BARRIER_BYTES + scope.addresses
+
+
+def scratch_bytes(family: "Family", scope: Scope) -> int:
+    """The aligned array and reduction scratch Mosaic reports apart from barrier and address storage."""
+    return _storage(family, scope)[0]
 
 
 def shared_bytes(family: "Family", scope: Scope) -> int:
-    """The shared memory a program of `scope` asks for: its scratch (`scratch_bytes`), then every barrier
-    (`BARRIER_BYTES`) and every address word (`Scope.addresses`)."""
-    barriers = sum(_count(leaf.num_barriers) for tree in (scope.program, scope.walks)
-                   for leaf in jax.tree.leaves(tree) if _barrier(leaf))
-    return scratch_bytes(family, scope) + BARRIER_BYTES * barriers + scope.addresses
+    """Total shared memory required per program, including barriers and tensor memory addresses."""
+    return sum(_storage(family, scope))
 
 
 MOST_STAGES = 8
@@ -699,27 +689,22 @@ def resident_warpgroups() -> int:
 
 def register_programs(family: "Family", consumers: int, registers: int | None = None,
                       producer: int | None = None, joined: tuple = ()) -> int:
-    """The most programs of a launch of `consumers` consumer roles a multiprocessor's registers hold at once,
-    each consumer thread holding `registers` (None: the family's budget at one program, `Family.registers`):
-    the most at whose share (`Family.registers` at that residency, a raise's where the family's roles raise)
-    its consumers hold them, beside its producer's where its layout has one. A launch's own need sets its
-    residency: two programs of a one-consumer launch ran its walk measured faster than one. A core whose
-    family budgets no registers (a TPU's, `Family.budgets_registers`) runs one. Its producer lowers to
-    `producer` (`producer_floor` where None); its `joined` roles (`Family.role_schedule`'s) take their share
-    beside its consumers."""
+    """Bound residency by thread slots and rounded allocation before pricing role transfers.
+    A configuration still has to fit the hardware cap at that residency, including joined roles."""
     if not family.budgets_registers:
         return 1
-    warpgroups = family.warpgroups(consumers, joined=joined)
+    groups = family.warpgroups(consumers, joined=joined)
     shares = family.joined_shares(joined)
     need = family.registers(consumers, producer=producer, joined=joined) if registers is None else registers
-    for programs in range(resident_warpgroups() // warpgroups, 0, -1):
-        lowered = (producer_registers(consumers, programs, producer, shares)
-                   if warpgroups > consumers + joined_warpgroups(shares) else 0)
-        held = programs * _register_allocation(need, consumers, lowered, family.register_step, shares)
-        budget = family.registers(consumers, programs, producer, joined=joined)
-        if need <= budget and held <= facts().registers:
-            return programs
-    return 0
+    floor = 0
+    if groups > consumers + joined_warpgroups(shares):
+        floor = producer_floor() if producer is None else producer
+    held = _register_allocation(need, consumers, floor, family.register_step, shares)
+    most = resident_warpgroups() // groups
+    if held:
+        most = min(most, facts().registers // held)
+    return next((n for n in range(most, 0, -1)
+                 if need <= family.registers(consumers, n, producer, joined=joined)), 0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -857,7 +842,12 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
             most = shared_programs(most, shared, targets.shared_budget(target))
         if tmem:
             most = min(most, (target.tmem_columns or 0) // tensor_memory_allocated(tmem))
-        if moves is None:
+        # A tensor-memory epilogue and its issuing warpgroup can each enter with the full
+        # register file share. A forced raise then only caps the consumer and drops the
+        # producer to its minimum, leaving registers unused on both sides.
+        if not family.issues_in_consumers and entry_registers(groups, programs) >= raise_ceiling():
+            moves = False
+        elif moves is None:
             moves = moves_registers(live, groups, raised, programs)
         floor = producer_registers(consumers, producer=producer, joined=shares) if groups > raised else 0
         budget = family.registers(consumers, producer=producer, joined=joined)

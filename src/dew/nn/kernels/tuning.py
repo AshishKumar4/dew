@@ -708,10 +708,8 @@ class KernelOp(tokamax.Op):
                 collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
-            if awaiting is None and not hooks:
-                return self._fwd(*ba.args, config=config, **ba.kwargs)[0]
             walk = None if awaiting is None else self.certified_walk(ba, config)
-            return self._captured(ba, config, ba.args, ba.kwargs, walk, awaiting)
+            return self._captured(config, ba.args, ba.kwargs, hooks, walk, awaiting)
 
     def certified_walk(self, ba: tokamax.BoundArguments, config: Hashable
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
@@ -723,12 +721,12 @@ class KernelOp(tokamax.Op):
         del ba, config
         return None
 
-    def _captured(self, ba: tokamax.BoundArguments, config: Hashable, args: tuple, kwargs: dict,
+    def _captured(self, config: Hashable, args: tuple, kwargs: dict, hooked: bool,
                   walk: Callable | None, awaiting: tuple | None = None):
         """Name hooked kernels from the programs their bodies ran, both in the call and when lowered
         alone. A certification captures the actual call unless the op states a narrower walk."""
-        from jax.extend import core as jax_core
-
+        if awaiting is None and not hooked:
+            return walk(args, kwargs) if walk is not None else self._fwd(*args, config=config, **kwargs)[0]
         arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
 
         def renamed(only: Callable | None) -> tuple:
@@ -745,7 +743,7 @@ class KernelOp(tokamax.Op):
         if awaiting is not None:
             report.capture(awaiting, closed)
             if walk is not None:
-                if not report.hooked(self, ba):
+                if not hooked:
                     return self._fwd(*args, config=config, **kwargs)[0]
                 closed, shapes = renamed(None)
         return jax.tree.unflatten(jax.tree.structure(shapes), jax_core.jaxpr_as_fun(closed)(*arrays))
@@ -992,19 +990,24 @@ class KernelOp(tokamax.Op):
         was traced from, never a description of them (a callable's parts need not say what its call reads)."""
         if value is None or isinstance(value, str):
             return self.traced(name, value)
+        layout = tuple((f.name, getattr(self, f.name)) for f in dataclasses.fields(self)
+                       if f.name not in (*self.HOOKS, "config", "vjp"))
+        key = ("identified", type(self), name, layout)
         try:
-            leaves: list = []
-            place = (type(self), name, jax_config.trace_context(), _held_key(value, leaves),
-                     tuple((field.name, getattr(self, field.name)) for field in dataclasses.fields(self)
-                           if field.name not in (*self.HOOKS, "config", "vjp")))
+            hash(key)
+        except TypeError:
+            return self.traced(name, value)
+        leaves: list = []
+        try:
+            place = (key, jax_config.trace_context(), _held_key(value, leaves))
             hash(place)
         except TypeError:
-            # A part no hash holds (an array, a closure over a list): traced once a call (`one_call`).
-            return self._traced_once(name, value)
+            # A hook holding an array or a cycle can only be kept for this call.
+            return once_a_call(value, key, lambda: self.traced(name, value))
         found = _TRACED.get(place)
         if found is not None and all(ref() is leaf for ref, leaf in zip(found[0], leaves, strict=True)):
             return found[1]
-        key = self.traced(name, value)
+        identity = self.traced(name, value)
         try:
             # The cache the callback drops its entry from bound as it is made: a leaf collected as the
             # interpreter exits outlives the module's globals, `_TRACED` then None.
@@ -1012,22 +1015,10 @@ class KernelOp(tokamax.Op):
                          for leaf in leaves)
         except TypeError:
             # A callable no weak reference holds: traced each time.
-            return key
-        _TRACED[place] = (refs, key)
-        return key
+            return identity
+        _TRACED[place] = (refs, identity)
+        return identity
 
-    def _traced_once(self, name: str, value) -> str | None:
-        """`traced`, once a kernel call's making (`one_call`) for each value, this op's layouts and the
-        trace's configuration, the value kept beside its key while the call lasts; each time outside one."""
-        key = ("identified", type(self), name,
-               tuple((field.name, getattr(self, field.name)) for field in dataclasses.fields(self)
-                     if field.name not in (*self.HOOKS, "config", "vjp")))
-        try:
-            hash(key)
-        except TypeError:
-            # An op whose fields hold a value no hash takes (a list its dataclass keeps) traces each time.
-            return self.traced(name, value)
-        return once_a_call(value, key, lambda: self.traced(name, value))
 
     def lowering(self, ba: tokamax.BoundArguments, config) -> tuple[Callable, tuple]:
         """The launch of `ba` at `config` as a resource derivation lowers it (never run), or with `config`
@@ -1035,14 +1026,12 @@ class KernelOp(tokamax.Op):
         `report.certified`, a config whose kernels spill refused for the next): a function of the call's
         arrays making this launch's kernels alone (its walk where it states one, `certified_walk`) and
         their abstract values; compiled, not interpreted, where the launch takes `interpret`."""
-        leaves, treedef = jax.tree.flatten((ba.args, ba.kwargs))
-        held = [hasattr(leaf, "shape") and hasattr(leaf, "dtype") for leaf in leaves]
+        dynamic, fill = programs.holes((ba.args, ba.kwargs),
+                                       lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
         walk = None if config is None else self.certified_walk(ba, config)
 
         def fn(*arrays):
-            given = iter(arrays)
-            args, kwargs = jax.tree.unflatten(treedef, [next(given) if array else leaf
-                                                        for leaf, array in zip(leaves, held, strict=True)])
+            args, kwargs = fill(arrays)
             if "interpret" in kwargs:
                 kwargs = {**kwargs, "interpret": False}
             if config is None:
@@ -1050,14 +1039,9 @@ class KernelOp(tokamax.Op):
             # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
             # launch's register models (`report.Launch.kernels`).
             with report.launching(self, ba, config) as hooks:
-                if hooks:
-                    return self._captured(ba, config, args, kwargs, walk)
-                if walk is not None:
-                    return walk(args, kwargs)
-                return self._fwd(*args, config=config, **kwargs)[0]
+                return self._captured(config, args, kwargs, hooks, walk)
 
-        return fn, tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
-                         for leaf, array in zip(leaves, held, strict=True) if array)
+        return fn, tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for leaf in dynamic)
 
     def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
         """Arrays at `specs` to time the launch on: normal floats, zero integers."""

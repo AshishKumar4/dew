@@ -98,29 +98,33 @@ class Launch:
 class _Pending:
     """The launch tracing now. Its identity is evaluated only if a Mosaic kernel asks for its name;
     bound arguments live in this tracing scope, never in the process's launch registry."""
-    identity: Callable[[], str]
+    describe: Callable[[], str]
     op: str
     config: Hashable
     padded: Callable[[], float | None]
     emitted: Callable[[Hashable, str], Hashable]
     digest: str | None = None
     reverse: bool = False
-    provenance: Callable[[], frozenset[str] | None] = lambda: None
-    identified: str | None = None
-    """Its identity once asked (`_identity_of`), held for the launch's other askers."""
+    source: Callable[[], frozenset[str] | None] = lambda: None
     hooked: bool = False
     provisional: set[str] = dataclasses.field(default_factory=set)
-    """Kernels whose names still need the actual body (`called_name`)."""
-    provenanced: tuple[frozenset[str] | None] | None = None
-    """Its provenance once asked (`_provenance_of`), held as `identified` is."""
     stated: bool = True
-    """Whether its identity and config are the launch's own: not a pullback's read back from a digest another
-    launch took first (`relaunching`), whose kernels no store serves (`_KERNELS`)."""
     entered: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
-    """The context its caller entered it in: the state its kernels' bodies are traced from beside its
-    identity, without what the launch sets as it traces them (`_context_of`)."""
-    context: "tuple[PriceContext | None] | None" = None
-    """Its portable trace state once asked (`_context_of`), held as `identified` is."""
+
+    @functools.cached_property
+    def identity(self) -> str:
+        return self.describe()
+
+    @functools.cached_property
+    def provenance(self) -> frozenset[str] | None:
+        return self.source()
+
+    @functools.cached_property
+    def context(self) -> "PriceContext | None":
+        """Read the caller's state before any settings the launch itself introduced."""
+        from dew.nn.kernels import options
+
+        return self.entered.run(options.price_context)
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
@@ -154,6 +158,12 @@ def held_body(body: str) -> Iterator[None]:
     operand types), so launches whose kernels read alike name them alike and share one held trace, each call
     carrying its own launch (`recalled`) and each binary read back to it (`Binary.launched`). A launch tracing
     within it names its own kernels (`launching`)."""
+    # Array types can print alike inside a shard_map and in a meshless pricing trace.
+    # Keep the manual axes that the body can read in the name as well as the full key.
+    mesh = jax.sharding.get_abstract_mesh()
+    if mesh.manual_axes:
+        manual = tuple((name, size) for name, size in mesh.shape.items() if name in mesh.manual_axes)
+        body = f"{body}|{manual!r}"
     with _records.scoped(_BODY, f"{_hardware(generation.gpu_target())!r}|{body}"):
         yield
 
@@ -217,7 +227,7 @@ def forming(form: Hashable, at: Hashable = None) -> Iterator[None]:
 _KERNELS: dict[str, tuple[str, frozenset[str] | None] | None] = {}
 """Each kernel name `named` gave in this process, by that name: the full digest of all its body is traced from
 (its launch's identity, the part of its config its emission reads, its form, its own name and the portable
-state its launch was entered in, `_context_of`) and the modules of Dew's whose code it runs
+state its launch was entered in, `_Pending.context`) and the modules of Dew's whose code it runs
 (`Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of `_digest` a
 name holds being shared), or one traced in a state no process can state: no lowering or count of a kernel
 of that name is served or kept (`kernel_identity`)."""
@@ -370,8 +380,7 @@ class Miss:
     """The codes of ptxas's notes of its warpgroup MMAs serialized (`SERIALIZED`), a reason it was refused
     beside a spill (`spilled`)."""
     modelled: int | None = None
-    """The registers a consumer thread holds as its launch's model stated them (`RegisterModel.registers`,
-    `named`), beside the assembler's (`registers`); None where its launch stated none."""
+    """The proposed consumer live set. The binary reports the allocation across all roles."""
 
     @property
     def reason(self) -> str:
@@ -424,7 +433,7 @@ def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iter
     hooks = hooked(op, arguments)
     pending = _Pending(lambda: _identity(op, arguments, generation.gpu_target()), type(op).__name__, config,
                        lambda: op.padded(arguments, config), op.emitted, reverse=_reversed(op), hooked=hooks,
-                       provenance=lambda: op_provenance(op, arguments.arguments))
+                       source=lambda: op_provenance(op, arguments.arguments))
     with _tracing(pending):
         yield hooks
 
@@ -543,7 +552,7 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     assert pending is not None
     # Read from the launch tracing, never through its registry entry: a digest two launches took holds the
     # first one's.
-    identity, provenance = _identity_of(pending), _provenance_of(pending)
+    identity, provenance = pending.identity, pending.provenance
     form, at = _FORM.get()
     part = pending.emitted(pending.config if at is None else at, kernel)
     # Within a held trace (`held_body`) its body names the kernel in place of its launch's identity.
@@ -553,7 +562,7 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     traced = f"{identity if body is None else body}|{part!r}|{form!r}"
     own = _digest(traced)
     took = launch_name(kernel, own)
-    context = _context_of(pending)
+    context = pending.context
     stated = None if context is None or not pending.stated else (
         hashlib.sha256(f"{traced}|{kernel}|{context!r}".encode()).hexdigest(), provenance)
     with _GUARD:
@@ -602,29 +611,6 @@ def kernel_identity(name: str) -> str | None:
     return hashlib.sha256(json.dumps([traced, provenance_code(__name__, provenance)]).encode()).hexdigest()
 
 
-def _context_of(pending: _Pending) -> "PriceContext | None":
-    """`pending`'s portable trace state (`options.price_context`) in the context its caller entered it in,
-    evaluated once a launch; None where it holds a state no process can state."""
-    # The options module imports this one: read at a call.
-    from dew.nn.kernels import options
-
-    if pending.context is None:
-        pending.context = (pending.entered.run(options.price_context),)
-    return pending.context[0]
-
-
-def _provenance_of(pending: _Pending) -> frozenset[str] | None:
-    """`pending`'s provenance (`op_provenance`), evaluated once a launch."""
-    if pending.provenanced is None:
-        pending.provenanced = (pending.provenance(),)
-    return pending.provenanced[0]
-
-
-def _identity_of(pending: _Pending) -> str:
-    """`pending`'s identity (`_identity`), evaluated once a launch."""
-    if pending.identified is None:
-        pending.identified = pending.identity()
-    return pending.identified
 
 
 def launch_identity() -> bytes:
@@ -634,7 +620,7 @@ def launch_identity() -> bytes:
     pending = _TRACING.get()
     if pending is None:
         return b""
-    return _digest(f"{_identity_of(pending)}{'|reverse' if pending.reverse else ''}").encode()
+    return _digest(f"{pending.identity}{'|reverse' if pending.reverse else ''}").encode()
 
 
 def recalled(jaxpr: "jax_core.Jaxpr", caller: str | None, launched: str | None) -> "jax_core.Jaxpr":
@@ -730,10 +716,10 @@ def _tracing_digest() -> str | None:
     if pending is None:
         return None
     if pending.digest is None:
-        identity = _identity_of(pending)
+        identity = pending.identity
         digest = _launched(identity, pending.config, pending.reverse)
         launch = Launch(identity, pending.op, pending.config, pending.padded(), emitted=pending.emitted,
-                        reverse=pending.reverse, provenance=_provenance_of(pending))
+                        reverse=pending.reverse, provenance=pending.provenance)
         given = (identity, pending.config, pending.reverse)
         with _GUARD:
             _LAUNCHES.setdefault(digest, launch)
@@ -2378,8 +2364,9 @@ def _recorded(found: list, *, stepped: bool) -> None:
                     serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
                     modelled=report.with_model(traced).modelled)
         if _new_miss(miss):
-            _log.warning("kernel %s %s at %s registers against its model's %s (%s at %s); %s", miss.kernel,
-                         miss.reason, miss.registers, miss.modelled, miss.op, miss.config,
+            _log.warning("kernel %s %s (roles %s, allocated %s, consumer estimate %s, drop %s, raise %s) "
+                         "(%s at %s); %s", report.traced, miss.reason, report.spilled_in, miss.registers,
+                         miss.modelled, report.decreased, report.raised, miss.op, miss.config,
                          "its launch steps down" if miss.stepped else "no step-down")
 
 
@@ -2390,7 +2377,7 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
     if not reads_binaries(lowered):
         return []
     try:
-        read_binaries = (read or binaries)(executable)
+        read_binaries = binaries(executable, spills=True) if read is None else read(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
     return _shared(lowered, [found for found in read_binaries if found.refused])

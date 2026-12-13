@@ -239,9 +239,8 @@ def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: b
 def decoded_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool,
                     spills: bool = False) -> list[Binary]:
     """Finish `carried_entries` into `Binary` records, decoding cubins only when requested."""
-    if not decoded and not spills:
-        return [binary for binary, _ in entries]
-    return [decoded_entry(binary, elf, decoded=decoded, spills=spills) for binary, elf in entries]
+    return [decoded_entry(binary, elf, decoded=decoded, spills=spills)
+            if decoded or (spills and binary.spills) else binary for binary, elf in entries]
 
 
 def carried(executable, decoded: bool = False, spills: bool = False) -> list[Binary]:

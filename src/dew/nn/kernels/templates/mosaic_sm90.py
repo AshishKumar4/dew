@@ -13,6 +13,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew import _records
 from dew.nn.kernels import launches
 from dew.nn.kernels.templates import fed, mosaic, product, resources, ring_family, rings, swizzling
 
@@ -116,11 +117,8 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         held = plgpu.SMEM(shape, jnp.float32) if interpret else plgpu.WGMMAAccumulatorRef(shape, jnp.float32)
 
         def scoped(accumulator):
-            token = _AHEAD.set(accumulator)
-            try:
+            with _records.scoped(_AHEAD, accumulator):
                 return walk()
-            finally:
-                _AHEAD.reset(token)
 
         return swizzling.run_scoped(scoped, held)
 
