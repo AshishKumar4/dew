@@ -806,12 +806,12 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(program,
     assert ("fused" in fused) == (outcome == "fused"), found
 
 
-@pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "kept apart", "uncontracted",
+@pytest.mark.parametrize("activation", ["silu", "gelu", "dew logistic", "where", "kept apart", "uncontracted",
                                         "protected"])
 def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
-    """Jitted SiLU, GELU with tanh and Dew's logistic fuse as epilogues (row
-    15741); a SiLU kept apart past lowering, one under a no-contraction directive, and a protected span with a
-    rule of its own each end the region."""
+    """Jitted SiLU, GELU with tanh, Dew's logistic and `jnp.where`'s call (its fill laid out to the values'
+    shape) fuse as epilogues (row 15741); a SiLU kept apart past lowering, one under a no-contraction
+    directive, and a protected span with a rule of its own each end the region."""
     from jax.experimental.xla_metadata import set_xla_metadata
 
     from dew.nn import activations
@@ -832,7 +832,7 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
                "dew logistic": activations.logistic, "kept apart": sigmoid_times,
                "uncontracted": jax.jit(uncontracted),
                "protected": declared_tangent(Protected(computes=logistic_value), logistic_value, no_tangent),
-               }[activation]
+               "where": lambda value: jnp.where(value > 0, value, 0.0)}[activation]
 
     def activated(x, w):
         product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
@@ -840,9 +840,11 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
 
     x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
-        jax.jit(algebra.rewritten(activated, kernels=True)).trace(x, w)
+        traced = jax.jit(algebra.rewritten(activated, kernels=True)).trace(x, w)
     fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
-    assert fused == (activation in ("silu", "gelu", "dew logistic")), [(route.choice, route.kernel)
+    # The whole epilogue joins the launch: no call of it stays outside (its select a stage, not a call).
+    assert not [eqn for eqn in traced.jaxpr.jaxpr.eqns if eqn.params.get("name") == "_where"]
+    assert fused == (activation in ("silu", "gelu", "dew logistic", "where")), [(route.choice, route.kernel)
                                                                         for route in found]
 
 

@@ -192,8 +192,10 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
     launch no written region takes keeps its own rule, its recomputation and its weight gradient's order."""
     if not any(product_form(equation) for equation in jaxpr.eqns):
         return jaxpr
+    epilogued = _epilogued(jaxpr)
     meanings = {place: meaning for place, equation in enumerate(jaxpr.eqns)
-                if (meaning := _launched_arithmetic(equation)) is not None}
+                if (meaning := _launched_arithmetic(equation)
+                    or _laid_call(equation, epilogued)) is not None}
     if not meanings:
         return jaxpr
     trial, made = _opened(jaxpr, meanings)
@@ -238,6 +240,40 @@ def _launched_arithmetic(equation: jcore.JaxprEqn
         return None
     program = with_equations(body, list(body.eqns), outvars=[body.outvars[index] for index in outputs])
     return _unwrapped(program), operands
+
+
+def _epilogued(jaxpr: jcore.Jaxpr) -> set[jcore.Var]:
+    """The values of `jaxpr` a product makes and those its entrywise equations make of them, in order: the
+    values an epilogue may read (`_laid_call`)."""
+    found: set[jcore.Var] = set()
+    for equation in jaxpr.eqns:
+        if product_form(equation) is not None or (entrywise(equation.primitive) and any(
+                not isinstance(var, jcore.Literal) and var in found for var in equation.invars)):
+            found.update(equation.outvars)
+    return found
+
+
+def _laid_call(equation: jcore.JaxprEqn, epilogued: set[jcore.Var]
+               ) -> tuple[jcore.Jaxpr, list[jcore.Var | jcore.Literal]] | None:
+    """A plain call (`_called_body`'s jit) of an epilogue's value (`_epilogued`) whose body is entrywise but
+    for values it lays out to their shape (`jnp.where`'s: its fill and its mask broadcast to the values'
+    shape before its select), which a region cannot take whole (`_entrywise_called`): its body and operands,
+    opened where a region the pass takes replays it (`_opened_where_fused`), each broadcast then a captured
+    layout of the region (`CAPTURED`), as a bias's; None for any other equation."""
+    if (equation.primitive is not jcore.primitives.jit_p or equation.effects or not _plain(equation)
+            or not _one_mesh(equation)
+            or not any(not isinstance(var, jcore.Literal) and var in epilogued for var in equation.invars)):
+        return None
+    body = _called_body(equation)
+    if body is None:
+        return None
+    laid = False
+    for inner in body.eqns:
+        if inner.primitive is jax.lax.broadcast_in_dim_p:
+            laid = True
+        elif not (entrywise(inner.primitive) and not inner.effects and _plain(inner)):
+            return None
+    return (body, list(equation.invars)) if laid else None
 
 
 _WRAPPING = frozenset({"pjit", "jit", "closed_call", "core_call", "remat2", "checkpoint"})
@@ -814,17 +850,32 @@ def _captured(index: Index, scanned: Sequence[int], members: set[int], claimed: 
     (`_lays`): a product's epilogue's (`scanned` its consumers, `members` them and the product) and its
     prologue's (`_prologue`)."""
     jaxpr, producer = index.jaxpr, index.producer
+
+    def taken(var: jcore.Var | jcore.Literal, held: set[int]) -> int | None:
+        if isinstance(var, jcore.Literal):
+            return None
+        source = producer.get(var)
+        if (source is None or source in held or source in claimed or not index.readers[var] <= held
+                or var in index.escaping):
+            return None
+        return source
+
     # Each layout equation taken joins the members its later readers are checked against.
     held, found = set(members), set()
     for place in scanned:
         for var in jaxpr.eqns[place].invars:
-            if not isinstance(var, jcore.Var):
-                continue
-            source = producer.get(var)
-            if (source is not None and source not in held and source not in claimed
-                    and jaxpr.eqns[source].primitive in CAPTURED and _one_mesh(jaxpr.eqns[source])
-                    and _lays(jaxpr.eqns[source], rows)
-                    and index.readers[var] <= held and var not in index.escaping):
+            source = taken(var, held)
+            if (source is not None and jaxpr.eqns[source].primitive in CAPTURED
+                    and _one_mesh(jaxpr.eqns[source]) and _lays(jaxpr.eqns[source], rows)):
+                held.add(source)
+                found.add(source)
+    # A taken layout's operand cast from a literal alone (`jnp.where`'s fill) is made in the region too: read
+    # in, it would be a scalar the launch's consumer prefetches, which it refuses.
+    for place in sorted(found):
+        for var in jaxpr.eqns[place].invars:
+            source = taken(var, held)
+            if (source is not None and jaxpr.eqns[source].primitive is jax.lax.convert_element_type_p
+                    and all(isinstance(atom, jcore.Literal) for atom in jaxpr.eqns[source].invars)):
                 held.add(source)
                 found.add(source)
     return found
