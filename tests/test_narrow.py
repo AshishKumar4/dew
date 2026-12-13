@@ -402,7 +402,8 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
     """A weight passed through a stack's layer-boundary tie (`formed_together`, `layer_boundary`) before its
     one cast is read as the value the tie returns, its narrow copy kept (row 15471: the tie made the weight's
     first use a custom derivative's, which keeps its own dtype); a custom derivative of the identity of any
-    other kind still holds its weight to its own dtype, its cotangent its rule's."""
+    other kind still holds its weight to its own dtype, its cotangent its rule's; and a weight read twice,
+    each read cast alike, keeps its own, its cotangents summed as wide as they were."""
     from dew.nn.derivative_kinds import Ordered, Protected
     from dew.nn.derivatives import declared_tangent, formed_together
     from dew.training.narrow import program_reads
@@ -425,6 +426,14 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
 
     assert casts(tied) == {("kernel",): jnp.dtype(jnp.bfloat16)}
     assert casts(other) == {}
+
+    def twice(params, x):
+        # Two reads, each cast alike, whose cotangents a narrow copy would sum narrow.
+        kernel = params["kernel"]
+        return ((x.astype(jnp.bfloat16) @ kernel.astype(jnp.bfloat16)).sum()
+                + (x.astype(jnp.bfloat16) @ kernel.T.astype(jnp.bfloat16)).sum())
+
+    assert casts(twice) == {}
 
     def partial(params, x):
         # The stack ties all its weights, but this pass uses only the last output.
