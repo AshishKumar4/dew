@@ -382,19 +382,73 @@ def collectives_of(program: str | jax.stages.Compiled, gpus: tuple[int, ...]) ->
     return Collectives(frozenset(groups), frozenset(exchanges), {gpus: frozenset(pairs)} if pairs else {})
 
 
+_EXPLICIT: weakref.WeakKeyDictionary[jax.stages.Compiled, Collectives] = weakref.WeakKeyDictionary()
+"""The collectives each GPU program Dew compiled states itself in its StableHLO (`lowered`), as positions
+in its device assignment: what `split_over` reads of a program its module goes unread of beside its
+shardings, the all-to-alls and permutes of its manual regions among them."""
+
+
+def lowered(compiled: jax.stages.Compiled, program: jax.stages.Lowered) -> None:
+    """Keep what `program`, the lowering `compiled` was compiled from, states of its collectives itself
+    (`_stated`), for `split_over`: read where Dew compiles a GPU program (`compiling.xla_compiled`)."""
+    _EXPLICIT[compiled] = _stated(program)
+
+
+def _stated(program: jax.stages.Lowered) -> Collectives:
+    """The collectives `program`'s StableHLO states itself, its manual regions' (a shard_map's), by positions
+    in its device assignment: each all-gather's, all-reduce's and reduce-scatter's groups, each all-to-all's
+    and ragged all-to-all's (a custom call) as exchanges, and each permute's pairs. What its partitioner adds
+    later, its shardings say (`split_over`)."""
+    from jax.extend.mlir import ir
+
+    groups: set[tuple[int, ...]] = set()
+    exchanges: set[tuple[int, ...]] = set()
+    pairs: set[tuple[int, int]] = set()
+
+    def rows(attribute) -> list[tuple[int, ...]]:
+        held = attribute.maybe_downcast()
+        values = np.array(held) if isinstance(held, ir.DenseIntElementsAttr) else np.zeros((0, 0))
+        # A group's padding (-1, where its groups are of unequal sizes) is no device.
+        return [tuple(int(each) for each in row if each >= 0) for row in values] if values.ndim == 2 else []
+
+    def visit(op: ir.Operation) -> ir.WalkResult:
+        named, attributes = op.name, op.attributes
+        if named in ("stablehlo.all_gather", "stablehlo.all_reduce", "stablehlo.reduce_scatter"):
+            groups.update(rows(attributes["replica_groups"]))
+        elif named == "stablehlo.all_to_all":
+            exchanges.update(rows(attributes["replica_groups"]))
+        elif named == "stablehlo.collective_permute":
+            pairs.update((source, target) for source, target in rows(attributes["source_target_pairs"]))
+        elif (named == "stablehlo.custom_call" and "ragged_all_to_all" in str(attributes["call_target_name"])
+              and "mhlo.backend_config" in attributes):
+            config = attributes["mhlo.backend_config"].maybe_downcast()
+            if isinstance(config, ir.DictAttr) and "replica_groups" in config:
+                exchanges.update(rows(config["replica_groups"]))
+        return ir.WalkResult.ADVANCE
+
+    module = program.compiler_ir("stablehlo")
+    if module is not None:
+        module.operation.walk(visit)
+    devices = tuple(range(1 + max((position for group in (*groups, *exchanges, *pairs) for position in group),
+                                  default=-1)))
+    return Collectives(frozenset(groups), frozenset(exchanges), {devices: frozenset(pairs)} if pairs else {})
+
+
 def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectives:
-    """The communicators a compiled program whose module goes unread makes on `gpus`, read by the shardings
-    of its arguments and results: a group along each set of its mesh's axes one of them splits a dimension
-    over, each of those axes alone, and every device together (a loss's reduction), the collectives XLA's
-    partitioner writes along them; positions as its device assignment (its mesh's devices) orders them. Its
-    all-to-alls' and permutes' peers, which no sharding states, go unread."""
+    """The communicators a compiled program whose module goes unread makes on `gpus`, estimated: a group
+    along each set of its mesh's axes one of its arguments' or results' shardings splits a dimension over,
+    each of those axes alone and every device together (a loss's reduction), the collectives XLA's
+    partitioner writes along them, beside those its StableHLO states itself (`lowered`), each placed as
+    its device assignment (its mesh's devices) orders them. A program whose lowering Dew did not read (one
+    its compilation cache loaded) has each group taken as an all-to-all's too and each axis's ring as a
+    permute's, what its manual regions may make."""
     from dew.mesh import mesh_axes
 
     shardings = [sharding for sharding in jax.tree.leaves((program.input_shardings, program.output_shardings))
                  if isinstance(sharding, NamedSharding)]
-    if not shardings:
+    mesh = shardings[0].mesh if shardings else None
+    if not isinstance(mesh, Mesh):
         return Collectives(frozenset({gpus}) if len(gpus) > 1 else frozenset(), estimated=True)
-    mesh = shardings[0].mesh
     place = {device: position for position, device in enumerate(mesh.devices.flat)}
     axes: set[tuple[str, ...]] = {tuple(mesh.axis_names)}
     for sharding in shardings:
@@ -402,15 +456,25 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
         for entry in sharding.spec.partitions:
             named = () if entry is PartitionSpec.UNCONSTRAINED else mesh_axes(entry)
             axes.update({named, *((axis,) for axis in named)})
-    groups = set()
+    groups: set[tuple[int, ...]] = set()
+    rings: set[tuple[int, int]] = set()
     for along in axes:
-        if math.prod(mesh.shape[axis] for axis in along) < 2:
+        size = math.prod(mesh.shape[axis] for axis in along)
+        if size < 2:
             continue
         moved = [mesh.axis_names.index(axis) for axis in along]
-        rows = np.moveaxis(mesh.devices, moved, range(-len(moved), 0)).reshape(-1, math.prod(
-            mesh.shape[axis] for axis in along))
-        groups.update(tuple(gpus[place[device]] for device in row) for row in rows)
-    return Collectives(frozenset(groups), estimated=True)
+        for row in np.moveaxis(mesh.devices, moved, range(-len(moved), 0)).reshape(-1, size):
+            group = tuple(gpus[place[device]] for device in row)
+            groups.add(group)
+            if len(along) == 1:
+                rings.update(pair for index in range(size) for step in (1, -1)
+                             if (pair := (group[index], group[(index + step) % size]))[0] != pair[1])
+    stated = _EXPLICIT.get(program)
+    if stated is None:
+        made = Collectives(frozenset(groups), frozenset(groups), {gpus: frozenset(rings)} if rings else {})
+    else:
+        made = Collectives(frozenset(groups)) | Collectives.of(stated.to_json(), gpus)
+    return dataclasses.replace(made, estimated=True)
 
 
 PROGRAM_FLOOR = 8 << 20

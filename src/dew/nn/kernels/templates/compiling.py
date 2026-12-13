@@ -382,7 +382,11 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
                 raise Untuned(str(error), lowered) from error
             raise
         if devices is not None:
+            from dew import communicators
+
             _CONVOLVING[compiled] = _requirements(lowered).convolution
+            # What a module beyond serializing leaves its admission to read (`communicators.split_over`).
+            communicators.lowered(compiled, lowered)
         return compiled
 
     held = _COMPILED_ONCE.get()
