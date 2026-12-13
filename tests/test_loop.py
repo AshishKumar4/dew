@@ -803,7 +803,8 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
 
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
-    """Only eligible loop layers gather. Scoring every pass adds the coda and shared embedding."""
+    """Only eligible loop layers gather. Scoring every pass adds the coda and the embedding a tied head
+    multiplies by."""
     from dew.nn.backbones.looping import gatherable
     from dew.nn.cross_pass import CrossPass
 
@@ -811,13 +812,13 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     assert model.loop_gathered() is False and model.gathered_span() == (1, 3)
     for path, rank in ((("layers_1", "mlp", "up_proj", "kernel"), 2),
                        (("layers_1_2", "attn", "q", "kernel"), 3)):
-        assert model.gathered_reads(path) and model.summed_reads(path, rank)
-    assert model.gathered_reads(("norm", "scale")) and not model.summed_reads(("norm", "scale"), 1)
-    outside = (("layers_0", "mlp", "up_proj", "kernel"), ("layers_3", "norm", "scale"),
-               ("embed_tokens", "embedding"))
-    assert not any(map(model.gathered_reads, outside))
-    exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
-    assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
+        assert model.gathered_reads(path, rank) and model.summed_reads(path, rank)
+    assert model.gathered_reads(("norm", "scale"), 1) and not model.summed_reads(("norm", "scale"), 1)
+    outside = ((("layers_0", "mlp", "up_proj", "kernel"), 2), (("layers_3", "norm", "scale"), 1),
+               (("embed_tokens", "embedding"), 2))
+    assert not any(model.gathered_reads(path, rank) for path, rank in outside)
+    exiting = model.clone(loop=Loop(3, layers=(1, 3), exits=True), tie_embeddings=True)
+    assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"), 2)
     assert tiny(loop=None).loop_gathered() is None
     messages = CrossPass(block_size=2, rank=4)
     with pytest.raises(ValueError):

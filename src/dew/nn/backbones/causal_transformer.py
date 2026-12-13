@@ -1901,22 +1901,25 @@ class CausalTransformer(LinearProducts):
         return gathered_span(self._one_block_loop(), self.num_layers)
 
     @nn.nowrap
-    def gathered_reads(self, path: tuple[str, ...], ndim: int | None = None) -> bool:
-        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`), a table its layer
-        looks rows up in left where it lies (`sharding.looked_up`)."""
-        return gathered_reads(self._one_block_loop(), self.gathered_span(), path) and not (
-            ndim is not None and self._looked_up(path, ndim))
+    def gathered_reads(self, path: tuple[str, ...], ndim: int) -> bool:
+        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`), but what they read
+        where it lies (`reads_in_place`)."""
+        return gathered_reads(self._one_block_loop(), self.gathered_span(), path) and not self.reads_in_place(
+            path, ndim)
 
     @nn.nowrap
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
         """`LoopGathering.summed_reads`: as its passes sum (`looping.summed_reads`), never a table its layer
         looks rows up in (`sharding.looked_up`)."""
-        return summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim) and not self._looked_up(
-            path, ndim)
+        return (summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim)
+                and not self.reads_in_place(path, ndim))
 
     @nn.nowrap
-    def _looked_up(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`sharding.looked_up` of the parameter at `path` below its params, by its whole path."""
+    def reads_in_place(self, path: tuple[str, ...], ndim: int) -> bool:
+        """`LoopGathering.reads_in_place`: a table its layer looks rows up in (`sharding.looked_up`, by the
+        parameter's whole path below its params), but the embedding a tied head multiplies by."""
+        if self.tie_embeddings and path[:1] == ("embed_tokens",):
+            return False
         return looked_up(('params', *(self.scope.path if self.scope is not None else ()), *path), ndim)
 
     @nn.nowrap

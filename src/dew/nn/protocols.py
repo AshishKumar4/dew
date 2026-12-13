@@ -914,10 +914,15 @@ class LoopGathering(Protocol):
         (`banked_collections`): the block's, and the coda's where every pass exits through it."""
         ...
 
-    def gathered_reads(self, path: tuple[str, ...], ndim: int | None = None) -> bool:
+    def gathered_reads(self, path: tuple[str, ...], ndim: int) -> bool:
         """Whether its gathered passes read the parameter at `path` (its keys below the decoder's params,
-        `('layers_14', 'mlp', 'up_proj', 'kernel')`) gathered whole: with its `ndim` given, not where it is a
-        table its layer looks rows up in (`dew.nn.sharding.looked_up`), which they read where it lies."""
+        `('layers_14', 'mlp', 'up_proj', 'kernel')`), of `ndim` dimensions, gathered whole: not where they
+        read it where it lies (`reads_in_place`)."""
+        ...
+
+    def reads_in_place(self, path: tuple[str, ...], ndim: int) -> bool:
+        """Whether its gathered passes read the parameter at `path`, of `ndim` dimensions, where it lies: a
+        table its layer looks rows up in (`dew.nn.sharding.looked_up`), never one a head multiplies by."""
         ...
 
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:

@@ -708,40 +708,57 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dty
     another dtype, hands it to a call whose derivative is a rule of its own (which may read it as it is), or
     returns it, and where nothing reads it. Its reads are followed through what moves its elements unchanged
     (a rearrangement, a placement, a name: `MOVES`) and into the programs `jaxpr` runs: a call's, a loop's
-    constants and inputs, a branch's operands, a per-shard map's."""
-    return [_narrowest(_reads(jaxpr, var)) for var in invars]
+    constants and inputs, a branch's operands, a per-shard map's. Each program's reads are indexed once and
+    each value's followed once, however many inputs reach it (an unrolled block's layers)."""
+    indexed = functools.cache(_readers)
+
+    @functools.cache
+    def reads(body: jcore.Jaxpr, var: jcore.Var) -> frozenset:
+        found = set()
+        for equation, positions in indexed(body).get(var, ()):
+            if equation is None:
+                found.add(None)
+            elif equation.primitive is jax.lax.convert_element_type_p:
+                wide, narrow = dtype_of(var), np.dtype(equation.params["new_dtype"])
+                if narrow == wide:
+                    found |= reads(body, equation.outvars[0])
+                else:
+                    found.add(narrow if wide is not None and narrower(narrow, wide) else None)
+            elif (_is("rearranges", equation.primitive) and equation.primitive is not jax.lax.sort_p) or (
+                    equation.primitive.name in MOVES):
+                moved = ([equation.outvars[index] for index in positions]
+                         if len(equation.outvars) == len(equation.invars) else equation.outvars)
+                for out in moved:
+                    found |= reads(body, out)
+            elif own_derivative(equation.primitive) or (inner := _within(equation, positions)) is None:
+                found.add(None)
+            else:
+                for program, held in inner:
+                    found |= reads(program, held)
+        return frozenset(found)
+
+    return [_narrowest(reads(jaxpr, var)) for var in invars]
 
 
-def _narrowest(found: set) -> np.dtype | None:
+def _narrowest(found: frozenset) -> np.dtype | None:
     return next(iter(found)) if len(found) == 1 and None not in found else None
 
 
-def _reads(jaxpr: jcore.Jaxpr, var: jcore.Var) -> set:
-    """The dtypes `narrow_reads` finds each read of `var` in `jaxpr` converting it to, None for a read that
-    narrows it to none."""
-    found: set = {None} if any(out is var for out in jaxpr.outvars) else set()
+def _readers(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, list[tuple[jcore.JaxprEqn | None, tuple[int, ...]]]]:
+    """Each variable `jaxpr` reads, with each equation reading it and the operand positions it takes it at,
+    and a None reader where `jaxpr` returns it (`narrow_reads`)."""
+    readers: dict = {}
+    for out in jaxpr.outvars:
+        if isinstance(out, jcore.Var):
+            readers.setdefault(out, []).append((None, ()))
     for equation in jaxpr.eqns:
-        positions = [index for index, atom in enumerate(equation.invars) if atom is var]
-        if not positions:
-            continue
-        if equation.primitive is jax.lax.convert_element_type_p:
-            wide, narrow = dtype_of(var), np.dtype(equation.params["new_dtype"])
-            if narrow == wide:
-                found |= _reads(jaxpr, equation.outvars[0])
-            else:
-                found.add(narrow if wide is not None and narrower(narrow, wide) else None)
-        elif (_is("rearranges", equation.primitive) and equation.primitive is not jax.lax.sort_p) or (
-                equation.primitive.name in MOVES):
-            moved = ([equation.outvars[index] for index in positions]
-                     if len(equation.outvars) == len(equation.invars) else equation.outvars)
-            for out in moved:
-                found |= _reads(jaxpr, out)
-        elif own_derivative(equation.primitive) or (inner := _within(equation, positions)) is None:
-            found.add(None)
-        else:
-            for body, held in inner:
-                found |= _reads(body, held)
-    return found
+        positions: dict = {}
+        for index, atom in enumerate(equation.invars):
+            if isinstance(atom, jcore.Var):
+                positions.setdefault(atom, []).append(index)
+        for var, held in positions.items():
+            readers.setdefault(var, []).append((equation, tuple(held)))
+    return readers
 
 
 def narrower(narrow: np.dtype, wide: np.dtype) -> bool:

@@ -2001,7 +2001,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get(collection, {}))]
         for path, leaf, trained in leaves:
             keys = tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
-            if not decoder.gathered_reads(keys):
+            if not decoder.gathered_reads(keys, leaf.ndim):
                 continue
             spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
             kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
