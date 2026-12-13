@@ -256,17 +256,22 @@ def _digest(value) -> Hashable:
 
 def _chosen(index: fusion.Index, places: tuple[int, ...], members: Sequence[Candidate],
             accurate: bool) -> int | None:
-    """Share one canonical trace of a region and its declarations.
+    """Share one canonical trace of a region and the declarations a kernel of Dew's takes (`taken`).
 
-    Prefer an identical program, then prove the remaining equalities together. Only a proven candidate is
-    probed, its forward (`taken`: a kernel of Dew's takes its call) and then its training: each probe traces
-    the call cold, so one asked of every candidate before equality (every key and value order and scale of a
-    scan) paid for candidates no proof keeps. A failed probe leaves the other equivalent candidates eligible.
+    Prefer an identical program, then prove the remaining equalities together. A declaration no kernel takes
+    is never traced: one the call refuses may not trace at the region's types at all (a fill's selection
+    under an Explicit axis, its fill unplaced beside its sharded mask; an attention under a sequence axis's
+    Manual mesh), and the joint trace of every candidate's would fail with it. Only a proven candidate needs
+    a training probe. A failed probe leaves the other equivalent candidates eligible.
     """
-    for number in _equalities(index, places, members, accurate):
-        member = members[number]
-        if member.taken() and (member.training_ok is None or member.training_ok()):
-            return number
+    selected = [number for number, member in enumerate(members) if member.taken()]
+    if not selected:
+        return None
+    candidates = [members[number] for number in selected]
+    for local in _equalities(index, places, candidates, accurate):
+        training = candidates[local].training_ok
+        if training is None or training():
+            return selected[local]
     return None
 
 
