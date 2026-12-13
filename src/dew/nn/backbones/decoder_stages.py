@@ -217,7 +217,10 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
             raise LayoutRefused("a looped pass reads the bank its pass before left in every layer, which "
                                 "a pipeline over the stage axis does not carry: run the loop on one stage")
         view, split = pipelined(decoder, x, stages, decode=decode, banked=banked, span=span)
-    dtype = x.dtype if reading and not isinstance(x, Carried) else decoder.residual_dtype(
+    # A read bank's carry left its span's first layer already (`looping._evaluated`); a scanned span's
+    # enters as its caller hands it, promoted as its first layer promotes it.
+    banked_read = isinstance(prior_bank, ReadBank) and not isinstance(x, Carried)
+    dtype = x.dtype if banked_read else decoder.residual_dtype(
         x, train=train, decode=decode, per_layer_input=per_layer_input,
         attention_metadata=attention_metadata, first=first, kv_store=store)
     # A carried collapse stays fp32, as the reference keeps it.

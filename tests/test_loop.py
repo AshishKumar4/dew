@@ -966,11 +966,12 @@ UNROLLED_SEEDS = 8
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads"])
+@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads", "residual reads over mixed storage"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
     """Check memory and gradient parity for the unrolled and scanned passes. A residual-read loop's scanned
     step runs its first pass's sub-block as one scan of its four layers, as its later passes run the three
-    past their first (row 16546)."""
+    past their first (row 16546), its carry entering as its first layer promotes it: over a bf16 embedding
+    table and fp32 layers of no dtype of their own, fp32 from the first layer on."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
@@ -978,10 +979,10 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     from dew.nn.programs import equations
     from dew.telemetry.instrumentation import hlo_instructions
 
-    reads = form == "residual reads"
+    reads, mixed = form.startswith("residual reads"), form.endswith("mixed storage")
     loop = (Loop(3, step_norm=False, rule=ResidualReads(4, TimeReads(3)), sampler="spread")
             if reads else Loop(3, layers=(1, 3)))
-    plain = tiny(num_layers=4, loop=loop, dtype="float32")
+    plain = tiny(num_layers=4, loop=loop, dtype=None if mixed else "float32")
     if form == "adapted":
         plain = LoRA(rank=2, modules=("q_proj",)).apply(
             plain, plain.init(jax.random.key(0), jnp.zeros((8, 16), jnp.int32)), key=0).model
@@ -990,6 +991,11 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
 
     def draw(seed):
         variables, ids, cotangent = given(seed)
+        if mixed:
+            params = variables["params"]
+            embedding = params["embed_tokens"]["embedding"].astype(jnp.bfloat16)
+            table = {**params["embed_tokens"], "embedding": embedding}
+            variables = {**variables, "params": {**params, "embed_tokens": table}}
         return moved_reads(variables, seed) if reads else variables, ids, cotangent
 
     training = _logits_and_gradients(plain)
