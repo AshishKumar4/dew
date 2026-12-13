@@ -8,6 +8,7 @@ import functools
 import io
 import itertools
 import json
+import logging
 import math
 import os
 import threading
@@ -94,6 +95,8 @@ from dew.nn.inputs import ModelInputs, RowPlan, mesh_of
 from dew.nn.kernels.options import compiled_together, program
 from dew.nn.protocols import Looped
 from dew.objectives.base import Metric, Objective, joined
+
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from jax.sharding import Mesh
@@ -1121,9 +1124,11 @@ class Decide(SavedRunTask, InItsForm):
         """How a pass of `shape` packs its rows: first-fit into its windows, each holding whole rows within
         a run's bounds (`DecisionObjective.bounds`), as a run packs its rows (`dew.decision.rows.packing`),
         their gold left out; with `questions` past the shape's slots, a window's questions widened to
-        that many, for a row the bounds' probes undercount (a program of its own)."""
+        that many, for a row the bounds' probes undercount (a program of its own). A count no declared shape
+        takes, a pass sized to its devices' room (`_DecideScoring._admitted`), packs as its length's do."""
         if questions is None or questions <= (shape.questions or 0):
-            return self._packs[shape.length, shape.rows]
+            packed = self._packs.get((shape.length, shape.rows))
+            return self._pack(shape, self._bounds[shape.length]) if packed is None else packed
         return self._pack(shape, replace(self._bounds[shape.length], questions=questions))
 
     @functools.cached_property
@@ -2079,6 +2084,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     """Where given, every pass stops each row's passes on its own answers (`Decide.scoring`)."""
     depths: tuple[int, ...] | None = None
     _widths: dict = field(default_factory=dict, compare=False, repr=False)
+    _tokens: dict = field(default_factory=dict, compare=False, repr=False)
+    """The tokens a pass on each mesh holds room for, where a pass was sized to them (`_admitted`)."""
 
     @property
     def model(self) -> DecisionModel:
@@ -2110,10 +2117,14 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
 
     def _admitted(self, variables: Variables, texts: Sequence[PlannedPass[Encoded]]
                   ) -> tuple[list[int], Collection[PassShape]]:
-        """Measure the queue's distinct programs together. A rejected shape can only shrink to
-        another declared window count of its length, keeping the plan's question and option widths."""
+        """Measure the queue's distinct programs together, keeping the plan's question and option widths. A
+        pass short of room holds the windows its compile's memory reads its devices as holding
+        (`admitted_shares`), and every pass on its mesh from then on at most their tokens, however long its
+        windows; one whose compile alone was refused, measuring none, shrinks to another declared window
+        count of its length. Refused where no window of its length fits."""
         from dew._devices import stated_share
-        from dew.decision.walking import admitted_passes
+        from dew.decision.walking import admitted_shares
+        from dew.distributed.placement import allocation
 
         weights_mesh = mesh = mesh_of(variables)
         if mesh is None:
@@ -2129,25 +2140,44 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return [self._widths[key] for key in keys], ()
         scoring.before_admission()
         warmed = set()
+        _, weights = allocation(variables)  # As XLA counts them among a pass's arguments.
         pending = {key: text for key, text in zip(keys, texts, strict=True) if key not in self._widths}
         while pending:
+            if (room := self._tokens.get(mesh)) is not None:
+                pending = {key: text if text.shape.rows * text.shape.length <= room
+                           else next(text.parts(max(1, room // text.shape.length)))[1]
+                           for key, text in pending.items()}
             attempts = [functools.partial(self.decide._forwarded, text, variables,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
                         for text in pending.values()]
             with contextlib.nullcontext() if weights_mesh is None else jax.set_mesh(weights_mesh):
-                fits = admitted_passes(mesh, attempts)
-            for (key, text), fits_here in zip(list(pending.items()), fits, strict=True):
+                shares = admitted_shares(mesh, attempts, weights)
+            for (key, text), share in zip(list(pending.items()), shares, strict=True):
                 shape = text.shape
-                if fits_here:
+                if share is not None and share >= 1:
                     warmed.add(text.program())
                     self._widths[key] = shape.rows
                     del pending[key]
                     continue
-                smaller = [s.rows for s in self.decide.pass_shapes
-                           if s.length == shape.length and s.rows < shape.rows]
-                if not smaller:
-                    raise MemoryError(f"no declared scoring pass of {shape.length} tokens fits device memory")
-                pending[key] = next(text.parts(max(smaller)))[1]
+                if share is not None:
+                    rows = min(math.floor(shape.rows * share), shape.rows - 1)
+                    held = rows * shape.length
+                    if rows < 1:
+                        raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
+                                          f"memory than its devices hold: {shape.rows} windows' compile "
+                                          f"reads room for {shape.rows * share:.2f}")
+                    _log.warning("a scoring pass of %d windows of %d tokens needs more memory than its "
+                                 "devices hold; by its compile's memory it holds %d, and every pass on its "
+                                 "devices at most %d tokens", shape.rows, shape.length, rows, held)
+                    self._tokens[mesh] = min(self._tokens.get(mesh, held), held)
+                else:
+                    smaller = [s.rows for s in self.decide.pass_shapes
+                               if s.length == shape.length and s.rows < shape.rows]
+                    if not smaller:
+                        raise MemoryError(f"no declared scoring pass of {shape.length} tokens fits device "
+                                          "memory")
+                    rows = max(smaller)
+                pending[key] = next(text.parts(rows))[1]
         return [self._widths[key] for key in keys], warmed
 
     def _placed(self, rows: Sequence[_Row]) -> PlannedPass[_Row]:
