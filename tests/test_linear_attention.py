@@ -541,12 +541,13 @@ def test_a_decode_token_over_a_tensor_mesh_runs_the_step_where_each_shards_heads
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("target", gate_generations(scoped=True))
+@pytest.mark.parametrize("target", gate_generations(scoped=True, by_facts=True))
 def test_the_fused_step_compiles_within_each_gpus_resources(target):
     """The fused decode step, the recurrence template's step on Mosaic GPU, at Qwen3.5-0.8B's widths (16
     value heads over 16 key heads of 128, a conv of 4 taps over an fp32 history, a bf16 state) and at
-    Qwen3.5-9B's value heads over half as many key heads, lowered for each GPU on this CPU and compiled by
-    its compiler spill-free within its block (`kernel_compile.mosaic_failures`)."""
+    Qwen3.5-9B's value heads over half as many key heads, lowered for each family's GPU on this CPU (one of
+    those whose launches take the same bundle at the same shared memory, `gate_generations`' `by_facts`)
+    and compiled by its compiler spill-free within its block (`kernel_compile.mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
