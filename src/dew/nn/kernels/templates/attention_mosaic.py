@@ -641,8 +641,9 @@ class MosaicForward(_Mainloop[Tiles]):
         dtype = ba.arguments["query"].dtype
         if (ba.arguments.get("residuals") is Kept.SPLIT
                 and (peaks := peaks_tiles(bundle_of(config, dtype, target=target), config)) is not config
-                and (bundle_of(peaks, dtype, target=target).places_on_role
-                     or not self._launch_legal(ba, peaks, target))):
+                and (not self._launch_legal(ba, peaks, target)
+                     or bundle_of(peaks, dtype, target=target).places_on_role
+                     or not self.within(self.registers(ba, peaks, peaks=True, target=target), peaks))):
             return False
         if not (config.natural_form or self._unrewalked(ba)):
             decides = self.deciding(ba, config, target=target)
@@ -1031,8 +1032,12 @@ class MosaicForward(_Mainloop[Tiles]):
             return False
         if ba.arguments.get("residuals") is not Kept.SPLIT:
             return True
-        # Its peaks launch's at that launch's tiles (`peaks_tiles`).
-        peaks = peaks_tiles(bundle_of(config, ba.arguments["query"].dtype), config)
+        # Its peaks launch's at that launch's tiles (`peaks_tiles`), once a role-placed walk names the
+        # relaunch they run on (`_relaunched`; `legal` holds them there).
+        dtype = ba.arguments["query"].dtype
+        peaks = peaks_tiles(bundle_of(config, dtype), config)
+        if peaks is not config and bundle_of(peaks, dtype).places_on_role:
+            return True
         return self.within(self.registers(ba, peaks, peaks=True, decides=decides), peaks)
 
     def _rewalk_admitted(self, ba: tokamax.BoundArguments, launched: Tiles,
@@ -1208,7 +1213,8 @@ class MosaicForward(_Mainloop[Tiles]):
         base = forward_products(family, config, value_width, query.dtype, parts=self.parts,
                                 scaled=scaled, ahead=ahead, training=training,
                                 tmem_columns=target.tmem_columns)
-        if family.places_on_role and self.parts == 1:
+        if family.places_on_role and self.parts == 1 and not training:
+            # A training walk's launches take the base products (`_trained_launches` passes none).
             with_query = forward_products(family, config, value_width, query.dtype, parts=self.parts,
                                           scaled=scaled, ahead=ahead, training=training,
                                           query_width=query_width, tmem_columns=target.tmem_columns)
