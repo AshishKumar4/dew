@@ -2005,9 +2005,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # its `backbone`, as its passes and `_candidates.handed_of` read them, its lookup tables by their own
         # declarations (Train 1759's review: read at its relative paths, a split table was priced a copy), the
         # root of whichever collection holds it (a head-only run's backbone frozen whole).
-        root = next((found for collection in ("params", FROZEN) if collection in variables
-                     and (found := stored_root(prepared.variables.get(collection, {}),
-                                               variables[collection])) is not None), ())
+        root = stored_root(prepared.variables, variables) or ()
         with stored_at(*root):
             for path, leaf, trained in leaves:
                 keys = dict_keys(path)

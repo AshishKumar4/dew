@@ -655,7 +655,7 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     params = variables["params"]
     # Stop at the subtree the objective returned. A rebuilt tree or an alias at two paths
     # does not identify a unique place for the accumulated gradient.
-    if (root := stored_root(state.variables["params"], params)) is None:
+    if (root := stored_root(state.variables, variables)) is None:
         return None
     if root:
         # A replayed loss may call the same decoder with different exits. Its readers

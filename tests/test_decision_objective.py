@@ -97,7 +97,7 @@ def test_a_looped_backbone_is_found_where_its_run_stores_it_trained_or_frozen_wh
     for held, collection in ((variables, "params"), (head_only, FROZEN)):
         looped = objective.looped(held)
         assert looped is not None and collection in looped[1]
-        assert stored_root(held[collection], looped[1][collection]) == ("backbone",)
+        assert stored_root(held, looped[1]) == ("backbone",)
 
 
 @attending("xla")

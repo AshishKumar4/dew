@@ -204,12 +204,18 @@ def dict_keys(path) -> tuple[str, ...]:
     return tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
 
 
-def stored_root(params, within) -> tuple[str, ...] | None:
-    """Where `within`, a part of the parameters `params` (an objective's looped decoder's, `Objective.looped`:
-    a decision objective's backbone), is stored among them: its dictionary keys, () where it is all of them;
-    None where it is none of them or lies at two places (a rebuilt tree, an alias), so no one place is its."""
+def stored_root(variables: Variables, within: Variables) -> tuple[str, ...] | None:
+    """Where `within`, a part of the variables `variables` (an objective's looped decoder's,
+    `Objective.looped`: a decision objective's backbone), is stored among them: its dictionary keys in the
+    first collection of trained parameters and their frozen base it holds (a head-only run's backbone is
+    frozen whole), () where it is all of them; None where it holds neither or its part lies at no place or
+    two (a rebuilt tree, an alias), so no one place is its."""
+    collection = next((name for name in ("params", FROZEN) if name in within), None)
+    if collection is None:
+        return None
+    part = within[collection]
     roots = [dict_keys(path) for path, tree in jax.tree_util.tree_leaves_with_path(
-        params, is_leaf=lambda tree: tree is within) if tree is within]
+        variables.get(collection, {}), is_leaf=lambda tree: tree is part) if tree is part]
     return roots[0] if len(roots) == 1 else None
 
 
