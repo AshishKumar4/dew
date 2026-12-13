@@ -305,13 +305,19 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     height = row_block or max(1, min(capacity, scan.THREADS) // pl.next_power_of_2(width))
     threads = _warps() if warps is None else warps
     columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity // height))
+    if height == 1 and width % columns:
+        # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
+        # warpgroup tiles where some divide it, the widest within the registers (2560: 512 x 5), so it
+        # takes the warpgroup's path and its staging rather than masking off part of each tile.
+        columns = _dividing(width, columns) or columns
     groups = pl.cdiv(size, height * period)
     if reverse:
         groups = min(groups, programs or (target.multiprocessors or 1))
     count = groups * period
     trips = pl.cdiv(size, count * height)
+    # A warpgroup's reduction is one warpgroup whatever `warps` asks, which sizes the masked launch alone.
     direct = (_warpgroups(target, mosaic) and height == 1 and size % count == 0 and width % columns == 0
-              and columns % scan.THREADS == 0 and threads == _warps())
+              and columns % scan.THREADS == 0)
     m, n = outputs.axis(x, 0), outputs.axis(x, 1)
     side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
             None if reverse else outputs.output(jnp.float32, m))
@@ -346,6 +352,17 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
 PAIRED_TILE = (64, 8)
 """The tile a row's sum crosses a CTA pair in (`across.total_across_pair`): a warpgroup's smallest tile in
 the product layout distributed shared memory stores move whole (64 rows of 8 fp32 columns, 2 KiB)."""
+
+
+def _dividing(width: int, most: int) -> int | None:
+    """The widest warpgroup tile (`scan.THREADS` times a power of two) of at most `most` columns that divides
+    `width`, None where none does."""
+    tile = most
+    while tile >= scan.THREADS:
+        if width % tile == 0 and tile % scan.THREADS == 0:
+            return tile
+        tile //= 2
+    return None
 
 
 def staged_row(width: int, dtype):

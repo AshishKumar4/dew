@@ -7,6 +7,7 @@ walk (`PersistentWalk`: its steps or segments, its once streams' slots), a tile'
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping
@@ -174,23 +175,31 @@ def claiming_scratch(grid_names: tuple, *, cluster_axes: tuple = ()) -> dict:
     return plgpu.dynamic_scheduling_loop(grid_names, cluster_axes=cluster_axes).get_allocations()
 
 
-def claiming(grid_names: tuple, tiles: handoffs.AsyncRef, allocations: Mapping, *,
-             cluster_axes: tuple = ()) -> None:
+def claiming(grid_names: tuple, tiles: handoffs.AsyncRef, allocations: Mapping, *, cluster_axes: tuple = (),
+             schedule: Callable | None = None, visit: Callable | None = None,
+             turns: Callable | None = None) -> tuple[jax.Array, ...]:
     """A launch's scheduler (MPK's; a warpgroup, as the cluster launch control's asks lower at a warpgroup's
-    semantics and no warp role's): each tile its program claims (its own grid index, then each
-    pending program's it cancels before its launch: `plgpu.dynamic_scheduling_loop`, a B200's cluster launch
+    semantics and no warp role's): each tile its program claims (its own grid index, then each pending
+    program's it cancels before its launch: `plgpu.dynamic_scheduling_loop`, a B200's cluster launch
     control, over `allocations`, `claiming_scratch`'s) put to `tiles` in turn for every other role
     (`claimed`), then one put of -1s past them (none left), its buffers drained. Its roles agree on the
-    tiles by what it hands them, as no fixed order does for a grid launched whole; it visits none, so it
-    claims as far ahead as `tiles` holds while they work."""
+    tiles by what it hands them, as no fixed order does for a grid launched whole. A scheduler that works the
+    tiles too (a launch's issuing warpgroup) visits each as it hands it on (`schedule`, `visit`, `turns`:
+    `claimed`'s). Returns the step and the turn past its last tile, zeros where it visits none."""
     def claim(loop, carry):
-        tiles.put(tiles.turn(carry), tuple(loop.index))
-        return carry + 1
+        count, counter, done = carry
+        index = tuple(loop.index)
+        tiles.put(tiles.turn(count), index)
+        if schedule is not None and visit is not None:
+            counter, done = _visited(schedule, visit, turns, index, counter, done)
+        return count + 1, counter, done
 
-    count = plgpu.dynamic_scheduling_loop(grid_names, cluster_axes=cluster_axes, init_carry=jnp.int32(0),
-                                          allocations=dict(allocations))(claim)
+    count, counter, done = plgpu.dynamic_scheduling_loop(
+        grid_names, cluster_axes=cluster_axes, init_carry=(jnp.int32(0),) * 3,
+        allocations=dict(allocations))(claim)
     tiles.put(tiles.turn(count), (jnp.int32(-1),) * len(grid_names))
     tiles.drain(count + 1)
+    return counter, done
 
 
 def claimed(tiles: handoffs.AsyncRef, schedule: Callable, visit: Callable,
@@ -201,14 +210,6 @@ def claimed(tiles: handoffs.AsyncRef, schedule: Callable, visit: Callable,
     tiles before it reached (`tiled`'s). Returns both past the last tile."""
     places = tiles.shape.block[0]
 
-    def visited(index, counter, done):
-        scheduled = Scheduled(*schedule(index))
-        scheduled = scheduled._replace(active=jnp.asarray(scheduled.active, jnp.bool_))
-        visit(tile_index(counter), scheduled, done)
-        taken = 1 if turns is None else turns(scheduled.steps)
-        return (counter + jnp.where(scheduled.active, scheduled.steps, 0).astype(jnp.int32),
-                done + jnp.where(scheduled.active, taken, 0).astype(jnp.int32))
-
     def taken(carry):
         counter, done, n, _ = carry
         turn = tiles.turn(n)
@@ -216,12 +217,41 @@ def claimed(tiles: handoffs.AsyncRef, schedule: Callable, visit: Callable,
         index = tuple(slot[place] for place in range(places))
         tiles.release(turn)
         live = index[0] >= 0
-        counter, done = jax.lax.cond(live, lambda: visited(index, counter, done), lambda: (counter, done))
+        counter, done = jax.lax.cond(live, lambda: _visited(schedule, visit, turns, index, counter, done),
+                                     lambda: (counter, done))
         return counter, done, n + 1, live
 
     counter, done, _, _ = jax.lax.while_loop(
         lambda carry: carry[3], taken, (jnp.int32(0), jnp.int32(0), jnp.int32(0), jnp.ones((), jnp.bool_)))
     return counter, done
+
+
+def _visited(schedule: Callable, visit: Callable, turns: Callable | None, index, counter, done) -> tuple:
+    """A claimed tile's visit at grid `index`, as `tiled` visits a tile of its order: `schedule(index)`
+    visited as `visit(counter, scheduled, done)`, the step and the turn past it where it is active."""
+    scheduled = Scheduled(*schedule(index))
+    scheduled = scheduled._replace(active=jnp.asarray(scheduled.active, jnp.bool_))
+    visit(tile_index(counter), scheduled, done)
+    taken = 1 if turns is None else turns(scheduled.steps)
+    return (counter + jnp.where(scheduled.active, scheduled.steps, 0).astype(jnp.int32),
+            done + jnp.where(scheduled.active, taken, 0).astype(jnp.int32))
+
+
+@dataclasses.dataclass(frozen=True)
+class Order:
+    """A persistent launch's tiles in the order a role walks them (`Family.persist`'s): a fixed order over
+    the programs along `axis` (`tiled`), or the order a scheduler claims and hands them on through `claims`
+    (`claimed`), a grid launched whole."""
+    tiles: tuple[int, ...]
+    schedule: Callable
+    axis: str
+    claims: Any = None
+
+    def walked(self, visit: Callable, turns: Callable | None = None) -> tuple[jax.Array, ...]:
+        """A role's walk of the tiles (`tiled`'s, `claimed`'s): the step and turn past the last."""
+        if self.claims is not None:
+            return claimed(self.claims, self.schedule, visit, turns)
+        return tiled(self.tiles, self.schedule, visit, axis=self.axis, turns=turns)
 
 
 def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,

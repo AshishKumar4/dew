@@ -114,7 +114,7 @@ def test_a_wide_packed_map_fits_both_halves_of_each_side_at_its_requested_reside
         assert emission.resident_of(kernel) * 6 * single.shape[1] <= target.multiprocessor.registers
 
 
-@pytest.mark.parametrize("width", [128, 151, 8192, 8320, 65536])
+@pytest.mark.parametrize("width", [128, 151, 2560, 5120, 8192, 8320, 65536])
 def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width):
     def launch(x, weight, *, interpret):
         def terms(value, *, weight, statistic, mask):
@@ -133,9 +133,10 @@ def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width)
             value, statistic = held
             return (value - total[:, None], statistic[:, None] + value), value
 
+        # Eight warps, as the norm's reverse asks past 4096 columns, size only a masked launch.
         dx, dg, partial = rows.reduce_rows((x,), reverse, gradient, weight=weight, statistics=stats,
                                            name="partials", programs=2, interpret=interpret,
-                                           dtypes=(x.dtype, x.dtype))
+                                           dtypes=(x.dtype, x.dtype), warps=8)
         return y, dx, dg, partial
 
     x = np.random.default_rng(7).integers(-3, 4, (12, width)).astype(np.float32)
@@ -202,3 +203,24 @@ def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
     stored = {eqn.primitive.name for kernel in kernels for body in jcore.jaxprs_in_params(kernel.params)
               for eqn in programs.equations(body)}
     assert "async_store_smem" in stored
+
+
+@pytest.mark.parametrize("width", [2560, 5120])
+def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
+    """A row of 2560 or 5120 columns, which no power-of-two tile of its width divides, walks whole warpgroup
+    tiles that do (512 and 1024 wide, five a row): one Mosaic GPU launch, no masked Triton tile idling part of
+    its lanes (row 16566 C1: Qwen's hidden widths on the row engine)."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def total(x):
+        def terms(value, *, weight, statistic, mask):
+            return value, value
+
+        def finish(value, total):
+            return (value + total[:, None], None), total
+
+        return rows.reduce_rows((x,), terms, finish, name="total", interpret=False, dtypes=(x.dtype, None))
+
+    with generation.assumed("sm90"):
+        lowered = lowered_for(total, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
