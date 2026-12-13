@@ -71,12 +71,16 @@ class Buffers:
     softmax handing its scales to its correction, a GEMM's epilogue its staged tile): a ring of `count`
     shared-memory buffers of `block` `dtype`, a full barrier each, which the producing role arrives at once
     a turn's value is stored, and an empty barrier each, which the roles that give the turn back arrive at
-    once they have read it; their arrivals stated by those roles (`HandOff`, `arrived`)."""
+    once they have read it; their arrivals stated by those roles (`HandOff`, `arrived`). `tensor_core`
+    orders its barriers with the tensor core, the producer's tensor-memory stores before a put committed
+    with it (`mosaic_sm100.Signal.published`'s), where the put passes on work in tensor memory too (FA4's
+    factor, its step's weights written beside it)."""
     count: int
     block: tuple[int, ...]
     dtype: Any
     produced: int = 1
     released: int = 1
+    tensor_core: bool = False
 
     def arrived(self, produced: int, released: int) -> Buffers:
         return dataclasses.replace(self, produced=produced, released=released)
@@ -84,8 +88,10 @@ class Buffers:
     def scratch(self, target: targets.GpuTarget | None = None) -> tuple:
         del target
         return (plgpu.SMEM((self.count, *self.block), self.dtype),
-                plgpu.Barrier(num_arrivals=self.produced, num_barriers=self.count),
-                plgpu.Barrier(num_arrivals=self.released, num_barriers=self.count))
+                plgpu.Barrier(num_arrivals=self.produced, num_barriers=self.count,
+                              orders_tensor_core=self.tensor_core),
+                plgpu.Barrier(num_arrivals=self.released, num_barriers=self.count,
+                              orders_tensor_core=self.tensor_core))
 
     def opened(self, slots, full, empty) -> AsyncRef:
         return AsyncRef(self, slots, full, empty)
@@ -93,11 +99,11 @@ class Buffers:
 
 @dataclasses.dataclass(frozen=True)
 class AsyncRef:
-    """Opened buffers (`Buffers.opened`): the producing role stores a turn's value once the turn `count`
-    before is given back (`put`); a reading role waits for it (`get`), reads the buffer it answers, in its
-    threads or by an asynchronous unit (a product, a TMA store: `put` fences the stores for them), and gives
-    it back (`release`); past its last put the producer drains the give-backs (`drain`). A turn is a counter
-    round the ring (`rings.Turn`), its buffer its remainder."""
+    """Opened buffers (`Buffers.opened`): the producing role stores a turn's value (an array, or a tuple of
+    scalars a place each) once the turn `count` before is given back (`put`); a reading role waits for it
+    (`get`), reads the buffer it answers, in its threads or by an asynchronous unit (a product, a TMA store:
+    `put` fences the stores for them), and gives it back (`release`); past its last put the producer drains
+    the give-backs (`drain`). A turn is a counter round the ring (`rings.Turn`), its buffer its remainder."""
     shape: Buffers
     slots: Any
     full: Any
@@ -109,8 +115,15 @@ class AsyncRef:
     def put(self, turn: rings.Turn, value) -> None:
         pl.when(turn.counter >= self.shape.count)(lambda: plgpu.barrier_wait(
             self.empty.at[turn.slot], phase=turn.rotation - 1))
-        self.slots[turn.slot] = value
+        if isinstance(value, tuple):
+            # Scalars, one a place of the buffer (a grid index's).
+            for place, each in enumerate(value):
+                self.slots[turn.slot, place] = each
+        else:
+            self.slots[turn.slot] = value
         plgpu.commit_smem()
+        if self.shape.tensor_core:
+            plgpu.commit_tmem()
         plgpu.barrier_arrive(self.full.at[turn.slot])
 
     def get(self, turn: rings.Turn):

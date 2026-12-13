@@ -1384,11 +1384,10 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         return swizzling.run_scoped(lambda *refs: body(*refs, streams=streams), *allocations,
                                     **_collective(_consumers(streams)))
 
-    def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
+    names_lone_consumer = False  # one consumer's program has no warpgroup axis (`roles`)
+
+    def takes_consumers(self, consumers: int) -> None:
         _most(self, consumers)
-        if consumers == 1:
-            return handoffs.Schedule((handoffs.Role("consumer"),), axis=None)
-        return handoffs.Schedule((handoffs.Role("consumer", consumers),))
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,
