@@ -238,6 +238,7 @@ tuning.store_choice("sm90", "a launch", (64, 128))
 tuning.store_verdict("sm90", "a launch", {})
 tuning._store("NVIDIA H100", {})
 print(tuning.stored_choice("sm90", "a launch") == (64, 128))
+tuning.choices_written()
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
 # Two nodes keeping one record at once, a third reading it: the first's is kept, read whole or not at all, and
 # a later writer's leaves it.
