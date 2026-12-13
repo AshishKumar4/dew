@@ -146,7 +146,8 @@ class Architecture:
 CUDA_EXPONENTIALS = 16
 """The base-2 exponentials a CUDA multiprocessor's special-function units return a clock, every compute
 capability from 7.5 to 12.x alike (the CUDA C++ Best Practices Guide 13's §12.1.1 Table 5, `lg2.approx.f32`'s
-row, where CUDA 13 moved the throughput table; matches the measured MUFU.EX2 rate on an H200)."""
+row, where CUDA 13 moved the throughput table; matches the measured MUFU.EX2 rate on an H200), but B300's
+twice it (`_B300`)."""
 
 
 INTEGER_PER_CLOCK = 64
@@ -251,7 +252,12 @@ _BLACKWELL = Architecture(('tcgen05', 'mma.sync'), {'16bit': 8192, 'tf32': 4096,
 # B200 (72 PF4) and triples it for B300's K96 instruction (108 PF4). Keep the ordinary SKU cap.
 # https://www.nvidia.com/en-us/data-center/hgx/
 _B200 = dataclasses.replace(_BLACKWELL, tensor_rates={**_BLACKWELL.tensor_rates, 'nvfp4': 32768})
-_B300 = dataclasses.replace(_B200, tensor_rates={**_B200.tensor_rates, 'nvfp4_k96': 49152})
+# B300 doubles the special-function units' throughput for attention's exponentials ("SFU throughput has been
+# doubled for key instructions used in attention"; its table's SFU EX2, 5 TeraExponentials/s on B200 and 10.7
+# on B300), Inside NVIDIA Blackwell Ultra:
+# https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era/
+_B300 = dataclasses.replace(_B200, tensor_rates={**_B200.tensor_rates, 'nvfp4_k96': 49152},
+                            exponentials_per_clock=2 * CUDA_EXPONENTIALS)
 
 
 # Consumer Blackwell (RTX 50, RTX PRO 6000) runs sm80's mma.sync forms, its blocks moved by TMA: Ada's rates.

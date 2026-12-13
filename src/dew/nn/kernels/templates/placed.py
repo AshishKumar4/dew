@@ -81,6 +81,7 @@ class Tcgen05Placed(Tcgen05Rings):
     def row(self):
         return TMEM.reduce(1)
 
+
     @property
     def column(self):
         return TMEM.reduce(0)
@@ -255,7 +256,7 @@ class Tcgen05Placed(Tcgen05Rings):
         found, role = self._scoped(), mosaic.ROLE.get()
         (shape,) = shapes
         sums = (Accumulator(found[SUMS][role], shape),)
-        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc, layout=STORED) for acc in sums)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
@@ -293,7 +294,18 @@ class Tcgen05Placed(Tcgen05Rings):
             pl.when(count >= back)(lambda back=back: summed.wait(summed.turn(count - back)))
         if FACTORS in self._scoped():
             self._factors().drain(jnp.maximum(count - 1, 0))
+        # A walk of no step: its sums no product's, zeros (a sink's state scales them by its own total).
+        pl.when(count <= 0)(lambda: self.zeroed(kept))
         return carry, kept
+
+    def zeroed(self, kept: tuple) -> None:
+        """The sums `kept` in tensor memory (`mosaic.Kept`'s) written zeros: a walk's no product wrote."""
+        for sums in kept:
+            width = sums.acc.shape[1]
+            for column in range(0, width, corrections.RESCALED_COLUMNS):
+                zeros = jnp.zeros((self.rows, min(corrections.RESCALED_COLUMNS, width - column)))
+                self.write(sums.acc, plgpu.layout_cast(zeros, TMEM), first=column)
+        plgpu.commit_tmem()
 
     def correcting(self, lo, hi, value_width: int) -> None:
         """The correction warpgroup's walk of steps `lo + 1` to `hi`: takes each step's rescale factor from
@@ -432,7 +444,7 @@ class Tcgen05Placed(Tcgen05Rings):
                 for part in range(0, min(stage, acc.shape[1] - column), read):
                     value = self.read(acc, first=column + part, columns=read)
                     if kept.scale is not None:
-                        value = kept.scale(value)
+                        value = kept.scale(value, column + part)
                     smem[:, pl.ds(part, read)] = value.astype(dtype)
                 plgpu.commit_smem()
                 whole = stage >= acc.shape[1]
@@ -757,14 +769,7 @@ class Tcgen05Walked(Tcgen05Placed):
         finished.wait(finished.turn(0))
         if own == 0:
             # A block no step reads: its sums no product's, zeros (the first warpgroup's to store).
-            @pl.when(hi <= lo)
-            def _():
-                for sums in kept:
-                    width = sums.acc.shape[1]
-                    for column in range(0, width, corrections.RESCALED_COLUMNS):
-                        zeros = jnp.zeros((self.rows, min(corrections.RESCALED_COLUMNS, width - column)))
-                        self.write(sums.acc, plgpu.layout_cast(zeros, TMEM), first=column)
-                plgpu.commit_tmem()
+            pl.when(hi <= lo)(lambda: self.zeroed(kept))
 
         return carry, kept
 
@@ -777,7 +782,7 @@ class Tcgen05Walked(Tcgen05Placed):
         found = self._scoped()
         sums = tuple(Accumulator(found[name], shape)
                      for name, shape in zip(self.kept_sums, shapes, strict=True))
-        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc, layout=STORED) for acc in sums)
 
     def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
                 lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None,
