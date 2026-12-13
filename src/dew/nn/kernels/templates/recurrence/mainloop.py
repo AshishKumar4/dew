@@ -230,6 +230,12 @@ class Tiles:
     """Whether the states walk takes a key block a program of a write gated on its keys (`Call.gated_keys`,
     `states._split_keys`): derived at the walk's value block and walkers where the split runs in one wave or
     on a family without a producer (`template.Mosaic._split`)."""
+    kept_states: bool = dataclasses.field(default=False, kw_only=True)
+    """Whether the states walk keeps the memory in its issuer's own memory across a sequence's chunks
+    (`states._kept`: tcgen05's tensor memory, `Issuer.keeps_sums`), each step's decay rescaling it there
+    (`corrections.rescaled`) and its write's products accumulating onto it, none of it carried in the
+    consumer's registers: pinned where a device times it against the memory carried, no derivation
+    offering it yet."""
 
     @property
     def output_block(self) -> int:
@@ -2280,7 +2286,8 @@ def table_held(held: Held, call: Call, table: Table | None, bv: int) -> Held:
 
 def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walked: tuple, step,
                   sequence: Walked[jax.Array], out, bv: int, *, landing, prefetch: Callable | None = None,
-                  walkers: int = 1, producer: int | None = None, table: Callable | None = None) -> None:
+                  walkers: int = 1, producer: int | None = None, table: Callable | None = None,
+                  keeps: bool = False) -> None:
     """A sequence's memory over `walkers` value blocks `bv` wide, one a consumer role beside one producer
     (`Tiles.walkers`): the memory each role takes, its columns of each key slice's tile `{name}{i}` of
     `memory` (`entering`, the opened streams and their views), zero where the `sequence` (`Walked`) takes
@@ -2294,8 +2301,13 @@ def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walke
     Its producer lowers to `producer`, the floor its launch plans with (`launch_kernel`'s; where None
     `resources.producer_floor`). A forked call's walk takes a role's table (`table(role)`: `Taking`, or the
     reverse walk's `Returning`): before each step its memory as the table gives it, after it as the table
-    keeps it, and at the walk's start the table opened where it opens."""
+    keeps it, and at the walk's start the table opened where it opens. Where the walk `keeps` the memory in
+    its issuer's own memory (`Tiles.kept_states`), the memory is the chunks walk's sums (`Family.walk`'s,
+    `Issuer.accumulated`'s) from the memory it takes, each step given no memory and its key slices as those
+    sums (`step(role)(n, slots, (), sums, loaded)`), which it reads and writes in place, returning none."""
     family, slices = call.family, call.width // call.block
+    assert not (keeps and table is not None), "a forked call's table takes its memory up between chunks"
+    sums = ((call.block, bv),) * slices if keeps else ()
     (entered, entered_views), (chunks, views) = entering, walked
     start, count, kept, written = sequence.first, sequence.chunks, sequence.takes, sequence.gives
 
@@ -2344,11 +2356,17 @@ def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walke
         # The streams a producer loads, or on a layout without one the role's own feed of them.
         state = family.walk(family.fed(entered, entered_views, 0, 1, wg), ((taken, 0, 1),),
                             [family.zeros((call.block, bv))] * slices, (), call.interpret)[0]
-        carry = state if prefetch is None else (state, prefetch(start))
-        carry = family.walk(family.fed(chunks, views, start, start + count, wg),
-                            ((walked_step, start, start + count),), carry, (), call.interpret,
-                            first=start)[0]
-        state = carry if prefetch is None else carry[0]
+        carried: list | tuple = () if keeps else state
+        carry = carried if prefetch is None else (carried, prefetch(start))
+        carry, finals = family.walk(family.fed(chunks, views, start, start + count, wg),
+                                    ((walked_step, start, start + count),), carry, sums, call.interpret,
+                                    first=start, initial=tuple(state) if keeps else None)
+        if keeps:
+            state = list(finals)
+        elif prefetch is not None:
+            state = carry[0]
+        else:
+            state = carry
         # The steps' stores left in flight (`walk_stores`) done reading their tiles before the program ends.
         family.store_wait(0)
 

@@ -759,17 +759,28 @@ def keys_gated_carried(state, keys: Callable[[int, int], Tile], values: Callable
     limbs, `mainloop.Call.write_keys`). One block's product as its issue takes it (its parts apart); several
     blocks' into one accumulator (`summed`, each block's gated keys formed as it is staged), not an
     accumulator a block, which spills."""
-    def gated(i, b):
-        return Transposed((keys(i, b).value().astype(jnp.float32) * gates[b][:, None]).astype(dtype))
+    writes = keys_gated_writes(keys, values, gates, dtype)
 
     def written(i):
         if len(gates) == 1:
-            return issue("write", gated(i, 0), values(0))
+            ((name, gated, block),) = writes(i)
+            return issue(name, gated(), block)
         assert summed is not None, "several blocks' writes sum into one accumulator"
-        return summed([("write", functools.partial(gated, i, b), values(b)) for b in range(len(gates))],
-                      state[i].shape)
+        return summed(writes(i), state[i].shape)
 
     return advance(state, decay, written)
+
+
+def keys_gated_writes(keys: Callable[[int, int], Tile], values: Callable[[int], Tile], gates: Sequence,
+                      dtype) -> Callable[[int], list]:
+    """`keys_gated_carried`'s write of key slice `i` as its products: `[("write", gated(i, b), values(b))]`
+    over the chunk's blocks of rows `b`, each block's keys gated by its tokens' `gates[b]` in fp32 and cast to
+    `dtype` as its product stages them (`gated(i, b)` called there), the values as they are: summed into one
+    accumulator, or onto a memory a walk keeps in its issuer's memory (`states._kept`)."""
+    def gated(i, b):
+        return Transposed((keys(i, b).value().astype(jnp.float32) * gates[b][:, None]).astype(dtype))
+
+    return lambda i: [("write", functools.partial(gated, i, b), values(b)) for b in range(len(gates))]
 
 
 def plain_decay(later: tuple, earlier: tuple = ()):
