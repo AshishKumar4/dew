@@ -418,8 +418,9 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
-    certification's capture and a routes block record its trace (`report.certifying`,
-    `compiling.kernels_read`, `tuning.seen`, `generation.routes`) under one route choice, then again on no
+    certification's capture, a routes block and a weighing record its trace (`report.certifying`,
+    `compiling.kernels_read`, `tuning.seen`, `generation.routes`, `grouped_matmul.weighed`) under one route
+    choice, then again on no
     certifying device, recording nothing, under another choosing an unrelated site's kernel, within the
     rewritten program's lowering (`generation.chosen`, `fusion.LOWERED_AS_REWRITTEN`: each picks the device,
     launches or configs its name holds, or records them, and changes no launch's body) keeps one name, so the
@@ -430,13 +431,13 @@ def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first
 
     from dew import _records
     from dew.algebra import fusion
-    from dew.nn.kernels import generation, tuning
+    from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.templates import compiling
 
     @contextlib.contextmanager
     def recorded():
         with (generation.chosen(grouped_matmul="mosaic"), report.certifying(kc.compile_only_gpus("sm90")[0]),
-              compiling.kernels_read(), tuning.seen(), generation.routes()):
+              compiling.kernels_read(), tuning.seen(), generation.routes(), grouped_matmul.weighed()):
             yield
 
     @contextlib.contextmanager
