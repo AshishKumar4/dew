@@ -358,6 +358,8 @@ def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplace
     unplaced (the planner, a kept task), the limit read is no destination's, so the red differing from here
     only there ran on these inputs as far as is known and revokes the green; the task, placed, reads its own
     limit, and there the red, under another, ran on other inputs."""
+    # The planner reads no destination's limit (none declared uniform, as a fleet task's environment may).
+    monkeypatch.delenv("DEW_UNIFORM_LIMITS", raising=False)
     file = "tests/test_mem_flaky.py"
     out, cgroup = cached_cgroup_checkout(
         ci, tmp_path, monkeypatch, cache_worker,
