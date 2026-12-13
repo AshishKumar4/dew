@@ -1169,8 +1169,10 @@ def _read_product(rhs, scale: float, issue: Issue):
     fraction_bits = min(query_bits - 1, (significand - query_bits - carries) // 2)
     words, _, biased, _ = float_bits.raw_fields(rhs)
     nonfinite = biased == jnp.uint32(2 * limits.maxexp - 1)
-    largest = jnp.max(jnp.where(nonfinite, jnp.uint32(0), biased), axis=0).astype(jnp.int32)
-    distance = largest - biased.astype(jnp.int32)
+    # The biased exponents compared as int32 (Mosaic TPU reduces no unsigned integers).
+    signed = biased.astype(jnp.int32)
+    largest = jnp.max(jnp.where(nonfinite, 0, signed), axis=0)
+    distance = largest - signed
     cut = jnp.clip(distance + (significand - 1 - fraction_bits), 0, significand - 1).astype(jnp.uint32)
     grid = jax.lax.bitcast_convert_type(words & (jnp.uint32(0xFFFFFFFF) << cut), jnp.float32)
     leading = jnp.where((distance <= fraction_bits) & ~nonfinite, grid, 0.0)
