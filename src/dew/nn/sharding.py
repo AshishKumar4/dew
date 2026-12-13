@@ -1550,12 +1550,12 @@ def factor_axes(kernel: LogicalAxes, factor: str, ndim: int) -> LogicalAxes | No
 
 
 def looked_up(path, ndim: int) -> bool:
-    """Whether the parameter at `path` (its whole path from its module's scope, a tree's keys, a packed
-    bank's field among them, or its names, read where it is stored: `stored_path`), of `ndim` dimensions, is a table its module looks rows up in,
-    an embedding's or a lookup layer's: the first axis it declares is `vocab`. A row lookup reads its rows
-    where they lie, on each shard, so a gathered region reads such a table as placed
-    (`dew.nn.backbones.looping`) and a plan sizing what it gathers counts none (`dew.training.memory`),
-    where gathering it whole would move the table for a few rows."""
+    """Whether the parameter at `path` (its whole path from its module's scope, a tree's keys, a packed bank's
+    field among them, or its names, read where it is stored: `stored_path`), of `ndim` dimensions, is a
+    table its module looks rows up in, an embedding's or a lookup layer's: the first axis it declares is
+    `vocab`. A row lookup reads its rows where they lie, on each shard, so a gathered region reads such a
+    table as placed (`dew.nn.backbones.looping`) and a plan sizing what it gathers counts none
+    (`dew.training.memory`), where gathering it whole would move the table for a few rows."""
     keys = tuple(jax.tree_util.DictKey(entry) if isinstance(entry, str) else entry for entry in path)
     axes = declared_axes(stored_path(keys), ndim) or ()
     return next((axis for axis in axes if axis is not None), None) == "vocab"
