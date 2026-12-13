@@ -168,8 +168,21 @@ class Rare:
     work, as a rare call's scaled launch states none; inlined, it lowers to its value."""
 
 
+@dataclasses.dataclass(frozen=True)
+class Quantized:
+    """A block-scaled quantization's region (`dew.nn.kernels.formats`' `MxFp8.quantized`,
+    `NvFp4Block.quantized`), whichever route its selector takes: its operand's `format` codes ('mxfp8',
+    'nvfp4') and their scales, one each `block` values along its last axis or, `transposed`, along its rows
+    (the codes in contraction order), its outputs the codes, then the scales (then NVFP4's tensor scale). A
+    fusion pass takes it as a product's quantizing epilogue (`templates.gemm.quantized.quantize_stage`);
+    inlined, it lowers to its body."""
+    format: str
+    block: int
+    transposed: bool
+
+
 type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued
-             | Activation | Rare)
+             | Activation | Rare | Quantized)
 """What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
 
 

@@ -145,3 +145,28 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
     (native, launched), (decoded, _) = gradient("mosaic"), gradient("xla")
     assert grouped_quantized.MosaicMxTgmm in launched, launched
     np.testing.assert_array_equal(native, decoded)
+
+
+def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
+    """`formats.MxFp8.quantized` and `NvFp4Block.quantized` trace as one stated span
+    (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
+    `[rows, columns]` product's quantizing epilogue where its blocks lie along the columns, and refuses
+    transposed or of another shape."""
+    from dew.nn import derivative_kinds
+    from dew.nn.kernels.templates.gemm import quantized
+
+    x = jnp.asarray(np.random.default_rng(353).standard_normal((64, 128)), jnp.bfloat16)
+
+    def stated(fn):
+        return [eqn for eqn in jax.make_jaxpr(fn)(x).jaxpr.eqns
+                if eqn.primitive is derivative_kinds.marked_call_p]
+
+    nvfp4_codes = quantized.Form(2, packed=True)
+    for fn, recipe, block, codes in ((formats.MxFp8.quantized, "mxfp8", 32, None),
+                                     (formats.NvFp4Block.quantized, "nvfp4", 16, nvfp4_codes)):
+        (equation,) = stated(fn)
+        assert quantized.quantize_stage(equation, (64, 128)) == quantized.QuantizeStage(
+            recipe, block, (codes, quantized.Form(block)))
+        assert quantized.quantize_stage(equation, (128, 64)) is None
+        (transposed,) = stated(functools.partial(fn, transpose=True))
+        assert quantized.quantize_stage(transposed, (64, 128)) is None

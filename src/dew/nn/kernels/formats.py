@@ -389,13 +389,19 @@ class MxFp8:
         then round and saturate to E4M3. Reduce in source layout, even when the product
         needs its last two axes transposed, and write the codes in contraction order.
         `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros."""
+        from dew.nn import derivative_kinds
+        from dew.nn.derivatives import marked
         from dew.nn.kernels import mx_quantize
 
-        x = jnp.asarray(x)
-        # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
-        if (launched := mx_quantize.quantized(x, transpose=transpose, live=live)) is not None:
-            return cls(*launched)
-        return cls._arithmetic(x, transpose=transpose, live=live)
+        def quantize(x, live):
+            # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
+            if (launched := mx_quantize.quantized(x, transpose=transpose, live=live)) is not None:
+                return cls(*launched)
+            return cls._arithmetic(x, transpose=transpose, live=live)
+
+        # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
+        kind = derivative_kinds.Quantized("mxfp8", formats_of.MXFP8.depth, transpose)
+        return marked(kind, quantize)(jnp.asarray(x), live)
 
     @classmethod
     def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None) -> "MxFp8":
@@ -578,22 +584,29 @@ class NvFp4Block:
         """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
         Only the codes and scales a transposed product reads change orientation. `live`, an int32 scalar:
         the rows (the last axis but one) from it on read as zeros, a tensor scale of `x`'s own too."""
+        from dew.nn import derivative_kinds
+        from dew.nn.derivatives import marked
         from dew.nn.kernels import nvfp4_quantize
 
-        x = jnp.asarray(x)
-        # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes in the
-        # accurate forms; the fast forms' division may round a quotient at a code's midpoint otherwise.
-        launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live)
-        if launched is not None:
-            return cls.packed(*launched)
-        if live is not None:
-            x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
-        blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
-        values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis, tensor_scale)
-        values = values.reshape(x.shape)
-        if transpose:
-            values, scales = values.swapaxes(-1, -2), scales.swapaxes(-1, -2)
-        return cls(values.astype(jnp.float4_e2m1fn), scales, scale)
+        def quantize(x, tensor_scale, live):
+            # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes in the
+            # accurate forms; the fast forms' division may round a quotient at a code's midpoint otherwise.
+            launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live)
+            if launched is not None:
+                return cls.packed(*launched)
+            if live is not None:
+                x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
+            blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
+            values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis,
+                                                      tensor_scale)
+            values = values.reshape(x.shape)
+            if transpose:
+                values, scales = values.swapaxes(-1, -2), scales.swapaxes(-1, -2)
+            return cls(values.astype(jnp.float4_e2m1fn), scales, scale)
+
+        # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
+        kind = derivative_kinds.Quantized("nvfp4", formats_of.NVFP4.depth, transpose)
+        return marked(kind, quantize)(jnp.asarray(x), tensor_scale, live)
 
     @classmethod
     def encoded(cls, codes: jax.Array, scales: jax.Array, scale: jax.Array) -> "NvFp4Block":
