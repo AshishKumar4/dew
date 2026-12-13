@@ -795,6 +795,114 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
                         seeds=16, terms=True)
 
 
+KEPT_SHAPES = (((1, 256, 2, 128), jnp.bfloat16), ((1, 256, 2, 128), jnp.bfloat16),
+               ((1, 256, 4, 128), jnp.bfloat16), ((1, 256, 4), jnp.float32), ((1, 256, 4), jnp.bfloat16))
+"""A bf16 gated delta rule's operands, a row of 256 tokens over four value heads of two key heads, 128 wide,
+its decay a head's: `Tiles.kept_states`' witnesses'."""
+
+
+def _kept_operands(seed: int) -> tuple:
+    """`KEPT_SHAPES`' operands: queries, keys and values of a quarter's scale, a decay's log at most zero and
+    write gates in (0, 1)."""
+    keys = jax.random.split(jax.random.key(seed), 5)
+    query, key, value = (jax.random.normal(k, shape, jnp.float32).astype(dtype) * 0.25
+                         for k, (shape, dtype) in zip(keys[:3], KEPT_SHAPES, strict=False))
+    g = -jax.nn.softplus(jax.random.normal(keys[3], KEPT_SHAPES[3][0], jnp.float32))
+    beta = jax.nn.sigmoid(jax.random.normal(keys[4], KEPT_SHAPES[4][0], jnp.float32)).astype(jnp.bfloat16)
+    return query, key, value, g, beta
+
+
+@pytest.mark.parametrize('form', ['gated delta training', 'ssd forward'])
+def test_a_states_walk_keeping_its_memory_in_tensor_memory_is_the_walk_carrying_it(form):
+    """A call on a B200's chunks interpreted (Mosaic GPU's interpreter models tensor memory and tcgen05's
+    products), its states walk keeping the memory in tensor memory (`Tiles.kept_states`: the decay rescaling
+    it in place, `corrections.rescaled`, and the write's products added onto it) against the same tiles
+    carrying it in registers, alike bit for bit (a chunk's write one block's product onto the decayed memory,
+    one fp32 add either way): the gated delta rule's training step, its output, final memory and every
+    operand's gradient, its write's gated values staged once for both key slices; and a 16-bit SSD's forward
+    alone, its write's keys gated on their side (`algebra.keys_gated_writes`)."""
+    if form == 'ssd forward':
+        keys = jax.random.split(jax.random.key(1), 5)
+        operands = (*(jax.random.normal(k, shape, jnp.float32).astype(jnp.bfloat16) * 0.25
+                      for k, shape in zip(keys[:3], ((1, 256, 1, 128), (1, 256, 1, 128), (1, 256, 8, 64)),
+                                          strict=True)),
+                    -jax.nn.softplus(jax.random.normal(keys[3], (1, 256, 8), jnp.float32)),
+                    jax.nn.softplus(jax.random.normal(keys[4], (1, 256, 8), jnp.float32)))
+
+        def stepped(tiles):
+            return jax.jit(functools.partial(mosaic_rule, rounded=True, delta=False, scale=1.0, tiles=tiles))
+    else:
+        operands = _kept_operands(0)
+
+        def stepped(tiles):
+            def run(*given):
+                out, final = mosaic_rule(*given, tiles=tiles, bound=1.0)
+                return out.astype(jnp.float32).sum() + final.sum(), (out, final)
+
+            return jax.jit(jax.grad(run, argnums=(0, 1, 2, 3, 4), has_aux=True))
+
+    with generation.assumed('sm100', interpreted=True):
+        kept, carried = (stepped(mainloop.Tiles(32, 1, chunk=64, kept_states=keeps))(*operands)
+                         for keeps in (True, False))
+    for found, expected in zip(jax.tree.leaves(kept), jax.tree.leaves(carried), strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
+                                    pytest.param('sm103', marks=lowers('sm103'))])
+def test_a_states_walk_keeping_its_memory_in_tensor_memory_lowers_on_a_blackwell(target):
+    """The gated delta rule's training step at tiles whose states walk keeps the memory in tensor memory
+    (`Tiles.kept_states`) compiled ahead for a B200 and a B300 (`kernel_compile.compile_mosaic_kernels`,
+    compile-only): every launch lowers within its shared memory and registers, spilling none."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures, spills
+
+    operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in KEPT_SHAPES)
+    tiles = mainloop.Tiles(32, 1, chunk=64, kept_states=True)
+
+    def step(*given):
+        return mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum()
+
+    found = compile_mosaic_kernels(
+        [KernelCase('kept', lambda: (jax.grad(step, argnums=(0, 1, 2, 3, 4)), operands))], target)
+    assert not failures(found), failures(found)
+    assert not spills(found), spills(found)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param('sm100', marks=lowers('sm100')),
+                                    pytest.param('sm103', marks=lowers('sm103')),
+                                    'sm120'])
+def test_a_calls_persistent_launches_claiming_their_tiles_lower_on_a_blackwell(target):
+    """The gated delta rule's training step at tiles whose persistent launches claim their tiles as they run
+    (`Tiles.claims`: `RingFamily.persist`'s `claimed`, the cluster launch control's, a program a tile)
+    compiled ahead for a B200 and a B300 (`kernel_compile.compile_mosaic_kernels`, compile-only): every launch
+    lowers within its shared memory and registers, spilling none, a claiming producer at its floor
+    (`persistent.CLAIMING_REGISTERS`). On a consumer Blackwell, whose fed rings load on no producer of their
+    own to claim tiles, the pin is refused (`Call.claimed`), not left waiting on claims none publishes."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures, spills
+
+    shaped = jax.ShapeDtypeStruct
+    operands = (shaped((1, 256, 2, 128), jnp.bfloat16), shaped((1, 256, 2, 128), jnp.bfloat16),
+                shaped((1, 256, 4, 128), jnp.bfloat16), shaped((1, 256, 4), jnp.float32),
+                shaped((1, 256, 4), jnp.bfloat16))
+    tiles = mainloop.Tiles(32, 1, chunk=64, claims=True)
+
+    def step(*given):
+        return mosaic_rule(*given, tiles=tiles, bound=1.0)[0].astype(jnp.float32).sum()
+
+    trained = jax.grad(step, argnums=(0, 1, 2, 3, 4))
+    if target == 'sm120':
+        with generation.assumed(target), pytest.raises(NotImplementedError):
+            jax.eval_shape(trained, *operands)
+        return
+    found = compile_mosaic_kernels([KernelCase('claiming', lambda: (trained, operands))], target)
+    assert not failures(found), failures(found)
+    assert not spills(found), spills(found)
+
+
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
 def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
