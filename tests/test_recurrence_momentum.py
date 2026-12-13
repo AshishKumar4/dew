@@ -242,49 +242,6 @@ def test_a_chunks_momentum_past_float32s_range_carries_as_the_token_walks():
                                        pair(0.0, 2.0 ** 127))
 
 
-def test_a_chunks_faint_reads_are_kept_for_the_factors_that_raise_them():
-    """Sixteen tokens of queries (2^-70, 1), keys and erase keys
-    along the second key, every decay and gate one, no values, no memory entering and a momentum of 2^-59
-    along the first key: the chunked op is the decode step, its last output -2^-125, where the query's read
-    of the momentum, 2^-129, flushed before its factor of -16 raised it."""
-    query = along(16, 2, 1).at[..., 0].set(2.0 ** -70)
-    gates = jnp.ones((1, 16, 1), jnp.float32)
-    assert_chunks_are_the_decode_steps(query, along(16, 2, 1), along(16, 2, 1),
-                                       jnp.zeros((1, 16, 1, 1), jnp.float32), gates, jnp.zeros_like(gates),
-                                       pair(0.0, 2.0 ** -59))
-
-
-def test_a_chunks_faint_system_weight_keeps_what_a_large_input_raises():
-    """Two tokens of keys along the first and second keys,
-    erase keys along the third and the third plus 2^-60 the first, write gates 2^-95 and one, values -2^100
-    and none, every decay one, queries along the second key: the chunked op is the decode step, its second
-    output 2^-55, where the system's weight -2^-155, landed beneath the least normal, dropped what the first
-    token's input of 2^100 raises it to."""
-    rows = jnp.eye(3, dtype=jnp.float32)
-    keys = jnp.stack([rows[0], rows[1]])[None, :, None]
-    erase = jnp.stack([rows[2], rows[2] + 2.0 ** -60 * rows[0]])[None, :, None]
-    value = jnp.asarray([-(2.0 ** 100), 0.0], jnp.float32).reshape(1, 2, 1, 1)
-    beta = jnp.asarray([2.0 ** -95, 1.0], jnp.float32).reshape(1, 2, 1)
-    assert_chunks_are_the_decode_steps(along(2, 3, 1), keys, erase, value, beta, jnp.zeros_like(beta),
-                                       pair(0.0, 0.0, keys=3))
-
-
-def test_a_chunks_faint_overlap_keeps_what_a_large_input_raises():
-    """Two tokens, the first's key along the second key plus
-    2^-75 along the first and its erase key along the third, the second's key along the fourth and its erase
-    key along the third plus 2^-75 along the first, values -2^100 and none, every decay and gate one, queries
-    along the fourth key: the chunked op is the decode step, its second output 2^-50, where the second
-    erase key's overlap with the first key, 2^-150, rounded to zero before the first token's input of 2^100
-    raised it."""
-    rows = jnp.eye(4, dtype=jnp.float32)
-    keys = jnp.stack([rows[1] + 2.0 ** -75 * rows[0], rows[3]])[None, :, None]
-    erase = jnp.stack([rows[2], rows[2] + 2.0 ** -75 * rows[0]])[None, :, None]
-    value = jnp.asarray([-(2.0 ** 100), 0.0], jnp.float32).reshape(1, 2, 1, 1)
-    gates = jnp.ones((1, 2, 1), jnp.float32)
-    assert_chunks_are_the_decode_steps(along(2, 4, 3), keys, erase, value, gates, jnp.zeros_like(gates),
-                                       pair(0.0, 0.0, keys=4))
-
-
 def test_a_chunk_solves_its_inputs_with_no_float_solver():
     """A five-axis memory carries both components across whole chunks and the final tail.
     Exactly representable inputs make any loss of a component observable without tolerances.

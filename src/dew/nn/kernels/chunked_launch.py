@@ -322,13 +322,46 @@ class Laid(NamedTuple):
     tokens: int
     aligned: bool
 
+    def keys(self, *, blocked: bool = False) -> pl.BlockSpec:
+        """A value head's key head's `[B * T, K]` rows (`group` value heads a key head) on a per-chunk grid
+        `(chunk, value head)`, or `blocked`, `(value block, chunk, value head)`."""
+        group, shape = self.group, (self.tokens, None, self.width)
+        if blocked:
+            return pl.BlockSpec(shape, lambda i_v, i_t, h: (0, h // group, 0))
+        return pl.BlockSpec(shape, lambda i_t, h: (0, h // group, 0))
+
+    def gates(self, *, blocked: bool = False) -> pl.BlockSpec:
+        """A value head's `[B * T]` scalars, its write gates or decays, on a per-chunk grid (`keys`)."""
+        if blocked:
+            return pl.BlockSpec((self.tokens, None), lambda i_v, i_t, h: (0, h))
+        return pl.BlockSpec((self.tokens, None), lambda i_t, h: (0, h))
+
+    def headed(self, size: int, *, blocked: bool = False) -> pl.BlockSpec:
+        """A value head's `[B * T, size]` rows on a per-chunk grid (`keys`)."""
+        if blocked:
+            return pl.BlockSpec((self.tokens, None, size), lambda i_v, i_t, h: (0, h, 0))
+        return _headed(self.tokens, size)
+
+    def values(self, bv: int) -> pl.BlockSpec:
+        """A value head's `[B * T, bv]` columns of its value block on a blocked grid (`keys`)."""
+        return pl.BlockSpec((self.tokens, None, bv), lambda i_v, i_t, h: (0, h, i_v))
+
+    def memories(self, slots: int, bv: int) -> pl.BlockSpec:
+        """A value head's `[slots, K, bv]` memories, its value block's columns, on a blocked grid (`keys`)."""
+        return pl.BlockSpec((slots, None, self.width, bv), lambda i_v, i_t, h: (0, h, 0, i_v))
+
+
+BLOCKED_CHUNK = pl.BlockSpec((None, 4), lambda i_v, i_t, h: (i_t, 0))
+"""A blocked per-chunk kernel's own chunk (`_CHUNK` on a `(value block, chunk, value head)` grid)."""
+
 
 def laid(keys, values, chunk_spans, sequence_spans, chunk: int) -> Laid:
-    """The launch geometry (`Laid`) of `keys` `[B, T, H, K]` and `values` `[B, T, HV, V]` over the
-    sequences `chunk_spans` and `sequence_spans` (`Sequences`) in chunks of `chunk` tokens."""
+    """The launch geometry (`Laid`) of `keys` `[B, T, H, K]` and `values` `[B, T, HV, V]`, or a value head's
+    scalars `[B, T, HV]` where a launch reads no values (no columns), over the sequences `chunk_spans` and
+    `sequence_spans` (`Sequences`) in chunks of `chunk` tokens."""
     spans = Sequences(chunk_spans, sequence_spans)
     batch, length, key_heads, width = keys.shape
-    value_heads, columns = values.shape[2:]
+    value_heads, columns = values.shape[2], values.shape[3] if values.ndim == 4 else 0
     return Laid(spans, batch, length, key_heads, width, value_heads, columns, value_heads // key_heads,
                 batch * length, _aligned(spans, batch, length, chunk))
 
