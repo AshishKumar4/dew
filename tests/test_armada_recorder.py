@@ -138,26 +138,31 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
                                                                                           monkeypatch,
                                                                                           cache_worker):
     """A file's record names each installed distribution its run imported a module of (followed.py's `DIST`),
-    keyed by its pins in the locks: a bump of einops's pin reruns the file that imported einops and reuses the
-    one that never did. pytest's own read of pyproject.toml for its configuration is no file's input beside
-    what every key holds of it (followed.py's `configuring`): a lint table's edit reuses both rows, and an
-    edit to pytest's options reruns both (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
+    keyed by its pins in the environment's locks: a bump of einops's pin reruns the file that imported einops
+    and the one that read its installed version alone (importlib.metadata, which imports none of it), and
+    reuses the one that did neither. pytest's own read of pyproject.toml for its configuration is no file's
+    input beside what every key holds of it (followed.py's `configuring`): a lint table's edit reuses every
+    row, and an edit to pytest's options reruns them all (2026-12-13: a lock or pyproject.toml change ran the
+    suite cold)."""
     project = '[tool.pytest.ini_options]\nmarkers = ["a"]\n\n[tool.ruff]\nline-length = {}\n'
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110"))
+    (tmp_path / ".armada.json").write_text('{"environment": {"key": ["locks/cpu.txt"]}}\n')
     lock = tmp_path / "locks/cpu.txt"
     lock.parent.mkdir()
     lock.write_text("einops==1 \\\n    --hash=sha256:aa\n")
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_array.py": "import einops\ndef test_array():\n    assert einops.rearrange\n",
-        "test_b.py": PASSING["test_b.py"]}, {})
-    assert reused() == [True, True]
+        "test_b.py": PASSING["test_b.py"],
+        "test_version.py": "from importlib.metadata import version\n"
+                           "def test_version():\n    assert version('einops')\n"}, {})
+    assert reused() == [True, True, True]
     lock.write_text("einops==2 \\\n    --hash=sha256:bb\n")
-    assert reused() == [False, True]
+    assert reused() == [False, True, False]
     lock.write_text("einops==1 \\\n    --hash=sha256:aa\n")
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
-    assert reused() == [True, True]
+    assert reused() == [True, True, True]
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
-    assert reused() == [False, False]
+    assert reused() == [False, False, False]
 
 
 def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(ci, tmp_path, monkeypatch,

@@ -314,17 +314,9 @@ was filled with (tools/armada/install.sh), and a pin's file is the input of the 
 
 
 def environment_files() -> list[str]:
-    """The files .armada.json builds the tasks' environments from: each environment's setup and
-    install scripts and its snapshot key's files, but those that key no row (`UNKEYED_ENVIRONMENT`). A
-    shell script runs no Python a record could see."""
-    if not Path(".armada.json").is_file():  # a project armada does not run, as the CI tool's tests make
-        return []
-    config = json.loads(Path(".armada.json").read_text())
-    environments = [config["environment"], *config.get("environments", {}).values()]
-    return sorted({name for environment in environments
-                   for name in (environment.get("setup"), environment.get("install"),
-                                *environment.get("key", ()))
-                   if name and name not in UNKEYED_ENVIRONMENT})
+    """The files .armada.json builds the tasks' environments from (digests.py's `environment_files`), but
+    those that key no row (`UNKEYED_ENVIRONMENT`). A shell script runs no Python a record could see."""
+    return [name for name in digests.environment_files() if name not in UNKEYED_ENVIRONMENT]
 
 
 def shared(python: str, locks: tuple[str, ...] = ()) -> str:
@@ -369,8 +361,13 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
             and digests.FIXTURES not in path.parents and not digests.fetched.manifest(path).is_file()))))
     armada = Path(".armada.json")
     parts.append((".armada.json", armada_seen(armada.read_text() if armada.is_file() else None).encode()))
-    parts += [(name, name.encode() + (digests.shared_part(name, Path(name).read_bytes())
-                                      if Path(name).is_file() else digests.contents(name)))
+    # A lock the environment is not built from (a GPU lane's CUDA lock, `lane_inputs`) is keyed whole: its
+    # rows' distributions are the environment's locks' alone (digests.py's `distribution`).
+    built = digests.environment_locks()
+    shaped = {name for name in {*SHARED, *locks, *environment_files()}
+              if Path(name).is_file() and (name in built or not name.startswith("locks/"))}
+    parts += [(name, name.encode() + (digests.shared_part(name, Path(name).read_bytes()) if name in shaped
+                                      else digests.contents(name)))
               for name in sorted({*SHARED, *locks, *environment_files(), "src"})]
     return parts
 
