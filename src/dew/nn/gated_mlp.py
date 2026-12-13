@@ -36,6 +36,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
 from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.product import declared
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
 from dew.nn.sharding import on_shards
 
@@ -124,8 +125,11 @@ class GatedCase:
                 case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
                 if selection.selected(grouped_matmul.GROUPED, case).name != grouped_matmul.MOSAIC.name:
                     return False
-                if not _packed_pull(self.unclamped_swiglu) and not projections.launches(
-                        hidden, down, self.dtype, self.precision, whole=self.whole):
+                # A packed SwiGLU's pullback is XLA's (`_packed_pull`): no launch of its down or gradients.
+                if not _packed_pull(self.unclamped_swiglu) and not (
+                        projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole)
+                        and _gradients_launch(self.rows, hidden, 2 * gate.shape[-1], down.shape[-1],
+                                              self.dtype, self.precision, whole=self.whole)):
                     return False
             except KernelRefused:
                 return False
@@ -207,6 +211,28 @@ def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool,
     return (_RetainedPair(rounded) if retained else rounded), (dtype, dtype, dtype)
 
 
+def _gradients_launch(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct, gate_width: int,
+                      down_width: int, dtype: jnp.dtype, precision: PrecisionLike, *, whole: bool) -> bool:
+    """Whether a dense fused MLP's kernel gradients run on the template its backend names
+    (`_template_backend`, under which its backward runs too): the gate and up projections' (`rows` times
+    their cotangent, `gate_width` wide) and the down projection's (`hidden` times the output's), as the
+    backward forms them (`gemm._gemm_t`). An H100's fp32 MLP takes its TF32 forwards on mma.sync and no
+    kernel gradient there, so it is not fused. A refusal raises, as the forwards' does."""
+    from dew.nn.kernels import grouped_matmul, selection
+
+    product = declared(dtype, precision, outputs=(dtype,), operands=(dtype, dtype))
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    def launched(lhs: jax.ShapeDtypeStruct, width: int) -> bool:
+        call = grouped_matmul.tgmm_call(lhs, jax.ShapeDtypeStruct((lhs.shape[0], width), dtype), sizes,
+                                        out_dtype=dtype, interpret=False, promoted=product.promoted,
+                                        dense=True)
+        case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+        return selection.selected(grouped_matmul.GROUPED, case).name == grouped_matmul.MOSAIC.name
+
+    return launched(rows, gate_width) and launched(hidden, down_width)
+
+
 def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct,
                      dtype: jnp.dtype, precision: PrecisionLike,
                      hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
@@ -276,6 +302,9 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
             down_picked = down_name(scatter)
             if down_picked != mosaic and (
                     down_picked != xla or scatter is None or down_name(None) != mosaic):
+                return False
+            if dense and not _packed_pull(unclamped_swiglu) and not _gradients_launch(
+                    rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype, precision, whole=whole):
                 return False
         except KernelRefused:
             return False
