@@ -1319,8 +1319,8 @@ def _tgmm_tables_refused(tables: tuple, tiles: Tiles, family: mosaic.Family, *, 
 
 def depth_masked(prologue, tile, *sides):
     """Dew: `prologue` of a stage `tile` and its side tiles, the last a vector over the depth of ones where
-    the call's depth runs and zeros past it (`grouped_matmul.MosaicGmm._aligned`'s, its padding), its result
-    zeroed past it: the padding's zeros go into the product as its own, where a prologue of them (a
+    the call's depth runs and zeros past it (`grouped_mosaic.MosaicGmm._aligned_operands`' padding), its
+    result zeroed past it: the padding's zeros go into the product as its own, where a prologue of them (a
     reciprocal's infinities) would make NaNs of them."""
     *own, valid = sides
     transformed = prologue(tile, *own)

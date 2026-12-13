@@ -46,7 +46,7 @@ class Hooks:
     of its blocks' columns, so a block's row maximum is its value (`quantized.reduced`)."""
     depth_masked: bool = False
     """Whether the prologue's result is zeroed past the call's depth by its last side vector
-    (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned`)."""
+    (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned_operands`)."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the

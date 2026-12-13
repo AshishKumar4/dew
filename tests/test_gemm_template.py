@@ -458,6 +458,25 @@ def test_a_batched_products_training_step_launches_its_three_products_alone():
     assert record["thunks"] == ["mosaic_gpu_v2"] * 3, record["thunks"]
 
 
+def test_a_padded_products_step_pads_each_operand_once_however_many_tiles_it_weighs():
+    """A dense product whose depth and width no tile divides (96 deep, 100 bf16 columns: rows TMA cannot
+    load, padded to whole tiles on sm90) traced into a step: the launch pads each operand once (the rows'
+    depth, the matrix's depth and width), and its selection's probes (each tile's legality, registers,
+    resources and price, `_Mosaic._ran`) read stand-ins of the call (`_Mosaic._aligned`), so they trace no
+    padding of their own into it; each probe's was a dead `pad` in the step, 28 more at this call."""
+    operands = (jax.ShapeDtypeStruct((512, 96), jnp.bfloat16), jax.ShapeDtypeStruct((96, 100), jnp.bfloat16))
+
+    def product(x, w):
+        return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
+
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          generation.routes() as routes):
+        traced = jax.make_jaxpr(product)(*operands)
+    assert [route.kernel for route in routes if route.choice == "grouped_matmul"] == ["mosaic"], routes
+    pads = [eqn for eqn in programs.equations(traced.jaxpr) if eqn.primitive.name == "pad"]
+    assert len(pads) == 2, pads
+
+
 def test_each_dense_launch_lowers_once_however_many_layers_call_it():
     """`tuning.lowered_once` (row 2808); `lowered.kernel_calls` lists each lowering site once (row 4492).
     Each call built and lowered its own kernel, a model's identical layers' kernels each again."""
