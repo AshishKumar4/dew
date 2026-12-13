@@ -1135,6 +1135,48 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
     np.testing.assert_array_equal(*prefilled)
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
+    """A gathered loop's block of eight like layers on four devices under the scanned layer scan (row 16551):
+    its passes run them as one scan, a scan carrying the gathered copies' reduced placements, where its
+    region once ran every layer of every pass unrolled, and its step is on par with one device's (check 1)."""
+    import optax
+    from placement_parity import layouts_agree, widened_start, x64
+    from token_support import token_rows
+
+    from dew import kernels
+    from dew.distributed.batches import shard_batch
+    from dew.nn.programs import equations
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    @functools.cache
+    def trainer(devices: int, *, wide: bool) -> Trainer:
+        model = tiny(num_layers=12, loop=Loop(2, layers=(2, 10), gathered=True),
+                     dtype="float64" if wide else "float32")
+        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0,
+                       mesh=MeshSpec(fsdp=devices).build(jax.devices()[:devices]), checkpoints=None,
+                       tracker=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1),
+                                                              param_dtype="float64" if wide else None))
+
+    steps = {}
+
+    def run(devices: int, seed):
+        wide = x64()
+        stepping = trainer(devices, wide=wide)
+        state = widened_start(trainer(devices, wide=False) if wide else stepping)
+        batch = shard_batch(stepping.device_mesh, token_rows(VOCAB, 8, 17, seed=int(seed)))
+        if (devices, wide) not in steps:
+            with kernels.use(layer_scan="scanned"):
+                steps[devices, wide] = stepping.compile(state, batch)
+        state, loss, *_ = steps[devices, wide](state, batch)
+        return state.variables["params"], loss
+
+    layouts_agree(run, lambda seed: (np.int32(seed),), "a gathered loop's scanned block", 4, 1)
+    lengths = [equation.params["length"] for equation in equations(
+        trainer(4, wide=False)._compiled.planned.candidate.traced) if equation.primitive is jax.lax.scan_p]
+    assert 8 in lengths, lengths
+
+
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("placed", ["within", "returned"])
 @pytest.mark.parametrize("sum_", ["reduced", "unreduced", "handed"])
