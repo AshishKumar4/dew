@@ -984,7 +984,7 @@ class _Branch:
                 or not all(module.has_variable("params", factor) for factor in LOW_RANK_FACTORS)
                 or module.dot_general_cls is not None
                 or module.dot_general not in (None, float32_dot_general)
-                or getattr(module, "promote_dtype", promote_dtype) is not promote_dtype):
+                or module.promote_dtype is not promote_dtype):
             return None
         a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
