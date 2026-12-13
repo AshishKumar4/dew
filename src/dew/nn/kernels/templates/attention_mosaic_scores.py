@@ -127,6 +127,10 @@ class _Backward:
     folded: bool = False
     """The folded fast form (`attention_backward_algebra.folded_rows`): its rows' `peak` the log2 normalizer
     `L` and `anchor` the centre `D`, `total` and `delta` unread."""
+    unscaled_logits: bool = False
+    """Its queries as the call took them, not by its power (`spec.prescale`): each score taken by the power
+    where it is scaled (`unscaled_factor`, in the folded form's multiplier), its dK of them as it is, so no
+    pass over the queries runs ahead of the launch (`prescaled_queries`') nor any in it (`scaled`')."""
 
     def registers(self, *, dq: bool) -> int | None:
         if self.registered is None or not self.program.family.budgets_registers:
@@ -175,7 +179,13 @@ class _Backward:
 
     @property
     def scaled(self) -> bool:
-        return self.spec.prescale != 1.0 and not self.prescaled_queries
+        return self.spec.prescale != 1.0 and not self.prescaled_queries and not self.unscaled_logits
+
+    @property
+    def unscaled_factor(self) -> float:
+        """The power a walk of unscaled logits (`unscaled_logits`) takes its scores by where it scales them,
+        else 1: a power of two, so each score's product with it is the prescaled queries' score."""
+        return self.spec.prescale if self.unscaled_logits else 1.0
 
     @property
     def summed(self) -> tuple[bool, ...]:
@@ -343,7 +353,8 @@ def _score_logits(walk: _Backward, coords: algebra.Coords, params: tuple, s, *, 
     how = walk.how
     logits, slopes = gradient.tile_logits(coords.hooked(walk.spec.score_mod), s, seen, coords.q_pos,
                                          coords.k_pos, params,
-                                         scale=walk.spec.scale if how.factor is None else 1.0, slopes=True)
+                                         scale=(walk.spec.scale if how.factor is None else 1.0)
+                                         * walk.unscaled_factor, slopes=True)
     return logits, slopes, seen
 
 
@@ -354,7 +365,7 @@ def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, pe
     rows' normalizer (`peak`'s place) alone, the call's scale in the multiplier."""
     if walk.folded:
         seen = algebra.seen(walk.spec, coords, s) if masked else None
-        weights = folded_weights(s, _read(peak), seen, multiplier=walk.scale * LOG2E,
+        weights = folded_weights(s, _read(peak), seen, multiplier=walk.scale * walk.unscaled_factor * LOG2E,
                                  keys_first=bool(coords.keys_first))
         return weights, weights, None, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)

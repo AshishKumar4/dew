@@ -521,14 +521,15 @@ def test_an_mha_fused_pairs_fp32_gradients_are_its_typed_ones_interpreted():
 
 @INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
-    """Prescaled fast fused backward, sm90/sm80 shared-keys & strip-width parity, sm120 single TMA issuer,
-    and row 15721 one-slot cp.async refill ordering."""
+    """Fast fused backward's queries (no kernel multiplies them; the fused pair's launches read them as the
+    call took them, no pass over them ahead), sm90/sm80 shared-keys & strip-width parity, sm120 single TMA
+    issuer, and row 15721 one-slot cp.async refill ordering."""
     from jax._src.pallas.mosaic_gpu import primitives as mgpu_prims
     from reference_error import equations
     from ring_protocol import programs as ring_programs
 
     spans = template.spans(4096, 4096, 1, causal=True)
-    for width, scale, expect_mul in ((256, None, False), (128, None, False), (128, 2.0 ** -16, True)):
+    for width, scale in ((256, None), (128, None), (128, 2.0 ** -16)):
         q, k = _sd(1, 4096, 16, width), _sd(1, 4096, 4, width)
         kept = _abstract_residuals(q.shape)
         with generation.assumed("sm90"):
@@ -545,7 +546,19 @@ def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
         assert kernels
         bf16_muls = [inner for kernel in kernels for inner in equations(kernel.params)
                      if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16]
-        assert bool(bf16_muls) is expect_mul
+        assert not bf16_muls
+    # The fused pair (the folded launch beside the 4-statistic one) reads the queries as the call took them.
+    q, k = _sd(1, 4096, 16, 64), _sd(1, 4096, 4, 64)
+    kept = _abstract_residuals(q.shape)
+    for scale in (None, 2.0 ** -16):
+        with generation.assumed("sm90"), _pinned(
+                backward=attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)):
+            jaxpr = jax.make_jaxpr(
+                lambda q_, k_, v_, do_, r_, s_=scale: attention_mosaic.backward(
+                    q_, k_, v_, spans, None, do_, residuals=r_, scale=s_, accurate=False))(
+                q, k, k, q, kept).jaxpr
+        assert not [e for e in equations(jaxpr) if e.primitive.name == "mul"
+                    and e.outvars[0].aval.shape == q.shape and e.outvars[0].aval.dtype == jnp.bfloat16]
 
     # sm120 single TMA issuer for shared-keys resident K/V loads.
     sm120_shared = attention_mosaic.BackwardTiles(

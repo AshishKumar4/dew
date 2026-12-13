@@ -127,8 +127,6 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
     padded = PaddedCall(query, key, value, start, end, query_ids, key_ids, (), (), query.shape[1], spec.keys)
     spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, readers=not query_only,
                       pair=tiles.consumers * tiles.block_q)
-    # The queries taken by the call's power: the logits' operand of the two launches (`_dkv_step`).
-    scaled = by_power(query, prescale)
     def key_gradient_walk():
         # The full result alone reads the dK/dV program's backward spans and layout.
         dkv = tiles.dkv
@@ -144,20 +142,21 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
             # The fused launch keys first on its own layout (`BackwardTiles.dkv`): its consumers' shares of a
             # slot's queries each a warpgroup MMA's rows, dQ added a tile at a time.
             dq, dk, dv = _dkv_launch(query, key, value, dout, row_peak, inv_total, anchor, delta, chosen,
-                                     dkv_spans, score_params, drop, scaled, walk=dkv_walk)
+                                     dkv_spans, score_params, drop, by_power(query, prescale), walk=dkv_walk)
         else:
-            prescaled_q = not accurate and MIN_FUSED_PRESCALE <= prescale < 1.0
-            fused_query = scaled if prescaled_q else query
+            row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
+            # The folded fast form where its walk takes it, the 4-statistic form's launch past its reach;
+            # both on the queries as the call took them, the power in each score's scaling.
+            folded = (None if tiles.shared_keys
+                      else _folded_rows(fused_walk, query.dtype, maximum, forward_total, anchor, delta))
+            prescaled_q = folded is None and not accurate and MIN_FUSED_PRESCALE <= prescale < 1.0
+            fused_query = by_power(query, prescale) if prescaled_q else query
+            fused_walk = dataclasses.replace(fused_walk, prescaled_queries=prescaled_q,
+                                             unscaled_logits=folded is not None and prescale != 1.0)
             if tiles.shared_keys:
-                row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
-                fused_walk = dataclasses.replace(fused_walk, prescaled_queries=prescaled_q)
                 dq, dk, dv = _coop_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
                                           chosen, spans, walk=fused_walk)
             else:
-                row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
-                fused_walk = dataclasses.replace(fused_walk, prescaled_queries=prescaled_q)
-                # The folded fast form where its walk takes it, the 4-statistic form's launch past its reach.
-                folded = _folded_rows(fused_walk, query.dtype, maximum, forward_total, anchor, delta)
                 dq, dk, dv = _fused_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
                                            chosen, spans, drop, folded, walk=fused_walk)
         mass = (jnp.ones_like(delta) if anchor_value is None
@@ -165,7 +164,9 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,
                 dk[..., :width], dv[..., :value_width], *((delta,) if certify else ()))
-    # The dQ program reads its queries for their logits alone.
+    # The queries taken by the call's power: the logits' operand of the two launches (`_dkv_step`); the dQ
+    # program reads them for their logits alone.
+    scaled = by_power(query, prescale)
     dq_sum, keyed, rows = _dq_launch(scaled, key, value, queried, maximum, forward_total,
                                      anchor, delta, chosen, spans, score_params, drop, walk=walk)
     if query_only and not accurate:
