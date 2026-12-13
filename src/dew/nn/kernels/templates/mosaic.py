@@ -38,7 +38,6 @@ from dew.nn.kernels.templates import (
     handoffs,
     inline_forms,
     outputs,
-    persistent,
     product,
     report,
     resources,
