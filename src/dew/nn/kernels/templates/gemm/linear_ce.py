@@ -489,24 +489,24 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
     # A bf16 head's algorithm (`chunked.BF16`), whose every logit rounds to bf16.
     round_logits = precision is jax.lax.DotAlgorithmPreset.BF16_BF16_F32
     with xla_products.committed_context((x, weight, targets)):
+        # The call's own platform, read before an interpreted host call assumes the interpreted target's.
         on_gpu = generation.backend() == "gpu"
-    with (xla_products.committed_context((x, weight, targets)),
-          xla_products.interpreted_context(interpret_on_cpu=True)):
-        interpreting = xla_products.interpreted(interpret_on_cpu=True)
+        with xla_products.interpreted_context(interpret_on_cpu=True):
+            interpreting = xla_products.interpreted(interpret_on_cpu=True)
 
-        def plan() -> Tiles | None:
-            if interpreting:
-                return derive_linear_ce(
-                    (x.shape[0], weight.shape[0] if transpose_rhs else weight.shape[1], x.shape[1]),
-                    x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
-                    has_bias=bias is not None, interpret=True)
-            return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
-                *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
-                *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits,
-                interpret=False))
+            def plan() -> Tiles | None:
+                if interpreting:
+                    return derive_linear_ce(
+                        (x.shape[0], weight.shape[0] if transpose_rhs else weight.shape[1], x.shape[1]),
+                        x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
+                        has_bias=bias is not None, interpret=True)
+                return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
+                    *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
+                    *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits,
+                    interpret=False))
 
-        case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan, on_gpu)
-        if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":
-            return None
-        return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
-                                round_logits=round_logits, interpret=interpreting)
+            case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan, on_gpu)
+            if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":
+                return None
+            return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
+                                    round_logits=round_logits, interpret=interpreting)

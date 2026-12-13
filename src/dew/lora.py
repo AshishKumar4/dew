@@ -52,7 +52,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn, traverse_util
 from flax.core import meta
-from flax.linen.dtypes import promote_dtype
+from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.linen.module import Interceptor
 from flax.nnx import bridge
 
@@ -988,11 +988,12 @@ class _Branch:
             return None
         a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
-        # Promoted as the layer promotes its operands and bias, and the adapter its factors (`_low_rank`).
-        x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
-        case = low_rank.LowRankCase(recipe_takes(*kernel.shape), jnp.dtype(x.dtype))
-        if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
+        # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
+        dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
+        if selection.select(low_rank.LOW_RANK, low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype)
+                            ).kernel != "fused":
             return None
+        x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
         rows = x.reshape(-1, x.shape[-1])
         out = low_rank.low_rank(rows, kernel, a, b, _scale(target, self.rslora), out_dtype=x.dtype,
                             precision=module.precision)
