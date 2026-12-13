@@ -534,8 +534,9 @@ def test_an_undeclared_output_hook_takes_a_grouped_decode_steps_output_as_its_ca
 
 
 def test_prologue_routing_wide_norm_and_dead_value_pruning():
-    """Rows 15217, 15225, 15494: fp64 norm scales run eager without overflow; H100 width-128 fuses Qwen3
-    prologue and ignores discarded narrow temps; width-256 falls back to eager norm kernels."""
+    """Rows 15217, 15225, 15494, 15336: fp64 norm scales run eager without overflow; H100 width-128 and A100
+    width-64 training forwards fuse Qwen3's prologue, ignoring discarded narrow temps; width-256 falls back to
+    eager norm kernels."""
     from jax.sharding import Mesh
 
     from dew.nn.kernels.lowered import custom_calls
@@ -585,6 +586,23 @@ def test_prologue_routing_wide_norm_and_dead_value_pruning():
         sp = template.spans(tokens, tokens, 1, causal=True)
         assert [attention_route.holds_prologue(qz, kz, kz, sp, template.Hooks(query=Hook(fn)))
                 for fn in (lambda q, p: q * 2, lambda q, p: (q[:, :4] * 3, q * 2)[1])] == [True, True]
+    # An A100's d64 training forward holds Qwen3's prologue too: its step compiles no more temp than eager's.
+    narrow, narrow_held = 64, []
+
+    def narrow_call(q, k, qw, kw, cos, sin):
+        norm = RowNorm(epsilon=1e-6, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
+        qh, kh = (rotation_prologue(cos, sin, narrow, tokens, norm=norm, weight=w) for w in (qw, kw))
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        narrow_held.append(attention_route.holds_prologue(q, k, k, spans, template.Hooks(query=qh, key=kh)))
+        return q
+
+    narrow_shapes = [((1, tokens, 4, narrow), jnp.bfloat16), ((1, tokens, 2, narrow), jnp.bfloat16),
+                     *[((narrow,), jnp.float32)] * 2, *[((tokens, narrow // 2), jnp.float32)] * 2]
+    with (generation.assumed("sm80"),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)),
+                                                             "sm80"))):
+        jax.jit(narrow_call).trace(*(jax.ShapeDtypeStruct(*s) for s in narrow_shapes))
+    assert narrow_held == [True]
 
     layer256 = CausalSelfAttention(dataclasses.replace(_mixer_ctx(norm_eps=1e-6, scale_after_cast=True),
                                                        head_dim=256))
