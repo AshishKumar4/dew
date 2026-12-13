@@ -184,6 +184,7 @@ def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
     with generation.assumed(generation_name), tuning.seen() as launched:
         jax.make_jaxpr(product)(*shapes)
     [config] = [each.config for each in launched if type(each.op).__name__ == "MosaicMxGmm"]
+    assert isinstance(config, tiling.Tiles), config
     taken = (config.family, config.cluster, config.block_m, config.block_n)
     assert taken == ("tcgen05.pair", 2, 128, 64), config
 
