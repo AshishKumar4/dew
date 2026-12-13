@@ -11,7 +11,7 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels.templates import handoffs
+from dew.nn.kernels.templates import handoffs, resources
 
 CORRECTION = handoffs.Role("correction", 1, weight=0.5)
 """The correction warpgroup's role (row 5368): a step's factor taken and the kept sums rescaled by it."""
@@ -26,6 +26,15 @@ def factors(rows: int) -> handoffs.Buffers:
     buffers, a step's turn each, given back once read; tensor-core ordered, as the step's weights the
     consumer wrote in tensor memory before it reach the issuer through the correction's publish."""
     return handoffs.Buffers(2, (rows,), jnp.float32, tensor_core=True)
+
+
+def residency_free(consumers: int, tmem_columns: int, tmem_limit: int) -> bool:
+    """Whether a launch of `consumers` whose products hold `tmem_columns` of `tmem_limit` takes the correction
+    warpgroup at no cost to its residency: one consumer, and its rounded tensor-memory allocation already
+    holding a multiprocessor to one CTA (the rule each family's `corrects` keeps its sums' rescales by)."""
+    if not (consumers == 1 and 0 < tmem_columns <= tmem_limit):
+        return False
+    return tmem_limit // resources.tensor_memory_allocated(tmem_columns) <= 1
 
 
 def joined(family, consumers: int, tmem_columns: int, tmem_limit: int) -> handoffs.Joined:
