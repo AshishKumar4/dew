@@ -212,8 +212,10 @@ def summed_across(value, scratch: dict, wg, consumers: int, store: Callable) -> 
 
 def pair_summing(shape: tuple[int, ...]) -> dict:
     """`summed_across_pair`'s allocations for `pl.run_scoped`, in each CTA of a pair alike: the fp32 buffer
-    the partner's part lands in (the leader's alone read) and the barrier its bytes complete."""
-    return {'part': plgpu.SMEM(shape, jnp.float32), 'landed': plgpu.Barrier(num_arrivals=1, num_barriers=1)}
+    the partner's part lands in (the leader's alone read), the barrier its bytes complete, and the cluster's
+    barrier both CTAs arrive at once in the scope."""
+    return {'part': plgpu.SMEM(shape, jnp.float32), 'landed': plgpu.Barrier(num_arrivals=1, num_barriers=1),
+            'entered': plgpu.ClusterBarrier(collective_axes=(rings.CLUSTER,), num_arrivals=1)}
 
 
 def summed_across_pair(value, scratch: dict, store: Callable) -> None:
@@ -221,9 +223,13 @@ def summed_across_pair(value, scratch: dict, store: Callable) -> None:
     `value`, as each CTA holds it), added once on the leader and stored there (`store(total)`): the partner
     writes its part into the leader's shared memory through the cluster's distributed shared memory
     (`plgpu.async_store_smem`), its bytes completing the leader's `landed` barrier, which the leader waits on
-    before it adds. A collective backward's partials (dQ's of a 2-CTA dK/dV walk) reach one global add
-    instead of two. One sum a scope (`pair_summing`'s): a scope's buffer holds one tile's part."""
+    before it adds; it writes only once both CTAs are in the scope (`entered`), so the leader's buffer and
+    barrier are the scope's, not an earlier scope's allocations over the same shared memory. A collective
+    backward's partials (dQ's of a 2-CTA dK/dV walk) reach one global add instead of two. One sum a scope
+    (`pair_summing`'s): a scope's buffer holds one tile's part."""
     rank = jax.lax.axis_index(rings.CLUSTER)
+    plgpu.barrier_arrive(scratch['entered'])
+    plgpu.barrier_wait(scratch['entered'])
 
     @pl.when(rank == 1)
     def _():
