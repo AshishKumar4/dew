@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections import Counter
 from pathlib import Path
 
@@ -62,7 +63,7 @@ class MissKeys(logging.Filter):
         self.by_path = Counter()
         self.fields: dict[str, dict[str, str]] = {}
         # The keys each thread computed last (`ASKED`), their arguments kept to hash a missed one's fields
-        # again.
+        # again, each weakly where it can be (`get`).
         self.asked = threading.local()
         self.hashing = Fields()
         self.computed = cache_key.get
@@ -89,13 +90,17 @@ class MissKeys(logging.Filter):
         return record.levelno >= self.threshold
 
     def get(self, *args, **kwargs):
-        """`cache_key.get`, its arguments kept, by key, for a miss of it in this thread (`hashed`)."""
+        """`cache_key.get`, its arguments kept, by key, for a miss of it in this thread (`hashed`): each
+        weakly where it can be (`_weakly`), so a key that never misses, a load from the cache, keeps no
+        program alive past its compile (its module, and the digests that hold it), nor the executable JAX
+        keeps while that program lives (`pxla._cached_compilation`, keyed by it weakly: a released step's
+        executable outlived it on a warm cache)."""
         key = self.computed(*args, **kwargs)
         asked = getattr(self.asked, "keys", None)
         if asked is None:
             asked = self.asked.keys = {}
         asked.pop(key, None)
-        asked[key] = args, kwargs
+        asked[key] = tuple(map(_weakly, args)), {name: _weakly(value) for name, value in kwargs.items()}
         while len(asked) > ASKED:
             del asked[next(iter(asked))]
         return key
@@ -105,12 +110,38 @@ class MissKeys(logging.Filter):
         log on (`Fields`), whichever of the request's keys missed (AutoPGLE's optimized one too), its
         arguments then released. A miss compiles; hashing its key again is small beside."""
         asked = getattr(self.asked, "keys", {}).pop(key, None)
-        return {} if asked is None else self.hashing.of(self.computed, *asked)
+        if asked is None:
+            return {}
+        args, kwargs = [_strongly(kept) for kept in asked[0]], {name: _strongly(kept)
+                                                                for name, kept in asked[1].items()}
+        if any(value is _GONE for value in (*args, *kwargs.values())):
+            return {}
+        return self.hashing.of(self.computed, args, kwargs)
 
     def close(self):
         cache_key.get = self.computed
         self.logger.removeFilter(self)
         self.logger.setLevel(self.level)
+
+
+_GONE = weakref.ref(Counter)
+"""What `_strongly` reads of an argument whose referent is gone (a placeholder no argument is)."""
+
+
+def _weakly(value):
+    """`value` by a weak reference where it takes one, else itself: what `MissKeys` keeps of an argument."""
+    try:
+        return weakref.ref(value)
+    except TypeError:
+        return value
+
+
+def _strongly(kept):
+    """The argument `_weakly` kept, `_GONE` where its referent is gone."""
+    if isinstance(kept, weakref.ref):
+        value = kept()
+        return _GONE if value is None else value
+    return kept
 
 
 def stored() -> dict[str, int]:

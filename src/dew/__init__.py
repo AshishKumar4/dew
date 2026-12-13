@@ -15,7 +15,9 @@ narrow dtype such as bf16 where the program rounds them,
 dot products with XLA's own dot, not YNNPACK's, which rounds them further
 from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
 `--xla_gpu_enable_allocator_spatial_partitioning=false` keeps a preallocated
-GPU pool in one piece for a step's temporaries, and
+GPU pool in one piece for a step's temporaries. Dew leaves command buffer
+kinds at XLA's defaults, which omit loops. Capturing a loop with a conditional
+ragged all-to-all can deadlock multiple GPUs. An explicit
 `--xla_gpu_enable_command_buffer=+WHILE` runs a while loop's trips as a CUDA
 graph's, with no host read of its predicate between them. If you set any of them
 yourself in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
@@ -53,7 +55,7 @@ other JAX call, so before any thread starts or any trace imports tokamax.
 hardware. Dew's log handler, and the refusal of a machine with an NVIDIA GPU
 whose JAX opened on the CPU, come with the process's setup: `prepare_process`,
 or the first `Trainer.fit` of a program that never called it
-(`dew.training.runtime.ready_process`).
+(`dew._process.ready_process`).
 
 `import dew` leaves absl's flags as the program has them: Grain reads its own
 whether or not they are parsed, in a loader's process and in its workers'.
@@ -65,7 +67,6 @@ from typing import TYPE_CHECKING
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
     dispatch_asynchronously as _dispatch_asynchronously,
-    graph_loops as _graph_loops,
     keep_roundings as _keep_roundings,
     unpartition_gpu_pool as _unpartition_gpu_pool,
 )
@@ -73,7 +74,6 @@ from dew._exports import lookup as _lookup
 
 _keep_roundings()
 _unpartition_gpu_pool()
-_graph_loops()
 _dispatch_asynchronously()
 _connect_at_creation()
 

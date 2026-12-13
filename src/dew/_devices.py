@@ -233,14 +233,6 @@ def backend_open() -> bool:
     return bridge is not None and bridge.backends_are_initialized()
 
 
-def _gpu_default(name: str, assignment: str) -> None:
-    """Pass XLA's GPU compiler `assignment` (`--name=value`) before the backend opens, unless the run
-    named `name` or a TPU opens (`opens_tpu`): libtpu reads XLA_FLAGS too, and its LLVM, which has no NVPTX
-    backend, exits the process on an NVPTX option as it compiles a host-offloaded step (row 12017)."""
-    if not backend_open() and cuda_plugin() and not opens_tpu() and xla_flag(name) is None:
-        apply_xla_flags(assignment)
-
-
 def opens_tpu() -> bool:
     """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (JAX's live
     `jax_platforms` where JAX is imported, a program's update of it before the backend opens among them, row
@@ -274,18 +266,9 @@ def unpartition_gpu_pool() -> None:
     holds room for a step's temporaries twice, and a model whose step fits
     beside one copy of them tiled its head where it need not, slower a step
     (docs/performance.md)."""
-    _gpu_default("xla_gpu_enable_allocator_spatial_partitioning",
-                 "--xla_gpu_enable_allocator_spatial_partitioning=false")
-
-
-def graph_loops() -> None:
-    """Have XLA's GPU compiler run a while loop as a CUDA command buffer's node (`WHILE` beside XLA's default
-    kinds), unless the run named the kinds: outside one, each trip's predicate is read back to the host
-    before the next trip launches, the GPU idle meanwhile (row 15421). A graph prepared while a peer device's
-    collective waited deadlocked a two-H100 process (row 12714); JAX 0.12.2.post18 prepares a program's
-    graphs before it submits its work. `import dew` applies it before the backend opens, as
-    `unpartition_gpu_pool`."""
-    _gpu_default("xla_gpu_enable_command_buffer", "--xla_gpu_enable_command_buffer=+WHILE")
+    name = "xla_gpu_enable_allocator_spatial_partitioning"
+    if not backend_open() and cuda_plugin() and not opens_tpu() and xla_flag(name) is None:
+        apply_xla_flags(f"--{name}=false")
 
 
 ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"
@@ -599,7 +582,7 @@ def refuse_cpu_only_jax() -> None:
     """Stop a process whose JAX opened with no GPU on a machine with an NVIDIA GPU, with the
     install that fixes it where one would (`cpu_only_refusal`). It reads the devices JAX opened,
     so it asks once the process's XLA flags are set: `prepare_process` asks it, and `Trainer.fit`
-    for a program that never called that (`dew.training.runtime.ready_process`). JAX_PLATFORMS
+    for a program that never called that (`dew._process.ready_process`). JAX_PLATFORMS
     naming no GPU asks for the CPU, and is not refused."""
     import jax
 

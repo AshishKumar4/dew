@@ -4,12 +4,13 @@ runs (`recording`), so a fatal signal in it (a segfault in any thread, native co
 thread's Python stack, and on Python 3.14 the faulting thread's C frames by library and offset
 (`faulthandler`'s `c_stack`), where the run's checkpoints are. Nothing runs until a fatal signal.
 
-The handler is enabled once, as the process is prepared, before its pool's join (`runtime.prepare_process`),
-readied (`runtime.ready_process`) or a fit records (`recording`), whichever comes first, and never disabled: a
-handler installed over it (UCX's, as NCCL's transport starts, each saving the one it replaced and, on a
-signal, putting it back and raising again) hands each signal back to it, which writes its stacks and hands
-on to what it found. A fit re-points it at the run's file and back at standard error after, which installs
-nothing. The process's policy asks UCX for no handler of its own where its environment names none
+The handler is enabled once, as the process is prepared, before its pool's join
+(`dew.training.runtime.prepare_process`), readied (`dew._process.ready_process`) or a fit records
+(`recording`), whichever comes first, and never disabled: a handler installed over it (UCX's, as NCCL's
+transport starts, each saving the one it replaced and, on a signal, putting it back and raising again) hands
+each signal back to it, which writes its stacks and hands on to what it found. A fit re-points it at the
+run's file and back at standard error after, which installs nothing. The process's policy asks UCX for no
+handler of its own where its environment names none
 (`UCX_ERROR_SIGNALS` empty, read once as UCX starts: a transport already started keeps the policy it read),
 as Dew's other environment defaults are; a process whose fault handler another owner enabled (pytest,
 `PYTHONFAULTHANDLER`) keeps it, and records nothing."""
@@ -33,8 +34,8 @@ from dew.clusters import PROCESS_ID
 _log = logging.getLogger(__name__)
 
 _OWNED: list[TextIO | None] = []
-"""The stream this process's fault handler writes to where it is Dew's, None where another owner's, decided
-once (`owned`)."""
+"""The stream this process's fault handler writes to where it is Dew's, None where something else enabled it,
+decided once (`owned`)."""
 
 
 PR_SET_PTRACER = 0x59616D61
