@@ -709,18 +709,19 @@ def test_the_recurrence_matrix_holds_on_this_tpu():
 
 
 def _compile_v5e(fn, args, *, expect_tpu: bool = True):
-    """Lower and compile `fn` on compile-only libtpu v5e, asserting SSD Mosaic TPU kernel calls."""
+    """Lower and compile `fn` on compile-only libtpu v5e, asserting the TPU's Pallas scan's kernel calls
+    (`ssd_forward`, `ssd_backward`), or where not `expect_tpu` none of them (a call routed off the scan)."""
     from kernel_compile import lower_tpu_case
 
     from dew.nn.kernels.lowered import kernel_calls
 
     lowered = lower_tpu_case(fn, args, "v5e")
     calls = [call for call in kernel_calls(lowered) if call.kind == "mosaic_tpu"]
+    scanned = {call.name for call in calls} & {"ssd_forward", "ssd_backward"}
     if expect_tpu:
-        assert {"ssd_forward", "ssd_backward"} <= {call.name for call in calls}, [
-            call.name for call in calls]
+        assert scanned == {"ssd_forward", "ssd_backward"}, [call.name for call in calls]
     else:
-        assert not calls, [call.name for call in calls]
+        assert not scanned, [call.name for call in calls]
     lowered.compile()
     return calls
 
@@ -805,8 +806,10 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
     """Compile-only libtpu v5e qualification for the turned TPU route (row 7940):
     (1) a turned forked call with entry writes (`entries=True`) and load rotations lowers and compiles both
     `ssd_forward` and `ssd_backward` within v5e's 16 MiB scoped VMEM;
-    (2) a 3,000-document turned forked call (`C=64, P=N=16`, 1 given slot, no held/entries) whose rotation
-    tables alone exceed physical `(8, 128)` VMEM tiles routes off TPU to XLA and compiles cleanly on v5e."""
+    (2) a 3,000-document turned forked call (`C=64, P=N=16`, 2 given slots, each document adding the other
+    (`Chunk.adds`), no held/entries) whose rotation tables alone exceed physical `(8, 128)` VMEM tiles routes
+    off the TPU's scan (to the template, whose table walk reads its slots from HBM, each added slot scaled
+    before it adds with no value barrier, which Mosaic TPU refuses: `Issuer.fenced`) and compiles on v5e."""
     from test_recurrence_chunk import TURNED, entering_documents
 
     turned_op, turned_cot = _narrowed_entries(TURNED, 0)
@@ -827,16 +830,14 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
         jax.ShapeDtypeStruct((1, seq_len, 1, width), jnp.bfloat16),
         jax.ShapeDtypeStruct((1, seq_len, 1), jnp.float32),
         jax.ShapeDtypeStruct((1, seq_len, 1), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, 1, 1, width, width), jnp.float32),
+        jax.ShapeDtypeStruct((1, 2, 1, width, width), jnp.float32),
         jax.ShapeDtypeStruct((1, seq_len, 1, 4), jnp.float32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
-        jax.ShapeDtypeStruct((1, docs), jnp.int32),
+        *(jax.ShapeDtypeStruct((1, docs), jnp.int32),) * 4,
     )
 
-    def rot_forward(q, k, v, g, beta, state, turn, firsts, loads, stores):
+    def rot_forward(q, k, v, g, beta, state, turn, firsts, loads, stores, adds):
         op = recurrence_chunk.Chunk(q, k, v, log_decay=g, beta=beta, state=state, turn=turn,
-                                    firsts=firsts, loads=loads, stores=stores, held=0)
+                                    firsts=firsts, loads=loads, stores=stores, adds=adds, held=0)
         return recurrence_chunk.chunk(rot_hooks, op, chunk_size=chunk_size)
 
     _compile_v5e(rot_forward, rot_shapes, expect_tpu=False)
@@ -845,8 +846,9 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
 def test_oversized_forked_entry_tables_route_off_tpu_ssd():
     """Forked calls whose dense `_whole` entry/table windows exceed a v5e's program share of its scoped VMEM
     (`ssd.program_words`; e.g. 576 one-token documents at C=64, P=64, N=1024, whose entry table alone is
-    144 MiB) are refused by TPU admission and routed to `xla`, while small forked calls train on `tpu`, their
-    forward alone on `xla` (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'forward')."""
+    144 MiB) are refused by TPU admission, their training routed to the template (whose table walk reads
+    its slots from HBM, row 16585) and their forward alone to `xla`, while small forked calls train on
+    `tpu`, their forward alone on `xla` (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'forward')."""
     from dew.nn.kernels.recurrence_chunk import Forked, scan_kernel
     from dew.nn.kernels.ssd import forked_tables, ssd_kernel_runs
 
@@ -889,27 +891,29 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
             jax.eval_shape(probe, *shapes)
         return routed
 
-    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "xla"}
+    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "mosaic_gpu"}
     assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "xla", "training": "tpu"}
 
 
 def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
-    """A rated scan whose chunk is shorter than `ssd.MIN_CHUNK` on a v5e: the automatic route XLA's, the TPU
-    scan's chunk a measured preference (`recurrence_chunk.SCAN`'s 'chunk'), a call naming the TPU scan its
-    launch."""
+    """A rated scan whose chunk is shorter than `ssd.MIN_CHUNK` on a v5e, the TPU scan's chunk a measured
+    preference (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'chunk'): the automatic route trains it on the
+    template, which takes the training calls the TPU scan does not (`TPU_RATED`, each of the scan's
+    requirements read: row 16596, its geometry's alone sent it to XLA), and runs its forward alone on XLA; a
+    call naming the TPU scan its launch."""
     from dew.nn.kernels.recurrence_chunk import scan_kernel
     from dew.nn.kernels.ssd import MIN_CHUNK
 
-    length, width = 2 * MIN_CHUNK, 16
+    length, width = 2 * MIN_CHUNK, 128
     shapes = (*(jax.ShapeDtypeStruct((1, length, 1, width), jnp.float32),) * 3,
               *(jax.ShapeDtypeStruct((1, length, 1), jnp.float32),) * 2)
 
-    def route(**named) -> str:
+    def route(product: str = "forward", **named) -> str:
         routed = []
 
         def probe(q, k, v, g, beta):
             with generation.chosen(**named):
-                routed.append(scan_kernel(q, k, v, g, beta, chunk_size=MIN_CHUNK // 2))
+                routed.append(scan_kernel(q, k, v, g, beta, chunk_size=MIN_CHUNK // 2, product=product))
             return jnp.zeros(())
 
         with generation.assumed("v5e"):
@@ -917,6 +921,7 @@ def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
         return routed[0]
 
     assert route() == "xla"
+    assert route("training") == "mosaic_gpu"
     assert route(ssd="tpu") == "tpu"
 
 

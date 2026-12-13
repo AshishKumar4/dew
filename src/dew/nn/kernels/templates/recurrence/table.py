@@ -175,7 +175,8 @@ class Taking:
 
     def before(self, n, state):
         given, loads, _, adds, entries = self.refs
-        load = loads[n]
+        entry = self.slots.call.family.entry_of
+        load = entry(loads, n)
 
         def slot(at, i, by: int = 0):
             def from_given():
@@ -193,9 +194,10 @@ class Taking:
             memory = slot(load, i, by) * inv
             if adds is not None:
                 # The second slot a document adds to the one it enters (`Table.adds`), zero for none.
-                extra = slot(adds[n], i, by) * inv
+                extra = slot(entry(adds, n), i, by) * inv
                 if self.turning is not None:
-                    memory, extra = lax.optimization_barrier((memory, extra))
+                    call = self.slots.call
+                    memory, extra = call.family.fenced((memory, extra), call.interpret)
                 memory = memory + extra
             return memory
 
@@ -214,7 +216,7 @@ class Taking:
     def after(self, n, state):
         if not self.held:
             return state
-        slot = self.refs[2][n]
+        slot = self.slots.call.family.entry_of(self.refs[2], n)
 
         @pl.when(slot > 0)
         def _():
@@ -258,7 +260,7 @@ class Returning:
     def before(self, f, grad):
         if not self.held:
             return grad
-        slot = self.stores[self.chunks - 1 - f]
+        slot = self.slots.call.family.entry_of(self.stores, self.chunks - 1 - f)
 
         def stored(i, part):
             return part + self.slots.read(self.returned, self.row * self.held + slot - 1, i)
@@ -268,8 +270,8 @@ class Returning:
 
     def after(self, f, grad):
         n = self.chunks - 1 - f
-        load = self.loads[n]
         call = self.slots.call
+        load = call.family.entry_of(self.loads, n)
 
         def returned(at, parts):
             # A stored slot's gradient gathers this chunk's `parts`: a slice at a time, each summed beside the
@@ -295,7 +297,7 @@ class Returning:
                 returned(load, parts)
                 if self.adds is not None:
                     # The slot it added (`Table.adds`) takes the same gradient.
-                    returned(self.adds[n], parts)
+                    returned(call.family.entry_of(self.adds, n), parts)
             return [self.slots.zero()] * len(grad)
 
         return lax.cond(load >= 0, taken, lambda: list(grad))
