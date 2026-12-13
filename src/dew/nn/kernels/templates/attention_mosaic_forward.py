@@ -1812,7 +1812,9 @@ def _deferred_trained(spec: algebra.Forward, family: mosaic.Family, state: algeb
             taken.extend(parts)
             return sums
 
-        unread = algebra.Operand((tiles.block_k, acc.shape[-1]), dtype, lambda: None)
+        # Its values the step before's, read by the deferred product: the step's own reads their kind alone.
+        shape = (tiles.block_k, acc.shape[-1])
+        unread = algebra.Operand(shape, dtype, lambda: jax.ShapeDtypeStruct(shape, dtype))
         keys = algebra.Keys(coords, logits, unread, family.registers_product, accumulate, products, None)
         walked = algebra.Partial(issued_into[0], state.m, total, None)
         walked, _, own, others_total = algebra.anchored_step(spec, (walked, arg, own, others_total), keys)
