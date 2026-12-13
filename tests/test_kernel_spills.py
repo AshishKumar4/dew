@@ -1215,6 +1215,32 @@ def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
     assert replayed.axis_types == (explicit, auto) and replayed.devices.tolist() == plain.devices.tolist()
 
 
+@lowers("sm90")
+def test_a_gated_call_traced_under_remat_lowers_alone_with_its_own_arguments():
+    """A call whose declared output gate rides the template's arms, the rows that see a key read from its
+    documents, traced inside a remat and then alone, lowers with its own arguments alone: no tracer of the
+    first trace rides the second as an argument hoisted ahead of them (row 16549: a gated, document-packed
+    decoder's step lowered with one more argument than its tree, and its compile ahead failed)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import attention as template, attention_route
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    gate = attention_route.epilogue_hook(lambda out, side: out * jax.nn.sigmoid(side))
+
+    def gated(q, k, v, g, documents):
+        return scaled_dot_product_attention(q, k, v, causal=True, implementation="template",
+                                            segment_ids=documents,
+                                            output_hook=Hook(gate, (Side(g, template.Kind.OUTPUT),)))
+
+    shapes = (*(jax.ShapeDtypeStruct((2, 64, heads, 64), jnp.bfloat16) for heads in (4, 2, 2, 4)),
+              jax.ShapeDtypeStruct((2, 64), jnp.int32))
+    with generation.assumed("sm90"):
+        jax.jit(jax.checkpoint(gated)).trace(*shapes)
+        lowered = lowered_for(gated, shapes, "sm90")
+    assert len(jax.tree.leaves(lowered.in_avals)) == len(shapes)
+
+
 def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_path):
     """Outside any mesh and target, each process of a two-process run certifies on its own first local device,
     never process 0's, which another process cannot address (rows 7211, 7224)."""
