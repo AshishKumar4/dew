@@ -338,9 +338,11 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
 
 def _grouped_takes(call: Call) -> bool:
     """Whether the grouped read's Triton kernels (`_grouped_read_gradients`' `mamba_ssd.grouped_read_grads`)
-    take `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
-    whole; a padded value head of 80 or 96 keeps the Mosaic read."""
-    return all(n & (n - 1) == 0 for n in (call.width, call.value_width, call.chunk))
+    take `call`: on a bundle addressing a GPU's threads (a TPU core's, `mosaic_tpu.MXU`, runs no Triton
+    kernel and keeps the Mosaic read), its keys', values' and chunk's widths each a power of two, which
+    their tiles load whole; a padded value head of 80 or 96 keeps the Mosaic read."""
+    return call.family.addresses_threads and all(n & (n - 1) == 0
+                                                 for n in (call.width, call.value_width, call.chunk))
 
 
 def _grouped_read_gradients(run, dy, leaving):

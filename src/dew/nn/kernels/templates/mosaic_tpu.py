@@ -278,6 +278,16 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         del dtype
         return 128
 
+    def narrowest_columns(self, dtype) -> int:
+        """A staged block's minor dimension in whole 128-lane rows (`column_unit`): Mosaic TPU refuses a
+        VMEM slice narrower ("Slice sizes along tiled dimensions must be aligned to tiles"), where a GPU's
+        narrowest is a swizzle's row."""
+        return self.column_unit(dtype)
+
+    def narrowest_depth(self, dtype) -> int:
+        """A contracted block's minor dimension in whole 128-lane rows, as `narrowest_columns`'."""
+        return self.column_unit(dtype)
+
     def vector_unit(self, dtype) -> int:
         # Mosaic TPU lays a one-dimensional block out in rows of 128 32-bit lanes (`_check_block_mappings` in
         # jax's Pallas TPU lowering): 256 elements of a 16-bit vector.

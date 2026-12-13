@@ -28,7 +28,7 @@ import pytest
 from arm_store import ShapedAlike
 from fla_gdn_support import KernelCase
 from fla_sites import RECORDED, the_template_is_as_exact_as_fla
-from generation_support import COMPILES_ON_CPU, lowers, production_refusals
+from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, lowers, production_refusals
 from kernel_compile import (
     compile_mosaic_kernels,
     each_build,
@@ -383,7 +383,7 @@ def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fas
     with pytest.raises(REFUSED):
         jax.eval_shape(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', hooks)), operands)
     family, _ = mainloop.issued()
-    if SHAPES[case].get('per_key') and mainloop.per_key_refusal(dtype, rounded=forms == 'fast'):
+    if SHAPES[case].get('per_key') and mainloop.per_key_refusal(dtype, family, rounded=forms == 'fast'):
         # The portable math's arm is test_recurrence_chunk's.
         with pytest.raises(NotImplementedError):
             jax.eval_shape(functools.partial(mosaic_rule, tiles=NARROW),
@@ -793,6 +793,50 @@ def test_the_gated_delta_rule_trains_on_a_tpu_cores_bundle_as_exactly_as_the_rec
     with generation.assumed('v5e', interpreted=True):
         assert_as_exact(dew, reference, drawn, f'the gated delta rule on a TPU core, packed={packed}',
                         seeds=16, terms=True)
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
+    """A gated delta rule and a Mamba-2 layer's SSD named onto the template (`generation.chosen`) for a
+    compile-only v5e: their launches derived and issued on a TPU core's bundle (`mainloop.tpu_offered`,
+    `mosaic_tpu.MXU`), each a Mosaic TPU kernel libtpu compiles. The gated delta rule at 64-wide values,
+    which a block takes in whole 128-lane rows (`MxuIssuer.narrowest_columns`; at a GPU swizzle's 16
+    columns its output block was 64 wide, which Mosaic TPU refuses), its training step (forward and fast
+    backward) and a forward alone; the bf16 SSD's training step over two key groups, whose GPU backward
+    reads dB and dC group-major by Triton kernels (`mainloop_backward._grouped_takes`), the Mosaic read on a
+    TPU."""
+    from kernel_compile import lower_tpu_case
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.mixers.mamba2 import Mamba2
+
+    shaped = jax.ShapeDtypeStruct
+    operands = (shaped((1, 256, 2, 128), jnp.bfloat16), shaped((1, 256, 2, 128), jnp.bfloat16),
+                shaped((1, 256, 4, 64), jnp.bfloat16), shaped((1, 256, 4), jnp.float32),
+                shaped((1, 256, 4), jnp.bfloat16))
+
+    def rule(*given):
+        with generation.chosen(gated_delta_rule='mosaic_gpu'):
+            out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True)
+        return out.astype(jnp.float32).sum()
+
+    layer = Mamba2(emb_features=64, num_heads=4, head_dim=128, state_size=128, n_groups=2, conv_kernel=4,
+                   dtype=jnp.bfloat16)
+    hidden = shaped((1, 256, 64), jnp.bfloat16)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), hidden)
+
+    def scanned(variables, hidden):
+        with generation.chosen(ssd='mosaic_gpu'):
+            out = layer.apply(variables, hidden)
+        return jnp.sum(jnp.asarray(out, jnp.float32))
+
+    for step, given in ((rule, operands), (jax.grad(rule, argnums=(0, 1, 2, 3, 4)), operands),
+                        (jax.grad(scanned), (variables, hidden))):
+        lowered = lower_tpu_case(step, given, 'v5e')
+        calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
+        assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
+        lowered.compile()
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)

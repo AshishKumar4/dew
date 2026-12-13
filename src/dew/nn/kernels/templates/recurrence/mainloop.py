@@ -96,29 +96,31 @@ def family_of(dtype=jnp.bfloat16) -> mosaic.Family | None:
 
 
 def issued(dtype=jnp.bfloat16) -> tuple[mosaic.Family, bool]:
-    """The bundle a call of `dtype`'s launches issue by, and whether Mosaic GPU's interpreter runs them: the
-    device's (`family_of`), else, off a GPU or within an interpreted assumption (`generation.assumed`), the
-    interpreted target's (`generation.interpreted_target`), so a CPU's check of an A100's route runs
-    mma.sync's bundle at the A100's facts (row 5194), and of a TPU core's its MXU bundle (`mosaic_tpu.MXU`,
-    `tpu_offered`) under Pallas TPU's interpreter."""
-    family = family_of(dtype)
-    if family is not None and generation.backend() == 'gpu':
+    """The bundle a call of `dtype`'s launches issue by, and whether an interpreter runs them: the device's
+    (`bundles.of`, a TPU core's where `tpu_offered`), natively where its platform is the one the call is
+    chosen for (`generation.backend`); else, off that platform or within an interpreted assumption, the
+    assumed device's bundle where it has one, else the interpreted target's (`generation.interpreted_target`),
+    so a CPU's check of an A100's route runs mma.sync's bundle at the A100's facts (row 5194), and of a TPU
+    core's its MXU bundle (`mosaic_tpu.MXU`) under Pallas TPU's interpreter."""
+    tpu = tpu_offered()
+    of = functools.partial(bundles.of, dtype=bundle_dtype(dtype), scoped=True, tpu=tpu)
+    family = of(generation.device_generation())
+    if family is not None and generation.backend() == ('tpu' if tpu else 'gpu'):
         return family, False
-    # The assumed device's bundle where it has one, a TPU core's within an interpreted assumption alone
-    # (`interpreted_target` stands in a GPU alone), else the interpreted target's.
-    assumed, of = generation.assumption(), functools.partial(bundles.of, scoped=True, tpu=tpu_offered())
-    interpreted = None if assumed is None else of(assumed.generation, bundle_dtype(dtype))
-    interpreted = interpreted or of(generation.interpreted_target().generation, bundle_dtype(dtype))
+    assumed = generation.assumption()
+    interpreted = None if assumed is None else of(assumed.generation)
+    interpreted = interpreted or of(generation.interpreted_target().generation)
     assert interpreted is not None, "the interpreted target's generation has a bundle for every dtype"
     return interpreted, True
 
+
 def tpu_offered() -> bool:
-    """Whether a TPU core's bundle (`mosaic_tpu.MXU`, `bundles.of`'s `tpu`) serves the mainloop: within an
-    interpreted assumption alone (`generation.assumed(..., interpreted=True)`), a CPU's check of the route
-    on Pallas TPU's interpreter, which `issued` runs and `template.bundle` plans alike. A TPU device's own
-    route takes the portable rule until the template's launches qualify there natively."""
-    found = generation.assumption()
-    return found is not None and found.interpreted
+    """Whether a TPU core's bundle (`mosaic_tpu.MXU`, `bundles.of`'s `tpu`) serves the mainloop: on a TPU,
+    its own or one `assumed` (a compile-only TPU's lowering, or an interpreted check of its route on Pallas
+    TPU's interpreter), as `issued` runs it and `template.bundle` plans it. A call naming the template
+    launches by it natively there; a TPU's automatic route keeps the portable rule
+    (`recurrence_chunk.TEMPLATE_SUPPORTS`' 'device') until a native measurement moves it."""
+    return targets.tpu(generation.gpu_target())
 
 
 def value_unit(family: mosaic.Family) -> int:
@@ -241,13 +243,18 @@ class Tiles:
                                    residents=tiles.residents.only(kernels), keys=tiles.keys.only(kernels))
 
 
-def per_key_refusal(dtype, *, rounded: bool) -> str | None:
-    """Why the mainloop refuses a call of `dtype` under a decay a key dimension, None where it takes it: its
-    intra launch factors each pair of sub-chunks' decay (`algebra.key_block_pairs`), each sub-chunk's own
-    pairs each their own decay (`algebra.key_diagonal_pairs`), and rounds each side's gate once, where the
-    fp32 recurrence rounds each pair's. That bars an fp32 call at its exact products (the accurate forms, the
-    portable math's at IEEE: fp32 where accurate), not one under the run's fast forms (`rounded`,
-    `recurrence_chunk.chunk_rounding`), whose bar is fla's TF32, far coarser."""
+def per_key_refusal(dtype, family: mosaic.Family, *, rounded: bool) -> str | None:
+    """Why the mainloop refuses a call of `dtype` under a decay a key dimension on `family`'s bundle, None
+    where it takes it: its intra launch factors each pair of sub-chunks' decay (`algebra.key_block_pairs`),
+    each sub-chunk's own pairs each their own decay (`algebra.key_diagonal_pairs`), and rounds each side's
+    gate once, where the fp32 recurrence rounds each pair's. That bars an fp32 call at its exact products
+    (the accurate forms, the portable math's at IEEE: fp32 where accurate), not one under the run's fast
+    forms (`rounded`, `recurrence_chunk.chunk_rounding`), whose bar is fla's TF32, far coarser. Its intra
+    and own pairs' launches stage shared memory a thread addresses (`plgpu.SMEM`, `[C, SUB]` bands), which a
+    bundle whose bodies address no thread of their own lowers none of (a TPU core's, `mosaic_tpu.MXU`:
+    Mosaic TPU tiles VMEM in 128-lane rows)."""
+    if not family.addresses_threads:
+        return "a decay a key dimension's intra and own pairs' launches address a GPU's threads"
     if jnp.dtype(dtype) == jnp.float32 and not rounded:
         return "an fp32 call's decay a key dimension at exact products is the portable math's"
     return None
