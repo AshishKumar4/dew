@@ -383,7 +383,7 @@ def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fas
     with pytest.raises(REFUSED):
         jax.eval_shape(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', hooks)), operands)
     family, _ = mainloop.issued()
-    if SHAPES[case].get('per_key') and mainloop.per_key_refusal(dtype, family, rounded=forms == 'fast'):
+    if SHAPES[case].get('per_key') and mainloop.per_key_refusal(dtype, rounded=forms == 'fast'):
         # The portable math's arm is test_recurrence_chunk's.
         with pytest.raises(NotImplementedError):
             jax.eval_shape(functools.partial(mosaic_rule, tiles=NARROW),
@@ -840,6 +840,56 @@ def test_a_call_named_onto_the_template_compiles_natively_for_a_tpu():
         calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
         assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
         lowered.compile()
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_kimis_delta_attention_named_onto_the_template_compiles_natively_for_a_tpu():
+    """Kimi delta attention (a decay a key dimension, the delta rule) named onto the template for a
+    compile-only v5e: its intra, own pairs' and key backward's launches in their whole-tile forms
+    (`Call.whole_tiles`) on a TPU core's bundle, its own blocks each head's apart (`intra.own_shape`), its
+    forward and its training step each Mosaic TPU kernels libtpu compiles; and a training step of 256-wide
+    keys over one 128-token chunk, its launches' key blocks a tile's width (`mainloop.key_blocks`), each
+    dividing the chunk and staged in one lane tile."""
+    from kernel_compile import lower_tpu_case
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def shaped(tokens: int, keys: int) -> tuple:
+        struct = jax.ShapeDtypeStruct
+        return (struct((1, tokens, 2, keys), jnp.bfloat16), struct((1, tokens, 2, keys), jnp.bfloat16),
+                struct((1, tokens, 4, 128), jnp.bfloat16), struct((1, tokens, 4, keys), jnp.float32),
+                struct((1, tokens, 4), jnp.bfloat16))
+
+    def rule(*given):
+        with generation.chosen(gated_delta_rule='mosaic_gpu'):
+            out, _ = recurrence_chunk.chunk_gated_delta_rule(*given, write_bound=1.0, unit_queries=True,
+                                                             decay_bound=-5.0)
+        return out.astype(jnp.float32).sum()
+
+    trained = jax.grad(rule, argnums=(0, 1, 2, 3, 4))
+    for step, operands in ((rule, shaped(256, 128)), (trained, shaped(256, 128)),
+                           (trained, shaped(128, 256))):
+        lowered = lower_tpu_case(step, operands, 'v5e')
+        calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
+        assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
+        lowered.compile()
+
+
+@pytest.mark.parametrize('per_key', [False, True], ids=['head', 'key'])
+def test_a_tpu_cores_bundle_refuses_an_fp16_call(per_key):
+    """A v5e's MXU multiplies bf16 alone (`MxuIssuer.operand_dtypes`): an fp16 gated delta rule, its decay a
+    head's or a key dimension's, on a TPU core's bundle is refused by the template's selection
+    (`Mosaic.eligible`) and by its launches (`mainloop.multiplies` in `chunk_forward`), never lowered to
+    products the core does not multiply."""
+    hooks = recurrence.Hooks(decay='vector' if per_key else 'scalar', write_bound=1.0, unit_queries=True)
+    with generation.assumed('v5e', interpreted=True):
+        (given,) = draw(jnp.float16, 0, rows=1, length=64, key_heads=1, value_heads=1, key_width=128,
+                        value_width=128, per_key=per_key)
+        assert not taken(given, hooks)
+        with pytest.raises(NotImplementedError):
+            jax.eval_shape(functools.partial(mosaic_rule, tiles=NARROW), given.query, given.key, given.value,
+                           given.log_decay, given.beta)
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=16)

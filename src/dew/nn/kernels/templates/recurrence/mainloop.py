@@ -89,6 +89,12 @@ def bundle_dtype(dtype) -> jnp.dtype:
     return jnp.dtype(jnp.bfloat16 if jnp.dtype(dtype) == jnp.float32 else dtype)
 
 
+def multiplies(family: mosaic.Family, dtype) -> bool:
+    """Whether `family`'s products multiply a call of `dtype`'s operands (`bundle_dtype`'s): every 16-bit
+    dtype's, or where its issuer takes fewer (`Family.operand_dtypes`: a v5e's MXU bf16 alone) those."""
+    return family.operand_dtypes is None or bundle_dtype(dtype) in family.operand_dtypes
+
+
 def family_of(dtype=jnp.bfloat16) -> mosaic.Family | None:
     """The bundle of the device's instruction family for a call of `dtype` (`bundles.of`), None where the
     mainloop has none (a CPU's)."""
@@ -243,18 +249,14 @@ class Tiles:
                                    residents=tiles.residents.only(kernels), keys=tiles.keys.only(kernels))
 
 
-def per_key_refusal(dtype, family: mosaic.Family, *, rounded: bool) -> str | None:
-    """Why the mainloop refuses a call of `dtype` under a decay a key dimension on `family`'s bundle, None
-    where it takes it: its intra launch factors each pair of sub-chunks' decay (`algebra.key_block_pairs`),
-    each sub-chunk's own pairs each their own decay (`algebra.key_diagonal_pairs`), and rounds each side's
-    gate once, where the fp32 recurrence rounds each pair's. That bars an fp32 call at its exact products
-    (the accurate forms, the portable math's at IEEE: fp32 where accurate), not one under the run's fast
-    forms (`rounded`, `recurrence_chunk.chunk_rounding`), whose bar is fla's TF32, far coarser. Its intra
-    and own pairs' launches stage shared memory a thread addresses (`plgpu.SMEM`, `[C, SUB]` bands), which a
-    bundle whose bodies address no thread of their own lowers none of (a TPU core's, `mosaic_tpu.MXU`:
-    Mosaic TPU tiles VMEM in 128-lane rows)."""
-    if not family.addresses_threads:
-        return "a decay a key dimension's intra and own pairs' launches address a GPU's threads"
+def per_key_refusal(dtype, *, rounded: bool) -> str | None:
+    """Why the mainloop refuses a call of `dtype` under a decay a key dimension, None where it takes it: its
+    intra launch factors each pair of sub-chunks' decay (`algebra.key_block_pairs`), each sub-chunk's own
+    pairs each their own decay (`algebra.key_diagonal_pairs`), and rounds each side's gate once, where the
+    fp32 recurrence rounds each pair's. That bars an fp32 call at its exact products (the accurate forms,
+    the portable math's at IEEE: fp32 where accurate), not one under the run's fast forms (`rounded`,
+    `recurrence_chunk.chunk_rounding`), whose bar is fla's TF32, far coarser. Every bundle takes the rest:
+    a TPU core's its launches' whole-tile forms (`Call.whole_tiles`)."""
     if jnp.dtype(dtype) == jnp.float32 and not rounded:
         return "an fp32 call's decay a key dimension at exact products is the portable math's"
     return None
@@ -923,6 +925,12 @@ def halves_tiled(family: mosaic.Family, staging):
         return swizzling.staged(tile.shape, tile.dtype, family.right_swizzle(tile.dtype, columns))
 
     return jax.tree.map(tiled, staging, is_leaf=lambda leaf: isinstance(leaf, pallas_core.MemoryRef))
+
+
+def plain_memory(family: mosaic.Family, shape: tuple, dtype):
+    """A scratch block laid plainly (`swizzling.plain`) in the memory `family`'s programs stage tiles in: a
+    GPU's shared memory unswizzled, a TPU core's VMEM, which its compiler tiles."""
+    return family.staged_memory(shape, dtype, swizzling.UNSWIZZLED)
 
 
 def staging_tiles(family: mosaic.Family, operand: Operand, *shapes) -> tuple:
@@ -1832,10 +1840,10 @@ def key_block(call: Call, held: Callable[[int], Held], staged: Callable[[int], t
               streamed: Callable[[int], dict] | None = None, *, contracted: bool = False,
               reducing: int = 0, after_walks: tuple = ()) -> int:
     """A launch's key block under a decay a key dimension, whose prefix, decays and gated keys it
-    holds a block at a time in fp32: from the widest of the family's depths for 16-bit operands
-    (`Family.depths`) down to the narrowest columns a staged operand takes (`key_blocks`: its depth's where
-    the launch's products contract over the key block or it issues none, `contracted`), the widest that fits
-    a thread's registers (`fitting_block`); where the launch walks its key blocks and
+    holds a block at a time in fp32: from a tile's width (`block_of`) down to the narrowest columns a staged
+    operand takes (`key_blocks`: its depth's where the launch's products contract over the key block or it
+    issues none, `contracted`), the widest that fits a thread's registers (`fitting_block`); where the launch
+    walks its key blocks and
     streams a block at a time (`streamed(block)`, its walked streams there), the block a multiprocessor holds
     most programs of (`_planned_launch`, at its register model and its shared memory), the widest of those:
     its walks wait on their products' latency, which one program a multiprocessor leaves unhidden. A
@@ -1843,7 +1851,8 @@ def key_block(call: Call, held: Callable[[int], Held], staged: Callable[[int], t
     (`resources.Scope.reducing_warpgroups`), and its staging read past its walk (`after_walks`,
     `launch_kernel`'s) where it has any."""
     if streamed is None:
-        return fitting_block(call, held, staged, call.family.depths(jnp.bfloat16)[0],
+        # Its blocks each dividing the keys, as `key_blocks`' do.
+        return fitting_block(call, held, staged, math.gcd(block_of(call.family), call.width),
                              _key_unit(call, contracted=contracted))
     return resident_key_block(call, held, staged, streamed, contracted=contracted, reducing=reducing,
                               after_walks=after_walks)[0]
@@ -1878,8 +1887,10 @@ def _key_unit(call: Call, *, contracted: bool) -> int:
 
 def key_blocks(call: Call, *, contracted: bool = False) -> list[int]:
     """The key blocks a walk under a decay a key dimension may take (`key_block`), each dividing the keys,
-    widest first."""
-    widest, unit = call.family.depths(jnp.bfloat16)[0], _key_unit(call, contracted=contracted)
+    widest first, from a tile's width (`block_of`): a TPU core's the MXU's side, which divides its chunks
+    (its role's rows times a power of two) and takes a traced row offset into a staged block in one lane
+    tile (two of 128 lanes failed Mosaic TPU's layout inference)."""
+    widest, unit = block_of(call.family), _key_unit(call, contracted=contracted)
     return [block for block in whole_blocks(widest, unit) if call.width % block == 0]
 
 
