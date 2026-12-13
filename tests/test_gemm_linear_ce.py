@@ -202,7 +202,8 @@ def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
     """A plain bf16 head's gradients on its fused loss named on a host (`linear_ce='mosaic'`, no GPU assumed):
     its launches, the backward's products among them (`linear_ce.head_tile_gradients`), run interpreted on
     the interpreted GPU, as the forward's does, where the backward's products asked a CPU target to
-    interpret them; its numerics are `test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1`'s."""
+    interpret them; its numerics are the check-1 test's above
+    (`test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1`)."""
     tokens, features, vocab = 64, 32, 80
     keys = jax.random.split(jax.random.key(3), 3)
     hidden = jax.random.normal(keys[0], (tokens, features), jnp.float32).astype(jnp.bfloat16)
