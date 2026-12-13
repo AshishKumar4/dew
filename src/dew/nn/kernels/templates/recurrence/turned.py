@@ -512,8 +512,11 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     pad = (-length) % chunk
     chunks = (length + pad) // chunk
 
-    def laid(x, mode: str = 'constant'):
-        return _chunked(jnp.pad(x, [(0, 0), (0, pad)] + [(0, 0)] * (x.ndim - 2), mode=mode), chunks, chunk)
+    def padded(x):
+        return jnp.pad(x, [(0, 0), (0, pad)] + [(0, 0)] * (x.ndim - 2))
+
+    def laid(x):
+        return _chunked(padded(x), chunks, chunk)
 
     q, k = (laid(jnp.asarray(x, work)[..., :turned]) for x in (query, key))
     v, do = (laid(jnp.asarray(x, work)) for x in (value, d_out))
@@ -527,9 +530,13 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     cut_laid = laid(cut)
     log, phi, chunk_rot = _chunk_frames(laid(g), laid(_reduced_turn(turn, work)), cut_laid)
     b = laid(jnp.asarray(beta, work))
-    ids = laid(jnp.cumsum(cut.astype(jnp.int32), axis=1), mode='edge')
+    # The ids summed over the padded cuts, so a pad takes its row's last id; and the groups of the pads' ranks
+    # held at the row's last: each pad its last real token's, as an edge pad's, which slices every axis of an
+    # array and so its sharded batch rows, refused under an `Explicit` mesh.
+    ids = _chunked(jnp.cumsum(padded(cut.astype(jnp.int32)), axis=1), chunks, chunk)
     # Each token's group: a row's tokens' ranks in turn from its first, each document beginning a token.
-    teams = laid(jnp.broadcast_to(jnp.arange(length) // group, (batch, length)), mode='edge')[:, None]
+    ranks = jnp.minimum(jnp.arange(length + pad), length - 1) // group
+    teams = _chunked(jnp.broadcast_to(ranks, (batch, length + pad)), chunks, chunk)[:, None]
     before = jnp.concatenate([jnp.zeros_like(ids[..., :1, -1]), ids[..., :-1, -1]], axis=-1)
     reads, writes = ids == before[..., None], ids == ids[..., -1:]
     (readers, rem_q), (writers, rem_k) = _sides(q, k, phi, log, b, reads, writes, scale)
