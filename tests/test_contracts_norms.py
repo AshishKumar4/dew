@@ -152,7 +152,7 @@ def test_the_precision_seams_hold_every_order():
 
     assert_contract(lambda values: precision.compensated_sum(values, (1,)), (summed,), (summed_direction,),
                     summed_cotangent, "a compensated sum", truth_fn=plain_sum, plain_fn=plain_sum)
-    (residual,) = normal_draw(2654, summed.shape * 2 ** -25)
+    (residual,) = normal_draw(2654, summed.shape, scale=2 ** -25)
     assert_contract(lambda values, low: precision.compensated_sum(values, (1,), residual=low),
                     (summed, residual), (summed_direction, summed_direction), summed_cotangent,
                     "a compensated sum of pairs",
