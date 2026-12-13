@@ -570,12 +570,13 @@ def test_a_grouped_window_products_value_and_tangent_state_one_algorithm():
                          ids=["omitted: the run's narrowing algorithm", "the default over a narrowing run",
                               "the default over a whole run"])
 def test_gemm_over_a_window_states_the_algorithm_its_call_and_run_declare(run, stated, algorithm):
-    """`gemm.gemm` (row 13686): the run's algorithm where the call states no precision, none where it
-    states the default (overriding the run's); on decoded fallback the window's own dot reads the run's."""
+    """`gemm.gemm`'s XLA route (row 13686): the run's algorithm where the call states no precision, none
+    where it states the default (overriding the run's); on decoded fallback the window's own dot reads the
+    run's. The H100's template takes the default's product, which states no dot."""
     from kernel_compile import lowered_for
 
     window = Bf16Window.of(jnp.zeros((128, 64), jnp.bfloat16).at[0, 0].set(1.0)).checked()
-    with jax.default_matmul_precision(run):
+    with jax.default_matmul_precision(run), generation.chosen(grouped_matmul="xla"):
         found = _dot_arithmetics(lowered_for(
             lambda x: gemm.gemm(x, window, None, out_dtype=jnp.float32, precision=stated),
             (jax.ShapeDtypeStruct((2, 128), jnp.bfloat16),), "sm90"))

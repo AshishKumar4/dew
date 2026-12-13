@@ -511,8 +511,9 @@ print(json.dumps(written))
 
 @pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
 def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_path):
-    """A fresh process reads both contexts' prices separately, including with x64 on; a target unlike
-    another in any of its facts (its L2's partitions among them) keys a price of its own."""
+    """A fresh process reads both contexts' prices separately, including with x64 on: the H100's own
+    route (the template's) and an A/B's XLA arm, each writing its own program; a target unlike another in
+    any of its facts (its L2's partitions among them) keys a price of its own."""
     import dataclasses
     import json
 
@@ -521,7 +522,7 @@ def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_pat
     from dew.algebra import fusion_prices
     from dew.nn.kernels.targets import TARGETS
 
-    contexts = [{}] if x64 else [{}, {"grouped_matmul": "mosaic"}]
+    contexts = [{}] if x64 else [{}, {"grouped_matmul": "xla"}]
     first, second = (fresh(RESTARTED, json.dumps(contexts), cache_dir=tmp_path / "cache", platforms="cpu",
                            variables={"JAX_ENABLE_X64": str(int(x64))}) for _ in range(2))
     for named, made in first.items():
