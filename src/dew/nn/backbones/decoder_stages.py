@@ -219,10 +219,9 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
         view, split = pipelined(decoder, x, stages, decode=decode, banked=banked, span=span)
     # A read bank's carry left its span's first layer already (`looping._evaluated`); a scanned span's
     # enters as its caller hands it, promoted as its first layer promotes it.
-    banked_read = isinstance(prior_bank, ReadBank) and not isinstance(x, Carried)
-    dtype = x.dtype if banked_read else decoder.residual_dtype(
-        x, train=train, decode=decode, per_layer_input=per_layer_input,
-        attention_metadata=attention_metadata, first=first, kv_store=store)
+    dtype = (x.dtype if isinstance(prior_bank, ReadBank) and not isinstance(x, Carried)
+             else decoder.residual_dtype(x, train=train, decode=decode, per_layer_input=per_layer_input,
+                                         attention_metadata=attention_metadata, first=first, kv_store=store))
     # A carried collapse stays fp32, as the reference keeps it.
     x = x._replace(streams=x.streams.astype(dtype)) if isinstance(x, Carried) else x.astype(dtype)
     x = unrolled(x, 0, split.prefix)
