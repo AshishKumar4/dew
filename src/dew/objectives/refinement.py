@@ -431,11 +431,9 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
     sums: list[Sums] = []
     for site, walk in ends.items():
         # A token's geometry, which the forward's real places or a numbered pack's segments state, else the
-        # stream's (`[rows, *tokens, D]`); what the stream carries a token past it (a hyper-connected
-        # decoder's streams, `[rows, S, M, D]`) is each token's place too, owned by its document.
+        # stream's (`[rows, *tokens, D]`).
         tokens = (real.shape[1:] if real is not None else segments.shape[1:] if segments is not None
                   else walk.anchor.shape[1:-1])
-        streams = walk.anchor.shape[1 + len(tokens):-1]
         at = query_at(query_times, rows, tokens, documents, segments)
         if documents is None:
             owned = owners(rows, None, at)
@@ -444,7 +442,9 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             owned = owners(rows, documents, segments)
         if real is not None:
             owned = jnp.where(real, owned, -1)
-        flat = (walk.first.shape[0], rows, -1, walk.first.shape[-1])
+        # A token's streams past its tokens (a hyper-connected decoder's `[rows, S, M, D]`) are its own, summed
+        # with its width.
+        flat = (walk.first.shape[0], rows, math.prod(tokens), -1)
         site_model = sites.get(site, model)
         first: FieldPoint = walk.first
         end: FieldPoint = walk.last
@@ -488,11 +488,9 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             raise ValueError(f"a refinement term needs its field query at {site or 'the model'}")
         last = reach.reshape(flat)
         wide = at_least_fp32(last.dtype)
-        places = jnp.broadcast_to(owned.reshape(*owned.shape, *(1,) * len(streams)),
-                                  (*owned.shape, *streams)).reshape(rows, -1)
         errors, travels = document_sums(estimate.reshape(flat), walk.first.reshape(flat),
-                                        target.reshape(flat), places, count, reach=last)
-        stream = jnp.sum(jnp.where(places >= 0, jnp.sum(jnp.square(
+                                        target.reshape(flat), owned.reshape(rows, -1), count, reach=last)
+        stream = jnp.sum(jnp.where(owned.reshape(rows, -1) >= 0, jnp.sum(jnp.square(
             walk.anchor.reshape(flat[1:]).astype(wide) + jnp.sum(last.astype(wide), axis=0)), axis=-1), 0))
         sums.append(Sums(errors, travels, stream))
     assert sums, "a refinement term reads at least one site's walk"
