@@ -288,10 +288,10 @@ def target(placement, path: KeyPath) -> Sharding | Format:
 class HostSource(Protocol):
     """A host leaf a placement reads one device shard at a time.
 
-    `read` returns the values at a global index. `place_leaf` reads a shard,
-    puts it on its device and lets it go before it reads the next, so the
-    host holds one device shard of the leaf at a time. `release` gives back
-    what the reads left resident.
+    `read` returns the values at a global index. `place_leaf` reads each
+    distinct shard once, puts it on every device holding it and lets it go
+    before it reads the next, so the host holds one device shard of the leaf
+    at a time. `release` gives back what the reads left resident.
     """
 
     @property
@@ -352,8 +352,8 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
 
     A host array or a single device's array is cut into shards by each
     process, so a sharded placement lands sharded. An array already on the
-    mesh moves as it is. A `HostSource` is read and placed one device shard
-    at a time. Memory-mapped
+    mesh moves as it is. A `HostSource` is read and placed one distinct
+    device shard at a time. Memory-mapped
     source pages are given back to the kernel, which is what keeps a large
     checkpoint from being resident twice. A `Format` target, a physical
     layout beside its sharding (a bank's, `dew.inference.banks`), takes the
@@ -375,15 +375,23 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
         return transfer(value, target)
     if isinstance(value, HostSource):
         # make_array_from_callback would hold every addressable shard on
-        # the host before any transfer.
-        shards = []
-        for device, index in target.addressable_devices_indices_map(value.shape).items():
-            shard = jax.device_put(
-                value.read(index), make_single_device_sharding(device, memory_kind=target.memory_kind)
-            )
-            shards.append(jax.block_until_ready(shard))
+        # the host before any transfer. Each distinct shard is read once and
+        # put on every device holding it (a replicated leaf's one read for all
+        # of them), then let go before the next is read.
+        indices = target.addressable_devices_indices_map(value.shape)
+        holders: dict[tuple[slice, ...], list[jax.Device]] = {}
+        for device, index in indices.items():
+            holders.setdefault(index, []).append(device)
+        shards: dict[jax.Device, jax.Array] = {}
+        for index, devices in holders.items():
+            read = value.read(index)
+            for device in devices:
+                shards[device] = jax.block_until_ready(jax.device_put(
+                    read, make_single_device_sharding(device, memory_kind=target.memory_kind)))
+            del read
         value.release()
-        return jax.make_array_from_single_device_arrays(value.shape, target, shards)
+        return jax.make_array_from_single_device_arrays(value.shape, target,
+                                                        [shards[device] for device in indices])
     source = np.asarray(value)
     landed = jax.make_array_from_callback(source.shape, target, lambda index: source[index])
     jax.block_until_ready(landed)
