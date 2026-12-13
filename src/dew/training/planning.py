@@ -1744,6 +1744,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         priced = Priced(target, split, fitted + split * gathered, gathered)
         fit = self.rung_now()
         places = [start, *self.recomputing(start, self.narrow, self.ns_group)]
+        # The ladder is read from the start, the search put back at the fit it prices against.
+        self.at(fit)
         at = next((at for at, place in enumerate(places) if place.modules == keeping.unkept(fit.modules)), 0)
         taken = self.coarser(candidates, places[at + 1:], split, named, priced)
         return taken if taken is not None else self.lighter(candidates, places[:at], split, named, priced)
