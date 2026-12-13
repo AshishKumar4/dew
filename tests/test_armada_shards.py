@@ -1371,6 +1371,62 @@ def test_a_site_whose_verdict_ran_green_on_these_inputs_is_kept_whole_and_judged
     assert failed["exitCode"] != 0 and not failed.get("cached")
 
 
+FLAKY = SITE.replace('.split(":"))\n',
+                     '.split(":"))\n        assert not os.environ.get("SITE_FLAKES"), "a flaky draw"\n')
+"""The same file, its draws failing where SITE_FLAKES is set, on the same inputs: a flaky draw."""
+
+
+def test_a_red_map_task_revokes_its_sites_green_so_the_next_plan_draws_and_judges_it_again(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A check-1 site kept whole on its green verdict, then one of its map tasks red on those same inputs (a
+    flaky draw, in a run with the cache off): its judge, its draws failing, never runs to say so, so the map
+    task's red revokes the site's verdict, and the next plan draws and judges the site again."""
+    first = site_task(ci, span=(0, 4))
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, FLAKY, later=True, target=30,
+               timings={"rows": {first: 35.0}})
+
+    def kept() -> set[tuple[str, str]]:
+        return {key for entry in planned(ci).values() for key in ci.kept_of(entry["tests"].split())[1]}
+
+    assert ("tests/test_site.py", "test_site") in kept()
+    monkeypatch.setenv("DEW_TEST_CACHE", "off")
+    [draw, *_] = [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
+    monkeypatch.setenv("SITE_FLAKES", "1")
+    out = tmp_path / ".verdict/flaky.json"
+    entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/flaky")
+    assert row_of(out)["exitCode"] != 0
+    monkeypatch.delenv("SITE_FLAKES")
+    monkeypatch.delenv("DEW_TEST_CACHE")
+    assert kept() == {("tests/test_site.py", "")}
+    assert [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
+
+
+def test_a_sites_judge_keys_the_draws_of_each_cell_drawn_alone_and_none_where_one_is_unknown(
+        ci, tmp_path, monkeypatch):
+    """A check-1 site's judge keys on what each of its map tasks ran, those of a cell drawn alone among them
+    (`cell_entries`): a module only that cell's later draws ran is among its inputs, so a change to it misses
+    the site's green. A cell's map task whose inputs are unknown, or a cell whose draws leave a gap, keys
+    none."""
+    site_checkout(tmp_path, CELLED)
+    name, drawn = "tests/test_site.py", tmp_path / ".verdict/drawn"
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(drawn))
+    for group, depends in (("test_cells.draws-0-16", ["src/draws.py"]),
+                           (f"test_cells[{SLOW}].draws-16-48", ["src/halved.py"]),
+                           (f"test_cells[{SLOW}].draws-48-80", ["src/late.py"])):
+        ci.run_keys.site_inputs("3.12", ci.row("3.12", name, group), depends)
+    monkeypatch.setenv("ARMADA_INPUTS", str(drawn))
+    judge = ci.row("3.12", name, "test_cells")
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) == sorted(
+        [name, "src/draws.py", "src/halved.py", "src/late.py"])
+    [late] = drawn.glob("*-draws-48-80.inputs.json")
+    late.write_text("null")
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+    late.write_text(json.dumps(["src/late.py"]))
+    [middle] = drawn.glob("*-draws-16-48.inputs.json")
+    middle.unlink()
+    assert ci.run_keys.site_inputs("3.12", judge, [name]) is None
+
+
 def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded(ci):
     """A check-1 site's map task that runs past the plan's bound on one (two targets, `cut_draws`) is a slow
     test to report, though main's record holds the site's test (its whole run's time): it names its map task

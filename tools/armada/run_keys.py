@@ -134,6 +134,12 @@ def hashed(common: str, parts: Sequence[tuple[str, bytes]]) -> str:
     return digest.hexdigest()
 
 
+JUDGED_CELLS = b"\0its cells' draws among its inputs"
+"""What a check-1 site judge's `site` part holds beside its split: its inputs cover the draws of each cell
+drawn alone (`site_inputs`), so a judge's green recorded while they did not keys otherwise and stands no
+more."""
+
+
 def key_parts(name: str, split: str, depends: list[str],
               reading: Reading | None = None) -> list[tuple[str, bytes]]:
     """What a row's key (`cache_key`) hashes beside what every row's run shares, in its order, each part
@@ -150,8 +156,9 @@ def key_parts(name: str, split: str, depends: list[str],
         # A whole file's run is its own process's (ci.py's `task`): a green run beside others, which may
         # have passed on what they left in it, is none of its (row 3924's review).
         parts.append(("apart", APART))
-    if invocation.SITE.fullmatch(split):
-        parts.append(("site", split.encode()))
+    if site := invocation.SITE.fullmatch(split):
+        judge = site["start"] is None and not site["inline"]
+        parts.append(("site", split.encode() + (JUDGED_CELLS if judge else b"")))
     elif split and split != COLLECT:
         # A process variant's (`varied`) by its name beside its cut's tests; a whole file's variant, its name.
         # And every test its record names for the file: one it drops joins a group by the collection alone
@@ -565,7 +572,8 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     for its judge, which reads every one of its map tasks' among its inputs and keys on them with its own
     (`cache_key`), so the site's key covers what its draws ran, which the judge runs none of (an arm run as
     given, a branch of a later seed): its first wave's map tasks', and its later waves' where they ran
-    (`costs.waves_of`); None where one of those is not known or not found. Any other row's, as it is."""
+    (`costs.waves_of`), and each cell's drawn alone, end to end (`cell_task`); None where one of those is not
+    known or not found. Any other row's, as it is."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
     if site is None:
@@ -573,7 +581,9 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     test = site["test"]
     if site["start"] is not None:
         span = (int(site["start"]), int(site["stop"]))
-        named = f"{site_task(python, name, test, span)}.inputs.json"
+        judged, cell = drawn_site(name, test)
+        named = (f"{site_task(python, name, test, span)}.inputs.json" if cell is None
+                 else f"{cell_task(python, name, judged, cell)}-draws-{span[0]}-{span[1]}.inputs.json")
         kept = armada_dir("ARMADA_ARTIFACTS", ARTIFACTS) / named
         kept.parent.mkdir(parents=True, exist_ok=True)
         kept.write_text(json.dumps(depends))
@@ -592,7 +602,55 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     if (depends is None or not spans or not drawn_whole(spans, 0, spans[-1][1]) or spans[-1][1] not in ends
             or any(found[span] is None for span in spans)):
         return None
-    return sorted({*depends, *(path for span in spans for path in found[span])})
+    # Each cell's draws, its later waves drawn by it alone (planning.py's `cell_entries`): its spans end to
+    # end, from where the site's own draws end to a look.
+    cells: dict[str, dict[tuple[int, ...], list[str] | None]] = {}
+    prefix = f"{site_task(python, name, test)}-cell-"
+    for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{prefix}*{suffix}"):
+        cell, _, drawn = path.name[len(prefix):-len(suffix)].partition("-draws-")
+        cells.setdefault(cell, {})[tuple(int(end) for end in drawn.split("-"))] = json.loads(path.read_text())
+    for drawn_alone in cells.values():
+        ordered = sorted(drawn_alone)
+        if (ordered[0][0] not in {stop for _, stop in spans} or ordered[-1][1] not in {*ends, mark.units}
+                or not drawn_whole(ordered, ordered[0][0], ordered[-1][1])
+                or any(drawn_alone[span] is None for span in ordered)):
+            return None
+    alone = (path for drawn_alone in cells.values() for paths in drawn_alone.values() for path in paths or ())
+    return sorted({*depends, *(path for span in spans for path in found[span]), *alone})
+
+
+def drawn_site(name: str, test: str) -> tuple[str, str | None]:
+    """The check-1 site of test file `name` a map task drawing `test` (`invocation.SITE`'s) draws for, and the
+    cell it draws alone, None where it draws the site whole: `site[cell]`, a cell its judge stopped past the
+    site's others (planning.py's `cell_entries`), where `test` is no site of the file itself (a parameter's
+    own mark, `sites`)."""
+    site, bracket, cell = test.partition("[")
+    if not bracket or test in sites(name):
+        return test, None
+    return site, cell.removesuffix("]")
+
+
+def cell_task(python: str, name: str, test: str, cell: str) -> str:
+    """Where the map tasks of site `test`'s cell `cell` drawn alone keep their inputs for its judge
+    (`site_inputs`): under the judge's task name (`site_task`), which finds them by it, the cell by its
+    digest."""
+    return f"{site_task(python, name, test)}-cell-{hashlib.sha256(cell.encode()).hexdigest()[:12]}"
+
+
+def revoke_site(python: str, row_name: str, held: str, common: str, token: str) -> str:
+    """A red map task's revocation of its site's verdict on class `held`: the judge's row (`drawn_site`)
+    begins its next epoch, as a red run of that row would (`record`), so no green of the site recorded before
+    stands, though its judge, its draws failing, never ran (running.py's `afforded`), and its name;
+    `UNREAD` where the Worker did not answer, as for a red run of the row."""
+    _, name, group = parsed_row(row_name)
+    site = invocation.SITE.fullmatch(group)
+    assert site is not None and site["start"] is not None, row_name
+    judge = rows.row(python, name, drawn_site(name, site["test"])[0])
+    try:
+        tag = epoch(python, judge, held, common, token)[1]
+    except Unread:
+        return UNREAD
+    return begun(python, judge, held, common, token, after=tag)
 
 
 def drawn_whole(spans: Sequence[tuple[int, ...]], start: int, stop: int) -> bool:
@@ -713,7 +771,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         judged = ran["depends"] if row_.get("inline") else site_inputs(python, row_["name"], ran["depends"])
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
         # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
+        # A red one revokes its site's verdict (`revoke_site`).
         if site is not None and site["start"] is not None:
+            if row_["exitCode"] != 0:
+                revoke_site(python, row_["name"], held, common, token)
             continue
         if ran["depends"] is not None and judged is None:
             why.append("its check-1 site's judge ran over map tasks not drawn whole")
