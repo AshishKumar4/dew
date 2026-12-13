@@ -108,9 +108,9 @@ def split_exponentials(jaxpr: jcore.Jaxpr, emulated: int) -> jcore.Jaxpr:
             return [eqn]
         split = jax.make_jaxpr(functools.partial(exp2_split, emulated=emulated))(
             jax.ShapeDtypeStruct(aval.shape, aval.dtype))
-        made, (result,) = programs.inlined(split.jaxpr, eqn.invars, split.consts)
-        # The split's result is the exponential's own variable, which the body reads on.
-        return [each if result not in each.outvars else each.replace(outvars=eqn.outvars) for each in made]
+        made, (exponential,) = programs.inlined(split.jaxpr, eqn.invars, split.consts)
+        # The split's exponential is the bound one's own variable, which the body reads on.
+        return [each.replace(outvars=eqn.outvars) if exponential in each.outvars else each for each in made]
 
     def program(inner: jcore.Jaxpr) -> jcore.Jaxpr:
         eqns = []

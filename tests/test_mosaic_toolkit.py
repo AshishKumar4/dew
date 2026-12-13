@@ -1853,7 +1853,7 @@ def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
     shapes = (jax.ShapeDtypeStruct((8, 128), jnp.float32), jax.ShapeDtypeStruct((8, 1), jnp.float32))
     closed = jax.make_jaxpr(body)(*shapes)
     split = exponentials.split_exponentials(closed.jaxpr, 32)
-    exponentials_bound = [eqn.invars[0].aval.shape for eqn in programs.equations(split)
+    exponentials_bound = [programs.shape_of(eqn.invars[0]) for eqn in programs.equations(split)
                           if eqn.primitive is jax.lax.exp2_p]
     assert sorted(exponentials_bound) == [(8, 1), (8, 96)], exponentials_bound
     tile = np.linspace(-20, 4, 8 * 128, dtype=np.float32).reshape(8, 128)
@@ -1886,8 +1886,9 @@ def test_a_launchs_kernel_binds_its_body_with_its_tiles_exponentials_split():
     launch = exponentials.split_launch(plgpu.kernel(body, out_type=tile), 32)
     closed = jax.make_jaxpr(launch)(tile)
     kernels = [eqn for eqn in closed.jaxpr.eqns if eqn.primitive in programs.NATIVE_KERNELS]
-    bound = [eqn.invars[0].aval.shape for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)
-             for eqn in programs.equations(inner) if eqn.primitive is jax.lax.exp2_p]
+    bodies = [inner for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)]
+    bound = [programs.shape_of(eqn.invars[0]) for inner in bodies for eqn in programs.equations(inner)
+             if eqn.primitive is jax.lax.exp2_p]
     assert (bound, len(traced)) == ([(64, 96)], 1)
 
 

@@ -227,7 +227,7 @@ def summed_across_pair(value, scratch: dict, store: Callable) -> None:
 
     @pl.when(rank == 1)
     def _():
-        plgpu.async_store_smem(value, scratch['part'], scratch['landed'].at[0], cluster_idx=0,
+        plgpu.async_store_smem(value, scratch['part'], scratch['landed'].at[0], cluster_idx=jnp.int32(0),
                                cluster_dim=rings.CLUSTER)
 
     @pl.when(rank == 0)
