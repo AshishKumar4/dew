@@ -413,7 +413,7 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     messages = module.loop.messages
     store = None if store is None else dict(store)
     # The block's like layers one scan a pass where the run names no layer scan (`decoder_stages.scanned`).
-    with contextlib.nullcontext() if decode else _records.scoped(LOOPED_BLOCK, True):
+    with contextlib.nullcontext() if decode else _records.scoped(LOOPED_BLOCK, value=True):
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
         if messages is None:

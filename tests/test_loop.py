@@ -1069,7 +1069,7 @@ def test_a_looped_blocks_pass_traces_its_like_layers_once_whatever_their_count()
     from dew.nn.backbones.decoder_stages import LOOPED_BLOCK
     from dew.nn.kernels import options
 
-    with _records.scoped(LOOPED_BLOCK, True):
+    with _records.scoped(LOOPED_BLOCK, value=True):
         assert options.price_context() is not None
 
 
