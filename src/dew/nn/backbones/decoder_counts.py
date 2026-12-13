@@ -72,9 +72,16 @@ def block_streams(decoder: CausalTransformer) -> int:
 
 
 def stack_exits(decoder: CausalTransformer) -> int:
-    """How many times a call leaves its stack for the head (`CausalTransformer.exit_states`): its last pass,
-    and in a loop each earlier pass that exits through the coda (`Loop.exiting_passes`)."""
-    return 1 + (0 if decoder.loop is None else decoder.loop.exiting_passes)
+    """How many times a training call collapses its stack's streams to the residual a head or a gate reads
+    (`CausalTransformer.exit_states`): for the head once; in a loop under an exit gate, for the last pass's
+    gate (`looping._final_gate`); and for each earlier pass that exits (`Loop.exiting_passes`, its exits
+    collected), for its output and, where the gate reads the block (`Loop.exit_at='block'`), for its gate
+    apart (`_Passes.exit_of`)."""
+    loop = decoder.loop
+    if loop is None:
+        return 1
+    gates_block = loop.exit_gate and loop.exit_at == "block"
+    return 1 + int(loop.exit_gate) + loop.exiting_passes * (1 + int(gates_block))
 
 
 def refined_flops(decoder: CausalTransformer, lengths) -> float:

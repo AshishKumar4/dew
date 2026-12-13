@@ -571,15 +571,15 @@ def mapped_part(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.
     """`spec` as a map holding `axes` manual takes the operand it places: its partitions over those axes
     (`kept_axes`) and its sums still to take over them alone (`reduced`, `unreduced`), as JAX's partially
     manual map reads an Explicit operand's type."""
-    return _summed_over(kept_axes(spec, set(axes).__contains__), axes)
+    held = axes if isinstance(axes, frozenset) else frozenset(axes)
+    return _summed_over(kept_axes(spec, held.__contains__), held)
 
 
-def _summed_over(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.sharding.PartitionSpec:
+def _summed_over(spec: jax.sharding.PartitionSpec, axes: frozenset[str]) -> jax.sharding.PartitionSpec:
     """`spec` with its sums still to take (`reduced`, `unreduced`) over `axes` alone, a sum's kind with its
     axes: none left, none stated."""
-    held = frozenset(axes)
-    unreduced = spec.unreduced & held
-    return spec.update(reduced=spec.reduced & held, unreduced=unreduced,
+    unreduced = spec.unreduced & axes
+    return spec.update(reduced=spec.reduced & axes, unreduced=unreduced,
                        unreduced_kind=spec.unreduced_kind if unreduced else None)
 
 
