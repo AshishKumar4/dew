@@ -1452,6 +1452,25 @@ def test_a_sites_judge_red_on_another_class_revokes_its_green_on_every_class(ci,
     assert kept_rows(ci) == {("tests/test_site.py", "")}
 
 
+def test_a_sites_inline_red_on_another_class_revokes_its_pooled_green_on_every_class(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A check-1 site kept whole on its judge's pooled green on one class, then run inline on another and red
+    there (a later plan's timing moving it inline): the inline red is the site's final verdict, revoking its
+    green on every class a lookup reads, so the next plan draws and judges it again."""
+    first = site_task(ci, span=(0, 4))
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30,
+               timings={"rows": {first: 35.0}})
+    other_class(ci, tmp_path, monkeypatch)
+    assert ("tests/test_site.py", "test_site") in kept_rows(ci)
+    judge = ci.row("3.12", "tests/test_site.py", "test_site")
+    red = {"name": judge, "exitCode": 1, "inline": True}
+    revoked = ci.run_keys.revokers_of("3.12", red, "AuthenticAMD-25-1", "began", ci.pinned_classes(),
+                                      ci.shared("3.12"), "token")
+    assert sorted(revoked) == ["AuthenticAMD-25-1", "GenuineIntel-6-143"]
+    assert ci.run_keys.UNREAD not in revoked.values()
+    assert kept_rows(ci) == {("tests/test_site.py", "")}
+
+
 def test_a_sites_green_isolated_by_class_is_kept_only_where_its_draws_ran_on_that_class(
         ci, tmp_path, monkeypatch, cache_worker):
     """Where verdicts are isolated by host class (DEW_CPU_CLASSES), a check-1 site's green, kept under its

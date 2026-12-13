@@ -220,6 +220,7 @@ def test_a_private_member_read_on_a_name_declared_a_foreign_class_is_no_models(t
         "import flax.linen as nn\n"
         "class Net(nn.Module):\n"
         "    _cache: int = 0\n"), "src/sparx/use.py": (
+        "from typing import Optional, Union\n"
         "from egglog import EGraph\n"
         "from sparx.model import Net\n"
         "def foreign(graph: EGraph):\n"
@@ -231,9 +232,21 @@ def test_a_private_member_read_on_a_name_declared_a_foreign_class_is_no_models(t
         "def spelled(graph: 'EGraph'):\n"
         "    return graph._state\n"
         "def rebound(graph: EGraph):\n"
-        "    return [graph._state for graph in ()]\n")})
+        "    return [graph._state for graph in ()]\n"
+        # Every arm proves it, each name read where its annotation stands, a capture kept (2026-12-13).
+        "def mixed(graph: 'EGraph | Net', other: Union[EGraph, 'Net'], maybe: Optional[EGraph]):\n"
+        "    return graph._state, other._state, maybe._state\n"
+        "def captured(graph: EGraph):\n"
+        "    return [graph._state for _ in ()]\n"
+        "def local():\n"
+        "    from egglog import EGraph as Net\n"
+        "def lexical(net: Net):\n"
+        "    return net._state\n"
+        "def default(graph, read=lambda graph: graph._state):\n"
+        "    return read\n")})
     assert [(line, code) for path, line, code in found if path == "src/sparx/use.py"] == [
-        (6, "SLOP010"), (8, "SLOP010"), (12, "SLOP010")]
+        (7, "SLOP010"), (9, "SLOP010"), (13, "SLOP010"), (15, "SLOP010"), (15, "SLOP010"), (21, "SLOP010"),
+        (22, "SLOP010")]
 
 
 def test_a_suppression_is_reported_in_every_file_and_a_string_or_function_that_spells_one_is_not(tmp_path):
@@ -966,9 +979,9 @@ def test_the_host_offload_receipt_names_none_of_its_hosts_directories(tmp_path):
     assert json.loads(written.read_text())["config"]["out"] == "offload.json"
 
 
-def test_lint_slop_shares_alias_decoding_and_slop009_directs_deletion_first(tmp_path):
+def test_lint_slop_shares_alias_decoding_and_slop009_reports_a_module_past_its_limit(tmp_path):
     """SLOP001/SLOP004 decode type/union aliases through one path across TypeAlias, AnnAssign and Assign,
-    and SLOP009 directs removing dead or redundant logic before splitting a module."""
+    and SLOP009 reports a module past its line limit once."""
     lint = load("lint_slop")
     source = (
         "from typing import Any, TypeAlias, Union\n"
@@ -981,6 +994,9 @@ def test_lint_slop_shares_alias_decoding_and_slop009_directs_deletion_first(tmp_
         "    if isinstance(z, int):\n"
         "        return z\n"
         "    return x if isinstance(x, int) else (y if isinstance(y, int) else 0)\n"
+        # A subclass of the annotation narrows (2026-12-13): neither isinstance is decided by its annotation.
+        "def narrower(s: list[int] | tuple[int, ...], n: int) -> int:\n"
+        "    return 1 if isinstance(n, bool) else 0\n"
     )
     found = linted(tmp_path, {"src/sparx/aliases.py": source})
     assert found == [
@@ -994,7 +1010,22 @@ def test_lint_slop_shares_alias_decoding_and_slop009_directs_deletion_first(tmp_
     size_findings = [f for f in lint.size(next(lint.collect(["src/sparx/giant.py"], tmp_path, "sparx")))
                      if f.code == "SLOP009"]
     assert len(size_findings) == 1
-    assert "remove dead or redundant logic first" in size_findings[0].message
+
+
+def test_a_comment_is_held_to_its_markers_alone_and_a_jax_private_read_to_foreign_objects(tmp_path):
+    """SLOP007 refuses a marker that defers the work, never a comment's first or last word ("Incremental
+    decoding ..." opens as narration did); SLOP021 refuses a read of JAX's private attribute on another
+    object, never a field of the file's own named alike (2026-12-13)."""
+    found = linted(tmp_path, {"src/sparx/cache.py": (
+        "class Cache:\n"
+        "    def __init__(self, capacity: int):\n"
+        "        # Incremental decoding reuses the prefix\n"
+        "        self._cache_size = capacity\n"
+        "    def used(self, jitted):\n"
+        "        # TODO: count compiles\n"
+        "        return self._cache_size + jitted._cache_size()\n")})
+    assert [(line, code) for _, line, code in found if code in ("SLOP007", "SLOP021")] == [
+        (6, "SLOP007"), (7, "SLOP021")]
 
 
 def test_gemma4_tiny_reference_check_exits_nonzero_on_mismatch_without_writing(tmp_path, monkeypatch):

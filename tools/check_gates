@@ -25,12 +25,8 @@ public-text	sh tools/base_history.sh && "$PYTHON" tools/public_text.py "$BASE"
 # No test a change touches reads an attribute its class never defines that it did not read before.
 test-types	sh tools/base_history.sh && "$PYTHON" -m tools.test_types "$BASE"
 fixtures	"$PYTHON" tools/fetched_fixtures.py check
-install-script	"$PYTHON" site/scripts/gen_install.py --check
-theme	"$PYTHON" site/scripts/gen_theme.py --check
-model-pin	"$PYTHON" site/scripts/gen_pin.py --check
-landing-programs	"$PYTHON" site/snippets/cells.py --check
-models	JAX_PLATFORMS=cpu "$PYTHON" site/scripts/gen_models.py --check
-examples	"$PYTHON" site/scripts/gen_examples.py --check
+# The site's generated sources (its installer, theme, model pin, landing programs, models and examples) are checked by
+# the site's build (site.yml), where a stale one refuses its deploy, never a train's lint (2026-12-13).
 exports	"$PYTHON" -m tools.gen_exports --check
 hf-metadata	JAX_PLATFORMS=cpu "$PYTHON" -m tools.gen_hf_metadata --check
 pythons	"$PYTHON" tools/armada/ci.py pythons --check

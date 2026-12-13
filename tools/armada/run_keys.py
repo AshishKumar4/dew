@@ -870,12 +870,13 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
 def revokers_of(python: str, row_: dict, held: str, revoker: str | None, classes: Iterable[str], common: str,
                 token: str) -> dict[str, str]:
     """The epochs red run `row_` began, by class: `revoker` on its own class `held` (`epoch_ran_in`), and a
-    check-1 site judge's final red (its pooled verdict failed, no ask for its later map tasks: `more`) its
-    site's verdict revoked on every class beside a lookup reads (`classes`), as a judge on any of them pools
-    draws its own did (`records.revoked`; `UNREAD` where the Worker took none). Nothing for a green run."""
+    check-1 site's final red, its judge's (its pooled verdict failed, no ask for its later map tasks: `more`) or
+    its run inline, its site's verdict revoked on every class beside a lookup reads (`classes`), as a judge on any
+    of them pooled draws of its class (`records.revoked`; `UNREAD` where the Worker took none): a site pooled on
+    one class and failing inline on another stands on neither (2026-12-13). Nothing for a green run."""
     if revoker is None:
         return {}
-    site = None if row_.get("inline") else invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
+    site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
     if row_.get("more") or site is None or site["start"] is not None:
         return {held: revoker}
     return {held: revoker, **{each: revoked(python, row_["name"], each, common, token)
