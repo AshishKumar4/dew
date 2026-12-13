@@ -65,6 +65,7 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     layer's lookup table raised the threshold past every layer's gathers)."""
     from jax.sharding import AbstractMesh
 
+    from dew.batch import unboxed
     from dew.nn.engram import Engram
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.sharding import boxed
@@ -100,7 +101,7 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
                         head_dim=4, compressed_vocab_size=64)
         engrammed = LMObjective(model.clone(num_layers=2, engram=lookup, hyper_connections=HyperConnections(
             hc_mult=2, head="weighted")), 16)
-        shapes = jax.eval_shape(engrammed.init, jax.random.key(0))
+        shapes = unboxed(jax.eval_shape(engrammed.init, jax.random.key(0)))
         with boxed(engrammed.parameter_axes):
             placement = Layout(min_shard=1).shardings(mesh, shapes)
         placed = jax.tree.map(lambda leaf, laid: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=laid),
