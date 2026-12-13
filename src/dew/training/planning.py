@@ -201,16 +201,13 @@ class Candidate:
 
 
 class Relowered:
-    """Remember a spill's relowered candidate, the one it replaces let go (its kernels' modules: GBs)."""
+    """Remember the replacement candidate when a spilled kernel forces relowering."""
 
     def __init__(self, lower: Callable[[], Candidate]):
         self.lower, self.last = lower, None
 
     def __call__(self) -> jax.stages.Lowered:
-        from dew.training._candidates import forget_unplanned
-
-        replaced, self.last = self.last, self.lower()
-        forget_unplanned([] if replaced is None else [replaced.lowered], self.last.lowered)
+        self.last = self.lower()
         return self.last.lowered
 
     def candidate(self, compiled: Candidate) -> Candidate:
@@ -769,10 +766,15 @@ class Planned:
         backend XLA profiles none of) leaves the executable as it is."""
         if not profile:
             return dataclasses.replace(self, profiled=(runs, 0))
+        from dew.training._candidates import keeping_last
+
         relowered = Relowered(relower)
         # Whole, never stopped at the limit the plan's compile read before its profile ran (`unlimited`): the
-        # fit check below judges it, its runnable binary alone handed on.
-        executable = guided_compile(self.candidate.lowered, unlimited(self.options), profile, relowered)
+        # fit check below judges it, its runnable binary alone handed on; each step a spill relowered but the
+        # last let go (`keeping_last`).
+        executable = keeping_last(lambda: guided_compile(self.candidate.lowered, unlimited(self.options),
+                                                         profile, relowered),
+                                  lambda _: relowered.candidate(self.candidate).program)
         candidate = relowered.candidate(self.candidate)
         room = dataclasses.replace(self, executable=executable).fits(mesh, candidate.held)
         if not room.fit:
@@ -1286,7 +1288,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             jax.stages.Compiled | None]:
         """Compile or load a candidate. Admission includes its sampled step and any separate commit.
         Return the actual lowering and executable after spill handling, along with the measured program."""
-        from dew.training._candidates import forget_unplanned
+        from dew.training._candidates import forget_unplanned, keeping_last
 
         options = self.compiled_options(candidate)
         taken, ahead = self.ahead is not None, self.ahead
@@ -1308,11 +1310,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             early = None if candidate.sampled is None or missed else candidate.sampled()
             firsts = compiling.attempts([(candidate.lowered, options)]
                                      + ([] if early is None else [(early, options)]))
-            relowered, first = Relowered(lambda: self.relowering(split)), candidate
-            executable = compiled_if_it_fits(candidate.lowered, options, self.refusals, relower=relowered,
-                                             first=firsts[0])
-            candidate = relowered.candidate(first)  # A spill's first lowering let go, its later Relowered's.
-            forget_unplanned([] if candidate is first else [first.lowered], candidate.lowered)
+            relower, first = Relowered(lambda: self.relowering(split)), candidate
+            # Each step a spill relowered but the last let go (`keeping_last`), every one where it raises.
+            executable = keeping_last(lambda: compiled_if_it_fits(first.lowered, options, self.refusals,
+                                                                  relower=relower, first=firsts[0]),
+                                      lambda _: relower.candidate(first).program)
+            relowered, candidate = relower, relower.candidate(first)
+            if candidate is not first:  # Its first lowering let go too.
+                forget_unplanned([first.lowered], None)
         fit, headroom, admitted = self.fitting(executable, candidate, options)
         judged = executable
         # Its lowering's own key, derived again only where a spill relowered it.
@@ -2193,19 +2198,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def below(self, candidates: Sequence[int], origin: Rung, plan: Rung) -> tuple[Probe, ...]:
         """Each rung the ladder reads before the plan's from `origin`, the rung the run was configured at,
-        cheapest first, that no search asked (`asked`; a plan taken from its record asked none), at the
-        coarsest of `candidates` it fits at, compiled: the copies' drop at `origin`'s rung, then each rung the
-        one climb visits (`ladder`) before the plan's, a head's tile or XLA's defaults at less recomputation,
-        which a run settled recomputing in its fewest compiles (`searched`) leaves for a plan made offline to
-        tell (`dew.training.ahead.compile_ahead`'s frontier). `plan` is the admitted rung, whatever the
-        frontier above it asked since (`above`). Every rung's twin under XLA's defaults is read, whichever
-        split's options it differs from (`step_options` reads a microbatch's size): where it is the step's own
-        program at its split, its entry states the same figures as the own one's. None where the plan is no
-        rung of that climb (the run's own, or one past a release the climb does not read). Where the step
-        joins Newton-Schulz stacks its run states no group for, each place is read joined and then with them
-        parted (`Parting`), the configured rung's own parted step among them, as the search may settle joined
-        above a parted step that fits (row 12463). The objective is left at the last rung read, the run's to
-        restore."""
+        cheapest first, that no search asked (`asked`), at the coarsest of `candidates` it fits at, compiled:
+        the copies' drop at `origin`'s rung, then each rung the one climb visits (`ladder`) before the plan's,
+        for a plan made offline to tell (`dew.training.ahead.compile_ahead`'s frontier). `plan` is the
+        admitted rung (`above`). Every rung's twin under XLA's defaults is read. None where the plan is no
+        rung of that climb. Where the step joins Newton-Schulz stacks its run states no group for, each place
+        is read joined and parted (`Parting`, row 12463). The objective is left at the last rung read."""
         self.at(origin)
         # The climb as the configured run reads it: one that set its own remat climbs its head alone, whatever
         # remat a record then moved it to (`stated_remat`, the configured run's where its compiler states it).
