@@ -390,8 +390,9 @@ def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], expone
 
 
 def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq, *,
-              columns: tuple[pl.Slice, int] | None = None) -> None:
-    """Atomically add a consumer's dQ tile into `dq_ref` through rotating `out_smem` slots."""
+              columns: tuple[pl.Slice, int] | None = None, lent=None) -> None:
+    """Atomically add a consumer's dQ tile into `dq_ref` through rotating `out_smem` slots, or through its
+    one slot and the `lent` buffer (`FusedStaging.lent`) in turn, every earlier add retired."""
     row, head = place
     rows = dq.shape[0]
     # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
@@ -407,6 +408,10 @@ def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, d
         return
     if out_smem.ndim == 4:
         walk.program.family.added(dq, view, walk.interpret, smem=out_smem.at[index, :, pl.ds(0, rows)])
+        return
+    if lent is not None:
+        walk.program.family.added(dq, view, walk.interpret, smem=(out_smem.at[index, pl.ds(0, rows)], lent),
+                                  drained=True)
         return
     slots = out_smem.shape[1] // rows
     slot = lax.rem(lax.div(q_first, rows), slots) if slots > 1 else 0

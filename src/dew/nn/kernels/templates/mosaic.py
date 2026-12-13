@@ -2030,13 +2030,16 @@ class Transport[Allocated, Opened](abc.ABC):
         del interpret
 
     @abc.abstractmethod
-    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
+    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0,
+              drained: bool = False) -> None:
         """`value` added into its view (fp32, in global memory) through `smem` (a chunk of its columns at a
         time where `smem` is narrower, `chunked`), atomically against every other role's adds into it;
         interpreted, a read and a write of the view, atomic against other programs' alone (the interpreter
-        runs a program's roles at once and a grid's programs in turn). `smem` (`added_staging`'s) is written
-        once at most `pending` of the program's earlier adds may still be reading theirs (each through a
-        buffer of its own), 0 its own add's last."""
+        runs a program's roles at once and a grid's programs in turn). `smem` (`added_staging`'s, or a tuple
+        of buffers its chunks take in turn) is written once at most `pending` of the program's earlier adds
+        may still be reading theirs (each through a buffer of its own), 0 its own add's last; `drained`: none
+        still reads any (its caller waited for them all), so a chunk's first write of its buffer waits on
+        nothing."""
 
     def added_staging(self, shape: tuple[int, ...]):
         """A scoped fp32 staging of `shape` for `added`'s adds into global memory: the family's own."""

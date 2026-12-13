@@ -692,10 +692,11 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 smem[...] = part.astype(smem.dtype)
             pltpu.sync_copy(smem, view)
 
-    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
+    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0,
+              drained: bool = False) -> None:
         # No atomic into HBM: the view read into VMEM, added to and written back, the launch's programs in
         # turn (`kernel`'s "arbitrary" grid), so no other program's add falls between.
-        del interpret, smem, pending
+        del interpret, smem, pending, drained
 
         def add(held):
             pltpu.sync_copy(view, held)
