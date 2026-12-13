@@ -455,11 +455,9 @@ def test_products_issue_in_place_into_a_carried_accumulator():
     assert any(eq.primitive is gpu.wgmma_wait_p and eq.params["n"] == 0 for eq in events[use + 1:rewrite])
 
 
-def _merged(partials, combine, *, exchanged: bool = False):
-    """`partials`' leading slices, a program's partial each of one tile, merged by `combine`
-    (`Family.fixed_up`) in the tile's first program, walked last; `exchanged`, through shared buffers by
-    TMA (`stores.PartialBuffers`)."""
-    from dew.nn.kernels.templates import mosaic_sm90, stores, swizzling
+def _merged(partials, combine):
+    """Merge one tile's partials in the program that walks last."""
+    from dew.nn.kernels.templates import mosaic_sm90
 
     family = mosaic_sm90.FED  # one warpgroup, no producer
     slices, block = partials.shape[0], partials.shape[1:]
@@ -471,18 +469,8 @@ def _merged(partials, combine, *, exchanged: bool = False):
         def store(merged):
             out_gmem[...] = merged
 
-        def fixed_up(exchange=None):
-            family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
-                            0, slices, store, combine=combine, exchange=exchange)
-
-        if not exchanged:
-            fixed_up()
-            return
-        union = stores.exchanged_staging(plgpu.SMEM((1, 2, block[0], 64), jnp.bfloat16), 1, block[0])
-        def scoped(chunks, held):
-            fixed_up(stores.PartialBuffers(chunks[1].at[0], held, 0))
-
-        swizzling.run_scoped(scoped, union, stores.exchange_barriers(1), collective_axes="wg")
+        family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
+                        0, slices, store, combine=combine)
 
     out = (jax.ShapeDtypeStruct(block, jnp.float32), jax.ShapeDtypeStruct(partials.shape, jnp.float32))
     return family.kernel(body, out_type=out, grid=(slices,), grid_names=("programs",), consumers=1,
@@ -541,13 +529,8 @@ def _padded(rows: int, family) -> int:
 
 
 def _persisted_products(x, w, *, family, interpret, rows: int | None = None, resident: int = 1,
-                        staging: tuple[int, int] | None = None, consumers: int = 1,
-                        segments: Callable = lambda step, wg: step):
-    """`x @ w` a tile at a time through `family`'s persistent walk (`Family.persist`), each tile the
-    family's least rows covering `rows`, storing `rows`, the middle tile multiplying nothing; launched for
-    `resident` programs a multiprocessor, its output staged per `staging`. Two `consumers` each walk every
-    tile and the first stores it, as a balanced tail's last arrival does; consumer `wg` walks
-    `segments(step, wg)`."""
+                        staging: tuple[int, int] | None = None):
+    """Walk padded tiles of x @ w with one consumer. Skip the middle tile and store only live rows."""
     stored = family.rows if rows is None else rows
     rows, columns = _padded(stored, family), w.shape[1]
     family = family.specialized(rows, columns)
@@ -562,9 +545,8 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
                 return tile != 1, PERSISTED_STEPS, views, tile
 
             def issue(wg, tile, walk, *, active):
-                del tile, active
-
-                return walk(segments(_multiplying(family, 'x', 'w', interpret), wg), None, (shape,))[1]
+                del wg, tile, active
+                return walk(_multiplying(family, "x", "w", interpret), None, (shape,))[1]
 
             def finish(wg, tile, accs, store, *, active):
                 del active
@@ -575,17 +557,14 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
 
                 pl.when(wg == 0)(stored_tile)
 
-            family.persist(streams, (PERSISTED_TILES,), schedule, issue, finish, consumers=consumers,
+            family.persist(streams, (PERSISTED_TILES,), schedule, issue, finish, consumers=1,
                            axis="programs", outputs=((shape, jnp.float32),), interpret=interpret,
                            accumulators=(shape,), chunks=staging)
 
-        family.scoped(scope, streams=family.streams(blocks, 2, consumers))
+        family.scoped(scope, streams=family.streams(blocks, 2, 1))
 
-    # Its outputs as its operands' axes where its rows are `x`'s (`outputs.Output`), padded past them a shape.
-    out = (outputs.output(jnp.float32, outputs.axis(x, 0), outputs.axis(w, 1))
-           if x.shape[0] == PERSISTED_TILES * rows else
-           jax.ShapeDtypeStruct((PERSISTED_TILES * rows, columns), jnp.float32))
-    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=consumers,
+    out = outputs.output(jnp.float32, outputs.axis(x, 0), outputs.axis(w, 1))
+    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
                          interpret=interpret, name="persisted", resident=resident)(x, w)
 
 
@@ -866,7 +845,7 @@ def test_the_tpu_persistent_walk_lowers_for_a_v5e():
 def test_a_consumer_launched_at_each_residency_its_family_admits_raises_to_the_gates_cap_spill_free():
     """Assemble every admitted residency in a single gate call and inspect each binary."""
     from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures, runs
 
     with generation.assumed("sm90"):
         family = bundles.of("sm90", jnp.bfloat16)
@@ -876,11 +855,13 @@ def test_a_consumer_launched_at_each_residency_its_family_admits_raises_to_the_g
         functools.partial(_persisted_products, family=family, interpret=False, resident=n), inputs))
         for n in range(1, model.most + 1)]
     results = compile_mosaic_kernels(cases, "sm90")
+    assert not (failures := mosaic_failures(results)), failures
     for n, record in zip(range(1, model.most + 1), results, strict=True):
-        kernel, = record["kernels"]
-        cap = model.cap(n, honored=True)
-        assert (kernel["raised"], kernel["cap"], kernel["spilled"]) == (cap, cap, 0), (n, kernel)
-        assert kernel["registers"] <= cap
+        cap = model.cap(n)
+        for run in runs([record]):
+            kernel, = run["kernels"]
+            assert (kernel["raised"], kernel["cap"], kernel["spilled"]) == (cap, cap, 0), (n, kernel)
+            assert kernel["registers"] <= cap
 
 
 RELAYED = 64

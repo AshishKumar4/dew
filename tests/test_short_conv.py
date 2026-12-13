@@ -257,18 +257,17 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
     pieces = ((2048, 128), (2048, 128), (4096, None))
     x = jax.ShapeDtypeStruct((1, 1536, 8192), jnp.bfloat16)
 
-    def case(name):
-        def call():
-            def gradients(x, taps, *dys):
-                def pieced(x, taps):
-                    return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
-                                           dtype=jnp.bfloat16, interpret=False)
+    def backward(length=1536, dtype=jnp.bfloat16):
+        def gradients(x, taps, *dys):
+            def pieced(x, taps):
+                return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
+                                       dtype=dtype, interpret=False)
 
-                return jax.vjp(pieced, x, taps)[1](dys)
+            return jax.vjp(pieced, x, taps)[1](dys)
 
-            return gradients, (x, jax.ShapeDtypeStruct((8192, 4), jnp.float32),
-                               *(jax.ShapeDtypeStruct((1, 1536, width), jnp.bfloat16) for width, _ in pieces))
-        return KernelCase(f"short conv backward on {name}", call)
+        return gradients, (jax.ShapeDtypeStruct((1, length, 8192), jnp.bfloat16),
+                           jax.ShapeDtypeStruct((8192, 4), jnp.float32),
+                           *(jax.ShapeDtypeStruct((1, length, width), dtype) for width, _ in pieces))
 
     for name in ("sm90", "sm103"):
         facts = TARGETS[name]
@@ -277,7 +276,8 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
                                                      family, facts, normed=True)
         # Both copy asynchronously: the plan stages at its residency.
         assert staging is not None, (name, staged, resident)
-        (record,) = compile_mosaic_kernels([case(name)], name)
+        case = KernelCase(f"short conv backward on {name}", backward)
+        (record,) = compile_mosaic_kernels([case], name)
         assert not mosaic_failures([record]), mosaic_failures([record])
         (kernel,) = [k for k in record["kernels"] if "short_conv_backward" in k["kernel"]]
         held = facts.multiprocessor
@@ -286,17 +286,7 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
             share = resources.program_shared(targets.shared_budget(facts), resident)
         assert kernel["shared"] <= share, (name, kernel, staged, resident)
     for dtype in (jnp.float32, jnp.bfloat16):
-        def gradients(x, taps, *dys, dtype=dtype):
-            def pieced(x, taps):
-                return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
-                                       dtype=dtype, interpret=False)
-
-            return jax.vjp(pieced, x, taps)[1](dys)
-
-        shaped = (jax.ShapeDtypeStruct((1, 64, 8192), jnp.bfloat16),
-                  jax.ShapeDtypeStruct((8192, 4), jnp.float32),
-                  *(jax.ShapeDtypeStruct((1, 64, width), dtype) for width, _ in pieces))
-        lowered_for(gradients, shaped, "sm120")
+        lowered_for(*backward(64, dtype), "sm120")
 
 
 def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
