@@ -848,6 +848,54 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
                                                                         for route in found]
 
 
+def masked_rows(x, w, rows):
+    """A product whose `jnp.where` reads a row mask made outside it."""
+    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return jnp.where(rows[:, None], product, 0.0).astype(jnp.bfloat16)
+
+
+def signed(x, w, rows):
+    """A product's bfloat16 value and its sign mask, the mask read past it."""
+    del rows
+    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return (product * 2.0).astype(jnp.bfloat16), product > 0
+
+
+def named_mask(x, w, rows):
+    """A product's `jnp.where` reading a sign mask made of it under a remat name."""
+    from jax.ad_checkpoint import checkpoint_name
+
+    del rows
+    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return jnp.where(checkpoint_name(product > 0, "mask"), product, 0.0).astype(jnp.bfloat16)
+
+
+def bits_product(x, w, rows):
+    """A product JAX traces into bools."""
+    del rows
+    return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.bool_)
+
+
+@pytest.mark.parametrize("layer", [masked_rows, signed, named_mask, bits_product],
+                         ids=lambda layer: layer.__name__)
+@lowers("sm90")
+def test_a_mask_crosses_no_launch_and_its_program_lowers(layer):
+    """A bool array crosses no launch's boundary, which Mosaic GPU moves whole bytes across: a product's
+    `jnp.where` reading a row mask made outside it ends its region before it, a sign mask read past the
+    region or named (a name's value the launch hands out) stays outside it while the rest of its epilogue
+    fuses, and a product made into bools is no region; each program lowers for an H100."""
+    from kernel_compile import lowered_for
+
+    shapes = (jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.bool_))
+    with generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
+        lowered_for(jax.jit(algebra.rewritten(layer, kernels=True)), shapes, "sm90")
+    launched = any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in found)
+    assert launched == (layer is not bits_product), found
+    fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
+    assert fused == (layer is signed), found
+
+
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
     """On A100, consumers halving the number of programs stay outside. One array is the epilogue
     (row 9032)."""

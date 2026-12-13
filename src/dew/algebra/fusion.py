@@ -610,16 +610,19 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
     """`equation`'s form as a product the template takes (`Form`): a `dot_general` of rows held in one or
     more leading axes (x @ W and dy @ Wᵀ, the left operand's last axis contracted with a matrix's; xᵀ @ dy,
     every row axis of both contracted), as a model's `[batch, sequence, features]` projections are traced,
-    or a `ragged_dot_general` of rows ragged by group (`GROUPED_FORMS`), each of floating operands, no batch
-    axes; None for any other equation (an integer product is XLA's own, `fused_gemm.product`), and of one
-    dtype: the template casts its right operand to its left's (`gemm.gemm`), so a product of two dtypes
-    stays JAX's, which multiplies each as it is (a float16 of 2^-8 by a bfloat16 of 2^16 cast to float16 is
-    infinite)."""
+    or a `ragged_dot_general` of rows ragged by group (`GROUPED_FORMS`), each of floating operands and a
+    floating result (a product JAX traces into bools, `preferred_element_type=bool`, makes bits no launch
+    writes, `_bits`), no batch axes; None for any other equation (an integer product is XLA's own,
+    `fused_gemm.product`), and of one dtype: the template casts its right operand to its left's
+    (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
+    by a bfloat16 of 2^16 cast to float16 is infinite)."""
     primitive = equation.primitive
     if primitive not in PRODUCTS:
         return None
     dtypes = {var.aval.dtype for var in equation.invars[:2] if isinstance(var.aval, ShapedArray)}
-    if len(dtypes) != 1 or not all(jnp.issubdtype(dtype, jnp.inexact) for dtype in dtypes):
+    if len(dtypes) != 1 or not all(jnp.issubdtype(dtype, jnp.inexact) for dtype in dtypes) or any(
+            isinstance(var.aval, ShapedArray) and not jnp.issubdtype(var.aval.dtype, jnp.inexact)
+            for var in equation.outvars):
         return None
     if primitive is jax.lax.dot_general_p:
         (left, right), batch = equation.params["dimension_numbers"]
@@ -821,8 +824,9 @@ def _plain(equation: jcore.JaxprEqn) -> bool:
 
 def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` is a remat name (`checkpoint_name`) on a value of `shape`: an epilogue's member
-    (`_regions`), its name lifted off the launch's consumer as a residual (`fused_gemm._named`)."""
-    return (equation.primitive is jcore.primitives.name_p
+    (`_regions`), its name lifted off the launch's consumer as a residual (`fused_gemm._named`), so never a
+    name on bits, which the launch would write (`_bits`)."""
+    return (equation.primitive is jcore.primitives.name_p and not any(map(_bits, equation.invars))
             and all(shape_of(var) == shape for var in (*equation.invars, *equation.outvars)))
 
 
@@ -899,7 +903,7 @@ def _prologue(index: Index, start: int, claimed: set[int], form: Form,
             continue
         producer_eqn = jaxpr.eqns[place]
         if not ((_elementwise(producer_eqn, shape) or activation_name(producer_eqn, shape))
-                and _lays(producer_eqn, rows)):
+                and _lays(producer_eqn, rows)) or any(map(_bits, producer_eqn.invars)):
             continue
         members.add(place)
         frontier.extend(var for var in producer_eqn.invars if isinstance(var, jcore.Var))
@@ -996,7 +1000,8 @@ def _regions(index: Index) -> list[Region]:
     several axes the same, each stage one its replay over its rows flattened binds (`_lays`), the product
     alone where its stages read one value both laid flat and as written (`_laid_plan`), its kernel gradient
     alone. A prologue's equation nothing outside the region reads is replaced with it
-    (`Region.places`); one something else reads stays in the program too."""
+    (`Region.places`); one something else reads stays in the program too. No stage reads bits from outside
+    the region or makes bits read past it (`_bits`)."""
     jaxpr, escaping = index.jaxpr, index.escaping
     found: list[Region] = []
     claimed: set[int] = set()
@@ -1021,40 +1026,13 @@ def _regions(index: Index) -> list[Region]:
             rows = shape_of(equation.invars[0])[:-1]
         prologue = _prologue(index, start, claimed, form, rows)
         shape = shape_of(equation.outvars[0])
-        places, made, at = [start], set(equation.outvars), len(jaxpr.eqns)
-        for place in range(start + 1, len(jaxpr.eqns)):
-            later = jaxpr.eqns[place]
-            if not any(isinstance(var, jcore.Var) and var in made for var in later.invars):
-                continue
-            # A product's epilogue takes each entry of its output from the same entry of its inputs: an
-            # entrywise operation, or a remat name on such a value (`checkpoint_name`, a gate's projection
-            # before its SwiGLU), which the launch's consumer hands out under its name (`fused_gemm._named`,
-            # its residual, row 7131), where it ended the region (row 6102). A name on a prologue's value
-            # stays its boundary: a producer's stage runs no name. A gated product's region (`_activation`) is
-            # one too, its other projection a captured operand. So is a call of entrywise equations alone
-            # (`_entrywise_called`: `jax.nn.silu`, jitted as JAX defines it), which the launch's consumer
-            # opens as its own equations (`fused_gemm._rewritten_consumer`).
-            if place in claimed or not ((_elementwise(later, shape) or _named_value(later, shape)
-                                         or activation_name(later, shape) or _entrywise_called(later, shape))
-                                        and _lays(later, rows)):
-                at = place
-                break
-            places.append(place)
-            made.update(later.outvars)
-        captured = _captured(index, places[1:], set(places), claimed, rows)
-        made.update(var for place in captured for var in jaxpr.eqns[place].outvars)
-        places = sorted({*places, *captured})
-        read_after = {var for later in jaxpr.eqns[places[-1] + 1:] for var in later.invars
-                      if isinstance(var, jcore.Var)} | escaping
-        outputs = tuple(var for place in places for var in jaxpr.eqns[place].outvars if var in read_after)
-        computed = {*prologue, *places}
-        made.update(var for place in prologue for var in jaxpr.eqns[place].outvars)
-        inputs = tuple(dict.fromkeys(var for place in sorted(computed) for var in jaxpr.eqns[place].invars
-                                     if isinstance(var, jcore.Var) and var not in made))
-        kept = _alone(index, prologue, computed)
-        if outputs:
-            replaced = tuple(sorted({*places, *kept}))
-            region = Region(replaced, inputs, outputs, min(at, places[-1] + 1), start, form, prologue)
+        # A stage making bits read past the region (its output a bool array) ends it there: rescanned
+        # stopping at that stage until no output is bits (`_bits`).
+        stop = len(jaxpr.eqns)
+        while (region := _epilogued_region(index, start, form, rows, prologue, shape, claimed, stop)) and (
+                crossing := [index.producer[var] for var in region.outputs if _bits(var)]):
+            stop = min(crossing)
+        if region is not None:
             if rows is not None and alone is not None:
                 plan = _laid_plan(jaxpr, region, rows)
                 # A value its stages read both laid flat and as written: the product alone.
@@ -1062,6 +1040,62 @@ def _regions(index: Index) -> list[Region]:
             found.append(region)
             claimed.update(region.places)
     return found
+
+
+def _bits(var: jcore.Var | jcore.Literal) -> bool:
+    """Whether `var` is a program's array of bits (a bool), which no launch reads or writes: Mosaic GPU moves
+    whole bytes between memories, a bool's element one bit (its transfers refuse a vector of fewer than
+    eight). A region's stage reading one from outside it, or making one read past it, is its boundary
+    (`_epilogued_region`); a mask a stage makes of the product and reads within the region stays in its
+    registers (`jnp.where(product > 0, ...)`'s)."""
+    return (isinstance(var, jcore.Var) and not isinstance(var, jcore.Literal)
+            and isinstance(var.aval, ShapedArray) and var.aval.dtype == jnp.bool_)
+
+
+def _epilogued_region(index: Index, start: int, form: Form, rows: tuple[int, ...] | None,
+                      prologue: tuple[int, ...], shape: tuple[int, ...], claimed: set[int],
+                      stop: int) -> Region | None:
+    """The region of the product at `start` (`_regions`): its `prologue`, the epilogue's stages after it up to
+    the first equation reading its values that it cannot take (or none from `stop` on), their captured
+    layouts, and the values read past them; None where nothing reads its values."""
+    jaxpr, escaping = index.jaxpr, index.escaping
+    equation = jaxpr.eqns[start]
+    places, made, at = [start], set(equation.outvars), len(jaxpr.eqns)
+    for place in range(start + 1, len(jaxpr.eqns)):
+        later = jaxpr.eqns[place]
+        if not any(isinstance(var, jcore.Var) and var in made for var in later.invars):
+            continue
+        # A product's epilogue takes each entry of its output from the same entry of its inputs: an
+        # entrywise operation, or a remat name on such a value (`checkpoint_name`, a gate's projection
+        # before its SwiGLU), which the launch's consumer hands out under its name (`fused_gemm._named`,
+        # its residual, row 7131), where it ended the region (row 6102). A name on a prologue's value
+        # stays its boundary: a producer's stage runs no name. A gated product's region (`_activation`) is
+        # one too, its other projection a captured operand. So is a call of entrywise equations alone
+        # (`_entrywise_called`: `jax.nn.silu`, jitted as JAX defines it), which the launch's consumer
+        # opens as its own equations (`fused_gemm._rewritten_consumer`).
+        # A stage reading bits made outside it (a mask `jnp.where` reads) is the region's boundary (`_bits`).
+        if (place in claimed or place >= stop or any(_bits(var) and var not in made for var in later.invars)
+                or not ((_elementwise(later, shape) or _named_value(later, shape)
+                         or activation_name(later, shape) or _entrywise_called(later, shape))
+                        and _lays(later, rows))):
+            at = place
+            break
+        places.append(place)
+        made.update(later.outvars)
+    captured = _captured(index, places[1:], set(places), claimed, rows)
+    made.update(var for place in captured for var in jaxpr.eqns[place].outvars)
+    places = sorted({*places, *captured})
+    read_after = {var for later in jaxpr.eqns[places[-1] + 1:] for var in later.invars
+                  if isinstance(var, jcore.Var)} | escaping
+    outputs = tuple(var for place in places for var in jaxpr.eqns[place].outvars if var in read_after)
+    if not outputs:
+        return None
+    computed = {*prologue, *places}
+    made.update(var for place in prologue for var in jaxpr.eqns[place].outvars)
+    inputs = tuple(dict.fromkeys(var for place in sorted(computed) for var in jaxpr.eqns[place].invars
+                                 if isinstance(var, jcore.Var) and var not in made))
+    replaced = tuple(sorted({*places, *_alone(index, prologue, computed)}))
+    return Region(replaced, inputs, outputs, min(at, places[-1] + 1), start, form, prologue)
 
 
 def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[int, ...]:
