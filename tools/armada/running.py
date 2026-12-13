@@ -448,7 +448,10 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     grade leaves it green, its writes within `publish_by` where one is given (`tested`)."""
     began = time.monotonic()
     named: dict[str, tuple[str, str]] = {}
-    rows = ([] if cache == "off" or site is not None and not site["inline"]
+    # A check-1 site's judge or map task reuses no row of its own: its draws are judged afresh beside
+    # them. Only a judge row its plan kept whole (`kept`: found green at its key, every draw's inputs
+    # among them) is read here.
+    rows = ([] if cache == "off" or site is not None and not site["inline"] and not kept
             else ci.reused_rows(python, tests, group, common, network, kept, named, reading,
                                 inline=bool(site and site["inline"])))
     tests = [name for name in tests if ci.row(python, name, group) not in {found["name"] for found in rows}]

@@ -484,6 +484,21 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
     return sorted({record["host"] for record in records})
 
 
+def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
+               common: str | None) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
+    """The check-1 sites of `marked` (`sites`, by its file) under `python`, and those kept whole: a site whose
+    verdict ran green on exactly these inputs, its map tasks' among them (its judge's key covers every draw's
+    executed inputs, `run_keys.site_inputs`), its judge's row read where it was found, no draw and no judge
+    planned (`reusable`). A kept task that does not find it says it stale and never judges it there
+    (`afforded`), so the queue runs the site again whole."""
+    sites = [(name, test) for name, held in marked.items() for test in held]
+    missed: dict[str, int] = {}
+    found = ci.reusable(python, sites, common, missed) if common is not None else {}
+    if sites:
+        print(f"plan: {python}: sites kept {len(found)} of {len(sites)}; not kept: {missed}", file=sys.stderr)
+    return sites, found
+
+
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                  timings: dict, target: float,
                  stops: Mapping[tuple[str, str], Stop] = {}, ceiling: float | None = None,
@@ -717,9 +732,6 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             if common is not None else {}
         if impact is not None and key_impact is not None and common is not None:
             key_impact[python] = {**impact, "declared": ci.run_keys.SHARED_PARTS[common]}
-        if reach is not None:  # reach.py's: the rows and those kept (None off "on")
-            sites = [(name, test) for name, held in marked.items() for test in held]
-            reach[python] = (rows_of + sites, found if cache == "on" else None)
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
         # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
         # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
@@ -729,9 +741,15 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        # A kept task reads ordinary rows only. A judge's verdict alone never replaces its map results.
+        sites, site_found = kept_sites(python, marked, common)
         tasks: list[tuple[list[tuple[str, str]], float]] = [
-            (held, float(len(held))) for held in ci.kept_tasks(python, found, target)]
+            (held, float(len(held))) for kept in (found, site_found)
+            for held in ci.kept_tasks(python, kept, target)]
+        found = {**found, **site_found}
+        if reach is not None:  # reach.py's: the rows and those kept (None off "on")
+            reach[python] = (rows_of + sites, found if cache == "on" else None)
+        marked = {name: {test: mark for test, mark in held.items() if (name, test) not in site_found}
+                  for name, held in marked.items()}
         tasks += [([(name, "")], target) for name, seconds in timed.items()
                   if seconds is None and (name, "") not in found]
         tasks += [([(name, group)], weight) for name, cut in groups.items() for group, weight in cut

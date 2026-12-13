@@ -1330,21 +1330,42 @@ def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str, later: 
             assert entry_task(ci, monkeypatch, entry, out, inputs=inputs) == 0
 
 
-def test_a_cached_judge_cannot_replace_or_hide_its_current_map_graph(ci, tmp_path, monkeypatch, cache_worker):
+def test_a_site_whose_verdict_ran_green_on_these_inputs_is_kept_whole_and_judged_only_beside_its_maps(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A check-1 site whose judge ran green on exactly these inputs, every map task's among them, is kept
+    whole: the plan reads its verdict where it was found and plans no draw and no judge, its kept task reading
+    it without running either. A module only its draws ran, changed, plans its maps and judge again; a kept
+    verdict its task does not find is said stale and never judged there, without the maps it pools; and a
+    judge run with its maps never takes an earlier green for a verdict its current maps do not hold."""
     first = site_task(ci, span=(0, 4))
     run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30,
                timings={"rows": {first: 35.0}})
     assert runs(tmp_path) == [1, 4, 1]
     entries = list(planned(ci).values())
     kept = {key for entry in entries for key in ci.kept_of(entry["tests"].split())[1]}
+    assert kept == {("tests/test_site.py", ""), ("tests/test_site.py", "test_site")}
+    assert not [entry for entry in entries if entry.get("after") or ".draws-" in entry["split"]]
+    out = tmp_path / ".verdict/verdict.json"
+    [site] = [entry for entry in entries if "#test_site@" in entry["tests"]]
+    assert entry_task(ci, monkeypatch, site, out) == 0
+    assert row_of(out)["exitCode"] == 0 and runs(tmp_path) == [1, 4, 1]
+    # A module its draws alone ran, changed after its plan kept it: its kept task finds no green on
+    # these inputs, says it stale and judges nothing without the maps it pools.
+    (tmp_path / "src/draws.py").write_text(DRAWS.replace("' '", "','"))
+    assert entry_task(ci, monkeypatch, site, out) == 0
+    stale = row_of(out)
+    assert stale["output"].startswith(ci.KEPT_UNFOUND) and "beside its maps" in stale["output"]
+    assert runs(tmp_path) == [1, 4, 1]
+    # Planned again: the site's maps and judge, the file's own row kept.
+    entries = list(planned(ci).values())
+    kept = {key for entry in entries for key in ci.kept_of(entry["tests"].split())[1]}
     assert kept == {("tests/test_site.py", "")}
     judge, = [entry for entry in entries if entry.get("after")]
     maps = {entry["name"] for entry in entries if ".draws-" in entry["split"]}
-    assert len(maps) == 3 and set(judge["after"]) == maps
-    # A green from the earlier maps may not satisfy a judge whose current input set is empty.
+    assert maps and set(judge["after"]) == maps
+    # That judge, run over no maps' draws, is red: an earlier green never stands in for its current maps.
     empty = tmp_path / ".verdict/empty"
     empty.mkdir()
-    out = tmp_path / ".verdict/verdict.json"
     assert entry_task(ci, monkeypatch, judge, out, inputs=empty) == 0
     failed = row_of(out)
     assert failed["exitCode"] != 0 and not failed.get("cached")
