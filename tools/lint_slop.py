@@ -747,6 +747,10 @@ def _members(body: Sequence[ast.stmt]) -> set[str]:
     return {name for name in declared if name.startswith("_") and not name.startswith("__") and name != "_"}
 
 
+NOT_FOREIGN = frozenset({"flax", "typing", "typing_extensions", "collections", "builtins", "types", "abc"})
+"""Modules a receiver declared a class of may still be a model (`ModelIndex.foreign`): Flax, and typing's."""
+
+
 @dataclass
 class ModelIndex:
     """SLOP010's view of a package: which of its classes are Flax models.
@@ -843,6 +847,20 @@ class ModelIndex:
         """The model classes `node` names in `module`."""
         return self._symbol(module, node) & self.models
 
+    def foreign(self, module: str, annotation: ast.expr) -> bool:
+        """Whether `annotation`, read in `module`, names only classes from outside the package, Flax and the
+        typing modules (`NOT_FOREIGN`): a receiver declared one is no model, whatever its members are named
+        (egglog's `EGraph._state` beside Flax Module's)."""
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                return False
+        packages = {module.split(".", 1)[0], *(name.split(".", 1)[0] for name in self.defined)}
+        symbols = self._symbol(module, annotation)
+        return bool(symbols) and all("." in symbol and symbol.split(".", 1)[0] not in packages | NOT_FOREIGN
+                                     for symbol in symbols)
+
 
 def _identity(node: ast.AST) -> ast.expr | None:
     """The class an identity test names: `isinstance(x, C)`, `issubclass(x, C)`,
@@ -862,6 +880,24 @@ def _identity(node: ast.AST) -> ast.expr | None:
     return None
 
 
+def _declared_classes(tree: ast.AST) -> dict[int, Mapping[str, ast.expr]]:
+    """Every node of `tree`, by its id, with the names its innermost function declares a class of: its
+    parameters' annotations and its own annotated assignments'; none in a class, lambda or comprehension."""
+    found: dict[int, Mapping[str, ast.expr]] = {}
+    stack: list[tuple[ast.AST, Mapping[str, ast.expr]]] = [(tree, {})]
+    while stack:
+        node, table = stack.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            table = {name: annotation for name, annotation in scopes.annotated(node) if name != "return"} | {
+                each.target.id: each.annotation for each in scopes.own(node)
+                if isinstance(each, ast.AnnAssign) and isinstance(each.target, ast.Name)}
+        elif isinstance(node, (ast.ClassDef, ast.Lambda, *scopes.COMPREHENSIONS)):
+            table = {}
+        found[id(node)] = table
+        stack.extend((child, table) for child in ast.iter_child_nodes(node))
+    return found
+
+
 def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
     """SLOP010: a consumer asks a model what it can do, never which one it is.
 
@@ -870,9 +906,11 @@ def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
     a model's private member, are refused everywhere but the module that
     defines the class or declares the member. The way through is a
     capability (`dew.nn.protocols`): what any model may define, and a
-    caller checks for and calls."""
+    caller checks for and calls. A read on a name its function declares a
+    class from outside the package and Flax is no model's (`ModelIndex.foreign`)."""
     name = module.name
     simple = {model.rsplit(".", 1)[-1]: model for model in models.models}
+    declared = _declared_classes(module.tree)
     for node in ast.walk(module.tree):
         if not isinstance(node, ast.expr | ast.pattern):
             continue
@@ -897,10 +935,12 @@ def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
         elif (isinstance(node, ast.Call) and scopes.dotted(node.func) in {"getattr", "hasattr", "setattr"}
                 and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)):
             member, receiver = node.args[1].value, node.args[0]
+        annotation = declared[id(node)].get(receiver.id) if isinstance(receiver, ast.Name) else None
         if (isinstance(member, str) and member in models.private
                 and module.relative not in models.private[member]
                 and scopes.dotted(receiver) not in {"self", "cls"}
-                and not (isinstance(receiver, ast.Call) and scopes.dotted(receiver.func) == "super")):
+                and not (isinstance(receiver, ast.Call) and scopes.dotted(receiver.func) == "super")
+                and not (annotation is not None and models.foreign(name, annotation))):
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP010",
                           f"reads {member}, private to a model; ask for a public capability instead")
 

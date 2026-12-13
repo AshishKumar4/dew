@@ -211,6 +211,31 @@ def assert_reported(tmp_path, path: str, source: str, code: str, lines: tuple[in
     assert linted(tmp_path, {path: source}) == [(path, line, code) for line in lines]
 
 
+def test_a_private_member_read_on_a_name_declared_a_foreign_class_is_no_models(tmp_path):
+    """SLOP010 refuses a read of a member a model declares private (Flax Module's own among them) where the
+    receiver may be a model: undeclared, declared a class of the package, or bound again in a comprehension.
+    A receiver its function declares a class from outside the package and Flax, in its signature or a string,
+    is no model, whatever its member is named (egglog's `EGraph._state` beside Flax Module's `_state`)."""
+    found = linted(tmp_path, {"src/sparx/model.py": (
+        "import flax.linen as nn\n"
+        "class Net(nn.Module):\n"
+        "    _cache: int = 0\n"), "src/sparx/use.py": (
+        "from egglog import EGraph\n"
+        "from sparx.model import Net\n"
+        "def foreign(graph: EGraph):\n"
+        "    return graph._state\n"
+        "def undeclared(graph):\n"
+        "    return graph._state\n"
+        "def model(net: Net):\n"
+        "    return net._state\n"
+        "def spelled(graph: 'EGraph'):\n"
+        "    return graph._state\n"
+        "def rebound(graph: EGraph):\n"
+        "    return [graph._state for graph in ()]\n")})
+    assert [(line, code) for path, line, code in found if path == "src/sparx/use.py"] == [
+        (6, "SLOP010"), (8, "SLOP010"), (12, "SLOP010")]
+
+
 def test_a_suppression_is_reported_in_every_file_and_a_string_or_function_that_spells_one_is_not(tmp_path):
     """SLOP003 runs in the suite and the tools as in the source: an ignore comment,
     `typing.cast` however it was imported, and a warning filter whose action is
