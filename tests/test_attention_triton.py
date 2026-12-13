@@ -714,14 +714,16 @@ def _triton_rows() -> dict[str, list[tuple]]:
         rows[gen] += [
             (KernelCase("custom-vjp-softcap", lambda: (capped, (fp32_256,) * 4)), launched_with_shared),
             (KernelCase("runs-step", lambda: (runs_step, (rq, rk, rk, rq))), None)]
-        # Each 16-bit dtype's accurate step, one of them resumed from sinks.
-        for dtype, sinks in ((jnp.bfloat16, False), (jnp.float16, True)):
-            init = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
-            acc = _pinned_step(causal256, template.Hooks(initial=init), natural=True)
-            shp = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
-            rows[gen].append((KernelCase(
-                f"accurate-{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}",
-                lambda fn=acc, s=shp: (fn, (s,) * 4)), None))
+        # Each 16-bit dtype's accurate step raw and resumed from sinks: an initial state's launch takes three
+        # more refs and resumes its accumulator (`attention_triton`), a kernel of its own per dtype.
+        for dtype in (jnp.bfloat16, jnp.float16):
+            for sinks in (False, True):
+                init = template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, 256, 64) if sinks else None
+                acc = _pinned_step(causal256, template.Hooks(initial=init), natural=True)
+                shp = jax.ShapeDtypeStruct((1, 256, 2, 64), dtype)
+                rows[gen].append((KernelCase(
+                    f"accurate-{jnp.dtype(dtype).name}-{'sinks' if sinks else 'raw'}",
+                    lambda fn=acc, s=shp: (fn, (s,) * 4)), None))
 
     causal1k = template.spans(1024, 1024, 1, causal=True)
     own = _pinned_step(causal1k, pins=False)
