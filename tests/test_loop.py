@@ -747,13 +747,18 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
 
 
+SCORED_EXITS_SEEDS = 8
+"""Check 1's declared seeds for a loop scoring its first pass's exit against the loop every pass exits: two
+programs, which run different bodies."""
+
+
 @pytest.mark.parametrize("train", [False, True], ids=["scanned", "called once"])
 def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
-    each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
-    loop's, bitwise, one exit state sown where that sows three, and fewer products by the skipped codas. Its
-    two passes between its scored one and its last run as one run of passes: under one scan, or each a call
-    of one program in training (`_Passes.form`)."""
+    each the one every pass exiting gives it, and runs no coda for the rest: its output and its exit's state
+    on par with the every-pass loop's (check 1 from float64, two programs), one exit state sown where that
+    sows three, and fewer products by the skipped codas. Its two passes between its scored one and its last
+    run as one run of passes: under one scan, or each a call of one program in training (`_Passes.form`)."""
     every = tiny(num_layers=4, loop=Loop(4, layers=(1, 3), exits=True), dtype="float32")
     scored = every.clone(loop=Loop(4, layers=(1, 3), exits=(0,)))
     assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
@@ -768,13 +773,21 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     variables = every.init(jax.random.key(0), ids)
 
     def run(model):
-        return jax.jit(lambda tree: model.apply(tree, ids, train=train, mutable=["exits"]))(variables)
+        def outputs(tree, ids):
+            out, sown = model.apply(tree, ids, train=train, mutable=["exits"])
+            return {"output": out, "exit states": sown["exits"]["states"]}
+        return jax.jit(outputs)
 
-    (out_every, sown_every), (out_scored, sown_scored) = run(every), run(scored)
-    np.testing.assert_array_equal(np.asarray(out_scored), np.asarray(out_every))
-    states_every, states_scored = sown_every["exits"]["states"], sown_scored["exits"]["states"]
-    assert len(states_every) == 3 and len(states_scored) == 1
-    np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
+    def first_exit(model):
+        # The output and the scored pass's exit state, which both loops sow first.
+        ran = run(model)
+        return lambda tree, ids: (lambda held: {"output": held["output"],
+                                                "exit": held["exit states"][0]})(ran(tree, ids))
+
+    assert [len(run(model)(variables, ids)["exit states"]) for model in (every, scored)] == [3, 1]
+    assert_as_exact(first_exit(scored), first_exit(every), drawn(every, 8),
+                    f"a loop scoring its first pass's exit, {'called once' if train else 'scanned'}",
+                    seeds=SCORED_EXITS_SEEDS, truth_fn=first_exit(every.clone(dtype=jnp.float64)))
 
     def products(graph, times: int = 1) -> int:
         # The dot products a run executes: a scan's body's as many times as it steps.
