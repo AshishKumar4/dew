@@ -2144,14 +2144,11 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return width is not None and (room is None or width <= least
                                           or held(width, key[1].length) <= room)
 
-        chosen: dict = {}
-        for joined in (False, True):
-            if joined:  # Read again past the pool's warm-up joined, alike on every process.
-                scoring.before_admission()
-            # Each width read once: another thread's admission overwrites one, never takes one out.
-            chosen = {key: width for key in keys if kept(key, width := self._widths.get(key))}
-            if len(chosen) == len(set(keys)):
-                return [chosen[key] for key in keys], ()
+        scoring.before_admission()  # Past the pool's warm-up joined, every process reads its widths alike.
+        # Each width read once: another thread's admission overwrites one, never takes one out.
+        chosen = {key: width for key in keys if kept(key, width := self._widths.get(key))}
+        if len(chosen) == len(set(keys)):
+            return [chosen[key] for key in keys], ()
         warmed = set()
         given = dict(zip(keys, texts, strict=True))
         pending = {key: text for key, text in given.items() if key not in chosen}
