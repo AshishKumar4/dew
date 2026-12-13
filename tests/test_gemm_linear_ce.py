@@ -13,6 +13,7 @@ from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
+from dew.nn.kernels.templates.gemm.tiling import Tiles
 from dew.nn.protocols import OutputTable
 from dew.objectives.lm import chunked
 
@@ -133,4 +134,4 @@ def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     taken = {each.config for each in derived}
     assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
-    assert {config.family for config in taken} == {"wgmma"}, taken
+    assert all(isinstance(config, Tiles) and config.family == "wgmma" for config in taken), taken
