@@ -401,13 +401,13 @@ def test_projections_under_delayed_nvfp4_read_and_record_each_ones_history_joine
     x = jnp.asarray(np.random.default_rng(16536).normal(size=(128, 128)), jnp.bfloat16)
     with (generation.assumed("sm80"), generation.chosen(gate_up="joined"),
           generation.run_precision(_delayed_nvfp4()), projection_role("mlp")):
-        drawn = Arm(False).init(jax.random.key(0), x)
+        drawn = Arm(joined=False).init(jax.random.key(0), x)
         # Histories far above the rows' own largest magnitude, so their scale is not the rows' own.
         variables = {"params": drawn["params"],
                      NVFP4_HISTORY: jax.tree.map(lambda history: jnp.full_like(history, 64.0),
                                                  drawn[NVFP4_HISTORY])}
         (apart, apart_sown), (joined, joined_sown) = (
-            jax.jit(functools.partial(Arm(arm).apply, mutable=[NVFP4_AMAX]))(variables, x)
+            jax.jit(functools.partial(Arm(joined=arm).apply, mutable=[NVFP4_AMAX]))(variables, x)
             for arm in (False, True))
     np.testing.assert_array_equal(np.asarray(joined, np.float32), np.asarray(apart, np.float32))
     jax.tree.map(np.testing.assert_array_equal, joined_sown, apart_sown)
