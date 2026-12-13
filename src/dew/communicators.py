@@ -92,11 +92,15 @@ class Collectives:
     groups: frozenset[tuple[int, ...]] = frozenset()
     exchanges: frozenset[tuple[int, ...]] = frozenset()
     permutes: Mapping[tuple[int, ...], frozenset[tuple[int, int]]] = dataclasses.field(default_factory=dict)
+    estimated: bool = False
+    """Whether they are read off a program's shardings, its module unread (`split_over`): charged as it is
+    admitted, never taken as made by its run (`Resident.ran`) nor kept (`collectives_kept`)."""
 
     def __or__(self, other: Collectives) -> Collectives:
         joined = {clique: self.permutes.get(clique, frozenset()) | other.permutes.get(clique, frozenset())
                   for clique in {*self.permutes, *other.permutes}}
-        return Collectives(self.groups | other.groups, self.exchanges | other.exchanges, joined)
+        return Collectives(self.groups | other.groups, self.exchanges | other.exchanges, joined,
+                           self.estimated or other.estimated)
 
     def to_json(self) -> dict:
         return {"groups": sorted(map(list, self.groups)), "exchanges": sorted(map(list, self.exchanges)),
@@ -384,16 +388,19 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
     over, each of those axes alone, and every device together (a loss's reduction), the collectives XLA's
     partitioner writes along them; positions as its device assignment (its mesh's devices) orders them. Its
     all-to-alls' and permutes' peers, which no sharding states, go unread."""
+    from dew.mesh import mesh_axes
+
     shardings = [sharding for sharding in jax.tree.leaves((program.input_shardings, program.output_shardings))
                  if isinstance(sharding, NamedSharding)]
     if not shardings:
-        return Collectives(frozenset({gpus}) if len(gpus) > 1 else frozenset())
+        return Collectives(frozenset({gpus}) if len(gpus) > 1 else frozenset(), estimated=True)
     mesh = shardings[0].mesh
     place = {device: position for position, device in enumerate(mesh.devices.flat)}
     axes: set[tuple[str, ...]] = {tuple(mesh.axis_names)}
     for sharding in shardings:
-        for split in sharding.spec:
-            named = (split,) if isinstance(split, str) else tuple(split) if isinstance(split, tuple) else ()
+        # Its placement's axes (`partitions`), a sum it still carries (`reduced`) none of a placement's.
+        for entry in sharding.spec.partitions:
+            named = () if entry is PartitionSpec.UNCONSTRAINED else mesh_axes(entry)
             axes.update({named, *((axis,) for axis in named)})
     groups = set()
     for along in axes:
@@ -403,7 +410,7 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
         rows = np.moveaxis(mesh.devices, moved, range(-len(moved), 0)).reshape(-1, math.prod(
             mesh.shape[axis] for axis in along))
         groups.update(tuple(gpus[place[device]] for device in row) for row in rows)
-    return Collectives(frozenset(groups))
+    return Collectives(frozenset(groups), estimated=True)
 
 
 PROGRAM_FLOOR = 8 << 20
@@ -520,7 +527,8 @@ class Resident:
             self.settled.add(key)
             if pending is None:
                 return
-            self.held = self.held | pending.made
+            if not pending.made.estimated:
+                self.held = self.held | pending.made
             for gpu in pending.gpus:
                 if gpu in before and gpu in after:
                     took = before[gpu] - after[gpu] - pending.charged.get(gpu, 0) - grown.get(gpu, 0)
@@ -557,10 +565,10 @@ class Resident:
                                        "program admitted that has not run need more than its GPUs have free "
                                        "outside XLA's pool now", {gpu: added.get(gpu, 0) for gpu in now},
                                        {gpu: now[gpu] for gpu in now})
-            if loaded is None:
+            if loaded is None and not made.estimated:
                 # A program of no identity, which no run of it is taken by, is held as made.
                 self.held = self.held | made
-            elif loaded.key not in self.settled and loaded.key not in self.pending:
+            elif loaded is not None and loaded.key not in self.settled and loaded.key not in self.pending:
                 own = needs.needed(made, room, runtime=False, made=self.held)
                 self.pending[loaded.key] = Pending(loaded.gpus, made, {
                     gpu: own.get(gpu, 0) for gpu in loaded.gpus})
@@ -688,7 +696,10 @@ def collectives_kept(fingerprint: bytes, gpus: tuple[int, ...],
             return Collectives.of(found, gpus)
         except (IndexError, KeyError, TypeError, ValueError) as unread:
             _log.info("a program's kept communicators are read again from its text: %s", unread)
-    positions = collectives_of(program(), tuple(range(len(gpus)))).to_json()
+    read = collectives_of(program(), tuple(range(len(gpus))))
+    if read.estimated:
+        return dataclasses.replace(Collectives.of(read.to_json(), gpus), estimated=True)
+    positions = read.to_json()
     if path is not None:
         keep(path, positions, "a program's communicators")
     return Collectives.of(positions, gpus)
