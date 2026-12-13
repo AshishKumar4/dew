@@ -232,8 +232,8 @@ def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
     choosing its warps by the engine's own statement of which walk runs)."""
     with generation.assumed("sm90"):
         target = generation.gpu_target()
-        found = (rows.whole_programs(target, True, 4096, 8320, 1, 342),
-                 rows.whole_programs(target, True, 4096, 8320, 3, 342),
-                 rows.whole_programs(target, True, 4096, 151, 1, 342),
-                 rows.whole_programs(target, False, 4096, 8192, 1, 342))
+        found = (rows.whole_programs(target, 4096, 8320, 1, 342, mosaic=True),
+                 rows.whole_programs(target, 4096, 8320, 3, 342, mosaic=True),
+                 rows.whole_programs(target, 4096, 151, 1, 342, mosaic=True),
+                 rows.whole_programs(target, 4096, 8192, 1, 342, mosaic=False))
     assert found == (256, None, None, None)

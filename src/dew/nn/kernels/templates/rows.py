@@ -311,13 +311,14 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     if reverse:
         groups = min(groups, programs or (target.multiprocessors or 1))
         # The most programs up to it at which the warpgroup's walk takes the rows, where any does.
-        groups = (whole_programs(target, mosaic, size, width, period, groups) if one_row else None) or groups
+        whole = whole_programs(target, size, width, period, groups, mosaic=mosaic) if one_row else None
+        groups = whole or groups
     count = groups * period
     trips = pl.cdiv(size, count * height)
     # A warpgroup's launch, where it holds the rows (one a program, whole programs) at the warps a caller
     # asks (another count a masked launch's: a spill's relief).
     warpgroup = (one_row and size % count == 0
-                 and whole_programs(target, mosaic, size, width, period, groups) is not None)
+                 and whole_programs(target, size, width, period, groups, mosaic=mosaic) is not None)
     if warpgroup and width % columns:
         # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
         # warpgroup tiles where some divide it, the widest within the registers (2560: 512 x 5), so it
@@ -360,7 +361,7 @@ PAIRED_TILE = (64, 8)
 the product layout distributed shared memory stores move whole (64 rows of 8 fp32 columns, 2 KiB)."""
 
 
-def whole_programs(target, mosaic: bool, size: int, width: int, period: int, most: int) -> int | None:
+def whole_programs(target, size: int, width: int, period: int, most: int, *, mosaic: bool) -> int | None:
     """The most programs a residue of `period`, at most `most` and more than half of it, at which
     `reduce_rows` walks `size` rows of `width` on the warpgroup, one row a program at the default warps: a
     warpgroup launch on `target` (`warpgroups`), a tile of `scan.THREADS` columns times a power of two
