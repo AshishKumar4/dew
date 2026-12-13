@@ -65,6 +65,7 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
     assert live_intervals(Stopped()) is None
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 def test_a_program_beyond_what_xla_serializes_holds_no_module_to_read(monkeypatch):
     """A compiled program past the 2 GiB protobuf serializes, which a PJRT plugin's client copies its module
     through (a large model's step on a GPU), states no module to any reader: no live set, no module, an
