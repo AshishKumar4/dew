@@ -2003,25 +2003,27 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                   for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get(collection, {}))]
         # Read where the decoder's parameters are stored (`stored_at`): a decision objective's backbone under
         # its `backbone`, as its passes and `_candidates.handed_of` read them, its lookup tables by their own
-        # declarations (Train 1759's review: read at its relative paths, a split table was priced a copy).
-        root = stored_root(prepared.variables.get("params", {}), variables.get("params", {})) or ()
+        # declarations (Train 1759's review: read at its relative paths, a split table was priced a copy), the
+        # root of whichever collection holds it (a head-only run's backbone frozen whole).
+        root = next((found for collection in ("params", FROZEN) if collection in variables
+                     and (found := stored_root(prepared.variables.get(collection, {}),
+                                               variables[collection])) is not None), ())
         with stored_at(*root):
-            reading = [(decoder.gathered_reads(keys := dict_keys(path), leaf.ndim),
-                        decoder.summed_reads(keys, leaf.ndim)) for path, leaf, _ in leaves]
-        for (path, leaf, trained), (gathers, sums) in zip(leaves, reading, strict=True):
-            keys = dict_keys(path)
-            if not gathers:
-                continue
-            spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
-            kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
-                             if axis not in dropped) for entry in spec))
-            held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
-            gathered.add(extent(held))
-            copy = at_path(reads, keys)
-            extra = math.prod(held) - math.prod(NamedSharding(self.mesh, spec).shard_shape(leaf.shape))
-            source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
-            copied += extra * source.dtype.itemsize
-            summed += extra * leaf.dtype.itemsize if trained and sums else 0
+            for path, leaf, trained in leaves:
+                keys = dict_keys(path)
+                if not decoder.gathered_reads(keys, leaf.ndim):
+                    continue
+                spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
+                kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
+                                 if axis not in dropped) for entry in spec))
+                held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
+                gathered.add(extent(held))
+                copy = at_path(reads, keys)
+                extra = math.prod(held) - math.prod(NamedSharding(self.mesh, spec).shard_shape(leaf.shape))
+                source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
+                copied += extra * source.dtype.itemsize
+                if trained and decoder.summed_reads(keys, leaf.ndim):
+                    summed += extra * leaf.dtype.itemsize
         if not copied + summed:
             return None
         return copied + summed if profile is None else gathered_rise(
