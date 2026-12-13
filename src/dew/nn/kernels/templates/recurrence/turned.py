@@ -176,29 +176,29 @@ def _in_last_frame(local, starts, documents):
     frames from a document's first token and turned back, which loses the final memory under a short-lived
     decay (test_recurrence_chunk's long documents), nor in a row's last token's, which reads later
     documents' turns (row 7419)."""
-    batch, length = local[0].shape[:2]
-    place = jnp.arange(length)
-    # A token ends its document where the next begins one, a row's last token its own: placed as the rows.
+    length = local[0].shape[1]
     if starts is None:
-        ends = jnp.broadcast_to(place == length - 1, (batch, length))
+        # One document a row: its last token the row's, each part's last row read as itself (no gather).
+        last = owned = tuple(part[:, -1:] for part in local)
     else:
+        place = jnp.arange(length)
+        # A token ends its document where the next begins one, a row's last token its own: placed as the rows.
         begins = jnp.asarray(starts, bool)
-        ends = jnp.concatenate([begins[:, 1:], jnp.ones_like(begins[:, :1])], axis=1)
-    ends = rows_like(ends, local[0])
-    lasts = jax.lax.cummin(jnp.where(ends, place[None], length), axis=1, reverse=True)
-    last = tuple(gather_positions(part, lasts) for part in local)
+        ends = rows_like(jnp.concatenate([begins[:, 1:], jnp.ones_like(begins[:, :1])], axis=1), local[0])
+        lasts = jax.lax.cummin(jnp.where(ends, place[None], length), axis=1, reverse=True)
+        last = tuple(gather_positions(part, lasts) for part in local)
+        if documents is None:
+            # The first document's last token, whose frame the memory entering is turned into.
+            ending = lasts[:, :1]
+        else:
+            firsts = jnp.asarray(documents[0], jnp.int32)
+            following = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
+            ending = jnp.clip(following - 1, 0, length - 1)
+        owned = tuple(gather_positions(part, ending) for part in local)
     # A plain frame's difference plain, its rotation one angle's (`scan.rotation`); a double float's exact.
     relative = ((local[0] - last[0],) if len(local) == 1
                 else compensated_add(local, tuple(-part for part in last)))
-    if documents is None:
-        # The first document's last token, whose frame the memory entering is turned into.
-        ending = lasts[:, :1]
-    else:
-        firsts = jnp.asarray(documents[0], jnp.int32)
-        following = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
-        ending = jnp.clip(following - 1, 0, length - 1)
-    owned = tuple(-gather_positions(part, ending) for part in local)
-    return scan.rotation(*relative), scan.rotation(*owned)
+    return scan.rotation(*relative), scan.rotation(*(-part for part in owned))
 
 
 def _memory_axis(rotation, memory):
