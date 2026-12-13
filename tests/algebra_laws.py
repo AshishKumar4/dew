@@ -499,14 +499,15 @@ def _cases(mine, theirs):
     in turn, each comparison as its difference's sign (`_compared`): an identity of every assignment is one
     of every realizable one. An assignment under which the right side, the declared or the law's own, has no
     value is no case of the law."""
-    held = (mine - theirs).atoms(Relational)
-    compared = {relation: _compared(relation) for relation in held}
-    mine, theirs = mine.xreplace(compared), theirs.xreplace(compared)
+    compared = {relation: _compared(relation) for relation in (mine - theirs).atoms(Relational)}
     relations = sorted({relation for relation in compared.values()
                         if isinstance(relation, Relational)}, key=str)
     for truths in itertools.product((sympy.true, sympy.false), repeat=len(relations)):
         decided = dict(zip(relations, truths, strict=True))
-        mine_case, theirs_case = mine.xreplace(decided), theirs.xreplace(decided)
+        # Each comparison as it is written decided by its class's truth: one rewritten in place would be
+        # written again by the expression holding it (a selection's condition), past the decision's reach.
+        held = {relation: decided.get(each, each) for relation, each in compared.items()}
+        mine_case, theirs_case = mine.xreplace(held), theirs.xreplace(held)
         if theirs_case.has(sympy.nan, sympy.zoo):
             continue
         yield decided, mine_case, theirs_case
