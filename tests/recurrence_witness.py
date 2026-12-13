@@ -137,23 +137,43 @@ class Exponents:
         return cls(exact, bound)
 
     def raised(self, lane: Lane) -> Iv:
-        """`algebra.raised(hi, lo)` at each position: the decay from the chunk's start."""
+        """`algebra.raised(hi, lo)` at each position: the decay from the chunk's start; where the lane's
+        decays are plain (`Lane.plain_decays`), exp2 of the prefix as one fp32 operand (`plain_decay`), its
+        limbs' sum rounded once where it has two."""
+        if lane.plain_decays:
+            summed = 0.0 if lane.rounded_prefix else 2.0 ** -24 * (np.abs(self.exact) + self.bound)
+            spread = self.bound + summed
+            return exp2(outward(self.exact - spread, self.exact + spread), lane)
         spread = self.bound + FRACTION
         return raised_exponent(outward(self.exact - spread, self.exact + spread), lane)
 
     def gated(self, lane: Lane) -> Iv:
         """`states._write_terms`'s gate at each position, `raised(last - hi, last_lo - lo)`: the
-        difference of the his rounded to nearest (half an fp32 unit of it) and of the los."""
+        difference of the his rounded to nearest (half an fp32 unit of it) and of the los; one fp32 exponent
+        where the lane's decays are plain (`plain_exp2`)."""
+        if lane.plain_decays:
+            return plain_exp2(self.exact[-1], self.bound[-1], self.exact, self.bound, lane)
         difference = self.exact[-1] - self.exact
         spread = (self.bound[-1] + self.bound + 2.0 ** -24 * np.abs(difference) * (1 + 2.0 ** -20)
                   + 2.0 ** -46 * (np.abs(self.exact[-1]) + np.abs(self.exact)) + FRACTION)
         return raised_exponent(outward(difference - spread, difference + spread), lane)
 
+    def to_last(self, lane: Lane) -> Iv:
+        """`algebra.range_decay(last, g)` `[C, Dk]` of a decay a key dimension's prefix, each key's decay to
+        its chunk's last token: one fp32 exponent where the lane's decays are plain (`plain_exp2`), else the
+        prefixes' difference, compensated, then `raised`'s fraction."""
+        exact, bound = self.exact, self.bound
+        if lane.plain_decays:
+            return plain_exp2(exact[-1][None, :], bound[-1][None, :], exact, bound, lane)
+        spread = (bound[-1][None, :] + bound + 2.0 ** -46 * (np.abs(exact[-1])[None, :] + np.abs(exact))
+                  + FRACTION)
+        return exp2(outward(exact[-1][None, :] - exact - spread, exact[-1][None, :] - exact + spread), lane)
+
     def pairs(self, lane: Lane) -> Iv:
-        """`algebra.decayed((hi, lo), (hi, lo))` `[C, C]`: each pair's decay `exp2(E_s - E_t)` (`between`),
+        """`algebra.decayed((hi, lo), (hi, lo))` `[C, C]`: each pair's decay `exp2(E_s - E_t)` (`pair_decay`),
         the upper triangle's left to the caller's mask."""
-        return between(self.exact[:, None], self.bound[:, None], self.exact[None, :], self.bound[None, :],
-                       lane)
+        return pair_decay(self.exact[:, None], self.bound[:, None], self.exact[None, :], self.bound[None, :],
+                          lane)
 
 
 def raised_exponent(exponents: Iv, lane: Lane) -> Iv:
@@ -184,6 +204,27 @@ def between(later, later_bound, earlier, earlier_bound, lane: Lane) -> Iv:
     # The integers' difference lies within two of the exponent's.
     lo = np.where(difference - spread < ZERO_WHOLE + 2, 0.0, found.lo)
     return Iv(lo, np.where(difference + spread < ZERO_WHOLE - 2, 0.0, found.hi))
+
+
+def plain_exp2(later, later_bound, earlier, earlier_bound, lane: Lane) -> Iv:
+    """`algebra.plain_decay` of two prefixes, `exp2(later - earlier)` (broadcasting), each within its bound of
+    exact, as the run's fast forms raise every decay (`Lane.plain_decays`): their difference in fp32, each
+    result rounded to nearest (half an fp32 unit of it, and a subnormal's step: one rounding where the prefix
+    is one limb, `Lane.rounded_prefix`, the limbs' differences and their sum where it is two), then exp2 of
+    that one fp32 operand at the lane's reach (`exp2`). A pair past its token, which may overflow, is the
+    caller's mask's: held below 2^126, as `between`'s enclosure holds it."""
+    difference = later - earlier
+    spread = later_bound + earlier_bound
+    roundings = 1 if lane.rounded_prefix else 2
+    spread = (spread + roundings * (2.0 ** -24 * (np.abs(difference) + spread) + 2.0 ** -149)
+              + (0.0 if lane.rounded_prefix else 2.0 ** -46 * (np.abs(later) + np.abs(earlier))))
+    return exp2(outward(difference - spread, np.minimum(difference + spread, 126.0)), lane)
+
+
+def pair_decay(later, later_bound, earlier, earlier_bound, lane: Lane) -> Iv:
+    """A pair's decay as its kernel raises it: one fp32 exponent where the lane's decays are plain
+    (`plain_exp2`), else of two separated prefixes (`between`)."""
+    return (plain_exp2 if lane.plain_decays else between)(later, later_bound, earlier, earlier_bound, lane)
 
 
 def _lags(size: int) -> np.ndarray:
@@ -413,12 +454,12 @@ def key_pairs(rows: Iv, k, exponents: Exponents, lane: Lane, scale: float = 1.0)
     exact, bound = exponents.exact, exponents.bound
     size = np.shape(k)[0]
     firsts = np.arange(size) // SUB * SUB
-    down = between(exact, bound, exact[firsts], bound[firsts], lane)
+    down = pair_decay(exact, bound, exact[firsts], bound[firsts], lane)
     gated = fp32(mul(fp32(mul(rows, down), lane), point(np.float32(scale))), lane)
     gated = operand(gated, lane, lane.pairing)
     lo, hi = np.zeros((size, size)), np.zeros((size, size))
     for place in range(SUB, size, SUB):
-        up = between(exact[place][None, :], bound[place][None, :], exact[:place], bound[:place], lane)
+        up = pair_decay(exact[place][None, :], bound[place][None, :], exact[:place], bound[:place], lane)
         keyed = operand(fp32(mul(point(np.asarray(k)[:place]), up), lane), lane, lane.pairing)
         mine = slice(place, place + SUB)
         product = dot(Iv(gated.lo[mine], gated.hi[mine]), Iv(keyed.lo.T, keyed.hi.T), lane, FLOAT32,
@@ -448,7 +489,7 @@ def _diagonal_terms(rows: Iv, k, exponents: Exponents, lane: Lane) -> Iv:
     tokens = np.arange(size)
     placed = ((tokens[:, None] // SUB) == (tokens[None, :] // SUB)) & (tokens[:, None] >= tokens[None, :])
     # Each token's own decay against the one before, `own[t - 1]` token `t`'s.
-    own = between(exact[1:], bound[1:], exact[:-1], bound[:-1], lane)
+    own = pair_decay(exact[1:], bound[1:], exact[:-1], bound[:-1], lane)
     # Each row's chain so far, from its own token back: its pair's decay, each factor rounded in turn.
     start = point(np.ones(exact.shape))
     lo, hi = np.zeros((size, size, *exact.shape[1:])), np.zeros((size, size, *exact.shape[1:]))
@@ -605,11 +646,7 @@ def key_enclosures(step: Step, scale: float, lane: Lane) -> dict[str, Iv]:
 
     system = where(_lags(size) > 0, pairs(writes), zeros)
     w, c, values = solved_step(step, raised, lane)
-    exact, bound = exponents.exact, exponents.bound
-    # `range_decay`: the prefixes' difference, compensated, then `raised`'s fraction.
-    spread = bound[-1][None, :] + bound + 2.0 ** -46 * (np.abs(exact[-1])[None, :] + np.abs(exact)) + FRACTION
-    reach = exp2(outward(exact[-1][None, :] - exact - spread, exact[-1][None, :] - exact + spread), lane)
-    written = staged(fp32(mul(point(step.k), reach), lane), lane)
+    written = staged(fp32(mul(point(step.k), exponents.to_last(lane)), lane), lane)
     write = dot(Iv(written.lo.T, written.hi.T), staged(values, lane), lane)
     leaving = _leaving(step, raised, write, lane)
     factor = point(np.float32(scale))
@@ -733,6 +770,8 @@ class Run:
     clamped: bool
     """Whether its log decays are clamped before their prefix is summed (`Lane.clamped`,
     `mainloop.clamps`)."""
+    plain_decays: bool
+    """Whether each of its decays is one fp32 exponent (`Lane.plain_decays`, `mainloop.plain_decays`)."""
     kept: tuple = ()
     """What its forward kept for the fast backward, as its program returned it (`chunk_forward.kept_forward`'s
     `(inverse, kept)`), which the backward's witness takes (`_captured_backward`)."""
@@ -760,7 +799,8 @@ class Run:
         return dataclasses.replace(lane, held=self.held, given=self.given, wide=self.wide,
                                    pairing=self.pairing, merged=self.merged, tf32=self.tf32, solve=self.solve,
                                    unit_pairs=self.unit_pairs, anchored=self.anchored,
-                                   rounded_prefix=self.rounded_prefix, clamped=self.clamped)
+                                   rounded_prefix=self.rounded_prefix, clamped=self.clamped,
+                                   plain_decays=self.plain_decays)
 
     def entered(self, n: int, head: int) -> np.ndarray:
         """The fp32 memory chunk `n` and value head `head` enter: zero where a document begins it (`begins`),
@@ -978,8 +1018,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
     operands = (q, k, v, g, beta, h0)
     dtype = jnp.result_type(q, k, v)
     scale = k.shape[-1] ** -0.5 if delta else 1.0
-    if rounded is None:
-        rounded = route_rounding(delta, dtype)
+    rounded = bool(route_rounding(delta, dtype) if rounded is None else rounded)
     family = mainloop.issued(dtype)[0]
     solving = solve_family(dtype)
     wide = jnp.dtype(dtype) == jnp.float32
@@ -1057,9 +1096,8 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
     output = _laid(np.asarray(kept_o, np.float64)[0], table, chunk).reshape(chunks, chunk, heads, value_width)
     begins = _begins(table, starts)
     return Run(**hosted_operands, a=chunked(a, chunk), w=chunked(w, key_width), h=memories, read=read,
-               scale=scale, write=write, held=held, limbs=limbs, rounded=bool(rounded), given=given,
-               wide=bool(wide),
-               pairing=intra.pairing_parts(held),
+               scale=scale, write=write, held=held, limbs=limbs, rounded=rounded, given=given,
+               wide=bool(wide), pairing=intra.pairing_parts(held),
                merged=mainloop.merge_parts(family, jnp.float32 if wide else dtype, held=held, ranged=False),
                tf32=tf32_conversion(family), trained=bool(trained), unit_pairs=unit_pairs,
                anchored=(np.ndim(g) == 4 and decay_bound is not None and jnp.dtype(dtype).itemsize == 2
@@ -1067,8 +1105,10 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                solve=(mainloop.merge_parts(solving, jnp.float32 if wide else dtype, held=held, ranged=False),
                       tf32_conversion(solving)),
                rounded_prefix=mainloop.prefix_limbs(np.ndim(g) == 4, decay_bound, chunk, dtype,
-                                                    rounded=bool(rounded), slope=np.ndim(g) == 1) == 1,
+                                                    rounded=rounded, slope=np.ndim(g) == 1) == 1,
                clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype),
+               plain_decays=mainloop.plain_decays(dtype, rounded=rounded, slope=np.ndim(g) == 1,
+                                                  per_key=np.ndim(g) == 4, alone=not keeps),
                c=chunked(c, value_width), o=output.transpose(0, 2, 1, 3), carries=np.stack(carries),
                begins=begins, kept=forward_kept)
 
@@ -2084,9 +2124,9 @@ def key_pairs_back(d_pairs: Iv, rows, k: np.ndarray, exponents: Exponents, lane:
     were): the rows' `sum_j dP_ij k_j exp2(E_i - E_j)` and the keys' `sum_i dP_ij r_i exp2(E_i - E_j)`, each
     `[C, Dk]` fp32. The launch factors each pair's decay at sub-chunk boundaries and sums the pieces in an
     order of its own, its products in two bf16 parts of the pairs' gradient (`_parted`); the enclosure is the
-    exact sum within its terms' one native sum's bound (as `key_pairs`'), each term's decay `between`'s."""
+    exact sum within its terms' one native sum's bound (as `key_pairs`'), each term's decay `pair_decay`'s."""
     exact, bound = exponents.exact, exponents.bound
-    decay = between(exact[:, None, :], bound[:, None, :], exact[None, :, :], bound[None, :, :], lane)
+    decay = pair_decay(exact[:, None, :], bound[:, None, :], exact[None, :, :], bound[None, :, :], lane)
     lag = _lags(np.shape(k)[0])[:, :, None] >= 0
     decay = where(lag, decay, point(np.zeros(decay.lo.shape)))
     gradient = Iv(d_pairs.lo[:, :, None], d_pairs.hi[:, :, None])
@@ -2140,10 +2180,7 @@ def key_back_enclosures(step: KeyBackStep, scale: float, lane: Lane) -> dict[str
     entering = fp32(add(fused(mul(step.grad, last), lane), dot(tr(query_gated), do, lane)), lane)
     entering = fp32(add(entering, neg(dot(tr(point(step.w)), point(step.dv), lane))), lane)
     d_query = fp32(mul(fp32(mul(dot(do, tr(point(step.h)), lane), raised), lane), factor), lane)
-    exact, bound = exponents.exact, exponents.bound
-    spread = bound[-1][None, :] + bound + 2.0 ** -46 * (np.abs(exact[-1])[None, :] + np.abs(exact)) + FRACTION
-    to_last = exp2(outward(exact[-1][None, :] - exact - spread, exact[-1][None, :] - exact + spread), lane)
-    d_key = fp32(mul(dot(point(step.c), tr(point(step.dh)), lane), to_last), lane)
+    d_key = fp32(mul(dot(point(step.c), tr(point(step.dh)), lane), exponents.to_last(lane)), lane)
     d_weight = staged(dot(point(step.dv), tr(point(step.h)), lane), lane)
     lower_t = tr(point(step.a))
     d_gated = neg(fp32(add(d_weight, dot(lower_t, d_weight, lane)), lane))
@@ -2177,7 +2214,8 @@ def key_back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
     """`back_witnessed` under a decay a key dimension (`key_back_enclosures`): whether each record lies
     within its launch's enclosure as stored."""
     run, records = back.run, back.records
-    lane = dataclasses.replace(lane, rounded_prefix=run.rounded_prefix, clamped=run.clamped)
+    lane = dataclasses.replace(lane, rounded_prefix=run.rounded_prefix, clamped=run.clamped,
+                               plain_decays=run.plain_decays)
 
     def stored(iv: Iv, dtype) -> Iv:
         return iv if dtype == np.float32 else cast(iv, {"bfloat16": BFLOAT16, "float16": FLOAT16}[str(dtype)])

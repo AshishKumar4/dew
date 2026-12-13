@@ -359,10 +359,10 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
                     products: tuple[str, ...], reads=None):
     """The intra walk on a bundle whose products take a sub-chunk's rows (`sub_chunked`), each
     chunk's key blocks from the prefix stored (`_prefix`), no scan of its own:
-    each step the block's separated prefix (`algebra.separated`) staged for its sub-chunks' references, each
-    output's rows gated down and each sub-chunk's keys gated up (`algebra.key_block_pairs`), and
-    its products `[SUB, keys] @ [keys, C]` issued into each output's and sub-chunk's sum (`_sum_index`), read
-    a sub-chunk's rows at a time once the walk is done (`_read_out`): fla_kda's inter-sub-chunk blocks
+    each step the block's prefix in its decays' form (`algebra.decay_form`) staged for its sub-chunks'
+    references, each output's rows gated down and each sub-chunk's keys gated up (`algebra.key_block_pairs`),
+    and its products `[SUB, keys] @ [keys, C]` issued into each output's and sub-chunk's sum (`_sum_index`),
+    read a sub-chunk's rows at a time once the walk is done (`_read_out`): fla_kda's inter-sub-chunk blocks
     (chunk_kda_fwd_kernel_inter_solve_fused, fla-core 0.5.2 ops/kda/chunk_intra.py), each sub-chunk's own
     blocks `own` (`own_pairs.intra_own`'s, the scores' and the system's inverses) read once a chunk."""
     chunk, width, family = call.chunk, call.width, call.family
@@ -385,21 +385,23 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
         row, span = n * chunk, pl.ds(n * chunk, chunk)
         views = pair_views(call, row, h, k_ref, prefix_refs, q_ref=q_ref if scored else None,
                            reads_ref=reads_ref)
-        lefts, raised, separated = staging
+        lefts, raised, formed = staging
 
         def step(index, slots, carry, accumulators):
             del index
             slots.acquire_all()
             # Laid in the family's layout (`Family.tile_of`), as the scan lays it.
-            whole = algebra.separated(*(family.tile_of(tile.refs[0]) for tile in limb_tiles(call, slots)))
+            limbs = tuple(family.tile_of(tile.refs[0]) for tile in limb_tiles(call, slots))
+            whole = algebra.decay_form(limbs, plain=call.plain_decays)
             mosaic.synced(call.interpret)
             for half, value in enumerate(whole):
-                plgpu.store(separated.at[half], value, optimized=False)
+                plgpu.store(formed.at[half], value, optimized=False)
             mosaic.synced(call.interpret)
 
             def at_token(token):
-                """The separated prefix at the chunk's `token`, a column's vectors, from its staged rows."""
-                return tuple(family.columns_of(separated.at[half, token]) for half in (0, 1))
+                """The prefix at the chunk's `token` in its decays' form, a column's vectors, from its staged
+                rows."""
+                return tuple(family.columns_of(formed.at[half, token]) for half in range(len(whole)))
 
             def operand(name):
                 return stream_tile(slots, name, call.given).value().astype(jnp.float32)
@@ -412,7 +414,7 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
             scales = [shrinking if name == "scores" else 1.0 for name in products]
             gated, gated_up = algebra.key_block_pairs([functools.partial(rows, name) for name in products],
                                                       operand("keys"), whole, at_token, chunk=chunk,
-                                                      scales=scales)
+                                                      scales=scales, plain=call.plain_decays)
             held: list = []
             for j in range(later):
                 first = (j + 1) * algebra.SUB
@@ -546,10 +548,10 @@ def _solved(call: Call, totals, inverse_tiles: tuple, solve: tuple, stored: Call
 
 def _sub_chunk_held(call: Call, block: int, outputs: int = 1) -> Held:
     """`_sub_chunk_walk`'s consumer thread at key block `block`: its sums, a sub-chunk's row of pairs an
-    output and later sub-chunk `[SUB, C]`, held across the walk; a step's separated prefix pair, the rows'
-    decay down and each output's gated rows `[C, block]`, then a sub-chunk's keys gated up and their masks
-    beside a product's fragments (`[SUB, block]` against `[block, C]`)."""
-    chunk = call.chunk
+    output and later sub-chunk `[SUB, C]`, held across the walk; a step's prefix in its decays' form
+    (`Call.decay_halves`), the rows' decay down and each output's gated rows `[C, block]`, then a sub-chunk's
+    keys gated up and their masks beside a product's fragments (`[SUB, block]` against `[block, C]`)."""
+    chunk, halves = call.chunk, call.decay_halves
     pairing = _pairing_operand(call)
     paired = product_fragments(call, (pairing, algebra.SUB, block), (pairing, block, chunk),
                                rhs_transposed=True)
@@ -558,8 +560,8 @@ def _sub_chunk_held(call: Call, block: int, outputs: int = 1) -> Held:
     # row and column indices; solving, the substitution's sum, its right side and its rows of the inverse.
     read = [f32(algebra.SUB, chunk)] * (3 + 3 * (outputs > 1)) + masks(algebra.SUB, chunk) * 2
     return Held(carried=carried, phases=(
-        [f32(chunk, block)] * (3 + outputs),
-        [f32(chunk, block)] * 3 + masks(chunk, block) + held_tile(pairing, chunk, block) + paired,
+        [f32(chunk, block)] * (halves + 1 + outputs),
+        [f32(chunk, block)] * (halves + 1) + masks(chunk, block) + held_tile(pairing, chunk, block) + paired,
         read))
 
 
@@ -706,8 +708,9 @@ def pair_streams(call: Call, keys: int, *, queries: bool, reads: bool = False) -
 
 def _sub_chunk_staged(call: Call, keys: int, *, products: tuple[str, ...]) -> tuple:
     """`_sub_chunk_walk`'s staging at key block `keys`: each output's gated rows once, the later sub-chunks'
-    keys gated up (`algebra.key_block_pairs`), and the step's separated prefix, plain (its rows read
-    at the sub-chunks' first tokens); its landings a sub-chunk's row of pairs each output's
+    keys gated up (`algebra.key_block_pairs`), and the step's prefix in its decays' form
+    (`Call.decay_halves`), plain (its rows read at the sub-chunks' first tokens); its landings a sub-chunk's
+    row of pairs each output's
     (`intra_block_stored`). The keys gated up take one buffer every sub-chunk restages where the issuer's
     products are done when issued (mma.sync's, `Family.products_overlap` false), one a sub-chunk where its
     products may still read them as the next is staged: a buffer a sub-chunk held 32 KiB more a program at
@@ -719,8 +722,8 @@ def _sub_chunk_staged(call: Call, keys: int, *, products: tuple[str, ...]) -> tu
     lefts = tuple(staging_tiles(call.family, pairing, (chunk, keys))[0] for _ in products)
     raised = staging_tiles(call.family, pairing,
                            *((chunk, keys),) * (_later(call) if call.family.products_overlap else 1))
-    separated = swizzling.plain((2, chunk, keys), jnp.float32)
-    return (lefts, raised, separated), landing
+    formed = swizzling.plain((call.decay_halves, chunk, keys), jnp.float32)
+    return (lefts, raised, formed), landing
 
 
 def _read_out_staged(call: Call, products: tuple[str, ...]) -> tuple:

@@ -32,7 +32,8 @@ loads), so a program's loads and stores are whole tiles; an aligned call's chunk
 A decay a head's prefix is compensated, a `(hi, lo)` pair in base 2 within each chunk (`algebra.prefix`),
 a rounded call's one fp32 sum (`Call.prefix_limbs`), as fla's and mamba_ssm's chunked cumulative sums; a key
 dimension's is that pair's high half alone, rounded once (`intra._prefix`), as fla_kda reads one fp32
-cumulative sum.
+cumulative sum. A rounded call's decays are each one fp32 exponent (`Call.plain_decays`), as those kernels
+raise them; the accurate forms' each an exact exponent (`algebra.between`, `range_decay`, `raised`).
 
 A 16-bit call's numbers are fla's (`fla_gdn.chunk_gated_delta_rule`'s): the values the launches pass (the
 inverse, `w`, `u`, the memories and the corrected values) and the operands the algebra rounds are in its
@@ -418,6 +419,18 @@ def prefix_limbs(per_key: bool, decay_bound: float | None, chunk: int, dtype, *,
     return 1 if jnp.dtype(dtype).itemsize == 2 else 2
 
 
+def plain_decays(dtype, *, rounded: bool, slope: bool, per_key: bool, alone: bool) -> bool:
+    """Whether a call's decays take one fp32 exponent each (`algebra.plain_decay`: a pair's, a range's and a
+    decay from its chunk's start, forward and backward, `Call.plain_decays`): under the run's fast forms
+    (`rounded`), as fla's and mamba_ssm's chunk kernels raise `exp(g_i - g_j)` of their one fp32 cumulative
+    sum, the reference's arithmetic at its instructions, where the accurate forms keep exact exponents
+    (`algebra.between`, `range_decay`, `raised`) at several instructions an exponent more; and in a call of
+    16-bit operands (`dtype`) a head's slope or a key dimension's decay (`per_key`) that no gradient reaches
+    (`alone`), as fla's `g_gamma` and chunk_kda's forward form them, its exponent's rounding below a 16-bit
+    operand's. An anchored pair's factors (`anchored`'s, either sign) keep their guarded form."""
+    return rounded or ((slope or per_key) and alone and jnp.dtype(dtype).itemsize == 2)
+
+
 def clamps(per_key: bool, decay_bound: float | None, chunk: int, dtype) -> bool:
     """Whether a call's log decays are clamped at `LOG2_DECAY_FLOOR` before their prefix is summed: a decay a
     key dimension's rounded prefix (`prefix_limbs`) that no bound holds within `ROUNDED_PREFIX_REACH`."""
@@ -590,15 +603,15 @@ class Call:
 
     @property
     def plain_decays(self) -> bool:
-        """Whether its forward's decays at most one take one fp32 exponent (`algebra.plain_decay`): a head's
-        slope (`head_slope`) or a key dimension's decay (`per_key`) where no gradient reaches it (`decayed`,
-        or a forward alone's), its operands 16-bit, as fla's `g_gamma` and chunk_kda's forward form them,
-        where a decay a gradient reads takes exact exponents (`algebra.range_decay`) at several instructions
-        an exponent more. The exponent rounded once loses its last bits at a chunk's span of a steep decay,
-        below a 16-bit operand's rounding and not below an fp32 call's, which keeps them; a pair's factors
-        past one (`intra`'s, `anchored`'s) keep their guarded forms."""
-        return ((self.head_slope or self.per_key) and (self.alone or not self.decayed)
-                and jnp.dtype(self.given.dtype).itemsize == 2)
+        """Whether its decays take one fp32 exponent each (`plain_decays`)."""
+        return plain_decays(self.given.dtype, rounded=self.rounded, slope=self.head_slope,
+                            per_key=self.per_key, alone=self.alone or not self.decayed)
+
+    @property
+    def decay_halves(self) -> int:
+        """The arrays a key block's prefix takes in the form its pairs' decays read it (`algebra.decay_form`):
+        its limbs where its decays are plain (`plain_decays`, `prefix_limbs`), else separated, two."""
+        return self.prefix_limbs if self.plain_decays else 2
 
     @property
     def gated_keys(self) -> bool:
@@ -1724,7 +1737,7 @@ def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True,
             # The key blocks' products into one accumulator: an accumulator a block spills at keys 256 wide.
             product = Issuer(call).summed([("intra", block(rows_of, c), block("keys", c).T)
                                            for c in range(width // call.block)])
-            system = algebra.keyed(product, rowed, betas, columns)
+            system = algebra.keyed(product, rowed, betas, columns, plain=call.plain_decays)
             merging = Issuer(call, {"merge": list(merges)})
             # Its merges of their supports alone where its issuer takes one (mma.sync's), none formed else.
             lower = algebra.solved(system, merging, supported=merging.supported if merging.supports else None)
@@ -1743,7 +1756,8 @@ def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True,
                 u = algebra.weighted("apply_u", lower, values.value().astype(held.dtype), betas, issue)
                 held.store(u_ref, u, row, chunk, h * value_width + c * vb, vb, family=family,
                            smem=landing["values" if narrow else "block"])
-            decay = lax.broadcast_in_dim(algebra.raised(*rowed), (chunk, call.block), (0,))
+            decay = lax.broadcast_in_dim(algebra.raised_decay(rowed, plain=call.plain_decays),
+                                         (chunk, call.block), (0,))
             for c in range(width // call.block):
                 w = algebra.weighted("apply_w", lower, block(rows_of, c).value().astype(held.dtype), betas,
                                      issue, decay)

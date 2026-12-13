@@ -147,6 +147,10 @@ class Lane:
     clamped: bool = False
     """Whether its log decays are clamped at its floor before their prefix is summed (`mainloop.Call.clamped`,
     `recurrence_witness.Exponents.of`)."""
+    plain_decays: bool = False
+    """Whether each of its decays is one fp32 exponent (`mainloop.Call.plain_decays`, the run's fast forms'),
+    its prefixes' difference rounded once before exp2 (`recurrence_witness.plain_exp2`), not an exact
+    exponent's (`recurrence_witness.between`)."""
     exp_reach: int = 0
     """`exp`'s reach: the most steps of the fp32 grid its result lies from its correctly rounded value
     (`exp_reach`), an accurate backward's exponential's (`jnp.exp`, no approximation)."""
