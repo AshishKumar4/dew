@@ -237,3 +237,44 @@ def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_pla
     plan = planned(*looped_decoder(room))
     assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, plan
     assert plan["jump"]["jumped"] and plan["jump"]["rung"].get("loop_gathered") is True, plan["jump"]
+
+
+HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 1024).astype(np.int32)}
+"""Sixteen rows of 512 tokens over a vocabulary of 1024: a gated delta net hybrid's activations, its scan's,
+conv's and projections' among them, outweigh its weights."""
+
+
+def hybrid(limit: int, remat: str | None = None, split: int | str = "auto") -> Trainer:
+    """A bf16 decoder of a gated delta net layer beside an attention layer on a compile-only B300."""
+    from dew.registry import models
+
+    delta = {"class": "gated_delta_net", "fields": {
+        "linear_num_key_heads": 4, "linear_num_value_heads": 8, "linear_key_head_dim": 64,
+        "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4}}
+    model = models.build("causal_transformer", vocab_size=1024, emb_features=512, num_layers=2, num_heads=4,
+                         num_kv_heads=2, head_dim=64, mlp_features=1536, max_seq_len=SEQ, dtype="bfloat16",
+                         layer_types=("linear_attention", "attention"),
+                         kinds={"attention": {}, "linear_attention": {"mixer": delta}},
+                         **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
+    return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                   mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
+
+
+def test_a_hybrid_that_fits_whole_replaying_its_recurrence_trains_keeping_it_at_more_microbatches(
+        tmp_path, monkeypatch):
+    """A gated delta net hybrid whose device holds its step whole only where it recomputes its recurrence's
+    scan, conv and projections ('minimal'), and at two microbatches keeping them, plans the update its
+    roofline reads as faster, which keeps them at more microbatches (`FitSearch.lighter`, row 16509): a
+    climb's and a cold forecast's fit read memory alone. An attention decoder, which runs no recurrence,
+    plans as its climb finds (`test_a_tight_start_compiles_second_a_place_that_fits`)."""
+    from dew.nn.backbones.decoder_block import remat_record
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    heavy, light = (need_ahead(hybrid(ROOMY, remat, split), HYBRID_TEXT)
+                    for remat, split in (("minimal", 1), ("minimal_with_scan_and_conv", 2)))
+    assert light <= heavy, (light, heavy)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
+    plan = planned(hybrid(heavy), HYBRID_TEXT)
+    replaying = [remat_record(REMAT_POLICIES[name]) for name in ("minimal", "save_dot_except_mlpwi", "full")]
+    asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
+    assert plan["split"] > 1 and plan["remat"] not in replaying, (plan["split"], plan["remat"], asked)
