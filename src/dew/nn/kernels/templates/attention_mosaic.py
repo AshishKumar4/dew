@@ -482,7 +482,11 @@ class MosaicForward(_Mainloop[Tiles]):
         return hooks, decides, family, scaled, dispatched
 
     def _scaled_in_place(self, residuals: Kept, table) -> bool:
-        return residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
+        """Whether the call's scaled walk rewrites its common walk's outputs in place, launched under a device
+        predicate (`scaled_forward`), else under a branch: a GPU's, whose inactive programs exit at once; not
+        a TPU core's, whose launch pays each grid step its predicate skips, a branch launching none."""
+        return (residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
+                and not targets.tpu(self.launch_target()))
 
     def certified_walk(self, ba: tokamax.BoundArguments, config
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:

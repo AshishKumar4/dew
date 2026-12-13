@@ -175,8 +175,7 @@ def lane_partials(family: mosaic.Family) -> int | None:
     """The lanes a dQ walk's row sums (`gradient.DqSums.residual`, `mass`) stay apart over across its steps:
     a TPU core's (a family budgeting no registers), its tile's blocks of whole lanes added on its vector
     units each step (`lanes_summed`), their lanes summed once past the walk, where a sum across a tile's
-    lanes each step took its cross-lane unit (a v5e's width-128 dQ walk took 3.6 us a step against its
-    dK/dV walk's 1.8, which sums no row); None elsewhere, each step's row summed whole."""
+    lanes each step held its walk on its cross-lane unit; None elsewhere, each step's row summed whole."""
     return None if family.budgets_registers else family.column_unit(jnp.float32)
 
 

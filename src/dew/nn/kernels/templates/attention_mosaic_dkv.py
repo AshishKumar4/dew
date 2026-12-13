@@ -631,8 +631,7 @@ def _keys_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple
 def streams_statistics(family: mosaic.Family) -> bool:
     """Whether a dK/dV walk streams each query tile's `STATISTICS` through its rings beside its queries: a
     TPU core's (a family budgeting no registers), which reads an array in device memory by a blocking copy
-    (`mosaic_tpu._read`), five a step where its rings copy them a step ahead (a v5e's dK/dV walk took 3.96 us
-    a step against its dQ walk's 3.58, which reads its rows once a program, with a product more a step)."""
+    (`mosaic_tpu._read`), five a step that stall its walk, where its rings copy them a step ahead."""
     return not family.budgets_registers
 
 
