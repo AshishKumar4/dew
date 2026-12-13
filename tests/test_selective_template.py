@@ -53,12 +53,18 @@ INTERPRETED = interprets()
 a GPU tier part's prepare states it as the node's GPU runs it (`generation_support.interprets`)."""
 
 
-SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 4),
+STATES = 4 if INTERPRETED else 16
+"""The states a least-width case takes (`SHAPES`): natively Mamba's sixteen; interpreted four, the fewest whose
+rows the forward's bulk copies take whole, each state a thread's own loop step as sixteen are, the same code
+(the interpreter walks a state loop a callback an access: 229 of a forked cell's 379 cold CPU-s at sixteen, a
+CPU profile)."""
+
+SHAPES = {"interpreted": (1, 70, 256, STATES), "planned": (1, 512, 128, 4),
           "falcon-mamba-7b": (2, 2048, 8192, 16)}
-"""Each case's rows, tokens, channels and states: a ragged chunk over two channel blocks, a channel block of
-512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`) at four states, the
-fewest whose rows the forward's bulk copies take whole (a variant's tiles set which thread and block take a
-token, never a state), and Falcon Mamba 7B's widths."""
+"""Each case's rows, tokens, channels and states: a ragged chunk over two channel blocks (`STATES`), a channel
+block of 512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`) at four
+states (a variant's tiles set which thread and block take a token, never a state), and Falcon Mamba 7B's
+widths."""
 
 
 ATOMIC = "the selective scan's B and C gradients sum by atomic adds (4448)"
@@ -219,15 +225,13 @@ def _forked_arms(layout: str, dtype):
     return jax.jit(with_gradients(template)), jax.jit(with_gradients(reference))
 
 
-def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16, channels: int | None = None,
-                                                states: int | None = None):
+def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16, channels: int | None = None):
     """`FORKED[layout]` through the template (`selective_scan`'s `forked`): its output, the row's last state
     and every input's gradient, its given states' included, on par from float64 with the portable scan's
     forked path (`dew.nn.mixers.mamba.selective_scan`'s), over check 1's fewest draws (row 5288), its
-    `channels` and `states` the interpreted shape's where None."""
-    _, length, shaped, held_states = SHAPES["interpreted"]
+    `channels` the least-width shape's where None."""
+    _, length, shaped, states = SHAPES["interpreted"]
     channels = shaped if channels is None else channels
-    states = held_states if states is None else states
     rows = len(FORKED[layout][0])
     template, reference = _forked_arms(layout, dtype)
 
@@ -240,8 +244,7 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
         dfinal = rng.standard_normal((rows, channels, states)).astype(np.float32)
         return (*inputs, given, (dy, dfinal))
 
-    suffix = "".join(f", {n} {what}" for n, full, what in ((channels, shaped, "channels"),
-                                                          (states, held_states, "states")) if n != full)
+    suffix = "" if channels == shaped else f", {channels} channels"
     assert_as_exact(template, reference, draws,
                     f"the selective template, a forked call, {layout}{suffix}", seeds=FORKED_SEEDS[layout],
                     truth_fn=reference)
@@ -257,11 +260,8 @@ def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
     channels: its backward interprets a program a row's channel, and at the shape's 256 a draw took 621 s
     of a CI task (row 6294), 99 s on an idle host against 50 at 128. A forked slot's reads and stores take
     the program's columns as its other operands do, which the unforked sites hold over two blocks; the GPU
-    flow runs it at 256 (tests/test_gpu_recurrence.py). Its four states each a thread's own loop step, as
-    sixteen are, the slots' reads and stores of every state the same code (a state loop the interpreter
-    walked a callback an access, 229 of the cell's 379 cold CPU-s at sixteen, a CPU profile); the
-    GPU flow runs sixteen."""
-    the_template_is_as_exact_over_a_forked_call(layout, channels=128, states=4)
+    flow runs it at 256 (tests/test_gpu_recurrence.py), at sixteen states (`STATES`)."""
+    the_template_is_as_exact_over_a_forked_call(layout, channels=128)
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -542,8 +542,8 @@ def test_the_selective_scan_through_its_dispatch_is_as_exact_as_its_reference(fo
     a call hands them over: its output and every input's gradient on par from float64 with its reference's
     (`held_to`: mamba_ssm's on a GPU, the portable scan's interpreted) over drawn fp32 operands, `C` drawn
     in `c_dtype` (check 1), one row of a ragged chunk over two channel blocks (KT5: no route held, the
-    scan's behaviour)."""
-    shape = SHAPES["interpreted"]
+    scan's behaviour), at Mamba's 16 states (`ROUTE_CASES`)."""
+    shape = (*SHAPES["interpreted"][:3], 16)
 
     def draws(seed):
         (x, dt, a, b, c, skip), _, dy = draw(jnp.float32, seed, *shape, packed=False)
