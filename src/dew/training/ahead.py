@@ -1508,7 +1508,7 @@ class LaterPlans:
     host-master or rollout run, one that tunes its kernels or runs PGLE plans its phases at their
     boundaries."""
 
-    def __init__(self, futures: Mapping[int, Future[tuple[Hashable, Release] | None]],
+    def __init__(self, futures: Mapping[int, Future[Speculated]],
                  stop: threading.Event, pool: concurrent.futures.ThreadPoolExecutor) -> None:
         self.futures, self._stop, self._pool = dict(futures), stop, pool
 
@@ -1541,18 +1541,26 @@ class LaterPlans:
         # hold per thread), its context variables copied.
         entered = carried()
 
-        def planned(phase: int) -> tuple[Hashable, Release] | None:
+        def planned(phase: int) -> Speculated:
             # `seen` is this one thread's alone, its phases planned in their order.
             if stop.is_set():
                 return None
-            laid = laid_like(trainer, batch, phase)
-            device = split_fields(laid)[0]
-            held = trainer.phase_passes.key_of(laid, batch_signature(device))
+            try:
+                laid = laid_like(trainer, batch, phase)
+                device = split_fields(laid)[0]
+                held = trainer.phase_passes.key_of(laid, batch_signature(device))
+            except Exception as unlaid:
+                # The first batch laid out as the phase's (`laid_like`) is a guess its own steps may not take
+                # (a field the phase alone supplies): it keys no step, so no boundary takes its failure.
+                return None, unlaid
             if held in seen:
                 return None
             seen.add(held)
-            with entered():
-                return held, _phase_plan(trainer, shapes, device, phase)
+            try:
+                with entered():
+                    return held, _phase_plan(trainer, shapes, device, phase)
+            except Exception as failed:
+                return held, failed
 
         later = range(first + 1, phases)
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
@@ -1569,19 +1577,23 @@ class LaterPlans:
         (`FitSearch.executables`), are there for the boundary's plan: what drops every one of them but those
         the boundary's plan takes, which the boundary calls once it takes one
         (`FitSearch.released_unplanned`). None where the phase's step was planned by an earlier phase of it,
-        or is not of `key` (its programs dropped). A plan that failed raises its failure here, at the boundary
-        that would have planned it: planning it again there would fail alike or hide why it failed."""
+        or is not of `key` (its programs dropped, or its failure: a guess at another step's). A plan of `key`
+        that failed raises its failure here, at the boundary that would have planned it: planning it again
+        there would fail alike or hide why it failed."""
         future = self.futures.pop(phase, None)
         if future is None:
             return None
         made = future.result()
         if made is None:
             return None
-        held, release = made
+        held, planned = made
         if held != key:
-            release(None)
+            if not isinstance(planned, BaseException):
+                planned(None)
             return None
-        return release
+        if isinstance(planned, BaseException):
+            raise planned
+        return planned
 
     def stopped(self) -> None:
         """Every phase's plan waited for as the run ends, one not begun never begun, one that failed said,
@@ -1591,15 +1603,22 @@ class LaterPlans:
         for phase, future in self.futures.items():
             if future.cancel():
                 continue
-            if (error := future.exception()) is not None:
-                _log.warning("planning data phase %d's step off the loop failed: %r", phase, error)
-            elif (made := future.result()) is not None:
-                made[1](None)
+            if (made := future.result()) is None:
+                continue
+            if isinstance(failed := made[1], BaseException):
+                _log.warning("planning data phase %d's step off the loop failed: %r", phase, failed)
+            else:
+                failed(None)
         self.futures.clear()
         self._pool.shutdown(wait=True)
 
 
 type Release = Callable[[Planned | None], None]
+
+type Speculated = tuple[Hashable | None, Release | Exception] | None
+"""A later phase's plan off the loop (`LaterPlans`): its key and what drops its programs, or the failure that
+planned it none, the key None where its batch, laid out from the first, keyed no step; None where an earlier
+phase of its key planned it or the run stopped first."""
 """What drops every program a later phase's plan off the loop held (`FitSearch.released_unplanned`) but the
 plan its boundary took, all of them where none (a phase its run never reached)."""
 

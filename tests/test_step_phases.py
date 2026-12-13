@@ -1628,17 +1628,26 @@ def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_wh
 
 def test_a_later_phases_plan_that_failed_off_the_loop_raises_its_failure_at_its_boundary():
     """A later phase's plan that failed on its planning thread raises its own failure at the boundary that
-    takes it (`LaterPlans.waited`), never planned again there behind a warning."""
+    takes its step (`LaterPlans.waited`), never planned again there behind a warning; a failure keyed to
+    another step (a guess at the phase's batch its own steps did not take) is no boundary's, which plans
+    its own."""
     import concurrent.futures
 
     from dew.training.ahead import LaterPlans
 
-    failed: concurrent.futures.Future = concurrent.futures.Future()
-    failed.set_exception(RuntimeError("the phase's own failure"))
-    later = LaterPlans({1: failed}, threading.Event(), concurrent.futures.ThreadPoolExecutor(1))
+    def later(planned) -> LaterPlans:
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        future.set_result(planned)
+        return LaterPlans({1: future}, threading.Event(), concurrent.futures.ThreadPoolExecutor(1))
+
+    failed = later(("its key", RuntimeError("the phase's own failure")))
     with pytest.raises(RuntimeError, match="the phase's own failure"):
-        later.waited(1, "its key")
-    later.stopped()
+        failed.waited(1, "its key")
+    failed.stopped()
+    guessed = later((None, KeyError("a field the phase alone supplies")))
+    assert guessed.waited(1, "its key") is None
+    guessed.stopped()
+
 
 class _Gate:
     """A gate the test holds: what is asked through it (`asked`) waits until it opens (`opened`), as a stream
