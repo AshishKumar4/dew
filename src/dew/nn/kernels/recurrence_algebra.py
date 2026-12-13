@@ -34,11 +34,11 @@ from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
 from dew.nn.precision import (
-    EXACT_FLOAT32,
     at_least_fp32,
     biased,
     compensated_add,
     compensated_sum,
+    exact_float32,
     float32_einsum,
     float64_summed,
     power2,
@@ -50,24 +50,28 @@ from dew.nn.precision import (
     two_sum,
     uncontracted,
 )
+from dew.nn.precision_values import effective_precision
 from dew.nn.sharding import unbroadcast
 
 Issue = Callable[[str, "Operand", "Operand"], jax.Array]
 """A mainloop's product: `issue(name, left, right)` is `left @ right` over the last two axes, in the
 mainloop's own dot, `name` the product its launch's issuer stages it as."""
 
-STATE_PRECISION = EXACT_FLOAT32
-"""The precision the portable math's products take: a chunk's products carry the recurrent state, whose
-rounding every later chunk reads compounded, so IEEE float32 (`dew.nn.precision.EXACT_FLOAT32`) whatever JAX's
-configured precision, whose default runs an fp32 product as TF32 on a GPU, far coarser than the fp32
-recurrence. It is the reference the template's
-forms are held to; TF32 stays where the run's default numerics put it, in the ports and the fast forms. A
-`Precision`, not a dot algorithm derived for it (`dew.algebra.error.product_precision`): XLA routes a dot to
-an emitter by its shape, and its CPU's elemental emitter takes no named algorithm (row 5473)."""
+def state_precision() -> jax.lax.PrecisionLike:
+    """The precision the portable math's products take, read at the call (`precision.exact_float32`) and
+    resolved (`precision_values.effective_precision`): under the run's fast forms at the default precision
+    HIGH, TF32 on a GPU, whose reads of the recurrent state round it to 10 bits where fla's chunk kernels
+    round it to bf16's 8 before every product that reads it; under the accurate forms IEEE float32; under a
+    configured precision above the default the configured one (the test lane's 'highest', where the
+    template's forms are held to it), so a form derived at one (`dew.algebra.scan._derived_form`) is never
+    another's. A `Precision`, not a dot algorithm derived for it (`dew.algebra.error.product_precision`): XLA
+    routes a dot to an emitter by its shape, and its CPU's elemental emitter takes no named algorithm (row
+    5473)."""
+    return effective_precision(exact_float32(None))
 
 
 def portable(name: str, left, right):
-    """XLA's product, the portable math's issuer: `left @ right` at `STATE_PRECISION`, a CPU's float32
+    """XLA's product, the portable math's issuer: `left @ right` at `state_precision`, a CPU's float32
     products summed in float64 and rounded once in every process (`float64_summed`); the portable math takes
     its operands in at least float32 (`recurrence_chunk.xla_mainloop`), a `Transposed` one transposed.
     Summed in XLA:CPU's float32 order, its state and readout contractions put the delta rule's final memory
@@ -76,14 +80,14 @@ def portable(name: str, left, right):
     del name
     left, right = (jnp.swapaxes(x.value, -1, -2) if isinstance(x, Transposed) else
                    x.value if isinstance(x, Exact) else x for x in (left, right))
-    return float64_summed(functools.partial(jnp.matmul, precision=STATE_PRECISION), left, right)
+    return float64_summed(functools.partial(jnp.matmul, precision=state_precision()), left, right)
 
 
 def portable_einsum(subscripts: str, *operands):
-    """`portable`'s product written as an einsum (`float32_einsum`) at `STATE_PRECISION`: the portable math's
+    """`portable`'s product written as an einsum (`float32_einsum`) at `state_precision`: the portable math's
     contractions that carry or read the recurrent state (the derived scan's pairs, a selective scan's read, a
     sharded span's entering memory) where no `left @ right` states them."""
-    return float32_einsum(subscripts, *operands, precision=STATE_PRECISION)
+    return float32_einsum(subscripts, *operands, precision=state_precision())
 
 
 def suffix_sums(x: jax.Array) -> jax.Array:

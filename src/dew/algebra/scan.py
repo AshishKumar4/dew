@@ -837,22 +837,21 @@ def _form(extents: linear_scan.Extents, corrected: bool,
     and extracted by the
     work-span model under XLA's schedule (`linear_scan.derive`) on the target the trace compiles for, which
     prices the forms (`cost.pricing_key`, `cost.product_work`): different prices require a new derivation. Its
-    products are priced at the precision they run at (`_portable`'s, IEEE float32 whatever the configured
-    one), so the configured precision is no fact of the form."""
+    products are priced at the precision they run at, the portable math's (`_portable`'s, read at the call:
+    `recurrence_algebra.state_precision`), a fact of the form."""
+    from dew.nn.kernels import recurrence_algebra
+
     return _derived_form(extents, corrected, cost.pricing_key(setting.target()), ALGEBRA.value.checked,
-                         saturation)
+                         saturation, recurrence_algebra.state_precision())
 
 
 @functools.cache
 def _derived_form(extents: linear_scan.Extents, corrected: bool, target, checked: bool,
-                  saturation: engine.Saturation) -> linear_scan.Form:
+                  saturation: engine.Saturation, precision: jax.lax.PrecisionLike) -> linear_scan.Form:
     """`_form`'s, once for each of its facts, `checked` whether the extractor oracle holds its extraction
-    (`Passes.checked`)."""
-    from dew.nn.kernels import recurrence_algebra
-
-    return linear_scan.derive(extents, corrects=corrected, schedule=cost.fused(target),
-                              precision=recurrence_algebra.STATE_PRECISION, saturation=saturation,
-                              checked=checked)
+    (`Passes.checked`), its products at the portable math's `precision`."""
+    return linear_scan.derive(extents, corrects=corrected, schedule=cost.fused(target), precision=precision,
+                              saturation=saturation, checked=checked)
 
 
 def _magnitude(bound: float | tuple[float, float] | None) -> float | None:
@@ -982,7 +981,7 @@ def _plain(name: str, left, right):
     del name
     from dew.nn.kernels import recurrence_algebra
 
-    return jnp.matmul(left, right, precision=recurrence_algebra.STATE_PRECISION)
+    return jnp.matmul(left, right, precision=recurrence_algebra.state_precision())
 
 
 def _prepared(form: linear_scan.Form, tokens: Mapping, decays: _Decays, issue: Callable) -> dict:
@@ -1575,7 +1574,7 @@ def _issued(name: str, left, right):
 
 def _portable(left, right):
     """`left @ right` as the portable math issues it (`recurrence_algebra.portable`, at its
-    `STATE_PRECISION`): the derived scan's products carry the recurrent state."""
+    `state_precision`): the derived scan's products carry the recurrent state."""
     # The template's algebra imports the compile point, which imports this package: read at a call.
     from dew.nn.kernels import recurrence_algebra
 

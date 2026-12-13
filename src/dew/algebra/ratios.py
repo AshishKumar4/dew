@@ -97,7 +97,7 @@ class Ratio:
     """Its plain first derivative's contraction's product (`_contracted`), the `(name, value)` keywords of
     `precision.float32_einsum` its site's own dot takes (its precision and preferred element type, sorted),
     so a scaled product's first derivative runs the realization's dot, summed as it sums; none, the state's
-    (`recurrence_algebra.STATE_PRECISION`)."""
+    (`recurrence_algebra.state_precision`)."""
     owed: bool = False
     """Its plain first derivative's products each rounded once, their coefficients' powers of two owed in
     their exponents (`_owed`: `float_bits.owed_product`), a scale's site's (`templates.gemm.factored`'s):
@@ -586,11 +586,11 @@ def _contracted(laid: list, form: Ratio, domain: tuple[int, ...]) -> jax.Array |
     account: an operand kept for the domain's extent alone multiplies nothing). Terms sharing one coefficient
     are summed in one contraction and scaled after, JAX's derivative of a scaled product bitwise. None for
     terms of several structures, and for operands holding one axis placed apart (`_split_apart`)."""
-    from dew.nn.kernels.recurrence_algebra import STATE_PRECISION
+    from dew.nn.kernels.recurrence_algebra import state_precision
     from dew.nn.precision import float32_einsum
 
     def plain_einsum(subscripts, *parts):
-        return float32_einsum(subscripts, *parts, **(dict(form.einsum) or {"precision": STATE_PRECISION}))
+        return float32_einsum(subscripts, *parts, **(dict(form.einsum) or {"precision": state_precision()}))
 
     def portable_einsum(subscripts, *parts):
         if form.guarded:
