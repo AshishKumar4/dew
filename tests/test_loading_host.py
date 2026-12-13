@@ -133,6 +133,29 @@ def test_a_loading_worker_is_measured_as_one_of_its_processes_would_hold_its_mai
     assert workers.worker_start()[1] == workers.WORKER_PROCESS_BYTES
 
 
+def test_a_host_where_no_process_may_start_reads_in_its_process(main_module, monkeypatch):
+    """Where the host refuses a process its start (a sandbox's: the live site's training contexts), the
+    measure of a loading worker's start says none ever starts, and automatic loading reads in the run's
+    process rather than fail the run (2026-12-13: the refused measure failed every training cell of the live
+    site)."""
+    import grain.python as pygrain
+    import numpy as np
+
+    from dew.data import Loading
+
+    main_module("")
+
+    def refused(*arguments, **options):
+        raise PermissionError(1, "Operation not permitted", sys.executable)
+
+    monkeypatch.setattr(workers.subprocess, "run", refused)
+    started, held = workers.worker_start()
+    assert started == float("inf") and held == workers.WORKER_PROCESS_BYTES
+    records = pygrain.MapDataset.source([{"x": np.zeros(4, np.float32)}] * 64).to_iter_dataset()
+    host = Host(64, 2 * 2**30)
+    assert Loading(workers="auto", host=host).resolved(records, reads=1, batches=10**9).workers == 0
+
+
 def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
     """A worker's own bytes count against the memory budget in full (`Loading.resolved`): where one holds
     a quarter of the budget, at most four workers start, whatever the CPUs."""
