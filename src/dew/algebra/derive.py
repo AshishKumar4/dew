@@ -958,7 +958,7 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
     _register_local_opaques(graph, region, derivation.walking, bound)
     graph.run(_sets().plain.saturate())
     reductions = _walked_reductions(graph, region, ref)
-    if tile.declaration.lag is not None and not _lag_cancels(region, reductions):
+    if tile.declaration.lag is not None and not _lag_cancels(region, reductions, tile.declaration.lag):
         raise Refused(f"a walk lagging its maximum by {tile.declaration.lag} returns that maximum, or reads "
                       "it in an output other than a quotient of two of its walked sums, which its lagging "
                       "anchor leaves stale")
@@ -1554,51 +1554,67 @@ def _moved(primitive, params, before: tuple) -> list[tuple[int, int]]:
 
 
 def _laid_off(term: Term) -> Term:
-    """`term` past the casts and layouts that make it, which change nothing it holds."""
-    while True:
-        if (converted := terms.args_of(term, Term.convert)) is not None:
-            term = converted[0]
-        elif (laid := terms.args_of(term, Term.shaped)) is not None:
-            term = laid[0]
-        else:
-            return term
+    """`term` past the casts and layouts that make it, which change nothing it holds (`_peeled`'s term)."""
+    return _peeled(term)[0]
 
 
 def _guarded_total(term: Term, sums: set[Hashable], zero: Callable[[Term], bool]) -> Term | None:
     """The total an empty row's guard (`term`) selects: `jnp.where(total == 0, 1, total)` (or `total != 0`,
     its cases the other way), the total a walked sum (of `sums`, by key) of exponentials alone, which is zero
     only where its row is empty at any anchor (its largest weight 1 at the true maximum, at least 1 at one
-    lagging within the lag), its exact comparison with zero (`zero`), and the literal taken just where it is
-    zero; None for any other term. A comparison with another value (`total > 2`), or a total of other values
-    (a contraction zero over zero values), reads the anchor's scale: the lag would move its rows."""
+    lagging within the lag), its exact comparison with zero (`zero`) of the very value it selects, laid out
+    alike (`_peeled`: each entry compares the entry it selects), and the literal taken just where it is
+    zero; None for any other term. A comparison with another value (`total > 2`), of another layout of the
+    total (`where(A.T == 0, 1, A)`: another row's), or a total of other values (a contraction zero over zero
+    values), reads the anchor's scale: the lag would move its rows."""
     selected = terms.args_of(term, Term.select)
-    compared = None if selected is None else terms.args_of(_laid_off(selected[0]), Term.compare)
-    if selected is None or compared is None:
+    if selected is None:
+        return None
+    condition, outer = _peeled(selected[0])
+    compared = terms.args_of(condition, Term.compare)
+    if compared is None:
         return None
     otherwise, chosen = selected[1:]
-    left, right = _laid_off(compared[0]), _laid_off(compared[2])
-    total = right if zero(left) else left if zero(right) else None
+    left, right = compared[0], compared[2]
+    tested = right if zero(_laid_off(left)) else left if zero(_laid_off(right)) else None
     taken = {"eq": (chosen, otherwise), "ne": (otherwise, chosen)}.get(terms.text(compared[1]))
-    if total is None or taken is None or terms.key(total) not in sums:
+    if tested is None or taken is None or terms.made_by(_laid_off(taken[0])) != terms.ref(Term.literal):
+        return None
+    (total, laid), (held, inner) = _peeled(taken[1]), _peeled(tested)
+    if terms.key(total) not in sums or terms.key(held) != terms.key(total) or laid != outer + inner:
         return None
     reduced = terms.args_of(total, Term.reduce)
-    if (reduced is None or terms.text(reduced[1]) != "sum"
-            or terms.made_by(_laid_off(taken[0])) != terms.ref(Term.literal)
-            or terms.key(_laid_off(taken[1])) != terms.key(total)):
+    if reduced is None or terms.text(reduced[1]) != "sum":
         return None
     exponential = terms.args_of(_laid_off(reduced[0]), Term.unary)
     return taken[1] if exponential is not None and terms.text(exponential[1]) in ("exp", "exp2") else None
 
 
-def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...]) -> bool:
+def _peeled(term: Term) -> tuple[Term, tuple]:
+    """`term` past the casts and layouts that make it, and each of them, outermost first: two values of one
+    term laid out by the same steps hold it alike at every entry."""
+    steps = []
+    while True:
+        if (converted := terms.args_of(term, Term.convert)) is not None:
+            steps.append(("convert", terms.integer(converted[1])))
+            term = converted[0]
+        elif (laid := terms.args_of(term, Term.shaped)) is not None:
+            steps.append(("shaped", terms.text(laid[1]), terms.integer(laid[2])))
+            term = laid[0]
+        else:
+            return term, tuple(steps)
+
+
+def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float) -> bool:
     """Whether a walk may lag its maxima (`Reduction.lag`): every output that reads one is a quotient of two
     of its walked sums carrying one scale of the lagging anchor at each entry, which cancels: each side reads
     the maxima through the same exponentials alone, as factors, each exponential's axes placed alike in the
     quotient (`_Anchored.scale`), the denominator past an empty row's guard (`_guarded_total`); a maximum
     returned, read by an output any other way (its log-sum, an unnormalized sum), or sums of different
     anchors, exponents, scales or rows (`S(x) / S(y)`, `s[:, None] / s[None, :]`) would read the stale
-    anchor."""
-    anchored = _Anchored(region, reductions)
+    anchor. A cast on a side holds its scale where it holds the side's values where the anchor lags (by
+    `lag`, `_Anchored.holds`): a narrowing one of a walked sum would overflow there."""
+    anchored = _Anchored(region, reductions, lag)
 
     def cancels(output: Term) -> bool:
         if not anchored.reads(output):
@@ -1624,8 +1640,9 @@ class _Anchored:
     """What a walk's terms read of its maxima (`_lag_cancels`): whether a term reads one (`reads`), and the
     scale a lagging anchor leaves on it (`scale`, `side`)."""
 
-    def __init__(self, region: terms.Region, reductions: tuple[Term, ...]):
+    def __init__(self, region: terms.Region, reductions: tuple[Term, ...], lag: float):
         self.region = region
+        self.lag = lag
         self.maxima = {terms.key(term) for term in reductions if _role(term) == "max"}
         self.sums = {terms.key(term) for term in reductions if _role(term) != "max"}
         self.shapes = {terms.key(term): shape for term, shape in region.shapes}
@@ -1646,9 +1663,11 @@ class _Anchored:
 
     def moved(self, term: Term) -> tuple[Term, list[int | None] | None] | None:
         """A cast's or a layout's operand, with where each of its axes lands in `term` (`_axis_moves`; None
-        where the layout moves one of more than one entry otherwise); None for any other term."""
+        where the layout moves one of more than one entry otherwise, or the cast holds not its operand's
+        range scaled by the lag, `holds`); None for any other term."""
         if (converted := terms.args_of(term, Term.convert)) is not None:
-            return converted[0], list(range(len(self.shapes[terms.key(term)])))
+            axes: list[int | None] = list(range(len(self.shapes[terms.key(term)])))
+            return converted[0], axes if self.holds(converted[0], term) else None
         if (laid := terms.args_of(term, Term.shaped)) is None:
             return None
         operand, (moves,) = laid[0], self.moves(terms.integer(laid[2])) or ([],)
@@ -1657,6 +1676,71 @@ class _Anchored:
                                             for to, size in zip(moves, before, strict=True)):
             return operand, None
         return operand, moves
+
+    def holds(self, operand: Term, cast: Term) -> bool:
+        """Whether `cast` holds every value `operand` takes where the anchor lags: to a float as wide (its
+        largest value at least the operand's), or `operand` an anchored weight (`weighed`: at most 1 at the
+        true maximum, at most the lag's powers past it where the anchor lags) cast to a float whose reach
+        holds those powers. A walked sum, or any value made of one, is a whole walk's accumulation no tile
+        bounds: a narrowing cast of it may overflow where the anchor lags (`s / s.astype(float16)`)."""
+        source, target = (self.region.dtypes.get(terms.key(each)) for each in (operand, cast))
+        if target is None or not jnp.issubdtype(target, jnp.floating):
+            return False
+        if source is not None and jnp.issubdtype(source, jnp.floating) and (
+                jnp.finfo(target).max >= jnp.finfo(source).max):
+            return True
+        powers = self.weighed(_laid_off(operand))
+        return powers is not None and math.ceil(powers) + 1 <= engine.reach_of(target)
+
+    def weighed(self, term: Term) -> float | None:
+        """The powers of two past 1 the anchored weight `term` reaches where the anchor lags: an exponential
+        of a value less the maximum it is walked against along its own rows (`exp(x - max(x))`, the maximum
+        floored at a literal or not: at most 1 at the true maximum), times a positive literal `c` or not,
+        reaching `lag c` of the exponential's units past 1; None for any other term (`exp((x + 4) -
+        max(x))` reaches past 1 at the true maximum)."""
+        exponential = terms.args_of(term, Term.unary)
+        if exponential is None or terms.text(exponential[1]) not in ("exp", "exp2"):
+            return None
+        argument, factor = _laid_off(exponential[0]), 1.0
+        product = terms.args_of(argument, Term.binary)
+        if product is not None and terms.text(product[1]) == "mul":
+            scaled = [(self.positive(scale), other) for scale, other in ((product[2], product[0]),
+                                                                         (product[0], product[2]))]
+            found, other = next((each for each in scaled if each[0] is not None), (None, argument))
+            if found is None:
+                return None
+            factor, argument = found, _laid_off(other)
+        difference = terms.args_of(argument, Term.binary)
+        if difference is None or terms.text(difference[1]) != "sub":
+            return None
+        value, anchor = difference[0], difference[2]
+        axes: list[int | None] = list(range(len(self.shapes[terms.key(anchor)])))
+        while (step := self.moved(anchor)) is not None and step[1] is not None:
+            anchor, axes = step[0], [None if axis is None else axes[axis] for axis in step[1]]
+        floored = terms.args_of(anchor, Term.binary)
+        if floored is not None and terms.text(floored[1]) == "max":
+            anchor = next((side for side, other in ((floored[0], floored[2]), (floored[2], floored[0]))
+                           if terms.made_by(_laid_off(other)) == terms.ref(Term.literal)), None)
+            if anchor is None:
+                return None
+        reduced = terms.args_of(anchor, Term.reduce)
+        if (reduced is None or terms.key(anchor) not in self.maxima or terms.text(reduced[1]) != "max"
+                or terms.key(reduced[0]) != terms.key(value)):
+            return None
+        summed = set(terms.integers(reduced[2]))
+        if axes != [axis for axis in range(len(self.shapes[terms.key(value)])) if axis not in summed]:
+            return None
+        units = 1.0 if terms.text(exponential[1]) == "exp2" else math.log2(math.e)
+        return self.lag * factor * units
+
+    def positive(self, term: Term) -> float | None:
+        """The largest value of `term`, a literal of positive values alone; None for any other term."""
+        literal = terms.args_of(_laid_off(term), Term.literal)
+        if literal is None:
+            return None
+        values = np.asarray(self.region.literals[terms.integer(literal[0])], np.float64)
+        held = values.size and np.all(values > 0) and np.all(np.isfinite(values))
+        return float(values.max()) if held else None
 
     def moves(self, index: int) -> tuple[list[int | None], ...] | None:
         primitive, params = self.region.params[index]
