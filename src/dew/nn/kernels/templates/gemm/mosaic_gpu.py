@@ -1411,7 +1411,11 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     # copy's box, which TMA bounds (`Family.copy_extent`: an H100's 384 x 64 forward of a 200-deep call failed
     # to lower); a partial width's copies are the matrix's one-tile blocks and each consumer's output share.
     tall = family.copy_extent is not None and tiles.block_m > family.copy_extent
-    return (bounded and not gathered and tiles.block_k == one and not tall,
+    # A cluster's copy of the rows' block is multicast in halves, each one half its depth's swizzled tile:
+    # its partial depth's untiled view is no whole tile of the half (an H100's 64 x 32 pair over a 200-deep
+    # dense forward failed to lower: "a multiple of its tiling 32, but got 200"), so it is padded.
+    paired = tiles.cluster > 1
+    return (bounded and not gathered and tiles.block_k == one and not tall and not paired,
             bounded and not scattered and (transpose_rhs or tile_columns(tiles, family) == one))
 
 
