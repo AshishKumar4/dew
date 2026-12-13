@@ -1043,7 +1043,7 @@ def test_a_stored_expert_primal_holds_every_order():
                         axis_name="bank")(kernel.reshape(2, 8, 4))[0]
 
     def stored(x, kernel, weights):
-        whole = bank(kernel, lambda shard, spec: moe._gather_bank(shard, spec, jnp.bfloat16))
+        whole = bank(kernel, lambda shard, spec: gathered_whole(shard, spec, jnp.bfloat16))
         return moe._stored_primal(run, x, indices, {"kernel": whole}, weights)
 
     def plain(x, kernel, weights):

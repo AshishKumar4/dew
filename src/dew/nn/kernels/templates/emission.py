@@ -2436,7 +2436,7 @@ def held_of(kernel, target: targets.GpuTarget) -> int | None:
     compiled it: as many as its register file holds at the most registers its compile lets a thread take
     (its `min_blocks_per_sm` programs' share, at most 255, `resources.thread_share`), at least those, within
     `Multiprocessor.resident_blocks` and `resident_threads`; one whose roles raise their registers
-    (setmaxnreg) takes its residency's share whole (`resources.RAISES_HONORED`), so holds its
+    (setmaxnreg) takes its residency's share whole, so holds its
     `min_blocks_per_sm` alone, and one of few threads holds more whatever its registers. Reads no shared
     memory, which a caller's plan bounds (`resident_at`). A Pallas Triton launch's: at most those its
     threads, blocks and live registers leave room for (`_triton_held`); None for another backend's."""

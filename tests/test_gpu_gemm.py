@@ -48,7 +48,8 @@ def _fused_projection_training():
     def native(x, params):
         normalized = rms_normalized(x, params["norm"], 1e-6, x.dtype, scale_offset=False,
                                     scale_after_cast=False, fp32_statistics=True, implementation="xla")
-        projected = fused_gemm.fusible_gemm(normalized, params["weight"].astype(x.dtype), groups)
+        projected = fused_gemm.product(normalized, params["weight"].astype(x.dtype), groups,
+                                        out_dtype=jnp.float32)
         return jax.nn.silu(projected + params["bias"]) + x[:, :width].astype(jnp.float32)
 
     def reference(x, params):

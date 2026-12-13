@@ -999,45 +999,48 @@ class UncountedStepped(Uncounted):
     """`Uncounted` as a launch of its own identity, certified first by its own test."""
 
 
+@pytest.fixture(scope="module")
+def stepped_projection(tmp_path_factory):
+    """Both traces start from the same compiled spill. Build under the test's active oracle settings."""
+    @functools.cache
+    def prepare():
+        store = str(tmp_path_factory.mktemp("stepped"))
+        op = UncountedStepped()
+        devices, step, operands = _paired(op)
+        with tuning.verdicts_kept_in(store), _on_an_h100(devices):
+            owned_program(step).compiled(*operands)
+            [(_, tile, _)] = report.refusal_snapshot()
+        pinned = functools.partial(paired_projection, op.replace(config=tile))
+        return store, devices, operands, step, pinned
+
+    return prepare
+
+
 @COMPILE_ONLY
 @lowers("sm90")
 @pytest.mark.parametrize("given", [False, True], ids=["derived", "given-then-derived"])
-def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_launched_it(given):
-    """A program traced again within its own refusals scope reads the first trace's verdict, steps past the
-    refused tile in place and is traced once (`report.refusals_held`); a program given the refused tile as its
-    config is traced again, where the call now refuses it (`Unpinnable`)."""
+def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_launched_it(
+        given, stepped_projection):
+    """Reading an earlier refusal needs no retrace unless this program launched the refused tile."""
+    store, devices, operands, step, pinned = stepped_projection()
+    traced = []
 
     def added(x_ref, o_ref):
         o_ref[...] = x_ref[...] + 1.0
 
-    op = UncountedStepped()
-    devices, step, operands = _paired(op)
-    traced = []
+    def counted(x, gate, up):
+        traced.append(1)
+        # Give the refused tile first, then derive a tile beside an unrelated Pallas call.
+        launched = pinned(x, gate, up) if given else 0
+        unlaunched = pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+                                    compiler_params=pltriton.CompilerParams(num_warps=1, num_stages=1))(
+            jnp.zeros((16, 128), jnp.float32))
+        return launched + step(x, gate, up), unlaunched
 
-    with tempfile.TemporaryDirectory() as store, tuning.verdicts_kept_in(store):
-        with _on_an_h100(devices):
-            owned_program(step).compiled(*operands)
-            [(_, tile, _)] = report.refusal_snapshot()
-        pinned = functools.partial(paired_projection, op.replace(config=tile))
-
-        def counted(x, gate, up):
-            traced.append(1)
-            # Given the tile first, its call launching it before the derived call reads its verdict; beside
-            # them a Pallas call of no launch, which names none.
-            launched = pinned(x, gate, up) if given else 0
-            unlaunched = pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
-                                        compiler_params=pltriton.CompilerParams(num_warps=1, num_stages=1))(
-                jnp.zeros((16, 128), jnp.float32))
-            return launched + step(x, gate, up), unlaunched
-
-        with _on_an_h100(devices):
-            if given:
-                with pytest.raises(tuning.Unpinnable):
-                    owned_program(counted).trace(*operands)
-            else:
-                owned_program(counted).trace(*operands)
-            refused = report.refusal_snapshot()
-    # The second trace's own refusal of the first tile: one trace where its program launches it nowhere.
+    with tuning.verdicts_kept_in(store), _on_an_h100(devices):
+        with pytest.raises(tuning.Unpinnable) if given else contextlib.nullcontext():
+            owned_program(counted).trace(*operands)
+        refused = report.refusal_snapshot()
     assert len(refused) == 1 and len(traced) == (2 if given else 1), (refused, traced)
 
 

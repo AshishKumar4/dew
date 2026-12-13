@@ -89,7 +89,7 @@ def test_a_vmapped_products_reverse_only_epilogue_takes_its_own_pullback(route, 
 
     def one(rows):
         if fused:
-            return _reverse_only(fused_gemm.fusible_gemm(rows, w, interpret_on_cpu=True))
+            return _reverse_only(fused_gemm.product(rows, w, out_dtype=jnp.float32, interpret_on_cpu=True))
         return gemm.gemm(rows, w, epilogue=Hook(_reverse_only), out_dtype=jnp.float32, interpret_on_cpu=True)
 
     mapped = jax.vmap(fuser.fuse(one) if fused else one)

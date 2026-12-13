@@ -29,7 +29,7 @@ from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import HEADS, explicit_placement, manual_map, shard_shapes
+from dew.nn.sharding import HEADS, explicit_placement, manual_map, row_shards, shard_shapes
 
 
 def index_agreements(query, keys, precision=None):
@@ -397,12 +397,19 @@ def selected_runs(selected, bounds, *, own=None, slots=None, causal: bool = True
     `[B, Q]`, each query's key, its index where None; -1 for a query with none); sorted, repeats and empty
     runs an empty run after the rest, as `scaled_dot_product_attention`'s `key_runs` takes them, which reads
     a selection of no entries and no own run as no key (the span builder's `_read_runs`). A selection takes
-    no gradient."""
+    no gradient. Each row's runs its own, on each shard of the rows an Explicit axis splits (`row_shards`),
+    where its sorts' iotas would otherwise ask to be placed as the selection is (row 16548)."""
     rows, queries, _ = selected.shape
     bounds = jnp.broadcast_to(bounds, (rows, *bounds.shape[-2:]))
     slots = jnp.broadcast_to(jnp.arange(queries) if slots is None else slots, (rows, queries))
+    held = (selected, bounds, slots) if own is None else (selected, bounds, slots, own)
+    return row_shards(functools.partial(_row_runs, causal=causal), *held)
+
+
+def _row_runs(selected, bounds, slots, own=None, *, causal: bool):
+    """`selected_runs` over operands laid out a row each (`bounds` `[B, T, 2]`, `slots` `[B, Q]`)."""
     taken = selected.astype(jnp.int32)
-    at = jnp.maximum(taken, 0).reshape(rows, -1)
+    at = jnp.maximum(taken, 0).reshape(taken.shape[0], -1)
     start, end = (jnp.where(taken >= 0, jnp.take_along_axis(bounds[..., side], at, axis=-1).reshape(
         taken.shape), 0) for side in (0, 1))
     if own is not None:

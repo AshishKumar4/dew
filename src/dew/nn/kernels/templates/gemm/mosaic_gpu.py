@@ -1084,14 +1084,16 @@ def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs
     row order, a gathered product's its tokens' at the table (the caller's gather, `gemm._block_scaled`, row
     4851); FP8 or E2M1 rows times a K-major matrix of theirs, each block of each scaled in the products,
     `mosaic.Issuer.scaled_products`) it does not take: but on a family whose products take block scales, its
-    matrix K-major, with no prologue, pair, packed matrix, step scales, transposed rows, exact sums or split,
-    its tile whole 128s of rows, columns and depth (the scales' tiles), each group's rows whole 128-row tiles
-    (the caller's). An epilogue reads its sums as any product's (its tensor scales applied and its next
-    product's rows quantized there, `gemm.nvfp4_block_finished`, row 12721)."""
+    matrix K-major, with no prologue, paired matrix, packed matrix, step scales, transposed rows, exact sums
+    or split, its tile whole 128s of rows, of the columns its accumulators hold (`tile_columns`: a CTA
+    pair's both, whose matrix scales each CTA holds whole) and of depth (the scales' tiles), each group's
+    rows whole 128-row tiles (the caller's). An epilogue reads its sums as any product's (its tensor scales
+    applied and its next product's rows quantized there, `gemm.nvfp4_block_finished`, row 12721)."""
     if mx_scales is None:
         return
+    extents = (tiles.block_m, tile_columns(tiles, family), tiles.block_k)
     if not (family.block_formats and transpose_rhs and plain and tiles.splits == 1
-            and tiles.block_m % 128 == 0 and tiles.block_n % 128 == 0 and tiles.block_k % 128 == 0):
+            and all(extent % 128 == 0 for extent in extents)):
         raise ValueError(f"a block-scaled product runs on a family whose products take block scales "
                          f"({family.name}'s do not, or its call or {tiles} is not one it takes)")
 
@@ -1320,10 +1322,11 @@ def pair_refuses(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, ex
     """Dew: whether a pair's product (`mosaic.Transport.pairs_product`) refuses a call at `tiles`: any but
     a plain one's at a pair's tile (`pair_takes`), its step views its operands' blocks alone, each matrix's
     the pair's (`_gmm_views`: a paired product's second matrix too, its accumulators beside the first's in
-    tensor memory; `_tgmm_scheduled`), so none of `parts` (a prologue, gathered rows), no
-    scales (`scaled`: a packed matrix's, step or block scales), transposed rows, exact sums, a split or a
-    stage its family's role rewrites (`rewritten`, `rewrites`: the pair's persist sums and prepares
-    nothing, `mosaic_sm100`). The one statement `gmm`'s and `tgmm`'s refusals (`_pair_refused`) and a
+    tensor memory; `_tgmm_scheduled`), so none of `parts` (a prologue, gathered rows), no scales `scaled`
+    names (a packed matrix's, step scales, a kernel gradient's block scales: a product's block scales the
+    pair streams, `mosaic_sm100.PairedScaleRing`), transposed rows, exact sums, a split or a stage its
+    family's role rewrites (`rewritten`, `rewrites`: the pair's persist sums and prepares nothing,
+    `mosaic_sm100`). The one statement `gmm`'s and `tgmm`'s refusals (`_pair_refused`) and a
     launch's candidate (`grouped_matmul._Mosaic.candidate`) read, so a derivation never takes a tile its
     call refuses."""
     return family.pairs_product and (not pair_takes(tiles, family) or transpose_lhs or exact_sums or scaled
@@ -1353,8 +1356,9 @@ def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dty
     _gmm_refused(rhs, tiles, extents, columns=columns, dense=dense, first=first, paired=paired,
                  partial=partial_runs(tiles, dtype, interpret, transpose_rhs=transpose_rhs, plain=plain,
                                       gathered=gather is not None, scattered=scatter is not None))
-    _pair_refused(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums, scaled=not plain,
-                  parts=(prologue, gather))
+    # A pair takes an MX product's block scales (`mosaic_sm100.PairedScaleRing`), no other scales.
+    _pair_refused(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums,
+                  scaled=scales is not None or step_scales is not None, parts=(prologue, gather))
     _tables_refused(gather, scatter, tiles, family, dense=dense, transpose_lhs=transpose_lhs)
 
 
@@ -1462,6 +1466,13 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         def paired(j):
             return rings.Paired(matrix_index(first + j), 0 if transpose_rhs else 1)
 
+        # An MX product's scale tiles at step j (`PairedScaleRing`): its rows' split as its rows are, each CTA
+        # its own 128-row tile's, and its matrix's the pair's column tiles', each CTA loading them all.
+        scale_views = {} if mx_gmems is None else {
+            'a_scales': (mx_gmems[0].at[pl.ds(group.block_start // 128, pair_rows.size // 128)],
+                         lambda j: rings.Paired((0, first + j, 0, 0), 0)),
+            'b_scales': (mx_gmems[1].at[group.matrix, pl.ds(column_tile * (columns // 128), columns // 128)],
+                         lambda j: (0, first + j, 0, 0))}
         # Matrices side by side (`BesideRefs`): the column tile's own matrix's block of the pair's columns,
         # chosen as the pair's rings load it (`rings.Among`), each CTA its half of the chosen block.
         return {**{name: (gmem.at[pair_rows], lambda j: rings.Paired((0, first + j), 0))
@@ -1469,7 +1480,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
                 **{name: (gmem.columns(group.matrix, column_tile, paired) if isinstance(gmem, BesideRefs)
                           else (matrix_columns(gmem.at[group.matrix], column_tile, block_n=columns,
                                                transpose_rhs=transpose_rhs), paired))
-                   for name, gmem in matrix_gmems.items()}}
+                   for name, gmem in matrix_gmems.items()}, **scale_views}
     # A product's rows and matrix: each its block of a ref and its step's index, ordinary or chained.
     row_block, row_step = (lambda gmem: gmem.at[rows]), (lambda j: (0, first + j))
     matrix_of = functools.partial(matrix_columns, column_tile=column_tile, block_n=tiles.block_n,

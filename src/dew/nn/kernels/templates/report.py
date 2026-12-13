@@ -125,6 +125,13 @@ class _Pending:
 
         return self.entered.run(options.price_context)
 
+    @functools.cached_property
+    def body_context(self) -> "PriceContext | None":
+        """A held body always traces inside its own program, including in a plain jit."""
+        from dew.nn.kernels import options
+
+        return self.entered.run(options.kernel_body_context)
+
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
     contextvars.ContextVar("tracing_launch", default=None))
@@ -563,7 +570,7 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
     traced = f"{identity if body is None else body}|{part!r}|{form!r}"
     own = _digest(traced)
     took = launch_name(kernel, own)
-    context = pending.context
+    context = pending.context if body is None else pending.body_context
     stated = None if context is None or not pending.stated else (
         hashlib.sha256(f"{traced}|{kernel}|{context!r}".encode()).hexdigest(), provenance)
     with _GUARD:

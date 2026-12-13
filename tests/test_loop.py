@@ -747,13 +747,15 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
 
 
-@pytest.mark.parametrize("train", [False, True], ids=["unrolled", "scanned"])
+@pytest.mark.parametrize("train", [False, True], ids=["scanned", "called once"])
 def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
     each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
-    loop's, bitwise, one exit state sown where that sows two, and fewer products by the skipped codas."""
-    every = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exits=True), dtype="float32")
-    scored = every.clone(loop=Loop(3, layers=(1, 3), exits=(0,)))
+    loop's, bitwise, one exit state sown where that sows three, and fewer products by the skipped codas. Its
+    two passes between its scored one and its last run as one run of passes: under one scan, or each a call
+    of one program in training (`_Passes.form`)."""
+    every = tiny(num_layers=4, loop=Loop(4, layers=(1, 3), exits=True), dtype="float32")
+    scored = every.clone(loop=Loop(4, layers=(1, 3), exits=(0,)))
     assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
     with pytest.raises(ValueError):
         Loop(3, exits=(2,))
@@ -771,7 +773,7 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     (out_every, sown_every), (out_scored, sown_scored) = run(every), run(scored)
     np.testing.assert_array_equal(np.asarray(out_scored), np.asarray(out_every))
     states_every, states_scored = sown_every["exits"]["states"], sown_scored["exits"]["states"]
-    assert len(states_every) == 2 and len(states_scored) == 1
+    assert len(states_every) == 3 and len(states_scored) == 1
     np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
 
     def products(graph, times: int = 1) -> int:
@@ -796,8 +798,8 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     # each scored exit.
     from dew.nn.backbones.decoder_counts import final_norm_runs, layer_passes
 
-    assert [layer_passes(model, 3) for model in (every, scored)] == [3, 2]
-    assert final_norm_runs(every) - final_norm_runs(scored) == int(every.normed_output)
+    assert [layer_passes(model, 3) for model in (every, scored)] == [4, 2]
+    assert final_norm_runs(every) - final_norm_runs(scored) == 2 * int(every.normed_output)
 
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
@@ -1224,6 +1226,96 @@ def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
     np.testing.assert_array_equal(np.asarray(total), weight + np.asarray(shares).sum(0))
     assert holds_copies({GATHERED_COPY: {"w": copy}}, {}, {"w": copy})
     assert not holds_copies({GATHERED_COPY: {"v": copy}}, {}, {"w": copy})
+
+
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("axes", [{"fsdp": 8}, {"expert": 2, "fsdp": 4}], ids=["fsdp", "expert exchange"])
+def test_a_gathered_loops_expert_banks_move_once_in_their_compute_dtype(axes):
+    """A gathered block's experts on eight devices (`gathered_experts_move_once`)."""
+    gathered_experts_move_once(axes, 8)
+
+
+def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
+    """A bf16 step over fp32 experts in a gathered block on `devices` devices, `axes` the mesh's counts
+    (`MeshSpec`'s): where FSDP splits them it gathers each bank once, in bf16, and reduce-scatters its
+    gradient once, in fp32, every pass's partial sum added first, and the router's fp32 kernel moves in fp32;
+    an exchange reads each device's own experts of the copy. Each step on par with one device's. Its
+    two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
+    import optax
+    from jax.core import ShapedArray
+    from placement_parity import layouts_agree, widened_start, x64
+    from sharded import between_devices
+    from token_support import token_rows
+
+    from dew.distributed.batches import shard_batch
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.programs import equations
+    from dew.telemetry.trace import collective
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    # No other array of the model leads with as many rows as a bank's experts, whole or a shard's.
+    experts = 16
+
+    @functools.cache
+    def trainer(spec: tuple, devices: int, *, wide: bool) -> Trainer:
+        # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
+        # arms.
+        model = tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
+                     else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1, 2)))
+        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0,
+                       mesh=MeshSpec(**dict(spec)).build(jax.devices()[:devices]), checkpoints=None,
+                       tracker=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1),
+                                                              param_dtype="float64" if wide else None))
+
+    steps = {}
+
+    def run(placed: tuple, seed):
+        wide = x64()
+        stepping = trainer(*placed, wide=wide)
+        state = widened_start(trainer(*placed, wide=False) if wide else stepping)
+        batch = shard_batch(stepping.device_mesh, token_rows(VOCAB, 8, 17, seed=int(seed)))
+        # One program an arm, each draw a batch of its own over the one start.
+        if (placed, wide) not in steps:
+            steps[placed, wide] = stepping.compile(state, batch)
+        state, loss, *_ = steps[placed, wide](state, batch)
+        return state.variables["params"], loss
+
+    layout = (tuple(axes.items()), devices)
+    layouts_agree(run, lambda seed: (np.int32(seed),), f"a gathered loop's experts over {axes}", layout,
+                  ((), 1))
+    if axes.get("fsdp", 1) == 1:
+        return
+    stepping = trainer(*layout, wide=False)
+    # Six banks, three a layer, each a step's whole once and its gradient reduce-scattered along each axis
+    # that splits it once, whole or as a device's own experts' shard.
+    whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
+
+    def banks(moved):
+        return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, experts // split)]
+
+    # What the step moves, as it traced it: a bank's shards in bf16, its gradient in fp32, the router's
+    # fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization); a GPU's moves the
+    # traced program's bits, below.
+    traced = [(eq.primitive.name, tuple(out.shape), read.dtype)
+              for eq in equations(stepping._compiled.planned.candidate.traced)
+              if eq.primitive.name in ("all_gather", "reduce_scatter")
+              and isinstance(out := eq.outvars[0].aval, ShapedArray)
+              and isinstance(read := eq.invars[0].aval, ShapedArray)]
+    held = banks(traced)
+    assert all(dtype == (jnp.bfloat16 if name == "all_gather" else jnp.float32)
+               for name, _, dtype in held), held
+    assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 6, held
+    assert sum(name == "reduce_scatter" for name, *_ in held) == 6 * split, held
+    router = {dtype for name, shape, dtype in traced if name == "all_gather" and shape == (32, experts)}
+    assert router == {jnp.dtype(jnp.float32)}, traced
+    # What the compiled step runs, each collective with its calls a step: none in a pass's loop.
+    ran = banks([(kind, shape, element, op.runs) for op in between_devices(stepping.executable)
+                 if (kind := collective(op.op)) and not op.op.endswith("-start")
+                 for shape, element in zip(op.shapes, op.arrays, strict=True)])
+    assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 6, ran
+    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 6 * split, ran
+    if jax.default_backend() == "gpu":
+        assert {element for kind, _, element, _ in ran if kind == "all-gather"} == {"bf16"}, ran
 
 
 @pytest.mark.parametrize("loop", [

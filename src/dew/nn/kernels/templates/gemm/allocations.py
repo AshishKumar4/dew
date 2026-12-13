@@ -190,8 +190,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **({JOINED: (lhs_block, dtype)} if joined else {}),
               **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
               # A block-scaled product's rows' and matrix's scales, a step's tiles of each (`gmm`'s
-              # `mx_scales`), four scales a tile's row (`product.block_format`).
-              **(_scale_tiles(block_m, block_n, block_k, dtype) if block_scaled else {}),
+              # `mx_scales`), four scales a tile's row (`product.block_format`): the matrix's for every column
+              # its accumulators hold (a CTA pair's both, `mosaic_sm100.PairedScaleRing`).
+              **(_scale_tiles(block_m, part[1], block_k, dtype) if block_scaled else {}),
               **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
                  for i in stepped}}
     sides = family.staging('side', [(axes.named(axes.held(side_axes), {'rows': part[0], 'columns': part[1]}),
@@ -225,8 +226,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
 
 
 def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:
-    """Dew: a block-scaled step's scale streams (`gmm_allocations`'): its rows' and its matrix's columns'
-    scales of its `block_k` depths, one a block (`product.block_format`), in their tiles
+    """Dew: a block-scaled step's scale streams (`gmm_allocations`'): its `block_m` rows' and its matrix's
+    `block_n` columns' scales of its `block_k` depths, one a block (`product.block_format`), in their tiles
     (`mosaic_sm100.scale_tiles`)."""
     scale, per = block_format(dtype)
     return {'a_scales': (mosaic_sm100.scale_tiles(block_m, block_k // per), scale),

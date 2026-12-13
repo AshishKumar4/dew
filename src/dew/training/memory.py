@@ -40,6 +40,7 @@ from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling, report
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
+from dew.nn.sharding import boxed, declared_axes
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import CompiledMemory, compiled_memory
@@ -89,7 +90,9 @@ GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 
 def gathered_layer_bytes(objective, variables: Variables) -> int | None:
     """The bytes a device gathers for the largest layer's split parameters (`splits_parameter`), every
-    collection's (a frozen split's too), each gathered whole in the dtype it is stored in: what a layer's
+    collection's (a frozen split's too) but a table its layer reads rows of (`looked_up`, which no step
+    gathers whole: row 16550, a layer's lookup table larger than every layer's weights had all of a step's
+    layers' gathers combined into one), each gathered whole in the dtype it is stored in: what a layer's
     gathers move at most, whatever narrower dtype its step converts a shard to first (a bf16 step over fp32
     parameters gathers half), so no layer's gathers are split, and at most two of a bf16 step's are held
     ahead. A layer is a stack module's `layers_N`, every run the objective's networks store stacked (a
@@ -105,10 +108,15 @@ def gathered_layer_bytes(objective, variables: Variables) -> int | None:
         return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype) if isinstance(leaf, StoredRow)
                             else leaf, stored_layers(objective, tree, banks=True))
 
-    # Two trees cut alike: the leaves' own dtypes, and a mark of which a parameter axis splits.
+    def gathered(path, leaf) -> bool:
+        return splits_parameter(leaf) and not looked_up(path, leaf.ndim)
+
+    # Two trees cut alike: the leaves' own dtypes, and a mark of which a step gathers whole, read where
+    # each is stored, as its placement read its axes.
     sized = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
-    marks = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-        leaf.shape, jnp.int8 if splits_parameter(leaf) else jnp.uint8), variables)
+    with boxed(objective.parameter_axes):
+        marks = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.ShapeDtypeStruct(
+            leaf.shape, jnp.int8 if gathered(path, leaf) else jnp.uint8), variables)
     sized, marks = jax.eval_shape(lambda sized, marks: (layered(sized), layered(marks)), sized, marks)
     layers: dict[tuple[str, ...], int] = {}
     for (path, leaf), mark in zip(jax.tree_util.tree_flatten_with_path(sized)[0], jax.tree.leaves(marks),
@@ -119,6 +127,15 @@ def gathered_layer_bytes(objective, variables: Variables) -> int | None:
             layer = tuple(names[:found[-1] + 1])
             layers[layer] = layers.get(layer, 0) + leaf.size * jnp.dtype(leaf.dtype).itemsize
     return max(layers.values(), default=None)
+
+
+def looked_up(path, ndim: int) -> bool:
+    """Whether the parameter at `path` is a table a step reads rows of: the first axis its module declares is
+    the vocabulary (`declared_axes`; an embedding's, an engram's n-gram table's), whose rows a lookup takes
+    where they lie (`dew.nn.blocks`' lookups, `_taken_apart`) and no step gathers whole, frozen or trained.
+    A projection onto the vocabulary (a head's, `('embed', 'vocab')`) is gathered for its product."""
+    named = [axis for axis in declared_axes(path, ndim) or () if axis is not None]
+    return bool(named) and named[0] == "vocab"
 
 
 def splits_parameter(leaf) -> bool:

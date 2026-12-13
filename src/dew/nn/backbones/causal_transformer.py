@@ -72,6 +72,7 @@ from ..inputs import LayerInputs, PredictionPhase, coordinates_of
 from ..kernels import generation
 from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
+from ..moe import expert_bank
 from ..ngpt import NGPT
 from ..norms import NormSite
 from ..pass_rules import PassRule
@@ -1567,9 +1568,12 @@ class CausalTransformer(LinearProducts):
         return decoder_counts.refined_flops(self, lengths)
 
     def exit_states(self, x):
-        """The stack's one residual `x` as it leaves for the head and the exit gate: through the final norm
-        (`normed_output`), placed as the stream is. A loop's every exit leaves so (`looping.run_loop`), its
-        residual one under a loop (`_collapse`), the last pass's through `_exited`."""
+        """The stack's residual `x` as it leaves for the head and the exit gate: hyper-connections' streams
+        `[B, S, M, D]` collapsed to the one residual as the stack's end collapses them (`_collapse`), then
+        through the final norm (`normed_output`), placed as the stream is. A loop's every exit leaves so
+        (`looping.run_loop`), the last pass's through `_exited`."""
+        if self.streams_end_stack and x.ndim == 4:
+            x = self._collapse(x)[1]
         return constrain(residual_normed(self.norm, x) if self.normed_output else x, RESIDUAL)
 
     @property
@@ -1906,6 +1910,17 @@ class CausalTransformer(LinearProducts):
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
         """`LoopGathering.summed_reads`: as its passes sum (`looping.summed_reads`)."""
         return summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim)
+
+    @nn.nowrap
+    def gathered_dtype(self, path: tuple[str, ...], axes: tuple[str | None, ...] | None) -> Dtype | None:
+        """`LoopGathering.gathered_dtype`: its compute dtype for an expert bank (`moe.expert_bank`) of the
+        mixture it builds at that dtype (`feedforward_factories`), a layer's routed feed-forward (`mlp`) or
+        the branch beside its dense one (`moe`), whose one reader, its expert dispatch, rounds the bank to
+        that dtype as it reads it; None for every other parameter, a mixer kind's experts among them, which
+        that kind builds at a dtype of its own."""
+        built = (self.mixture is not None and len(path) > 2 and group_layers(path[0]) is not None
+                 and path[1] in ('mlp', 'moe'))
+        return self.dtype if built and expert_bank(axes) else None
 
     @nn.nowrap
     def projected(self, params, *, updated: bool):

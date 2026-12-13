@@ -1561,7 +1561,8 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the step's own
     entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew, `sharding.STATED`); every
     other context variable set but those no trace reads (`_cache.untraced`); Flax's logical axis rules; Dew's
-    environment variables, each by its contents (`_facts.stated`); whether XLA's flags ask for deterministic
+    environment variables that may change a computation, each by its contents (`dew._environment.KEYED`, no
+    store's location); whether XLA's flags ask for deterministic
     operations (`_devices.deterministic_ops_requested`), which no `DEW_` variable holds and kernel selection
     reads outside the trace's target. The process's facts (`_facts.traced_fact`) are no part of it: each is
     answered under the asking trace's target, maybe none outside one; a caller whose trace reads one names it
@@ -1590,7 +1591,7 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
              sharding.stage_sites())
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
             tuple(map(stated, nn.get_logical_axis_rules())),
-            tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith("DEW_"))),
+            tuple(sorted((name, value) for name, value in os.environ.items() if name in _environment.KEYED)),
             deterministic_ops_requested())
 
 
@@ -1600,8 +1601,8 @@ class PriceContext:
 
     JAX states are named typed values, including manual axis sizes; mesh gives axis types and devices.
     Placement holds logical links, parameter layouts and stage-local sites. Assumption holds generation and
-    lowering mode. Selector holds named compiler and certification options; environment holds Dew's variable
-    values.
+    lowering mode. Selector holds named compiler and certification options; environment holds the values of
+    Dew's variables that may change a computation (`dew._environment.KEYED`).
     """
 
     jax_states: tuple
@@ -1612,6 +1613,14 @@ class PriceContext:
     selector: tuple
     environment: tuple
     deterministic: bool
+
+
+def kernel_body_context() -> PriceContext | None:
+    """The state a held, fixed-tile kernel sees when traced by `owned_program`.
+    Its assembler judges a tile after lowering and may select a different tile.
+    The selected tile already belongs to the kernel's key, as in `report.replayed`."""
+    with _records.scoped(_PASSING, value=True), _cache.KERNEL_JUDGED(None):
+        return price_context()
 
 
 def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
@@ -1643,14 +1652,11 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
         return None
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
-    # Of the trace's Dew variables, those Dew reads (`dew._environment.VARIABLES`): a variable no Dew code
-    # reads changes no price (row 15720).
-    read = tuple((name, value) for name, value in environ if name in _environment.VARIABLES)
     try:
         states = tuple((name, _price_state(value)) for name, value in zip(names, traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
-                            tuple(map(_price_state, axes)), assumed, selector, read, deterministic)
+                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None

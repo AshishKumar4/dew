@@ -15,6 +15,7 @@ from dew._exports import lookup as _lookup
 if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.backbones.dit import SimpleDiT
     from dew.nn.backbones.edm2 import EDM2UNet
     from dew.nn.backbones.flux import FluxTransformer
@@ -30,10 +31,12 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew.nn.backbones.video_dit import VideoDiT
     from dew.nn.backbones.wan import WanTransformer
     from dew.nn.backbones.z_image import ZImageTransformer
+    from dew.nn.pass_rules import ResidualReads, TimeReads
 
 _EXPORTS = {
     "CausalTransformer": "dew.nn.backbones.causal_transformer",
     "Mixture": "dew.nn.backbones.decoder_block",
+    "Loop": "dew.nn.backbones.decoder_stack",
     "SimpleDiT": "dew.nn.backbones.dit",
     "EDM2UNet": "dew.nn.backbones.edm2",
     "FluxTransformer": "dew.nn.backbones.flux",
@@ -52,6 +55,8 @@ _EXPORTS = {
     "VideoDiT": "dew.nn.backbones.video_dit",
     "WanTransformer": "dew.nn.backbones.wan",
     "ZImageTransformer": "dew.nn.backbones.z_image",
+    "ResidualReads": "dew.nn.pass_rules",
+    "TimeReads": "dew.nn.pass_rules",
 }
 
 
@@ -65,12 +70,15 @@ __all__ = [
     "FluxTransformer",
     "HierarchicalMMDiT",
     "HybridSSMAttentionDiT",
+    "Loop",
     "Mixture",
     "QwenImageTransformer",
+    "ResidualReads",
     "SD3Transformer",
     "SimpleDiT",
     "SimpleMMDiT",
     "SimpleUDiT",
+    "TimeReads",
     "UNet2DCondition",
     "UNet3D",
     "UNetStage",

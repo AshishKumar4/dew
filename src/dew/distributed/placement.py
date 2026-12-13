@@ -799,8 +799,12 @@ class Layout:
         # The axes of `mesh` that split some variable, a mixture's experts' own split on their dimension
         # apart: each device holds its experts whole, which no step gathers (`dew.nn.moe`).
         split: set[str] = set()
+        # A variable's declared axes alone (`_within_variables`), as `_unbound` reads them: a leaf outside the
+        # variables mirrors a parameter's path with dimensions no declaration names (a DiLoCo outer copy, a
+        # loop's gathered layers).
         with boxed({**current_boxes(), **boxed_axes(state)}):
-            declared = [self._axes(path, leaf.ndim) or () for path, leaf in flat]
+            declared = [(self._axes(path, leaf.ndim) or ()) if _within_variables(path) is not None else ()
+                        for path, leaf in flat]
         banks = {index: axes.index(EXPERTS) for index, axes in enumerate(declared) if EXPERTS in axes}
         for index, (path, leaf) in enumerate(flat):
             sharding = leaf.sharding
