@@ -129,6 +129,14 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
                     "row-scaled contraction rewritten", seeds=8)
 
 
+def test_a_lagging_maximums_walk_computes_the_declared_function():
+    """A walk whose carried maximum moves only past a lag (`derive.Reduction.lag`, FlashAttention-4's rescale
+    threshold) computes the written function (check 1), its largest logit moving between tiles."""
+    derived = walks.derive(declared(row_scaled_attention, lag=8.0), accurate=False, saturation=SATURATION)
+    assert_as_exact(jax.jit(walked_whole(derived)), jax.jit(whole(row_scaled_attention)), draw,
+                    "lagging maximum", seeds=8)
+
+
 @pytest.mark.parametrize("stated", ["held", "held floored", "declared numerics", "raw"])
 def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
     """Accurate declarations (exact unit weights, a floored maximum, scaled raw logits or a custom
