@@ -126,9 +126,12 @@ def _in_last_frame(local, starts, documents):
     batch, length = local[0].shape[:2]
     place = jnp.arange(length)
     # A token ends its document where the next begins one, a row's last token its own: placed as the rows.
-    last_token = rows_like(jnp.ones((batch, 1), bool), local[0])
-    ends = (jnp.concatenate([jnp.asarray(starts, bool)[:, 1:], last_token], axis=1) if starts is not None
-            else rows_like(jnp.broadcast_to(place == length - 1, (batch, length)), local[0]))
+    if starts is None:
+        ends = jnp.broadcast_to(place == length - 1, (batch, length))
+    else:
+        begins = jnp.asarray(starts, bool)
+        ends = jnp.concatenate([begins[:, 1:], jnp.ones_like(begins[:, :1])], axis=1)
+    ends = rows_like(ends, local[0])
     lasts = jax.lax.cummin(jnp.where(ends, place[None], length), axis=1, reverse=True)
     last = tuple(gather_positions(part, lasts) for part in local)
     relative = compensated_add(local, tuple(-part for part in last))
@@ -137,8 +140,7 @@ def _in_last_frame(local, starts, documents):
         ending = lasts[:, :1]
     else:
         firsts = jnp.asarray(documents[0], jnp.int32)
-        beyond = rows_like(jnp.full((batch, 1), length, jnp.int32), firsts)
-        following = jnp.concatenate([firsts[:, 1:], beyond], axis=1)
+        following = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
         ending = jnp.clip(following - 1, 0, length - 1)
     owned = tuple(-gather_positions(part, ending) for part in local)
     return scan.rotation(*relative), scan.rotation(*owned)
@@ -527,8 +529,7 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     # documents, a pair of a later one took its decays as a difference of the earlier ones' (PaTH's row
     # 7609: a first document's -2^30 rounded the next one's to nothing). A token whose decay vanishes cuts
     # a head's as a document's start does (`scan.vanished`).
-    begins = (rows_like(jnp.zeros((batch, length), bool), query) if starts is None
-              else jnp.asarray(starts, bool))
+    begins = rows_like(jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool), query)
     g, cut = scan.vanished(jnp.asarray(g, work))
     cut = cut | begins[..., None]
     cut_laid = laid(cut)
@@ -589,7 +590,7 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     count = firsts.shape[1]
     aligned = AlignedDocuments.of(Forked(firsts, loads, stores, None, held, adds), length, chunk)
     chunks = aligned.length // chunk
-    real = aligned.laid(jnp.ones((batch, length), jnp.bool_))[0]
+    real = aligned.laid(rows_like(jnp.ones((batch, length), jnp.bool_), firsts))[0]
 
     def laid(x):
         return _chunked(aligned.laid(x)[0], chunks, chunk)
