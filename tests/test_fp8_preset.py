@@ -380,6 +380,39 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
         np.testing.assert_array_equal(np.asarray(joined_leaf, np.float32), np.asarray(apart_leaf, np.float32))
 
 
+def test_projections_under_delayed_nvfp4_read_and_record_each_ones_history_joined_or_not():
+    """Under delayed-scaling NVFP4 each projection quantizes its rows at its own amax history's scale and
+    records their largest magnitude in it (row 12721), which one product of them reads none of: a gate and
+    up asked joined (`joined.joins`) compute and record what they do apart, bit for bit."""
+    from dew.nn.joined import joined_dense, joins
+    from dew.nn.kernels.generation import Choice
+
+    class Arm(nn.Module):
+        joined: bool
+
+        @nn.compact
+        def __call__(self, x):
+            projections = [Dense(128, dtype=jnp.bfloat16, use_bias=False, name=name)
+                           for name in ("gate", "up")]
+            if self.joined and joins(projections, Choice.GATE_UP, x):
+                return joined_dense(x, projections, axis=-2)
+            return jnp.stack([projection(x) for projection in projections], axis=-2)
+
+    x = jnp.asarray(np.random.default_rng(16536).normal(size=(128, 128)), jnp.bfloat16)
+    with (generation.assumed("sm80"), generation.chosen(gate_up="joined"),
+          generation.run_precision(_delayed_nvfp4()), projection_role("mlp")):
+        drawn = Arm(False).init(jax.random.key(0), x)
+        # Histories far above the rows' own largest magnitude, so their scale is not the rows' own.
+        variables = {"params": drawn["params"],
+                     NVFP4_HISTORY: jax.tree.map(lambda history: jnp.full_like(history, 64.0),
+                                                 drawn[NVFP4_HISTORY])}
+        (apart, apart_sown), (joined, joined_sown) = (
+            jax.jit(functools.partial(Arm(arm).apply, mutable=[NVFP4_AMAX]))(variables, x)
+            for arm in (False, True))
+    np.testing.assert_array_equal(np.asarray(joined, np.float32), np.asarray(apart, np.float32))
+    jax.tree.map(np.testing.assert_array_equal, joined_sown, apart_sown)
+
+
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
 def test_projections_joined_under_a_recipe_on_their_last_axis_keep_each_ones_blocks(recipe):
     """`joined.joined_dense` stacking on the last axis (a delta net's gates) under a recipe that takes the

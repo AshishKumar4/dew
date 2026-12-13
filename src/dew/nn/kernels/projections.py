@@ -133,9 +133,9 @@ None outside one."""
 
 @contextlib.contextmanager
 def joined_columns(widths: Sequence[int]) -> Iterator[None]:
-    """Within the block, a recipe product of a matrix `widths` wide in all (`recipe_projection`) holds the
-    columns of projections that wide each, side by side (`dew.nn.joined`'s product of them): a recipe whose
-    scales each tensor takes whole (NVFP4's) quantizes each one's columns and cotangent as its own
+    """Within the block, the one recipe product traced (`recipe_projection`) holds the columns of projections
+    `widths` wide each, side by side, as its matrix holds them (`dew.nn.joined`'s product of them): a recipe
+    whose scales each tensor takes whole (NVFP4's) quantizes each one's columns and cotangent as its own
     (`nvfp4_projection`'s `spans`, row 16536); every other recipe's scales are its blocks', which no
     projection's columns straddle (`joined._recipe_apart`)."""
     token = _JOINED.set(tuple(widths))
@@ -216,8 +216,11 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
         name: jnp.asarray(scale, jnp.float32)
         for name, scale in (("tensor_scale", tensor_scale), ("weight_scale", weight_scale))
         if scale is not None}
-    if recipe.recipe == "nvfp4" and (spans := _JOINED.get()) is not None and sum(spans) == matrix.shape[-1]:
+    if recipe.recipe == "nvfp4" and (spans := _JOINED.get()) is not None:
         # Several projections' columns, each its own tensor's (`joined_columns`).
+        if sum(spans) != matrix.shape[-1]:
+            raise ValueError(f"a product of projections {list(spans)} wide side by side is "
+                             f"{matrix.shape[-1]} wide, whose columns no projection's tensor scale states")
         scaled["spans"] = spans
     if group_sizes is None and groups == 1:
         # A dense projection's rows its one group's, laid in whole blocks as `recipe_chain` lays them, one
