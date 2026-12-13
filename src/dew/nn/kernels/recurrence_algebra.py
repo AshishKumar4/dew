@@ -193,9 +193,17 @@ def scanned_prefix(g, stage: Callable[[tuple], Callable[[int], tuple]], *, chunk
     product into the sum (`fma(g, log2(e), shifted)`), its rounding counted twice beside the Dekker residual
     that keeps it: the native prefix lost the residual the interpreted one kept, a key's gated write one
     bf16 step from the witness's at a tie."""
-    pair = prefix_terms(g)
+    return doubling_scan(prefix_terms(g), stage, chunk)
+
+
+def doubling_scan(pair: tuple, stage: Callable[[tuple], Callable[[int], tuple]], rows: int) -> tuple:
+    """A compensated scan of `pair`'s `rows` by doubling (Hillis-Steele's: `log2(rows)` steps, each row's
+    running pair added to the one `shift` rows away, `shift` doubling): `stage(pair)` a step's pair staged and
+    its reader, `reader(0)` its own rows, `reader(shift)` those `shift` rows away, zeros past the tile's
+    edge: a prefix where it reads above (`scanned_prefix`), a suffix where it reads below
+    (`own_pairs._doubled_suffix`)."""
     shift = 1
-    while shift < chunk:
+    while shift < rows:
         staged = stage(pair)
         pair = compensated_add(staged(0), staged(shift))
         shift *= 2
