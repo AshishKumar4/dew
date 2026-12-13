@@ -239,7 +239,11 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 from dew.training.ahead import AheadOfTime, CompiledAhead
 from dew.training.targets import AheadTarget
+from dew.training.trainer import Trainer
 
+validated = []
+check = Trainer._validated
+Trainer._validated = lambda self, state: validated.append(None) or check(self, state)
 root = Path(sys.argv[1])
 model = ModelConfig(functools.partial(CausalTransformer, emb_features=128, num_layers=1, num_heads=2,
     head_dim=64, mlp_features=256, dtype="bfloat16", layer_types=["linear_attention"], kinds={
@@ -255,7 +259,8 @@ with routes() as taken:
         assert ended.code == 0
 saved = AheadOfTime.load(root / "step")
 print(json.dumps({"generation": saved.generation, "kernels": sorted({(route.choice, route.kernel)
-                                                                      for route in taken})}))
+                                                                      for route in taken}),
+                  "validated": len(validated)}))
 """
 """A bf16 gated-delta decoder's run compiled ahead for a compile-only A100 by its command's options, as a user
 asks it, in a process of its own (`process_support.fresh`): its directory is its argument; it prints the
@@ -272,6 +277,8 @@ def test_a_gated_delta_steps_mosaic_kernels_compile_ahead_for_the_gpu_it_targets
     found = process_support.fresh(GATED_DELTA_AHEAD, str(tmp_path), platforms="cpu")
     assert found["generation"] == "sm80"
     assert ("gated_delta_rule", "mosaic_gpu") in {tuple(kernel) for kernel in found["kernels"]}, found
+    # Its state checked once, by the start its step is built over (row 16562: checked twice, traced twice).
+    assert found["validated"] == 1, found
 
 
 EVERY_TEMPLATE_AHEAD = """
