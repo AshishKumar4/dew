@@ -433,7 +433,9 @@ def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse
     monkeypatch.setenv("DEW_CPU_CLASSES", "")
     assert ci.pinned_classes() == []
     assert ci.reused_classes() == []
-    assert not ci.reusable("3.12", [("tests/test_a.py", "")], common, {})
+    missed: dict[str, int] = {}
+    assert not ci.reusable("3.12", [("tests/test_a.py", "")], common, missed)
+    assert missed == {"no class the tasks run on": 1}
 
     # Back on the matching class: corrupting the stored green's row identity must still miss.
     monkeypatch.setenv("DEW_CPU_CLASSES", "GenuineIntel-6-143")
