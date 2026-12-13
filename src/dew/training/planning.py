@@ -48,12 +48,7 @@ from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
 from dew.nn.kernels.templates import compiling, report
-from dew.nn.protocols import (
-    COPIES_SCOPE,
-    HEAD_SCOPE,
-    WHOLE_LOGITS,
-    Looped,
-)
+from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
