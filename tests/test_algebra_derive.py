@@ -1,6 +1,7 @@
 """Compare derived attention walks with the whole operand function and exercise persistent storage."""
 
 import functools
+import inspect
 
 import jax
 import jax.numpy as jnp
@@ -142,21 +143,88 @@ def returned_maximum(logits):
     return jnp.max(logits, axis=1)
 
 
+def anchored(logits):
+    """The softmax's weights of the logits and their sum, over the logits' maximum."""
+    weights = jnp.exp(logits - jnp.max(logits, axis=1)[:, None])
+    return weights, jnp.sum(weights, axis=1)
+
+
 def maximum_beside_its_mean(logits):
     """The softmax's mean of the logits, a quotient its lag leaves exact, beside its anchoring maximum."""
-    peak = jnp.max(logits, axis=1)
-    weights = jnp.exp(logits - peak[:, None])
-    return jnp.sum(weights * logits, axis=1) / jnp.sum(weights, axis=1), peak
+    weights, total = anchored(logits)
+    return jnp.sum(weights * logits, axis=1) / total, jnp.max(logits, axis=1)
 
 
-@pytest.mark.parametrize("returning", [returned_maximum, maximum_beside_its_mean])
-def test_a_lagging_walk_that_returns_its_maximum_is_refused(returning):
-    """A lag leaves the carried maximum behind the tiles' (`derive.Reduction.lag`): a walk returning it, alone
-    or beside a quotient the lag leaves exact, is refused, where its forms would return a stale maximum."""
-    declaration = derive.Reduction(returning, {"logits": ("rows", "keys")}, walked="keys", lag=8.0)
+def guarded_past_two(logits):
+    """A walked sum over its guard against a value the anchor's scale moves (`total > 2`)."""
+    _, total = anchored(logits)
+    return total / jnp.where(total > 2, total, 1.0)
+
+
+def guard_the_other_way(logits):
+    """The softmax's mean over a guard taking its literal where the sum is not zero."""
+    weights, total = anchored(logits)
+    return jnp.sum(weights * logits, axis=1) / jnp.where(total == 0, total, 1.0)
+
+
+def two_anchors(logits, others):
+    """Two walked sums, each over its own maximum (`S(x) / S(y)`)."""
+    return anchored(logits)[1] / anchored(others)[1]
+
+
+def outer_quotient(logits):
+    """A walked sum over itself across its rows (`s[:, None] / s[None, :]`)."""
+    _, total = anchored(logits)
+    return total[:, None] / total[None, :]
+
+
+def guarded_contraction(logits, others):
+    """A walked sum over a guard of a contraction, which is zero where its values are, not its row empty."""
+    weights, total = anchored(logits)
+    summed = jnp.sum(weights * others, axis=1)
+    return total / jnp.where(summed == 0, 1.0, summed)
+
+
+def held_mean(logits):
+    """The softmax's mean, its largest weight held to 1 by a select (`exp(where(x < m, x - m, 0))`)."""
+    peak = jnp.max(logits, axis=1)[:, None]
+    weights = jnp.exp(jnp.where(logits < peak, logits - peak, 0.0))
+    return jnp.sum(weights * logits, axis=1) / jnp.sum(weights, axis=1)
+
+
+def guarded_mean(logits):
+    """The softmax's mean over its empty row's guard (`jnp.where(total == 0, 1, total)`)."""
+    weights, total = anchored(logits)
+    return jnp.sum(weights * logits, axis=1) / jnp.where(total == 0, 1.0, total)
+
+
+@pytest.mark.parametrize(("function", "refused"), [
+    (returned_maximum, True), (maximum_beside_its_mean, True), (guarded_past_two, True),
+    (guard_the_other_way, True), (two_anchors, True), (outer_quotient, True), (guarded_contraction, True),
+    (held_mean, True), (guarded_mean, False)],
+    ids=lambda case: getattr(case, "__name__", str(case)))
+def test_a_lagging_walk_reading_a_stale_anchor_is_refused(function, refused):
+    """A lag leaves the carried maximum behind the tiles' (`derive.Reduction.lag`): a walk returning it (alone
+    or beside a quotient the lag leaves exact), guarding a sum against a value its scale moves, taking the
+    guard's literal where the sum is not zero or guarding a contraction (zero where its values are),
+    dividing sums of two maxima or of two rows, or holding its weights to 1 at the maximum is refused, where
+    its forms would read a stale anchor; a quotient over its empty row's guard walks to the function's
+    value, its maximum moving within the lag between tiles."""
+    names = tuple(inspect.signature(function).parameters)
+    declaration = derive.Reduction(function, dict.fromkeys(names, ("rows", "keys")), walked="keys", lag=8.0)
     derived = walks.derive(declaration, accurate=False, saturation=SATURATION)
-    with pytest.raises(derive.Refused):
-        derived.init({"logits": ((4, 8), jnp.float32)})
+    logits = np.arange(32, dtype=np.float32).reshape(4, 8) % 7 + np.arange(4, dtype=np.float32)[:, None]
+    values = dict.fromkeys(names, logits)
+    tiles = [{name: value[:, start:start + 4] for name, value in values.items()} for start in (0, 4)]
+    if refused:
+        with pytest.raises(derive.Refused):
+            derived.init(shaped(tiles[0]))
+        return
+    finished = derived.finish(walked(derived, tiles), values, shapes=shaped(tiles[0]))
+    exact = logits.astype(np.float64)
+    weights = np.exp(exact - exact.max(axis=1, keepdims=True))
+    assert_within_roundings(np.asarray(finished), (weights * exact).sum(axis=1) / weights.sum(axis=1),
+                            roundings=24, dtype=np.float32)
 
 
 @pytest.mark.parametrize("stated", ["held", "held floored", "declared numerics", "raw"])
