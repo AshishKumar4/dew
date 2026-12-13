@@ -1,5 +1,4 @@
 --index-url https://pypi.org/simple
---extra-index-url https://ashishkumar4.github.io/dew-wheels/staging/0.12.2.post20/89bd0247a2d227d4/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -1888,9 +1887,9 @@ flask-cors==6.0.5 \
 flatbuffers==25.12.19 \
     --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
     # via dewml (pyproject.toml)
-flax==0.12.10.post1 \
-    --hash=sha256:202ed998311934225d531cd6e881e8a96e246ef07c2889c960e4cddae9718f0e \
-    --hash=sha256:2c59c7a8b023edd3fbe65557d4cc7aea58a26f12e7614039d942a8dc34783e97
+flax==0.12.10.post2 \
+    --hash=sha256:8fa07892a9103b0b42c4ddc279bbfde842a97f2757b623a3ad8c86d0bd4a9909 \
+    --hash=sha256:d8bb25e3167d27b329dd04c5378fc4268871e125d8a3f87700baacdc2223ef6d
     # via
     #   dewml (pyproject.toml)
     #   qwix
