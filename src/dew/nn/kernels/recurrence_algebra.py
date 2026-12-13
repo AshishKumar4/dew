@@ -34,6 +34,7 @@ from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
 from dew.nn.precision import (
+    accurate_exp,
     at_least_fp32,
     biased,
     compensated_add,
@@ -68,6 +69,14 @@ def state_precision() -> jax.lax.PrecisionLike:
     routes a dot to an emitter by its shape, and its CPU's elemental emitter takes no named algorithm (row
     5473)."""
     return effective_precision(exact_float32(None))
+
+
+def exp2(x) -> jax.Array:
+    """`2^x` of a decay's exponent to fp32's rounding on the device the program runs for
+    (`precision.accurate_exp`): its backend's own where that is so (a GPU's, a CPU's), else Dew's polynomial
+    on the vector unit (a TPU core's, whose own exp2 held the template's accurate forms far past the fp32
+    recurrence's distance from float64), the one exp2 of every decay form here."""
+    return accurate_exp(x, base2=True)
 
 
 def portable(name: str, left, right):
@@ -205,7 +214,7 @@ def raised(whole, part: jax.Array | float = 0.0):
     factors spill no launch where three do (ledger 2519), each set from `n` as a float (`power2`'s
     `integral`)."""
     n = _floor(whole)
-    return power2(jnp.exp2((whole - n) + part), n, reach=TWO_FACTOR_REACH, integral=True)
+    return power2(exp2(whole - n + part), n, reach=TWO_FACTOR_REACH, integral=True)
 
 
 def _floor(x):
@@ -289,7 +298,7 @@ def between(later, earlier):
     `plain_decay`), and the ports' ranges; a decay whose exponent is at most zero is `decay`'s; the
     template's ranges (`range_decay`) and a decay from the prefix's start are `raised`'s."""
     (whole, fraction), (other, its_fraction) = later, earlier
-    return jnp.exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
+    return exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
 
 
 def decay(later, earlier, *, plain: bool = False):
@@ -302,7 +311,7 @@ def decay(later, earlier, *, plain: bool = False):
     if plain:
         return plain_decay(later, earlier)
     (whole, fraction), (other, its_fraction) = later, earlier
-    return jnp.exp2(fraction - its_fraction) * exact_power2(jnp.maximum(whole - other, -127.0))
+    return exp2(fraction - its_fraction) * exact_power2(jnp.maximum(whole - other, -127.0))
 
 
 def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None):
@@ -778,7 +787,7 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     its token (a tile's upper triangle) may overflow to infinity, which every caller selects away; a factor
     past one (a pair split at an anchor, `own_anchored`) keeps its guarded form."""
     differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
-    return jnp.exp2(functools.reduce(operator.add, differences))
+    return exp2(functools.reduce(operator.add, differences))
 
 
 def raised_decay(limbs: tuple, *, plain: bool):
@@ -1862,7 +1871,7 @@ def decay_gradient(pairs, after, leaving, memory, ending):
     token already (`summed_pairs`'), its ranges' (`summed_ranges` of `after` and `leaving`), and the memory's
     decay across the chunk, `memory` `[...]` its gradient `sum(S dS)`, through `exp2(ending)` (the chunk's
     last base-2 prefix) from the chunk's start, every token's."""
-    return pairs + summed_ranges(after, leaving) + (memory * jnp.exp2(ending))[..., None]
+    return pairs + summed_ranges(after, leaving) + (memory * exp2(ending))[..., None]
 
 
 def summed_pairs(pairs, issue: Issue = portable, columns: Callable[[jax.Array], jax.Array] | None = None, *,
