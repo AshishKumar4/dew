@@ -1783,3 +1783,37 @@ def test_a_family_loads_shorter_rows_zero_filled(generation_name, slot_rows):
     expected = np.pad(np.asarray(src, np.float32), ((0, slot_rows - src.shape[0]), (0, 0)))
     _interpreted_and_compiled(generation_name, f"padded-loaded-{generation_name}", _padded_loaded,
                               (src,), expected, slot_rows=slot_rows)
+
+
+def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_rounding():
+    """`exponentials.exp2_split` gives each emulated column 2^x within an fp16 rounding over fp16's normals
+    and a bfloat16 rounding over fp32's (a softmax's weights, read in 16 bits), exactly 0 at -127 and below
+    and infinity at 128, as the hardware's flushing exponential does; the counter prices the emulated columns
+    as no special-function work; and the split derived for a B200's softmax row, whose exponentials bound it,
+    moves whole column groups, none where the lanes are already the busier unit or a TPU states no rate
+    (row 16566: FlashAttention 4's MUFU and FMA mix)."""
+    from reference_error import assert_within_roundings
+
+    from dew.nn.kernels.templates import cost, exponentials, operation_work
+
+    split = jax.jit(functools.partial(exponentials.exp2_split, emulated=64))
+    for dtype, lowest in ((jnp.float16, -14), (jnp.bfloat16, -126)):
+        x = np.linspace(lowest, 15, 128 * 128, dtype=np.float32).reshape(128, 128)
+        assert_within_roundings(np.asarray(split(x))[:, 64:], np.exp2(x.astype(np.float64))[:, 64:],
+                                roundings=1, dtype=dtype)
+    edges = np.array([[-np.inf, -1000.0, -127.0, 128.0, 300.0, 0.0, 1.0, -1.0]], np.float32)
+    np.testing.assert_array_equal(np.asarray(exponentials.emulated_exp2(edges)),
+                                  [[0.0, 0.0, 0.0, np.inf, np.inf, 1.0, 2.0, 0.5]])
+    traced = jax.make_jaxpr(functools.partial(exponentials.exp2_split, emulated=64))(
+        jax.ShapeDtypeStruct((128, 128), jnp.float32)).jaxpr
+    b200 = generation.gpu_target("sm100")
+    priced = sum((operation_work.operation_work(eqn.primitive, [v.aval for v in eqn.invars],
+                                                [v.aval for v in eqn.outvars], eqn.params, b200,
+                                                forms=operation_work.APPROXIMATE_FORMS)
+                  for eqn in programs.equations(traced)), cost.Work())
+    assert priced.exponentials == 128 * 64
+    softmax = cost.Work(operations=2)
+    derived = exponentials.emulated_columns(b200, 128, other=softmax, unit=16)
+    assert 0 < derived < 128 and derived % 16 == 0
+    assert exponentials.emulated_columns(b200, 128, other=cost.Work(operations=64), unit=16) == 0
+    assert exponentials.emulated_columns(generation.gpu_target("v5e"), 128, other=softmax, unit=16) == 0
