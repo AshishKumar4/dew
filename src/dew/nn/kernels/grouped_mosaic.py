@@ -16,7 +16,7 @@ import jax.numpy as jnp
 
 from dew.nn.kernels.templates import axes
 
-from . import generation, targets
+from . import generation, targets, tuning
 from .grouped_launch import INTERPRETED, _gradient_sides, _GroupedLaunch, _product_sides, walked_rows
 from .templates import copies
 from .templates.gemm import tiling
@@ -1041,6 +1041,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return self.bind(*ba.args, **{**ba.kwargs, 'out_dtype': 'float32'})
 
     def _aligned(self, ba, target, *, config: tiling.Tiles | None):
+        """The call as a launch at `config` runs it (`_aligned_operands`), its operands stand-ins of their
+        shapes and dtypes (`tuning.shapes`; its hooks as given): what its probes read (its legality,
+        registers, resources and price, `_ran`, `_derived`), which pad no operand of the step that selects
+        it, however many tiles it weighs; the launch alone pads its own operands."""
+        stood = {name: value if name in self.HOOKS else tuning.shapes(value)
+                 for name, value in ba.arguments.items()}
+        return self._aligned_operands(type(ba)(ba.op, stood), target, config=config)
+
+    def _aligned_operands(self, ba, target, *, config: tiling.Tiles | None):
         """The call as a launch at `config` runs it: its depth and width each padded with zeros to
         whole units of its family's tiles where they are not (its depth to the least step,
         `Family.depths`, or a tile's rows where the depth is a tile's; its width to whole column units,
@@ -1388,13 +1397,13 @@ class MosaicGmm(_Mosaic):
             return step
         return math.lcm(step, family.vector_unit(jnp.float32), self._vector_units(ba, family)[2])
 
-    def _aligned(self, ba, target, *, config: tiling.Tiles | None):
+    def _aligned_operands(self, ba, target, *, config: tiling.Tiles | None):
         # A prologue never sees the depth's padding: its result zeroed past the call's depth by a side vector
         # over the depth (`mosaic_gpu.depth_masked`), bound with the padded call so its planner, its register
         # model and its kernel stage the vector alike.
         from .templates.gemm import mosaic_gpu
 
-        aligned = super()._aligned(ba, target, config=config)
+        aligned = super()._aligned_operands(ba, target, config=config)
         hooks = aligned.arguments['hooks']
         depth = self._padded_extents(ba).get('depth')
         # A binding aligned once keeps its mask (planning aligns the bound call again). A call
@@ -1815,7 +1824,7 @@ class MosaicGmm(_Mosaic):
                  interpret: bool, hooks: Hooks, exact_sums: bool, dense: bool, config: tiling.Tiles,
                  formats: dict):
         """`_fwd`'s one forward, every product launch's: the call as the launch runs it, its depth and width
-        padded to whole tiles (`_aligned`), its outputs sliced back; `formats` the format operands a
+        padded to whole tiles (`_aligned_operands`), its outputs sliced back; `formats` the format operands a
         subclass's binding takes (`MosaicStepScaledGmm`'s step scales, `MosaicMxGmm`'s block scales), passed
         to the mainloop as they are beside the register model its launch states (`_stated`); matrices
         `beside` the kernel (`mosaic_gpu.gmm`'s), whole tiles each (`legal`), their outputs each its own;
@@ -1827,7 +1836,7 @@ class MosaicGmm(_Mosaic):
                           scatter, joined, tuple(beside or ()), tuple(chained), out_dtype=out_dtype,
                           trans_rhs=trans_rhs, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
                           dense=dense)
-        call = self._aligned(bound, target, config=config).arguments  # `_stated` reads `bound`, as `legal`.
+        call = self._aligned_operands(bound, target, config=config).arguments  # `_stated` reads `bound`.
         tokens, kernel, paired, hooks = call['tokens'], call['kernel'], call.get('paired'), call['hooks']
         joined = call.get('joined')
         prologue_operands, epilogue_operands = call['prologue_operands'], call.get('epilogue_operands', ())
@@ -1873,7 +1882,8 @@ class MosaicGmm(_Mosaic):
                        gather, scatter, joined=None, *, out_dtype: str, trans_rhs: bool, interpret: bool,
                        hooks: Hooks, exact_sums: bool, dense: bool, config: tiling.Tiles, formats: dict,
                        target):
-        """`_fwd`'s launch of the call as it runs it (`_aligned`), `formats` its mainloop's keywords."""
+        """`_fwd`'s launch of the call as it runs it (`_aligned_operands`), `formats` its mainloop's
+        keywords."""
         from .templates.gemm import mosaic_gpu
 
         if config.swapped:
@@ -2266,8 +2276,8 @@ class MosaicTgmm(_Mosaic):
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
              return_residuals: bool = False,
              whole_steps: bool = False) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
-        # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned`), its output
-        # sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_tgmm.tgmm`'s;
+        # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned_operands`), its
+        # output sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_tgmm.tgmm`'s;
         # `beside`, cotangents side by side, an output each (their widths whole column tiles, unpadded).
         from .templates.gemm import mosaic_tgmm
 
@@ -2285,7 +2295,7 @@ class MosaicTgmm(_Mosaic):
         bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, out_dtype=out_dtype,
                           interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense,
                           whole_steps=whole_steps)
-        call = self._aligned(bound, target, config=config).arguments
+        call = self._aligned_operands(bound, target, config=config).arguments
         # The gradient, or with cotangents side by side one each (a tuple, `mosaic_tgmm.tgmm`'s `beside`).
         out = mosaic_tgmm.tgmm(
             call['tokens'], call['cotangent'], sizes, tiles=config, out_dtype=out_dtype,
