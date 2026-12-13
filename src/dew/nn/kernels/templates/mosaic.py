@@ -85,9 +85,9 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
            model: resources.RegisterModel | None = None, roles: bool = False, emulated: int = 0) -> Callable:
     """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
     axis even at size one. A single consumer using the lane-level pipeline has no such axis
-    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated`, a
-    launch config's (so its name carries it), the columns of each fp32 tile's exponential its body emulates
-    on the lanes (`exponentials.split_launch`, `emulated_columns`)."""
+    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated`, the
+    column group its body's fp32 tiles' exponentials split at between the special-function units and the
+    lanes, as many groups as its step derives (`exponentials.split_launch`); 0 splits none."""
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
@@ -2163,8 +2163,8 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         Resident programs share the register file, scratch and accumulator storage. The
         entry issues prefetched views before its launch wait. The first `scalars` inputs
         are tables, staged in scalar memory on TPU. Report emitted work separately from
-        `model_flops`, the work attributable to the model. `emulated`, the columns of each fp32 tile's
-        exponential the body emulates on the lanes (`kernel`'s)."""
+        `model_flops`, the work attributable to the model. `emulated`, the column group the body's fp32
+        tiles' exponentials split at (`kernel`'s)."""
         del scalars  # GPU programs read tables directly from global memory.
         groups, budget = self._launch_roles(consumers, cluster, joined, producer=producer, moves=moves,
                                             programs=resident, tmem=tmem)

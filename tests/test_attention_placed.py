@@ -324,25 +324,24 @@ def test_a_training_or_score_hooked_forward_on_tcgen05s_rows_holds_check_1_inter
 
 
 def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
-    """A B200's 16-bit forward, whose step its special-function units bound, splits each step's exponentials
-    with the fp32 lanes (`attention_mosaic_launch.emulated_exponentials`, FlashAttention 4's mix): its kernel
-    body takes 2^x of fewer columns than a key tile on those units and builds the rest's exponents."""
+    """A B200's 16-bit forward at width 64, whose step its special-function units bound past its products,
+    splits each step's exponentials with the fp32 lanes (`attention_mosaic_launch.emulated_unit`,
+    `exponentials.split_launch`: FlashAttention 4's mix): its kernel body takes 2^x of fewer columns than a
+    key tile on those units and builds the rest's exponents."""
     spans = template.spans(1024, 1024, 1, causal=True)
 
-    def exponentials(target: str, dtype) -> tuple[set, bool]:
-        q, k = _sd(1, 1024, 4, 128, dtype=dtype), _sd(1, 1024, 2, 128, dtype=dtype)
-        with generation.assumed(target):
-            traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
-        found = list(programs.equations(traced.jaxpr))
-        def tiles_of(primitive) -> list:
-            return [aval for eqn in found if eqn.primitive is primitive
-                    and isinstance(aval := eqn.outvars[0].aval, ShapedArray) and aval.ndim == 2]
+    q, k = _sd(1, 1024, 4, 64, dtype=jnp.bfloat16), _sd(1, 1024, 2, 64, dtype=jnp.bfloat16)
+    with generation.assumed("sm100"):
+        traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
+    found = list(programs.equations(traced.jaxpr))
 
-        # The emulation places each exponent's integer part in an fp32's exponent bits (`emulated_exp2`).
-        return {aval.shape[-1] for aval in tiles_of(jax.lax.exp2_p)}, bool(tiles_of(jax.lax.shift_left_p))
+    def tiles_of(primitive) -> list:
+        return [aval for eqn in found if eqn.primitive is primitive
+                and isinstance(aval := eqn.outvars[0].aval, ShapedArray) and aval.ndim == 2]
 
-    widths, built = exponentials("sm100", jnp.bfloat16)
-    assert built and min(widths) < max(widths), widths
+    widths = {aval.shape[-1] for aval in tiles_of(jax.lax.exp2_p)}
+    # The emulation places each exponent's integer part in an fp32's exponent bits (`emulated_exp2`).
+    assert tiles_of(jax.lax.shift_left_p) and min(widths) < max(widths), widths
 
 
 @INTERPRETS
