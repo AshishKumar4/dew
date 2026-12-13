@@ -136,7 +136,6 @@ def heaviest_first(schedule: Callable, tiles: tuple[int, ...], axis: int) -> Cal
     return ordered
 
 
-
 def claims(warpgroups: int) -> dict:
     """`claimed`'s allocations for `pl.run_scoped`, `warpgroups` the program's (each asks and reads every
     claim): two answers of the cluster launch control (16 bytes each), the barrier each completes (the asking
@@ -169,7 +168,8 @@ def claimed(visit: Callable, grid_names: tuple, scratch: dict, *, collective_axe
         return tuple(index), counter + 1, pending
 
     first = tuple(jax.lax.axis_index(name) for name in grid_names)
-    jax.lax.while_loop(lambda carry: carry[2], claim, (first, jnp.int32(0), jnp.bool_(True)))
+    jax.lax.while_loop(lambda carry: carry[2], claim, (first, jnp.int32(0), jnp.ones((), jnp.bool_)))
+
 
 def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: str,
           turns: Callable | None = None) -> tuple[jax.Array, ...]:
