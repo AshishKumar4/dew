@@ -249,7 +249,9 @@ def _numbered(documents: Dataset, pack: Pack) -> Dataset:
     shuffled. The stamp is the cached prefix's last step, so a generation published from the chain holds
     the ids, and its pack follows the cache directly, a published plan standing in for it, as any read of
     the chain through the generation reads it."""
-    return documents.map_with_index(document_ids) if pack.numbered else documents
+    if not pack.numbered:
+        return documents
+    return documents.map_with_index(document_ids, identity="dew.document_ids@1")
 
 
 def _conversation_windows(rendered: Dataset, pack: Pack, *, long: Literal["truncate", "drop", "chunk"],
