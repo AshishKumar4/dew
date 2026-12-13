@@ -1036,7 +1036,7 @@ def test_the_tpu_ssd_scan_holds_its_orders(edge):
     normal. Its other orders are its route's, the products' wrapper the other kernels' contracts hold
     (`_per_product`, row 2655), which a CPU cannot reach: its selector takes the kernel on a TPU alone, and
     under an assumed one it lowers the kernel itself (`ssd._interpreting`). Two rows, which a mesh's data axis
-    splits as the rated scan launches the kernel (`recurrence_chunk.ssd_specs`)."""
+    splits as the rated scan launches the kernel (`ssd.ssd_specs`)."""
     def draw(seed, scale):
         # The kernel's operands: the inputs scaled by their steps, each group's gates a head's, `A dt`.
         (x, steps, decay, b, c, _, state), direction, cotangent = ssd_draw(2677 + 4096 * seed, scale, rows=2)
@@ -1051,7 +1051,7 @@ def test_the_tpu_ssd_scan_holds_its_orders(edge):
         def local(x, b, c, a, state, documents):
             return ssd._chunk_scan(x, b, c, a, state, documents, 64, "tpu")
 
-        return manual_map(local, *recurrence_chunk.ssd_specs(x.shape))(x, b, c, a, state, None)
+        return manual_map(local, *ssd.ssd_specs(x.shape))(x, b, c, a, state, None)
 
     assert_drawn_contract(tpu, draw, SCALES[edge], f"the TPU ssd scan {edge}", truth_fn=stepwise_scan,
                           plain_fn=stepwise_scan, without=REVERSE_ONLY, seeds=SIZED_SEEDS)
