@@ -134,6 +134,32 @@ def test_a_module_imported_by_name_is_its_files_input_and_no_earlier_files(ci, t
     assert reused() == [True, False]
 
 
+def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_config_read_none(ci, tmp_path,
+                                                                                          monkeypatch,
+                                                                                          cache_worker):
+    """A file's record names each installed distribution its run imported a module of (followed.py's `DIST`),
+    keyed by its pins in the locks: a bump of einops's pin reruns the file that imported einops and reuses the
+    one that never did. pytest's own read of pyproject.toml for its configuration is no file's input beside
+    what every key holds of it (followed.py's `configuring`): a lint table's edit reuses both rows, and an
+    edit to pytest's options reruns both (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
+    project = '[tool.pytest.ini_options]\nmarkers = ["a"]\n\n[tool.ruff]\nline-length = {}\n'
+    (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110"))
+    lock = tmp_path / "locks/cpu.txt"
+    lock.parent.mkdir()
+    lock.write_text("einops==1 \\\n    --hash=sha256:aa\n")
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_array.py": "import einops\ndef test_array():\n    assert einops.rearrange\n",
+        "test_b.py": PASSING["test_b.py"]}, {})
+    assert reused() == [True, True]
+    lock.write_text("einops==2 \\\n    --hash=sha256:bb\n")
+    assert reused() == [False, True]
+    lock.write_text("einops==1 \\\n    --hash=sha256:aa\n")
+    (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
+    assert reused() == [True, True]
+    (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
+    assert reused() == [False, False]
+
+
 def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(ci, tmp_path, monkeypatch,
                                                                                 cache_worker):
     """A session-scoped parameter runs A[0], B[0], A[1], B[1] in one process (a census's or a coverage run's,
@@ -395,13 +421,13 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
     children.mkdir()
     (children / "1.log").write_text(
         "owner\ttests/a.py\nbegan\t0\nfile\tsrc/b.py\nfile\treadwrite:tests/data.bin\nended\t1\nclosed\t1\n")
-    record = followed.recorded(log)["tests/a.py"]
+    record = followed.recorded(log, {})["tests/a.py"]
     assert record["depends"] is None and record["why"] == ["opened tests/data.bin to write"]
     (children / "1.log").write_text("owner\ttests/a.py\nbegan\t0\nfile\tsrc/b.py\nended\t1\nclosed\t1\n")
     # Shared harness code a key mirrors is no input; the placement it lacks is, and a file's own run of any.
     harness = "tests/a.py\ttools/armada/session.py::cut\n\ttools/armada/session.py::cut\n\ttools/armada/"
     log.write_text(log.read_text().replace("\tclosed", harness + "session.py::placed\n\tclosed"))
-    record = followed.recorded(log, ("tools/armada/session.py::cut",))["tests/a.py"]
+    record = followed.recorded(log, {}, ("tools/armada/session.py::cut",))["tests/a.py"]
     assert record["depends"] == ["src/b.py", "tests/a.py", "tools/armada/session.py::cut",
                                  "tools/armada/session.py::placed"] and record["why"] is None
 
