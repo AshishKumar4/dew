@@ -281,16 +281,17 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
             raise ValueError(f"ns_precision={algorithm.name} states real products, which a complex update's "
                              f"Newton-Schulz cannot take: state none, so it multiplies in complex64")
         lying, over = placed(parts)
-        if joined is not None and len(members) > 1:
-            # A joined set's share a device of the devices it spreads over: its replicas' and theirs.
-            sizes.append(joined_bytes(parts, math.prod(mesh.shape[axis] for axis in (*lying, *over)),
-                                      ns_operands(parts[0].dtype, preconditioning, algorithm)))
         apart, within = (math.prod(mesh.shape[axis] for axis in named) for named in (lying, over))
         # Keep a replica axis even for one replica: joining and slicing along the matrix axis leaves every
         # replica's matrices in place.
         mine = {index: stacks[index][0].reshape(apart, -1, *stacks[index][0].shape[1:]) for index in members}
         even = [index for index in members if not mine[index].shape[1] % within]
         uneven = [index for index in members if mine[index].shape[1] % within]
+        for together in (even, uneven):
+            if joined is not None and len(together) > 1:
+                # A joined stack's share a device of the devices it spreads over: its replicas' and theirs.
+                sizes.append(joined_bytes([stacks[index][0] for index in together], apart * within,
+                                          ns_operands(parts[0].dtype, preconditioning, algorithm)))
         spec = jax.sharding.PartitionSpec(lying or None, over or None)
         if even:
             for index, orthogonal in zip(even, _in_place([mine[index] for index in even], spec, axes, solved),

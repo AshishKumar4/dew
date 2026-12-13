@@ -194,13 +194,14 @@ def test_an_expert_parallel_muon_update_moves_no_bank_and_gathers_the_rest_once(
     """Compiled for eight GPUs over the experts' axis, the update of three layers' expert banks, shared
     experts of the banks' matrix shape and query projections holds no collective-permute and no all-to-all:
     each bank iterates where it lies, and the shared experts and the projections, which every device holds
-    whole, each join one stack whose result gathers once."""
+    whole, each join one stack whose result gathers once; one layer's bank and shared expert join
+    nothing."""
     import collections
 
     import jax
     import numpy as np
 
-    from dew.newton_schulz import NEWTON_SCHULZ, orthogonalized, spread_on
+    from dew.newton_schulz import NEWTON_SCHULZ, joined_held, orthogonalized, spread_on
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
@@ -218,6 +219,11 @@ def test_an_expert_parallel_muon_update_moves_no_bank_and_gathers_the_rest_once(
                                 for instruction in hlo_instructions(compiled).values()
                                 if not instruction.op.endswith("-done"))
     assert found["collective-permute"] == found["all-to-all"] == 0 and found["all-gather"] <= 2, found
+    # A layer's bank and its shared expert iterate apart, so one layer joins nothing a plan could part.
+    with jax.set_mesh(mesh), spread_on(placement):
+        _, held = joined_held(lambda: jax.make_jaxpr(lambda update: orthogonalized(
+            update, {"layer0": numbers["layer0"]}, coeffs, 5, 1e-8))({"layer0": updates["layer0"]}))
+    assert held == 0, held
 
 
 @pytest.mark.mesh(devices=8)
