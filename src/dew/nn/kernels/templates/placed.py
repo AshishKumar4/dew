@@ -15,7 +15,16 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import after_walk, corrections, handoffs, mosaic, resources, rings, swizzling
+from dew.nn.kernels.templates import (
+    after_walk,
+    corrections,
+    handoffs,
+    mosaic,
+    resources,
+    rings,
+    swizzling,
+    walks,
+)
 from dew.nn.kernels.templates.mosaic_sm100 import (
     STORED,
     TMEM,
@@ -250,12 +259,12 @@ class Tcgen05Placed(Tcgen05Rings):
         # The walk's sums kept in the role's tensor memory across it (`product_scratch`'s `sums`), the
         # issuer's products onto them, its first fresh (`issuing`): no initial value but the walk's empty
         # start (its launch's legality, `MosaicForward.refusal`); read past the walk a block of columns at a
-        # time where stored (`mosaic.Kept`, `stored`).
+        # time where stored (`walks.Kept`, `stored`).
         del interpret, initial
         found, role = self._scoped(), mosaic.ROLE.get()
         (shape,) = shapes
         sums = (Accumulator(found[SUMS][role], shape),)
-        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(walks.Kept(acc) for acc in sums)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
@@ -415,11 +424,11 @@ class Tcgen05Placed(Tcgen05Rings):
         return plgpu.load(smem, layout=STORED.reduce(1), optimized=False)
 
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
-        # Sums kept past the walk (`mosaic.Kept`), each in turn, read out a swizzle tile of columns at a time
+        # Sums kept past the walk (`walks.Kept`), each in turn, read out a swizzle tile of columns at a time
         # in the epilogue's layout (`STORED`), taken by their scale in registers (`stored_row`) into `smem`,
         # and stored a stage of columns at a time (the whole where `smem` holds them, sub-tiled where it is
         # narrower), avoiding a full TMEM write-back and re-read; every other part as a register family's.
-        if not any(isinstance(part, mosaic.Kept) for part in parts):
+        if not any(isinstance(part, walks.Kept) for part in parts):
             return super().stored(parts, views, smem=smem, wait=wait)
         dtype, stage = smem.dtype, smem.shape[1]
         read = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
@@ -772,12 +781,12 @@ class Tcgen05Walked(Tcgen05Placed):
                        initial: tuple | None = None) -> tuple[C, tuple]:
         # The kept sums in the program's tensor memory across the walk (`product_scratch`'s), the issuer's
         # products onto them, its first fresh (`issuing`); read past the walk a block of columns at a time
-        # where stored (`mosaic.Kept`, `stored`).
+        # where stored (`walks.Kept`, `stored`).
         del interpret, initial
         found = self._scoped()
         sums = tuple(Accumulator(found[name], shape)
                      for name, shape in zip(self.kept_sums, shapes, strict=True))
-        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(walks.Kept(acc) for acc in sums)
 
     def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
                 lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None,
