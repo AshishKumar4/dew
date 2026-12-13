@@ -70,10 +70,15 @@ held (rows 12124, 12125), and 8 MiB of a v6e's 32 MiB, a compile-only v6e's."""
 
 def program_words() -> int:
     """The most fp32 words of one program's blocks the kernel takes on the target
-    (`_program_words`, one set of its blocks): its scoped VMEM's `PROGRAM_SHARE`."""
+    (`_program_words`, one set of its blocks): its scoped VMEM's `PROGRAM_SHARE`;
+    off a TPU (a named scan interpreted), the least scoped VMEM any TPU states."""
     from . import targets
 
-    return targets.shared_budget(generation.gpu_target()) // (PROGRAM_SHARE * 4)
+    target = generation.gpu_target()
+    scoped = (target.scoped_vmem if targets.tpu(target) and target.scoped_vmem is not None
+              else min(each.scoped_vmem for each in targets.TARGETS.values()
+                       if targets.tpu(each) and each.scoped_vmem is not None))
+    return scoped // (PROGRAM_SHARE * 4)
 
 
 def scan_widths(width: int) -> int:

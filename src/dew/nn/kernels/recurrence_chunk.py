@@ -364,10 +364,11 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
         max_segments = firsts.shape[1]
     readout = hooks.reads == 'after' and not hooks.own_weight
     named = forced(Choice.GATED_DELTA_RULE)
-    if hooks.reads == "before" and named in (None, "mosaic_gpu"):
+    if hooks.reads == "before" and (named == "mosaic_gpu" or (named is None and _template_family())):
         # The entering state's read as the template's after-update walk over the laid identity updates
         # where its plan takes that walk's forward (or the template is named); the portable math's own
-        # read before the update where another kernel would walk them, over half the tokens.
+        # read before the update where another kernel would walk them, over half the tokens. Off a GPU
+        # no automatic template walks it, and nothing is laid for one.
         with contextlib.suppress(_Untaken):
             out, final = _read_entering(hooks, given, (query, key, value, g, beta, state, starts, firsts),
                                         forked, scale=scale, chunk_size=chunk_size, work=work,
@@ -1470,6 +1471,13 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
                 Realization(lambda operands, h: walking(operands, h)[0], forward=walking, pulled=adjoint))
 
 
+def _template_family() -> str | None:
+    """The instruction family of the GPU the run places its arrays on, which the template's automatic route
+    needs (`TEMPLATE_SUPPORTS`' 'device'), None off a GPU."""
+    device = generation.device_generation() if generation.backend() == 'gpu' else None
+    return None if device is None else targets.family(device)
+
+
 def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
                 scale: float | None = None, wide: bool = False, bound: float | None = None,
                 product: str = 'forward', report: bool = True, delta: bool = True, decayed: bool = True,
@@ -1503,8 +1511,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
         # The port's case reads the call's own key heads a shard, as an unturned call's are laid (a turned
         # launch's are a value head's each).
         (shard_key,) = shard_shapes((key,), (_shard_specs(value.shape, key.shape[2], g.ndim)[0],))
-    device = generation.device_generation() if generation.backend() == 'gpu' else None
-    family = None if device is None else targets.family(device)
+    family = _template_family()
     tpu_widths = (scan_widths(value.shape[-1]), scan_widths(key.shape[-1]))
     tpu_tables = (0 if forked is None or state is None
                   else forked_tables(state.shape[1], forked.held, forked.entry, product))
@@ -2148,8 +2155,7 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
         widths = (scan_widths(widths[0]), scan_widths(widths[1]), chunk_size)
-    device = generation.device_generation() if generation.backend() == 'gpu' else None
-    family = None if device is None else targets.family(device)
+    family = _template_family()
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
            if generation.backend() == 'tpu' else None)
     return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu, call=call,

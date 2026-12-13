@@ -1099,26 +1099,23 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
 
 
 def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does():
-    """RWKV6's call, reading the memory entering its token (`Hooks.reads` 'before'), no kernel named: on an
-    interpreted H100 the template's after-update walk over the laid identity updates
-    (`recurrence_chunk._read_entering`), as a named call's; on an interpreted v5e, whose bundle's template
-    walks no decay a key dimension (`mainloop.per_key_refusal`), the portable math's read before the update,
-    no template call traced."""
+    """RWKV6's forward, reading the memory entering its token (`Hooks.reads` 'before'), no kernel named,
+    traced for an H100: the template's after-update walk over the laid identity updates
+    (`recurrence_chunk._read_entering`), as a named call's; for a v5e, where no GPU's template takes the
+    automatic route, the portable math's read before the update, no template call traced."""
     from dew.nn.kernels.templates.recurrence import chunk_forward
 
     hooks = recurrence.Hooks(decay='vector', delta=False, reads='before', own_weight=True)
-    drawn, restarted, _ = _gradient_arms(hooks, None)
+    (operands,) = draw(hooks, packed=False, seed=0)
+    forward = jax.jit(functools.partial(chunk, hooks, chunk_size=CHUNK, dtype=jnp.bfloat16))
 
-    def traced():
-        unnamed = restarted(functools.partial(chunk, hooks, chunk_size=CHUNK, dtype=jnp.bfloat16))
-        with chunk_forward.observed() as calls:
-            unnamed.trace(*drawn(0))
+    def traced(target: str):
+        with generation.assumed(target), chunk_forward.observed() as calls:
+            forward.trace(_bf16(operands))
         return calls
 
-    with generation.assumed("sm90", interpreted=True):
-        assert traced()
-    with generation.assumed("v5e", interpreted=True):
-        assert not traced()
+    assert traced("sm90")
+    assert not traced("v5e")
 
 
 RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
