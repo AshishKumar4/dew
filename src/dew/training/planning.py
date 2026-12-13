@@ -541,11 +541,9 @@ class Ladder[LossT, EffectsT]:
 
 
 def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
-    """The seconds an update of `candidate`'s step at `split` microbatches takes a device at most
-    (`roofline`, at the device's share of its rows, `Candidate.share`): its microbatch's program each, its
-    commit's once where it commits apart (`Candidate.commit`); None where `target` prices neither. A commit
-    in each microbatch's program, a conditional's branch, is priced in each, which weighs only against more
-    microbatches."""
+    """The seconds an update of `candidate`'s step at `split` microbatches takes a device at most (`roofline`
+    at its rows' `Candidate.share`): its microbatch's program each, its commit apart once (`Candidate.commit`;
+    one in each program priced in each); None where `target` prices neither, or its program is let go."""
     program = None if candidate.program is None else roofline(candidate.program, target, candidate.share)
     commit = None if candidate.commit is None else roofline(candidate.commit(), target, candidate.share)
     if program is None or (candidate.commit is not None and commit is None):
@@ -555,8 +553,7 @@ def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float
 
 class Priced(NamedTuple):
     """A fit's update as the search prices others against it (`FitSearch.repriced`): its device's `target`,
-    its `split`, its `seconds` (`update_seconds` with its weights' gathers) and the seconds each microbatch
-    gathers its weights in over a stated FSDP link (`gathered`, none unstated)."""
+    `split`, `seconds` (`update_seconds` with its gathers) and each microbatch's FSDP gather (`gathered`)."""
 
     target: GpuTarget
     split: int
@@ -1119,7 +1116,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         for key in self.holding - stepped:
             self.executables.pop(key, None)
         self.holding &= stepped
-        forget_unplanned([candidate.lowered for candidate in self.lowered.values()], winner)
+        forget_unplanned([each.program for each in self.lowered.values() if each.program is not None], winner)
 
     def past_selective(self) -> bool:
         """Whether a "selective" run's climb has put a module at the top of its ladder (`remat_topped`), its
@@ -1458,6 +1455,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             assert executable is not None
             self.fits_at[key[1]] = (split, (candidate, executable, self.chosen), self.sampled, self.commit)
             return True
+        from dew.training._candidates import forget_unplanned
+
+        forget_unplanned([candidate.lowered], None)  # A miss's MLIR holds each kernel's module: GBs.
+        self.lowered[key] = candidate = dataclasses.replace(candidate, program=None, commit=None)
         self.held_alone(split, candidate)
         if self.resumed is not None:
             _log.warning("the step does not fit the devices at the rung its checkpoint trained on (%s); from "
@@ -1752,8 +1753,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates
         faster than the fit `priced` reads (`Priced`), every process alike."""
         key, measured = (split, self.rung()), None
-        if key not in self.lowered:
-            # Its lowering's work recorded as its probe's, which its compile reads on (`initial`).
+        if key in self.lowered and self.lowered[key].program is None:
+            return True  # A miss whose lowering was let go, crossed: `fits_here` reads its miss again.
+        if key not in self.lowered:  # Its lowering's work its compile's probe's (`initial`).
             measured = _ProbeCosts(), Recorded()
             with recording(measured[1]), measured[0].measuring(), handed(self.ahead):
                 lowered = self.lowering(split)
