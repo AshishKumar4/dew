@@ -27,7 +27,7 @@ LOW_RANK: selection.Op[bool] = selection.Op(generation.Choice.LOW_RANK, (
         "its base product is the recipe's, the update apart", LOW_RANK_ROW),)),
     selection.Kernel('xla', (), generic=True)))
 """An adapted projection's selector (`low_rank`'s caller, `dew.lora`), its case whether the run's recipe
-takes the projection (`numerics.recipe_takes`): one template product over the depth the rank extends
+takes the projection (`projections.recipe_takes`): one template product over the depth the rank extends
 (`low_rank`), its rounding one product's, wherever the recipe takes none of it; else its base product and its
 update apart, the adapter's own program."""
 
