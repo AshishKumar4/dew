@@ -268,7 +268,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                                first, index)
             stats = tuple(_rows(family, ref, row, head, first, block_q)
                           for ref in (peak_ref, prior_ref, anchor_ref, delta_ref, index_ref))
-            lo, hi, whole, run, tile = program.reach(first, spans_of, row)
+            lo, hi, whole, run, tile = program.reach(first, spans_of, row,
+                                                     segments=not family.budgets_registers)
             nothing = family.zeros((block_q,))
             operands = family.held(q_smem.at[index]), family.held(do_smem.at[index])
             base_coords = functools.partial(

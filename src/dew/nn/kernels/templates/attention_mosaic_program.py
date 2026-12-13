@@ -1510,16 +1510,19 @@ class _Program[T: (Tiles, BackwardTiles)]:
         return seen_whole("causal" if self.causal else "full", first, walked, self.tiles.block_q,
                           self.tiles.block_k, self.keys, self.queries)
 
-    def reach(self, first, spans: _Spans | None, row):
-        """Return this query block's step bounds, mask predicate, unmasked run and step-to-tile map."""
+    def reach(self, first, spans: _Spans | None, row, *, segments: bool = False):
+        """Return this query block's step bounds, mask predicate, unmasked run and step-to-tile map. The run
+        (`segmented`'s) a causal dense walk's and an inference decode's, or wherever its whole steps are one
+        interval for a walk that `segments` them (a TPU core's: a step's branch on its mask would hold its
+        tile's values in memory across the branch); else None, a step's mask chosen at run time (`whole`)."""
         if spans is None:
             walked = self.walked(first)
             count = self.seen_whole(first, walked)
-            run = (None, count) if self.causal else None
+            run = (None, count) if self.causal or segments else None
             return *self._sliced(jnp.int32(0), walked), lambda index: index < count, run, None
         if spans.lo is None:
             lo, hi, full_lo, full_hi = self._positions_bounds(first, spans, row)
-            run = None if self.training else (full_lo, full_hi)
+            run = None if self.training and not segments else (full_lo, full_hi)
             return (*self._sliced(lo, hi), lambda i: (i >= full_lo) & (i < full_hi), run, None)
         block = lax.div(first, self.tiles.block_q)
         at = functools.partial(self._entry, row=row)
@@ -1534,7 +1537,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
 
         tile = self.tile_of(first, spans, row)
         if tile is None:
-            return *self._sliced(at(spans.lo, block), at(spans.hi, block)), whole, None, None
+            interval = segments and (spans.query_doc is None or spans.key_doc is None)
+            run = (full_lo, full_hi) if interval else None
+            return *self._sliced(at(spans.lo, block), at(spans.hi, block)), whole, run, None
         count = at(spans.walk_count, lax.div(first, self.tiles.consumers * self.tiles.block_q))
         return *self._sliced(jnp.int32(0), count), lambda i: whole(tile(i)), None, tile
 
