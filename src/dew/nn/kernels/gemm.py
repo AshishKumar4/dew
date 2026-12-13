@@ -937,16 +937,21 @@ NVFP4_ROW = 'ledger 3621'
 """The NVFP4 product's in-stage decode (K51)."""
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(eq=False)
 class PackedCase:
     """An NVFP4 product as its selector reads it (`NVFP4`): the tile the template's packed launch plans for
-    it on the target (`grouped_quantized.MosaicPackedGmm`), None where it plans none, its `rows`, and whether
-    its operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the
-    packed launch reads one device's of whole."""
+    it on the target (`grouped_quantized.MosaicPackedGmm`, `plan`'s), None where it plans none, planned only
+    where the selector weighs the packed kernel (`WordPackedCase`'s rule); its `rows`, and whether its
+    operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the packed
+    launch reads one device's of whole."""
 
-    tile: tiling.Tiles | None
+    plan: Callable[[], tiling.Tiles | None]
     rows: int
     whole: bool = True
+
+    @functools.cached_property
+    def tile(self) -> tiling.Tiles | None:
+        return self.plan()
 
     @property
     def cell(self) -> tuple[str, PackedRows]:
@@ -1015,10 +1020,10 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     bound = launch.bind(rows_spec, banked, sizes_spec, (), (), None, first_spec, gather_spec,
                         out_dtype='float32', trans_rhs=False, interpret=interpret_on_cpu,
                         dense=group_sizes is None, exact_sums=True)
-    tile = _planned(launch, bound)
-    case = PackedCase(tile, count, whole=launched_whole(rows, words, scales, sizes, gather, first))
+    case = PackedCase(functools.partial(_planned, launch, bound), count,
+                      whole=launched_whole(rows, words, scales, sizes, gather, first))
     if selection.select(NVFP4, case).kernel == 'packed':
-        assert tile is not None, "the selector names the packed kernel where it plans a tile"
+        assert case.tile is not None, "the selector names the packed kernel where it plans a tile"
 
         def packed(r, words, scales, sizes, gather, first):
             return _packed(r, words, scales, sizes, gather, first, launch, interpret_on_cpu,
