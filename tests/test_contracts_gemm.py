@@ -167,6 +167,31 @@ def test_a_recipe_projection_holds_every_reverse_order(recipe):
                     without=FORWARD_ORDERS)
 
 
+def test_an_nvfp4_projection_of_joined_spans_holds_every_reverse_order():
+    """`projections.nvfp4_projection` over a matrix joining two projections' columns (`spans`, row 16536),
+    the second's weights 2^10 the first's: every reverse order each span's own projection's side by side,
+    each quantized at its own tensor scale (each span's truth), the input's cotangent their sum (train 1731:
+    one tensor scale shared by a large projection's and a small one's rounded the small one's codes)."""
+    spans = (32, 96)
+
+    def joined(primals):
+        rows, matrices = primals
+        return rows, matrices.at[..., spans[0]:].multiply(2.0 ** 10)
+
+    def spanned(base):
+        def run(rows, matrices):
+            parts = (matrices[..., :spans[0]], matrices[..., spans[0]:])
+            return jnp.concatenate([base(rows, part) for part in parts], axis=-1)
+        return run
+
+    primals, direction = (normal_draw(2531 + at, (256, 128), (3, 128, 128)) for at in (0, 1))
+    (cotangent,) = normal_draw(2533, (256, 128))
+    truth, plain = (spanned(_recipe_truth(wide, nvfp4=True)) for wide in (jnp.float64, jnp.float32))
+    projection = _recipe(functools.partial(projections.nvfp4_projection, spans=spans))
+    assert_contract(projection, joined(primals), direction, cotangent, "an nvfp4 projection of joined spans",
+                    truth_fn=truth, plain_fn=plain, without=FORWARD_ORDERS)
+
+
 RECIPE_BLOCKS = (1, 0, 1)
 """A recipe projection's groups' 128-row blocks: two of one block, an empty one between."""
 
