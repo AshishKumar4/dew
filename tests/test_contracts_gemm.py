@@ -122,16 +122,16 @@ def _normed(offset: bool, after_cast: bool):
 
 
 def test_an_adapted_product_holds_every_reverse_order():
-    """`low_rank.low_rank`, its custom VJP declared through `derivatives.declared_derivative`: no forward
-    order yet, a custom VJP has none (row 1304; the appended pair walked in place brings one)."""
+    """`low_rank.low_rank`, a launch bound by its meaning (`derivatives.bind`): its first reverse order its
+    own, saving its appended operand, its forward and nested orders its meaning's, the joined product in
+    XLA's arithmetic (row 1304)."""
     shapes = ((8, 16), (16, 12), (16, 4), (4, 12))
     primals = normal_draw(1304, *shapes)
     direction = normal_draw(1305, *shapes)
     (cotangent,) = normal_draw(1306, (8, 12))
 
     assert_contract(_adapted, primals, direction, cotangent, "an adapted product",
-                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, without=FORWARD_ORDERS,
-                    taking=BOUND_ORDERS)
+                    truth_fn=_adapted_plain, plain_fn=_adapted_plain, taking=BOUND_ORDERS)
 
 
 def _adapted(rows, kernel, a, b):

@@ -118,7 +118,7 @@ def _gradients(precision, interpret_on_cpu, operands, t, live, cotangent) -> tup
     scaled = scale.astype(wide) * through
     d_lhs = d_kernel = d_a = d_b = d_scale = None
     # Narrow rows' products take narrow operands where no digit is lost (row 1304: fp32 operands at an exact
-    # precision made the factors' gradients the fused training's loss, growing with the rank, M-EM-56);
+    # precision made the factors' gradients the fused training's loss, growing with the rank);
     # `held`, whether the scaled update's cotangent is a normal value of the narrow width or zero, else the
     # input gradient's product of it takes the wide operands.
     narrow = jnp.dtype(work).itemsize < 4
