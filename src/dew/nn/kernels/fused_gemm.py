@@ -1089,7 +1089,7 @@ def _prologue_axes(whole, arrays: list, shape: tuple) -> tuple | Refusal:
     if isinstance(pulled, Refusal):
         return pulled
     tiled, specs, _ = pulled
-    if not _is_tile(specs[0], probe):
+    if not locality.follows(specs[0], (0, 1), probe):
         return Refusal('base_untiled', "the producer reads its base at other than the tile")
     axes = _named_axes(arrays[1:], specs[1:], probe, shape, PROLOGUE_AXES, "side")
     if isinstance(axes, Refusal):
@@ -1154,7 +1154,7 @@ def _axes(consumer, values, acc) -> tuple | Refusal:
     if isinstance(pulled, Refusal):
         return pulled
     tiled, (value_specs, acc_spec), _ = pulled
-    if not _is_tile(acc_spec, probe):
+    if not locality.follows(acc_spec, (0, 1), probe):
         return Refusal('product_untiled', "the consumer reads the product at other than its tile")
     axes = _named_axes(jax.tree.leaves(values), jax.tree.leaves(value_specs, is_leaf=_is_spec), probe,
                        acc.shape, AXES, "captured")
@@ -1181,14 +1181,6 @@ def _specs(consumer, values, acc, block: tuple):
     """One block spec of `block` at the tile's (row, column) for each of the consumer's outputs."""
     spec = pl.BlockSpec(block, lambda row, column: (row, column))
     return jax.tree.map(lambda _: spec, jax.eval_shape(consumer, values, acc))
-
-
-def _is_tile(spec, probe: tuple) -> bool:
-    """Whether `spec` is the probe tile at its own place: a block of `probe` at (row, column), its index map
-    the identity (`_followed`)."""
-    block_shape, index_map = _block_and_map(spec)
-    return (block_shape is not None and index_map is not None and tuple(block_shape) == probe
-            and _followed(index_map) == (0, 1))
 
 
 def _followed(index_map) -> tuple[int | None, ...]:
@@ -1227,13 +1219,9 @@ def _reads_position(tiled, value_specs, values, probe, dtype) -> bool:
     `dtype`, the product's declared one (`product`)."""
     tiles = jax.tree.map(lambda leaf, leaf_spec: jax.ShapeDtypeStruct(leaf_spec.block_shape, leaf.dtype),
                          values, value_specs, is_leaf=_is_spec)
-    tile = jax.ShapeDtypeStruct(probe, dtype)
     # Read on tiles, which carry no mesh's types (`_on_tiles`).
     with _unchecked(on_tiles=True):
-        closed = jax.make_jaxpr(lambda ids, tiles, tile: tiled(ids, (), tiles, tile))(
-            (jnp.int32(0), jnp.int32(0)), tiles, tile)
-    needed = programs.read_by(closed.jaxpr, closed.jaxpr.outvars)
-    return any(var in needed for var in closed.jaxpr.invars[:2])
+        return locality.reads_position(locality.tiled_body(tiled, tiles, jax.ShapeDtypeStruct(probe, dtype)))
 
 
 def _tiled(consumer, treedef, value_types: tuple, kept: tuple, out_treedef, whole: jax.ShapeDtypeStruct, acc,

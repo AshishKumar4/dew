@@ -126,7 +126,8 @@ def _products(implementation: str) -> dict:
 
 def dense(cell: dict, implementation: str) -> tuple:
     """`cell`'s product (`cell["product"]`) at its shape (`cell["shape"]`, `DENSE`), compiled for
-    `implementation`, and its one draw of inputs (seed 0)."""
+    `implementation` at the template's tile the cell names where it names one (`_pinned`), and its one draw
+    of inputs (seed 0)."""
     from dew.nn.kernels import generation
 
     width_in, width_out = DENSE[cell["shape"]]
@@ -136,9 +137,21 @@ def dense(cell: dict, implementation: str) -> tuple:
     dy = jnp.asarray(rng.normal(size=(TOKENS, width_out)), jnp.bfloat16)
     chosen = (generation.chosen() if implementation == "xla"
               else generation.chosen(grouped_matmul=implementation))
-    with chosen:
+    with chosen, _pinned(cell):
         compiled = jax.jit(_products(implementation)[cell["product"]]).lower(x, w, dy).compile()
     return compiled, lambda index: (x, w, dy)
+
+
+def _pinned(cell: dict):
+    """The template's tile a dense cell names (`tile`: `[block_m, block_n, block_k]`, a TPU core's two-slot
+    ring), pinned for its product's launch while it lowers; none where it names none."""
+    if "tile" not in cell:
+        return contextlib.nullcontext()
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+
+    launch = grouped_matmul.MosaicTgmm if cell["product"] == "kernel_gradient" else grouped_matmul.MosaicGmm
+    return tuning.pinned({launch: tiling.Tiles(*cell["tile"], 2, 1, family="mxu")})
 
 
 def fused(cell: dict, implementation: str) -> tuple:
