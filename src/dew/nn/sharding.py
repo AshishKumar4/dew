@@ -39,6 +39,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import math
 import types
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -71,7 +72,8 @@ from dew.mesh import (
     row_axes,
     spec_axes,
 )
-from dew.nn.derivatives import formed_together_at
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import Realization, Statement, bind, formed_together_at
 from dew.nn.nested import staged
 from dew.nn.residuals import GATHERED_WEIGHTS
 
@@ -556,7 +558,7 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
 
     def placed(*operands: Arguments.args, **keywords: Arguments.kwargs) -> Result:
         specs = (in_specs,) * len(operands) if _is_spec(in_specs) else in_specs
-        return mapped(*jax.tree.map(_placed_as, specs, operands, is_leaf=_is_spec), **keywords)
+        return mapped(*jax.tree.map(resharded_as, specs, operands, is_leaf=_is_spec), **keywords)
 
     return placed
 
@@ -565,10 +567,20 @@ def _is_spec(spec) -> bool:
     return spec is None or isinstance(spec, jax.sharding.PartitionSpec)
 
 
-def _placed_as(spec: jax.sharding.PartitionSpec | None, operands):
-    """`operands` (a `manual_map` operand's leaves under one spec), each an Explicit placement resharded to
-    `spec`, its partitions padded to the operand's rank and its reductions kept, where its type places it
-    otherwise."""
+def mapped_part(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.sharding.PartitionSpec:
+    """`spec` as a map holding `axes` manual takes the operand it places: its partitions over those axes
+    (`kept_axes`) and its sums still to take over them alone (`reduced`, `unreduced`), as JAX's partially
+    manual map reads an Explicit operand's type."""
+    kept = kept_axes(spec, set(axes).__contains__)
+    unreduced = kept.unreduced & frozenset(axes)
+    return kept.update(reduced=kept.reduced & frozenset(axes), unreduced=unreduced,
+                       unreduced_kind=kept.unreduced_kind if unreduced else None)
+
+
+def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
+    """`operands` (a map's operand's leaves under one spec, `manual_map`'s and `dew.nn.moe`'s dispatch's),
+    each an Explicit placement resharded to `spec`, its partitions padded to the operand's rank and its
+    reductions kept, where its type places it otherwise."""
     def placed(x):
         held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
         if held is None or spec is None:
@@ -695,14 +707,56 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
     return manual_map(held if gathered else local, specs, spec if out_specs is None else out_specs)(*operands)
 
 
-def gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax.Array:
+def gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec,
+                   dtype: jax.typing.DTypeLike | None = None) -> jax.Array:
     """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits, the
-    gathered value named (`GATHERED_WEIGHTS`) for a plan that saves it rather than gather it again."""
-    gathered = operand
+    gathered value named (`GATHERED_WEIGHTS`) for a plan that saves it rather than gather it again; in
+    `dtype` where its every reader computes it in that narrower float (`narrowly`), the gather and a saved
+    copy each half an fp32 master's bytes under bf16."""
+    if not spec_axes(spec):
+        return operand
+    return narrowly(functools.partial(_named_gather, spec=spec), operand, dtype)
+
+
+def _all_gathered(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax.Array:
+    """A shard of `operand` gathered along each dimension `spec` splits (inside a map holding its axes)."""
     for axis, entry in enumerate(spec.partitions):
         if names := mesh_axes(entry):
-            gathered = jax.lax.all_gather(gathered, names, axis=axis, tiled=True)
-    return operand if gathered is operand else checkpoint_name(gathered, GATHERED_WEIGHTS)
+            operand = jax.lax.all_gather(operand, names, axis=axis, tiled=True)
+    return operand
+
+
+def _named_gather(operand: jax.Array, *, spec: jax.sharding.PartitionSpec) -> jax.Array:
+    return checkpoint_name(_all_gathered(operand, spec), GATHERED_WEIGHTS)
+
+
+def narrowly(move: Callable[[jax.Array], jax.Array], operand: jax.Array,
+             dtype: jax.typing.DTypeLike | None) -> jax.Array:
+    """`move(operand)`, a move of `operand`'s elements between devices (a gather: no arithmetic), its bits in
+    `dtype` alone where `dtype` is a float narrower than `operand`'s: its value `operand` rounded to `dtype`
+    and held in `operand`'s dtype, what a reader computing in `dtype` reads of it bit for bit, and its
+    derivative `move`'s of `operand` itself, so each cotangent reaching it is summed, and moved back (a
+    gather's reduce-scatter), in `operand`'s dtype, never rounded to `dtype`. `move(operand)` elsewhere. The
+    one narrow move: an expert dispatch's banks (`dew.nn.moe`) and a looped block's gathered copy
+    (`gathered_over`)."""
+    if dtype is None or not _narrower(jnp.dtype(dtype), operand.dtype):
+        return move(operand)
+    return _narrow_move(move, operand, jnp.dtype(dtype))
+
+
+def _narrower(dtype: jnp.dtype, wide: jnp.dtype) -> bool:
+    return (jnp.issubdtype(dtype, jnp.floating) and jnp.issubdtype(wide, jnp.floating)
+            and dtype.itemsize < wide.itemsize)
+
+
+def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dtype: jnp.dtype) -> jax.Array:
+    return move(operand.astype(dtype)).astype(operand.dtype)
+
+
+_narrow_move = bind(
+    Statement("test_a_stored_expert_primal_holds_every_order", nondiff_argnums=(0, 2),
+              meaning=lambda move, operand, dtype: move(operand)),
+    Realization(_moved_narrow, kind=KernelGlue()))
 
 
 def grouped_heads(shape: tuple[int, ...], groups: int) -> tuple[MeshAxes, MeshAxes]:
@@ -765,7 +819,7 @@ def constrained[T](x: T, spec: jax.sharding.PartitionSpec | Callable[[], jax.sha
 
 
 def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Collection[str], *,
-                  reduced: bool = True) -> jax.Array:
+                  reduced: bool = True, dtype: jax.typing.DTypeLike | None = None) -> jax.Array:
     """`x`, placed as `spec`, gathered whole over `axes`, Explicit axes of the mesh in context
     (`explicit_over`), and a matrix reduced over them (`PartitionSpec`'s `reduced`): every device holds the
     one copy, and a gradient reaching it through a product stays unreduced, each use's partial sum added
@@ -774,7 +828,9 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     transpose reduce-scatters the partial sums back to it, never an all-reduce of the whole matrix. A
     vector (a norm's scale, a bias), and a matrix not `reduced` (one a product with no operand the axes
     split reads, which JAX types no reduced operand of), is held replicated over `axes`, so each of its uses
-    reduces its gradient as an Auto axis would.
+    reduces its gradient as an Auto axis would. `dtype`, the narrower float a reduced matrix's every reader
+    computes it in where the caller knows one: its shards gathered in it (`narrowly`), the copy what those
+    readers read and its partial sums still added and reduce-scattered in `x`'s dtype.
     `x` is first placed over the Explicit axes as `spec` places it there (from a type placing it on the
     mesh the step traces): what `dew.nn.backbones.looping`'s gathered block reads."""
     mesh = jax.sharding.get_abstract_mesh()
@@ -794,14 +850,10 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     # Each device's shard gathered over the axes, whose transpose is each device's partial sum
     # reduce-scattered back to its shard (`psum_scatter`), the sum over an axis no dimension splits taken
     # beside it: one reduce-scatter a matrix after the passes, never an all-reduce of the whole.
-    def gather(shard):
-        for dim, names in split.items():
-            shard = jax.lax.all_gather(shard, names, axis=dim, tiled=True)
-        return shard
     own = jax.sharding.PartitionSpec(*(split.get(dim) for dim in range(x.ndim)))
     out = jax.sharding.PartitionSpec(*(None,) * x.ndim, reduced=frozenset(stacked))
-    return jax.shard_map(gather, in_specs=own, out_specs=out, axis_names=set(stacked),
-                         check_vma=False)(placed)
+    return jax.shard_map(lambda shard: narrowly(functools.partial(_all_gathered, spec=own), shard, dtype),
+                         in_specs=own, out_specs=out, axis_names=set(stacked), check_vma=False)(placed)
 
 
 def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]

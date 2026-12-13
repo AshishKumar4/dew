@@ -924,6 +924,12 @@ class LoopGathering(Protocol):
         sum of and a caller may hand a copy of (`GATHERED_COPY`)."""
         ...
 
+    def gathered_dtype(self, path: tuple[str, ...], axes: tuple[str | None, ...] | None) -> Dtype | None:
+        """The dtype its gathered passes move the parameter at `path` (its declared logical `axes`) in where
+        every reader of it computes it in a narrower dtype than it is stored in, a reader the decoder built
+        at that dtype itself (`dew.nn.sharding.narrowly`); None where it moves as stored."""
+        ...
+
 
 @runtime_checkable
 class CrossAttending(Protocol):
