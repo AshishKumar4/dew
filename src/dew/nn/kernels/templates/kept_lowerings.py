@@ -116,8 +116,11 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     from dew.nn import programs
 
     key = terms.parameter_key(body)
-    accesses = []
-    for position, eqn in enumerate(_distinct_equations(body, set())):
+    # One walk of each program within the body, however many equations call it (the key states the calls):
+    # its accesses, and each mesh axis named by a bare object it binds, by the slot it binds it at (`_AXES`).
+    accesses, axes = [], {}
+    for position, eqn in enumerate(programs.equations(body, distinct=True)):
+        _bind_axes(eqn, axes)
         if eqn.primitive in programs.HOST_CALLS:
             return terms.opaque(key), False
         if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
@@ -130,7 +133,7 @@ def _hook_key(body) -> tuple[Hashable, bool]:
         if eqn.primitive is primitives.inline_mgpu_p and not _portable_inline(eqn.params["mgpu_fn"]):
             return terms.opaque(key), False
     try:
-        with _records.scoped(_AXES, _axis_slots(body)):
+        with _records.scoped(_AXES, axes):
             return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
     except TypeError as unknown:
         if _log.isEnabledFor(logging.DEBUG):
@@ -140,51 +143,34 @@ def _hook_key(body) -> tuple[Hashable, bool]:
 
 
 _AXES: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar("hooked_axes", default=None)
-"""The mesh axes a hook's body binds by a bare object, by its identity, as `_hook_key` states them
-(`_axis_slots`)."""
+"""The mesh axes a hook's body binds by a bare object, by its identity, as `_hook_key` states them: each
+numbered in the order its programs bind them, the slot every use of it (an `axis_index`) is stated by."""
 
 
-def _axis_slots(body) -> dict[int, int]:
-    """Each bare object a program within `body` binds as a mesh axis (a field of an `mpmd_map`'s mesh, or an
-    element of one), by its identity, numbered in the order the programs bind them: the slot every use of it
-    (an `axis_index`) is stated by."""
-    slots: dict[int, int] = {}
-    for eqn in _distinct_equations(body, set()):
-        for mesh in eqn.params.get("meshes", ()):
-            for field in dataclasses.fields(mesh):
-                value = getattr(mesh, field.name)
-                for name in value if isinstance(value, tuple) else (value,):
-                    if type(name) is object:
-                        slots.setdefault(id(name), len(slots))
-    return slots
+def _bind_axes(eqn, axes: dict[int, int]) -> None:
+    """Each mesh axis `eqn` binds by a bare object (a field of an `mpmd_map`'s mesh, or an element of one),
+    numbered in `axes` by its identity in the order bound, past those bound before."""
+    for mesh in eqn.params.get("meshes", ()):
+        for field in dataclasses.fields(mesh):
+            value = getattr(mesh, field.name)
+            for name in value if isinstance(value, tuple) else (value,):
+                if type(name) is object:
+                    axes.setdefault(id(name), len(axes))
 
 
 def _held_at(body, value) -> str:
     """Where in `body` a value no key states is held, for the log of its refusal: the first equation's
     primitive and parameter whose leaves hold it, or whose context's configs do."""
     from dew.algebra import terms
+    from dew.nn import programs
 
-    for eqn in _distinct_equations(body, set()):
+    for eqn in programs.equations(body, distinct=True):
         for name, param in eqn.params.items():
             if any(leaf is value for leaf in jax.tree.leaves(param)):
                 return f"{eqn.primitive.name}.{name}"
         if any(config is value for config in terms.equation_configs(eqn.ctx).values()):
             return f"{eqn.primitive.name} (its context)"
     return "no equation's parameter leaves or context"
-
-
-def _distinct_equations(jaxpr, seen: set[int]):
-    """Every equation of `jaxpr` and of each program within it, each program once however many equations
-    call it (`programs.equations` yields a shared body at each call: a body calling one jitted body twice at
-    each of 12 levels, 4096 times): its accesses are its own at every call, and the key states the calls."""
-    from jax.extend import core as jcore
-
-    if id(jaxpr) in seen:
-        return
-    seen.add(id(jaxpr))
-    yield from jaxpr.eqns
-    for inner in jcore.subjaxprs(jaxpr):
-        yield from _distinct_equations(inner, seen)
 
 
 def _portable_inline(fn) -> bool:
