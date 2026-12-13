@@ -53,9 +53,8 @@ FP32_GATED = gate_generations(scoped=True, tpu=True, by_facts=True,
 DROPPING = tuple(g for g in GATED
                  if (f := bundles.of(g, jnp.float16, scoped=True, tpu=True)) is not None
                  and not f.places_on_role)
-INFERENCE_HOOKS = ("tile-bias", "band-bias", "key-bias", "row-indexed", "softcap-sinks-alibi")
 REPRESENTATIVE_HOOKS = ("tile-bias", "row-indexed")
-SM90_SPLIT_HOOKS = (*INFERENCE_HOOKS, "temperature")
+SM90_HOOKS = ("tile-bias", "band-bias", "key-bias", "row-indexed", "softcap-sinks-alibi", "temperature")
 SM90_BWD_HOOKS = ("tile-bias", "band-bias", "key-bias", "row-indexed", "softcap-sinks-alibi",
                   "custom-vjp", "temperature")
 
@@ -79,9 +78,10 @@ FORWARD_GATE = [(g, w, template.Kept.SPLIT, "none", jnp.bfloat16)
 FORWARD_GATE += [(g, 128, kept, "none", jnp.bfloat16)
                  for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)
                  if not (kept is template.Kept.NONE and g in INFERRED)]
-# Each hook once a family in its training walk (`Kept.SPLIT`), the representative pair in every walk.
-FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in REPRESENTATIVE_HOOKS]
-FORWARD_GATE += [("sm90", 128, template.Kept.SPLIT, h, jnp.bfloat16) for h in SM90_SPLIT_HOOKS]
+# Each hook once on an H100 in its inference walk (`Kept.NONE`), the representative pair in its training walk
+# too; each once another family in its training walk, the representative pair alone on most.
+FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in SM90_HOOKS]
+FORWARD_GATE += [("sm90", 128, template.Kept.SPLIT, h, jnp.bfloat16) for h in REPRESENTATIVE_HOOKS]
 FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16)
                  for g in ("sm80", "sm86", "sm100", "sm120", *ULTRA)
                  for h in (("tile-bias", "band-bias", "row-indexed", "softcap-sinks-alibi")
@@ -876,23 +876,26 @@ def _edge_rows() -> list[Row]:
 
     sp256 = template.spans(256, 256, 1, causal=True)
     q256, k256 = _sd(1, 256, 4, 128), _sd(1, 256, 2, 128)
-    mods = {}
-    for axis in (0, 1):
-        def unit_axis(s, qp, kp, *, axis=axis):
-            return s + 0.01 * (qp[:, :1] if axis == 0 else kp[:1, :]).astype(s.dtype)
-        mods[f"step-axis{axis}"] = unit_axis
-    mods["near"], mods["squares"] = (
-        lambda s, q, k: s + 0.01 * q[:, :1],
-        lambda s, q, k: s + (0.01 if s.shape[0] == s.shape[1] else 0.02) * q[:, :1])
-    for name, mod in mods.items():
-        def step(q, k, v, do, *, mod=mod):
+    # Score hooks alike at a launch's identity tile and apart where its kernels call them, in one step: a
+    # query's unit axis beside a key's, and beside one alike it on square tiles alone (`squares`), each kernel
+    # named by what its hooks ran there (`report.call_renames`).
+    def unit_axis(axis: int) -> Callable:
+        return lambda s, qp, kp: s + 0.01 * (qp[:, :1] if axis == 0 else kp[:1, :]).astype(s.dtype)
+
+    mods = (unit_axis(0), unit_axis(1),
+            lambda s, q, k: s + (0.01 if s.shape[0] == s.shape[1] else 0.02) * q[:, :1])
+
+    def alike_step(q, k, v, do):
+        grads = []
+        for mod in mods:
             h = template.Hooks(score=Hook(mod))
             saved = attention_mosaic.forward(q, k, v, sp256, h, residuals=template.Kept.SPLIT)[1:]
             g = attention_mosaic.backward(q, k, v, sp256, h, do, residuals=saved)
-            return g.query, g.key, g.value
+            grads += [g.query, g.key, g.value]
+        return tuple(grads)
 
-        found.append(_row("sm90", name, lambda step=step: (step, (q256, k256, k256, q256)),
-                          _assert_no_failures))
+    found.append(_row("sm90", "alike-hooks", lambda: (alike_step, (q256, k256, k256, q256)),
+                      _assert_no_failures))
 
     for tokens in (16, 32):
         qs, ks = _sd(8, tokens, 4, 32), _sd(8, tokens, 2, 32)
