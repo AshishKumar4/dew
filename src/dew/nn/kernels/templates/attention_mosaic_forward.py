@@ -1581,7 +1581,7 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                 # its sides read in the block's layout.
                 hook = (hooks.output.fn if program.block_plan is None
                         else program.block_plan.replay(hooks.output.fn, block.shape))
-                return hook(taken, *map(kept_value, out_params(taken, column, family.stored_layout)))
+                return hook(taken, *map(kept_value, out_params(taken, column, state.acc.layout)))
 
             kept = state.acc.scaled(ratio)
             out_stage(lambda stage: family.stored((kept,), (out_view,), smem=stage))

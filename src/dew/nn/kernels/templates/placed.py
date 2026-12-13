@@ -81,9 +81,6 @@ class Tcgen05Placed(Tcgen05Rings):
     def row(self):
         return TMEM.reduce(1)
 
-    @property
-    def stored_layout(self):
-        return STORED
 
     @property
     def column(self):
@@ -259,7 +256,7 @@ class Tcgen05Placed(Tcgen05Rings):
         found, role = self._scoped(), mosaic.ROLE.get()
         (shape,) = shapes
         sums = (Accumulator(found[SUMS][role], shape),)
-        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc, layout=STORED) for acc in sums)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
@@ -785,7 +782,7 @@ class Tcgen05Walked(Tcgen05Placed):
         found = self._scoped()
         sums = tuple(Accumulator(found[name], shape)
                      for name, shape in zip(self.kept_sums, shapes, strict=True))
-        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc) for acc in sums)
+        return rings.looped(segments, start, sums), tuple(mosaic.Kept(acc, layout=STORED) for acc in sums)
 
     def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
                 lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None,

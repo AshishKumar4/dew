@@ -414,14 +414,15 @@ class Kept:
     applies where it stores them a block of columns at a time (`Family.stored`)."""
     acc: Any
     scale: Callable[[jax.Array, int], jax.Array] | None = None
+    layout: Any = None
+    """The layout each block takes as stored, which its scale's sides read in."""
 
     @property
     def shape(self) -> tuple[int, ...]:
         return tuple(self.acc.shape)
 
     def scaled(self, scale: Callable[[jax.Array, int], jax.Array]) -> "Kept":
-        """The sums each block of columns taken by `scale` (a function of the block and its first column), as
-        stored."""
+        """The sums each block of columns taken by `scale` (of the block and its first column), as stored."""
         return dataclasses.replace(self, scale=scale)
 
 
@@ -1122,12 +1123,6 @@ class Issuer[Accumulator](abc.ABC):
         """An operand every step reads (`ref`, in shared memory) where the family keeps it: in shared memory,
         which its products read, not beside every loop carry."""
         return ref
-
-    @property
-    def stored_layout(self):
-        """The layout a block of its sums takes where `stored` hands it to a kept sums' scale (`Kept`): its
-        accumulator's, or the epilogue's where its sums live in tensor memory (`placed.py`)."""
-        return self.layout
 
     def stored_row(self, vector: jax.Array, smem) -> jax.Array:
         """`vector` `[rows]` in the layout the epilogue's `stored` callback reads: unchanged where the family
