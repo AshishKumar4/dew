@@ -105,14 +105,24 @@ def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path):
     the same change reruns its files on the new wheels (2026-11-20: a CUDA wheel bump ran a train's CPU suite
     cold). The modules that set a GPU lane's environment and run it are its key's too (`GPU_LANE`): an edit to
     lanes.py's environment reruns its files and no CPU task's (row 15331: its key read ci.py alone, from which
-    the environment had moved)."""
+    the environment had moved). A CPU row that imported numpy keeps its key through the CUDA lock's numpy
+    bump: its distributions' pins are the environment's locks' alone (digests.py's `distribution`)."""
     for name, text in {".armada.json": '{"environment": {"base": "debian", "key": ["locks/cpu.txt"]}}\n',
-                       "locks/cpu.txt": "jax==1\n", "locks/cuda12.txt": "jax-cuda12-plugin==1\n"}.items():
+                       "locks/cpu.txt": "jax==1\nnumpy==1\n",
+                       "locks/cuda12.txt": "jax-cuda12-plugin==1\nnumpy==1\n"}.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text)
-    cpu, gpu = ci.shared("3.12"), ci.lane_inputs("3.12")
-    (tmp_path / "locks/cuda12.txt").write_text("jax-cuda12-plugin==2\n")
-    assert ci.shared("3.12") == cpu and ci.lane_inputs("3.12") != gpu
+
+    def numpy_row() -> str:
+        return ci.run_keys.cache_key(ci.shared("3.12"), "tests/test_numpy.py", "", ["dist:numpy"],
+                                     ci.run_keys.Reading())
+
+    cpu, gpu, row = ci.shared("3.12"), ci.lane_inputs("3.12"), numpy_row()
+    (tmp_path / "locks/cuda12.txt").write_text("jax-cuda12-plugin==2\nnumpy==2\n")
+    assert ci.shared("3.12") == cpu and ci.lane_inputs("3.12") != gpu and numpy_row() == row
+    (tmp_path / "locks/cpu.txt").write_text("jax==1\nnumpy==2\n")
+    assert numpy_row() != row
+    (tmp_path / "locks/cpu.txt").write_text("jax==1\nnumpy==1\n")
     gpu = ci.lane_inputs("3.12")
     (tmp_path / "locks/cpu.txt").write_text("jax==2\n")
     assert ci.shared("3.12") != cpu and ci.lane_inputs("3.12") != gpu
@@ -179,9 +189,11 @@ def test_a_pin_rekeys_the_rows_that_imported_its_distribution_and_a_shared_pin_r
 def test_pyproject_rekeys_every_row_by_what_a_test_process_runs_under_alone(ci, tmp_path):
     """Every row's shared key holds pyproject.toml's pytest options, the project's run fields (name, Python
     bound, entry points) and its build system (digests.py's `shared_part`): a lint table's edit reuses every
-    row and the plan stays on; an edit to pytest's options re-keys them all and runs cold."""
+    row and the plan stays on; an edit to pytest's options, under its ini table or its native one (pytest 9's
+    `[tool.pytest]`), re-keys them all and runs cold."""
     project = tmp_path / "pyproject.toml"
-    text = ('[project]\nname = "dew"\n\n[tool.pytest.ini_options]\nmarkers = ["a"]\n\n'
+    text = ('[project]\nname = "dew"\n\n[tool.pytest]\naddopts = ["-q"]\n\n'
+            '[tool.pytest.ini_options]\nmarkers = ["a"]\n\n'
             '[tool.ruff]\nline-length = 110\n')
     project.write_text(text)
     git(tmp_path, "init", "-q")
@@ -195,6 +207,9 @@ def test_pyproject_rekeys_every_row_by_what_a_test_process_runs_under_alone(ci, 
     project.write_text(text.replace('["a"]', '["a", "b"]'))
     git(tmp_path, "commit", "-qam", "markers")
     assert ci.shared("3.12") != before and ci.policy(base) == "cold"
+    marked = ci.shared("3.12")
+    project.write_text(text.replace('["a"]', '["a", "b"]').replace('["-q"]', '["-q", "-x"]'))
+    assert ci.shared("3.12") not in (before, marked)
 
 
 def test_a_record_names_the_distributions_owning_each_module_its_run_imported(ci):

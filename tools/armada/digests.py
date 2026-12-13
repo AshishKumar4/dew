@@ -129,18 +129,43 @@ def shared_part(name: str, data: bytes) -> bytes:
         except (tomllib.TOMLDecodeError, UnicodeDecodeError):
             return hashlib.sha256(data).digest()
         project = table.get("project", {})
-        fields = {"pytest": table.get("tool", {}).get("pytest", {}).get("ini_options"),
+        fields = {"pytest": table.get("tool", {}).get("pytest"),
                   "project": {field: project.get(field) for field in PROJECT},
                   "build-system": table.get("build-system")}
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).digest()
     return hashlib.sha256(data).digest()
 
 
+def environment_files() -> tuple[str, ...]:
+    """The files .armada.json builds the tasks' environments from: each environment's setup and install
+    scripts and its snapshot key's files; none for a project armada does not run, as the CI tool's tests
+    make."""
+    armada = Path(".armada.json")
+    return _environment_files(str(armada.resolve()), armada.stat().st_mtime_ns) if armada.is_file() else ()
+
+
+@functools.lru_cache(maxsize=16)
+def _environment_files(path: str, stamp: int) -> tuple[str, ...]:
+    """`environment_files` of the .armada.json at `path`, read once while its modification time is `stamp`."""
+    config = json.loads(Path(path).read_text())
+    environments = [config["environment"], *config.get("environments", {}).values()]
+    return tuple(sorted({name for environment in environments
+                         for name in (environment.get("setup"), environment.get("install"),
+                                      *environment.get("key", ())) if name}))
+
+
+def environment_locks() -> list[str]:
+    """The locks the tasks' environments are built from (`environment_files`): a GPU lane's other locks key
+    its rows whole (ci.py's `lane_inputs`), never a CPU row's distributions."""
+    return [name for name in environment_files() if name.startswith("locks/") and name.endswith(".txt")]
+
+
 def distribution(name: str) -> bytes:
-    """The pins of distribution `name` (normalized) in every lock under locks/, each with its lock's name, or
-    `MISSING` where none pins it (a run's import of the project itself, of a package no lock installs)."""
-    held = [f"{lock}\n{found[name]}" for lock in sorted(Path("locks").glob("*.txt"))
-            if name in (found := _locked(str(lock), lock.stat().st_mtime_ns))]
+    """The pins of distribution `name` (normalized) in the environment's locks (`environment_locks`), each
+    with its lock's name, or `MISSING` where none pins it (a run's import of the project itself, of a package
+    no lock installs): a CUDA lock's pin of it moves no CPU row (2026-12-13)."""
+    held = [f"{lock}\n{found[name]}" for lock in environment_locks() if Path(lock).is_file()
+            and name in (found := _locked(lock, Path(lock).stat().st_mtime_ns))]
     return hashlib.sha256("\n\n".join(held).encode()).digest() if held else MISSING
 
 
