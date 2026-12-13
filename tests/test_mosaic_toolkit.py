@@ -1783,3 +1783,246 @@ def test_a_family_loads_shorter_rows_zero_filled(generation_name, slot_rows):
     expected = np.pad(np.asarray(src, np.float32), ((0, slot_rows - src.shape[0]), (0, 0)))
     _interpreted_and_compiled(generation_name, f"padded-loaded-{generation_name}", _padded_loaded,
                               (src,), expected, slot_rows=slot_rows)
+
+
+def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_rounding():
+    """`exponentials.exp2_split` gives each emulated column 2^x within an fp16 rounding over fp16's normals
+    and a bfloat16 rounding over fp32's (a softmax's weights, read in 16 bits), exactly 0 at -127 and below
+    and infinity at 128, as the hardware's flushing exponential does; the counter prices the emulated columns
+    as no special-function work; and the split derived for a B200's softmax row, whose exponentials bound it,
+    moves whole column groups, none where the lanes are already the busier unit or a TPU states no rate
+    (row 16566: FlashAttention 4's MUFU and FMA mix)."""
+    from reference_error import assert_within_roundings
+
+    from dew.nn.kernels.templates import cost, exponentials, operation_work
+
+    split = jax.jit(functools.partial(exponentials.exp2_split, emulated=64))
+    for dtype, lowest in ((jnp.float16, -14), (jnp.bfloat16, -126)):
+        x = np.linspace(lowest, 15, 128 * 128, dtype=np.float32).reshape(128, 128)
+        assert_within_roundings(np.asarray(split(x))[:, 64:], np.exp2(x.astype(np.float64))[:, 64:],
+                                roundings=1, dtype=dtype)
+    edges = np.array([[-np.inf, -1000.0, -127.0, 128.0, 300.0, 0.0, 1.0, -1.0]], np.float32)
+    np.testing.assert_array_equal(np.asarray(exponentials.emulated_exp2(edges)),
+                                  [[0.0, 0.0, 0.0, np.inf, np.inf, 1.0, 2.0, 0.5]])
+    traced = jax.make_jaxpr(functools.partial(exponentials.exp2_split, emulated=64))(
+        jax.ShapeDtypeStruct((128, 128), jnp.float32)).jaxpr
+    b200 = generation.gpu_target("sm100")
+    priced = sum((operation_work.operation_work(eqn.primitive, [v.aval for v in eqn.invars],
+                                                [v.aval for v in eqn.outvars], eqn.params, b200,
+                                                forms=operation_work.APPROXIMATE_FORMS)
+                  for eqn in programs.equations(traced)), cost.Work())
+    assert priced.exponentials == 128 * 64
+    softmax = cost.Work(operations=2)
+    derived = exponentials.emulated_columns(b200, 128, other=softmax, unit=16)
+    assert 0 < derived < 128 and derived % 16 == 0
+    assert exponentials.emulated_columns(b200, 128, other=cost.Work(operations=64), unit=16) == 0
+    assert exponentials.emulated_columns(generation.gpu_target("v5e"), 128, other=softmax, unit=16) == 0
+
+
+@pytest.mark.parametrize(("tiles", "axis"), [((6, 4), 0), ((3, 8, 2), 1)], ids=["outer", "inner"])
+def test_a_persistent_launch_hands_each_program_its_heaviest_tiles_first(tiles, axis):
+    """`persistent.heaviest_first` remaps a persistent launch's tiles so each program, taking every
+    `programs`-th tile in turn as `tiled` hands them, meets each tile once and the tiles of a growing axis (a
+    causal walk's query blocks) heaviest first, whichever axis grows (row 16566: a longest-processing-time
+    order for the last wave's tail)."""
+    import itertools
+
+    from dew.nn.kernels.templates import persistent
+
+    order = persistent.heaviest_first(lambda index: index, tiles, axis)
+    visited = [order(index) for index in itertools.product(*map(range, tiles))]
+    assert sorted(visited) == list(itertools.product(*map(range, tiles)))
+    for program in range(5):
+        weights = [index[axis] for index in visited[program::5]]
+        assert weights == sorted(weights, reverse=True), (program, weights)
+
+
+def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():
+    """`exponentials.split_exponentials` splits each fp32 tile's exponential a body binds directly, inside a
+    loop's program too, as `exp2_split` computes it, bit for bit, and leaves a narrower one (a row's
+    statistic) to the special-function units (row 16566: the derived softmax binds its exponential
+    itself, past any call site a template could swap)."""
+    from dew.nn.kernels.templates import exponentials
+
+    def body(tile, column):
+        def step(_, carry):
+            tile, column = carry
+            return jnp.exp2(tile - 1.0), jnp.exp2(column)
+        return jax.lax.fori_loop(0, 2, step, (tile, column))
+
+    shapes = (jax.ShapeDtypeStruct((8, 128), jnp.float32), jax.ShapeDtypeStruct((8, 1), jnp.float32))
+    closed = jax.make_jaxpr(body)(*shapes)
+    split = exponentials.split_exponentials(closed.jaxpr, 32)
+    exponentials_bound = [programs.shape_of(eqn.invars[0]) for eqn in programs.equations(split)
+                          if eqn.primitive is jax.lax.exp2_p]
+    assert sorted(exponentials_bound) == [(8, 1), (8, 96)], exponentials_bound
+    tile = np.linspace(-20, 4, 8 * 128, dtype=np.float32).reshape(8, 128)
+    column = np.full((8, 1), -3.0, np.float32)
+    from jax.extend import core as jcore
+
+    got = jcore.jaxpr_as_fun(type(closed)(split, closed.consts))(tile, column)
+
+    def split_body(tile, column):
+        def step(_, carry):
+            tile, column = carry
+            return exponentials.exp2_split(tile - 1.0, emulated=32), jnp.exp2(column)
+        return jax.lax.fori_loop(0, 2, step, (tile, column))
+
+    # The loop compiles whole either way, so its arithmetic is the same instructions.
+    for each, wanted in zip(got, split_body(tile, column), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(wanted))
+
+
+def test_a_launchs_kernel_binds_its_body_with_its_tiles_exponentials_split():
+    """`exponentials.split_launch` binds a built kernel with its body's exponential split, the body traced
+    once, as `mosaic.kernel` builds every launch (row 16566: a derived softmax's exponential, bound inside
+    the form a template calls)."""
+    from jax.extend import core as jcore
+
+    from dew.nn.kernels.templates import exponentials
+
+    traced = []
+
+    def body(x_ref, o_ref):
+        traced.append(None)
+        o_ref[...] = jnp.exp2(x_ref[...])
+
+    tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    launch = exponentials.split_launch(plgpu.kernel(body, out_type=tile), 32)
+    closed = jax.make_jaxpr(launch)(tile)
+    kernels = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
+    bodies = [inner for kernel in kernels for inner in jcore.jaxprs_in_params(kernel.params)]
+    bound = [programs.shape_of(eqn.invars[0]) for inner in bodies for eqn in programs.equations(inner)
+             if eqn.primitive is jax.lax.exp2_p]
+    assert (bound, len(traced)) == ([(64, 96)], 1)
+
+
+def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
+    """`across.summed_across_pair` lowers for a B200's CTA pair: the partner's fp32 part stored into the
+    leader's shared memory through the cluster, the leader's barrier waited before it adds (row 16566: a
+    2-CTA backward's partial sums reaching one global add)."""
+    shape = (64, 128)
+
+    def body(out_gmem):
+        def scoped(out_smem, **scratch):
+            def store(total):
+                out_smem[...] = total
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(out_smem, out_gmem)
+                plgpu.wait_smem_to_gmem(0)
+
+            rank = jax.lax.axis_index("cluster").astype(jnp.float32)
+            part = plgpu.layout_cast(jnp.full(shape, 1.0, jnp.float32), plgpu.Layout.WGMMA) * (rank + 1.0)
+            across.summed_across_pair(part, scratch, store)
+
+        pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_summing(shape))
+
+    # One cluster of two programs: the grid counts clusters.
+    summed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(1,),
+                          grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
+                          compiler_params=mosaic.compiler_params())
+    from dew.nn.kernels.lowered import kernel_calls
+
+    lowered = lowered_for(summed, (), "sm100")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    # The partner's part crosses the cluster as shared-memory bytes the count prices, its role's alone.
+    _, partner = _counted(summed, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2}).roles
+    assert partner.fixed.shared_bytes == 64 * 128 * 4
+
+
+@INTERPRETS
+def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
+    """`handoffs.Buffers` opened (`AsyncRef`) hands a role's values to another round a ring of two buffers,
+    each turn's put waiting for the turn two before to be given back, so five turns sum as stored, and the
+    producer's drain leaves its barriers clean for a later scope (row 16566: Tawa's asynchronous reference
+    between compute roles)."""
+    turns, block = 5, (8, 128)
+    buffers = handoffs.Buffers(2, block, jnp.float32)
+
+    def body(out_gmem):
+        def scoped(slots, full, empty, out_smem):
+            ref = buffers.opened(slots, full, empty)
+            wg = jax.lax.axis_index("wg")
+
+            @pl.when(wg == 0)
+            def _():
+                @pl.loop(0, turns)
+                def _(counter):
+                    ref.put(ref.turn(counter), jnp.full(block, 1.0, jnp.float32) * (counter + 1).astype(
+                        jnp.float32))
+
+                ref.drain(turns)
+
+            @pl.when(wg == 1)
+            def _():
+                def step(counter, total):
+                    turn = ref.turn(counter)
+                    value = ref.get(turn)[...]
+                    ref.release(turn)
+                    return total + value
+
+                out_smem[...] = jax.lax.fori_loop(0, turns, step, jnp.zeros(block, jnp.float32))
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(out_smem, out_gmem)
+                plgpu.wait_smem_to_gmem(0)
+
+        pl.run_scoped(scoped, *buffers.scratch(), plgpu.SMEM(block, jnp.float32), collective_axes="wg")
+
+        # A later scope's barrier over the same shared memory, which starts clean only past the drain.
+        def met(barrier):
+            plgpu.barrier_arrive(barrier)
+            plgpu.barrier_wait(barrier)
+
+        pl.run_scoped(met, plgpu.Barrier(num_arrivals=2), collective_axes="wg")
+
+    summed = _warp_groups(body, block, INTERPRETED)()
+    np.testing.assert_array_equal(np.asarray(summed), np.full(block, turns * (turns + 1) / 2, np.float32))
+
+
+def _counted(kernel, target: str, **settings):
+    """`kernel`'s body as the counter counts a launch's (`emission.emitted`) on `target`, in a kernel's
+    forms (so its controls are priced as its architecture lowers them): each role's work."""
+    from jax.extend import core as jcore
+
+    from dew.nn.kernels.templates import emission, operation_work
+
+    closed = jax.make_jaxpr(kernel)()
+    (body,) = [inner for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS
+               for inner in jcore.jaxprs_in_params(eqn.params)]
+    with generation.assumed(target):
+        return emission.emitted(body, **settings, forms=operation_work.APPROXIMATE_FORMS)
+
+
+def test_a_launch_claiming_pending_tiles_lowers_and_is_counted():
+    """A launch whose programs claim pending tiles as they free (`plgpu.dynamic_scheduling_loop`, a B200's
+    cluster launch control) lowers and is counted, each claim's read of its 16-byte answer and its one write
+    a CTA (`transfer_work.ACROSS_CLUSTER`) priced with the walk (row 16566: a persistent launch's tiles
+    balanced as it runs, with no second protocol beside JAX's)."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    row = (128,)
+
+    def body(out_gmem):
+        def scoped(out_smem):
+            @plgpu.dynamic_scheduling_loop(("x",), thread_axis="wg")
+            def _(loop):
+                index = loop.index[0]
+
+                @pl.when(jax.lax.axis_index("wg") == 0)
+                def _():
+                    out_smem[...] = jnp.full(row, 1, jnp.int32) * index
+                    plgpu.commit_smem()
+                    plgpu.copy_smem_to_gmem(out_smem, out_gmem.at[index])
+                    plgpu.wait_smem_to_gmem(0)
+
+        pl.run_scoped(scoped, plgpu.SMEM(row, jnp.int32), collective_axes="wg")
+
+    claimed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((8, *row), jnp.int32), grid=(8,),
+                           grid_names=("x",), num_threads=2, thread_name="wg",
+                           compiler_params=mosaic.compiler_params())
+    lowered = lowered_for(claimed, (), "sm100")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    # The warpgroup that stages no output: its ask (its CTA's answer written once, for the first warpgroup)
+    # and its query's read of the answer.
+    _, asking = _counted(claimed, "sm100", warpgroups=2, axis="wg").roles
+    assert asking.fixed.shared_bytes == 16

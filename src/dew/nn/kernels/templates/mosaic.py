@@ -34,6 +34,7 @@ from dew.nn.kernels.templates import (
     block_reads,
     bodies,
     emission,
+    exponentials,
     handoffs,
     inline_forms,
     outputs,
@@ -81,10 +82,12 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
            model_flops: int | None = None, prefetched: Callable | None = None,
-           model: resources.RegisterModel | None = None, roles: bool = False) -> Callable:
+           model: resources.RegisterModel | None = None, roles: bool = False, emulated: int = 0) -> Callable:
     """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
     axis even at size one. A single consumer using the lane-level pipeline has no such axis
-    (`warpgroups=None`). Only native launches need the compiler's cost and register model."""
+    (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated`, a
+    launch config's (so its name carries it), the columns of each fp32 tile's exponential its body emulates
+    on the lanes (`exponentials.split_launch`, `emulated_columns`)."""
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
         axes.update(cluster=(cluster,), cluster_names=(CLUSTER,))
@@ -96,6 +99,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
                             cost_estimate=emission.built_with(cost), **axes)
+    built = exponentials.split_launch(built, emulated)
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
@@ -2153,12 +2157,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
                reducing_warpgroups: int = 0, resident: int = 1, scalars: int = 0,
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
-               moves: bool | None = None, joined: handoffs.Joined = (), roles: bool = False) -> Callable:
+               moves: bool | None = None, joined: handoffs.Joined = (), roles: bool = False,
+               emulated: int = 0) -> Callable:
         """Launch a program over `grid` with the family's roles and any joined roles.
         Resident programs share the register file, scratch and accumulator storage. The
         entry issues prefetched views before its launch wait. The first `scalars` inputs
         are tables, staged in scalar memory on TPU. Report emitted work separately from
-        `model_flops`, the work attributable to the model."""
+        `model_flops`, the work attributable to the model. `emulated`, the columns of each fp32 tile's
+        exponential the body emulates on the lanes (`kernel`'s)."""
         del scalars  # GPU programs read tables directly from global memory.
         groups, budget = self._launch_roles(consumers, cluster, joined, producer=producer, moves=moves,
                                             programs=resident, tmem=tmem)
@@ -2173,7 +2179,8 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         compiled = dataclasses.replace(compiled, min_blocks_per_sm=resident, reduction_scratch_bytes=scratch)
         return kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, family=self.name,
                       warpgroups=groups, interpret=interpret, compiled=compiled, name=name, cluster=cluster,
-                      cost=cost, model_flops=model_flops, prefetched=prefetched, model=model, roles=roles)
+                      cost=cost, model_flops=model_flops, prefetched=prefetched, model=model, roles=roles,
+                      emulated=emulated)
 
     def _launch_roles(self, consumers: int, cluster: int, joined: handoffs.Joined, **budget
                       ) -> tuple[int | None, dict]:

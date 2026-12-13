@@ -1,6 +1,7 @@
 """A program's roles and the buffers between them (`Schedule`): its warpgroup roles (`Role`), each its share
-of the registers, and the hand-offs between them (`HandOff`: tensor-core signals, tensor-memory accumulators),
-whose barriers count the arrivals of the roles that fill and give back each."""
+of the registers, and the hand-offs between them (`HandOff`: tensor-core signals, tensor-memory accumulators,
+shared-memory buffers between compute roles: `Buffers`), whose barriers count the arrivals of the roles that
+fill and give back each."""
 
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from jax.experimental.mosaic.gpu.utils import WARPS_IN_WARPGROUP as WARPS
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import targets
-from dew.nn.kernels.templates import resources
+from dew.nn.kernels.templates import resources, rings
 from dew.nn.kernels.templates.bodies import MOVES, RESIDENT
 
 
@@ -62,6 +63,68 @@ class HandOff:
     shape: Any
     producer: str
     released_by: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class Buffers:
+    """A `HandOff`'s shape for values one compute role gives another (Tawa's asynchronous reference: FA4's
+    softmax handing its scales to its correction, a GEMM's epilogue its staged tile): a ring of `count`
+    shared-memory buffers of `block` `dtype`, a full barrier each, which the producing role arrives at once
+    a turn's value is stored, and an empty barrier each, which the roles that give the turn back arrive at
+    once they have read it; their arrivals stated by those roles (`HandOff`, `arrived`)."""
+    count: int
+    block: tuple[int, ...]
+    dtype: Any
+    produced: int = 1
+    released: int = 1
+
+    def arrived(self, produced: int, released: int) -> Buffers:
+        return dataclasses.replace(self, produced=produced, released=released)
+
+    def scratch(self, target: targets.GpuTarget | None = None) -> tuple:
+        del target
+        return (plgpu.SMEM((self.count, *self.block), self.dtype),
+                plgpu.Barrier(num_arrivals=self.produced, num_barriers=self.count),
+                plgpu.Barrier(num_arrivals=self.released, num_barriers=self.count))
+
+    def opened(self, slots, full, empty) -> AsyncRef:
+        return AsyncRef(self, slots, full, empty)
+
+
+@dataclasses.dataclass(frozen=True)
+class AsyncRef:
+    """Opened buffers (`Buffers.opened`): the producing role stores a turn's value once the turn `count`
+    before is given back (`put`); a reading role waits for it (`get`), reads the buffer it answers, in its
+    threads or by an asynchronous unit (a product, a TMA store: `put` fences the stores for them), and gives
+    it back (`release`); past its last put the producer drains the give-backs (`drain`). A turn is a counter
+    round the ring (`rings.Turn`), its buffer its remainder."""
+    shape: Buffers
+    slots: Any
+    full: Any
+    empty: Any
+
+    def turn(self, counter) -> rings.Turn:
+        return rings.Turn.of(counter, self.shape.count)
+
+    def put(self, turn: rings.Turn, value) -> None:
+        pl.when(turn.counter >= self.shape.count)(lambda: plgpu.barrier_wait(
+            self.empty.at[turn.slot], phase=turn.rotation - 1))
+        self.slots[turn.slot] = value
+        plgpu.commit_smem()
+        plgpu.barrier_arrive(self.full.at[turn.slot])
+
+    def get(self, turn: rings.Turn):
+        plgpu.barrier_wait(self.full.at[turn.slot], phase=turn.rotation)
+        return self.slots.at[turn.slot]
+
+    def release(self, turn: rings.Turn) -> None:
+        plgpu.barrier_arrive(self.empty.at[turn.slot])
+
+    def drain(self, turns) -> None:
+        """The producing role's wait, past its last of `turns` puts, for the give-backs no later put waited
+        for (`rings.drained`), so every empty barrier ends at the phase its waiters saw and a later scope's
+        barriers over the same shared memory start clean."""
+        rings.drained((self.empty,), turns, self.shape.count)
 
 
 @dataclasses.dataclass(frozen=True)
