@@ -896,6 +896,40 @@ def test_a_mask_crosses_no_launch_and_its_program_lowers(layer):
     assert fused == (layer is signed), found
 
 
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+def test_a_products_quantized_value_is_its_regions_last_stage(recipe):
+    """A projection whose biased bf16 value a stated block-scaled quantize reads (`formats.MxFp8.quantized`,
+    `NvFp4Block.quantized` at a given tensor scale) is one region, the quantize its last stage, its codes and
+    scales among the region's outputs: the launch quantizes its epilogue's value on a B200 (at a production
+    shape, the bare product's tile and the quantizing launch's of one family), and no quantize stays outside
+    it."""
+    from dew.algebra import fusion
+    from dew.nn import derivative_kinds
+    from dew.nn.kernels import formats
+
+    def projected(x, w, bias, scale):
+        y = (jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+             + bias).astype(jnp.bfloat16)
+        return y, formats.MxFp8.quantized(y) if recipe == "mxfp8" else formats.NvFp4Block.quantized(y, scale)
+
+    shapes = (jax.ShapeDtypeStruct((1024, 2560), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16), jax.ShapeDtypeStruct((9216,), jnp.float32),
+              jax.ShapeDtypeStruct((), jnp.float32))
+    traced = jax.make_jaxpr(projected)(*shapes).jaxpr
+    quantize = next(place for place, eqn in enumerate(traced.eqns)
+                    if isinstance(eqn.params.get("kind"), derivative_kinds.Quantized))
+    (region,) = fusion.regions(fusion.Index(traced))
+    assert quantize in region.places and set(traced.eqns[quantize].outvars) <= set(region.outputs), region
+    # At the default precision: a float32 product at the suite's highest sums exactly, which a launch storing
+    # its bf16 value and codes alone does not (`fused_gemm`'s quantized_sums refusal).
+    with (jax.default_matmul_precision("default"), generation.assumed("sm100"),
+          generation.chosen(grouped_matmul="mosaic"), generation.routes() as found):
+        written = jax.jit(algebra.rewritten(projected, kernels=True)).trace(*shapes)
+    assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
+    assert not [eqn for eqn in written.jaxpr.jaxpr.eqns
+                if isinstance(eqn.params.get("kind"), derivative_kinds.Quantized)]
+
+
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
     """On A100, consumers halving the number of programs stay outside. One array is the epilogue
     (row 9032)."""

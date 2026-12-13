@@ -1073,6 +1073,11 @@ def _epilogued_region(index: Index, start: int, form: Form, rows: tuple[int, ...
         # one too, its other projection a captured operand. So is a call of entrywise equations alone
         # (`_entrywise_called`: `jax.nn.silu`, jitted as JAX defines it), which the launch's consumer
         # opens as its own equations (`fused_gemm._rewritten_consumer`).
+        # A stated block-scaled quantize of an epilogue's value is its last stage (`_quantizing`).
+        if place not in claimed and _quantizing(later, made, shape, rows):
+            places.append(place)
+            made.update(later.outvars)
+            break
         # A stage reading bits made outside it (a mask `jnp.where` reads) is the region's boundary (`_bits`).
         if (place in claimed or place >= stop or any(_bits(var) and var not in made for var in later.invars)
                 or not ((_elementwise(later, shape) or _named_value(later, shape)
@@ -1096,6 +1101,18 @@ def _epilogued_region(index: Index, start: int, form: Form, rows: tuple[int, ...
                                  if isinstance(var, jcore.Var) and var not in made))
     replaced = tuple(sorted({*places, *_alone(index, prologue, computed)}))
     return Region(replaced, inputs, outputs, min(at, places[-1] + 1), start, form, prologue)
+
+
+def _quantizing(equation: jcore.JaxprEqn, made: set[jcore.Var], shape: tuple[int, ...],
+                rows: tuple[int, ...] | None) -> bool:
+    """Whether `equation` quantizes a matrix product's epilogue value of its shape in blocks along its
+    columns (`quantized.quantize_stage`: a stated MXFP8 or NVFP4 quantize, one span whatever route runs
+    it): a region's last stage, the template's quantizing epilogue, its codes and scales the region's
+    outputs."""
+    from dew.nn.kernels.templates.gemm.quantized import quantize_stage
+
+    return (rows is None and bool(equation.invars) and isinstance(source := equation.invars[0], jcore.Var)
+            and source in made and quantize_stage(equation, shape) is not None)
 
 
 def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[int, ...]:
