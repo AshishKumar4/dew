@@ -529,7 +529,8 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
     # documents, a pair of a later one took its decays as a difference of the earlier ones' (PaTH's row
     # 7609: a first document's -2^30 rounded the next one's to nothing). A token whose decay vanishes cuts
     # a head's as a document's start does (`scan.vanished`).
-    begins = rows_like(jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool), query)
+    given = jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool)
+    begins = rows_like(given, query)
     g, cut = scan.vanished(jnp.asarray(g, work))
     cut = cut | begins[..., None]
     cut_laid = laid(cut)
