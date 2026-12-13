@@ -698,10 +698,9 @@ def _one_mesh(equation: jcore.JaxprEqn) -> bool:
     `sharding.explicit_over`) is a region's boundary, whose replay binds each stage under one context mesh. A
     value typed on no mesh (an empty one, of no axes: a constant, a value made outside any mesh) binds under
     every mesh, so it splits no region."""
-    meshes = {var.aval.sharding.mesh for var in (*equation.invars, *equation.outvars)
-              if not isinstance(var, jcore.Literal) and isinstance(var.aval, ShapedArray)
-              and var.aval.sharding.mesh.axis_names}
-    return len(meshes) <= 1
+    arrays = [var for var in (*equation.invars, *equation.outvars)
+              if not isinstance(var, jcore.Literal) and isinstance(var.aval, ShapedArray)]
+    return len(forms.meshes_named(arrays)) <= 1
 
 
 def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
