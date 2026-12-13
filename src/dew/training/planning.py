@@ -1943,11 +1943,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
                     after: Callable[[int], int | None]) -> int | None:
-        """`walked` over `place` (`kept_walk`), the search then put back at the rung its split fitted at: a
-        coarser split's probe past that fit, which missed, leaves another installed (the bare base past a kept
-        fit), where the plan the walk found was not (`found`'s `fits_at`; row 15914)."""
+        """`walked` over `place` (`kept_walk`) from `candidates[first]`, the search then put back at the rung
+        its split fitted at: a coarser split's probe past that fit, which missed, leaves another installed
+        (the bare base past a kept fit), where the plan the walk found was not (`found`'s `fits_at`; row
+        15914). A jump's place, priced to clear its start's shortfall first at `first` (`jumped`), asks no
+        coarser split past its fit: its pricing read each of them short."""
         won: dict[int, Rung] = {}
-        split = walked(candidates, first, self.kept_walk(place, won), after, coarsest=0)
+        split = walked(candidates, first, self.kept_walk(place, won), after, coarsest=first)
         if split is not None:
             self.at(won[split])
         return split

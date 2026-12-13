@@ -3,6 +3,7 @@ compile-only H100, whose compile states the live intervals of its buffers
 (`dew.training.live_buffers.live_intervals`; a CPU's states none)."""
 
 import dataclasses
+import json
 
 import jax
 import numpy as np
@@ -30,11 +31,11 @@ class Sourced(CausalTransformer):
     sources: list[str] = dataclasses.field(default_factory=lambda: ["corpus"])
 
 
-def decoder(limit: int, remat: str | None = None, tiled: bool = False) -> Trainer:
+def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1) -> Trainer:
     model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
                     max_seq_len=SEQ, **({} if remat is None else {"remat": remat}))
     trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                      mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1)
+                      mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=split)
     if tiled:
         trainer.objective.tile_head()
     return trainer
@@ -54,6 +55,23 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch):
     # (row 15751), so a jump keeps nothing beside the place's saves.
     jump = plan["jump"]
     assert "kept" not in jump and jump["rung"]["remat"] in (*REMAT_POLICIES, None), jump
+
+
+def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
+    """A start whose schedule reads its jump's place as fitting first at two microbatches or more, which fits
+    there, compiles no coarser split of that place past its fit: the jump's pricing read each short (a 4B
+    loop's search checked its fitting place at one microbatch, short by 55 GB, after it fit at two)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    room = need_ahead(decoder(ROOMY, "minimal", tiled=True, split=2), TEXT)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
+    plan = planned(decoder(room, split="auto"), TEXT)
+    jump = plan["jump"]
+    fields = ("remat", "head_tile", "head_fused", "xla_defaults", "narrow")
+    asked = [(probe["split"], probe["fits"], tuple(json.dumps(probe.get(name)) for name in fields))
+             for probe in plan["probes"]]
+    place = tuple(json.dumps(jump["rung"].get(name)) for name in fields)
+    assert jump["split"] > 1 and (jump["split"], True, place) in asked, (jump, asked)
+    assert not [split for split, _, rung in asked if rung == place and split < jump["split"]], (jump, asked)
 
 
 def test_a_start_no_place_fits_asks_the_places_of_least_memory_and_refuses(tmp_path, monkeypatch):
