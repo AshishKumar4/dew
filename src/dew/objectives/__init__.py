@@ -13,6 +13,7 @@ from .base import (
     Weighted,
 )
 from .distillation import DistillationObjective
+from .refinement import RefinementLoss
 
 __all__ = ["Aux", "DistillationObjective", "EMASpec", "Exponentiated", "Moments", "Objective", "Pooled",
-           "Prediction", "Ratio", "Shown", "Step", "Summed", "Weighted"]
+           "Prediction", "Ratio", "RefinementLoss", "Shown", "Step", "Summed", "Weighted"]
