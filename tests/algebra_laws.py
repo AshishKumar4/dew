@@ -68,7 +68,9 @@ def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable
     walked axis, which `finish` gives as None, is each tile's own (`mapped(tiles)`, `Derived.mapped`): the
     tiles' joined along it are the declared function's. A walk whose step keeps its anchor past a lag
     (`anchored`, `derive.Reduction.lag`) reaches one state up to its anchor (each sum at the anchor it
-    carries), so its states' laws compare what each finishes to."""
+    carries), so its states' laws compare the two sides re-anchored at the larger of their anchors: each
+    merged with an empty state held there (an anchor its empty state holds at the least value, its sums
+    nothing)."""
     empty = init(shapes)
     tile_types = {name: jax.ShapeDtypeStruct(shape, dtype) for name, (shape, dtype) in shapes.items()}
     if not empty:
@@ -102,17 +104,18 @@ def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable
         return finish(state, {**dict.fromkeys(walked), **given}, shapes=shapes)
 
     finishing = _program(finished_of, (state_types, whole_types))
+    empty_symbols = tuple(_constant(part) for part in empty)
+    anchors = [any(element in (-oo, LEAST) for element in np.ravel(part)) for part in empty_symbols]
+    larger = np.frompyfunc(lambda first, second: _extremum(Max, first, second), 2, 1)
 
     def alike(law, first, second):
-        if not anchored:
-            _equal(law, first, second)
-            return
-        for mine, theirs in zip(_outputs(finishing(first, whole)), _outputs(finishing(second, whole)),
-                                strict=True):
-            if mine is not None:
-                _equal(law, mine, theirs)
+        if anchored:
+            held = tuple(np.asarray(larger(mine, theirs), object) if anchor else nothing
+                         for mine, theirs, nothing, anchor in zip(first, second, empty_symbols, anchors,
+                                                                  strict=True))
+            first, second = merged(first, held), merged(second, held)
+        _equal(law, first, second)
 
-    empty_symbols = tuple(_constant(part) for part in empty)
     alike("identity", merged(empty_symbols, states[0]), states[0])
     alike("identity", merged(states[0], empty_symbols), states[0])
     alike("associative", merged(merged(states[0], states[1]), states[2]),
@@ -496,14 +499,15 @@ def _cases(mine, theirs):
     in turn, each comparison as its difference's sign (`_compared`): an identity of every assignment is one
     of every realizable one. An assignment under which the right side, the declared or the law's own, has no
     value is no case of the law."""
-    held = (mine - theirs).atoms(Relational)
-    compared = {relation: _compared(relation) for relation in held}
-    mine, theirs = mine.xreplace(compared), theirs.xreplace(compared)
+    compared = {relation: _compared(relation) for relation in (mine - theirs).atoms(Relational)}
     relations = sorted({relation for relation in compared.values()
                         if isinstance(relation, Relational)}, key=str)
     for truths in itertools.product((sympy.true, sympy.false), repeat=len(relations)):
         decided = dict(zip(relations, truths, strict=True))
-        mine_case, theirs_case = mine.xreplace(decided), theirs.xreplace(decided)
+        # Each comparison as it is written decided by its class's truth: one rewritten in place would be
+        # written again by the expression holding it (a selection's condition), past the decision's reach.
+        held = {relation: decided.get(each, each) for relation, each in compared.items()}
+        mine_case, theirs_case = mine.xreplace(held), theirs.xreplace(held)
         if theirs_case.has(sympy.nan, sympy.zoo):
             continue
         yield decided, mine_case, theirs_case

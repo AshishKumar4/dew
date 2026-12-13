@@ -122,7 +122,8 @@ class Reduction:
     the walk's exponent's units): the step keeps the carried maximum unless the tile's exceeds it by more than
     `lag`, so most steps rescale nothing (their factor is exactly one) and the weights reach at most
     `exponent ** lag` (FlashAttention-4's rescale threshold); a merge still takes the larger, and the finish,
-    a quotient of sums at one anchor, is the same. None steps to every tile's maximum."""
+    a quotient of sums at one anchor, is the same. A walk whose output reads the maximum any other way (the
+    maximum itself, its log-sum) is refused (`_lag_cancels`). None steps to every tile's maximum."""
 
     @property
     def walked_axes(self) -> dict[str, int]:
@@ -957,6 +958,10 @@ def _derived_on(graph: EGraph, tile: _Tile, admitted: tuple[rules.Rules, ...],
     _register_local_opaques(graph, region, derivation.walking, bound)
     graph.run(_sets().plain.saturate())
     reductions = _walked_reductions(graph, region, ref)
+    if tile.declaration.lag is not None and not _lag_cancels(region, reductions):
+        raise Refused(f"a walk lagging its maximum by {tile.declaration.lag} returns that maximum, or reads "
+                      "it in an output other than a quotient of two of its walked sums, which its lagging "
+                      "anchor leaves stale")
     _register_reduction_slots(graph, region, reductions, bound, moments=derivation.moments,
                               lag=tile.declaration.lag)
     outputs = list(region.outputs)
@@ -1531,6 +1536,61 @@ def _moved(primitive, params, before: tuple) -> list[tuple[int, int]]:
     if [before[axis] for axis in source] != [after[axis] for axis in target]:
         return []
     return list(zip(source, target, strict=True))
+
+
+def _laid_off(term: Term) -> Term:
+    """`term` past the casts and layouts that make it, which change nothing it holds."""
+    while True:
+        if (converted := terms.args_of(term, Term.convert)) is not None:
+            term = converted[0]
+        elif (laid := terms.args_of(term, Term.shaped)) is not None:
+            term = laid[0]
+        else:
+            return term
+
+
+def _walked_sum(term: Term, sums: set[Hashable]) -> bool:
+    """Whether `term` is one of the walked sums `sums` (by key), past its casts and layouts, or an empty row's
+    guard of one (`jnp.where(total == 0, 1, total)`: a selection of the sum or a literal by the sum's
+    comparison with a literal, whose literal row's numerator is nothing at any anchor)."""
+    term = _laid_off(term)
+    if terms.key(term) in sums:
+        return True
+    selected = terms.args_of(term, Term.select)
+    if selected is None:
+        return False
+    condition, *cases = map(_laid_off, selected)
+    held = [case for case in cases if terms.key(case) in sums]
+    compared = terms.args_of(condition, Term.compare)
+    literal = terms.ref(Term.literal)
+    return (len(held) == 1 and any(terms.made_by(case) == literal for case in cases)
+            and compared is not None
+            and terms.key(held[0]) in {terms.key(_laid_off(compared[0])), terms.key(_laid_off(compared[2]))})
+
+
+def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...]) -> bool:
+    """Whether a walk may lag its maxima (`Reduction.lag`): every output that reads one is a quotient of two
+    of its walked sums, each carrying the lagging anchor's scale, which cancels; a maximum returned, or read
+    by an output any other way (its log-sum, an unnormalized sum), would read the stale anchor."""
+    maxima = {terms.key(term) for term in reductions if _role(term) == "max"}
+    sums = {terms.key(term) for term in reductions if _role(term) != "max"}
+    held: dict[Hashable, bool] = {}
+
+    def reads(term: Term) -> bool:
+        named = terms.key(term)
+        if named not in held:
+            held[named] = named in maxima or any(reads(argument) for argument in terms.arguments(term)
+                                                 if isinstance(argument, Term))
+        return held[named]
+
+    def cancels(output: Term) -> bool:
+        if not reads(output):
+            return True
+        quotient = terms.args_of(_laid_off(output), Term.binary)
+        return (quotient is not None and terms.text(quotient[1]) == "div"
+                and all(_walked_sum(part, sums) and reads(part) for part in (quotient[0], quotient[2])))
+
+    return all(cancels(output) for output in region.outputs if output is not None)
 
 
 def _lag_facts(region: terms.Region, term: Term, handle: Term, lag: float | None) -> list:
