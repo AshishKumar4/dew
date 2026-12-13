@@ -40,7 +40,6 @@ from dew.nn.kernels import (
     recurrence_chunk,
     recurrence_inner,
     rwkv4,
-    short_conv,
     ssd,
 )
 from dew.nn.kernels.templates.recurrence import turned
@@ -982,21 +981,6 @@ def test_a_guarded_product_holds_every_order():
     overflowed, plain = gradients(2.0 ** 70), gradients(0.0)
     assert all(np.array_equal(d, e) for d, e in zip(overflowed, plain, strict=True))
     assert overflowed[1][0, 10, 0, 0] != 0 and overflowed[2][0, 10, 0, 0] != 0
-
-
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_convs_bias_holds_every_order(edge):
-    """A conv's bias spread over its rows and tokens (`short_conv.conv_bias`: reverse mode one compensated
-    sum, row 1710): every order runs, finite wherever float64 is a normal float32 and the plain broadcast
-    is."""
-    conv_bias = short_conv.conv_bias
-    def draw(seed, scale):
-        return (normal_draw(1710 + 4096 * seed, (8,), scale=scale),
-                normal_draw(1711 + 4096 * seed, (8,), scale=scale),
-                normal_draw(1712 + 4096 * seed, (2, 5, 8))[0])
-
-    assert_drawn_contract(lambda bias: conv_bias(bias, (2, 5)), draw, SCALES[edge], f"a conv's bias {edge}",
-                          plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)), seeds=SIZED_SEEDS)
 
 
 @pytest.mark.shards(units=16, per_task=4)

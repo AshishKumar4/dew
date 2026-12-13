@@ -35,7 +35,7 @@ from jax.extend.mlir.dialects import vector as vector_dialect
 from dew.nn.kernels import generation, short_conv, targets, tuning
 from dew.nn.kernels.templates import cost, mosaic, outputs, rings, scan, swizzling
 from dew.nn.kernels.templates.axes import whole
-from dew.nn.precision import compensated_add, compensated_sum, logistic_and_slope, logistic_value
+from dew.nn.precision import compensated_add, logistic_and_slope, logistic_value
 
 TOKENS = 64
 """The most tokens a program walks: a backward program computes K-1 past them, `(K - 1) / TOKENS` extra."""
@@ -64,19 +64,20 @@ def backward_unrolled(lanes_: int, count: int, family: mosaic.Family, *, registe
     """The tokens a backward walk's turn reads at once (`_backward_walk`): `UNROLLED`'s widest power of two
     whose turn's live values a thread holds within `registers` (`resources.live_registers`, a thread's
     `lanes_ // THREADS` channels a value): the turn's tokens' inputs and output gradients, two a token; the
-    walk's carry, its window's `count - 1` inputs and later tokens' `count - 1` gradients, its compensated
-    tap and bias sums (two each of `count + 1`) and its taps' stage's plain ones (`count`), its `count` taps,
-    and its window's and later tokens' documents, a scalar a thread each (`_Piece.read`, ten taps' spilled
-    unstated); and a token's gradient's own values in flight (the pre-activation, the activation and its
-    gate, the gradient, its input's gradient and a window product), and a `normed` piece's head's two sums a
-    token (`_norm_sums`). Capped at eight channel-tokens a thread, two 16-bit channels a thread walked four
-    tokens a turn, slower on a GH200 and an A100 than the eight they hold. None where a turn of one token
+    walk's carry, its window's `count - 1` inputs and later tokens' `count - 1` gradients, its bias's plain
+    sum (one) and its taps' stage's plain sums (`count`; their compensated sums shared memory's,
+    `_summed_into`), its `count` taps, and its window's and later tokens' documents, a scalar a thread each
+    (`_Piece.read`, ten taps' spilled unstated); and a token's gradient's own values in flight (the
+    pre-activation, the activation and its gate, the gradient, its input's gradient and a window product), and
+    a `normed` piece's head's two sums a token (`_norm_sums`), or at a stage's end each tap's two halves read
+    at once (`_summed_into`). Capped at eight channel-tokens a thread, two 16-bit channels a thread walked
+    four tokens a turn, slower on a GH200 and an A100 than the eight they hold. None where a turn of one token
     passes them: the conv's taps more than its walk carries (`short_conv.CONV`'s 'taps')."""
     from dew.nn.kernels.templates import resources
 
     value, documents = (1, lanes_, jnp.float32), [(1, scan.THREADS, jnp.int32)] * (2 * (count - 1))
-    walk = 2 * (count - 1) + 2 * (count + 1) + 2 * count
-    flight = 6 + 2 * normed
+    walk = 2 * (count - 1) + 1 + 2 * count
+    flight = max(6 + 2 * normed, 2 * count)
     return next((unrolled for unrolled in (UNROLLED, 4, 2, 1)
                  if resources.live_registers(family, [value] * (2 * unrolled + walk) + documents,
                                              [value] * flight) <= registers), None)
@@ -369,25 +370,74 @@ def _staging(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, *, nor
     length, chunk = x.shape[1], min(lanes_, family.copy_extent)
     staging = ((lanes_ // chunk, min(staged + count - 1, length), chunk, jnp.dtype(x.dtype)),
                (lanes_ // chunk, min(staged, length), chunk, jnp.dtype(dy_dtype)))
-    return staging if _shared_bytes(staging, normed, family, staged) <= budget else None
+    return staging if _shared_bytes(staging, normed, family, staged, count, lanes_) <= budget else None
 
 
-def _scratch(staging: tuple | None, normed: bool, staged: int) -> list:
+def _scratch(staging: tuple | None, normed: bool, staged: int, count: int, lanes_: int) -> list:
     """A backward program's scratch: its scan's exchange, a normalised piece's stage's norm sums a thread
-    (`_norm_sums`, a column each; a row where no piece is), and where staged (`_staging`) each stage tile's
-    ring of two slots (`rings.ring`), a slot's chunks laid one after another, a copy each, which its load
-    barrier counts, unswizzled: a token's row read across the chunks (`_staged_at`)."""
-    scratch = [scan.scratch(), plgpu.SMEM((2, staged if normed else 1, scan.THREADS), jnp.float32)]
+    (`_norm_sums`, a column each; a row where no piece is), its taps' compensated sums (`_summed_into`, each
+    tap's two halves a row of its `lanes_` channels), and where staged (`_staging`) each stage tile's ring of
+    two slots (`rings.ring`), a slot's chunks laid one after another, a copy each, which its load barrier
+    counts, unswizzled: a token's row read across the chunks (`_staged_at`)."""
+    scratch = [scan.scratch(), plgpu.SMEM((2, staged if normed else 1, scan.THREADS), jnp.float32),
+               plgpu.SMEM((2 * count, lanes_), jnp.float32)]
     return scratch + [rings.ring((chunks, held, chunk), dtype, 2, swizzle=swizzling.UNSWIZZLED, copies=chunks)
                       for chunks, held, chunk, dtype in staging or ()]
 
 
-def _shared_bytes(staging: tuple | None, normed: bool, family: mosaic.Family, staged: int) -> int:
+def _shared_bytes(staging: tuple | None, normed: bool, family: mosaic.Family, staged: int, count: int,
+                  lanes_: int) -> int:
     """The shared memory a backward program allocates (`_scratch`), as Mosaic GPU lays it
     (`resources.shared_bytes`)."""
     from dew.nn.kernels.templates import resources
 
-    return resources.shared_bytes(family, resources.Scope(program=tuple(_scratch(staging, normed, staged))))
+    scratch = _scratch(staging, normed, staged, count, lanes_)
+    return resources.shared_bytes(family, resources.Scope(program=tuple(scratch)))
+
+
+def _preactivation_gradient(piece: _Piece, window, dy, *, kept, activation: bool, sums, interpret: bool):
+    """A token's pre-activation gradient from its output's `dy` (zero where not `kept`), through a normalised
+    head's norm where it has one, `scale (dy - (u . dy) u)` (`sums`: `_norm_sums`' ref and the token's row
+    of it), and through the SiLU, its window's activation formed again."""
+    pre = piece.preactivation(window)
+    out, gate = _activated(pre, activation)
+    if sums is not None:
+        sums_ref, row = sums
+        scale, projected = (_spread(plgpu.load(sums_ref.at[index, row, :], layout=scan.blocked(scan.THREADS),
+                                               optimized=False), piece.lanes, interpret=interpret)
+                            for index in (0, 1))
+        dy = scale * (dy - projected * (out * scale))
+    grad = _kept(kept, dy)
+    if gate is not None:
+        grad = grad * gate + (grad * pre) * logistic_and_slope(pre)[1]
+    return grad
+
+
+def _summed_into(totals_ref, partial: list | None, lanes_: int) -> None:
+    """Each tap's stage sum (`partial`, a channel vector each) added compensated into the walk's running sum
+    (`precision.compensated_add`), held in shared memory a stage to the next (`_scratch`: tap `j`'s two
+    halves its rows `2 j` and `2 j + 1`), not in the walk's registers, which the walk's carry and the
+    residency it plans for need; its sums zero where `partial` is None. Each thread reads and writes its own
+    channels alone."""
+    layout = scan.blocked(lanes_)
+    zero = plgpu.layout_cast(jnp.zeros((lanes_,), jnp.float32), layout)
+    for tap in range(totals_ref.shape[0] // 2):
+        rows = (totals_ref.at[2 * tap], totals_ref.at[2 * tap + 1])
+        if partial is None:
+            halves = (zero, zero)
+        else:
+            total = tuple(plgpu.load(at, layout=layout, optimized=False) for at in rows)
+            halves = compensated_add(total, (partial[tap], zero))
+        for at, half in zip(rows, halves, strict=True):
+            plgpu.store(at, half, optimized=False)
+
+
+def _summed(totals_ref, lanes_: int) -> list:
+    """Each tap's compensated sum (`_summed_into`) rounded once: its two halves added."""
+    layout = scan.blocked(lanes_)
+    return [plgpu.load(totals_ref.at[2 * tap], layout=layout, optimized=False)
+            + plgpu.load(totals_ref.at[2 * tap + 1], layout=layout, optimized=False)
+            for tap in range(totals_ref.shape[0] // 2)]
 
 
 def _staged_at(slot, start, token, length: int):
@@ -477,7 +527,7 @@ def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target
             shared = resources.program_shared(budget, resident)
             for staged in STAGES:
                 if family.copy_extent is None:
-                    if _shared_bytes(None, normed, family, staged) <= shared:
+                    if _shared_bytes(None, normed, family, staged, count, lanes_) <= shared:
                         return unrolled, staged, None, resident
                     continue
                 staging = _staging(x, dy_dtype, count, lanes_, family, normed=normed, staged=staged,
@@ -517,7 +567,7 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
     operands = [x, taps, bias, valid, documents]
 
     def entry(*refs):
-        *given, dx_ref, dw_ref, db_ref, exchanged, sums_ref = refs[:len(refs) - (2 if staging else 0)]
+        *given, dx_ref, dw_ref, db_ref, exchanged, sums_ref, totals_ref = refs[:len(refs) - 2 * bool(staging)]
         stage_refs = tuple(rings.Ring(**ring) for ring in refs[len(refs) - 2:]) if staging else None
         given, dy_refs = given[:-len(parts)], given[-len(parts):]
 
@@ -527,7 +577,7 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
                 staged=staged, interpret=interpret)
             _backward_walk(piece, dy_refs[index], (dx_ref, dw_ref, db_ref), stage_refs, activation=activation,
                            tokens=tokens, unrolled=unrolled, staged=staged, norm=norm, sums_ref=sums_ref,
-                           interpret=interpret)
+                           totals_ref=totals_ref, interpret=interpret)
 
         _dispatched(operands, given, parts, lanes_, walk, length=length, count=count, tokens=tokens,
                     interpret=interpret)
@@ -542,24 +592,23 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
                              grid_names=("rows", "tokens", "channels"), warpgroups=1, interpret=interpret,
                              family=family.name, compiled=mosaic.compiler_params(resident=resident),
                              name=_named("short_conv_backward", parts),
-                             scratch=tuple(_scratch(staging, normed, staged)))
+                             scratch=tuple(_scratch(staging, normed, staged, count, lanes_)))
     dx, dw, db = launched(*(operand for operand in operands if operand is not None), *dys)
-    # The bias's partials summed in one rounding, the one rule of a conv's bias (`short_conv.conv_bias`).
-    return dx, jnp.sum(dw, axis=(0, 1)), compensated_sum(db, (0, 1))
+    # The taps' and bias's partials summed over the programs plainly, as XLA's conv sums them.
+    return dx, jnp.sum(dw, axis=(0, 1)), jnp.sum(db, axis=(0, 1))
 
 
 def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool, tokens: int, unrolled: int,
-                   staged: int, norm: Callable | None, sums_ref, interpret: bool):
-    """A program's tokens' gradients, walked `staged` tokens a stage from its block's last and the K-1
-    past it which the next block owns, carrying the pre-activation gradients of the K-1 tokens after a token:
-    its input's gradient written once at its channels (`piece.columns`), its tap and bias gradients summed
-    compensated (`precision.compensated_add`; a tap's a stage's plain sum at a time, a token's being most of
-    its instructions), each block's rounded once: summed plainly the taps' gradient lost precision against
-    XLA's conv (row 5441), and a stage's the bias's. A normalised piece's output gradient is
-    taken through its norm first, its head's sums formed for each stage as the walk enters it (`norm`,
-    `_norm_sums`, into `sums_ref`; None for another piece's). Where the family copies asynchronously
-    (`stage_refs`: the inputs' and output gradients' rings, `_staging`), each stage reads its slots, which the
-    toolkit's consumer-fed walk loads (`fed.Feed`); elsewhere every read goes to global memory."""
+                   staged: int, norm: Callable | None, sums_ref, totals_ref, interpret: bool):
+    """A program's tokens' gradients, walked `staged` tokens a stage from its block's last and the K-1 past it
+    which the next block owns, carrying the pre-activation gradients of the K-1 tokens after a token: its
+    input's gradient written once at its channels (`piece.columns`), its taps' gradient a plain sum a stage
+    added compensated (`precision.compensated_add`) into `totals_ref` (`_summed_into`; plainly over the block,
+    it lost precision against XLA's conv, row 5441), its bias's one plain fp32 sum, as causal-conv1d's and
+    XLA's conv's (`short_conv.conv_bias`). A normalised piece's output gradient goes through its norm first,
+    its head's sums formed a stage at a time (`norm`, `_norm_sums`, into `sums_ref`; None for another
+    piece's). Where the family copies asynchronously (`stage_refs`, `_staging`), each stage reads its slots,
+    which the toolkit's consumer-fed walk loads (`fed.Feed`); elsewhere every read goes to global memory."""
     dx_ref, dw_ref, db_ref = outs
     count, length = piece.count, piece.length
     span_index = lax.axis_index("tokens")
@@ -597,34 +646,21 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
         chunked = rings.Pieces(ref.at[:, :, pl.ds(columns.start + c * chunk, chunk)] for c in range(chunks))
         return chunked, lambda stage: (pl.ds(piece.row, 1), pl.ds(starts(stage)[tile], rows), 0)
 
-    def normed(t, out, dy):
-        """`dy` through a normalised head's norm, `scale (dy - (u . dy) u)`, its sums `_norm_sums`'."""
-        scale, projected = (_spread(plgpu.load(sums_ref.at[index, row(t), :],
-                                               layout=scan.blocked(scan.THREADS), optimized=False),
-                                    piece.lanes, interpret=interpret) for index in (0, 1))
-        return scale * (dy - projected * (out * scale))
-
     def gradient(t, window, dy):
-        """`t`'s pre-activation gradient from its output's `dy`, through the norm and the SiLU."""
-        pre = piece.preactivation(window)
-        out, gate = _activated(pre, activation)
-        grad = _kept(piece.kept(t), dy if norm is None else normed(t, out, dy))
-        if gate is not None:
-            grad = grad * gate + (grad * pre) * logistic_and_slope(pre)[1]
-        return grad
+        return _preactivation_gradient(piece, window, dy, kept=piece.kept(t), activation=activation,
+                                       sums=None if norm is None else (sums_ref, row(t)), interpret=interpret)
 
     def turn(i, carry, *, newest, read: Callable, fetch: Callable):
         held, later, owners, bias, partial = carry
         tokens_ = [newest - i * unrolled - u for u in range(unrolled)]
-        reads = [read(t - count + 1) for t in tokens_]
-        dys = [fetch(t) for t in tokens_]
+        reads, dys = [read(t - count + 1) for t in tokens_], [fetch(t) for t in tokens_]
         for t, oldest, dy in zip(tokens_, reads, dys, strict=True):
             read_ = [oldest, *held]
             window = piece.window(read_)
             grad, document = gradient(t, window, dy), read_[-1][1]
             owned = (t < piece.start + tokens) & (t < length)
             partial = [total + _kept(owned, grad * x) for total, x in zip(partial, window, strict=True)]
-            bias = compensated_add(bias, (_kept(owned, grad), zero))
+            bias = bias + _kept(owned, grad)
             shifted = enumerate(zip([grad, *later], [document, *owners], strict=True))
             dx = sum((_kept(theirs == document, g) * piece.taps[-1 - j] for j, (g, theirs) in shifted), zero)
             stored_where(dx_ref, (piece.row, t, piece.columns), dx, owned)
@@ -636,9 +672,9 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
         if norm is not None:
             norm(first=first_of(index), row=row, read=read, fetch=fetch)
         walked = functools.partial(turn, newest=last - index * staged, read=read, fetch=fetch)
-        *walked, partial = lax.fori_loop(0, staged // unrolled, walked, (*carry[:-1], [zero] * count))
-        return *walked, [compensated_add(total, (block, zero))
-                         for total, block in zip(carry[-1], partial, strict=True)]
+        *carry, partial = lax.fori_loop(0, staged // unrolled, walked, (*carry, [zero] * count))
+        _summed_into(totals_ref, partial, piece.lanes)
+        return tuple(carry)
 
     feed = None
     if stage_refs is not None:
@@ -651,7 +687,8 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
         feed.primed()
     read, _ = readers(0)
     held = [read(last - count + 2 + j) for j in range(count - 1)]
-    carry = (held, [zero] * (count - 1), [jnp.int32(-2)] * (count - 1), (zero, zero), [(zero, zero)] * count)
+    carry = (held, [zero] * (count - 1), [jnp.int32(-2)] * (count - 1), zero)
+    _summed_into(totals_ref, None, piece.lanes)
 
     def ringed(index, carry):
         carry = stage(index, carry)
@@ -661,10 +698,10 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
             feed.refilled(index)
         return carry
 
-    *_, bias, sums = lax.fori_loop(0, stages, ringed, carry)
+    *_, bias = lax.fori_loop(0, stages, ringed, carry)
     if feed is not None:
         feed.drained()
-    # Each compensated sum's two halves added once, as it is stored.
-    for tap, (high, low) in enumerate(sums):
-        plgpu.store(dw_ref.at[piece.row, span_index, tap, piece.columns], high + low, optimized=False)
-    plgpu.store(db_ref.at[piece.row, span_index, piece.columns], bias[0] + bias[1], optimized=False)
+    # Each tap's compensated sum's two halves added once, as it is stored.
+    for tap, total in enumerate(_summed(totals_ref, piece.lanes)):
+        plgpu.store(dw_ref.at[piece.row, span_index, tap, piece.columns], total, optimized=False)
+    plgpu.store(db_ref.at[piece.row, span_index, piece.columns], bias, optimized=False)

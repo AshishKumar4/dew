@@ -545,7 +545,7 @@ def _prologue(hooks: Hooks, given: dict, work):
         taps, width = given['taps'].astype(work), window.shape[1]
         # Each tap's inputs a slice of the window and its weights a column of the taps, the conv's one
         # multiply and add a tap.
-        # A conv's bias spread at each row's token, its gradient summed compensated (`short_conv.conv_bias`).
+        # A conv's bias spread at each row's token (`short_conv.conv_bias`).
         bias = (short_conv.conv_bias(given['conv_bias'].astype(work), (token.shape[0], 1))
                 if hooks.conv.bias else None)
         pre = short_conv.preactivation([window[:, tap:tap + 1] for tap in range(width)],

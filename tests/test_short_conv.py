@@ -19,7 +19,7 @@ from kernel_compile import lowered_for
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 from test_recurrence_chunk import ROUTES, on_route
 
-from dew.nn.kernels import short_conv
+from dew.nn.kernels import generation, short_conv
 from dew.nn.kernels.short_conv import xla_conv1d
 
 pytestmark = pytest.mark.kernel
@@ -165,8 +165,18 @@ def test_the_kernels_compute_causal_conv1d(dtype, out, shape, parts, taps, bias,
         computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed)
 
 
-def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
-    """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force."""
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize("shape, parts, taps", [((2, 9), ((128, None),), 2), ((1, 700), ((128, None),), 4)])
+def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, shape, parts, taps):
+    """A biased conv without an activation (`GatedShortConv(use_bias=True)`'s), whose bias gradient sums the
+    output gradients themselves: check 1's leaves of `test_the_kernels_compute_causal_conv1d` on the
+    interpreter's route, over a short row's few tokens and a long one's."""
+    computes_causal_conv1d(dtype, dtype, shape, parts, taps, bias=True, valid=False, packed=False,
+                           activation=False)
+
+
+def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True):
+    """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force, under `activation`."""
     segments = documents(*shape) if packed else None
     _, _, _, kept = operands(*shape, parts, taps=taps, dtype=dtype, bias=bias, valid=valid)
 
@@ -184,10 +194,10 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
 
     def conv(fn):
         return lambda x, weights, shift, grads: held(run(fn, x, weights, shift, kept, parts, out, grads,
-                                                         segments=segments))
+                                                         activation, segments))
 
     def exact(x, weights, shift, grads):
-        return held(truth(x, weights, shift, kept, parts, grads, segments=segments))
+        return held(truth(x, weights, shift, kept, parts, grads, activation, segments))
 
     assert_as_exact(jax.jit(conv(kernel_conv)), jax.jit(conv(xla_conv1d)), drawn,
                     f"the conv to {jnp.dtype(out).name} {jnp.dtype(dtype).name} {shape} {parts}",
@@ -202,13 +212,13 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
 
     def ran(conv):
         return jax.jit(products_held(lambda *drawn: run(conv, *drawn[:3], kept, parts, out, drawn[3],
-                                                        segments=segments)))
+                                                        activation, segments)))
 
     got, got_grads = ran(kernel_conv)(x, weights, shift, grads)
     want, want_grads = ran(xla_conv1d)(x, weights, shift, grads)
     with jax.enable_x64(new_val=True):
         exact_pieces, exact_grads = jax.jit(products_held(lambda *drawn: truth(
-            *drawn[:3], kept, parts, drawn[3], segments=segments)))(x, weights, shift, grads)
+            *drawn[:3], kept, parts, drawn[3], activation, segments)))(x, weights, shift, grads)
     for number, (piece, reference, value) in enumerate(zip(got, want, exact_pieces, strict=True)):
         assert piece.dtype == jnp.dtype(out)
         assert_rounds_where_the_reference_does(piece, reference, value, f"piece {number}")
@@ -231,7 +241,7 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    from dew.nn.kernels import generation, targets
+    from dew.nn.kernels import targets
     from dew.nn.kernels.targets import TARGETS
     from dew.nn.kernels.templates import bundles, resources, scan
     from dew.nn.kernels.templates.recurrence import conv
@@ -297,8 +307,6 @@ def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
     walk no thread holds, refused for its taps alone."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels import generation
 
     def case(taps):
         bf16 = jnp.dtype(jnp.bfloat16)
