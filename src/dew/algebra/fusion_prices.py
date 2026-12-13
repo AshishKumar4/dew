@@ -158,16 +158,12 @@ def stated_context(context: tuple) -> str | None:
 
 @functools.lru_cache(maxsize=32)
 def _target(target: targets.GpuTarget) -> str:
-    from dew.nn.kernels.templates.cost import rates
-
-    capacity = (target.generation, target.device_kind, target.multiprocessors, target.shared_limit,
-                target.memory, target.l2_bytes, target.clock_hz, target.loaded_clock_hz,
-                target.triton_gemm_fusions, target.reference_workspace, target.compile_topology)
-    timing = (target.launch_seconds, target.handoff_seconds, target.kernel_step_seconds,
-              target.product_latency, target.barrier_seconds, target.copy_latency,
-              target.fixed_seconds, target.step_seconds)
-    throughput = tuple(rates(target, device=on_device)._asdict() for on_device in (False, True))
-    return _data((capacity, timing, throughput))
+    """`target` as a price's key holds it: every field, as the derivations' context states a target
+    (`setting.context`, `cost.pricing_key`), its rates a function of them and of the code the seal names
+    (`_key`). A hand-kept inventory of its fields drifted from them: it left out `l2_partitions`, which the
+    GEMM template's derived depth reads (`templates.gemm.pricing`), so a price kept for one partitioning was
+    read for another."""
+    return _data(target)
 
 
 def _data(value) -> str:
