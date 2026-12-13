@@ -1956,3 +1956,33 @@ def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
 
     summed = _warp_groups(body, block, INTERPRETED)()
     np.testing.assert_array_equal(np.asarray(summed), np.full(block, turns * (turns + 1) / 2, np.float32))
+
+
+def test_a_launchs_programs_claim_pending_tiles_as_they_free():
+    """`persistent.claimed` lowers for a B200: two warpgroups asking the cluster launch control together for
+    each next tile while they visit the one before, every answer read by both and given back before its
+    buffer is asked into again (row 16566: a persistent launch's tiles balanced as it runs)."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import persistent
+
+    row = (128,)
+
+    def body(out_gmem):
+        def scoped(out_smem, **scratch):
+            def visit(index):
+                @pl.when(jax.lax.axis_index("wg") == 0)
+                def _():
+                    out_smem[...] = jnp.full(row, 1, jnp.int32) * index[0]
+                    plgpu.commit_smem()
+                    plgpu.copy_smem_to_gmem(out_smem, out_gmem.at[index[0]])
+                    plgpu.wait_smem_to_gmem(0)
+
+            persistent.claimed(visit, ("x",), scratch, collective_axes=("wg",))
+
+        pl.run_scoped(scoped, plgpu.SMEM(row, jnp.int32), **persistent.claims(2), collective_axes="wg")
+
+    claimed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((8, *row), jnp.int32), grid=(8,),
+                           grid_names=("x",), num_threads=2, thread_name="wg",
+                           compiler_params=mosaic.compiler_params())
+    lowered = lowered_for(claimed, (), "sm100")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
