@@ -17,8 +17,6 @@ from pathlib import Path
 import jax
 import numpy as np
 
-from dew.training import TrainerAdvanced
-
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -91,6 +89,7 @@ def grpo():
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.optim import OptimConfig
     from dew.sampling import Sampling
+    from dew.training import TrainerAdvanced
 
     def reward(completion, record):
         tokens = [int(token) for token in completion.split()]
@@ -303,6 +302,7 @@ def profile():
     from dew.nn.backbones import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.optim import OptimConfig
+    from dew.training import TrainerAdvanced
 
     data = Hub("winglian/tiny-shakespeare").shuffle(0).repeat().pipe(presets.lm, "byte", seq_len=64, batch=8)
     model = CausalTransformer(vocab_size=256, emb_features=32, num_layers=1, num_heads=2,

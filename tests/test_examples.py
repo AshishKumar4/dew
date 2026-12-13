@@ -6,9 +6,11 @@ run the way a reader runs them: their own process, their own command line,
 one artifact each to show they got to the end.
 """
 
+import builtins
 import json
 import os
 import subprocess
+import symtable
 import sys
 from pathlib import Path
 
@@ -81,6 +83,30 @@ def test_text_to_image_example_records_requested_seeds_and_their_real_pixels(tmp
                               "guidance_interval": [0.0, 1.0]}
             np.testing.assert_array_equal(np.asarray(Image.open(out / record["file"])), pixels[row])
     assert (out / "heun40/p0_s3.png").read_bytes() != (out / "heun40/p0_s17.png").read_bytes()
+
+
+def test_every_landing_cell_reads_only_the_names_it_binds():
+    """A landing cell runs alone, as the page shows it (the live pool, Colab, a visitor's copy), so it reads
+    no name framework.py binds around its function: 2026-12-13, grpo and profile read TrainerAdvanced from
+    framework.py's own imports, the smoke of their functions passed, and the live pool's preparation of main
+    failed on the cells themselves (NameError)."""
+    sys.path.insert(0, str(REPO_ROOT / "site/snippets"))
+    import cells
+
+    def unbound(code: str) -> set[str]:
+        top = symtable.symtable(code, "cell", "exec")
+        bound = {symbol.get_name() for symbol in top.get_symbols()
+                 if symbol.is_assigned() or symbol.is_imported()}
+        read, tables = set(), [top]
+        while tables:
+            table = tables.pop()
+            read |= {symbol.get_name() for symbol in table.get_symbols()
+                     if symbol.is_referenced() and (table is top or symbol.is_global())}
+            tables += table.get_children()
+        return read - bound - set(dir(builtins))
+
+    names = [*cells.CELLS["pool"], *cells.CELLS["colab"]]
+    assert {name: unbound(cells.cell(name)) for name in names} == {name: set() for name in names}
 
 
 @pytest.mark.parametrize("section", ["reliability"])
