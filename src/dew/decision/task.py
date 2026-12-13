@@ -2119,11 +2119,9 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                   ) -> tuple[list[int], Collection[PassShape]]:
         """Measure the queue's distinct programs together, keeping the plan's question and option widths. A
         pass short of room holds the windows its compile's memory reads its devices as holding
-        (`admitted_shares`), and every pass on its mesh from then on at most their tokens, however long its
-        windows, counted as its devices run them (whole device batches, `RowPlan`; a batch past them where
-        one is all a pass is), a width settled above them admitted again; one whose compile alone was
-        refused, measuring none, shrinks to another declared window count of its length. Refused where no
-        window of its length fits."""
+        (`admitted_shares`), every pass on its mesh then at most their tokens as its devices run them (whole
+        device batches, `RowPlan`; one where that is all a pass is), a width settled above them admitted
+        again; one whose compile alone was refused shrinks to another declared count of its length."""
         from dew._devices import stated_share
         from dew.decision.walking import admitted_shares
 
@@ -2137,25 +2135,30 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                 d.platform == "gpu" or stated_share(d) is not None for d in mesh.local_devices):
             return [text.shape.rows for text in texts], ()
         keys = [(mesh, text.program()) for text in texts]
-        if all(key in self._widths for key in keys):
-            return [self._widths[key] for key in keys], ()
-        scoring.before_admission()
-        warmed = set()
         least = RowPlan.over(weights_mesh, 1).count
 
         def held(rows: int, length: int) -> int:
             return RowPlan.over(weights_mesh, rows).count * length
 
-        def capped(text: PlannedPass[Encoded]) -> PlannedPass[Encoded]:
-            room, length = self._tokens.get(mesh), text.shape.length
-            if room is None or held(text.shape.rows, length) <= room:
-                return text
-            return next(text.parts(max(room // length // least * least, least)))[1]
+        def kept(key, width: int | None) -> bool:
+            # A width settled above its mesh's cap, but a pass of one device batch, is admitted again.
+            room = self._tokens.get(mesh)
+            return width is not None and (room is None or width <= least
+                                          or held(width, key[1].length) <= room)
 
+        # Each width read once: an admission on a server's other thread overwrites one, never takes one out.
+        chosen = {key: width for key in keys if kept(key, width := self._widths.get(key))}
+        if len(chosen) == len(set(keys)):
+            return [chosen[key] for key in keys], ()
+        scoring.before_admission()
+        warmed = set()
         given = dict(zip(keys, texts, strict=True))
-        pending = {key: text for key, text in given.items() if key not in self._widths}
+        pending = {key: text for key, text in given.items() if key not in chosen}
         while pending:
-            pending = {key: capped(text) for key, text in pending.items()}
+            room = self._tokens.get(mesh)
+            pending = {key: text if room is None or held(text.shape.rows, text.shape.length) <= room
+                       else next(text.parts(max(room // text.shape.length // least * least, least)))[1]
+                       for key, text in pending.items()}
             attempts = [functools.partial(self.decide._forwarded, text, variables,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
                         for text in pending.values()]
@@ -2165,28 +2168,21 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                 shape = text.shape
                 if share is not None and share >= 1:
                     warmed.add(text.program())
-                    self._widths[key] = shape.rows
+                    chosen[key] = shape.rows
                     del pending[key]
                     continue
                 if share is not None:
-                    # Its devices run its windows padded to a multiple of theirs (`RowPlan`), a pass's least
-                    # one window; each sizing runs fewer, the least tried before it is refused.
+                    # Sized over the windows its devices run (`RowPlan`), fewer each time, its least tried.
                     count = RowPlan.over(weights_mesh, shape.rows).count
                     if count <= least:
                         raise MemoryError(f"a scoring pass of one window of {shape.length} tokens needs more "
-                                          f"memory than its devices hold: its compile reads room for "
-                                          f"{share:.0%} of it")
+                                          f"memory than its devices hold, room for {share:.0%} of it")
                     rows = min(max(math.floor(count * share) // least * least, least), count - least)
                     room = min(self._tokens.get(mesh, held(rows, shape.length)), held(rows, shape.length))
                     _log.warning("a scoring pass of %d windows of %d tokens needs more memory than its "
                                  "devices hold; by its compile's memory it holds %d, and every pass on its "
                                  "devices at most %d tokens", shape.rows, shape.length, rows, room)
                     self._tokens[mesh] = room
-                    for settled in [settled for settled, width in self._widths.items()
-                                    if settled[0] == mesh and held(width, settled[1].length) > room]:
-                        del self._widths[settled]
-                        if settled in given:
-                            pending[settled] = given[settled]
                 else:
                     smaller = [s.rows for s in self.decide.pass_shapes
                                if s.length == shape.length and s.rows < shape.rows]
@@ -2195,7 +2191,12 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                           "memory")
                     rows = max(smaller)
                 pending[key] = next(text.parts(rows))[1]
-        return [self._widths[key] for key in keys], warmed
+            # Past every result its admission read, a width settled above the cap is admitted again (`kept`).
+            for key in [key for key, width in chosen.items() if not kept(key, width)]:
+                warmed.discard(given[key].program(width=chosen.pop(key)))
+                pending[key] = given[key]
+        self._widths.update(chosen)
+        return [chosen[key] for key in keys], warmed
 
     def _placed(self, rows: Sequence[_Row]) -> PlannedPass[_Row]:
         """`rows` as a pass placed once: as a server's plan placed them (`_WirePlan.final`), or placed
