@@ -705,10 +705,11 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dty
     """For each of `invars`, the one float dtype narrower than its own that every read of it converts it to
     before it computes with it, so a copy of it rounded to that dtype reads alike bit for bit (a gathered
     block's matrix, `dew.nn.backbones.looping`); None where a read computes with it as it is, converts it to
-    another dtype, hands it to a call whose derivative is a rule of its own (which may read it as it is), or
-    returns it, and where nothing reads it. Its reads are followed through what moves its elements unchanged
-    (a rearrangement, a placement, a name: `MOVES`) and into the programs `jaxpr` runs: a call's, a loop's
-    constants and inputs, a branch's operands, a per-shard map's. Each program's reads are indexed once and
+    another dtype or returns it, and where nothing reads it. Its reads are followed through what moves its
+    elements unchanged (a rearrangement, a placement, a name: `MOVES`) and into the programs `jaxpr` runs: a
+    call's, a loop's constants and inputs, a branch's operands, a per-shard map's. A custom derivative's
+    operand is read as its primal reads it (`called`): its rule differentiates what its primal computes, so
+    handed the rounded copy its primal reads it differentiates that (a Dew product's declared tangent). Each program's reads are indexed once and
     each value's followed once, however many inputs reach it (an unrolled block's layers)."""
     indexed = functools.cache(_readers)
 
@@ -730,7 +731,7 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dty
                          if len(equation.outvars) == len(equation.invars) else equation.outvars)
                 for out in moved:
                     found |= reads(body, out)
-            elif own_derivative(equation.primitive) or (inner := _within(equation, positions)) is None:
+            elif (inner := _within(equation, positions)) is None:
                 found.add(None)
             else:
                 for program, held in inner:
