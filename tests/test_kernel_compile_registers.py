@@ -3,6 +3,7 @@ fails it."""
 
 
 import dataclasses
+import re
 
 import compile_evidence
 import jax
@@ -13,6 +14,73 @@ from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
 from dew.nn.kernels.templates import assembled, report, sass
+
+
+def _exchange_thunks(directory):
+    """One expert axis and one communicator. The first round runs before the overflow loop."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import EXPERT_AXIS
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.moe import expert_dispatch
+
+    def project(rows, sizes, experts, scale):
+        return rows * scale[experts], ()
+
+    def exchange(x, ids, scale):
+        return expert_dispatch(project, x, ids, scale, (("exp", "embed"),), num_experts=16,
+                               dispatch="exchange", output_dtype=x.dtype)[0]
+
+    dumps = {}
+    pattern = "*jit_exchange*thunk_sequence_after_thunk_passes.txt"
+    for target in ("sm90", "sm103"):
+        before = set(directory.glob(pattern))
+        mesh = Mesh(compile_only_gpus(target, 8), (EXPERT_AXIS,), axis_types=(AxisType.Auto,))
+        placed = NamedSharding(mesh, PartitionSpec(EXPERT_AXIS, None))
+        shapes = [jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in (
+            ((8192, 128), jnp.bfloat16), ((8192, 2), jnp.int32), ((16, 128), jnp.bfloat16))]
+        with jax.set_mesh(mesh):
+            jax.jit(exchange).lower(*shapes).compile()
+        dump, = set(directory.glob(pattern)) - before
+        dumps[target] = dump.read_text()
+    return dumps
+
+
+@COMPILES_ON_CPU
+def test_expert_exchange_orders_ragged_collectives_outside_captured_control_flow(tmp_path):
+    """XLA can capture the body, but capturing the conditional or the loop can deadlock peers."""
+    from process_support import fresh
+
+    schedules = fresh("""
+import dew
+import json, sys
+from pathlib import Path
+from test_kernel_compile_registers import _exchange_thunks
+print(json.dumps(_exchange_thunks(Path(sys.argv[1]))))
+""", str(tmp_path), flags=f"--xla_dump_to={tmp_path} --xla_dump_hlo_as_text", platforms="cpu",
+                      cache_dir=tmp_path / "cache")
+    for target, schedule in schedules.items():
+        stack, pending, nested = [], None, 0
+        for depth, kind, details in re.findall(r"(?m)^( *)\d+: (k\w+)\b(.*)$", schedule):
+            while stack and stack[-1][0] >= len(depth):
+                stack.pop()
+            identity = None
+            if kind in ("kAsyncStart", "kAsyncDone"):
+                match = re.search(r"\basync_id=(\d+)", details)
+                assert match, (target, details)
+                identity = match[1]
+                if kind == "kAsyncDone" and pending == identity:
+                    pending = None
+            elif kind == "kRaggedAllToAll":
+                path = [op for _, op, _ in stack]
+                assert pending is None, (target, pending, path)
+                if "kCommandBuffer" in path:
+                    captured = path[path.index("kCommandBuffer") + 1:]
+                    assert not {"kWhile", "kConditional"}.intersection(captured), (target, path)
+                pending = next((tag for _, op, tag in reversed(stack) if op == "kAsyncStart"), None)
+                nested += int("kWhile" in path and "kConditional" in path)
+            stack.append((len(depth), kind, identity))
+        assert nested >= 2 and pending is None, (target, nested, pending)
 
 
 @pytest.fixture
