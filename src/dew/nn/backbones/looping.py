@@ -455,9 +455,14 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
         if not _forms_offsets(module):
             return stack(x, span=span), None, store
         state, offsets = x, []
+        # A training step's sub-blocks each one scan of their layers, as its later evaluations' read banks
+        # run theirs (`_evaluated`), the decoder storing them a layer a run (`loop_spans`).
+        from .decoder_stages import SCANNED_SPAN
+
+        spanned = {"prior_bank": SCANNED_SPAN} if _grouped(module, reads, train, decode) else {}
         for start, end in reads.sub_blocks(span):
             opened = state
-            state = stack(state, span=(start, end))
+            state = stack(state, span=(start, end), **spanned)
             offsets.append(_offset(state, opened))
         point = jnp.stack(offsets)
         return state, initial_bank(reads, point, _stream_dtype(module, x)), store
@@ -472,6 +477,14 @@ def initial_bank(reads: ResidualReads, point: jax.Array, stream):
         return point
     total = jnp.sum(point, axis=0).astype(stream)
     return MemoryBank(point, jnp.broadcast_to(total, (reads.memory_lanes, *total.shape)))
+
+
+def _grouped(module, reads: ResidualReads, train: bool, decode: bool) -> bool:
+    """Whether a training step's residual-read loop runs each sub-block's like layers as one scan, its first
+    pass's whole and a later evaluation's past its first layer (`ReadBank`): sub-blocks of more than two
+    layers, and a decoder whose stacks a store may bank and whose reads scan (`_scan_reads`)."""
+    return (reads.block_size > 2 and train and not decode and isinstance(module, BankedStacks)
+            and _scan_reads(module))
 
 
 def _scan_reads(module) -> bool:
@@ -509,8 +522,7 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
         last += (module.loop_memory.read(lanes, weights).astype(stream),)
     entered = shifted_anchor + held * jnp.sum(point, axis=0).astype(stream)
     layers = module.loop_reads
-    grouped = (reads.block_size > 2 and stack.keywords["train"] and not stack.keywords["decode"]
-               and isinstance(module, BankedStacks) and _scan_reads(module))
+    grouped = _grouped(module, reads, stack.keywords["train"], stack.keywords["decode"])
     state = entered
     finished, written = [], []
     for start, end in reads.sub_blocks(span):
