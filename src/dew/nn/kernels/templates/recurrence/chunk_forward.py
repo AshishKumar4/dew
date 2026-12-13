@@ -422,7 +422,7 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
                                   f"{targets.family(generation.device_generation())!r} family")
     if dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)):
         raise NotImplementedError(f"the mainloop takes 16-bit and fp32 operands, not {dtype}")
-    if per_key and (refused := per_key_refusal(dtype, rounded=rounded)):
+    if per_key and (refused := per_key_refusal(dtype, family, rounded=rounded)):
         raise NotImplementedError(refused)
     if skipped and delta:
         raise NotImplementedError("the template takes the skip of a call without the delta rule alone, its "

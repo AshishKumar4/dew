@@ -1490,9 +1490,13 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
          "block_groups": block_groups, "image_groups": image_groups, "key_valid": key_valid,
          "key_runs": key_runs, "places": places, "query_slots": query_slots, "dropout_seed": dropout_seed,
          "dropout_places": dropout_places}, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-    live = visible_rows(query.shape[-3], key.shape[-3], causal, sliding_window, mask, segment_ids, lengths,
-                        starts, block_groups=block_groups, image_groups=image_groups, key_valid=key_valid,
-                        key_runs=key_runs, places=places, query_slots=query_slots)
+    # The template's launch zeroes a row that sees no key itself (`_ran`); every other arm reads which do.
+    templated = (resolved == 'template' and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+                 and primal_alone(resolved, query.dtype, query.shape[-1], causal) is None)
+    live = None if templated else visible_rows(
+        query.shape[-3], key.shape[-3], causal, sliding_window, mask, segment_ids, lengths, starts,
+        block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+        places=places, query_slots=query_slots)
 
     # A declared entrywise output hook (a model's gate, `attention_route.declared_entrywise`) every arm takes;
     # any other the call's output takes past it all (`_Arms`).
@@ -1502,14 +1506,15 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
               and declared_entrywise(output_hook.fn))
     sides, hook_of = holes(output_hook if hooked else None, lambda _: True)
     kept, prologues_of = holes(prologues, lambda _: True)
-    counts = (len(operands), len(operands) + len(sides))
-    parameters = (3, 4, *range(5 + counts[1], 5 + counts[1] + len(kept)))
+    alive, live_of = holes(live, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
+    counts = (len(operands), len(operands) + len(sides), len(operands) + len(sides) + len(kept))
+    parameters = (3, 4, *range(5 + counts[1], 5 + counts[2]))
     ran = functools.partial(_ran, _Arms(
-        call, resolved, (query, key, value, bias, sinks), (*operands, *sides, *kept), counts, operands_of,
-        hook_of, prologues_of, hooked, live, causal, parameters))
+        call, resolved, (query, key, value, bias, sinks), (*operands, *sides, *kept, *alive), counts,
+        operands_of, hook_of, prologues_of, live_of, hooked, causal, parameters))
 
     if mask_fill is None:
-        out = ran() if hooked else _read_nothing(ran(), live)
+        out = ran()
     elif resolved == 'reference':
         out = ran(fill=mask_fill)
     else:
@@ -1526,23 +1531,24 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
 class _Arms(NamedTuple):
     """What every arm of a call (`_ran`) shares: the executor `call` (`_attention_kernel`) and the kernel it
     resolved to, the call's `arrays` (query, key, value, bias, sinks) and its other `operands` (its array
-    operands, the output hook's sides, the kept prologues' sides, split at `counts`), each passed into
-    `forward_differentiable` explicitly rather than closed over (integer and bool tracers lower as no
-    constants in a nested `custom_jvp`, and a differentiated call's gradients reach every side), what rebuilds
-    them (`operands_of`, `hook_of`, `prologues_of`), whether a declared output hook rides the arms (`hooked`),
-    the rows that see a key (`live`, `visible_rows`), causality, and the positions of the call's parameters
-    (its bias, its sinks, its prologues' sides)."""
+    operands, the output hook's sides, the kept prologues' sides and the rows that see a key, split at
+    `counts`), each passed into `forward_differentiable` explicitly rather than closed over (integer and bool
+    tracers lower as no constants in a nested `custom_jvp`, and a differentiated call's gradients reach every
+    side), what rebuilds them (`operands_of`, `hook_of`, `prologues_of`, `live_of`: the rows that see a key,
+    `visible_rows`), whether a declared output hook rides the arms (`hooked`), causality, and the positions of
+    the call's parameters (its bias, its sinks, its prologues' sides). A traced arm closes over none of them:
+    a tracer it closed over outlives its trace in the derivative's held program (row 16549)."""
 
     call: Callable
     resolved: str
     arrays: tuple
     operands: tuple
-    counts: tuple[int, int]
+    counts: tuple[int, int, int]
     operands_of: Callable
     hook_of: Callable
     prologues_of: Callable
+    live_of: Callable
     hooked: bool
-    live: jax.Array | None
     causal: bool
     parameters: tuple[int, ...]
 
@@ -1554,12 +1560,12 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
     (`forward_differentiable`'s primal arm), past every other arm."""
     kernel = arms.resolved if kernel is None else kernel
     query = arms.arrays[0]
-    first, second = arms.counts
+    first, second, third = arms.counts
 
     def on(implementation: str, mask_fill: float | None = None, fallback: str | None = None,
            takes: bool = False):
         def run(query, key, value, bias, sinks, *extra):
-            extra, given, held = extra[:first], extra[first:second], extra[second:]
+            extra, given, held, alive = extra[:first], extra[first:second], extra[second:third], extra[third:]
             hook, taken = arms.hook_of(given), arms.prologues_of(held)
             # An arm this host lowers for no GPU of the target (`attention_kernels.unlowered`) stages its
             # output's shapes (`unlowered_launch`), refused if kept and eliminated under `nn.remat`.
@@ -1569,8 +1575,12 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
             out = arms.call(query, key, value, bias=bias, sinks=sinks, implementation=implementation,
                             mask_fill=mask_fill, output=hook if takes else None, prologues=taken,
                             **arms.operands_of(extra))
-            # A row that sees no key reads nothing before the hook, which the template's zero row takes.
-            return out if hook is None or takes else _output_applied(_read_nothing(out, arms.live), hook)
+            # A row that sees no key reads nothing before the hook: the template's spans exclude it, its row
+            # zero in the launch (`KeySpans.excluded`); every other kernel's is zeroed here, a select whose
+            # transpose would pass over the whole cotangent again.
+            if mask_fill is None and implementation != 'template':
+                out = _read_nothing(out, arms.live_of(alive))
+            return out if hook is None or takes else _output_applied(out, hook)
         return run
 
     split = primal_alone(kernel, query.dtype, query.shape[-1], arms.causal)

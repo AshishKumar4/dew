@@ -632,7 +632,7 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
 def _stand_in_cutlass(monkeypatch) -> None:
     """A dew_cutlass wheel for a CPU's trace (no CPU runs its kernels): its targets, its sm90 build (every
     Hopper part runs it, `architecture`) and that build's one kernel, what a route to CUTLASS and its launch
-    read of the wheel (`generation.cutlass_built`, `grouped_cutlass.cutlass_tile`)."""
+    read of the wheel (`generation.cutlass_architecture`, `grouped_cutlass.cutlass_tile`)."""
     import importlib.machinery
     import types
 

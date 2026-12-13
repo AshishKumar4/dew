@@ -937,16 +937,21 @@ NVFP4_ROW = 'ledger 3621'
 """The NVFP4 product's in-stage decode (K51)."""
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(eq=False)
 class PackedCase:
     """An NVFP4 product as its selector reads it (`NVFP4`): the tile the template's packed launch plans for
-    it on the target (`grouped_quantized.MosaicPackedGmm`), None where it plans none, its `rows`, and whether
-    its operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the
-    packed launch reads one device's of whole."""
+    it on the target (`grouped_quantized.MosaicPackedGmm`, `plan`'s), None where it plans none, planned only
+    where the selector weighs the packed kernel (`WordPackedCase`'s rule); its `rows`, and whether its
+    operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the packed
+    launch reads one device's of whole."""
 
-    tile: tiling.Tiles | None
+    plan: Callable[[], tiling.Tiles | None]
     rows: int
     whole: bool = True
+
+    @functools.cached_property
+    def tile(self) -> tiling.Tiles | None:
+        return self.plan()
 
     @property
     def cell(self) -> tuple[str, PackedRows]:
@@ -1015,10 +1020,10 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     bound = launch.bind(rows_spec, banked, sizes_spec, (), (), None, first_spec, gather_spec,
                         out_dtype='float32', trans_rhs=False, interpret=interpret_on_cpu,
                         dense=group_sizes is None, exact_sums=True)
-    tile = _planned(launch, bound)
-    case = PackedCase(tile, count, whole=launched_whole(rows, words, scales, sizes, gather, first))
+    case = PackedCase(functools.partial(_planned, launch, bound), count,
+                      whole=launched_whole(rows, words, scales, sizes, gather, first))
     if selection.select(NVFP4, case).kernel == 'packed':
-        assert tile is not None, "the selector names the packed kernel where it plans a tile"
+        assert case.tile is not None, "the selector names the packed kernel where it plans a tile"
 
         def packed(r, words, scales, sizes, gather, first):
             return _packed(r, words, scales, sizes, gather, first, launch, interpret_on_cpu,
@@ -1185,14 +1190,11 @@ class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): the tile the
     template's launch plans for it on the target (`mosaic_gpu.gmm`'s `step_scales` or `mx_scales`), None
     where it plans none, planned (`planned`) once and only where its selector weighs the template (`tile`),
-    whether the launch hands its epilogue off at that tile (`handed`), whether it is a blockwise product's
-    forward alone (`forward`: no kernel gradient nor epilogue's outputs), the launch timed; and whether its
-    launch reads its operands whole (`whole`, `launched_whole`), as a launch with no partitioning rule
-    must."""
+    whether the launch hands its epilogue off at that tile (`handed`); and whether its launch reads its
+    operands whole (`whole`, `launched_whole`), as a launch with no partitioning rule must."""
 
     planned: Callable[[], tiling.Tiles | None]
     handed: Callable[[tiling.Tiles | None], bool] = lambda tile: False
-    forward: bool = False
     whole: bool = True
 
     @functools.cached_property
@@ -1218,13 +1220,13 @@ STEP_SCALED = selection.Kernel[ScaledCase]('mosaic', (_PLACED_WHOLE, _WHOLE_HOOK
     "product on warpgroup MMA, its matrix K-major, a step 128 deep, its column scales each a column's or a "
     "multiple of its tile's columns", BLOCKWISE_ROW),))
 BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(generation.Choice.BLOCKWISE_FP8, (
-    STEP_SCALED, selection.Kernel('xla', (), generic=True)), lambda case: None if case.forward else 'xla')
-"""A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`): a forward's template walk
-(`STEP_SCALED`, `mosaic_gpu.gmm`'s `step_scales`) where it plans a tile, else the scaled blocks summed in XLA
-(`xla_products.step_scaled`). XLA's arm runs a product a 128-deep block, each block's partial read and
-written whole: a GH200's template walk ran it at 0.020x to 0.037x XLA's arm at DeepSeek-V3's and
-Qwen3-30B-A3B's routed products, check 1 green against cuBLASLt's per-block FP8 GEMM. The kernel gradient
-and an epilogue's several outputs, other launches no receipt timed, take XLA's unless named."""
+    STEP_SCALED, selection.Kernel('xla', (), generic=True)))
+"""A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`, its kernel gradient, an epilogue's
+several outputs): the template's walk (`STEP_SCALED`, `mosaic_gpu.gmm`'s `step_scales`) wherever it plans a
+tile, else the scaled blocks summed in XLA (`xla_products.step_scaled`). XLA's arm runs a product a 128-deep
+block, each block's partial read and written whole: a GH200's template walk ran the forward at 0.020x to
+0.037x XLA's arm at DeepSeek-V3's and Qwen3-30B-A3B's routed products, check 1 green against cuBLASLt's
+per-block FP8 GEMM, and the gradient and the several outputs walk the same steps."""
 
 
 def blockwise_fp8_product(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,
@@ -1307,7 +1309,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(portable(lhs, kernel, sizes, row_scales, column_scales), sides, epilogue, dtypes,
                          out_forms)
 
-    case = _scaled_case(launch, lambda: bound, forward=not several,
+    case = _scaled_case(launch, lambda: bound,
                         whole=launched_whole(lhs, kernel, group_sizes, row_scales, column_scales, *sides))
     if selection.select(BLOCKWISE_FP8, case).kernel == 'mosaic':
         assert case.tile is not None, "the selector names the template where it plans a tile"
@@ -1340,7 +1342,7 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
     its group's sum: a blockwise FP8 recipe's kernel gradient (DeepSeek-V3's, row 4518). Group `g` holds
     `group_blocks[g]` whole 128-row blocks, in order (a recipe pads each group's rows to them, DeepGEMM's
     contiguous layout), so no block straddles groups. Its selector (`BLOCKWISE_FP8`) runs the template's
-    rows-contiguous kernel gradient where named (`mosaic_tgmm.tgmm`'s `k_major`), else XLA's."""
+    rows-contiguous kernel gradient wherever it plans a tile (`mosaic_tgmm.tgmm`'s `k_major`), else XLA's."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicStepScaledTgmm()
@@ -1377,7 +1379,7 @@ def _abstract(*arrays) -> tuple:
                  for array in arrays)
 
 
-def _scaled_case(launch, binding, *, whole: bool, forward: bool = False) -> ScaledCase:
+def _scaled_case(launch, binding, *, whole: bool) -> ScaledCase:
     """`launch`'s scaled call as its selector reads it (`ScaledCase`), bound by `binding` (None where no
     launch takes it) and its tile planned only where the selector weighs the template; `whole`, whether the
     launch reads its operands whole (`launched_whole`)."""
@@ -1388,8 +1390,7 @@ def _scaled_case(launch, binding, *, whole: bool, forward: bool = False) -> Scal
         return call is not None and (call.arguments['hooks'].handed is not None or (
             tile is None and launch.lacks_hook_span(call, generation.gpu_target())))
 
-    return ScaledCase(lambda: None if (call := binding()) is None else _planned(launch, call), handed,
-                      forward, whole)
+    return ScaledCase(lambda: None if (call := binding()) is None else _planned(launch, call), handed, whole)
 
 
 def _planned(launch, bound) -> tiling.Tiles | None:

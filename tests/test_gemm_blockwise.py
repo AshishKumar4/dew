@@ -382,8 +382,9 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     flat = programs.flattened(program.jaxpr)[0]
     sizes = flat.invars[2]
     assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
-    # Unnamed, a kernel gradient or a finished epilogue no receipt timed takes XLA's arm deriving no tile, a
-    # forward the template's at its derived tile (rows 16214, 16247) unless an automatic axis splits its rows.
+    # Unnamed, every call weighs the template's walk, its tile derived (`gemm.BLOCKWISE_FP8` prefers none): a
+    # forward the template's at its derived tile (rows 16214, 16247) unless an automatic axis splits its rows,
+    # a kernel gradient and a finished epilogue the template's or XLA's arm for a stated refusal.
     from dew.nn.kernels.templates import base
 
     back = (fp8((128, 256)), fp8((128, 256)), np.asarray([2], np.int32), scales((2, 128)), scales((2, 128)))
@@ -403,5 +404,7 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
             jax.eval_shape(call, *operands)
         unnamed.append(({(route.kernel, getattr(route.refusal, "code", None)) for route in routes
                          if route.choice == "blockwise_fp8"}, len(base._DERIVED) > 0))
+    weighed = [derived and (kernels == {("mosaic", None)} or all(code is not None for _, code in kernels))
+               for kernels, derived in unnamed[:2]]
     placed = [({("mosaic", None)}, True), ({("xla", "placement")}, False)]
-    assert unnamed == [({("xla", None)}, False)] * 2 + placed, unnamed
+    assert weighed == [True, True] and unnamed[2:] == placed, unnamed

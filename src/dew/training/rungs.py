@@ -164,9 +164,11 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
 
 def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                   mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
-                  settings: StepSettings, policy: tuple, device: Sequence[object] = ()
+                  settings: StepSettings, policy: tuple, device: Sequence[object] = (), consult: bool = True
                   ) -> tuple[Path | None, dict[str, JSON], JSON]:
-    """Read the record for this step once. A pool uses it only on unanimous agreement."""
+    """Where this step's rung record is kept and its key, and the rung it records, read once where `consult`
+    (a plan the run holds already reads none). A pool uses the rung only on unanimous agreement. A record kept
+    for another key, a stale or copied file, is a miss its run's rung replaces (`keep_rung`)."""
     def read() -> tuple[Path | None, dict[str, JSON], JSON]:
         directory = rung_records()
         key = None if directory is None else rung_key(modules, arguments, splits, mesh, step, remat,
@@ -174,13 +176,14 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
         if directory is None or key is None:
             return None, {}, None
         path = directory / f"{hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()}.json"
-        found = _cache.read_kept(path)
+        found = _cache.read_kept(path) if consult else None
         if found is None:
             return path, key, None
         stored = record(found, f"rung record {path}")
         if stored.get('key') != key:
-            raise ValueError(f"the rung record {path} was written for another step or device "
-                             f"({stored.get('key')!r}, not {key!r}); delete it to decide the rung again")
+            _log.warning("the rung record %s was written for another step or device (%r, not %r): the step "
+                         "decides its rung again", path, stored.get('key'), key)
+            return path, key, None
         return path, key, json_value(stored.get('rung'), f"rung record {path}")
 
     if jax.process_count() == 1:

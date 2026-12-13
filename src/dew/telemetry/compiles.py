@@ -16,19 +16,26 @@ import jax
 from dew import _cache
 
 
-def executable_platform(executable: jax.stages.Compiled) -> str:
-    """The backend a compiled `executable` targets ('cpu', 'cuda', 'rocm', 'tpu'): a loaded one's devices'
-    (`communicators.loaded_program`, its runtime's, no tree of its rebuilt), else one compiled for devices
-    this process has not (a compile-only GPU's) read from its arguments' and results' placements, whose
-    reading rebuilds its trees (whose nodes may refuse leaves of another kind: a dataclass validating its
-    fields); "none" for one that places neither."""
+def executable_device(executable: jax.stages.Compiled):
+    """A device a compiled `executable` targets: a loaded one's first (`communicators.loaded_program`, its
+    runtime's, no tree of its rebuilt), else, for one compiled for devices this process has not (a
+    compile-only GPU's), its arguments' or results' first placement's, whose reading rebuilds its trees (whose
+    nodes may refuse leaves of another kind: a dataclass validating its fields); None where it places
+    neither."""
     from dew.communicators import loaded_program
 
     loaded = loaded_program(executable)
     if loaded is not None and loaded.devices:
-        return loaded.devices[0].platform
+        return loaded.devices[0]
     placed = [*jax.tree.leaves(executable.input_shardings), *jax.tree.leaves(executable.output_shardings)]
-    return next(iter(placed[0].device_set)).platform if placed else "none"
+    return next(iter(placed[0].device_set)) if placed else None
+
+
+def executable_platform(executable: jax.stages.Compiled) -> str:
+    """The backend a compiled `executable` targets ('cpu', 'cuda', 'rocm', 'tpu'), its device's
+    (`executable_device`); "none" for one that places none."""
+    device = executable_device(executable)
+    return "none" if device is None else device.platform
 
 
 class Span:

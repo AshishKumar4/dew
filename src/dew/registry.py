@@ -50,6 +50,7 @@ import os
 import sys
 import types
 import typing
+import weakref
 from abc import ABC
 from collections.abc import Callable, Collection, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
 from enum import Enum
@@ -464,20 +465,28 @@ class Aliases[T: Callable[..., Any], Built](Mapping[str, T]):
         return choices
 
 
+_DECLARED: weakref.WeakKeyDictionary[type, dict[str, Annotation]] = weakref.WeakKeyDictionary()
+"""`declared_type`'s resolutions by class and field, which a record walk asks for every field it meets."""
+
+
 def declared_type(member: type, field: str) -> Annotation:
-    """Resolve one field's annotation, without evaluating unrelated ones."""
+    """Resolve one field's annotation, without evaluating unrelated ones, once a class and field
+    (`_DECLARED`); one whose dependency is unavailable reads None afresh, as it may be defined later."""
+    if field in (held := _DECLARED.setdefault(member, {})):
+        return held[field]
     for owner in member.__mro__:
         annotations = get_annotations(owner, format=Format.FORWARDREF)
         if field not in annotations:
             continue
         selected = types.SimpleNamespace(__annotations__={field: annotations[field]})
         try:
-            return typing.get_type_hints(
+            held[field] = typing.get_type_hints(
                 selected, globalns=dict(vars(owner)),
                 localns=vars(sys.modules[owner.__module__]))[field]
         except NameError:
             # Only this field's unavailable dependency leaves its value opaque.
             break
+        return held[field]
     return None
 
 

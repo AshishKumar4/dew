@@ -74,17 +74,18 @@ def own_staging(call: Call, keys: int) -> tuple:
 
 
 def _own_rows(call: Call, keyed, decayed, keys: jax.Array, prefix: tuple) -> None:
-    """A key block's keys and its tokens' own decays (`algebra.token_decays` of its separated prefix
-    `prefix`, each row against the row before, shifted in registers once a block) stored in `keyed` (in its
-    dtype: exact) and `decayed`, the last block's reads of them done first and the writes seen before this
-    block's (`mosaic.synced`): `own_bands`' tiles, and `shifted_keys`' rows of its staged tile."""
+    """A key block's keys and its tokens' own decays (`algebra.token_decays` of its prefix's limbs `prefix`
+    in its decays' form, `algebra.decay_form`, each row against the row before, shifted in registers once a
+    block) stored in `keyed` (in its dtype: exact) and `decayed`, the last block's reads of them done first
+    and the writes seen before this block's (`mosaic.synced`): `own_bands`' tiles, and `shifted_keys`' rows
+    of its staged tile."""
     family = call.family
-    whole = algebra.separated(*prefix)
+    whole = algebra.decay_form(prefix, plain=call.plain_decays)
     earlier = tuple(family.row_shifted(half, 1, period=algebra.SUB, interpret=call.interpret)
                     for half in whole)
     mosaic.synced(call.interpret)
     # The decays formed before either store (formed between them, the own pairs' backward spills).
-    decays = algebra.token_decays(whole, earlier)
+    decays = algebra.token_decays(whole, earlier, plain=call.plain_decays)
     plgpu.store(keyed, keys.astype(keyed.dtype), optimized=False)
     plgpu.store(decayed, decays, optimized=False)
     mosaic.synced(call.interpret)
@@ -102,8 +103,8 @@ def own_zeroed(call: Call, staged) -> None:
 
 
 def shifted_keys(call: Call, staged, keys: jax.Array, prefix: tuple):
-    """A key block's keys and its tokens' own decays (`algebra.token_decays` of its separated prefix, the
-    prefix `prefix` (`intra._prefix`'s limbs), each row against the row before, shifted in registers
+    """A key block's keys and its tokens' own decays (`algebra.token_decays` of its prefix `prefix`
+    (`intra._prefix`'s limbs) in its decays' form, each row against the row before, shifted in registers
     once a block), each
     offset's reads of them shifted by it (a sub-chunk a group: the pairs a sub-chunk's own), any value where a
     row's source precedes its sub-chunk (masked): stored once in `staged` (`own_staging`) and read at the

@@ -696,6 +696,119 @@ def own_derivative(primitive: jcore.Primitive) -> bool:
     return primitive in (jcore.primitives.custom_jvp_call_p, jcore.primitives.custom_vjp_call_p)
 
 
+MOVES = frozenset({"name", "sharding_constraint", "mesh_cast", "reshard", "device_put", "pvary"})
+"""The primitives, beside the rearrangements (`_KINDS`' "rearranges", a sort apart), that hand their operand
+on as it is: a name a checkpoint saves it by, a placement."""
+
+
+def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var]) -> list[np.dtype | None]:
+    """For each of `invars`, the one float dtype narrower than its own that every read of it converts it to
+    before it computes with it, so a copy of it rounded to that dtype reads alike bit for bit (a gathered
+    block's matrix, `dew.nn.backbones.looping`); None where a read computes with it as it is, converts it
+    to another dtype or returns it, and where nothing reads it. Its reads are followed through what moves
+    its elements unchanged (a rearrangement, a placement, a name: `MOVES`) and into the programs `jaxpr`
+    runs: a call's, a loop's constants and inputs, a branch's operands, a per-shard map's, and out of what
+    a call, a branch or a map returns into what reads its result. A custom derivative's operand is read as
+    its primal reads it (`called`): its rule differentiates what its primal computes, so handed the
+    rounded copy its primal reads it differentiates that (a Dew product's declared tangent). Each
+    program's reads are indexed once and each value's followed once, however many inputs reach it (an
+    unrolled block's layers)."""
+    indexed = functools.cache(_readers)
+
+    @functools.cache
+    def reads(body: jcore.Jaxpr, var: jcore.Var) -> frozenset:
+        # Beside the dtypes, `_Returned(k)` where `body` returns `var` as its `k`th result: its caller's.
+        found = set()
+        for equation, positions in indexed(body).get(var, ()):
+            if equation is None:
+                found |= {_Returned(index) for index, out in enumerate(body.outvars) if out is var}
+            elif equation.primitive is jax.lax.convert_element_type_p:
+                wide, narrow = dtype_of(var), np.dtype(equation.params["new_dtype"])
+                if narrow == wide:
+                    found |= reads(body, equation.outvars[0])
+                else:
+                    found.add(narrow if wide is not None and narrower(narrow, wide) else None)
+            elif (_is("rearranges", equation.primitive) and equation.primitive is not jax.lax.sort_p) or (
+                    equation.primitive.name in MOVES):
+                moved = ([equation.outvars[index] for index in positions]
+                         if len(equation.outvars) == len(equation.invars) else equation.outvars)
+                for out in moved:
+                    found |= reads(body, out)
+            elif (inner := _within(equation, positions)) is None:
+                found.add(None)
+            else:
+                # A call's, a branch's or a per-shard map's result is its equation's own, which the program
+                # reads on; a loop's is its carry or its stacked output, read whole.
+                passes = equation.primitive is not jax.lax.scan_p
+                for program, held in inner:
+                    for read in reads(program, held):
+                        if not isinstance(read, _Returned):
+                            found.add(read)
+                        else:
+                            found |= reads(body, equation.outvars[read.result]) if passes else {None}
+        return frozenset(found)
+
+    return [_narrowest(reads(jaxpr, var)) for var in invars]
+
+
+class _Returned(NamedTuple):
+    """A program's read of a value that it returns as its `result`th result (`narrow_reads`)."""
+
+    result: int
+
+
+def _narrowest(found: frozenset) -> np.dtype | None:
+    """The one narrower dtype every read takes, None where a read takes none or the program returns it."""
+    held = {None if isinstance(read, _Returned) else read for read in found}
+    return next(iter(held)) if len(held) == 1 and None not in held else None
+
+
+def _readers(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, list[tuple[jcore.JaxprEqn | None, tuple[int, ...]]]]:
+    """Each variable `jaxpr` reads, with each equation reading it and the operand positions it takes it at,
+    and a None reader where `jaxpr` returns it (`narrow_reads`)."""
+    readers: dict = {}
+    for out in jaxpr.outvars:
+        if isinstance(out, jcore.Var):
+            readers.setdefault(out, []).append((None, ()))
+    for equation in jaxpr.eqns:
+        positions: dict = {}
+        for index, atom in enumerate(equation.invars):
+            if isinstance(atom, jcore.Var):
+                positions.setdefault(atom, []).append(index)
+        for var, held in positions.items():
+            readers.setdefault(var, []).append((equation, tuple(held)))
+    return readers
+
+
+def narrower(narrow: np.dtype, wide: np.dtype) -> bool:
+    """Whether `narrow` is a float dtype narrower than the float dtype `wide`."""
+    return (jnp.issubdtype(narrow, jnp.floating) and jnp.issubdtype(wide, jnp.floating)
+            and narrow.itemsize < wide.itemsize)
+
+
+def _within(equation: jcore.JaxprEqn, positions: Sequence[int]) -> list[tuple[jcore.Jaxpr, jcore.Var]] | None:
+    """The values each of `equation`'s operands at `positions` is within the programs it runs, each with its
+    program, where each is read there as it is given: a call's operand, a loop's constant or input (each
+    iteration's slice of it), a branch's operand, a per-shard map's (each shard's part); None for a loop's
+    carry, a branch's index or any other operation."""
+    if (body := called(equation)) is not None:
+        return [(body, body.invars[index]) for index in positions]
+    if equation.primitive is jax.lax.scan_p:
+        body, (consts, carry) = scan_body(equation).jaxpr, scan_counts(equation)
+        if any(consts <= index < consts + carry for index in positions):
+            return None
+        return [(body, body.invars[index]) for index in positions]
+    if equation.primitive is jax.lax.cond_p:
+        if 0 in positions:
+            return None
+        return [(branch.jaxpr, branch.jaxpr.invars[index - 1]) for branch in branches(equation)
+                for index in positions]
+    if equation.primitive.name == "shard_map":
+        body = equation.params["jaxpr"]
+        return [(body, body.invars[index]) for index in positions]
+    return None
+
+
 def _of(equation: jcore.JaxprEqn, primitive: jcore.Primitive) -> Mapping:
     """`equation`'s parameters, where it binds `primitive`: a reader of one control-flow operation's programs
     is asked of that operation alone, and another's equation is refused by its name."""

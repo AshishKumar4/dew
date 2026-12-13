@@ -4,7 +4,7 @@ import contextlib
 import dataclasses
 import functools
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import jax
@@ -747,13 +747,18 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
 
 
+SCORED_EXITS_SEEDS = 8
+"""Check 1's declared seeds for a loop scoring its first pass's exit against the loop every pass exits: two
+programs, which run different bodies."""
+
+
 @pytest.mark.parametrize("train", [False, True], ids=["scanned", "called once"])
 def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
-    each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
-    loop's, bitwise, one exit state sown where that sows three, and fewer products by the skipped codas. Its
-    two passes between its scored one and its last run as one run of passes: under one scan, or each a call
-    of one program in training (`_Passes.form`)."""
+    each the one every pass exiting gives it, and runs no coda for the rest: its output and its exit's state
+    on par with the every-pass loop's (check 1 from float64, two programs), one exit state sown where that
+    sows three, and fewer products by the skipped codas. Its two passes between its scored one and its last
+    run as one run of passes: under one scan, or each a call of one program in training (`_Passes.form`)."""
     every = tiny(num_layers=4, loop=Loop(4, layers=(1, 3), exits=True), dtype="float32")
     scored = every.clone(loop=Loop(4, layers=(1, 3), exits=(0,)))
     assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
@@ -768,13 +773,21 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
     variables = every.init(jax.random.key(0), ids)
 
     def run(model):
-        return jax.jit(lambda tree: model.apply(tree, ids, train=train, mutable=["exits"]))(variables)
+        def outputs(tree, ids):
+            out, sown = model.apply(tree, ids, train=train, mutable=["exits"])
+            return {"output": out, "exit states": sown["exits"]["states"]}
+        return jax.jit(outputs)
 
-    (out_every, sown_every), (out_scored, sown_scored) = run(every), run(scored)
-    np.testing.assert_array_equal(np.asarray(out_scored), np.asarray(out_every))
-    states_every, states_scored = sown_every["exits"]["states"], sown_scored["exits"]["states"]
-    assert len(states_every) == 3 and len(states_scored) == 1
-    np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
+    def first_exit(model):
+        # The output and the scored pass's exit state, which both loops sow first.
+        ran = run(model)
+        return lambda tree, ids: (lambda held: {"output": held["output"],
+                                                "exit": held["exit states"][0]})(ran(tree, ids))
+
+    assert [len(run(model)(variables, ids)["exit states"]) for model in (every, scored)] == [3, 1]
+    assert_as_exact(first_exit(scored), first_exit(every), drawn(every, 8),
+                    f"a loop scoring its first pass's exit, {'called once' if train else 'scanned'}",
+                    seeds=SCORED_EXITS_SEEDS, truth_fn=first_exit(every.clone(dtype=jnp.float64)))
 
     def products(graph, times: int = 1) -> int:
         # The dot products a run executes: a scan's body's as many times as it steps.
@@ -803,7 +816,8 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
 
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
-    """Only eligible loop layers gather. Scoring every pass adds the coda and shared embedding."""
+    """Only eligible loop layers gather. Scoring every pass adds the coda and the embedding a tied head
+    multiplies by."""
     from dew.nn.backbones.looping import gatherable
     from dew.nn.cross_pass import CrossPass
 
@@ -811,13 +825,13 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     assert model.loop_gathered() is False and model.gathered_span() == (1, 3)
     for path, rank in ((("layers_1", "mlp", "up_proj", "kernel"), 2),
                        (("layers_1_2", "attn", "q", "kernel"), 3)):
-        assert model.gathered_reads(path) and model.summed_reads(path, rank)
-    assert model.gathered_reads(("norm", "scale")) and not model.summed_reads(("norm", "scale"), 1)
-    outside = (("layers_0", "mlp", "up_proj", "kernel"), ("layers_3", "norm", "scale"),
-               ("embed_tokens", "embedding"))
-    assert not any(map(model.gathered_reads, outside))
-    exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
-    assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
+        assert model.gathered_reads(path, rank) and model.summed_reads(path, rank)
+    assert model.gathered_reads(("norm", "scale"), 1) and not model.summed_reads(("norm", "scale"), 1)
+    outside = ((("layers_0", "mlp", "up_proj", "kernel"), 2), (("layers_3", "norm", "scale"), 1),
+               (("embed_tokens", "embedding"), 2))
+    assert not any(model.gathered_reads(path, rank) for path, rank in outside)
+    exiting = model.clone(loop=Loop(3, layers=(1, 3), exits=True), tie_embeddings=True)
+    assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"), 2)
     assert tiny(loop=None).loop_gathered() is None
     messages = CrossPass(block_size=2, rank=4)
     with pytest.raises(ValueError):
@@ -1135,6 +1149,25 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
     np.testing.assert_array_equal(*prefilled)
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
+    """A gathered loop's block of eight like layers on four devices under the scanned layer scan (row 16551):
+    its passes run them as one scan whose parameters are the gathered copies, their FSDP sums still to take
+    (reduced), where its region once ran every layer of every pass unrolled, and its step is on par with one
+    device's (check 1)."""
+    from jax.core import ShapedArray
+
+    from dew.nn.programs import equations
+
+    stepping = gathered_steps(lambda wide: tiny(num_layers=12, loop=Loop(2, layers=(2, 10), gathered=True),
+                                                dtype="float64" if wide else "float32"),
+                              {"fsdp": 4}, 4, "a gathered loop's scanned block", layer_scan="scanned")
+    scans = [equation for equation in equations(stepping._compiled.planned.candidate.traced)
+             if equation.primitive is jax.lax.scan_p and equation.params["length"] == 8]
+    assert any(isinstance(var.aval, ShapedArray) and "fsdp" in var.aval.sharding.spec.reduced
+               for equation in scans for var in equation.invars), scans
+
+
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("placed", ["within", "returned"])
 @pytest.mark.parametrize("sum_", ["reduced", "unreduced", "handed"])
@@ -1237,40 +1270,29 @@ def test_a_loop_passing_messages_runs_after_the_streams_of_the_layers_before_it(
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("axes", [{"fsdp": 8}, {"expert": 2, "fsdp": 4}], ids=["fsdp", "expert exchange"])
-def test_a_gathered_loops_expert_banks_move_once_in_their_compute_dtype(axes):
-    """A gathered block's experts on eight devices (`gathered_experts_move_once`)."""
-    gathered_experts_move_once(axes, 8)
+def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes):
+    """A gathered block's experts and dense matrices on eight devices (`gathered_matrices_move_once`)."""
+    gathered_matrices_move_once(axes, 8)
 
 
-def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
-    """A bf16 step over fp32 experts in a gathered block on `devices` devices, `axes` the mesh's counts
-    (`MeshSpec`'s): where FSDP splits them it gathers each bank once, in bf16, and reduce-scatters its
-    gradient once, in fp32, every pass's partial sum added first, and the router's fp32 kernel moves in fp32;
-    an exchange reads each device's own experts of the copy. Each step on par with one device's. Its
-    two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
+def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,
+                   label: str, *, layer_scan: str | None = None):
+    """Check 1 of a gathered loop's training step on `devices` devices, `axes` the mesh's counts
+    (`MeshSpec`'s), against one device's: `model(wide)` the decoder, its float64 twin where `wide`, an SGD
+    step over each draw's own batch from one start, each arm compiled once (under `layer_scan` where
+    given). The trainer on `devices` devices, its step compiled, for what the caller reads of it."""
     import optax
-    from jax.core import ShapedArray
     from placement_parity import layouts_agree, widened_start, x64
-    from sharded import between_devices
     from token_support import token_rows
 
+    from dew import kernels
     from dew.distributed.batches import shard_batch
-    from dew.nn.backbones.decoder_block import Mixture
-    from dew.nn.programs import equations
-    from dew.telemetry.trace import collective
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
-    # No other array of the model leads with as many rows as a bank's experts, whole or a shard's.
-    experts = 16
-
     @functools.cache
-    def trainer(spec: tuple, devices: int, *, wide: bool) -> Trainer:
-        # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
-        # arms.
-        model = tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
-                     else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1, 2)))
-        return Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0,
-                       mesh=MeshSpec(**dict(spec)).build(jax.devices()[:devices]), checkpoints=None,
+    def trainer(spec: tuple, count: int, *, wide: bool) -> Trainer:
+        return Trainer(LMObjective(model(wide), 16), optax.sgd(0.1), key=0,
+                       mesh=MeshSpec(**dict(spec)).build(jax.devices()[:count]), checkpoints=None,
                        tracker=None, advanced=TrainerAdvanced(layout=Layout(min_shard=1),
                                                               param_dtype="float64" if wide else None))
 
@@ -1283,26 +1305,53 @@ def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
         batch = shard_batch(stepping.device_mesh, token_rows(VOCAB, 8, 17, seed=int(seed)))
         # One program an arm, each draw a batch of its own over the one start.
         if (placed, wide) not in steps:
-            steps[placed, wide] = stepping.compile(state, batch)
+            with contextlib.nullcontext() if layer_scan is None else kernels.use(layer_scan=layer_scan):
+                steps[placed, wide] = stepping.compile(state, batch)
         state, loss, *_ = steps[placed, wide](state, batch)
         return state.variables["params"], loss
 
     layout = (tuple(axes.items()), devices)
-    layouts_agree(run, lambda seed: (np.int32(seed),), f"a gathered loop's experts over {axes}", layout,
-                  ((), 1))
+    layouts_agree(run, lambda seed: (np.int32(seed),), label, layout, ((), 1))
+    return trainer(*layout, wide=False)
+
+
+def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
+    """A bf16 step over fp32 parameters in a gathered block, a layer of experts and a layer of a dense
+    feed-forward, on `devices` devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it
+    gathers each matrix every read of which computes it in bf16 once, in bf16 (each bank, each attention and
+    dense feed-forward kernel), and reduce-scatters its gradient once, in fp32, every pass's partial sum
+    added first, and the router's fp32 kernel, which its gate reads in fp32, moves in fp32
+    (`looping.read_dtypes`); an exchange reads each device's own experts of the copy. Each step on par with
+    one device's. Its two-GPU flow runs it over NCCL (tests/test_gpu_models.py)."""
+    from jax.core import ShapedArray
+    from sharded import between_devices
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.programs import equations
+    from dew.telemetry.trace import collective
+
+    # No other array of the model leads with as many rows as a bank's experts, whole or a shard's.
+    experts = 16
+
+    def model(wide: bool):
+        # Experts in the looped layers alone, every one chosen, so no near tie routes a token apart in the
+        # arms.
+        return tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=True), dtype="float64" if wide
+                    else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)))
+
+    stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}")
     if axes.get("fsdp", 1) == 1:
         return
-    stepping = trainer(*layout, wide=False)
-    # Six banks, three a layer, each a step's whole once and its gradient reduce-scattered along each axis
-    # that splits it once, whole or as a device's own experts' shard.
+    # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered along
+    # each axis that splits it once, whole or as a device's own experts' shard.
     whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
 
     def banks(moved):
         return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, experts // split)]
 
-    # What the step moves, as it traced it: a bank's shards in bf16, its gradient in fp32, the router's
-    # fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization); a GPU's moves the
-    # traced program's bits, below.
+    # What the step moves, as it traced it: a bank's shards and a dense kernel's in bf16, its gradient in
+    # fp32, the router's fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization);
+    # a GPU's moves the traced program's bits, below.
     traced = [(eq.primitive.name, tuple(out.shape), read.dtype)
               for eq in equations(stepping._compiled.planned.candidate.traced)
               if eq.primitive.name in ("all_gather", "reduce_scatter")
@@ -1311,16 +1360,22 @@ def gathered_experts_move_once(axes: dict[str, int], devices: int) -> None:
     held = banks(traced)
     assert all(dtype == (jnp.bfloat16 if name == "all_gather" else jnp.float32)
                for name, _, dtype in held), held
-    assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 6, held
-    assert sum(name == "reduce_scatter" for name, *_ in held) == 6 * split, held
+    assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 3, held
+    assert sum(name == "reduce_scatter" for name, *_ in held) == 3 * split, held
     router = {dtype for name, shape, dtype in traced if name == "all_gather" and shape == (32, experts)}
     assert router == {jnp.dtype(jnp.float32)}, traced
+    # Every other matrix the block reads, its layers' attention kernels and the dense layer's feed-forward
+    # (`[32, 64]` gate and up, `[64, 32]` down), in bf16; the layer before the block, which the step reads
+    # where it lies, the partitioner's to gather.
+    narrow = {shape for name, shape, dtype in traced
+              if name == "all_gather" and len(shape) == 2 and dtype == jnp.bfloat16}
+    assert {(32, 64), (64, 32), (32, 32)} <= narrow and (32, experts) not in narrow, traced
     # What the compiled step runs, each collective with its calls a step: none in a pass's loop.
     ran = banks([(kind, shape, element, op.runs) for op in between_devices(stepping.executable)
                  if (kind := collective(op.op)) and not op.op.endswith("-start")
                  for shape, element in zip(op.shapes, op.arrays, strict=True)])
-    assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 6, ran
-    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 6 * split, ran
+    assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 3, ran
+    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 3 * split, ran
     if jax.default_backend() == "gpu":
         assert {element for kind, _, element, _ in ran if kind == "all-gather"} == {"bf16"}, ran
 

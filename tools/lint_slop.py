@@ -196,10 +196,6 @@ VAGUE_SUFFIXES = ("_impl", "_v2", "_new", "_old", "_copy")
 # `attention_impl` is 59 uses of jax.nn.dot_product_attention's own
 # `implementation` argument as a module field, so the `_impl` suffix spares it.
 DOMAIN_WORDS = {"value", "values", "out", "attention_impl"}
-NARRATION = re.compile(
-    r"^(now |then |this (function|method|class|line) |here we |we (now|then) |increment|decrement"
-    r"|loop over|iterate|call |return the|set the|get the|create (a|the)|initialize|init )",
-    re.IGNORECASE)
 MARKERS = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
 # What a comment says to make a checker look away.
 SUPPRESSIONS = re.compile(r"\b(noqa|type: *ignore|pyright: *ignore)\b")
@@ -212,8 +208,15 @@ WARNING_FILTERS = {"warnings.simplefilter", "warnings.filterwarnings", "warnings
 # that asks one of our own values whether it kept its contract.
 PROBE_ROOTS = {"jax", "jnp", "np", "numpy", "environ", "os", "sys", "flags", "importlib"}
 PROBE_ATTRS = {"sharding", "dtype", "shape", "device", "devices"}
-NARROWERS = {"Mapping", "MutableMapping", "dict", "Dict", "Sequence", "list", "tuple", "str",
-             "int", "float", "bool", "bytes"}
+NARROWERS = {"Mapping": {"Mapping"}, "MutableMapping": {"MutableMapping", "Mapping"},
+             "dict": {"dict", "Dict", "MutableMapping", "Mapping"},
+             "Dict": {"dict", "Dict", "MutableMapping", "Mapping"},
+             "Sequence": {"Sequence"}, "list": {"list", "Sequence"}, "tuple": {"tuple", "Sequence"},
+             "str": {"str", "Sequence"}, "bytes": {"bytes", "Sequence"}, "int": {"int"}, "float": {"float"},
+             "bool": {"bool", "int"}}
+"""Each annotation SLOP004 reads by the classes every value of it is an instance of: an isinstance against
+one of them is decided by the annotation; against a subclass (`tuple` of a `Sequence`, `bool` of an `int`) it
+narrows, and stands (2026-12-13)."""
 # The hooks Python documents as set by assignment.
 INTERPRETER_HOOKS = {"sys.excepthook", "sys.unraisablehook", "sys.displayhook", "sys.breakpointhook",
                      "threading.excepthook"}
@@ -545,7 +548,8 @@ def probes(module: Module) -> Iterator[Finding]:
                          else [node.args[1]])
                 if subject not in declared or not kinds:
                     continue
-                if all(scopes.dotted(kind).rsplit(".", 1)[-1] in NARROWERS for kind in kinds):
+                decided = NARROWERS.get(declared[subject], set())
+                if any(scopes.dotted(kind).rsplit(".", 1)[-1] in decided for kind in kinds):
                     yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP004",
                                   f"{subject} is declared {declared[subject]}; the isinstance "
                                   f"selects a path its own type already decided")
@@ -653,33 +657,15 @@ def swallowed(module: Module) -> Iterator[Finding]:
 
 
 def comments(module: Module) -> Iterator[Finding]:
-    """SLOP007: a comment that reads the code back instead of saying why."""
-    lines = module.lines
-    previous = (0, -1)
+    """SLOP007: a comment in the package's source that defers its work (a marker, `MARKERS`). Whether a
+    comment says why is a reader's judgment, never its first or last word's (2026-12-13: prefixes such as
+    'increment' failed 'Incremental decoding ...')."""
     for token in module.comment_tokens:
         text = token.string.lstrip("#").strip()
         line, col = token.start[0], token.start[1] + 1
-        # A block of comment lines is one comment. Only its first line opens
-        # the thought, so only its first line can open it with narration.
-        continuation, previous = previous == (line - 1, col), (line, col)
         if module.is_source and (marker := MARKERS.search(text)) is not None:
             yield Finding(module.relative, line, col, "SLOP007",
                           f"{marker.group(1)} defers the work into a comment")
-        if continuation:
-            continue
-        if NARRATION.match(text):
-            yield Finding(module.relative, line, col, "SLOP007",
-                          "the comment narrates the next line; say why or delete it")
-        elif (word := re.split(r"[^\w]", text)[-1]) and line < len(lines):
-            stripped = lines[line].strip()
-            if stripped.startswith(("def ", "class ", "async def ")):
-                restates = stripped.split("(")[0].split()[-1] == word
-            else:
-                head = stripped.split("=")[0].strip() if "=" in stripped else ""
-                restates = bool(head) and head.split(":")[0].strip() == word
-            if restates:
-                yield Finding(module.relative, line, col, "SLOP007",
-                              f"the comment restates `{word}`; say why or delete it")
 
 
 JAX_PRIVATE = {
@@ -692,7 +678,9 @@ for."""
 def jax_private(module: Module) -> Iterator[Finding]:
     """SLOP021: a read of a private attribute of JAX's objects (`JAX_PRIVATE`)."""
     for node in ast.walk(module.tree):
-        if isinstance(node, ast.Attribute) and node.attr in JAX_PRIVATE:
+        # A read of no object of the file's own (`self`, `cls`): a field named alike is its own, 2026-12-13.
+        if (isinstance(node, ast.Attribute) and node.attr in JAX_PRIVATE and isinstance(node.ctx, ast.Load)
+                and scopes.dotted(node.value) not in {"self", "cls"}):
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP021",
                           f"reads JAX's private {node.attr}; {JAX_PRIVATE[node.attr]}")
 
@@ -745,6 +733,10 @@ def _members(body: Sequence[ast.stmt]) -> set[str]:
             declared |= {node.id for node in [statement, *scopes.own(statement)]
                          if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
     return {name for name in declared if name.startswith("_") and not name.startswith("__") and name != "_"}
+
+
+NOT_FOREIGN = frozenset({"flax", "typing", "typing_extensions", "collections", "builtins", "types", "abc"})
+"""Modules a receiver declared a class of may still be a model (`ModelIndex.foreign`): Flax, and typing's."""
 
 
 @dataclass
@@ -843,6 +835,37 @@ class ModelIndex:
         """The model classes `node` names in `module`."""
         return self._symbol(module, node) & self.models
 
+    def foreign(self, module: str, annotation: ast.expr, table: Mapping[str, str]) -> bool:
+        """Whether `annotation`, read under the import `table` where it stands (`Module.scoped_tables`), names
+        a class from outside the package, Flax and the typing modules (`NOT_FOREIGN`) in every arm (`_arms`),
+        `None` beside them no class: a receiver declared one is no model, whatever its members are named
+        (egglog's `EGraph._state` beside Flax Module's). An arm no import there resolves (a class of the
+        package's own, a string it cannot parse) proves nothing."""
+        packages = {module.split(".", 1)[0], *(name.split(".", 1)[0] for name in self.defined)} | NOT_FOREIGN
+        arms = _arms(annotation)
+        return bool(arms) and all(
+            arm is None or scopes.resolved(arm, table).split(".", 1)[0] not in {"", *packages}
+            for arm in arms)
+
+
+def _arms(annotation: ast.expr) -> list[ast.expr | None]:
+    """Each alternative `annotation` admits: every arm of a union, `Optional` or a string spelling one."""
+    if isinstance(annotation, ast.Constant) and annotation.value is None:
+        return [None]
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            return _arms(ast.parse(annotation.value, mode="eval").body)
+        except SyntaxError:
+            return [annotation]
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        return _arms(annotation.left) + _arms(annotation.right)
+    if (isinstance(annotation, ast.Subscript)
+            and scopes.dotted(annotation.value).rsplit(".", 1)[-1] in {"Union", "Optional"}):
+        inner = annotation.slice
+        return [arm for each in (inner.elts if isinstance(inner, ast.Tuple) else [inner])
+                for arm in _arms(each)]
+    return [annotation]
+
 
 def _identity(node: ast.AST) -> ast.expr | None:
     """The class an identity test names: `isinstance(x, C)`, `issubclass(x, C)`,
@@ -862,6 +885,38 @@ def _identity(node: ast.AST) -> ast.expr | None:
     return None
 
 
+def _declared_classes(tree: ast.AST) -> dict[int, Mapping[str, ast.expr]]:
+    """Every node of `tree`, by its id, with the names it reads a function's declared class of: its innermost
+    function's parameters' annotations and annotated assignments', and an enclosing function's it captures; a
+    name a nested scope binds again (a parameter, an assignment, a comprehension's target) declares nothing
+    there. What a scope's statement evaluates around it (`scopes.outside`: decorators, defaults, annotations)
+    and a comprehension's first iterable read the enclosing scope's."""
+    found: dict[int, Mapping[str, ast.expr]] = {}
+    around: dict[int, Mapping[str, ast.expr]] = {}
+    stack: list[tuple[ast.AST, Mapping[str, ast.expr]]] = [(tree, {})]
+    while stack:
+        node, table = stack.pop()
+        table = around.pop(id(node), table)
+        found[id(node)] = table
+        inner = table
+        if isinstance(node, scopes.SCOPES):
+            around |= {id(part): table for part in scopes.outside(node)}
+            body = node.body if isinstance(node.body, list) else [node.body]
+            bound = scopes.binders(scopes.nodes_of(body),
+                                   () if isinstance(node, ast.ClassDef) else scopes.arguments(node))
+            inner = {name: annotation for name, annotation in table.items() if name not in bound}
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                inner |= {name: annotation for name, annotation in scopes.annotated(node) if name != "return"}
+                inner |= {each.target.id: each.annotation for each in scopes.own(node)
+                          if isinstance(each, ast.AnnAssign) and isinstance(each.target, ast.Name)}
+        elif isinstance(node, scopes.COMPREHENSIONS):
+            around[id(node.generators[0].iter)] = table
+            names = {name.id for name in scopes.targets(node)}
+            inner = {name: annotation for name, annotation in table.items() if name not in names}
+        stack.extend((child, inner) for child in ast.iter_child_nodes(node))
+    return found
+
+
 def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
     """SLOP010: a consumer asks a model what it can do, never which one it is.
 
@@ -870,9 +925,11 @@ def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
     a model's private member, are refused everywhere but the module that
     defines the class or declares the member. The way through is a
     capability (`dew.nn.protocols`): what any model may define, and a
-    caller checks for and calls."""
+    caller checks for and calls. A read on a name its function declares a
+    class from outside the package and Flax is no model's (`ModelIndex.foreign`)."""
     name = module.name
     simple = {model.rsplit(".", 1)[-1]: model for model in models.models}
+    declared, tables = _declared_classes(module.tree), module.scoped_tables
     for node in ast.walk(module.tree):
         if not isinstance(node, ast.expr | ast.pattern):
             continue
@@ -897,10 +954,13 @@ def boundaries(module: Module, models: ModelIndex) -> Iterator[Finding]:
         elif (isinstance(node, ast.Call) and scopes.dotted(node.func) in {"getattr", "hasattr", "setattr"}
                 and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)):
             member, receiver = node.args[1].value, node.args[0]
+        annotation = declared[id(node)].get(receiver.id) if isinstance(receiver, ast.Name) else None
         if (isinstance(member, str) and member in models.private
                 and module.relative not in models.private[member]
                 and scopes.dotted(receiver) not in {"self", "cls"}
-                and not (isinstance(receiver, ast.Call) and scopes.dotted(receiver.func) == "super")):
+                and not (isinstance(receiver, ast.Call) and scopes.dotted(receiver.func) == "super")
+                and not (annotation is not None
+                         and models.foreign(name, annotation, tables.get(id(annotation), {})))):
             yield Finding(module.relative, node.lineno, node.col_offset + 1, "SLOP010",
                           f"reads {member}, private to a model; ask for a public capability instead")
 
@@ -2096,46 +2156,29 @@ def _duplicated(lineage: dict[str, frozenset[str]]) -> Iterator[tuple[str, str]]
                          f"having renamed it apart")
 
 
-PUBLISHED_SINCE = "ff32ed6d8158f53ea0ac1d5b3be1c175347e6d05"
-"""Main's tip when SLOP020 began holding main's history step by step along its first parents (row 15336's
-ratchet red): its history up to it was held commit by commit as it landed, and stands as held then (a
-lane's transient states among it, 62009f8a8's, no step of main's)."""
-
-
 def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
     """SLOP020's inventory never loosens. With a `base` (main, in CI), HEAD's inventory is held to `base`'s
     merge-base with HEAD, its net change (`_loosened`: a file renamed carries its entry, and only a reading
     of the rule HEAD's own commits changed since `base` authorizes a count against it), whatever states its
-    commits passed through; and the base's own published steps, each step of its first parents after
-    `PUBLISHED_SINCE`, against its first parent alone, a landing merge's against main as it stood, so main
-    never loosens from one landing to the next (main lands heads as merges, its first
-    parents its own states). With no `base`, every commit of HEAD's history whose inventory differs from a
-    parent's is held to that parent's, merges included (`--full-history`, no simplification): a merge to
-    its loosest parent's count, file by file, each parent's own raise judged at its own commit, and to
-    keeping one entry only once, however its parents renamed it (`_lineage`). Either
-    way the history starts at the commit that first made the inventory, which has no parent's to keep, and
-    no commit removes it once made. `--ratchet` runs it (CI's lint job); a shallow checkout, or one
-    without git, cannot hold the inventory, and it says so rather than passing."""
+    commits passed through; the base's own history was held as it landed, and is not read again. With no
+    `base`, every commit of HEAD's history whose inventory differs from a parent's is held to that parent's,
+    merges included (`--full-history`, no simplification): a merge to its loosest parent's count, file by
+    file, each parent's own raise judged at its own commit, and to keeping one entry only once, however its
+    parents renamed it (`_lineage`). Either way the history starts at the commit that first made the
+    inventory, which has no parent's to keep, and no commit removes it once made. `--ratchet` runs it (CI's
+    lint job); a shallow checkout, or one without git, cannot hold the inventory, and it says so rather than
+    passing."""
     try:
         shallow = _git(checkout, "rev-parse", "--is-shallow-repository").strip() == "true"
-        # The walk starts where the inventory was first made: the history before it holds none.
-        made = _git(checkout, "log", "--full-history", "--diff-filter=A", "--reverse", "--format=%P", "HEAD",
-                    "--", INVENTORY).splitlines()
-        before = [f"^{parent}" for parent in (made[0].split() if made else [])]
-        listed = _git(checkout, "log", "--full-history", "--format=%H %P", "HEAD", *before, "--", INVENTORY)
         merged = _git(checkout, "merge-base", "HEAD", base).strip() if base else None
-        # The renames traced through the history only where a merge's are held (`_lineage`): with a base, the
-        # published steps are held against one parent each and HEAD's own commits are only read.
+        # With a base, HEAD's commits past it, read for their rereadings of the rule (`grants`); else every
+        # commit from where the inventory was first made, and the renames a merge's are held by (`_lineage`).
+        made = [] if merged else _git(checkout, "log", "--full-history", "--diff-filter=A", "--reverse",
+                                      "--format=%P", "HEAD", "--", INVENTORY).splitlines()
+        since = [f"{merged}..HEAD"] if merged else ["HEAD", *(f"^{p}" for p in (made[:1] or [""])[0].split())]
+        listed = _git(checkout, "log", "--full-history", "--format=%H %P", *since, "--", INVENTORY)
         oldest_first = "" if merged else _git(checkout, "rev-list", "--full-history", "--topo-order",
-                                              "--reverse", "--parents", "HEAD", *before, "--", INVENTORY)
-        # The commits HEAD's history adds to the base's: only their rereadings of the rule authorize.
-        fresh = set(_git(checkout, "rev-list", "HEAD", f"^{merged}").split()) if merged else None
-        # The base's own steps along its first parents past `PUBLISHED_SINCE` (a history without it whole),
-        # each against the parents it records (`%P`), never --parents' rewritten ones (row 15594).
-        since = subprocess.run(["git", "cat-file", "-e", f"{PUBLISHED_SINCE}^{{commit}}"], cwd=checkout,
-                               capture_output=True, check=False).returncode == 0
-        published = _git(checkout, "log", "--first-parent", "--format=%H %P", merged, *before,
-                         *([f"^{PUBLISHED_SINCE}"] if since else []), "--", INVENTORY) if merged else ""
+                                              "--reverse", "--parents", *since, "--", INVENTORY)
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
         yield Finding(INVENTORY, 1, 1, "SLOP020", "holds the inventory to its history, which git cannot "
                       f"read here ({error}); run with the repository's history", Ratchet.UNREADABLE)
@@ -2151,12 +2194,11 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
     walked, grants = [], {}
     lineage = _lineage(checkout, [(line.split()[0], line.split()[1:])
                                   for line in filter(None, oldest_first.splitlines())])
-    # The base's published steps, each against its first parent alone; then HEAD's own commits against every
-    # parent, held where no base is given and read for their rereadings of the rule (`grants`) where one is.
-    steps = [(line.split()[:2], True) for line in filter(None, published.splitlines())]
-    steps += [(line.split(), fresh is None) for line in filter(None, listed.splitlines())
-              if fresh is None or line.split()[0] in fresh]
-    for (commit, *parents), held in steps:
+    # HEAD's own commits against every parent, held where no base is given and read for their rereadings of
+    # the rule (`grants`) where one is: the base's published history was held as each landing landed, and is
+    # never replayed (2026-12-13: a loosening main once published failed every later train, its fix too).
+    held = merged is None
+    for commit, *parents in (line.split() for line in filter(None, listed.splitlines())):
         mine = _inventory_at(checkout, commit)
         # Per parent with an inventory, what the commit loosens against it; a merge loosens a count only
         # past them all.
@@ -2171,8 +2213,7 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
                                           f"its parent {parent[:9]} kept; an empty inventory stays, as "
                                           f"`files: {{}}`", Ratchet.REMOVES, commit[:9]))
                 continue
-            granting = grants if fresh is None or commit in fresh else None
-            found = _loosened(checkout, commit, parent, mine, theirs, grants=granting)
+            found = _loosened(checkout, commit, parent, mine, theirs, grants=grants)
             loosened.append((parent, {name: (kind, text) for name, kind, text in found}))
         if not loosened or not held:
             continue

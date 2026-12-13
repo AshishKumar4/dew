@@ -653,9 +653,10 @@ def public_step(job):
 def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path, monkeypatch):
     """Another writer and an older success must not mask the newest trusted failure."""
     gh = tmp_path / "gh"
-    gh.write_text('#!/bin/sh\nset -eu\ntest "$1" = api\n'
-                  'test "$2" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\n'
-                  'cat "$RECEIPTS"\n')
+    # Every page of the commit's statuses, as one list of pages (`--paginate --slurp`): here, one page.
+    gh.write_text('#!/bin/sh\nset -eu\ntest "$1 $2 $3" = "api --paginate --slurp"\n'
+                  'test "$4" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\n'
+                  'printf "[%s]" "$(cat "$RECEIPTS")"\n')
     gh.chmod(0o755)
     receipts = tmp_path / "receipts.json"
     monkeypatch.setenv("RECEIPTS", str(receipts))

@@ -72,7 +72,6 @@ from ..inputs import LayerInputs, PredictionPhase, coordinates_of
 from ..kernels import generation
 from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
-from ..moe import expert_bank
 from ..ngpt import NGPT
 from ..norms import NormSite
 from ..pass_rules import PassRule
@@ -88,7 +87,7 @@ from ..protocols import (
     declared_groups,
 )
 from ..rope import Scaling
-from ..sharding import RESIDUAL, constrain
+from ..sharding import RESIDUAL, constrain, looked_up
 from ..value_experts import ValueExperts
 from . import (
     decoder_cache,
@@ -1902,25 +1901,26 @@ class CausalTransformer(LinearProducts):
         return gathered_span(self._one_block_loop(), self.num_layers)
 
     @nn.nowrap
-    def gathered_reads(self, path: tuple[str, ...]) -> bool:
-        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`)."""
-        return gathered_reads(self._one_block_loop(), self.gathered_span(), path)
+    def gathered_reads(self, path: tuple[str, ...], ndim: int) -> bool:
+        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`), but what they read
+        where it lies (`reads_in_place`)."""
+        return gathered_reads(self._one_block_loop(), self.gathered_span(), path) and not self.reads_in_place(
+            path, ndim)
 
     @nn.nowrap
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`LoopGathering.summed_reads`: as its passes sum (`looping.summed_reads`)."""
-        return summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim)
+        """`LoopGathering.summed_reads`: as its passes sum (`looping.summed_reads`), never a table its layer
+        looks rows up in (`sharding.looked_up`)."""
+        return (summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim)
+                and not self.reads_in_place(path, ndim))
 
     @nn.nowrap
-    def gathered_dtype(self, path: tuple[str, ...], axes: tuple[str | None, ...] | None) -> Dtype | None:
-        """`LoopGathering.gathered_dtype`: its compute dtype for an expert bank (`moe.expert_bank`) of the
-        mixture it builds at that dtype (`feedforward_factories`), a layer's routed feed-forward (`mlp`) or
-        the branch beside its dense one (`moe`), whose one reader, its expert dispatch, rounds the bank to
-        that dtype as it reads it; None for every other parameter, a mixer kind's experts among them, which
-        that kind builds at a dtype of its own."""
-        built = (self.mixture is not None and len(path) > 2 and group_layers(path[0]) is not None
-                 and path[1] in ('mlp', 'moe'))
-        return self.dtype if built and expert_bank(axes) else None
+    def reads_in_place(self, path: tuple[str, ...], ndim: int) -> bool:
+        """`LoopGathering.reads_in_place`: a table its layer looks rows up in (`sharding.looked_up`, by the
+        parameter's whole path below its params), but the embedding a tied head multiplies by."""
+        if self.tie_embeddings and path[:1] == ("embed_tokens",):
+            return False
+        return looked_up(('params', *(self.scope.path if self.scope is not None else ()), *path), ndim)
 
     @nn.nowrap
     def projected(self, params, *, updated: bool):

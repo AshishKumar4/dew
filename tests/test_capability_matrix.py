@@ -54,7 +54,7 @@ from capability_modules import (
     TokenModel,
     TupleOutputModel,
 )
-from decision_support import decision_rows
+from decision_support import INTENT, TICKETS as EXAMPLES, decision_rows
 from flax.nnx import bridge
 from model_support import attending
 from recording import RecordingTracker, finite
@@ -69,7 +69,7 @@ from dew.data.dataset import DataPartition, Loader, replayed
 from dew.data.preferences import pair_windows
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.data.text import ByteTokenizer
-from dew.decision import Choice, DecisionObjective, Example, Specials
+from dew.decision import DecisionObjective, Specials
 from dew.decision.layout import SegmentLayout
 from dew.diffusion import presets
 from dew.diffusion.discrete import MDLM
@@ -718,12 +718,6 @@ def decision(family: Family, directory: Path) -> None:
         np.testing.assert_array_equal(answer.probabilities, again.probabilities)
 
 
-INTENT = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
-EXAMPLES = [Example(state, {"team": INTENT}, {"team": label})
-            for state, label in (("charged twice", "billing"), ("site is down", "technical"),
-                                 ("how much is pro", "sales"), ("refund please", "billing"),
-                                 ("error 500", "technical"), ("upgrade cost", "sales"),
-                                 ("double charge", "billing"), ("cannot log in", "technical"))]
 
 
 def vocabulary(held: Loaded):

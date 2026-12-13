@@ -218,14 +218,25 @@ class Sampling:
         return 0 if self.pad_token_id is None else self.pad_token_id
 
     def active(self, names: Sequence[str]) -> list[str]:
-        """Return the controls in `names` that this policy sets away from their defaults.
+        """Return the controls in `names` that shape this policy's draws: those set away from their defaults,
+        but a sampling filter (`WARPERS`, temperature aside) at zero temperature, whose chain runs none
+        (`ordered_transforms`), and a plain `Sample` strategy, what a policy naming none runs (`components`).
 
         A client for a remote engine that cannot apply some controls the way
         Dew does passes their names here, and refuses a policy that sets any
         of them so the engine never draws without them.
         """
         neutral = Sampling()
-        return [name for name in names if getattr(self, name) != getattr(neutral, name)]
+
+        def inert(name: str) -> bool:
+            value = getattr(self, name)
+            if name == "strategy":
+                return value is None or value == Sample()
+            if name in WARPERS and name != "temperature" and self.temperature == 0:
+                return True
+            return value == getattr(neutral, name)
+
+        return [name for name in names if not inert(name)]
 
     @property
     def stops(self) -> tuple[int, ...]:

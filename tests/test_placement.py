@@ -185,6 +185,24 @@ def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_ano
     assert placed["outer"]["a"]["kernel"].spec == owned["outer"]["a"]["kernel"].spec
 
 
+def test_a_lookup_reads_a_split_packed_banks_fields_by_the_bank_they_pack():
+    """A split packed bank's fields (`NvFp4`'s, each a tree path ending in its field's attribute key) are
+    read by the bank's own path (`sharding.looked_up`): an expert bank's packed fields are no lookup table,
+    its declared axes the bank's experts', and no field's key is lost from its path."""
+    from flax import linen as nn
+
+    from dew.nn.kernels.formats import NvFp4
+    from dew.nn.sharding import boxed, boxed_axes, looked_up
+
+    declared_tree = {"params": {"experts": {"w": nn.Partitioned(jnp.zeros((2, 256, 64)),
+                                                                names=("exp", "embed", "mlp"))}}}
+    packed = {"params": {"experts": {"w": NvFp4.quantized(jnp.ones((2, 256, 64)))}}}
+    fields = jax.tree_util.tree_leaves_with_path(packed)
+    assert any(isinstance(path[-1], jax.tree_util.GetAttrKey) for path, _ in fields)
+    with boxed(boxed_axes(declared_tree)):
+        assert not any(looked_up(path, jnp.ndim(leaf)) for path, leaf in fields)
+
+
 def pipeline_placed(name: str, source):
     """The placement on an eight-device mesh of `LAYOUT` of the training state of the pipeline at `source`
     (`diffusion_support.source_objective`), held to the layout's invariants (`assert_placed`)."""

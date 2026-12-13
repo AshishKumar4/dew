@@ -147,6 +147,14 @@ class Lane:
     clamped: bool = False
     """Whether its log decays are clamped at its floor before their prefix is summed (`mainloop.Call.clamped`,
     `recurrence_witness.Exponents.of`)."""
+    plain_decays: bool = False
+    """Whether each of its decays is one fp32 exponent (`mainloop.Call.plain_decays`, the run's fast forms'),
+    its prefixes' difference rounded once before exp2 (`recurrence_witness.plain_exp2`), not an exact
+    exponent's (`recurrence_witness.between`)."""
+    plain_reach: int | None = None
+    """`exp2`'s reach over a plain decay's whole exponent (`PLAIN_EXPONENTS`, `exp2`'s `plain`), where `reach`
+    is measured over the fractions the accurate forms raise: an `exp2` computed as `exp(x ln 2)` (XLA's on a
+    CPU) errs further as the exponent grows. None where unmeasured, which a plain decay refuses."""
     exp_reach: int = 0
     """`exp`'s reach: the most steps of the fp32 grid its result lies from its correctly rounded value
     (`exp_reach`), an accurate backward's exponential's (`jnp.exp`, no approximation)."""
@@ -309,12 +317,16 @@ def blocked(a: Iv, b: Iv, lane: Lane, parts: tuple[int, int] = (1, 1)) -> Iv:
     return total
 
 
-def exp2(x: Iv, lane: Lane) -> Iv:
+def exp2(x: Iv, lane: Lane, *, plain: bool = False) -> Iv:
     """`exp2` of an fp32 value within `x`: within `lane.reach` steps of the fp32 grid of its correctly rounded
     value (`op_certificates.exp2_rounded`, verified), at the least and greatest fp32 operands within `x`
     (round to nearest is monotone); zero where it may fall below the normal range (ex2's flush, or a
-    scaling's last product rounding there)."""
-    return _exponential(x, exp2_rounded, lane.reach)
+    scaling's last product rounding there). A `plain` decay's whole exponent within `lane.plain_reach`
+    steps, its reach over `PLAIN_EXPONENTS`."""
+    if not plain:
+        return _exponential(x, exp2_rounded, lane.reach)
+    assert lane.plain_reach is not None, "a plain decay's exp2 reach is measured over its whole exponent"
+    return _exponential(x, exp2_rounded, lane.plain_reach)
 
 
 def exp(x: Iv, lane: Lane) -> Iv:
@@ -411,6 +423,12 @@ def operand(iv: Iv, lane: Lane, parts: int = 1) -> Iv:
     if parts == 3:
         return iv
     raise ValueError(f"no enclosure of an fp32 operand in {parts} parts under conversion {lane.tf32!r}")
+
+
+PLAIN_EXPONENTS = (-150.0, 2.0)
+"""The exponents a plain decay raises (`exp2`'s `plain`, `recurrence_witness.plain_exp2`): a pair's whole
+prefix difference, -0.4 a token over a 64-token chunk alone past -36 in base 2, so down through fp32's least
+normal (2^-126) and its subnormals to where every result rounds to zero (2^-150), and the fractions above."""
 
 
 def exp2_reach(native, low: float = -2.0, high: float = 2.0) -> int:

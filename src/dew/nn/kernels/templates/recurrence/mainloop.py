@@ -32,7 +32,8 @@ loads), so a program's loads and stores are whole tiles; an aligned call's chunk
 A decay a head's prefix is compensated, a `(hi, lo)` pair in base 2 within each chunk (`algebra.prefix`),
 a rounded call's one fp32 sum (`Call.prefix_limbs`), as fla's and mamba_ssm's chunked cumulative sums; a key
 dimension's is that pair's high half alone, rounded once (`intra._prefix`), as fla_kda reads one fp32
-cumulative sum.
+cumulative sum. A rounded call's decays are each one fp32 exponent (`Call.plain_decays`), as those kernels
+raise them; the accurate forms' each an exact exponent (`algebra.between`, `range_decay`, `raised`).
 
 A 16-bit call's numbers are fla's (`fla_gdn.chunk_gated_delta_rule`'s): the values the launches pass (the
 inverse, `w`, `u`, the memories and the corrected values) and the operands the algebra rounds are in its
@@ -95,29 +96,31 @@ def family_of(dtype=jnp.bfloat16) -> mosaic.Family | None:
 
 
 def issued(dtype=jnp.bfloat16) -> tuple[mosaic.Family, bool]:
-    """The bundle a call of `dtype`'s launches issue by, and whether Mosaic GPU's interpreter runs them: the
-    device's (`family_of`), else, off a GPU or within an interpreted assumption (`generation.assumed`), the
-    interpreted target's (`generation.interpreted_target`), so a CPU's check of an A100's route runs
-    mma.sync's bundle at the A100's facts (row 5194), and of a TPU core's its MXU bundle (`mosaic_tpu.MXU`,
-    `tpu_offered`) under Pallas TPU's interpreter."""
-    family = family_of(dtype)
-    if family is not None and generation.backend() == 'gpu':
+    """The bundle a call of `dtype`'s launches issue by, and whether an interpreter runs them: the device's
+    (`bundles.of`, a TPU core's where `tpu_offered`), natively where its platform is the one the call is
+    chosen for (`generation.backend`); else, off that platform or within an interpreted assumption, the
+    assumed device's bundle where it has one, else the interpreted target's (`generation.interpreted_target`),
+    so a CPU's check of an A100's route runs mma.sync's bundle at the A100's facts (row 5194), and of a TPU
+    core's its MXU bundle (`mosaic_tpu.MXU`) under Pallas TPU's interpreter."""
+    tpu = tpu_offered()
+    of = functools.partial(bundles.of, dtype=bundle_dtype(dtype), scoped=True, tpu=tpu)
+    family = of(generation.device_generation())
+    if family is not None and generation.backend() == ('tpu' if tpu else 'gpu'):
         return family, False
-    # The assumed device's bundle where it has one, a TPU core's within an interpreted assumption alone
-    # (`interpreted_target` stands in a GPU alone), else the interpreted target's.
-    assumed, of = generation.assumption(), functools.partial(bundles.of, scoped=True, tpu=tpu_offered())
-    interpreted = None if assumed is None else of(assumed.generation, bundle_dtype(dtype))
-    interpreted = interpreted or of(generation.interpreted_target().generation, bundle_dtype(dtype))
+    assumed = generation.assumption()
+    interpreted = None if assumed is None else of(assumed.generation)
+    interpreted = interpreted or of(generation.interpreted_target().generation)
     assert interpreted is not None, "the interpreted target's generation has a bundle for every dtype"
     return interpreted, True
 
+
 def tpu_offered() -> bool:
-    """Whether a TPU core's bundle (`mosaic_tpu.MXU`, `bundles.of`'s `tpu`) serves the mainloop: within an
-    interpreted assumption alone (`generation.assumed(..., interpreted=True)`), a CPU's check of the route
-    on Pallas TPU's interpreter, which `issued` runs and `template.bundle` plans alike. A TPU device's own
-    route takes the portable rule until the template's launches qualify there natively."""
-    found = generation.assumption()
-    return found is not None and found.interpreted
+    """Whether a TPU core's bundle (`mosaic_tpu.MXU`, `bundles.of`'s `tpu`) serves the mainloop: on a TPU,
+    its own or one `assumed` (a compile-only TPU's lowering, or an interpreted check of its route on Pallas
+    TPU's interpreter), as `issued` runs it and `template.bundle` plans it. A call naming the template
+    launches by it natively there; a TPU's automatic route keeps the portable rule
+    (`recurrence_chunk.TEMPLATE_SUPPORTS`' 'device') until a native measurement moves it."""
+    return targets.tpu(generation.gpu_target())
 
 
 def value_unit(family: mosaic.Family) -> int:
@@ -240,13 +243,18 @@ class Tiles:
                                    residents=tiles.residents.only(kernels), keys=tiles.keys.only(kernels))
 
 
-def per_key_refusal(dtype, *, rounded: bool) -> str | None:
-    """Why the mainloop refuses a call of `dtype` under a decay a key dimension, None where it takes it: its
-    intra launch factors each pair of sub-chunks' decay (`algebra.key_block_pairs`), each sub-chunk's own
-    pairs each their own decay (`algebra.key_diagonal_pairs`), and rounds each side's gate once, where the
-    fp32 recurrence rounds each pair's. That bars an fp32 call at its exact products (the accurate forms, the
-    portable math's at IEEE: fp32 where accurate), not one under the run's fast forms (`rounded`,
-    `recurrence_chunk.chunk_rounding`), whose bar is fla's TF32, far coarser."""
+def per_key_refusal(dtype, family: mosaic.Family, *, rounded: bool) -> str | None:
+    """Why the mainloop refuses a call of `dtype` under a decay a key dimension on `family`'s bundle, None
+    where it takes it: its intra launch factors each pair of sub-chunks' decay (`algebra.key_block_pairs`),
+    each sub-chunk's own pairs each their own decay (`algebra.key_diagonal_pairs`), and rounds each side's
+    gate once, where the fp32 recurrence rounds each pair's. That bars an fp32 call at its exact products
+    (the accurate forms, the portable math's at IEEE: fp32 where accurate), not one under the run's fast
+    forms (`rounded`, `recurrence_chunk.chunk_rounding`), whose bar is fla's TF32, far coarser. Its intra
+    and own pairs' launches stage shared memory a thread addresses (`plgpu.SMEM`, `[C, SUB]` bands), which a
+    bundle whose bodies address no thread of their own lowers none of (a TPU core's, `mosaic_tpu.MXU`:
+    Mosaic TPU tiles VMEM in 128-lane rows)."""
+    if not family.addresses_threads:
+        return "a decay a key dimension's intra and own pairs' launches address a GPU's threads"
     if jnp.dtype(dtype) == jnp.float32 and not rounded:
         return "an fp32 call's decay a key dimension at exact products is the portable math's"
     return None
@@ -416,6 +424,18 @@ def prefix_limbs(per_key: bool, decay_bound: float | None, chunk: int, dtype, *,
     if bounded_prefix(decay_bound, chunk):
         return 1
     return 1 if jnp.dtype(dtype).itemsize == 2 else 2
+
+
+def plain_decays(dtype, *, rounded: bool, slope: bool, per_key: bool, alone: bool) -> bool:
+    """Whether a call's decays take one fp32 exponent each (`algebra.plain_decay`: a pair's, a range's and a
+    decay from its chunk's start, forward and backward, `Call.plain_decays`): under the run's fast forms
+    (`rounded`), as fla's and mamba_ssm's chunk kernels raise `exp(g_i - g_j)` of their one fp32 cumulative
+    sum, the reference's arithmetic at its instructions, where the accurate forms keep exact exponents
+    (`algebra.between`, `range_decay`, `raised`) at several instructions an exponent more; and in a call of
+    16-bit operands (`dtype`) a head's slope or a key dimension's decay (`per_key`) that no gradient reaches
+    (`alone`), as fla's `g_gamma` and chunk_kda's forward form them, its exponent's rounding below a 16-bit
+    operand's. An anchored pair's factors (`anchored`'s, either sign) keep their guarded form."""
+    return rounded or ((slope or per_key) and alone and jnp.dtype(dtype).itemsize == 2)
 
 
 def clamps(per_key: bool, decay_bound: float | None, chunk: int, dtype) -> bool:
@@ -590,15 +610,15 @@ class Call:
 
     @property
     def plain_decays(self) -> bool:
-        """Whether its forward's decays at most one take one fp32 exponent (`algebra.plain_decay`): a head's
-        slope (`head_slope`) or a key dimension's decay (`per_key`) where no gradient reaches it (`decayed`,
-        or a forward alone's), its operands 16-bit, as fla's `g_gamma` and chunk_kda's forward form them,
-        where a decay a gradient reads takes exact exponents (`algebra.range_decay`) at several instructions
-        an exponent more. The exponent rounded once loses its last bits at a chunk's span of a steep decay,
-        below a 16-bit operand's rounding and not below an fp32 call's, which keeps them; a pair's factors
-        past one (`intra`'s, `anchored`'s) keep their guarded forms."""
-        return ((self.head_slope or self.per_key) and (self.alone or not self.decayed)
-                and jnp.dtype(self.given.dtype).itemsize == 2)
+        """Whether its decays take one fp32 exponent each (`plain_decays`)."""
+        return plain_decays(self.given.dtype, rounded=self.rounded, slope=self.head_slope,
+                            per_key=self.per_key, alone=self.alone or not self.decayed)
+
+    @property
+    def decay_halves(self) -> int:
+        """The arrays a key block's prefix takes in the form its pairs' decays read it (`algebra.decay_form`):
+        its limbs where its decays are plain (`plain_decays`, `prefix_limbs`), else separated, two."""
+        return self.prefix_limbs if self.plain_decays else 2
 
     @property
     def gated_keys(self) -> bool:
@@ -1724,7 +1744,7 @@ def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True,
             # The key blocks' products into one accumulator: an accumulator a block spills at keys 256 wide.
             product = Issuer(call).summed([("intra", block(rows_of, c), block("keys", c).T)
                                            for c in range(width // call.block)])
-            system = algebra.keyed(product, rowed, betas, columns)
+            system = algebra.keyed(product, rowed, betas, columns, plain=call.plain_decays)
             merging = Issuer(call, {"merge": list(merges)})
             # Its merges of their supports alone where its issuer takes one (mma.sync's), none formed else.
             lower = algebra.solved(system, merging, supported=merging.supported if merging.supports else None)
@@ -1743,7 +1763,8 @@ def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True,
                 u = algebra.weighted("apply_u", lower, values.value().astype(held.dtype), betas, issue)
                 held.store(u_ref, u, row, chunk, h * value_width + c * vb, vb, family=family,
                            smem=landing["values" if narrow else "block"])
-            decay = lax.broadcast_in_dim(algebra.raised(*rowed), (chunk, call.block), (0,))
+            decay = lax.broadcast_in_dim(algebra.raised_decay(rowed, plain=call.plain_decays),
+                                         (chunk, call.block), (0,))
             for c in range(width // call.block):
                 w = algebra.weighted("apply_w", lower, block(rows_of, c).value().astype(held.dtype), betas,
                                      issue, decay)
