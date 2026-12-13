@@ -403,7 +403,7 @@ def without_empty_window(state: TrainState) -> TrainState:
     # The groups' windows are stacked over the groups, which a pool's processes split.
     if occupied(window, phase="checkpoint window") == 0:
         return state.with_window(None)
-    return state if window.started is None else state.with_window(window.replace(started=None))
+    return state if window.started is None else state.with_window(dataclasses.replace(window, started=None))
 
 
 def unknown_start(window: Accumulation | None, state: TrainState) -> Accumulation | None:
@@ -419,7 +419,7 @@ def unknown_start(window: Accumulation | None, state: TrainState) -> Accumulatio
         state = dataclasses.replace(state, inner=None, **{
             field: jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype),
                                 getattr(state.inner, field)) for field in REPLICA_FIELDS})
-    return window.replace(started=jax.tree.map(
+    return dataclasses.replace(window, started=jax.tree.map(
         lambda leaf: jax.ShapeDtypeStruct((*groups, *leaf.shape), leaf.dtype), started_fields(state)))
 
 

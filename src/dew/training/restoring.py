@@ -114,8 +114,9 @@ def unknown_started(template: TrainState) -> TrainState:
         return jax.device_put(np.full(leaf.shape, fill, leaf.dtype), leaf.sharding)
 
     started = window.started
-    unknown = jax.tree.map(lambda leaf: made(leaf, 0), started.replace(step=None))
-    return template.with_window(window.replace(started=unknown.replace(step=made(started.step, -1))))
+    unknown = jax.tree.map(lambda leaf: made(leaf, 0), dataclasses.replace(started, step=None))
+    unknown = dataclasses.replace(unknown, step=made(started.step, -1))
+    return template.with_window(dataclasses.replace(window, started=unknown))
 
 
 def refuse_lost_reference(template: TrainState, checkpoints: Checkpoints, step: int | str) -> None:

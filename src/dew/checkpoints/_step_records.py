@@ -34,8 +34,11 @@ COMMITTED_TOKENS = "committed_tokens"
 CONSUMED_COMMITTED = "consumed_committed"
 CONSUMED_EXAMPLES = "consumed_examples"
 DISPATCHED_MICROBATCHES = "dispatched_microbatches"
+WINDOW_FROM = "window_from"
+"""Where a save inside an update holds the state as the update began: that step, which a resume replays on
+from to the step saved (`dew.training._written.window_started`)."""
 PROGRESS_FIELDS = frozenset((COMMITTED_TOKENS, CONSUMED_COMMITTED, CONSUMED_EXAMPLES,
-                             DISPATCHED_MICROBATCHES))
+                             DISPATCHED_MICROBATCHES, WINDOW_FROM))
 
 
 def step_header(path: epath.Path):

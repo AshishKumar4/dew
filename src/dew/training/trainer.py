@@ -38,7 +38,7 @@ from dew._coordination import agree_process_phase, agreed, agreed_same, broadcas
 from dew._records import JSON
 from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._step_records import selecting
+from dew.checkpoints._step_records import WINDOW_FROM, selecting
 from dew.data.dataset import (
     Checkpointable,
     Closeable,
@@ -108,7 +108,6 @@ from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, S
 from dew.training import streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
-    WINDOW_FROM,
     Emptied,
     FitArguments,
     FitPlan,
@@ -1955,12 +1954,7 @@ class Trainer(Generic[Loss, Effects]):
         retimed(self, plan, run, position)
         record, aux = taken_record(aux)
         aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
-        if run.replays_to is not None:
-            # An update's step a resume from a save inside it replays: what the run logged, recorded, scored
-            # and saved at it stands, the interval it ran taken unlogged where it reaches the step saved.
-            if current >= run.replays_to:
-                interval.take(current, loss, aux, accepted, copied(state), {}, {})
-                run.replays_to = None
+        if run.replaying(current, lambda: interval.take(current, loss, aux, accepted, copied(state), {}, {})):
             return False, state, position
         if record is not None:
             self.records.append(record)

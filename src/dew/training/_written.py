@@ -17,13 +17,13 @@ from dew import _position
 from dew._coordination import agree_process_phase, agreed, from_every_process
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
 from dew.checkpoints._published import generation
-from dew.checkpoints._step_records import CONSUMED_EXAMPLES, DISPATCHED_MICROBATCHES
+from dew.checkpoints._step_records import CONSUMED_EXAMPLES, DISPATCHED_MICROBATCHES, WINDOW_FROM
 from dew.data.dataset import DataPartition
 from dew.held_updates import holds_back
 from dew.state import TrainState, local_count, occupied
 from dew.telemetry.profile import region
 from dew.telemetry.records import CheckpointRequested, FitEnded
-from dew.training._fit import WINDOW_FROM, FitRun, _rollout_saved
+from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
 from dew.training.display import goodput
 from dew.training.interval import Closed, Interval, Reading, Taken, logged_scalars, windowed

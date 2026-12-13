@@ -144,6 +144,7 @@ from dew.checkpoints._state_trees import (
     stored_shapes,
 )
 from dew.checkpoints._step_records import (
+    WINDOW_FROM,
     Selected,
     counted_processes,
     gather_positions,
@@ -666,16 +667,17 @@ def _host_fields(fields, *, local: bool) -> tuple[dict, dict]:
     return template, jax.tree.map(lambda _: host, template)
 
 
-def _filled(template, restored: dict, step: int):
+def _filled(template, restored: dict, step: int, began: int | None = None):
     """Return `restored` as the train state `template` describes, or as it stands.
 
     A whole train state is refused where the serialized step or accumulation
     window disagrees with the directory it came from, since both are part of
-    the resume contract.
+    the resume contract: the step a save inside an update holds the state at
+    (`began`, its control's `WINDOW_FROM`) the one it may hold besides.
     """
     if template is None or isinstance(template, Mapping):
         return restored
-    if int(restored["step"]) != step:
+    if int(restored["step"]) not in (step, began):
         raise ValueError("checkpoint directory and serialized attempted step disagree")
     if (not isinstance(template.window_size, jax.ShapeDtypeStruct)
             and int(restored["window_size"]) != int(template.window_size)):
@@ -728,6 +730,28 @@ def _occupancy_unsaved(template, metadata):
     if stored is None or "fill" in stored:
         return template
     return template.with_window(dataclasses.replace(template.window, fill=None))
+
+
+def _started_unsaved(template):
+    """A restore's `template`, a train state's, without its window's start (`dew.state.Accumulation.started`),
+    which no checkpoint holds (`dew.state.without_empty_window`), kept as the template made it
+    (`_started_kept`). Any other template as it is."""
+    from dew.state import TrainState
+
+    if not isinstance(template, TrainState) or template.window is None or template.window.started is None:
+        return template
+    return template.with_window(dataclasses.replace(template.window, started=None))
+
+
+def _started_kept(template, restored):
+    """`restored`, a train state, with `template`'s window start (`_started_unsaved`) where both hold a
+    window."""
+    from dew.state import TrainState
+
+    if (not isinstance(template, TrainState) or not isinstance(restored, TrainState)
+            or template.window is None or template.window.started is None or restored.window is None):
+        return restored
+    return restored.with_window(dataclasses.replace(restored.window, started=template.window.started))
 
 
 _OPTIMIZERS = (("opt_state",), ("inner", "opt_state"))
@@ -2163,7 +2187,7 @@ class Checkpoints:
         stored = metadata.keys()
         _check_template(template, metadata, stored, mapping=mapping)
         placed = template
-        template = _clip_pooled_unsaved(_occupancy_unsaved(template, metadata), metadata)
+        template = _started_unsaved(_clip_pooled_unsaved(_occupancy_unsaved(template, metadata), metadata))
         # Read as the checkpoint holds it, each packed matrix its record, rebuilt once the read is whole.
         typed, template = template, None if template is None else _stored_template(template, metadata)
         frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
@@ -2233,7 +2257,8 @@ class Checkpoints:
         if typed is not None:
             named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
             restored = _unstored(restored, {name: named[name] for name in restored})
-        restored = _filled(placed, restored, step)
+        control = record((snapshot.custom_metadata or {}).get('control') or {}, 'control')
+        restored = _started_kept(placed, _filled(placed, restored, step, control.get(WINDOW_FROM)))
         return restored, saved
 
     def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:

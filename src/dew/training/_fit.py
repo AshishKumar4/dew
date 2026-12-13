@@ -435,11 +435,6 @@ def settled_heap(run: FitRun, *, compiled: bool = False) -> None:
     if not _FULL or blocks - _FULL[0] > _FULL[0] // 4:
         gc.collect()
 
-WINDOW_FROM = "window_from"
-"""A save's control (`FitRun.stop_control`) where it was written inside an update: the step the update began
-at, as the save holds the state (`dew.training._written.window_started`), which its resume replays on from."""
-
-
 @dataclasses.dataclass
 class FitRun:
     """One `Trainer.fit` call's progress: what its loop carries from step
@@ -473,7 +468,8 @@ class FitRun:
     them, by its count of steps (`placed`): what a save inside an update writes as they stood where the
     update began (`dew.training._written.window_started`)."""
     replays_to: int | None = None
-    """The step a resume from a save inside an update replays the update's steps to (`WINDOW_FROM`), which
+    """The step a resume from a save inside an update replays the update's steps to (its control's
+    `dew.checkpoints._step_records.WINDOW_FROM`), which
     log, score and save nothing: what the run did at them stands. None past it."""
     stopped: bool = False
     training: dict[str, jax.Array] = dataclasses.field(default_factory=dict)
@@ -579,6 +575,17 @@ class FitRun:
     warmed: JSON = None
     """The last rung whose scoring programs were prepared."""
     validation_shapes: dict[str, list[Batch]] | None = None
+
+    def replaying(self, current: int, taken: Callable[[], object]) -> bool:
+        """Whether the run's step `current` is one a resume from a save inside an update replays
+        (`replays_to`): what the run logged, recorded, scored and saved at it stands, so its loop does none of
+        it again, the interval the replay ran taken unlogged (`taken`) where it reaches the step saved."""
+        if self.replays_to is None:
+            return False
+        if current >= self.replays_to:
+            taken()
+            self.replays_to = None
+        return True
 
     def placed(self, interval: Interval, position, steps: int) -> None:
         """Note where the run's current step leaves its data and clocks (`places`), the latest `steps` kept:

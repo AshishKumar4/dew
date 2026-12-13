@@ -128,7 +128,7 @@ def test_a_save_inside_an_update_holds_the_state_the_update_began_with_and_its_r
     the state (a lab's 175 GB step wrote 291 GB and its retention ran its disk out), its control naming the
     step the update began at; a run resumed from one replays the update's step, saving nothing at it again,
     and lands where the run nobody stopped does."""
-    from dew.training._fit import WINDOW_FROM
+    from dew.checkpoints._step_records import WINDOW_FROM
 
     def run(name: str, steps: int):
         trainer = make_trainer(tmp_path / name, accumulation=2)
