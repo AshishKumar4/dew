@@ -1296,20 +1296,19 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _placed_refusal(self, ba: tokamax.BoundArguments, hooks: Hooks, family: mosaic.Family
                         ) -> Refusal | None:
-        """Refusal reason for role-placed (`tcgen05.rows`) forwards, which require plain 16-bit inference."""
+        """Refusal reason for role-placed (`tcgen05.rows`) forwards: its consumer hands its issuer a step's
+        weights alone, the values' tiles the issuer's, so no walk whose weights read a value tile (a dropping,
+        scaled, bounded or rounded one) or split sums; its hooks, initial state and kept output rows its own."""
         arguments = ba.arguments
-        query, value = arguments["query"], arguments["value"]
-        given = (arguments.get("initial"), hooks.drop, arguments.get("table"), arguments.get("sources"),
-                 arguments.get("scales"), hooks.score.fn, hooks.output.fn, self.query_mod)
+        value = arguments["value"]
+        given = (hooks.drop, arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
         walked = (self.scaled or self.bounded or self.masked or self.subtracted or self.splits > 1
                   or self.rounds is not None or arguments.get("residuals") is Kept.SPLIT)
         if any(each is not None for each in given) or walked or self.parts > 1:
-            return Refusal('hooks', f"{family.name}'s consumer gives its issuer a plain inference walk's "
-                           "weights alone: no hook, initial state, dropout, cache, scaled, split or training "
-                           "walk")
-        if self.out_dtype not in (None, jnp.dtype(query.dtype).name) or not family.keeps_sums(value.shape[3]):
-            return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory, its output the "
-                           "query's dtype")
+            return Refusal('hooks', f"{family.name}'s consumer gives its issuer a step's weights alone, the "
+                           "values its issuer's: no dropout, cache, scaled, bounded, rounded or split walk")
+        if not family.keeps_sums(value.shape[3]):
+            return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
         return None
 
 

@@ -292,6 +292,44 @@ def test_the_forward_on_tcgen05s_rows_streams_values_its_keys_columns_as_handed_
 
 
 @INTERPRETS
+def test_a_training_or_hooked_forward_on_tcgen05s_rows_holds_check_1_interpreted():
+    """A training forward from sinks under a softcap, keeping its output rows (`Kept.OUTPUT`), and an
+    inference forward whose epilogue takes an output gate, each on `tcgen05.rows`, hold Check 1 against the
+    reference under the interpreter: the consumer's hooks, initial state and kept rows its own."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    shape, kv = (1, 256, 2, 64), (1, 256, 1, 64)
+    spans = template.spans(shape[1], shape[1], shape[0], causal=True)
+
+    def draw(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 4)
+        return tuple(jax.random.normal(stream, size, jnp.float32).astype(jnp.bfloat16)
+                     for stream, size in zip(streams, (shape, kv, kv, shape), strict=True))
+
+    def hooks(gate):
+        sunk = template.Hooks(score=Hook(template.Capped(30.0)),
+                              initial=template.sinks(jnp.asarray([0.5, -1.0], jnp.float32), 1, shape[1], 64))
+        gated = template.Hooks(output=Hook(lambda o, g: o * jax.nn.sigmoid(g.astype(o.dtype)),
+                                           (Side(gate, template.Kind.OUTPUT),)))
+        return sunk, gated
+
+    def ours(q, k, v, gate):
+        sunk, gated = hooks(gate)
+        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: ROWS_TILES}):
+            return {"trained": attention_mosaic.forward(q, k, v, spans, sunk, residuals=template.Kept.OUTPUT,
+                                                        interpret=True)[0],
+                    "gated": attention_mosaic.forward(q, k, v, spans, gated, interpret=True)}
+
+    def reference(q, k, v, gate):
+        sunk, gated = hooks(gate)
+        return {"trained": template.reference(q, k, v, spans, sunk),
+                "gated": template.reference(q, k, v, spans, gated)}
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows training and gated forwards",
+                    seeds=SEEDS)
+
+
+@INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
     """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
     holds Check 1."""
