@@ -38,7 +38,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
+from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, setting, terms
 from dew.algebra.forms import aval, meshed, typed
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
@@ -168,7 +168,7 @@ def _recognizing(jaxpr: jcore.Jaxpr, index: fusion.Index, held: frozenset[int], 
                  anchors: Sequence[tuple[int, ...]], *,
                  _base: tuple[Hashable, Hashable] | None = None) -> list[fusion.Written]:
     """`recognized`'s search."""
-    accurate = generation.numerics().forms == "accurate"
+    accurate = setting.accurate()
     found: list[fusion.Written] = []
     claimed: set[int] = set(held)
     for family, local in zip(families, anchors, strict=True):
@@ -1575,7 +1575,7 @@ def _recurrences(index: fusion.Index, place: int) -> Iterator[Candidate]:
     state/output shapes, step-body equation budget (`SPAN`), shared `terms.proven` decay/range proofs, and
     data-dependency roles (`read_by`) before offering `recurrence.Hooks` declarations to the e-graph."""
     # Accurate arithmetic keeps the token scan even where the fast form matches.
-    if generation.numerics().forms == "accurate":
+    if setting.accurate():
         return
     equation = index.jaxpr.eqns[place]
     operands = tuple(atom for atom in equation.invars if isinstance(atom, jcore.Var))

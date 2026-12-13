@@ -20,13 +20,14 @@ exponents' inclusive prefix (per key), `Gamma[i, j, k] = exp(G_ik - G_jk)` for `
     h_out = gamma_last h_in + sum_j (B_j * exp(G_last - G_j)) w_j^T,
 
 Mamba-2's state-space dual where no token corrects (`w = U`), derived from the token update rather than
-written. The prefix is taken compensated (each partial a float and its rounding error, `compensated_add`),
-and every difference of two partials from both parts: a plain prefix loses about 1e-6 of a deep decay
-(ledger 2098). A chunk's adjoint (`backward`) is its token update's, replayed per chunk (`replay`):
-the chunk walked token by token by the affine map's parts from the state
-entering it and differentiated, each token's state cotangent erased before its decay's is formed, where the
-forms' derivative cancelled independently rounded inverse, decay and readout paths (row 1966: an aligned
-key's decay gradient past the token scan's error, its exact zero lost, NaNs near float32's largest).
+written. Each span's decay sum is its own float32 sum, as transformers' Mamba-2 `segment_sum` takes it, one
+masked cumsum, never a difference of two prefixes, which loses about 1e-6 of a deep decay (ledger 2098). A
+chunk's adjoint (`backward`) is its token update's, replayed per chunk (`replay`): the chunk walked token by
+token by the affine map's parts from the state entering it and differentiated, each token's state cotangent
+erased before its decay's is formed, where the forms' derivative cancelled independently rounded inverse,
+decay and readout paths (row 1966: an aligned key's decay gradient past the token scan's error, its exact zero
+lost, NaNs near float32's largest), and, differentiated by JAX, made a program half again the replay's and
+slower (a 128-token delta rule's gradient, 3,078 HLO instructions against 2,164).
 A token a reset marks (`Scan.reset`, a packed document's first) takes the exponent `RESET_DECAY` in place of
 its own, so every decay spanning it is zero and every other its own: the forms, their merge and their
 adjoint unchanged, the exponent its reset replaced given no gradient.
@@ -62,7 +63,6 @@ from dew.nn.precision import (
     accurate_exp,
     at_least_fp32,
     compensated_add,
-    compensated_sum,
     renormalized_add,
     rounding_alone,
     twice_scaled,
@@ -79,8 +79,8 @@ is multiplied by `exp(-1e4)`, which is 0 in fp32. A token's own exponent is neve
 holding a reset sums to at most this and decays to exactly 0, and a span without one never sees it. Finite,
 so a span's exponent is a difference of finite partials (an infinity less an infinity is a NaN), and a
 kernel's segment sums formed as a matmul against a 0/1 triangle stay finite (an infinity times 0 is a NaN);
-thousands of resets in a walk's sum stay far inside fp32's range, and the compensated prefix keeps each
-difference of two partials exact past them."""
+thousands of resets in a walk's sum stay far inside fp32's range. A reset's exponent is past `vanishing`'s,
+so a span's sum takes its token as zero (`vanished`)."""
 
 State = tuple[tuple[int, ...], jnp.dtype]
 """A state's shape and dtype (`Scan.state`)."""
@@ -261,8 +261,7 @@ def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
         read = declaration if walked is None else _unreset(declaration)
         return _replayed(read, names, affine_of(chunk), chunk, h, walked)
 
-    return _scan_forms(declaration, names, dtype, "compensated prefix", init, _stepped, merge, mapped,
-                       prepare, replay)
+    return _scan_forms(declaration, names, dtype, "prefix", init, _stepped, merge, mapped, prepare, replay)
 
 
 def _scan_forms(declaration: Scan, names, dtype, rounding, init, step, merge, mapped, prepare, replay):
@@ -1780,10 +1779,10 @@ def vanished(exponents, base2: bool = False) -> tuple[jax.Array, jax.Array]:
 
 def _walked(exponents, base2: bool) -> jax.Array:
     """A chunk's whole decay in natural units, per key, as a walk's state carries it (`Derived.step`,
-    `merge`): its exponents' compensated sum, or the walk's vanished decay where a token's decay vanishes
-    (`_held`; two of -2**127 summed are -inf, and its residual NaN)."""
+    `merge`): its exponents' sum, or the walk's vanished decay where a token's decay vanishes (`_held`; two of
+    -2**127 summed are -inf, and its residual NaN)."""
     live, cut = vanished(exponents, base2)
-    summed = _scanned(live)[-1] * (math.log(2.0) if base2 else 1.0)
+    summed = jnp.sum(live, axis=0) * (math.log(2.0) if base2 else 1.0)
     return _held(jnp.where(jnp.any(cut, axis=0), _vanished_walk(exponents.dtype), summed))
 
 
@@ -1801,21 +1800,20 @@ def _held(decay: jax.Array) -> jax.Array:
 
 def _decays_value(exponents, base2: bool) -> _Decays:
     """The decays (`_Decays`, `exp` or `exp2` of the sums) of a chunk's tokens' exponents, each of a span's
-    sum (`_spans`) within a segment, a partial sum of its segment's compensated prefix differenced from both
-    parts: every exponent taken is at most zero, so each stays finite at any decay, at `tokens^2 keys`
-    elementwise work a chunk (a sub-chunk factoring around a reference prefix is the faster equal form, the
-    extraction's choice under a kernel cost); every derivative is JAX's through them, the spans' sums a
-    linear map whose transpose is its compensated adjoint. A token whose exponent vanishes (`vanishing`, its
-    decay and every decay through it zero) ends one segment and starts the next, taken as 0 within it, so no
-    span's sum holds a vanished token's (a prefix holding -2**127 twice is -inf; one holding -2**70 loses a
-    later -1 to its rounding, its decay 1 in place of `exp(-1)`), and each span through one is zero."""
+    sum (`_spans`) within a segment, its own sum: every exponent taken is at most zero, so each stays finite
+    at any decay, at `tokens^2 keys` elementwise work a chunk (a sub-chunk factoring around a reference prefix
+    is the faster equal form, the extraction's choice under a kernel cost); every derivative is JAX's through
+    them. A token whose exponent vanishes (`vanishing`, its decay and every decay through it zero) ends one
+    segment and starts the next, taken as 0 within it, so no span's sum holds a vanished token's (a prefix
+    holding -2**127 twice is -inf; one holding -2**70 loses a later -1 to its rounding, its decay 1 in place
+    of `exp(-1)`), and each span through one is zero."""
     live, cut = vanished(exponents, base2)
     segments = jnp.cumsum(cut.astype(jnp.int32), axis=0)
     count = exponents.shape[0]
     below = (jnp.arange(count)[:, None] >= jnp.arange(count)[None, :])[:, :, None]
     # A span holds a vanished token where its ends lie in two segments, or its start in the first's.
     joined = below & (segments[:, None] == segments[None, :])
-    pairs, prefix, suffix, total = _spans(live, cut, joined)
+    pairs, prefix, suffix, total = _spans(live, joined)
     started, ending = segments == 0, segments == segments[-1]
     # A span's exponent zero across a vanished token (`_spans`: no sum of a live span's, `exp(100)`
     # unselected infinite and its derivative's zero times it NaN), and its decay negative zero, which no
@@ -1831,47 +1829,19 @@ def _decays_value(exponents, base2: bool) -> _Decays:
                    between_before=_back(between, first=-0.0))
 
 
-def _spans(live, cut, joined) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """The sums of a chunk's tokens' values `live` `[C, K]` over its spans, one linear map of them: each
-    pair's from after token `j` through token `i` (`[C, C, K]`, zero outside `joined`: `i < j`, or its ends
-    in two segments), each token's prefix
-    through it, its suffix after it, and the whole. Its value is the compensated prefix's of each segment
-    (`compensated`, `cut` a token starting one): a span's the difference of its ends' prefixes, high and low
-    words apart, each exact within a segment, a span across one the walk's to cut (`_decays_value`). Its
-    transpose is its adjoint (`_spans_adjoint`), never the transpose of that difference, whose prefixes'
-    opposite terms cancel a small cotangent away: every derivative of the decays is JAX's through it."""
-    from dew.nn.kernels import generation
-
-    return generation.linear_map(_spans_value, _spans_adjoint, (cut, joined), live)
-
-
-def _spans_value(held, live):
-    """`_spans`' sums of `live` from the compensated prefix of each segment `cut` starts, the pairs' within
-    `joined` alone (`held`, the two)."""
-    cut, joined = held
-    high, low = compensated(live, restarts=cut)
-    pairs = jnp.where(joined, (high[:, None] - high[None, :]) + (low[:, None] - low[None, :]), 0.0)
-    return pairs, high + low, (high[-1] - high) + (low[-1] - low), high[-1] + low[-1]
-
-
-def _spans_adjoint(held, cotangents):
-    """`_spans`' transpose: each token's cotangent the sum of the spans' cotangents whose spans cover it,
-    every sum compensated, never a difference of two: the prefixes' from the token on, the suffixes' before
-    it, the pairs' `j < s <= i` over their rectangle, and the whole's. The rectangle is one compensated
-    scan of the pairs' rows from each on (`_scanned`), each token's row of it summed over the columns before
-    the token in one compensated reduction (`compensated_sum`)."""
-    _, joined = held
-    pairs, prefix, suffix, total = cotangents
-    pairs = jnp.where(joined, pairs, 0.0)
-    if pairs.shape[-1] > 1:
-        # A key's pairs' terms `[C, C, K]` formed once, ahead of their scan: fused into it, XLA:CPU formed
-        # them again in its every step, Kimi delta attention's derived forward and backward many times
-        # slower (row 1966); a head's, its pairs a key's alone, is no slower fused.
-        pairs = lax.optimization_barrier(pairs)
-    count = pairs.shape[0]
-    before = (jnp.arange(count)[None, :] < jnp.arange(count)[:, None])[:, :, None]
-    spanning = compensated_sum(jnp.where(before, _scanned(pairs, reverse=True), 0.0), (1,))
-    return _scanned(prefix, reverse=True) + _earlier(_scanned(suffix)) + spanning + total[None]
+def _spans(live, joined) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The sums of a chunk's tokens' values `live` `[C, K]` over its spans: each pair's from after token `j`
+    through token `i` (`[C, C, K]`, zero outside `joined`: `i < j`, or its ends in two segments), each
+    token's prefix through it, its suffix after it, and the whole. Each is its own float32 sum, a pair's its
+    span's terms summed in one masked cumsum, as transformers' Mamba-2 `segment_sum` takes them, never a
+    difference of two prefixes, which loses a span's sum to its prefixes' magnitude (about 1e-6 of a deep
+    decay, ledger 2098): a vanished token's `live` zero, so a sum within a segment is its segment's, and a
+    span across one the walk's to cut (`_decays_value`). Its derivative is JAX's, a reverse cumsum of the
+    spans' cotangents, no difference of two sums either."""
+    count = live.shape[0]
+    after = (jnp.arange(count)[:, None] > jnp.arange(count)[None, :])[:, :, None]
+    spans = jnp.cumsum(jnp.where(after, live[:, None], 0.0), axis=0)
+    return jnp.where(joined, spans, 0.0), jnp.cumsum(live, axis=0), spans[-1], jnp.sum(live, axis=0)
 
 
 def _started(decays: _Decays, resets) -> _Decays:
@@ -1899,18 +1869,6 @@ def _crossed(decay: jax.Array) -> jax.Array:
     # `shard_map` refuses beside a varying decay.
     bits = jax.lax.bitcast_convert_type(decay, jnp.dtype(f"int{jnp.finfo(decay.dtype).bits}"))
     return (decay == 0) & (bits < 0)
-
-
-def _earlier(sums) -> jax.Array:
-    """Inclusive prefix sums along the first axis made exclusive by a shift (zero first), so no term is
-    added and taken away again (`_spans_adjoint`)."""
-    return jnp.concatenate([jnp.zeros_like(sums[:1]), sums[:-1]])
-
-
-def _scanned(values, *, reverse: bool = False) -> jax.Array:
-    """`values`' inclusive prefix sums along their first axis (suffix sums where `reverse`), compensated."""
-    high, low = compensated(values, reverse=reverse)
-    return high + low
 
 
 def _exp(base2: bool, x):

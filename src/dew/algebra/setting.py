@@ -44,3 +44,11 @@ def context() -> tuple:
             jax.config.jax_default_matmul_precision, jax.config.jax_enable_x64,
             jax.config.jax_numpy_rank_promotion, jax.config.jax_numpy_dtype_promotion, ALGEBRA.value.checked,
             ALGEBRA.value.oracle, ALGEBRA.value.without, ALGEBRA.value.dev)
+
+
+def accurate() -> bool:
+    """Whether the run's forms are the accurate ones (`numerics.Numerics.forms`, which `context` keys): the
+    arithmetic past the references' own (a recurrence's compensated decays and replayed adjoint, its token
+    scan kept where a fast form matches, exact range proofs) is theirs alone, the fast forms (the default)
+    the references' own."""
+    return generation.numerics().forms == "accurate"

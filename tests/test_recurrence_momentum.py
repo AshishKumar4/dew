@@ -19,8 +19,9 @@ from test_recurrence_chunk import (
     unit,
 )
 
-from dew.nn.kernels import recurrence
+from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+from dew.nn.numerics import Numerics
 
 ROWS, LENGTH, HEADS, KEYS, VALUES, CHUNK = 2, 40, 2, 16, 8, 16
 """Two whole chunks of 16 tokens and a part one, keys wider than values."""
@@ -121,6 +122,15 @@ def test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time(un
                          length=LENGTH, seeds=SEEDS)
 
 
+@pytest.fixture
+def accurate_forms():
+    """The run's accurate forms (`numerics.Numerics.forms`): the chunk's sums in scaled arithmetic
+    (`dew.algebra.coupled_scan`), kept past float32's range as the token walk keeps them, where the fast forms
+    overflow there as fla's chunked momentum does."""
+    with generation.run_precision(Numerics(forms="accurate")):
+        yield
+
+
 def _compare_steps(hooks, operands):
     actual = chunk(hooks, operands, chunk_size=CHUNK)
     decoded = token_by_token(hooks, operands, step=recurrence.step)
@@ -129,6 +139,7 @@ def _compare_steps(hooks, operands):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_a_query_reads_a_memory_near_float32s_largest_decayed_first():
     """One token reading a memory of 2^127 through a decay of 1/2, its query
     (1/2 each of four keys) and its unit key and erase key along the first, its value 2^126 and no write
@@ -152,6 +163,7 @@ def test_a_query_reads_a_memory_near_float32s_largest_decayed_first():
         np.testing.assert_array_equal(np.asarray(memory[:, :, 0]), 2.0 ** 126)
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_a_momentum_cancelling_past_float32s_range_carries_finite():
     """Two tokens of queries, keys and erase keys along the first key,
     decays and write gates of one, values of 2^127 along the first value, the memory and the momentum
@@ -207,6 +219,7 @@ def pair(memory, momentum, keys: int = 2):
     return entering.at[:, :, 0, 0, 0].set(memory).at[:, :, 1, 0, 0].set(momentum)
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_a_chunks_writes_past_float32s_range_cancel_as_the_token_walks():
     """Two tokens of queries and keys along the first key,
     erase keys along the second, the write gates one, the momentum's decays 1/8 then one, the memory
@@ -220,6 +233,7 @@ def test_a_chunks_writes_past_float32s_range_cancel_as_the_token_walks():
                                        jnp.ones((1, 2, 1), jnp.float32), decays, pair(2.0 ** 127, 0.0))
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_a_chunks_corrected_sides_past_float32s_range_are_never_landed_alone():
     """Two tokens of queries, keys and erase keys along the first
     key, every decay and gate one, no values, the memory entering 2^127 and the momentum -2^127: the chunked
@@ -231,6 +245,7 @@ def test_a_chunks_corrected_sides_past_float32s_range_are_never_landed_alone():
                                        pair(2.0 ** 127, -(2.0 ** 127)))
 
 
+@pytest.mark.usefixtures("accurate_forms")
 def test_a_chunks_momentum_past_float32s_range_carries_as_the_token_walks():
     """Two tokens of keys along the first key and erase keys along
     the second, the decays one and no write gate, the memory entering none and the momentum 2^127, values
