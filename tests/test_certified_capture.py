@@ -53,10 +53,14 @@ from dew.nn.kernels.generation import gpu_target
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.templates import report
+from dew.nn.rope import rotation_prologue
 from dew.training.ahead import lowering_for
 
-def loss(query, key, value):
-    attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
+def loss(query, key, value, cos, sin):
+    # Rotated, the forward's derivation weighs its launch without the prologue, a launch no trace calls.
+    prologue = rotation_prologue(cos, sin, 64, 512) if sys.argv[2] == "rotated" else None
+    attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template",
+                                            query_prologue=prologue)
     return attended.astype(jnp.float32).sum()
 
 step = owned_program(jax.value_and_grad(loss, argnums=(0, 1, 2)))
@@ -64,7 +68,8 @@ mode = report.certifying_aside() if sys.argv[1] == "captured" else contextlib.nu
 with (lowering_for("sm90"), mgpu_core.artificial_shared_memory_limit(gpu_target("sm90").shared_limit),
       lowering_events() as (_, _, events)):
     placed = NamedSharding(jax.sharding.get_mesh(), PartitionSpec())
-    shapes = [jax.ShapeDtypeStruct((1, 512, heads, 64), jnp.bfloat16, sharding=placed) for heads in (4, 2, 2)]
+    heads = [jax.ShapeDtypeStruct((1, 512, count, 64), jnp.bfloat16, sharding=placed) for count in (4, 2, 2)]
+    shapes = [*heads, *(jax.ShapeDtypeStruct((512, 32), jnp.float32, sharding=placed),) * 2]
     with mode:
         traced = step.trace(*shapes)
     replayed = Counter(events)
@@ -82,14 +87,23 @@ print(json.dumps({"program": calls, "certified": found, "uncertified": list(repo
 @pytest.fixture(scope="module")
 def captured(tmp_path_factory):
     """One cold standalone prepare, including the refused rungs its trace stepped past."""
-    return fresh(GRADIENT, "captured", platforms="cpu", cache_dir=tmp_path_factory.mktemp("captured"),
-                 flags=keeping_picks())
+    return fresh(GRADIENT, "captured", "plain", platforms="cpu",
+                 cache_dir=tmp_path_factory.mktemp("captured"), flags=keeping_picks())
 
 
+@pytest.mark.parametrize("prologue", ["plain", "rotated"])
 def test_a_templates_gradient_certified_aside_lowers_as_certified_in_turn_and_certifies_its_kernels(
-        captured, tmp_path):
-    """The settled program and all certifications, including refused rungs, must match."""
-    inline = fresh(GRADIENT, "certified", platforms="cpu", cache_dir=tmp_path, flags=keeping_picks())
+        prologue, captured, tmp_path):
+    """The settled program and all certifications, including refused rungs and the launches its derivation
+    weighed that no trace called (a rotated query's forward without its prologue), must match: a warm start
+    reads every verdict a cold one's derivation read (row 6593)."""
+    (tmp_path / "captured").mkdir()
+    (tmp_path / "inline").mkdir()
+    if prologue != "plain":
+        captured = fresh(GRADIENT, "captured", prologue, platforms="cpu", cache_dir=tmp_path / "captured",
+                         flags=keeping_picks())
+    inline = fresh(GRADIENT, "certified", prologue, platforms="cpu", cache_dir=tmp_path / "inline",
+                   flags=keeping_picks())
     assert captured["program"] == inline["program"]
     assert captured["certified"] and captured["certified"] == inline["certified"]
     assert not captured["uncertified"] and not inline["uncertified"], (captured, inline)
