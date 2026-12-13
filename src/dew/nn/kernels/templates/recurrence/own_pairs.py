@@ -909,19 +909,21 @@ def _key_own_staged(call: Call, keys: int, *, summed: Operand) -> tuple:
 
 def _doubled_suffix(call: Call, terms: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`terms`' compensated suffix sums down their rows `(high, low)` on a TPU core, whose Pallas lowering
-    takes no reversal (a reverse scan's `lax.rev`): Hillis and Steele's doubling, each step's pairs `2^k`
-    rows down moved up over the whole tile (`Family.row_shifted`, exact), zero past its last row, and added
-    to each row's own (`compensated_add`), the reverse scan's sums to within its pairs' rounding."""
+    takes no reversal (a reverse scan's `lax.rev`): `algebra.doubling_scan`, each step's pairs `shift` rows
+    below moved up over the whole tile (`Family.row_shifted`, exact), zero past its last row, the reverse
+    scan's sums to within its pairs' rounding."""
     rows = terms.shape[0]
     index = jax.lax.broadcasted_iota(jnp.int32, terms.shape, 0)
-    pair, shift = (terms, jnp.zeros_like(terms)), 1
-    while shift < rows:
-        below = tuple(jnp.where(index + shift < rows,
-                                call.family.row_shifted(half, -shift, period=rows, interpret=call.interpret),
-                                0.0) for half in pair)
-        pair = compensated_add(pair, below)
-        shift *= 2
-    return pair
+
+    def stage(pair):
+        def below(shift):
+            if shift == 0:
+                return pair
+            return tuple(jnp.where(index + shift < rows, call.family.row_shifted(
+                half, -shift, period=rows, interpret=call.interpret), 0.0) for half in pair)
+        return below
+
+    return algebra.doubling_scan((terms, jnp.zeros_like(terms)), stage, rows)
 
 
 def _suffix_summed(call: Call, suffix: list, start, floor, terms: jax.Array) -> jax.Array:
