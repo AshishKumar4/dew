@@ -25,7 +25,7 @@ from dew.data.dataset import rows_of
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature
 from dew.distributed.placement import Validation, allocation, placed_shapes
-from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
+from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.looping import stream_axes
 from dew.nn.kernels.generation import assumed, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
@@ -1359,7 +1359,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             restoring=unplaced if callable(unplaced) else None,
             copies=copies_narrow(settings, state), gathered=self.gathered, loop_gathered=self.loop_gathered,
             staged=bool(stepping.staging.sites), token_axes=stream_axes(settings.layout.axis_rules),
-            frontier=frontier)
+            frontier=frontier, gather_rate=None if (link := self.stated_links.get(FSDP_AXIS)) is None
+            else link.bytes_per_second)
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
