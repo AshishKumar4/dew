@@ -64,6 +64,7 @@ from dew.training.narrow import (
     holds_copies,
     narrow_copies,
     state_reads,
+    stored_root,
 )
 from dew.training.planning import Candidate, splits
 from dew.training.stages import StageLocal
@@ -654,11 +655,9 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     params = variables["params"]
     # Stop at the subtree the objective returned. A rebuilt tree or an alias at two paths
     # does not identify a unique place for the accumulated gradient.
-    roots = [dict_keys(path) for path, tree in jax.tree_util.tree_leaves_with_path(
-        state.variables["params"], is_leaf=lambda tree: tree is params) if tree is params]
-    if len(roots) != 1:
+    if (root := stored_root(state.variables["params"], params)) is None:
         return None
-    if roots[0]:
+    if root:
         # A replayed loss may call the same decoder with different exits. Its readers
         # need different matrices. A saved ordinary sum must also keep its layout.
         held = state.window
@@ -667,8 +666,8 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
                                                 jax.tree.leaves(state.variables["params"]), strict=True))):
             return None
     # Read where the decoder's parameters are stored (`stored_at`), as its passes read them.
-    with stored_at(*roots[0]):
-        paths = tuple(roots[0] + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
+    with stored_at(*root):
+        paths = tuple(root + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
                       if decoder.summed_reads(keys := dict_keys(path), leaf.ndim))
     return HandedCopies(paths, axes, mesh) if paths else None
 

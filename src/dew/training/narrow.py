@@ -204,6 +204,15 @@ def dict_keys(path) -> tuple[str, ...]:
     return tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
 
 
+def stored_root(params, within) -> tuple[str, ...] | None:
+    """Where `within`, a part of the parameters `params` (an objective's looped decoder's, `Objective.looped`:
+    a decision objective's backbone), is stored among them: its dictionary keys, () where it is all of them;
+    None where it is none of them or lies at two places (a rebuilt tree, an alias), so no one place is its."""
+    roots = [dict_keys(path) for path, tree in jax.tree_util.tree_leaves_with_path(
+        params, is_leaf=lambda tree: tree is within) if tree is within]
+    return roots[0] if len(roots) == 1 else None
+
+
 def handed_in(placement: Variables | None) -> HandedCopies | None:
     """The handed copies a state's compute holds (`forward_copies`' `GATHERED_COPY`), read off its placement
     (a step's `Placement.compute`, a `NamedSharding` a leaf, the traced arrays' types carrying none on Auto
