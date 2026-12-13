@@ -98,6 +98,17 @@ class Forward:
         return dropped_reach(self.dropped)
 
     @property
+    def lag(self) -> float | None:
+        """How far the fast form's walked maximum lags a tile's in its exponential's units (`LAG` binades,
+        FlashAttention 4's rescale threshold): most steps then rescale nothing, their factor exactly one,
+        and the weights reach at most `2^LAG`; none for the accurate form, a dropping, scaled or rounded
+        walk, whose weights' bounds read them at most one."""
+        if (self.natural or not self.approximate or self.dropped != 1.0 or self.headroom or self.scaled
+                or self.rounds is not None):
+            return None
+        return LAG if self.base2 else float(np.float32(LAG * np.log(2.0)))
+
+    @property
     def raw(self) -> bool:
         """Whether logits stay unscaled until subtraction `(s - m) * scale` so the max weight is exact 1."""
         low, high = RAW_SCALES
@@ -1042,8 +1053,13 @@ def may_scale(value: jax.Array, *, keys_axis: int, initial: jax.Array | None = N
 BOUND_SCALE = np.float32(2.0 ** -BOUND_UNIT)
 """A bound's unit (`bounded_past`, `bound_sum`, `bound_initial`): `2^-BOUND_UNIT`."""
 
-BOUND_CUTOFF = np.float32(2.0 ** (HEADROOM - 1 - BOUND_UNIT))
-"""The cutoff a row's bound crosses to require a scaled walk (`bound_exceeds`)."""
+LAG = 8.0
+"""The binades a fast form's walked maximum lags a tile's (`Forward.lag`): its unscaled weights reach
+`2^LAG`."""
+
+BOUND_CUTOFF = np.float32(2.0 ** (HEADROOM - 1 - BOUND_UNIT - LAG))
+"""The cutoff a row's bound crosses to require a scaled walk (`bound_exceeds`), `2^LAG` below the sums'
+headroom: an unscaled walk's weights reach `2^LAG` where its maximum lags (`Forward.lag`)."""
 
 
 def bound_sum(visible: jax.Array, *, axis: int = -1, amplified: float = 1.0) -> jax.Array:
@@ -1707,8 +1723,9 @@ def softmax_of(logits: jax.Array, values: jax.Array, *, base2: bool, keys_first:
 
 
 def declaration(*, base2: bool, keys_first: bool = False, factor: float | None = None, natural: bool = False,
-                raw: float | None = None, guarded: bool = True):
-    """Build `derive.Reduction` for `softmax_of` (`derived_forms`)."""
+                raw: float | None = None, guarded: bool = True, lag: float | None = None):
+    """Build `derive.Reduction` for `softmax_of` (`derived_forms`), its walked maximum lagging by `lag` (in
+    its exponential's units) where given (`Forward.lag`)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
 
     def walked(logits, values):
@@ -1726,18 +1743,18 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
         stated = {} if raw is None else {"exponential": fold_exp,
                                          "rescale": lambda m, safe: fold_exp(m - safe, raw)}
     return derive.Reduction(walked, {"logits": tile, "values": ("keys", "width")}, walked="keys",
-                            exponent=2 if base2 else "e", undifferentiated=True, **stated)
+                            exponent=2 if base2 else "e", undifferentiated=True, lag=lag, **stated)
 
 
 @functools.cache
 def derived_forms(base2: bool, keys_first: bool = False, factor: float | None = None, natural: bool = False,
-                  raw: float | None = None, guarded: bool = True) -> Derived:
+                  raw: float | None = None, guarded: bool = True, lag: float | None = None) -> Derived:
     """The forward's derived forms (`declaration`'s), which `plain_step`, `merge` and `finish` compute by; a
     step over raw products, their `factor` (`declaration`). The fast form's are the fast class's; the
     accurate form's (`natural`) the accurate class's, which admits no reordering past the error-free rules."""
     from dew.algebra import SATURATION
     declared = declaration(base2=base2, keys_first=keys_first, factor=factor, natural=natural, raw=raw,
-                           guarded=guarded)
+                           guarded=guarded, lag=lag)
     return walks.derive(declared, accurate=natural, saturation=SATURATION)
 
 
@@ -1748,8 +1765,8 @@ def _form_key(spec: Forward) -> tuple:
     state from an initial one), whose finish holds its total from 0, as the hand finish's (`finish`)."""
     guarded = spec.guarded or spec.initial
     if spec.natural:
-        return (True, spec.scale if spec.raw else None, guarded)
-    return (False, float(np.float32(spec.scale * LOG2E)) if spec.raw else None, guarded)
+        return (True, spec.scale if spec.raw else None, guarded, spec.lag)
+    return (False, float(np.float32(spec.scale * LOG2E)) if spec.raw else None, guarded, spec.lag)
 
 
 def _slotted(key: tuple, shapes: Mapping) -> tuple[str, ...]:
