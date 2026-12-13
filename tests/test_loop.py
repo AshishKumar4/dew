@@ -1045,7 +1045,8 @@ def test_a_looped_blocks_pass_traces_its_like_layers_once_whatever_their_count()
     """A training step of a loop over a block of like layers, the run naming no layer scan: each pass runs
     the block's layers as one scan (`decoder_stages.scanned`), so its program holds one layer's however many
     the block holds (row 16223: each pass traced, lowered and compiled every layer again); a run naming
-    separate calls keeps them."""
+    separate calls keeps them. The pass's state keys its outer trace and leaves a kernel's portable price
+    (`_cache.outside_pricing`)."""
     from dew.nn.kernels import generation
     from dew.nn.programs import equations
 
@@ -1063,6 +1064,13 @@ def test_a_looped_blocks_pass_traces_its_like_layers_once_whatever_their_count()
     two, eight = size(2), size(8)
     assert eight - two < two / 10, (two, eight)
     assert size(8, "plain") - size(2, "plain") > two, (two, eight)
+    # The pass's state keys the outer trace alone: a kernel priced within it keeps its portable context.
+    from dew import _records
+    from dew.nn.backbones.decoder_stages import LOOPED_BLOCK
+    from dew.nn.kernels import options
+
+    with _records.scoped(LOOPED_BLOCK, True):
+        assert options.price_context() is not None
 
 
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])

@@ -52,7 +52,7 @@ from flax.core.scope import DenyList
 from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict, unflatten_dict
 
-from dew import _cache
+from dew import _cache, _records
 from dew.batch import FROZEN, merge, part, sows_appended, thaw, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
@@ -408,12 +408,12 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     no bank. The pass's layers read their providers' publications from a copy of `store` (the prelude's,
     which every pass enters with) and leave their own in it, one store across its message blocks, so a
     layer reads its provider's own pass's publication or the prelude's, never another pass's (row 12929)."""
-    from .decoder_stages import looped_block
+    from .decoder_stages import LOOPED_BLOCK
 
     messages = module.loop.messages
     store = None if store is None else dict(store)
     # The block's like layers one scan a pass where the run names no layer scan (`decoder_stages.scanned`).
-    with contextlib.nullcontext() if decode else looped_block():
+    with contextlib.nullcontext() if decode else _records.scoped(LOOPED_BLOCK, True):
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
         if messages is None:
