@@ -598,7 +598,7 @@ class Trainer(Generic[Loss, Effects]):
         if self.phase_passes.sampled is not None and "variables" in layout.host:
             raise ValueError("sampled_passes runs each count at its cap's plan where devices hold the state")
         self.layout = self.objective.placement(layout)
-        whole = read_whole(self.accumulation, self.split, self.step, self.layout, self.rollout, self.mesh)
+        whole = read_whole(self.split, self.step, self.layout, self.rollout, self.mesh)
         self._given_split = 1 if whole is not None else self.split
         self._shape = self._afresh_shape()
         for derived in ("state_mesh", "_staging"):
@@ -911,7 +911,7 @@ class Trainer(Generic[Loss, Effects]):
             if self.host_master:
                 from dew.training.execution import placed_host
                 return (placed_host(self.objective, lambda: self._staged_start(initializer, key),
-                                    self.state_mesh, self.device_mesh, shardings), shardings, None)
+                                    self.state_mesh, shardings), shardings, None)
             return (placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh),
                     shardings, None)
         if self.host_master:

@@ -212,3 +212,16 @@ def test_a_budget_inside_a_bucket_returns_the_budget_and_what_the_budget_draws(r
     with Compiles("_checked") as again:
         roomy(prompt, 128, key=3)
     assert again.count == 0
+
+
+def test_a_policy_names_only_the_controls_that_shape_its_draws_to_a_remote_engine():
+    """A remote engine refuses a policy by the controls it would leave out (`Sampling.active`): a plain
+    `Sample`, what a policy naming no strategy runs, and a sampling filter at zero temperature, whose chain
+    runs none, shape no draw and are not named (row 16562: each refused a request it could serve); the
+    filter at a temperature that samples still is."""
+    from dew.sampling.strategies import Sample
+
+    names = ("typical_p", "top_k", "strategy", "temperature")
+    greedy = Sampling(strategy=Sample(), temperature=0.0, typical_p=0.5, top_k=4)
+    assert greedy.active(names) == ["temperature"]
+    assert Sampling(temperature=0.7, typical_p=0.5).active(names) == ["typical_p", "temperature"]
