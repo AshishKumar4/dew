@@ -15,29 +15,28 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     the trace's concrete mesh (`jax.set_mesh`) or its target run (`targeting`) holds it, else as compile-only
     GPUs of `device`'s generation do (a trace under an abstract mesh alone, `jax.sharding.use_abstract_mesh`),
     `device` itself for a mesh of one; `device` alone for a launch placed on no mesh. Each axis is of the
-    type its values were placed under (`Explicit` where values of the shape are placed on both an `Explicit`
-    and an `Auto` mesh), whatever the mesh held types it. None where its values are placed on meshes of two
-    shapes."""
+    type its values were placed under, whatever the mesh held types it: `Explicit` where any value is placed
+    on it so (beside another's `Auto` placement). None where its values are placed on meshes of two shapes."""
     from jax._src import mesh as mesh_lib
     from jax.sharding import AxisType
 
     meshes = [aval.sharding.mesh for aval in _avals(closed)
               if getattr(aval, "sharding", None) is not None and not aval.sharding.mesh.empty]
-    placed = {tuple(mesh.shape.items()): mesh
-              for mesh in sorted(meshes, key=lambda mesh: mesh.axis_types.count(AxisType.Explicit))}
-    if not placed:
+    shapes = {tuple(mesh.shape.items()) for mesh in meshes}
+    if not shapes:
         return jax.sharding.Mesh([device], ("launch",))
-    if len(placed) > 1:
+    if len(shapes) > 1:
         return None
-    ((shape, abstract),) = placed.items()
+    (shape,), abstract = shapes, meshes[0]
     held = (mesh_lib.get_concrete_mesh(), report._TARGETED.get())
     found = next((mesh for mesh in held if mesh is not None and not mesh.empty
                   and tuple(mesh.shape.items()) == shape), None)
     # A shard_map's axes are manual within it alone: the replay's own shard_map makes them so again, over
     # axes of the mesh held's type, or `Auto`.
     unmapped = (AxisType.Auto,) * len(abstract.axis_types) if found is None else found.axis_types
-    kinds = tuple(given if kind == AxisType.Manual else kind
-                  for kind, given in zip(abstract.axis_types, unmapped, strict=True))
+    placed = zip(*(mesh.axis_types for mesh in meshes))
+    kinds = tuple(AxisType.Explicit if AxisType.Explicit in types else given if AxisType.Manual in types
+                  else AxisType.Auto for types, given in zip(placed, unmapped, strict=True))
     if found is not None:
         return found if found.axis_types == kinds else jax.sharding.Mesh(
             found.devices, found.axis_names, axis_types=kinds)

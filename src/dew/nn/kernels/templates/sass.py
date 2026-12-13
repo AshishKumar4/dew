@@ -33,8 +33,9 @@ def disassembler() -> Path | None:
     """NVIDIA's nvdisasm, which the SASS rules read a kernel's machine code through (`sass_listing`): the
     newest release among an nvdisasm wheel's (`nvidia/cu13/bin`, which the `ci` extra installs in every lock
     the suite runs on), JAX's CUDA directory's and the PATH's, which reads every architecture an older one
-    does (a host's older toolkit on the PATH reads no Blackwell Ultra cubin); None where none is installed,
-    a user's install among them."""
+    does (a host's older toolkit on the PATH reads no Blackwell Ultra cubin), passing over one that states
+    no release (logged); None where none is installed, a user's install among them. Where every one
+    installed fails to state its release, the first's failure is raised."""
     from jax._src.lib import cuda_path
 
     spec = importlib.util.find_spec("nvidia")
@@ -42,24 +43,26 @@ def disassembler() -> Path | None:
     found = [*(tool for root in roots for tool in sorted(root.glob("*/bin/nvdisasm"))),
              *([Path(cuda_path) / "bin" / "nvdisasm"] if cuda_path else []),
              *([Path(path)] if (path := shutil.which("nvdisasm")) else [])]
-    released = {tool.resolve(): release for tool in found if tool.is_file()
-                and (release := _release(tool)) is not None}
+    released: dict[Path, tuple[int, ...]] = {}
+    failed: list[Exception] = []
+    for tool in dict.fromkeys(tool.resolve() for tool in found if tool.is_file()):
+        try:
+            released[tool] = _release(tool)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            _log.warning("the SASS rules pass over %s, which states no release: %s", tool, error)
+            failed.append(error)
+    if failed and not released:
+        raise failed[0]
     return max(released, key=released.__getitem__, default=None)
 
 
-def _release(tool: Path) -> tuple[int, ...] | None:
-    """The CUDA release `tool` states itself of (`--version`'s `V13.4.92`), None (logged) where it runs
+def _release(tool: Path) -> tuple[int, ...]:
+    """The CUDA release `tool` states itself of (`--version`'s `V13.4.92`); a ValueError where it runs
     stating none."""
-    try:
-        stated = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=60,
-                                check=True).stdout
-    except (OSError, subprocess.SubprocessError) as error:
-        _log.warning("the SASS rules read no machine code through %s, which does not run: %s", tool, error)
-        return None
+    stated = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=60,
+                            check=True).stdout
     if (release := _RELEASE.search(stated)) is None:
-        _log.warning("the SASS rules read no machine code through %s, which states no release: %s", tool,
-                     stated.strip())
-        return None
+        raise ValueError(f"{tool} --version states no CUDA release: {stated.strip()!r}")
     return tuple(map(int, release[1].split(".")))
 
 

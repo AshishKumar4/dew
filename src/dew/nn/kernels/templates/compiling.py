@@ -238,14 +238,15 @@ def left_at_run(compiled: jax.stages.Compiled) -> bool:
     each module's instructions read through XLA's own schema (`dew.telemetry.hlo.instructions`) and a call's
     kind by the one table of custom call targets (`instrumentation.custom_call_kind`). A program beyond what
     XLA serializes to read (`hlo.compiled_modules`) is read by its StableHLO as Dew's compile read it
-    (`_CONVOLVING`), and one Dew did not compile is taken to leave one where its compile had no GPU."""
+    (`_CONVOLVING`), and one Dew did not compile is taken to leave one where a GPU's compile had no GPU."""
+    from dew.telemetry.compiles import executable_device
     from dew.telemetry.instrumentation import custom_call_kind
 
     modules = hlo.compiled_modules(compiled)
     if modules is None:
-        placed = jax.tree.leaves(compiled.output_shardings)
-        return (not DEVICELESS_CONVOLUTION_PICKS and _CONVOLVING.get(compiled, True) and bool(placed)
-                and deviceless(next(iter(placed[0].device_set))))
+        device = executable_device(compiled)
+        return (not DEVICELESS_CONVOLUTION_PICKS and device is not None and device.platform == "gpu"
+                and deviceless(device) and _CONVOLVING.get(compiled, True))
     for module in modules:
         for read in hlo.instructions(module):
             proto = read.proto

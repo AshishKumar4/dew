@@ -286,7 +286,7 @@ def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule] | None
     try:
         return executable.hlo_modules()
     except jax.errors.JaxRuntimeError as error:
-        if _BEYOND_SERIALIZATION not in str(error):
+        if error.error_code_string != "RESOURCE_EXHAUSTED" or _BEYOND_SERIALIZATION not in str(error):
             raise
         _unread_module()
         return None
