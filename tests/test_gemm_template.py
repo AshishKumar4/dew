@@ -5,6 +5,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import itertools
 
 import jax
 import jax.extend.core as jcore
@@ -711,14 +712,15 @@ def test_a_tpu_launch_copies_its_next_tiles_blocks_and_its_tiles_out_while_it_wa
             found = mosaic_gpu.gmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(w, jnp.bfloat16),
                                    jnp.asarray(sizes, jnp.int32), tiles=tiles, transpose_rhs=False,
                                    out_dtype=jnp.bfloat16, multiprocessors=1, interpret=True, dense=dense)
-            expected = np.concatenate([x[lo:hi] @ w[g] for g, (lo, hi) in enumerate(zip(starts, starts[1:]))])
+            spans = enumerate(itertools.pairwise(starts))
+            expected = np.concatenate([x[lo:hi] @ w[g] for g, (lo, hi) in spans])
             expected = jnp.asarray(expected, jnp.bfloat16)
         else:
             dy = rng.integers(-7, 8, (rows, width)).astype(np.float32)
             found = mosaic_tgmm.tgmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(dy, jnp.bfloat16),
                                      jnp.asarray(sizes, jnp.int32), tiles=tiles, out_dtype=jnp.float32,
                                      multiprocessors=1, interpret=True, dense=dense)
-            expected = np.stack([x[lo:hi].T @ dy[lo:hi] for lo, hi in zip(starts, starts[1:])])
+            expected = np.stack([x[lo:hi].T @ dy[lo:hi] for lo, hi in itertools.pairwise(starts)])
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
 
 

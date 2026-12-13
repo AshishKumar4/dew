@@ -98,25 +98,46 @@ class Ahead:
     the tile before it copied its first step's blocks (`primed`, traced) and into which ring slot (`slot`),
     and `following(slot)`, which copies the program's next tile's first blocks into `slot` where that tile
     walks a step, under this tile's last products, so no tile waits on its first copy but the program's
-    first."""
+    first. `state`, the program's SMEM `[primed, slot, taken]` they are read from and the walk marks."""
 
     primed: jax.Array
     slot: jax.Array
     following: Callable[[jax.Array], None]
+    state: object
+
+    @classmethod
+    def read(cls, state, following: Callable[[jax.Array], None]) -> "Ahead":
+        """The tile's, read from `state` and given up there: the next tile is primed by this one's walk."""
+        ahead = cls(state[0] == 1, state[1], following, state)
+        state[0], state[2] = 0, 0
+        return ahead
+
+    def took(self) -> None:
+        """Its walk took the blocks the tile before it copied."""
+        self.state[2] = 1
+
+    def settle(self, opened: Streams) -> None:
+        """A primed tile whose walk did not take its copied blocks (its issue walked none of its steps, a
+        branch its data decided): their copies awaited, so every copy started is awaited once."""
+        @pl.when(self.primed & (self.state[2] == 0))
+        def _():
+            for name in opened.views:
+                opened.copy(name, 0, self.slot).wait()
 
 
 def _following(family: "VmemRings", streams: dict, schedule: Callable, ahead, tiles: tuple, upcoming,
                total: int, slot) -> None:
     """`Ahead.following`: the program's next tile (`upcoming`, the launch's while before its `total` tiles),
     where it is active and walks a step, its first step's blocks copied into `slot` from where its schedule
-    views them, and `ahead` (SMEM `[primed, slot]`) stating them for its walk. Its schedule read at an index
+    views them, and `ahead` (SMEM `[primed, slot, taken]`) stating them for its walk. Its schedule read at an index
     within the launch's tiles, whether or not the tile is the launch's (the last tile's next is none)."""
     scheduled = persistent.Scheduled(*schedule(_unravel(jnp.minimum(upcoming, total - 1), tiles)))
     walks = (upcoming < total) & jnp.asarray(scheduled.active, jnp.bool_) & (scheduled.steps > 0)
 
     @pl.when(walks)
     def _():
-        opened, _, _ = family.walked_once(streams, scheduled.views, None, scheduled.once)
+        # Its once streams none: a launch with them primes no tile (`persist`).
+        opened, _, _ = family.walked_once(streams, scheduled.views, None, {})
         for name in opened.views:
             opened.copy(name, 0, slot).start()
         ahead[0] = 1
@@ -606,20 +627,20 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # and its finish reading them where they lie (`walk`'s `held`). A tile's last step copies the
         # program's next tile's first blocks while it multiplies (`Ahead`), so no tile but the program's first
         # waits on its first step's copy; a launch with once streams copies each tile's own, as it walks them.
-        # Each tile's outputs staged in VMEM and copied out: where every store is a whole tile
-        # (`whole`), while the next tile walks (`_Copies`), else before it.
+        # A tile's issue walks its steps once (a second walk refused as it traces); a primed tile it walks
+        # none of awaits its copies after its finish (`Ahead.settle`). Each tile's outputs staged in VMEM and
+        # copied out: where every store is a whole tile (`whole`), while the next tile walks (`_Copies`),
+        # else before it (`_tile_stored`).
         del in_flight, unrolled
         _one(consumers)
         program, programs = self.program_index(axis), pl.num_programs(_GRID_NAMES.get().index(axis))
         total = 1
         for extent in tiles:
             total *= extent
-        turns = (total - program + programs - 1) // programs
-        primes = self.ring_slots > 1 and not once
-
+        primes = STAGES > 1 and not once
         staging_of = self.output_staging(outputs, consumers, chunks, whole=whole)
         copying = whole and bool(staging_of)
-        state = (pltpu.SMEM((2,), jnp.int32), *(
+        state = (pltpu.SMEM((3,), jnp.int32), *(
             (pltpu.SemaphoreType.DMA((len(staging_of), 2)), pltpu.SMEM((len(staging_of), 3), jnp.int32))
             if copying else ()))
 
@@ -629,57 +650,15 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             ahead, *copied = allocated[len(staging_of) + len(accumulators):]
             ahead[0], ahead[1] = 0, 0
             copies = _Copies(staging, *copied) if copying else None
-
-            def store(output, value, ref, place, within=None):
-                del within  # each tile stored whole, its stores no chunks' (`stores_chunks` off)
-                # A DMA's HBM rows start at whole tiles of the layout (`copies_tiled_rows`): a tile's rows of
-                # the output stored as a whole window of them, read back first and its rows outside
-                # `first`'s `stored` kept (another group's); a window past the output's last row shifted
-                # back to end there, the tile staged at the shift (the output's rows at least a tile's,
-                # `gemm.mosaic_gpu._walked_rows`).
-                row_start, first, stored, column, *_ = place
-                staged = staging[output]
-                rows = staged.shape[-2] if whole else staged.shape[0] // 2
-                unit = self.tiled_rows(staged.dtype)
-                if ref.shape[0] % unit:
-                    # A window shifted back to the output's end would start off its layout's tiles, and
-                    # a launch's outputs are whole tiles of it (`gemm.row_tiles.output_rows`, `_aligned`).
-                    raise ValueError(f"a TPU core stores whole {unit}-row tiles of a {staged.dtype} output, "
-                                     f"not {ref.shape[0]} rows")
-                if _static(first, 0) and _static(stored, rows):
-                    # A tile storing every row of its window (a dense call's whole tile) stages and copies it
-                    # whole, nothing read back, its value written as computed: where a read-back ran first,
-                    # the value waited for it beside it in VMEM, its tile once more.
-                    into = ref.at[pl.ds(pl.multiple_of(row_start, unit), rows),
-                                  pl.ds(column, staged.shape[-1])]
-                    if copies is not None:
-                        copies.start(output, value, ref, into)
-                        return
-                    staged[:rows] = value.astype(staged.dtype)
-                    pltpu.sync_copy(staged.at[:rows], into)
-                    return
-                start = pl.multiple_of(jnp.minimum(row_start, ref.shape[0] - rows), unit)
-                shift = pl.multiple_of(row_start - start, unit)
-                window = ref.at[pl.ds(start, rows), pl.ds(column, staged.shape[1])]
-                tile, back = staged.at[:rows], staged.at[rows:]
-                tile[...] = value.astype(staged.dtype)
-                pltpu.sync_copy(window, back)
-                _merged(tile, back, shift, first, stored, unit)
-                pltpu.sync_copy(back, window)
+            store = stores.Stores(functools.partial(self._tile_stored, staging, copies, whole))
 
             def visit(turn, carry):
                 index = _unravel(program + turn * programs, tiles)
                 active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
                 opened, _, _ = self.walked_once(streams, views, once, once_views)
-                coming = None
-                if primes:
-                    # This tile's first blocks as the tile before it copied them, read and given up here: a
-                    # tile that walks no step was copied none, and its next tile copies its own.
-                    coming = Ahead(ahead[0] == 1, ahead[1], functools.partial(
-                        _following, self, streams, schedule, ahead, tiles,
-                        program + (turn + 1) * programs, total))
-                    ahead[0] = 0
-
+                coming = Ahead.read(ahead, functools.partial(
+                    _following, self, streams, schedule, ahead, tiles, program + (turn + 1) * programs,
+                    total)) if primes else None
                 held_walks, walks = [], []
 
                 def walked(step, start, shapes, *, initial=None):
@@ -700,18 +679,18 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                     return self.walk(opened, persistent.segmented(step, steps), start, shapes, interpret,
                                      initial=initial, held=homes if stated else None, ahead=coming)
 
-                walk = persistent.PersistentWalk(walked)
-
                 def run_tile(walk, *, active: bool):
-                    finish(0, tile, issue(0, tile, walk, active=active), stores.Stores(store), active=active)
+                    finish(0, tile, issue(0, tile, walk, active=active), store, active=active)
 
-                pl.when(active)(lambda: run_tile(walk, active=True))
+                pl.when(active)(lambda: run_tile(persistent.PersistentWalk(walked), active=True))
                 pl.when(~active)(lambda: run_tile(persistent.unwalked(self), active=False))
+                if coming is not None:
+                    coming.settle(opened)
                 return carry
 
             token = _IN_FLIGHT.set(copies is not None)
             try:
-                lax.fori_loop(0, turns, visit, 0)
+                lax.fori_loop(0, (total - program + programs - 1) // programs, visit, 0)
             finally:
                 _IN_FLIGHT.reset(token)
             if copies is not None:
@@ -719,6 +698,43 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
 
         swizzling.run_scoped(run, *staging_of, *(pltpu.VMEM(shape, jnp.float32) for shape in accumulators),
                              *state)
+
+    def _tile_stored(self, staging: tuple, copies: "_Copies | None", whole: bool, output: int, value, ref,
+                     place, within=None) -> None:
+        """`persist`'s store of output `output`'s tile `value` into `ref` at `place`, staged in `staging`.
+        A DMA's HBM rows start at whole tiles of the layout (`copies_tiled_rows`): a tile's rows of the output
+        stored as a whole window of them, read back first and its rows outside `first`'s `stored` kept
+        (another group's); a window past the output's last row shifted back to end there, the tile staged at
+        the shift (the output's rows at least a tile's, `gemm.mosaic_gpu._walked_rows`)."""
+        del within  # each tile stored whole, its stores no chunks' (`stores_chunks` off)
+        row_start, first, stored, column, *_ = place
+        staged = staging[output]
+        rows = staged.shape[-2] if whole else staged.shape[0] // 2
+        unit = self.tiled_rows(staged.dtype)
+        if ref.shape[0] % unit:
+            # A window shifted back to the output's end would start off its layout's tiles, and a launch's
+            # outputs are whole tiles of it (`gemm.row_tiles.output_rows`, `_aligned`).
+            raise ValueError(f"a TPU core stores whole {unit}-row tiles of a {staged.dtype} output, "
+                             f"not {ref.shape[0]} rows")
+        if _static(first, 0) and _static(stored, rows):
+            # A tile storing every row of its window (a dense call's whole tile) stages and copies it whole,
+            # nothing read back, its value written as computed: where a read-back ran first, the value waited
+            # for it beside it in VMEM, its tile once more.
+            into = ref.at[pl.ds(pl.multiple_of(row_start, unit), rows), pl.ds(column, staged.shape[-1])]
+            if copies is not None:
+                copies.start(output, value, ref, into)
+                return
+            staged[:rows] = value.astype(staged.dtype)
+            pltpu.sync_copy(staged.at[:rows], into)
+            return
+        start = pl.multiple_of(jnp.minimum(row_start, ref.shape[0] - rows), unit)
+        shift = pl.multiple_of(row_start - start, unit)
+        window = ref.at[pl.ds(start, rows), pl.ds(column, staged.shape[1])]
+        tile, back = staged.at[:rows], staged.at[rows:]
+        tile[...] = value.astype(staged.dtype)
+        pltpu.sync_copy(window, back)
+        _merged(tile, back, shift, first, stored, unit)
+        pltpu.sync_copy(back, window)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
@@ -746,15 +762,20 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         for at, (step, lo, hi) in enumerate(segments):
             # A segment's first step copied into the first slot, but the tile's first step, which the tile
             # before it copied into the slot it states (its segments take the tile's steps from the first).
-            taken = None if ahead is None else ahead.primed & (lo == 0)
-            base = 0 if ahead is None else jnp.where(taken, ahead.slot, 0)
+            starts, base, following = hi > lo, 0, None
+            if ahead is not None:
+                taken = ahead.primed & (lo == 0)
+                pl.when(starts & taken)(ahead.took)
+                starts, base = starts & ~taken, jnp.where(taken, ahead.slot, 0)
+                # The tile's last step: the next tile's first blocks into the slot this one's leaves.
+                following = ahead.following if at == len(segments) - 1 else None
 
-            @pl.when(hi > lo if taken is None else (hi > lo) & ~taken)
+            @pl.when(starts)
             def _(lo=lo, base=base):
                 for name in names:
                     streams.copy(name, lo, base).start()
 
-            def body(index, both, step=step, lo=lo, hi=hi, base=base, last=at == len(segments) - 1):
+            def body(index, both, step=step, lo=lo, hi=hi, base=base, following=following):
                 slot = (index - lo + base) % STAGES
 
                 @pl.when(index + 1 < hi)
@@ -762,9 +783,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                     for name in names:
                         streams.copy(name, index + 1, 1 - slot).start()
 
-                if last and ahead is not None:
-                    # The tile's last step: the next tile's first blocks into the slot this one's left.
-                    pl.when(index + 1 == hi)(lambda: ahead.following(1 - slot))
+                if following is not None:
+                    pl.when(index + 1 == hi)(lambda: following(1 - slot))
 
                 for name in names:
                     streams.copy(name, index, slot).wait()
