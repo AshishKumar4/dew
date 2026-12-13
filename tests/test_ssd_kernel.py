@@ -847,7 +847,8 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
 def test_oversized_forked_entry_tables_route_off_tpu_ssd():
     """Forked calls whose dense `_whole` entry/table windows exceed a v5e's program share of its scoped VMEM
     (`ssd.program_words`; e.g. 576 one-token documents at C=64, P=64, N=1024, whose entry table alone is
-    144 MiB) are refused by TPU admission and routed to `xla`, while small forked calls train on `tpu`, their
+    144 MiB) are refused by TPU admission, their training routed to the template (whose table walk reads its
+    slots from HBM, row 16585) and their forward alone to `xla`, while small forked calls train on `tpu`, their
     forward alone on `xla` (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'forward')."""
     from dew.nn.kernels.recurrence_chunk import Forked, scan_kernel
     from dew.nn.kernels.ssd import forked_tables, ssd_kernel_runs
@@ -891,7 +892,7 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
             jax.eval_shape(probe, *shapes)
         return routed
 
-    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "xla"}
+    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "mosaic_gpu"}
     assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "xla", "training": "tpu"}
 
 
