@@ -15,7 +15,7 @@ from jax.typing import DTypeLike
 from dew.algebra import derive, means, walks, windows
 from dew.algebra.forms import Accumulated, Added, Derived, Merged
 from dew.algebra.walks import Operand
-from dew.nn.float_bits import TWO_FACTOR_REACH, binade_of, raised_exactly, stored_zero
+from dew.nn.float_bits import TWO_FACTOR_REACH, binade_of, raised_exactly
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import bodies, layout, product
 from dew.nn.kernels.templates.attention import (
@@ -395,8 +395,13 @@ def finished_form(spec: Forward) -> Forward:
 def slice_state(spec: Forward | windows.Units, out: jax.Array, maximum: jax.Array, total: jax.Array
                 ) -> Partial:
     """Finished slice state `(out, maximum, total)` keeping total separate from `maximum` so large totals do
-    not round away in `m + log(total)`. Negative or NaN totals weigh zero."""
-    return Partial(out, maximum, jnp.where(total >= 0, total, 0.0))
+    not round away in `m + log(total)`. Negative or NaN totals weigh zero (`slice_total`)."""
+    return Partial(out, maximum, slice_total(total))
+
+
+def slice_total(total: jax.Array) -> jax.Array:
+    """A finished slice's total as a merge weighs it: a negative or NaN total none."""
+    return jnp.where(total >= 0, total, 0.0)
 
 
 def initial_state(spec: Forward | windows.Units, initial: Partial, *,
@@ -443,115 +448,27 @@ def finished_merged(spec: Forward | windows.Units, stacked: Partial, axis: int) 
     return Partial(output, anchor, total)
 
 
-def fast_merge_eligible(units: windows.Units) -> bool:
-    """Whether `units` admits the guarded fast merge: folded with normal `scale * log2(e)`."""
-    return (not units.compensated and math.isfinite(units.scale)
-            and 2.0 ** -60 <= abs(units.scale) <= 2.0 ** 60
-            and math.isfinite(float(np.float32(units.scale * LOG2E))))
-
-
-def _fast_merged_chunked(units: windows.Units, load: Callable[[int | jax.Array], tuple],
-                         load_stats: Callable[[int | jax.Array], tuple] | None, chunks: int,
-                         exact: Callable[[], Partial],
-                         rare: Callable[[jax.Array], jax.Array] | None) -> Partial:
-    """Single-pass merge of ordinary finite folded decode slices, its sums plain fp32 halving trees as
-    FlashAttention's split-KV combine sums them, falling back to `exact()` (`means.merged_state_chunked`)
-    only where a slice's output, maximum or total leaves the range a plain merge stays finite in (huge or
-    non-finite outputs, subnormal or massless totals, an exponent past fp32's)."""
-    scale_log2e = np.float32(units.scale * LOG2E)
-    # Normal-range bounds keep `total`, `exp2` and `weights * out` finite and unflushed.
-    lo, hi, w_hi = np.float32(2.0 ** -20), np.float32(2.0 ** 20), np.float32(2.0 ** 30)
-    zero, one, neg_inf, pos_inf = np.float32(0.0), np.float32(1.0), np.float32(-jnp.inf), np.float32(jnp.inf)
-
-    def laid(x: jax.Array, ref: jax.Array) -> jax.Array:
-        return x if x.ndim == ref.ndim else x[..., None]
-
-    def stats_chunk(maximum, total, valid):
-        t_pos = (total >= lo) & (total <= hi)
-        m_fin = finite(maximum)
-        holds = valid & t_pos & m_fin
-        # Bitwise `stored_zero` catches subnormals even on flushing platforms; `reduce_or` lowers on MGPU.
-        slot_bad = jnp.any(valid & (~stored_zero(total)) & (~(t_pos & m_fin)), axis=0)
-        return slot_bad, jnp.max(jnp.where(holds, maximum, neg_inf), axis=0, keepdims=True)
-
-    def val_chunk(out, maximum, total, valid, top):
-        holds = valid & (total >= lo) & (total <= hi) & finite(maximum)
-        exp_arg = jnp.where(holds, maximum - top, zero) * scale_log2e
-        exp_bad = jnp.any(holds & (~(finite(exp_arg) & (exp_arg <= zero))), axis=0)
-        weights = jnp.where(holds, total * jnp.exp2(exp_arg), zero)
-        holds_laid, weights_laid = laid(holds, out), laid(weights, out)
-        abs_out = jnp.abs(out)
-        out_bad = jnp.any(holds_laid & (~stored_zero(out)) & (~((abs_out >= lo) & (abs_out <= hi))), axis=0)
-        out_safe = jnp.where(holds_laid, out, zero)
-        summed = jnp.squeeze(windows._halved(jnp.add, weights_laid * out_safe, (0,)), axis=0)
-        return (jnp.sum(weights, axis=0), summed,
-                jnp.min(jnp.where(holds_laid, out_safe, pos_inf), axis=0),
-                jnp.max(jnp.where(holds_laid, out_safe, neg_inf), axis=0), exp_bad, out_bad)
-
-    if chunks == 1:
-        out0, m0, t0, v0 = load(0)
-        slot_bad_1d, top = stats_chunk(m0, t0, v0)
-        merged = val_chunk(out0, m0, t0, v0, top)
-    else:
-        read_stats = load_stats if load_stats is not None else (lambda c: load(c)[1:])
-        m0, t0, v0 = read_stats(0)
-        bad0, top0 = stats_chunk(m0, t0, v0)
-
-        def chunk_loop(step, init):
-            return jax.lax.while_loop(
-                lambda s: s[0] < chunks, lambda s: (s[0] + jnp.int32(1), step(s[0], s[1])),
-                (jnp.int32(1), init))[1]
-
-        def stats_step(c, carry):
-            m_i, t_i, v_i = read_stats(c)
-            c_bad, c_top = stats_chunk(m_i, t_i, v_i)
-            return jnp.maximum(carry[0], c_top), carry[1] | c_bad
-
-        top, slot_bad_1d = chunk_loop(stats_step, (top0, bad0))
-
-        def val_at(c):
-            out_i, m_i, t_i, v_i = load(c)
-            return val_chunk(out_i, m_i, t_i, v_i, top)
-
-        def val_step(c, carry):
-            w_c, sum_c, lo_c, hi_c, ebad_c, obad_c = carry
-            w_i, sum_i, lo_i, hi_i, ebad_i, obad_i = val_at(c)
-            return (w_c + w_i, sum_c + sum_i, jnp.minimum(lo_c, lo_i), jnp.maximum(hi_c, hi_i),
-                    ebad_c | ebad_i, obad_c | obad_i)
-
-        merged = chunk_loop(val_step, val_at(0))
-
-    total_w, weighted_sum, least, most, exp_bad_1d, out_bad_1d = merged
-    m_out = jnp.squeeze(top, axis=0)
-    stat_bad = slot_bad_1d | exp_bad_1d | (~((total_w >= lo) & (total_w <= w_hi) & finite(m_out)))
-    total_w_laid = laid(total_w, weighted_sum)
-    # The mean within its slices' outputs' hull, whatever the sums' roundings.
-    fast_acc = jnp.clip(weighted_sum / jnp.where(total_w_laid > zero, total_w_laid, one), least, most)
-    bad = jnp.any(laid(stat_bad, weighted_sum) | out_bad_1d)
-    fallback = bad if rare is None else rare(bad)
-    return jax.lax.cond(fallback, exact, lambda: Partial(fast_acc, m_out, total_w))
-
-
 def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[int | jax.Array], tuple],
                             chunks: int, *,
-                            load_stats: Callable[[int | jax.Array], tuple] | None = None,
-                            rare: Callable[[jax.Array], jax.Array] | None = None) -> Partial:
-    """Chunked `finished_merged` via guarded `_fast_merged_chunked` when `fast_merge_eligible`, else
-    `means.merged_state_chunked`."""
-    units = units_of(spec)
+                            load_stats: Callable[[int | jax.Array], tuple] | None = None) -> Partial:
+    """Chunked `finished_merged` (`means.merged_state_chunked`): `load(c)` a chunk's `(out, maximum, total,
+    valid)` slices, `load_stats(c)` its `(maximum, total, valid)` alone where given (a kernel's loads of its
+    stats), each slice's total as a finished state weighs it (`slice_state`)."""
+    def states(c):
+        out, maximum, total, valid = load(c)
+        state = slice_state(spec, out, maximum, total)
+        return state.acc, state.total, state.m, valid
 
-    def exact() -> Partial:
-        def states(c):
-            out, maximum, total, valid = load(c)
-            state = slice_state(spec, out, maximum, total)
-            return state.acc, state.total, state.m, valid
+    stats = None if load_stats is None else functools.partial(_slice_stats, load_stats)
+    output, total, anchor = means.merged_state_chunked(states, chunks, units_of(spec), 0, load_stats=stats)
+    return Partial(output, anchor, total)
 
-        output, total, anchor = means.merged_state_chunked(states, chunks, units, 0)
-        return Partial(output, anchor, total)
 
-    if not fast_merge_eligible(units):
-        return exact()
-    return _fast_merged_chunked(units, load, load_stats, chunks, exact, rare)
+def _slice_stats(load_stats: Callable[[int | jax.Array], tuple], c) -> tuple:
+    """A chunk's slices' `(total, maximum, valid)` from its stats' loads (`load_stats(c)`'s `(maximum, total,
+    valid)`), each total as a merge weighs it (`slice_total`)."""
+    maximum, total, valid = load_stats(c)
+    return slice_total(total), maximum, valid
 
 
 def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> tuple[jax.Array, Forward]:

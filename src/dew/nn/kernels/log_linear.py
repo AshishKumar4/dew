@@ -401,7 +401,7 @@ def _joined(memory, poisoned, across):
 
 def _dropped(exponent):
     """Where a decay `exponent` (natural units, at most 0) keeps no finite fp32 value, the largest decayed by
-    it zero (`scan.scaled_exp`'s factors), -inf (a vanished token) among them: an overflowed read, reader
+    it zero (`scan.scaled_exp`), -inf (a vanished token) among them: an overflowed read, reader
     or memory through it (an infinity, or a NaN its products form from finite operands) is zero, as every
     finite one's value is, where its product with the zero decay was NaN; a finite one decays as it is, and
     a NaN input's stays NaN."""

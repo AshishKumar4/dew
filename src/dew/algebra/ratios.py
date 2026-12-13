@@ -1,7 +1,7 @@
 """The `Ratio` primitive (`ratio_p`) and its forward/reverse derivatives (`_ratio_jvp`, `_ratio_transpose`).
 
-Every value and every derivative of the convex mean law (`dew.algebra.means`) is a ratio of sums of products
-of its float operands evaluated through `dew.algebra.windows`'s windowed compensated-sum engine."""
+A ratio of sums of products of float operands, each value and derivative evaluated through
+`dew.algebra.windows`'s windowed compensated-sum engine."""
 
 from __future__ import annotations
 

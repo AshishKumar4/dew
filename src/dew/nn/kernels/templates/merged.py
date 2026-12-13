@@ -302,12 +302,12 @@ def _merge_block_roles(launch: MergeLaunch, block: int, target: targets.GpuTarge
     channels = 1 << (call.width - 1).bit_length()
     same = family is None or channels == block or (
         call.out_dtype is not None and 2 * block <= min(call.width, read_width))
-    chunk = max(windows.chunk_width(launch.slices), 2 if family is not None else 1)
+    chunk = merged_mosaic.chunk_slices(launch.slices, mosaic=family is not None)
     chunks = -(-launch.slices // chunk)
     body_cols = min(call.width if family is not None else channels, read_width)
     role_key = (call._replace(output_mod=None), epilogue, family, target, block, same, chunk,
                 min(slices, chunk),
-                chunks > 1 if algebra.fast_merge_eligible(call.units) else chunks,
+                chunks > 1,
                 body_cols, heads, padded.dtype, stacked.dtype, initial, sides, fusion.choice_context())
 
     def trace_roles() -> tuple[emitted.Role, ...]:
@@ -324,17 +324,10 @@ def _merge_block_roles(launch: MergeLaunch, block: int, target: targets.GpuTarge
     return _cache.holding(_MERGE_ROLES, role_key, trace_roles, PLANNED_HELD)
 
 
-def _merge_role_work(role: emitted.Role, chunks: int, *, fast: bool) -> cost.Work:
-    """Per-program emitted work of a merge role across `chunks` chunks on the fast or compensated path."""
-    if fast:
-        return role.fixed + sum((emission.repeated(walk, chunks - 1) for walk in role.walks), cost.Work())
-    if len(role.walks) == 3:
-        joining_walk, mean_walk, _ = role.walks
-    elif role.walks:
-        joining_walk, mean_walk = cost.Work(), role.walks[0]
-    else:
-        joining_walk = mean_walk = cost.Work()
-    return role.fixed + emission.repeated(joining_walk, chunks - 1) + emission.repeated(mean_walk, 2 * chunks)
+def _merge_role_work(role: emitted.Role, chunks: int) -> cost.Work:
+    """Per-program emitted work of a merge role across `chunks` chunks: its walks (the anchors' join, the
+    sums') each its first chunk in its fixed work and one a further chunk."""
+    return role.fixed + sum((emission.repeated(walk, chunks - 1) for walk in role.walks), cost.Work())
 
 
 def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
@@ -343,13 +336,13 @@ def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget
     Mosaic masks at the logical width. Triton reads to the physical extent of its BlockSpec.
     """
     call, padded, stacked, extra_s, output_specs = launch
-    units, queries, width = call.units, call.queries, call.width
+    queries, width = call.queries, call.width
     out_dtype, output_kinds = call.out_dtype, call.output_kinds
     batch, slices, _, heads, read_width = padded.shape
     total_slices = launch.slices
 
     channels = 1 << (width - 1).bit_length()
-    chunks = -(-total_slices // windows.chunk_width(total_slices))
+    chunks = -(-total_slices // merged_mosaic.chunk_slices(total_slices, mosaic=family is not None))
     blocks = channels // block
     rows = batch * queries * heads
     launched = rows * blocks
@@ -357,35 +350,32 @@ def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget
         return cost.Work(), 0
     block_roles = _merge_block_roles(launch, block, target, family, epilogue)
 
-    fast = algebra.fast_merge_eligible(units)
-    pass_count = (2 if chunks > 1 else 1) if fast else 3
+    pass_count = 2 if chunks > 1 else 1
     passes = pass_count * chunks
     padded_item, stacked_item = padded.dtype.itemsize, stacked.dtype.itemsize
     if family is not None:
-        role0 = _merge_role_work(block_roles[0], chunks, fast=fast)
-        role1 = role0 if len(block_roles) == 1 else _merge_role_work(block_roles[1], chunks, fast=fast)
+        role0 = _merge_role_work(block_roles[0], chunks)
+        role1 = role0 if len(block_roles) == 1 else _merge_role_work(block_roles[1], chunks)
         row_work = role0 + emission.repeated(role1, blocks - 1) if blocks > 1 else role0
         emitted_total = emission.repeated(row_work, rows)
         cols = min(width, read_width)  # Mosaic masks each lane past the logical width.
         stats_writers = (0 if out_dtype is not None else 1 if len(block_roles) == 1
                          or block_roles[0].fixed.device_bytes > block_roles[1].fixed.device_bytes else blocks)
     else:
-        emitted_total = emission.repeated(_merge_role_work(block_roles[0], chunks, fast=fast), launched)
+        emitted_total = emission.repeated(_merge_role_work(block_roles[0], chunks), launched)
         cols = min(channels, read_width)  # Triton's BlockSpec stops at its physical extent.
         stats_writers = 0 if out_dtype is not None else 1
     padded_pass = rows * slices * cols * padded_item
     stacked_pass = rows * slices * blocks * 2 * stacked_item
-    pass_bytes = padded_pass + stacked_pass
     initial_bytes = rows * (width * padded_item + blocks * 2 * stacked_item) if extra_s else 0
-    read_bytes = ((padded_pass + pass_count * stacked_pass if fast else pass_count * pass_bytes)
-                  + initial_bytes)
+    read_bytes = padded_pass + pass_count * stacked_pass + initial_bytes
     side_bytes = sum(rows * (width if kind is Kind.OUTPUT else blocks) * spec.dtype.itemsize
                      for kind, spec in zip(output_kinds, output_specs, strict=True))
     out_item = padded_item if out_dtype is None else jnp.dtype(out_dtype).itemsize
     written = rows * (width * out_item + stats_writers * 2 * stacked_item)
     total_device_bytes = read_bytes + side_bytes + written
-    # A program's dependent passes each wait on chunk loads before the next (1 pass on single-chunk fast,
-    # 2 passes stats-then-values on multi-chunk fast, or 3 passes on compensated `merged_state_chunked`).
+    # A program's dependent passes each wait on chunk loads before the next (1 pass on one chunk, 2 passes
+    # stats-then-values on several, `means.merged_state_chunked`).
     waited = cost.Chain(whole_copies=float(passes), whole_copy_bytes=read_bytes / launched)
     # A Triton launch's per-slot slope (`_triton_slot_span`), the copies' path's alternative rather than
     # added to its waits.
@@ -420,10 +410,10 @@ TRITON_THREADS = emission.TRITON_WARPS * mgpu_utils.WARP_SIZE
 
 
 def _triton_slot_span(block: int, total_slices: int, *, passes: int = 3) -> float:
-    """A Pallas Triton merge's waited span across its dependent chunked `passes` (1 on single-chunk fast,
-    2 on multi-chunk fast stats-then-values, 3 on compensated `means.merged_state_chunked`), scaled by
+    """A Pallas Triton merge's waited span across its dependent chunked `passes` (1 on one chunk, 2
+    stats-then-values on several, `means.merged_state_chunked`), scaled by
     values-per-thread relative to 4 (`held / 4` above 4, `(held / 4) ** 0.27` below)."""
-    width = windows.chunk_width(total_slices)
+    width = merged_mosaic.chunk_slices(total_slices, mosaic=False)
     steps = float(passes * -(-total_slices // width) * width)
     held = block * width / TRITON_THREADS
     return steps * (held / 4 if held >= 4 else (held / 4) ** 0.27)
@@ -437,11 +427,12 @@ def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | Non
     return cost.launch_seconds(work, programs, target)
 
 
-def _candidate_blocks(width: int, total_slices: int) -> tuple[int, ...]:
+def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[int, ...]:
     """Legal power-of-two channel blocks for `width` and `total_slices`, largest first."""
     channels = 1 << (width - 1).bit_length()
+    chunk = merged_mosaic.chunk_slices(total_slices, mosaic=mosaic)
     blocks = tuple(block for block in (channels >> shift for shift in range(channels.bit_length()))
-                   if block * windows.chunk_width(total_slices) >= merged_mosaic.THREADS)
+                   if block * chunk >= merged_mosaic.THREADS)
     return blocks or (channels,)
 
 
@@ -451,8 +442,8 @@ def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str
     from dew.algebra import fusion
 
     call = launch.call
-    blocks = _candidate_blocks(call.width, launch.slices)
     family = targets.family(target.generation) if _uses_mosaic(target, merge) else None
+    blocks = _candidate_blocks(call.width, launch.slices, mosaic=family is not None)
     rows = 2 if family is not None else 1
     tiles = {block: max(block, 64) if family is not None else block for block in blocks}
     with generation.as_target(target):
@@ -565,7 +556,7 @@ class MergedPadded(tuning.KernelOp):
         launch, derived = self._planned(ba, target)
         if not report.refused(self, ba, derived, target):
             return derived
-        for block in _candidate_blocks(self.width, launch.slices):
+        for block in _candidate_blocks(self.width, launch.slices, mosaic=True):
             candidate = MergeConfig(block)
             if not report.refused(self, ba, candidate, target):
                 return candidate
@@ -625,7 +616,7 @@ def _launch(padded, stacked, *extra, units: windows.Units, queries: int, width: 
     init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
     has_initial = bool(init_args)
     total_slices = slices + int(has_initial)
-    chunk = windows.chunk_width(total_slices)
+    chunk = merged_mosaic.chunk_slices(total_slices, mosaic=False)
     tile = 1 << (whole(total_slices, chunk) - 1).bit_length()
     channels = 1 << (width - 1).bit_length()
     n_init = len(init_args)

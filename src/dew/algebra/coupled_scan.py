@@ -49,7 +49,6 @@ from jax import lax
 from jax.custom_batching import custom_vmap
 
 from dew.algebra import engine, linear_scan, scaled, terms
-from dew.algebra.contraction import subnormal_reader_scale
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
     _carry_type,
@@ -375,11 +374,6 @@ LOCAL_REACH = SUMS_REACH + 2048
 (`SUMS_REACH`) beside a float64 product's range and the chunk's tokens."""
 
 
-class _UnlandedRead(NamedTuple):
-    dots: scaled.Scaled
-    scale: scaled.Scaled
-
-
 class Chunked(NamedTuple):
     """A chunk's values that read no state (`_prepared`), its decayed sums scaled values (`_decayed_sums`)
     each brought into its term once, none divided by another's factor: the system's strictly lower part `L`
@@ -395,7 +389,7 @@ class Chunked(NamedTuple):
     corrections: jax.Array
     kept_before: scaled.Scaled
     momentum_before: scaled.Scaled
-    dots: jax.Array | _UnlandedRead
+    dots: jax.Array
     sums: scaled.Scaled
     kept_to: scaled.Scaled
     queries: jax.Array
@@ -420,12 +414,8 @@ def _prepared(first, second, lam, b, u, c, q, r, cut, *, base2: bool,
     overlaps = _summed(_outer, (c.T, b.T), (c.shape[0], b.shape[0]))
     lower = scaled.mul(overlaps, _sliced(before, (..., slice(1, None))))
     ends = _sliced(g, -1)
-    scale = subnormal_reader_scale(reader_scale, jnp.result_type(reader_scale, q))
-    if scale is None:
-        q = reader_scale * q
-        dots = q @ b.T
-    else:
-        dots = _UnlandedRead(_read(q, b.T), scaled.scaled(jnp.asarray(scale)))
+    q = reader_scale * q
+    dots = q @ b.T
     return Chunked(
         lower=lower, inputs=u, corrections=c, kept_before=_shifted(kept, 1.0),
         momentum_before=_sliced(before, (..., 0)), dots=dots, sums=_sliced(g, (..., slice(1, None))),
@@ -600,10 +590,6 @@ def _mapped(chunk: Chunked, state, w, issue=None):
     memory = scaled.mul(_read(chunk.queries, pair[0]), _column(chunk.kept_to))
     momentum = scaled.mul(_read(chunk.queries, pair[1]), _column(chunk.momentum))
     local = chunk.dots
-    if isinstance(local, _UnlandedRead):
-        scored = _weighted_dots(local.dots, w, weights)
-        against = scaled.mul(_sum(memory, momentum, scored), local.scale)
-        return scaled.landed(_sum(against, chunk.free))
     scored = _scored(chunk.queries, chunk.keys, local, w, weights)
     scores, flushed = _weighed(local, chunk.sums)
     running = (scaled.applied(chunk.queries @ pair[0], _column(chunk.kept_to))

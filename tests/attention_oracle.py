@@ -204,10 +204,11 @@ def attention_on_par(fused, reference, draw, label: str, *, keep=None, softcap=N
 
 
 def plain_merged(padded, stacked, *, rate: float, queries: int, width: int):
-    """Independent plain normalized merge of split decode slices (`padded`, `stacked`)."""
+    """Independent plain normalized merge of split decode slices (`padded`, `stacked`), as FlashAttention's
+    split-KV combine merges them: each slice's output by its weight's share of the weights' sum."""
     out = padded[:, :, :queries, :, :width]
     maxima, totals = (jnp.moveaxis(x[..., :queries], 1, 3) for x in (stacked[:, 0], stacked[:, 1]))
     top = jax.lax.stop_gradient(jnp.max(maxima, axis=1, keepdims=True))
     weights = jnp.exp((maxima - top) * rate) * totals
-    mass = jnp.sum(weights, axis=1)
-    return jnp.sum(weights[..., None] * out, axis=1) / jnp.where(mass > 0, mass, 1.0)[..., None]
+    mass = jnp.sum(weights, axis=1, keepdims=True)
+    return jnp.sum((weights / jnp.where(mass > 0, mass, 1.0))[..., None] * out, axis=1)

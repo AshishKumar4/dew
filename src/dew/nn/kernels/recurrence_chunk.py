@@ -345,11 +345,9 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     decode step's (`recurrence.read`), and a rated decay is taken on its declared domain, a contraction.
     A memory entering is read through its chunk's decays at their size while it lies within 2^96 of the
     values: past it, a decay that leaves fp32's normals (a chunk's prefix under 2^-126) reads it as zero, as
-    fla's chunked form does (row 2344). A decay a value takes alone, a chunk's span past
-    fp32's least normal, is kept as normal factors (`dew.algebra.scan._Split`, row 9660), while a
-    product's own range is fla's: a term whose factors meet a decay past the least normal one at a time
-    reads zero as fla's does. A call names a kernel through `generation.chosen`
-    alone, the recurrence template's 'mosaic_gpu' among them (row 959: the selectors decide every call). A
+    fla's chunked form does (row 2344). A decay past fp32's least normal reads zero as fla's does. A call
+    names a kernel through `generation.chosen` alone, the recurrence template's 'mosaic_gpu' among them
+    (row 959: the selectors decide every call). A
     coupled momentum (`recurrence.Hooks.coupled`) runs on the portable math alone (`recurrence_coupled`)."""
     given, query, key, value, g, beta, scale, dtype, work = _prologue_of(hooks, operands, dtype)
     state = operands.state

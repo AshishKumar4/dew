@@ -291,7 +291,7 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
                    issue, transition: bool, window) -> Prepared:
     """Prepare one chunk (or `window` segment) into its carry split and optional transition."""
     read = declaration if window is None else _unreset(declaration)
-    parts, held_scale = _token_parts(read, names, affine, chunk)
+    parts = _token_parts(read, names, affine, chunk)
     if window is not None:
         parts = _windowed(parts, window, readout_stride=read.readout_stride)
     exponent, *values = parts
@@ -304,21 +304,16 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
                                   affine.values_read, apart, affine.across is not None, affine.before,
                                   affine.erase is not None, readout_stride=stride)
     corrected = affine.correction is not None
-    if held_scale is not None:
-        split = _unlanded_split(extents, corrected=corrected, base2=affine.base2, scale=held_scale)
-        given, entering = (tokens, decays, entering, _token_factors(exponent, affine.base2)), None
-    else:
-        form = _form(extents, corrected, saturation)
-        # The largest values that read no state: operands of the function the carry reads.
-        held = _prepared(form, tokens, decays, issue or _issued)
-        given = (*_flat_decays(decays), *(tokens[name] for name in TOKENS), *held.values())
-        # A split is priced and traced in its own target, precision, numerics and mesh.
-        avals = tuple(jax.ShapeDtypeStruct(v.shape, v.dtype, weak_type=jax.typeof(v).weak_type)
-                      for v in given)
-        key = (setting.context(), affine.update, affine.readout, extents, avals)
-        split = _cache.holding(splits, key, lambda: _split(
-            declaration, names, chunk, affine, form, tuple(held), avals,
-            jax.ShapeDtypeStruct(shape, carried), extents.tokens, saturation), splits_held)
+    form = _form(extents, corrected, saturation)
+    # The largest values that read no state: operands of the function the carry reads.
+    held = _prepared(form, tokens, decays, issue or _issued)
+    given = (*_flat_decays(decays), *(tokens[name] for name in TOKENS), *held.values())
+    # A split is priced and traced in its own target, precision, numerics and mesh.
+    avals = tuple(jax.ShapeDtypeStruct(v.shape, v.dtype, weak_type=jax.typeof(v).weak_type) for v in given)
+    key = (setting.context(), affine.update, affine.readout, extents, avals)
+    split = _cache.holding(splits, key, lambda: _split(
+        declaration, names, chunk, affine, form, tuple(held), avals,
+        jax.ShapeDtypeStruct(shape, carried), extents.tokens, saturation), splits_held)
     across = _walked(tokens["E"], affine.base2) if extents.across else None
     prepared = Prepared((natural, split.prepare(*given, issue=issue or _issued)), split, corrected,
                         entering=entering, values_read=affine.values_read, across=across)
@@ -495,10 +490,8 @@ def _split_walked(declaration: Scan, names: Sequence[str], affine, chunk: Mappin
     return update_along, readout_only, dead_along, every, placeholders, readout_names, count
 
 
-def _token_parts(
-    declaration: Scan, names: Sequence[str], affine, chunk: Mapping,
-) -> tuple[tuple, np.floating | None]:
-    """A chunk's parts and its held subnormal reader scale, if any."""
+def _token_parts(declaration: Scan, names: Sequence[str], affine, chunk: Mapping) -> tuple:
+    """A chunk's parts, its reader scaled by the readout's scalar (`_with_reader_scale`)."""
     update_along, readout_only, dead_along, every, placeholders, readout_names, count = _split_walked(
         declaration, names, affine, chunk)
     stride = declaration.readout_stride
@@ -516,10 +509,7 @@ def _token_parts(
             lambda tok: _readout_at_token(names, affine, {**tok, **every, **readout_pad}),
             axis_size=count // stride)(readout_along)
         parts = (exponent, b, u, strength, c, q, r, across, erase)
-    reader = parts[1 + TOKENS.index("Q")]
-    held = contraction.subnormal_reader_scale(affine.reader_scale,
-                                              jnp.result_type(affine.reader_scale, reader))
-    return (parts if held is not None else _with_reader_scale(affine, parts)), held
+    return _with_reader_scale(affine, parts)
 
 
 def _with_reader_scale(affine, parts: tuple) -> tuple:
@@ -561,12 +551,11 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
     stride = declaration.readout_stride
     group = _apart(declaration, affine, count)
     updates, _ = _replay_tokens(updates, every)
-    # Only the update widens the carry. A subnormal reader scale needs split decays.
+    # Only the update widens the carry.
     parts = functools.partial(_at_token, declaration, names, affine)
-    z, b, u, strength, c, q, _, across, erase = jax.eval_shape(parts, _one_token(updates | readers | dead))
+    z, b, u, strength, c, _, _, across, erase = jax.eval_shape(parts, _one_token(updates | readers | dead))
     carried = _carry_type(h, *(part.dtype for part in (z, b, u, strength, c, across, erase)))
     scale = affine.reader_scale
-    split = contraction.subnormal_reader_scale(scale, jnp.result_type(scale, q.dtype)) is not None
     h = h.astype(carried)
 
     def advance(h, apart, step, t, emits):
@@ -585,15 +574,14 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
             entered = jnp.where(step[declaration.reset], 0.0, h)
         _, cut = vanished(z, affine.base2)
         h = jnp.where(cut[:, None], 0.0, h)
-        decay = (_token_factors(z, affine.base2) if split else
-                 jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
-        factors = jax.tree.map(lambda factor: factor[:, None], decay)
+        decay = jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],))
+        factors = decay[:, None]
         if affine.across is not None:
             h = h * _exp(affine.base2, across)[None, :]
         if group:
-            apart = _scaled(jnp.where(t % group == 0, h, jnp.where(cut[:, None], 0.0, apart)), factors)
+            apart = jnp.where(t % group == 0, h, jnp.where(cut[:, None], 0.0, apart)) * factors
         early = group or declaration.reads == "before"
-        h, output = _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split,
+        h, output = _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine,
                                  None if early else readout)
         if early and readout is not None:
             output = _read(apart if group else entered, readout[0], affine.values_read, scale) + readout[1]
@@ -625,8 +613,7 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
     return (outputs, h) if walked is None else (outputs, h, own)
 
 
-def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read: bool,
-                 readout: tuple | None = None):
+def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, readout: tuple | None = None):
     """Update the state and optionally emit a readout, keeping each precision split explicit."""
     scale, along = affine.reader_scale, affine.values_read
     if affine.before:
@@ -641,13 +628,13 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
         erased = (erase if affine.erase is not None else b)[:, None] * (strength * correction)[None, :]
         update = b[:, None] * u[None, :] - erased
         if readout is None:
-            return _scaled(h, factors) + update, None
+            return h * factors + update, None
         q, r = readout
-        if along or split_read:
-            h = _scaled(h, factors) + update
+        if along:
+            h = h * factors + update
             return h, _read(h, q, along, scale) + r
-        output = _read(h, _scaled(q, decay), along, scale) + _read(update, q, along, scale) + r
-        return _scaled(h, factors) + update, output
+        output = _read(h, q * decay, along, scale) + _read(update, q, along, scale) + r
+        return h * factors + update, output
     if not affine.per_key:
         # A correction only where the form has one: replayed absent (zero strength and reads), its transpose
         # still multiplied the memory's cotangent by the zero write key and summed it over the keys, so an
@@ -661,15 +648,14 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
         # one contraction over the state where a reduction of rounded products took a turned call's
         # forked log decay gradient past the token walk's (a read of the decayed reader instead
         # underflows a reader the state's magnitude rescues); exact float32, as the multiply it stands for.
-        transitioned = (_scaled(transition, factors) if split_read else
-                        lax.dot_general(transition, decay[0].astype(transition.dtype), (((), ()), ((), ())),
-                                        precision=EXACT_FLOAT32))
+        transitioned = lax.dot_general(transition, decay[0].astype(transition.dtype), (((), ()), ((), ())),
+                                       precision=EXACT_FLOAT32)
         h = transitioned + b[:, None] * u[None, :]
         if readout is None:
             return h, None
         return h, (_read(transitioned, readout[0], along, scale)
                    + _read((b, u), readout[0], along, scale) + readout[1])
-    decayed = _scaled(h, factors)
+    decayed = h * factors
     if affine.correction is not None:
         u = u - strength * jnp.sum(c[:, None] * decayed, axis=0)
     h = decayed + b[:, None] * u[None, :]
@@ -759,19 +745,19 @@ def _read_entering(declaration: Scan, chunk: Mapping, tokens: dict) -> tuple[dic
     return {**tokens, "Q": following, "R": jnp.zeros_like(tokens["R"])}, (readers[0], tokens["R"])
 
 
-def _entered(outputs, entering: tuple, values_read: bool, h, *, scale: float | np.floating = 1.0):
+def _entered(outputs, entering: tuple, values_read: bool, h):
     """A chunk's outputs whose tokens read the state entering them (`_read_entering`, its `entering`): the
     forms' outputs each the next token's, the first token's read of the state `h` entering the chunk before
     them, and every token's part free of the state added."""
     reader, free = entering
-    first = _read(h, reader, values_read, scale)
+    first = _read(h, reader, values_read, 1.0)
     return jnp.concatenate([first[None].astype(outputs.dtype), outputs[:-1]]) + free
 
 
 def _read(h, reader, values_read: bool, scale: float | np.floating, *, row_sum: bool = False):
     """A scaled read along the state's keys or values, its rank-one part contracted before it is formed."""
     # The coupled token's ordinary read is a sum of elementwise products, not a dot.
-    if row_sum and contraction.subnormal_reader_scale(scale, jnp.result_type(scale, reader)) is None:
+    if row_sum:
         return jnp.sum((scale * reader)[:, None] * h, axis=0)
     dtype = np.asarray(scale).dtype if isinstance(scale, np.floating) else None
     if isinstance(h, tuple):
@@ -900,23 +886,6 @@ def _looped_split(form: linear_scan.Form, held: tuple, values_read: bool, base2:
     the split's e-graph saturated and extracted whole: a 256-token chunk's 6,917 equations, 20 minutes, and
     egglog's extraction past Python's stack (row 7201)."""
     return _direct_split(lambda prepared, h: _chunk(form, held, values_read, base2, h, *prepared))
-
-
-def _unlanded_split(extents: linear_scan.Extents, *, corrected: bool, base2: bool,
-                    scale: float | np.floating) -> carry.Split:
-    """Keep a subnormal reader scale in each read, not in the prepared query vector."""
-    def run(prepared, prepared_state):
-        tokens, decays, entering, steps = prepared
-        across = _exp(base2, tokens["E"]) if extents.across else None
-        out, h = _looped(tokens, decays, prepared_state, tokens["U"], corrected=corrected,
-                         values_read=extents.values_read, apart=extents.apart, across=across,
-                         before=extents.before, erased=extents.erased,
-                         readout_stride=extents.readout_stride, reader_scale=scale, token_decays=steps)
-        if entering is not None:
-            out = _entered(out, entering, extents.values_read, prepared_state, scale=scale)
-        return out, h
-
-    return _direct_split(run)
 
 
 def _direct_split(ran: Callable) -> carry.Split:
@@ -1101,7 +1070,7 @@ def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Ca
         local = pairing is not None and _pairing_role(pairing[0]) == "scores"
         value = issue("readout_local" if local else "apply", of(args[0]), of(args[1]))
     elif (args := terms.args_of(node, Chunk.written)) is not None:
-        value = issue("carry", _scaled(of(args[0]), of(args[2])).T, of(args[1]))
+        value = issue("carry", (of(args[0]) * of(args[2])).T, of(args[1]))
     elif (args := terms.args_of(node, Chunk.doubled)) is not None:
         # Differentiated by its own rule where Dew's products make it (`_lowered`); a mainloop's are forward.
         value = _lowered(of(args[0])) if issue is _issued else _doubled(of(args[0]), issue)
@@ -1126,10 +1095,10 @@ def _elementwise(node, of: Callable):
         value, decay = (of(args[1]), of(args[0])) if first_decays else (of(args[0]), of(args[1]))
         # A decay across a document's start (`_crossed`) takes its factor out by select before the product,
         # so a memory past the largest read before its reset is no 0 times inf, nor its gradient (row 8560);
-        # a live span's that underflows multiplies as the recurrence does, a split decay's factors in turn.
+        # a live span's that underflows multiplies as the recurrence does.
         if first_decays or terms.args_of(args[1], Chunk.decay) is not None:
-            value = jnp.where(_crossed(decay.first if isinstance(decay, _Split) else decay), 0.0, value)
-        return _scaled(value, decay)
+            value = jnp.where(_crossed(decay), 0.0, value)
+        return value * decay
     if (args := terms.args_of(node, Chunk.plus)) is not None:
         return of(args[0]) + of(args[1])
     if (args := terms.args_of(node, Chunk.minus)) is not None:
@@ -1138,18 +1107,15 @@ def _elementwise(node, of: Callable):
         # A state carried across a document's start taken out by select before its decay, as `times` takes
         # a read's: a memory past the largest before the reset is no 0 times inf.
         whole = of(args[1])
-        crossed = _crossed(whole.first if isinstance(whole, _Split) else whole)
-        state = jnp.where(crossed[:, None], 0.0, of(args[0]))
-        return _scaled(state, jax.tree.map(lambda x: x[:, None], whole))
+        return jnp.where(_crossed(whole)[:, None], 0.0, of(args[0])) * whole[:, None]
     if (args := terms.args_of(node, Chunk.columns)) is not None:
-        return _scaled(of(args[0]), jax.tree.map(lambda x: x[None, :], of(args[1])))
+        return of(args[0]) * of(args[1])[None, :]
     return None
 
 
 def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, values_read: bool = False,
             apart: int = 0, across=None, before: bool = False, erased: bool = False,
-            readout_stride: int = 1, reader_scale: float | np.floating | None = None,
-            token_decays: _Split | None = None):
+            readout_stride: int = 1):
     """The token loop over the chunk, a scan of one token's step (its decay `exp(z_t)` the pair of it and the
     token before, `between[t, t - 1]`, the first's `entering[0]`): its outputs, a row a token (or every
     `readout_stride` updates), and the state it leaves, each token's read apart from its group's writes where
@@ -1159,19 +1125,14 @@ def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, val
     B, s, C, Q, R = (tokens[name] for name in ("B", "s", "C", "Q", "R"))
     A = tokens["A"] if erased else B
     count = B.shape[0]
-    if token_decays is None:
-        between = decays.between[jnp.arange(1, count), jnp.arange(count - 1)]
-        first = _scaled(1.0, jax.tree.map(lambda x: x[:1], decays.entering))
-        stepped = jnp.concatenate([first, between])
-    else:
-        stepped = token_decays
-    leading = stepped.first if isinstance(stepped, _Split) else stepped
+    between = decays.between[jnp.arange(1, count), jnp.arange(count - 1)]
+    stepped = jnp.concatenate([decays.entering[:1], between])
     # A decay along the values too (each token's gates [C, V]).
-    valued = jnp.ones((count, values.shape[-1]), leading.dtype) if across is None else across
-    h = h.astype(_carry_type(h, leading, B, values, s, C, valued, A))
+    valued = jnp.ones((count, values.shape[-1]), stepped.dtype) if across is None else across
+    h = h.astype(_carry_type(h, stepped, B, values, s, C, valued, A))
     # The decays a token back, cut where a document starts alone (`_decays_value`): what a correction reading
     # the state a token enters reads it through.
-    back = jnp.concatenate([_scaled(1.0, jax.tree.map(lambda x: x[:1], decays.entering_before)),
+    back = jnp.concatenate([decays.entering_before[:1],
                             decays.between_before[jnp.arange(1, count), jnp.arange(count - 1)]])
 
     def update_state(carry, token):
@@ -1183,11 +1144,10 @@ def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, val
                    if corrected and before else None)
         # A cut key's state selected out before its decay, so a memory past the largest before a document's
         # start is no 0 times inf.
-        leading = decay.first if isinstance(decay, _Split) else decay
-        h = jnp.where(_crossed(leading)[:, None], 0.0, h)
-        factors = jax.tree.map(lambda part: part[:, None], decay)
-        held = _scaled(jnp.where(index % apart == 0, h, held) if apart else h, factors)
-        h = _scaled(h, factors) * along[None, :]
+        h = jnp.where(_crossed(decay)[:, None], 0.0, h)
+        factors = decay[:, None]
+        held = (jnp.where(index % apart == 0, h, held) if apart else h) * factors
+        h = h * factors * along[None, :]
         if corrected:
             h = h - strength * a[:, None] * (_portable(c[None, :], h) if entered is None else entered)
         h = h + b[:, None] * value[None, :]
@@ -1196,11 +1156,8 @@ def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, val
     def read_state(carry, q, r):
         h, held, _ = carry
         read_from = held if apart else h
-        if reader_scale is not None:
-            read = _read(read_from, q, values_read, reader_scale)
-        else:
-            read = (_portable(read_from, q[:, None])[:, 0] if values_read
-                    else _portable(q[None, :], read_from)[0])
+        read = (_portable(read_from, q[:, None])[:, 0] if values_read
+                else _portable(q[None, :], read_from)[0])
         return read + r
 
     updates = (stepped, B, s, C, values, valued, A, back)
@@ -1345,14 +1302,6 @@ def _pair_sum(factors: tuple[jax.Array, ...]) -> jax.Array:
     return ratios.ratio(list(factors), form)
 
 
-def _tiny_factor(operand, decay, product):
-    def nonzero(value):
-        _, _, exponent, fraction = float_bits.raw_fields(value)
-        return (exponent != 0) | (fraction != 0)
-
-    return (jnp.abs(product) < jnp.finfo(product.dtype).tiny) & nonzero(operand) & nonzero(decay)
-
-
 def _pair_factors(left, right, decay, after):
     """Contract channels first; a crossed key contributes neither a value nor a tangent."""
     left, right = (jnp.moveaxis(part, -1, 0) for part in (left, right))
@@ -1390,16 +1339,12 @@ def _exact_pairs(groups: tuple[tuple, ...]) -> tuple[jax.Array, ...]:
     return tuple(jnp.split(summed, edges, axis=-3))
 
 
-def _ordinary_pairs(left, right, decay, after) -> tuple[jax.Array, jax.Array]:
-    """One group's pairs by a dot of its decayed factors, and whether a decayed factor flushed
-    (`_tiny_factor`), which the exact sum then decides (`_pair_dispatch`)."""
+def _ordinary_pairs(left, right, decay, after) -> jax.Array:
+    """One group's pairs by a dot of its decayed factors, as a reference forms them: a decayed factor that
+    flushes is the reference's flush."""
     if after is None:
-        decayed = right[..., None, :, :] * decay
-        tiny = jnp.any(_tiny_factor(right[..., None, :, :], decay, decayed))
-        return contraction.portable_einsum("...ik,...ijk->...ij", left, decayed), tiny
-    leading, trailing = left * decay, right * after
-    tiny = jnp.any(_tiny_factor(left, decay, leading)) | jnp.any(_tiny_factor(right, after, trailing))
-    return contraction.portable_einsum("...ik,...jk->...ij", leading, trailing), tiny
+        return contraction.portable_einsum("...ik,...ijk->...ij", left, right[..., None, :, :] * decay)
+    return contraction.portable_einsum("...ik,...jk->...ij", left * decay, right * after)
 
 
 def _exact_groups(*groups) -> tuple:
@@ -1419,11 +1364,11 @@ def _exact_group(left, right, decay, after):
 
 @custom_vmap
 def _pair_dispatch(*groups):
-    ordinary, flushed = zip(*(_ordinary_pairs(*group) for group in groups), strict=True)
+    ordinary = tuple(_ordinary_pairs(*group) for group in groups)
     # A dot can overflow one channel before another cancels it. Keep the ordinary finite path, but let the
-    # existing scaled sum decide any group's nonfinite result or flushed pre-product, every group's at once.
-    repair = functools.reduce(jnp.logical_or, (tiny | jnp.any(~jnp.isfinite(pairs))
-                                               for pairs, tiny in zip(ordinary, flushed, strict=True)))
+    # existing scaled sum decide any group's nonfinite result, every group's at once: the default's
+    # finiteness.
+    repair = functools.reduce(jnp.logical_or, (jnp.any(~jnp.isfinite(pairs)) for pairs in ordinary))
     return lax.cond(repair, lambda: _exact_pairs(groups), lambda: tuple(ordinary))
 
 
@@ -1434,7 +1379,7 @@ _portable_pairs = bind(Statement("test_a_decayed_pair_holds_its_derivatives", me
                        Realization(_pair_dispatch))
 """Pairs `sum_k left_ik right_jk decay_ijk` (or `left_ik decay_ik right_jk after_jk` where `after` is
 given) of each of its groups `(left, right, decay, after)`, a tuple of each group's: a dot of the decayed
-factors, or where any group's flushes a decayed factor or ends nonfinite, every group's exact sum in one
+factors, or where any group's ends nonfinite, every group's exact sum in one
 (`_exact_pairs`); each group's tangent its own exact sum's (`_exact_groups`)."""
 
 
@@ -1776,146 +1721,76 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
     return unlaid(high), unlaid(low)
 
 
-class _Split(NamedTuple):
-    """A decay `exp(x)` as three factors, each a normal float32 or one: `first`, `exp(max(x, -L))`, `second`,
-    `exp(max(x - first's, -L))`, and `rest`, the remainder's (`L` its dtype's least normal's exponent,
-    `_normal_floor`; `_exponents`), applied in turn (`_scaled`): each at most 1, so a value's product with
-    them falls monotonically to its own. A decay alone past fp32's least normal (three gates of -40,
-    `e^-120`) never zeroes a write of 2^100 whose decayed value (`e^-51`) is normal (row 9660), nor one past
-    two normal factors' reach (2^-252: three gates of -58.375, `e^-175.125`) a state of 2^127 whose decayed
-    value (`e^-87.09`, 1.5e-38) is normal, where two factors' second was subnormal and flushed to zero.
-    Three normal factors reach 2^-378, past any finite value's way to a nonzero float32 (2^-277)."""
-
-    first: jax.Array
-    second: jax.Array
-    rest: jax.Array
-
-
 class _Decays(NamedTuple):
     """A chunk's decays from its tokens' exponents (`_decays_of`), each per key: `entering`, the decay from
     the chunk's start through each token, `exp(G_i)`; `to_last`, from after each token to the chunk's end,
-    `exp(G_last - G_j)`; `whole`, the chunk's, `exp(G_last)`, each a decay a value takes alone (`_Split`);
-    `between`, from after token `j` through token `i`, `exp(G_i - G_j)` for `j <= i` and zero above the
-    diagonal, which pairs take beside their reads; and `entering_before` and `between_before`, `entering`'s
-    and `between`'s a token back, through the token before each (`exp(G_{i-1})`, one at the first;
-    `exp(G_{i-1} - G_j)` for `j < i`), as corrections reading the state a token enters read them
-    (`linear_scan.Parts.before`): shifted from them, never a token's exponent taken away."""
+    `exp(G_last - G_j)`; `whole`, the chunk's, `exp(G_last)`; `entering_before`, `entering`'s a token back,
+    through the token before each (`exp(G_{i-1})`, one at the first); `between`, from after token `j`
+    through token `i`, `exp(G_i - G_j)` for `j <= i` and zero above the diagonal, which pairs take beside
+    their reads; and `between_before`, its a token back (`exp(G_{i-1} - G_j)` for `j < i`), as corrections
+    reading the state a token enters read them (`linear_scan.Parts.before`): shifted from them, never a
+    token's exponent taken away. Each one exponential, as a reference's decay is: a decay past the format's
+    least normal flushes what it multiplies."""
 
-    entering: _Split
-    to_last: _Split
-    whole: _Split
+    entering: jax.Array
+    to_last: jax.Array
+    whole: jax.Array
+    entering_before: jax.Array
     between: jax.Array
-    entering_before: _Split
     between_before: jax.Array
 
 
-DECAYS = len(_Split._fields) * 4 + 2
-"""The chunk function's leading operands: its decays (`_flat_decays`' leaves: `entering`, `to_last`, `whole`
-and `entering_before` each a split's factors, then `between` and `between_before`), its tokens' values
+DECAYS = len(_Decays._fields)
+"""The chunk function's leading operands: its decays (`_Decays`' fields in order), its tokens' values
 after."""
 
 
 def _flat_decays(decays: _Decays) -> tuple:
-    """`decays`' arrays in the chunk function's order (`DECAYS` of them): each split decay's two factors,
-    `entering`, `to_last`, `whole` and `entering_before`, then `between` and `between_before`."""
-    return (*decays.entering, *decays.to_last, *decays.whole, *decays.entering_before, decays.between,
-            decays.between_before)
+    """`decays`' arrays in the chunk function's order (`DECAYS` of them)."""
+    return tuple(decays)
 
 
 def _decays_from(leaves: Sequence) -> _Decays:
     """`_flat_decays`' arrays as their decays."""
-    width = len(_Split._fields)
-    entering, to_last, whole, before = (_Split(*leaves[at * width:(at + 1) * width]) for at in range(4))
-    return _Decays(entering, to_last, whole, leaves[4 * width], before, leaves[4 * width + 1])
+    return _Decays(*leaves)
 
 
-def _scaled(value, decay):
-    """`value` times a decay (`_Split`'s factors in turn, else the array)."""
-    for factor in decay if isinstance(decay, _Split) else (decay,):
-        value = value * factor
-    return value
-
-
-def _normal_floor(dtype, base2: bool) -> float:
-    """The least exponent whose decay (`exp`, or `exp2` with `base2`) is a normal number of `dtype`."""
-    return math.ceil(math.log(float(jnp.finfo(dtype).tiny)) / (math.log(2.0) if base2 else 1.0))
-
-
-def _exponents(exponent, floor: float) -> tuple:
-    """`exponent` (at most 0) as `_Split`'s three, each held from below at `floor` but the last (the rest),
-    summing to it exactly (each a difference of a multiple of `exponent`'s ulp and an integer `floor`, its
-    magnitude at most `exponent`'s)."""
-    first = jnp.maximum(exponent, floor)
-    second = jnp.maximum(exponent - first, floor)
-    return first, second, exponent - first - second
-
-
-def _token_factors(exponent, base2: bool) -> _Split:
-    live, cut = vanished(exponent, base2)
-    if not base2:
-        return _factors(base2, live, ~cut)
-    # A native exp2 at the least normal can round below it before multiplying the state.
-    # Put back an exact integral power after exponentiating just the fractional remainder.
-    def formed(part):
-        power = jnp.floor(part)
-        return _exp(base2, part - power) * float_bits.exact_power2(power.astype(jnp.int32), part.dtype)
-
-    first, second, rest = map(formed, _exponents(live, jnp.finfo(exponent.dtype).minexp))
-    return _Split(jnp.where(cut, -0.0, first), second, rest)
-
-
-def _factors(base2: bool, exponent, kept) -> _Split:
-    """`exp(exponent)` (`exp2` where `base2`) as its factors (`_Split`, `_exponents`) where `kept`, else a
-    crossed decay's negative zero (`_crossed`) and ones; each exponent masked before its exponential."""
-    exponent = jnp.where(kept, exponent, 0.0)
-    first, *rest = (_exp(base2, part) for part in _exponents(exponent, _normal_floor(exponent.dtype, base2)))
-    return _Split(jnp.where(kept, first, -0.0), *(jnp.where(kept, factor, 1.0) for factor in rest))
+def _kept_decay(base2: bool, exponent, kept) -> jax.Array:
+    """`exp(exponent)` (`exp2` where `base2`) where `kept`, else a crossed decay's negative zero
+    (`_crossed`); the exponent masked before its exponential."""
+    return jnp.where(kept, _exp(base2, jnp.where(kept, exponent, 0.0)), -0.0)
 
 
 def scaled_exp(value, exponent):
     """`value` times `exp(exponent)`, `exponent` in natural units and at most 0 (a decay's: a walk's, a
-    span's): the factor applied as three in turn (`_Split`'s, `_exponents`), the first two held at fp32's
-    least normal exponent and the last the rest, each to fp32's rounding (`precision.accurate_exp`), so the
-    product falls monotonically to the value's decayed one and keeps it where that is normal (row 9660: a
-    decay of `e^-120` takes 2^100 to `e^-51`, which one exponential's underflow zeroed); an exponent of -inf
-    zeroes a finite value and keeps a NaN or an infinite one NaN. Its derivatives are the
+    span's): one exponential to fp32's rounding (`precision.accurate_exp`), as a reference decays a value; an
+    exponent of -inf zeroes a finite value and keeps a NaN or an infinite one NaN. Its derivatives are the
     algebra's (`_scaled_exp`): the value's tangent and cotangent decayed alike, and the exponent's the
     direction or the cotangent times the decayed value, as the plain formula's."""
     return _scaled_exp(value, exponent)
 
 
 def _scaled_exp_value(value, exponent):
-    """`scaled_exp`'s value: the factors applied in turn, the exponent split in its own dtype, or in the
-    product's where that is wider (an operand of another dtype, the product's as its arithmetic makes it),
-    widened to it first: a wider value's decay split in a 16-bit exponent's dtype rounded to zero a factor its
+    """`scaled_exp`'s value: the value times its decay, the exponential taken in the exponent's dtype, or in
+    the product's where that is wider (an operand of another dtype, the product's as its arithmetic makes
+    it), widened to it first: a wider value's decay in a 16-bit exponent's dtype rounded to zero a factor its
     product keeps (the 2026-11-27 audit's K01)."""
     exponent = exponent if isinstance(exponent, jax.Array) else jnp.asarray(exponent)
     held = value if isinstance(value, jax.Array) else jnp.asarray(value)
-    split = exponent.dtype
-    if held.dtype != split:
-        # The product's own type with its first factor as the split makes it (`_by_first`: a TPU's
-        # exponential strong, a weak pair of one dtype keeping it, which `jnp.result_type` reads as the
-        # current default's, a factor its floor promotes), its real lane: the exponent stays real.
-        product = jnp.finfo(jax.eval_shape(_by_first, held, exponent).dtype).dtype
-        if product.itemsize > split.itemsize:
-            # Weak where the exponent is: its factors' type in the product is the parent's.
+    if held.dtype != exponent.dtype:
+        # The product's own type (`_by_exp`: a TPU's exponential strong, a weak pair of one dtype keeping
+        # it, which `jnp.result_type` reads as the current default's), its real lane: the exponent stays real.
+        product = jnp.finfo(jax.eval_shape(_by_exp, held, exponent).dtype).dtype
+        if product.itemsize > exponent.dtype.itemsize:
+            # Weak where the exponent is: its factor's type in the product is the parent's.
             exponent = lax_internal._convert_element_type(exponent, product,
                                                           weak_type=jax.typeof(exponent).weak_type)
-            split = product
-    for part in _exponents(exponent, _normal_floor(split, base2=False)):
-        value = _by_exp(value, part)
-    return value
-
-
-def _by_first(value, exponent):
-    """`value` by the first of `exponent`'s factors split at its own dtype's floor (`_exponents`), as
-    `scaled_exp` applies it: the type its product has (one callable, so its type trace is reused)."""
-    return _by_exp(value, _exponents(exponent, _normal_floor(exponent.dtype, base2=False))[0])
+    return _by_exp(value, exponent)
 
 
 def _by_exp(value, exponent):
-    """`value` by `exponent`'s exponential as `scaled_exp`'s factors multiply it: the type their product has
-    (`_scaled_exp_value`'s)."""
+    """`value` by `exponent`'s exponential (`scaled_exp`'s product): the type it has (one callable, so its
+    type trace is reused)."""
     return value * accurate_exp(exponent)
 
 
@@ -1976,7 +1851,7 @@ algebra's, so no grouping of two directions and a factor leaves the range where 
 _scaled_exp = bind(Statement("test_scaled_exp_holds_every_order",
                              meaning=lambda value, exponent: _decayed_ratio(((0,),), exponent, value)),
                    Realization(_scaled_exp_value))
-"""`scaled_exp`'s rule: its value the factors applied in turn (`_scaled_exp_value`), bound to its meaning,
+"""`scaled_exp`'s rule: its value the decayed product (`_scaled_exp_value`), bound to its meaning,
 one decayed value (`_decayed_ratio`), every derivative the algebra's: the value's direction and cotangent
 decayed by the same factors, the exponent's times the decayed value as one decayed product's, as the plain
 formula's (row 13750: finite wherever it is)."""
@@ -2126,10 +2001,8 @@ def _walked(exponents, base2: bool) -> jax.Array:
 
 
 def _vanished_walk(dtype) -> float:
-    """A walk's vanished decay in natural units: twice its dtype's vanished exponent (`vanishing`), so its
-    factors applied in turn (`scaled_exp`) are zero, where a walk's decay of `e^-120` (three gates of -40)
-    takes a state of 2^100 to a normal `e^-51`, which a floor at the vanished exponent itself (-105) zeroed
-    (row 9660); its last factor at it normal (`e^-36` in fp32), so every decay above it is kept."""
+    """A walk's vanished decay in natural units: twice its dtype's vanished exponent (`vanishing`), past
+    every decay it keeps, its exponential (`scaled_exp`) zero."""
     return 2.0 * vanishing(dtype, base2=False)
 
 
@@ -2157,13 +2030,13 @@ def _decays_value(exponents, base2: bool) -> _Decays:
     # unselected infinite and its derivative's zero times it NaN), and its decay negative zero, which no
     # exponential is (`_crossed`).
     between = jnp.where(joined, _exp(base2, pairs), -0.0)
-    entering = _factors(base2, prefix, started)
-    return _Decays(entering=entering, to_last=_factors(base2, suffix, ending),
-                   whole=_factors(base2, total, started[-1]), between=between,
+    entering = _kept_decay(base2, prefix, started)
+    return _Decays(entering=entering, to_last=_kept_decay(base2, suffix, ending),
+                   whole=_kept_decay(base2, total, started[-1]), between=between,
                    # A token back, `entering`'s and `between`'s shifted a row: through the tokens before the
                    # reader's alone, so a key whose decay vanishes at the reader is read whole (a document's
                    # start cuts them where the walk declares its resets, `_started`).
-                   entering_before=_Split(*(_back(factor, first=1.0) for factor in entering)),
+                   entering_before=_back(entering, first=1.0),
                    between_before=_back(between, first=-0.0))
 
 
@@ -2218,9 +2091,7 @@ def _started(decays: _Decays, resets) -> _Decays:
     if resets is None:
         return decays
     at = jnp.asarray(resets, bool)[:, None]
-    entering = decays.entering_before
-    return decays._replace(entering_before=_Split(jnp.where(at, -0.0, entering.first),
-                                                  *(jnp.where(at, 1.0, factor) for factor in entering[1:])),
+    return decays._replace(entering_before=jnp.where(at, -0.0, decays.entering_before),
                            between_before=jnp.where(at[:, None], -0.0, decays.between_before))
 
 

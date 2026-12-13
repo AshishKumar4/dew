@@ -1,4 +1,4 @@
-"""Windowed compensated summation over scaled double-float terms (`dew.algebra.means`, `ratios`).
+"""Windowed compensated summation over scaled double-float terms (`dew.algebra.ratios`).
 
 Each summand is formed as a double float at a power of two (`_product`) and summed a window at a time from
 the largest summands down (`_windows`, `_streamed`), so terms spanning more than the format's range cancel

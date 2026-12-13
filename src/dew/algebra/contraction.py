@@ -1,7 +1,6 @@
 """Scaled multilinear contractions (`scaled_contract`): a scalar times an einsum of operands, bound to its
 meaning, the contraction as a ratio of its operands with the scalar its coefficient (`contracted_ratio`),
-whose every derivative and transpose the algebra derives a ratio again, so a subnormal scale is held apart as
-an unlanded factor at every order, as `dew.algebra.scan` reads states."""
+whose every derivative and transpose the algebra derives a ratio again, as `dew.algebra.scan` reads states."""
 
 from __future__ import annotations
 
@@ -21,13 +20,6 @@ def portable_einsum(subscripts: str, *operands):
     from dew.nn.kernels import recurrence_algebra
 
     return recurrence_algebra.portable_einsum(subscripts, *operands)
-
-
-def subnormal_reader_scale(scale: float | np.floating, dtype) -> np.floating | None:
-    """The typed scale to hold apart if multiplying it into the reader could flush it."""
-    if jnp.issubdtype(dtype, jnp.floating) and 0 < abs(float(scale)) < float(jnp.finfo(dtype).tiny):
-        return dtype.type(scale)
-    return None
 
 
 def contracted_ratio(axes: Sequence[str], output: str, operands: tuple, scale, dtype, *,
@@ -59,10 +51,9 @@ def contracted_ratio(axes: Sequence[str], output: str, operands: tuple, scale, d
 @functools.cache
 def scaled_contract(subscripts: str, scale: float | np.floating,
                     scale_dtype: np.dtype | None) -> Callable:
-    """A multilinear contraction times `scale`: its value an einsum with the scale on its first operand, or
-    its ratio where that would flush the scale (`subnormal_reader_scale`); bound to its meaning, the ratio
-    (`contracted_ratio`), every derivative the algebra's. Equal-valued literals of different dtypes
-    promote differently, so the cache keeps their dtype too."""
+    """A multilinear contraction times `scale`: its value an einsum with the scale on its first operand;
+    bound to its meaning, the ratio (`contracted_ratio`), every derivative the algebra's. Equal-valued
+    literals of different dtypes promote differently, so the cache keeps their dtype too."""
     from dew.nn.sharding import varied_alike
 
     inputs, output = subscripts.split("->")
@@ -74,8 +65,6 @@ def scaled_contract(subscripts: str, scale: float | np.floating,
 
     def value(*operands):
         factor = scale if scale_dtype is None else jnp.asarray(scale, dtype=scale_dtype)
-        if subnormal_reader_scale(scale, jnp.result_type(factor, operands[0])) is not None:
-            return contracted_ratio(axes, output, operands, scale, promoted(operands))
         return portable_einsum(subscripts, factor * operands[0], *operands[1:])
 
     def meaning(*operands):
