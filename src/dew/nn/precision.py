@@ -1212,10 +1212,11 @@ def configured_precision(precision: jax.lax.PrecisionLike, *, exact: bool = Fals
 
 def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = None) -> jax.lax.PrecisionLike:
     """The precision a product of `dtype` operands takes: the one stated, JAX's configured one where
-    none is, and for bf16 operands at the default precision the algorithm that keeps a bf16 dot bf16
-    in both directions. A caller that asked for more than the default keeps what it asked for, and so
-    does a run whose configured level asks for more where the call states none (a run's
-    `Numerics.matmul`, `generation.run_precision`), and a GPU older than sm80, which rejects the
+    none is, and for bf16 operands at no more than the default precision ('tensorfloat32' among it,
+    `asks_default_precision`) the algorithm that keeps a bf16 dot bf16 in both directions. A caller
+    that asked for more ('highest') keeps what it asked for, and so does a run whose configured level
+    asks for more where the call states none (a run's `Numerics.matmul`, `generation.run_precision`),
+    and a GPU older than sm80, which rejects the
     algorithm at run time (`dew.nn.kernels.generation.BF16_GPU`). A configured dot algorithm preset is
     no level a run picks but how dots that state none sum (check 1's arms state F32_F32_F32), which the
     algorithm's fp32 sums already are, so it keeps the algorithm."""
@@ -1223,7 +1224,7 @@ def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = No
     presets = set(jax.lax.DotAlgorithmPreset.__members__)
     if not precision_names(precision) and precision_names(asked) & presets:
         asked = None
-    if dtype is None or jnp.dtype(dtype) != jnp.bfloat16 or not asks_default_precision(asked):
+    if dtype is None or jnp.dtype(dtype) != jnp.bfloat16 or not asks_default_precision(asked, dtype=dtype):
         return precision
     # Imported here: dew.nn.kernels imports this module.
     from .kernels.generation import bf16_dot_runs
@@ -1974,8 +1975,9 @@ def capped_logits(logits: jax.Array, softcap, temperature: float = 1.0) -> jax.A
 
 def head_product(subscripts: str, hidden: jax.Array, head: jax.Array,
                  precision: PrecisionLike = None, *, compute: DTypeLike | None = None) -> jax.Array:
-    """Compute vocabulary logits with at least fp32 accumulation. At default bf16 precision both
-    operands, logits and the logit cotangent round to bf16. Otherwise multiply fp32 or wider
+    """Compute vocabulary logits with at least fp32 accumulation. With bf16 states at the default
+    precision or 'tensorfloat32' (`rounds_to_bf16`) both operands, logits and the logit cotangent round
+    to bf16. Otherwise multiply fp32 or wider
     states by the head as stored. Set `compute` if states arrived in a different dtype, and
     `matmul_precision='highest'` for fp32 logits across layouts or a mesh change."""
     if rounds_to_bf16(hidden.dtype if compute is None else compute, precision):

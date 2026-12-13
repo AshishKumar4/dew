@@ -37,11 +37,25 @@ def _name(precision: str | jax.lax.Precision | jax.lax.DotAlgorithmPreset | jax.
     return jax.lax.Precision(precision).name
 
 
-def asks_default_precision(precision: jax.lax.PrecisionLike, *, configured: bool = False) -> bool:
+def asks_default_precision(precision: jax.lax.PrecisionLike, *, configured: bool = False,
+                           dtype: DTypeLike | None = None) -> bool:
     """Whether `precision` asks for no more than the default. With
     `configured`, an unset precision reads `jax_default_matmul_precision`,
-    the default a product without one gets."""
-    return precision_names(effective_precision(precision) if configured else precision) <= {'DEFAULT'}
+    the default a product without one gets. With a 16-bit float `dtype`, the
+    operands of the product asked, 'tensorfloat32' (HIGH) asks no more either:
+    a level states how an fp32 operand rounds, and HIGH's rounding (TF32 on a
+    GPU, three bf16 passes on a TPU) holds a 16-bit operand whole, so its
+    product is the default's; 'highest' is the one level a 16-bit product
+    reads as an ask for fp32 (a vocabulary head's fp32 logits)."""
+    names = precision_names(effective_precision(precision) if configured else precision)
+    return names <= ({'DEFAULT', 'HIGH'} if dtype is not None and half(dtype) else {'DEFAULT'})
+
+
+def half(dtype: DTypeLike) -> bool:
+    """Whether `dtype` is a 16-bit float (bfloat16, float16), whose products the kernels multiply exactly
+    into fp32."""
+    dtype = jnp.dtype(dtype)
+    return jnp.issubdtype(dtype, jnp.floating) and dtype.itemsize == 2
 
 
 def effective_precision(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLike:
