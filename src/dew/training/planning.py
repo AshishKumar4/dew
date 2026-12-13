@@ -1054,7 +1054,7 @@ class Jump(NamedTuple):
     freed: int
     short: int
     coarsest: int = 0
-    """Its walk's lowest split past a fit: above the finest below `first` every process priced short."""
+    """Its walk's lowest split past a fit: above the finest below `first` a process priced short."""
 
 
 class Lower(Protocol):
@@ -2382,9 +2382,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # The first place every process reads as fitting that no compile asked, a jump's miss among them.
         unasked = [(at, index) for at, index in common if places[at] not in self.asked]
         at, index = unasked[0] if unasked else common[0]
-        # Below its split, the finest every process priced and none read as clearing the shortfall.
-        unfit = set.intersection(*(set(map(tuple, each)) for each in self.gather(sorted(seen)))) - {*common}
-        coarsest = max((split + 1 for place, split in unfit if place == at and split < index), default=0)
+        # Below its split, the finest a process priced it short at, where a compile misses on that process.
+        below = sorted(split for place, split in seen - quotes.keys() if place == at and split < index)
+        coarsest = max((max(each, default=-1) for each in self.gather(below)), default=-1) + 1 if index else 0
         jump = places[at]
         self.at(jump)
         frees, priced_at, short = quotes[(at, index)]
