@@ -130,7 +130,7 @@ def _levels_above(query, key, value, g, weights, *, within):
     to that chunk's start and rounded once (`kv.to(b_q.dtype)`), each query times its level weight rounded
     (`b_l * b_q`), the read decayed within its chunk after its product, the products the tensor cores' over
     fp32 sums, the scale the caller's at the output (`SCALE`); a row padded to whole top-level blocks with
-    tokens no output keeps. Each chunk's decays are its own compensated sums (`_half_decays`), applied as a
+    tokens no output keeps. Each chunk's decays are its own sums (`_half_decays`), applied as a
     decay a value takes alone (`scan.scaled_exp`), a value through a vanished one zero and a read through
     one selected out. A level-8 write of `2^-60` under a key of `2^100`, decayed by `e^-80` across the next
     chunk, is kept as fla keeps it, where its whole decay on the value before its key rounded to zero."""
@@ -411,30 +411,21 @@ def _dropped(exponent):
     return jax.lax.stop_gradient(scan.scaled_exp(largest, exponent)) == 0
 
 
-def _half_sums(live, *, reverse: bool):
-    """`live`'s prefix sums along a half's tokens (axis 2; suffix sums where `reverse`): fp32's plain
-    cumulative sum in the fast forms (`generation.numerics`), fla's chunked cumsum's; a compensated sum
-    (`scan.compensated`) in the accurate forms, each sum rounded once."""
-    if generation.numerics().forms == "accurate":
-        high, low = scan.compensated(live, axis=2, reverse=reverse)
-        return high + low
-    return jnp.flip(jnp.cumsum(jnp.flip(live, 2), axis=2), 2) if reverse else jnp.cumsum(live, axis=2)
-
-
 def _half_decays(exponents, *, to_end: bool):
     """Each token's decay exponent within its half `exponents` `[B, blocks, half, H]` (natural units) and
     whether its span reaches a vanished token (`scan.vanished`): from the half's first token through it, or
-    with `to_end` from after it through the half's last; a sum of the half's live exponents (`_half_sums`),
-    so no span's sum holds a vanished token's (a -2**70 rounds a later -1 away)."""
+    with `to_end` from after it through the half's last; fp32's plain sum of the half's live exponents, fla's
+    chunked cumsum's (the fast forms', which alone take this arithmetic, `_fla_levels`), so no span's sum
+    holds a vanished token's (a -2**70 rounds a later -1 away)."""
     live, cut = scan.vanished(exponents)
     if to_end:
-        summed = _half_sums(live, reverse=True)
+        summed = jnp.flip(jnp.cumsum(jnp.flip(live, 2), axis=2), 2)
         # From after each token: the next token's suffix, the last's empty.
         summed, cut = (jnp.concatenate([x[:, :, 1:], jnp.zeros_like(x[:, :, :1])], axis=2)
                        for x in (summed, cut))
         crossed = jnp.flip(jnp.cumsum(jnp.flip(cut, 2), axis=2), 2) > 0
     else:
-        summed = _half_sums(live, reverse=False)
+        summed = jnp.cumsum(live, axis=2)
         crossed = jnp.cumsum(cut, axis=2) > 0
     return summed, crossed
 

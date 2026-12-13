@@ -19,10 +19,12 @@ import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
 from dew.algebra import scan
+from dew.nn.documents import within_documents
 from dew.nn.kernels import generation
 from dew.nn.kernels.deltaformer import causal_masks, masked_softmax
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.precision import at_least_fp32, compensated_difference
+from dew.nn.sharding import rows_like
 
 
 def _headed(t, heads: int, work):
@@ -32,36 +34,27 @@ def _headed(t, heads: int, work):
     return jnp.repeat(t, heads // t.shape[1], axis=1)
 
 
-def _restarted_sums(values, restarts):
-    """`values`' inclusive prefix sums along the last axis in fp32's plain arithmetic, each restarting where
-    `restarts` holds (None: none restarts)."""
-    if restarts is None:
-        return jnp.cumsum(values, axis=-1)
-
-    def combine(left, right):
-        return jnp.where(right[1], right[0], left[0] + right[0]), left[1] | right[1]
-
-    return jax.lax.associative_scan(combine, (values, restarts), axis=-1)[0]
-
-
 def _attended(scores, value, gate, scale: float, starts):
     """The output `[B, H, T, Dv]` of `scores` `[B, H, T, T]` (each query against each key, before its scale),
-    the gate's log decay `[B, H, T]` (None for none) added as its running sums' difference and scaled with
+    the gate's log decay `[B, T, H]` (None for none) added as its running sums' difference and scaled with
     them, a causal softmax within each packed document (`starts`). The running sums are each document's own,
     restarting at its first token: a whole row's sum after an earlier document's gates of `-2^30` would
     otherwise round every later prefix to `-2^30` and collapse its documents' differences to 0. In the fast
-    forms (`generation.numerics`) fp32's plain sums and difference, fla's; in the accurate forms compensated
-    (`scan.compensated`), a pair's difference taken from both halves (`compensated_difference`)."""
-    if gate is not None:
+    forms (`generation.numerics`) fp32's plain sums (`within_documents`) and difference, fla's; in the
+    accurate forms compensated (`scan.compensated`), a pair's difference taken from both halves
+    (`compensated_difference`)."""
+    if gate is not None and generation.numerics().forms == "accurate":
+        gate = jnp.moveaxis(gate, 2, 1)
         restarts = (None if starts is None
                     else jnp.broadcast_to(jnp.asarray(starts, bool)[:, None], gate.shape))
-        if generation.numerics().forms == "accurate":
-            high, low = scan.compensated(gate, axis=-1, restarts=restarts)
-            scores = scores + compensated_difference((high[..., :, None], low[..., :, None]),
-                                                     (high[..., None, :], low[..., None, :]))
-        else:
-            sums = _restarted_sums(gate, restarts)
-            scores = scores + (sums[..., :, None] - sums[..., None, :])
+        high, low = scan.compensated(gate, axis=-1, restarts=restarts)
+        scores = scores + compensated_difference((high[..., :, None], low[..., :, None]),
+                                                 (high[..., None, :], low[..., None, :]))
+    elif gate is not None:
+        sums = (jnp.cumsum(gate, axis=1) if starts is None
+                else within_documents(gate, rows_like(jnp.asarray(starts, bool), gate)))
+        sums = jnp.moveaxis(sums, 2, 1)
+        scores = scores + (sums[..., :, None] - sums[..., None, :])
     _, causal = causal_masks(scores.shape[-1], starts)
     return jnp.einsum('bhts,bhsd->bhtd', masked_softmax(scores * scale, causal), value)
 
@@ -116,8 +109,7 @@ def path_attention(query, key, value, w, beta, gate=None, *, scale: float | None
     blocks = jnp.where(diagonal[:, None, None, :, None, None], local[None], blocks)
     scores = jnp.moveaxis(blocks, 0, 4).reshape(batch, heads, chunks, chunk, padded)
     scores = scores.reshape(batch, heads, padded, padded)[:, :, :length, :length]
-    out = _attended(scores, v, None if gate is None else jnp.moveaxis(jnp.asarray(gate, work), 2, 1), scale,
-                    starts)
+    out = _attended(scores, v, None if gate is None else jnp.asarray(gate, work), scale, starts)
     return jnp.moveaxis(out, 1, 2).astype(dtype)
 
 
@@ -145,6 +137,5 @@ def recurrent_path_attention(query, key, value, w, beta, gate=None, *, scale: fl
     _, by_lag = jax.lax.scan(lag, q, tokens)
     lags = jnp.clip(tokens[:, None] - tokens[None, :], 0, length - 1)
     scores = jnp.moveaxis(by_lag, 0, -1)[:, :, tokens[:, None], lags]
-    out = _attended(scores, v, None if gate is None else jnp.moveaxis(jnp.asarray(gate, work), 2, 1), scale,
-                    starts)
+    out = _attended(scores, v, None if gate is None else jnp.asarray(gate, work), scale, starts)
     return jnp.moveaxis(out, 1, 2).astype(dtype)
