@@ -8,18 +8,22 @@ import uuid
 from collections.abc import Callable, Hashable
 
 import numpy as np
-from egglog import Action, BaseExpr, EGraph, String, Vec, expr_parts, i64, let
+from egglog import Action, BaseExpr, EGraph, String, Vec, bindings, expr_parts, i64, let
 from egglog.declarations import (
     CallableRef,
     CallDecl,
     Declarations,
     ExprActionDecl,
+    ExprDecl,
     JustTypeRef,
+    LetDecl,
     LetRefDecl,
+    LitDecl,
     SetDecl,
     TypedExprDecl,
 )
 from egglog.egraph import to_runtime_expr
+from egglog.egraph_state import EGraphState
 from egglog.runtime import RuntimeExpr
 
 from dew.algebra import terms
@@ -128,6 +132,107 @@ def _called(made: Callable[..., BaseExpr], arguments: tuple[Argument, ...]
     return made_type, CallDecl(callable_ref, typed), declarations
 
 
+_SPAN = bindings.RustSpan("", 0, 0)
+"""The span every command egglog's own front end writes (`egglog.egraph_state.span`)."""
+
+
+def register(graph: EGraph, *actions: Action) -> None:
+    """`graph.register(*actions)`, each action stating a fact, a value or a let (`holds`, `sets`, egglog's
+    `set_`, a `Binder`'s lets) over literals, let-bound names and calls, written as egglog's commands here
+    and run as one program. egglog's front end merged every action's declarations into the graph (rebuilding
+    its index of names at each registration) and converted each through its typed conversion, whose cache a
+    pushed graph's state drops at its pop, so each derivation converted every fact afresh: most of a cold
+    derivation's registration (a backward laws declaration's 31 derivations sent 18,618 commands, 6.7 of
+    their 16.3 s). Declarations are merged only where an action calls a table this graph has not named yet."""
+    state = graph._state
+    state.run_program(*(_command(state, action) for action in actions))
+
+
+def _command(state: EGraphState, action: Action) -> bindings.ActionCommand:
+    """`action` as egglog's command in `state` (`register`'s), as egglog's front end writes it: a call's
+    table by its name in the graph, its arguments in the order that table takes them."""
+    match action.action:
+        case ExprActionDecl(TypedExprDecl(tp, CallDecl() as called)):
+            _declared(state, action, called)
+            state.type_ref_to_egg(tp)
+            return bindings.ActionCommand(bindings.Expr_(_SPAN, _call(state, called)))
+        case SetDecl(tp, CallDecl() as called, rhs):
+            _declared(state, action, called, rhs)
+            state.type_ref_to_egg(tp)
+            name, args = _translated(state, called)
+            return bindings.ActionCommand(bindings.Set(_SPAN, name, args, _argument(state, rhs)))
+        case LetDecl(name, TypedExprDecl(tp, CallDecl() as called)):
+            _declared(state, action, called)
+            state.type_ref_to_egg(tp)
+            bound = _bound(name)
+            state.expr_to_egg_cache[LetRefDecl(name)] = bound
+            return bindings.ActionCommand(bindings.Let(_SPAN, bound.name, _call(state, called)))
+    raise TypeError(f"{action} states no fact, value or let of a call")
+
+
+def _declared(state: EGraphState, action: Action, *exprs: ExprDecl) -> None:
+    """`action`'s declarations merged into `state` where a call of `exprs` names a table it has not named."""
+    if any(_unnamed(state, expr) for expr in exprs):
+        state.add_declarations(action.__egg_decls__)
+
+
+def _unnamed(state: EGraphState, expr: ExprDecl) -> bool:
+    """Whether `expr` calls, at any depth, a table `state` has not named."""
+    return isinstance(expr, CallDecl) and (expr.callable not in state.callable_ref_to_egg_fn
+                                           or any(_unnamed(state, arg.expr) for arg in expr.args))
+
+
+def _translated(state: EGraphState, called: CallDecl) -> tuple[str, list]:
+    """`called`'s table's name in `state` and its arguments in the table's order (`translate_call`'s)."""
+    name, reversed_args = state.callable_ref_to_egg(called.callable)
+    args = []
+    for arg in called.args:
+        state.type_ref_to_egg(arg.tp)
+        args.append(_argument(state, arg.expr))
+    if reversed_args:
+        args.reverse()
+    return name, args
+
+
+def _call(state: EGraphState, called: CallDecl) -> bindings.Call:
+    return bindings.Call(_SPAN, *_translated(state, called))
+
+
+def _argument(state: EGraphState, expr: ExprDecl) -> bindings.Lit | bindings.Var | bindings.Call:
+    """An argument as egglog writes it: a literal, a let-bound name, or a call, through `state`'s own
+    conversion and its cache."""
+    match expr:
+        case LitDecl(value):
+            return _literal(type(value), value)
+        case LetRefDecl(name):
+            return _bound(name)
+        case CallDecl():
+            return state._expr_to_egg(expr)
+    raise TypeError(f"{expr} is no literal, let-bound name or call")
+
+
+def _bound(name: str) -> bindings.Var:
+    """A let-bound name as egglog writes it, a global's `$` before it."""
+    return bindings.Var(_SPAN, name if name.startswith("$") else f"${name}")
+
+
+def _literal(kind: type, value) -> bindings.Lit:
+    """A literal as egglog writes it, by its type and value (`True`, `1` and `1.0` are three)."""
+    if value is None:
+        made = bindings.Unit()
+    elif kind is bool:
+        made = bindings.Bool(value)
+    elif kind is int:
+        made = bindings.Int(value)
+    elif kind is float:
+        made = bindings.Float(value)
+    elif kind is str:
+        made = bindings.String(value)
+    else:
+        raise TypeError(f"{value!r} is no literal egglog writes")
+    return bindings.Lit(_SPAN, made)
+
+
 class Binder:
     """Share typed subexpressions without resolving their constructors again.
 
@@ -144,9 +249,8 @@ class Binder:
         self.handles: dict[Hashable, Term] = {}
 
     def register(self, *actions) -> None:
-        if self._pending or actions:
-            self._graph.register(*self._pending, *actions)
-            self._pending.clear()
+        register(self._graph, *self._pending, *actions)
+        self._pending.clear()
 
     def bind(self, term: Term) -> Term:
         root = expr_parts(term)

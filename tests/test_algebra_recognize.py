@@ -1102,7 +1102,8 @@ def _gdn_make_scan(step_fn, *, clamp_g: bool = True, reverse: bool = False,
 
 def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
     """Unbounded bf16 `Q=K=2^80` scans stay token scans; closed-over tracers, effect-free token carries and
-    accurate numerics trace; a forward-only per-key GLA route leaves `jax.vjp` of the scan as written."""
+    accurate numerics trace; a forward-only per-key GLA route leaves `jax.vjp` of the scan as written; the
+    scalar-decay GLA takes the TPU Pallas scan on a TPU."""
     import dew
     from dew.nn.numerics import Numerics
 
@@ -1166,14 +1167,15 @@ def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
     from dew.nn.kernels import recurrence, recurrence_chunk
     from dew.nn.kernels.selection import KernelRefused
 
-    def bf16_per_key_gla_scan(state, q, k, v, g, beta):
+    def bf16_gla_scan(state, q, k, v, g, beta):
         s_in, v_in = _bounded_box(state, 0.125), _bounded_box(v)
         q_n, k_n, neg_g, b_n = _l2norm(q), _l2norm(k), jnp.minimum(g, 0.0), jax.nn.sigmoid(beta)
 
         def step(s, xs):
             qt, kt, vt, gt, bt = xs
             qf, kf, vf, bf = (x.astype(jnp.float32) for x in (qt, kt, vt, bt))
-            decay = jnp.exp(gt)
+            # A decay a key's own (per key) or its head's, spread over the keys.
+            decay = jnp.exp(gt) if gt.ndim == kt.ndim else jnp.exp(gt)[..., None]
             outer = (kf * bf[..., None])[..., :, None] * vf[..., None, :]
             out = (jnp.sum((qf * decay)[..., :, None] * s, axis=-2)
                    + jnp.sum(qf[..., :, None] * outer, axis=-2))
@@ -1198,11 +1200,16 @@ def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
         with pytest.raises(KernelRefused):
             jax.eval_shape(
                 lambda *a: (lambda p, pull: (p, pull(p)))(*jax.vjp(direct_gla, *a)), *gla_shapes)
-        assert not _routes("gated_delta_rule", lambda: dew.jit(bf16_per_key_gla_scan).trace(*gla_shapes))
+        assert not _routes("gated_delta_rule", lambda: dew.jit(bf16_gla_scan).trace(*gla_shapes))
         vjp_out, vjp_grads = jax.eval_shape(
-            lambda *a: (lambda p, pull: (p, pull(p)))(*jax.vjp(dew.jit(bf16_per_key_gla_scan), *a)),
+            lambda *a: (lambda p, pull: (p, pull(p)))(*jax.vjp(dew.jit(bf16_gla_scan), *a)),
             *gla_shapes)
         assert vjp_out[1].shape == (seq, batch, hv, dv) and len(vjp_grads) == len(gla_shapes)
+
+    # 5. The scalar-decay GLA (Mamba-3's unrated scan) on a TPU takes the TPU Pallas scan, whose fp32 layout
+    # its bounds are read in (`recognize._tpu_layout`).
+    with generation.assumed("v5e"):
+        assert "tpu" in _routes("gated_delta_rule", lambda: dew.jit(bf16_gla_scan).trace(*std_shapes))
 
 
 def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardings():

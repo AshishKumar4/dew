@@ -80,9 +80,12 @@ class Hooks:
 class StatedEpilogue:
     """An epilogue `fn` stating the consumers it computes (`consumers`, `consumer_form`: read off the program
     its owner holds at its own shapes, `fused_gemm`'s region), which a receipt keys a dense product's cell by
-    (`grouped_cells.Timed.epilogue`); a launch calls it as `fn`. A hook stating none matches no receipt."""
+    (`grouped_cells.Timed.epilogue`); a launch calls it as `fn`. A hook stating none matches no receipt.
+    `out_forms`, where given, how its several outputs store (`Formed`: a quantizing stage's codes and block
+    scales, `fused_gemm`'s)."""
     fn: Callable
     consumers: tuple
+    out_forms: tuple | None = None
 
     def __call__(self, *args):
         return self.fn(*args)
@@ -184,6 +187,14 @@ class Formed(Protocol):
 
     @property
     def out_forms(self) -> tuple: ...
+
+
+def stated_forms(hook) -> tuple | None:
+    """How `hook`'s several outputs store (`Formed.out_forms`) as a launch holds it, through the form every
+    launch takes it in (`given_hook`), which its launch's stores and XLA's whole program (`gemm_xla`) both
+    read; None where it states none."""
+    given = given_hook(hook)
+    return given.out_forms if isinstance(given, Formed) else None
 
 
 @runtime_checkable

@@ -41,7 +41,7 @@ import dataclasses
 import functools
 import types
 import weakref
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -78,7 +78,6 @@ from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_r
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
-    Formed,
     Hooks,
     Residualized,
     StatedPrologue,
@@ -86,6 +85,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     given_hook,
     held_outputs,
     kept_outputs,
+    stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
@@ -578,15 +578,21 @@ class WordPackedCase:
         return self.plan()
 
 
-def word_packed_op(stages: str, reference: str, row: str, *, slower: str | None = None
+def word_packed_op(stages: str, reference: str, row: str, *, behind: Mapping[str, str] | None = None
                    ) -> selection.Op[WordPackedCase]:
     """The selector of a product whose matrix the template's `stages` make in place (a word-packed format's
     words decoded inline, FP8 codes converted; ledger `row`): that Mosaic launch wherever its tile holds, but
-    where a receipt measured it behind `reference` (`slower`, the receipt), else `reference`, XLA's product of
-    the matrix made whole."""
-    measured = () if slower is None else (selection.Requirement(
-        'measured', lambda case: False, f"{stages} measured behind {reference}: {slower}", row,
-        kind='measured'),)
+    on a generation a receipt measured it behind `reference` (`behind`, each generation's receipt), else
+    `reference`, XLA's product of the matrix made whole; a generation no receipt measured takes the launch."""
+    def receipt() -> str | None:
+        # The receipt that measured the launch behind on the call's target (its recorded generation's), None
+        # where none did.
+        target = generation.gpu_target().generation
+        return next((reading for measured, reading in (behind or {}).items() if measured == target), None)
+
+    measured = () if not behind else (selection.Requirement(
+        'measured', lambda case: receipt() is None,
+        lambda case: f"{stages} measured behind {reference}: {receipt()}", row, kind='measured'),)
     return selection.Op(generation.Choice.GROUPED_MATMUL, (
         selection.Kernel('mosaic', (
             selection.Requirement(
@@ -1877,11 +1883,12 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     before_sides, before_axes, before_broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
     after_sides, after_axes, after_broadcast = hook_sides.launchable(epilogue_arrays, epilogue_axes)
     # Matrices side by side state one dtype, each one's output's (`gmm_call`'s `beside`); an epilogue stating
-    # its outputs' forms (`hooks.Formed`: a wide product's narrowed gated product), each stored so.
+    # its outputs' forms (`hooks.Formed`: a wide product's narrowed gated product, a fused quantize's codes
+    # and block scales), each stored so.
     stated = tuple(dtype.name for dtype in dtypes) if several and not beside else None
     hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated,
                   prologue_broadcast=before_broadcast, epilogue_broadcast=after_broadcast,
-                  out_forms=epilogue.out_forms if stated and isinstance(epilogue, Formed) else None)
+                  out_forms=stated_forms(epilogue) if stated else None)
     product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype))
     def cast(matrix):
         # A matrix in the rows' dtype, as the product multiplies it; an abstract one's statement.
@@ -1923,7 +1930,10 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     if epilogue is None:
         d_accs = tuple(cotangents[:count])
         return d_accs, (), tuple(d is None or jnp.promote_types(d.dtype, compute) == compute for d in d_accs)
-    reached = tuple(at for at, cotangent in enumerate(cotangents) if cotangent is not None)
+    # An integer output (a quantizing epilogue's codes and scale bytes) carries no cotangent: its tangent
+    # space is float0's, so its zeros join no VJP.
+    reached = tuple(at for at, cotangent in enumerate(cotangents)
+                    if cotangent is not None and jnp.issubdtype(dtypes[at], jnp.inexact))
 
     def kept(*args):
         outs = _tupled(epilogue, *args)

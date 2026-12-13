@@ -209,5 +209,5 @@ def test_the_decay_takes_the_same_tangent_forward_as_backward():
             return {"forward": forward, "backward": backward}
         return run
 
-    assert_as_exact(paired(lambda g: scan._decays_of(g, base2=False).between), paired(_plain_between), draw,
-                    "the decays' tangent paired", seeds=8)
+    assert_as_exact(paired(lambda g: scan._decays_value(g, base2=False).between), paired(_plain_between),
+                    draw, "the decays' tangent paired", seeds=8)
