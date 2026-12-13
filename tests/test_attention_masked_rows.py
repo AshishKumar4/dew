@@ -1,5 +1,5 @@
-"""Rows that see no key read zero (and zero query gradient) on every attention implementation; unmasked rows
-of zero softmax mass match `reference` NaNs while masked ones read zero."""
+"""Rows that see no key read zero (and zero query gradient) on every attention implementation, the template's
+in its launch alone; unmasked rows of zero softmax mass match `reference` NaNs while masked ones read zero."""
 
 import contextlib
 
@@ -91,6 +91,30 @@ def a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels(implementation
     _on_par(implementation, case, CASES[case]()[0], jnp.bfloat16, FEWEST_SEEDS)
     if not tier_wire.preparing():
         _run(implementation, case, jnp.bfloat16)
+
+
+def test_a_template_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
+    """The template's spans exclude a padded row (`KeySpans.excluded`): its launch writes that row's output
+    and query gradient zero, with no select over the output or its cotangent beside the launch."""
+    structure = _run("template", "padding", jnp.float32)
+    shape = (2, 256, 4, 64)
+
+    def step(query, key, value, cotangent):
+        out, pull = jax.vjp(lambda q, k, v: scaled_dot_product_attention(
+            q, k, v, implementation="template", **structure), query, key, value)
+        return out, pull(cotangent)
+
+    def selects(jaxpr) -> list[str]:
+        found = []
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "select_n" and eqn.outvars[0].aval.shape == shape:
+                found.append(str(eqn))
+            if eqn.primitive.name in ("jit", "pjit"):
+                found += selects(eqn.params["jaxpr"].jaxpr)
+        return found
+
+    operands = qkv(shape, jnp.float32)
+    assert not selects(jax.make_jaxpr(step)(*operands, operands[0]).jaxpr)
 
 
 def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():

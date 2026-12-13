@@ -1490,9 +1490,13 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
          "block_groups": block_groups, "image_groups": image_groups, "key_valid": key_valid,
          "key_runs": key_runs, "places": places, "query_slots": query_slots, "dropout_seed": dropout_seed,
          "dropout_places": dropout_places}, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-    live = visible_rows(query.shape[-3], key.shape[-3], causal, sliding_window, mask, segment_ids, lengths,
-                        starts, block_groups=block_groups, image_groups=image_groups, key_valid=key_valid,
-                        key_runs=key_runs, places=places, query_slots=query_slots)
+    # The template's launch zeroes a row that sees no key itself (`_ran`); every other arm reads which do.
+    templated = (resolved == 'template' and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+                 and primal_alone(resolved, query.dtype, query.shape[-1], causal) is None)
+    live = None if templated else visible_rows(
+        query.shape[-3], key.shape[-3], causal, sliding_window, mask, segment_ids, lengths, starts,
+        block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+        places=places, query_slots=query_slots)
 
     # A declared entrywise output hook (a model's gate, `attention_route.declared_entrywise`) every arm takes;
     # any other the call's output takes past it all (`_Arms`).
@@ -1510,7 +1514,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         operands_of, hook_of, prologues_of, live_of, hooked, causal, parameters))
 
     if mask_fill is None:
-        out = ran() if hooked else _read_nothing(ran(), live)
+        out = ran()
     elif resolved == 'reference':
         out = ran(fill=mask_fill)
     else:
@@ -1571,10 +1575,12 @@ def _ran(arms: _Arms, kernel: str | None = None, fill: float | None = None) -> j
             out = arms.call(query, key, value, bias=bias, sinks=sinks, implementation=implementation,
                             mask_fill=mask_fill, output=hook if takes else None, prologues=taken,
                             **arms.operands_of(extra))
-            # A row that sees no key reads nothing before the hook, which the template's zero row takes.
-            if hook is None or takes:
-                return out
-            return _output_applied(_read_nothing(out, arms.live_of(alive)), hook)
+            # A row that sees no key reads nothing before the hook: the template's spans exclude it, its row
+            # zero in the launch (`KeySpans.excluded`); every other kernel's is zeroed here, a select whose
+            # transpose would pass over the whole cotangent again.
+            if mask_fill is None and implementation != 'template':
+                out = _read_nothing(out, arms.live_of(alive))
+            return out if hook is None or takes else _output_applied(out, hook)
         return run
 
     split = primal_alone(kernel, query.dtype, query.shape[-1], arms.causal)

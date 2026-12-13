@@ -437,7 +437,7 @@ def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_posit
     proved trig geometries (`()` when trig-free) if every emitted launch geometry passes domain proof and
     preserves the plain config, else None so the prologue stays eager."""
     hook = op.query_mod
-    if not callable(hook) or (residuals is not Kept.NONE and op.query_width < 128):
+    if not callable(hook):
         return None
     plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=(), query_widths=(),
                                 query_trig=())

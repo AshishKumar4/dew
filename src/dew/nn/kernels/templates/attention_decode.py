@@ -142,6 +142,10 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         bind = functools.partial(_stream_op, query, key, value, scale=scale, table=table, sources=sources,
                                  scales=scales, chosen=WALKS[walk], in_key=in_key)
         op, ba = bind(spans, hooks, partial=defer_output)
+        # A walk its launch refuses (operands of mixed dtypes, a family loading no fp32 parts) plans nothing,
+        # its caller admitting the step another way (`attention_route._planned`, the paged selector).
+        if op._family(ba, target) is None:
+            return None
         # A config its caller chooses (a pin or opted-in tuning picks) is retiled, never priced over.
         chosen_by_caller = op.pinned(ba) is not None or tuning.reads_picks()
         # Certify the one-slice config only where the plan takes it (`single`), avoiding compiling an unused
@@ -400,9 +404,10 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                   sources: jax.Array | None, scales: tuple[jax.Array, jax.Array] | None,
                   bounds: jax.Array | None, finished: bool,
                   in_key: bool
-                  ) -> tuple[Callable[[], jax.Array | Initial], Callable[[], jax.Array | Initial]]:
+                  ) -> tuple[Callable[[], jax.Array | Initial], Callable[[], jax.Array | Initial]] | None:
     """`attend`'s step planned once (`planned`): `(run, common)`, where `run` executes the full step and
-    `common` executes its unscaled/bounded common arm for pricing (`priced_step`)."""
+    `common` executes its unscaled/bounded common arm for pricing (`priced_step`); None where its walks
+    derive no config on the target."""
     hooks = Hooks() if hooks is None else hooks
     if hooks.key.fn is not None and (table is not None or scales is not None):
         raise ValueError("a paged or quantized cache holds its keys under their prologue, taken as they were "
@@ -419,7 +424,7 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                            sources=sources, scales=scales, in_key=in_key, finished=finished)
     initial = whole.initial
     if work is None:
-        raise NotImplementedError(f"the template's decode derives no config on {generation.gpu_target()}")
+        return None
 
     def walked(walk: str) -> jax.Array | Initial:
         at = work[walk]
@@ -489,9 +494,9 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
 
     def step(q, k, v, t):
         # Price the common arm alone (never summing exclusive scaled/bounded fallback arms).
-        _, common = _planned_step(q, k, v, spans, None, scale=None, interpret=False, table=t, sources=None,
-                                  scales=None, bounds=None, finished=True, in_key=False)
-        return common()
+        found = _planned_step(q, k, v, spans, None, scale=None, interpret=False, table=t, sources=None,
+                              scales=None, bounds=None, finished=True, in_key=False)
+        return None if found is None else found[1]()
 
     with generation.assumed(target):
         traced = jax.make_jaxpr(step)(query, key, key, table)
@@ -537,8 +542,20 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
            ) -> jax.Array | Initial:
     """Decode attention over dense, source-indexed, paged, or quantized caches via packed Mosaic walks and
     split merging; returns `[B, T, H, Dv]` when `finished=True` or a normalized `Initial` state."""
-    return _planned_step(query, key, value, spans, hooks, scale=scale, interpret=interpret, table=table,
-                         sources=sources, scales=scales, bounds=bounds, finished=finished, in_key=in_key)[0]()
+    found = _planned_step(query, key, value, spans, hooks, scale=scale, interpret=interpret, table=table,
+                          sources=sources, scales=scales, bounds=bounds, finished=finished, in_key=in_key)
+    if found is None:
+        raise NotImplementedError(f"the template's decode derives no config on {generation.gpu_target()}")
+    return found[0]()
+
+
+def stepped(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
+            scale: float | None, in_key: bool) -> Callable[[], jax.Array | Initial] | None:
+    """A finished step over a dense cache (`attend`'s) planned now, its launch run when called: None where
+    its packed walks derive no config, the call then another launch's to admit (`attention_route`)."""
+    found = _planned_step(query, key, value, spans, hooks, scale=scale, interpret=False, table=None,
+                          sources=None, scales=None, bounds=None, finished=True, in_key=in_key)
+    return None if found is None else found[0]
 
 
 def resumable(spec: algebra.Forward, state: algebra.Partial) -> algebra.Partial:

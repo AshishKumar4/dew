@@ -380,18 +380,25 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         return prices[0] is not None and prices[1] is not None and prices[0] <= prices[1]
 
     @functools.cache
-    def decodes():
+    def decode_step() -> Callable | None:
+        # A decode step's output is its query's dtype, its output hook fused in its merge: its packed walks
+        # planned once and run as planned, or none where they derive no config, the call then the regular
+        # forward's to admit.
         from dew.nn.kernels.templates import attention_decode
 
-        # A decode step's output is its query's dtype, its output hook fused in its merge.
-        return (kept is Kept.NONE and (config.out_dtype is None or fused())
+        if not (kept is Kept.NONE and (config.out_dtype is None or fused())
                 and attention_decode.serves(query, key, taken(), natural=config.natural,
-                                            target=generation.gpu_target()))
+                                            target=generation.gpu_target())):
+            return None
+        return attention_decode.stepped(query, key, value, spans, taken(), scale=config.scale,
+                                        in_key=config.in_key)
 
     def mosaic():
+        if decode_step() is not None:
+            return None
         op, ba = binding(fuse=walks_fused())
         target = generation.gpu_target()
-        return op.declined(ba, target) or (None if decodes() else op.uncertified(ba, target, checked=True))
+        return op.declined(ba, target) or op.uncertified(ba, target, checked=True)
 
     @functools.cache
     def triton():
@@ -401,11 +408,8 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 
     mainloop = _mainloop(mosaic, spans, hooks, lambda **check: triton()[0](**check), published=published)
     if mainloop == "mosaic":
-        if decodes():
-            from dew.nn.kernels.templates import attention_decode
-
-            return kept, False, functools.partial(attention_decode.attend, query, key, value, spans, taken(),
-                                                  scale=config.scale, in_key=config.in_key)
+        if (step := decode_step()) is not None:
+            return kept, False, finished(step, fused())
         op, ba = binding(fuse=walks_fused())
         return kept, op.query_mod is not None, finished(functools.partial(op.run_bound, ba), walks_fused())
     if mainloop == "triton":

@@ -118,9 +118,11 @@ PAGED_GEOMETRY: Requirement["PagedCase"] = Requirement["PagedCase"](
     'geometry',
     lambda case: (case.heads % case.kv_heads == 0 and case.heads // case.kv_heads <= QUERIES
                   and _widths(case.head_dim) and case.page_size is not None
-                  and case.page_size & (case.page_size - 1) == 0 and case.page_size <= BLOCK),
+                  and case.page_size & (case.page_size - 1) == 0
+                  and case.page_size <= step_keys(case.pool, case.head_dim)),
     "the paged decode kernel reads at most `QUERIES` query heads a key head, a power-of-two width from 16 "
-    "to 256 and a power-of-two page of at most `BLOCK` keys", row='roadmap: decode kernel widths')
+    "to 256 and a power-of-two page of at most a step's keys (`step_keys`)",
+    row='roadmap: decode kernel widths')
 
 
 def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array, table: jax.Array,
