@@ -429,15 +429,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                                   dense=bool(stated) and g == 1, prologue=prologue,  # a split's runs none
                                   scaled=scaled, exact_sums=exact_sums, interpret=bool(interpret))
 
-    # The groups' tables one operand of the launch, its one scalar table: a constant of them all XLA keeps as
-    # it is, where it makes each constant table that is a broadcast or an iota (a batched product's equal
-    # groups' sizes, starts and order) a launch of its own beside the kernel.
-    xp = np if all(map(row_tiles.static, groups)) else jnp
-    stacked = xp.stack([xp.asarray(each, np.int32) for each in groups])
-
-    def body(groups_gmem, lhs_gmem, rhs_gmem, *refs):
-        sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem = (
-            groups_gmem.at[index] for index in range(len(groups)))
+    def body(held, lhs_gmem, rhs_gmem, *refs):
+        sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem = _group_refs(held)
         table_gmems, beside_gmems, side_gmems, (scale_gmems, mx_gmems), workspace, o_gmems = _tgmm_refs(
             tables, refs, tail=tail, scaled=scaled, blocked=blocked, beside=len(beside_operands))
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
@@ -504,8 +497,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
 
     partials_out, out_type = _tgmm_outputs(lhs, (rhs, *beside_operands), groups[0], (g, m, n), out_dtype,
                                            k_major, beside, tail, (tiles, family, pair * pairs))
-    called = (stacked, lhs, rhs, *(table for table in tables if table is not None), *beside_operands,
-              *(step_scales or ()), *(mx_scales or ()), *prologue_operands)
+    called = (_stacked_groups(groups), lhs, rhs, *(table for table in tables if table is not None),
+              *beside_operands, *(step_scales or ()), *(mx_scales or ()), *prologue_operands)
     kernel = family.kernel(body, out_type=(*partials_out, *out_type), grid=(1 if interpret else pairs,),
                            grid_names=("programs",), consumers=consumers + rewritten, interpret=interpret,
                            approx_math=APPROX_MATH, name=TGMM, cluster=pair, registers=registers,
@@ -515,6 +508,20 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                                tiles, family, rewriting=rewritten, tail=tail is not None,
                                gradient=rhs.dtype)))
     return kernel(*called)[len(partials_out):] if beside_operands else kernel(*called)[-1]
+
+
+def _stacked_groups(groups: tuple) -> jax.Array | np.ndarray:
+    """Dew: `tgmm`'s group tables (`row_tiles.walk_tables`'s) as its launch's one scalar operand `[tables,
+    groups]`: a constant of them all XLA keeps as it is, where it makes each constant table that is a
+    broadcast or an iota (a batched product's equal groups' sizes, starts and order) a launch of its own
+    beside the kernel; on the host where they are (`row_tiles.static`)."""
+    xp = np if all(map(row_tiles.static, groups)) else jnp
+    return xp.stack([xp.asarray(each, np.int32) for each in groups])
+
+
+def _group_refs(stacked) -> tuple:
+    """Dew: each of `tgmm`'s group tables a row of its stacked operand's ref (`_stacked_groups`)."""
+    return tuple(stacked.at[index] for index in range(stacked.shape[0]))
 
 
 def _tgmm_outputs(lhs, cotangents: tuple, sizes, shape: tuple, out_dtype, k_major: bool, beside, tail,

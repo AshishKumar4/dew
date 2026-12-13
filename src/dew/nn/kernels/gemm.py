@@ -118,7 +118,7 @@ def unbuilt():
 
 
 def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
-         group_sizes: jax.Array | None = None, *,
+         group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None,
          precision: PrecisionLike = None, interpret_on_cpu: bool = False,
@@ -179,11 +179,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     dense = group_sizes is None and layer is None
     before = _prologued(before, prologue_meaning, prologue_tiling)
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
-    # Sizes known as the call traces (NumPy's: a batched product's equal groups) its launches and its reverse
-    # mode read as they are, their tables made on the host (`row_tiles.static`), where the binder takes
-    # every operand traced: traced, a batched training step's tables took a prefix sum, a sort and three
-    # more fusions beside its products.
-    held_sizes = group_sizes if isinstance(group_sizes, np.ndarray) else None
+    held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = out_dtypes is not None or bool(beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
@@ -194,13 +190,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     def value(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
               applied, beside, epilogue=after, dtypes=dtypes):
-        group_sizes = group_sizes if held_sizes is None else held_sizes
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         if applied is not None:
-            return _gemm(applied, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
-                         dtypes, several=several, paired=paired, first=first, scatter=scatter,
+            return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
+                         epilogue_axes, dtypes, several=several, paired=paired, first=first, scatter=scatter,
                          visible_epilogue=not dense and epilogue is not None, **plain)
-        return _gemm(lhs.astype(compute), rhs, group_sizes, before, prologue_arrays, prologue_axes,
+        return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
                      first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
                      visible_epilogue=not dense and epilogue is not None, **plain)
@@ -230,8 +225,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     def backward(saved, operands, cotangent, live):
         # A residual output takes no cotangent: no caller reads it.
         cotangent = (None,) * residuals + tuple(cotangent) if residuals else cotangent
-        operands = operands if held_sizes is None else (*operands[:2], held_sizes, *operands[3:])
-        return _pulled(call, operands, cotangent, live, saved)
+        return _pulled(call, (*operands[:2], held(operands[2]), *operands[3:]), cotangent, live, saved)
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
@@ -757,11 +751,10 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     compute = jnp.promote_types(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables = (None, None) if gather is None else tuple(gather)
-    # Sizes known as the call traces read as they are past the binder (`gemm`'s `held_sizes`).
-    held_sizes = group_sizes if isinstance(group_sizes, np.ndarray) else None
+    held = _held(group_sizes)
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, *, interpret):
-        group_sizes = group_sizes if held_sizes is None else held_sizes
+        group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
         # An fp32 product asked above the default precision runs as its operands' bf16 parts (`_in_parts`),
@@ -1810,12 +1803,11 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
-    # Sizes known as the call traces read as they are past the batching wrapper (`gemm`'s `held_sizes`).
-    held_sizes = group_sizes if isinstance(group_sizes, np.ndarray) else None
+    held = _held(group_sizes)
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                joined, beside, chained, *, interpret):
-        group_sizes = group_sizes if held_sizes is None else held_sizes
+        group_sizes = held(group_sizes)
         # An fp32 product asked above the default precision runs as its operands' bf16 parts where a launch
         # takes them (`_in_parts`); the matrix's values are `rhs`'s where the rows' dtype holds them, else
         # theirs rounded to it, as the product multiplies them.
@@ -2461,6 +2453,17 @@ def _grouped(lhs, rhs, group_sizes, layer=None) -> tuple[jax.Array, jax.Array | 
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
     stored = 1 if group_sizes is None else rhs.shape[1]
     return sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
+
+
+def _held(group_sizes) -> Callable:
+    """The sizes a call's launches read of the traced ones they are given: NumPy's where the call's are,
+    known as it traces (a batched product's equal groups), past the binder and the batching wrappers that
+    take every operand traced, so its launches make their tables on the host (`row_tiles.static`); traced, a
+    batched training step's tables took a prefix sum, a sort and three more fusions beside its products.
+    Else the traced ones."""
+    if isinstance(group_sizes, np.ndarray):
+        return lambda traced: group_sizes
+    return lambda traced: traced
 
 
 def _matrices_grouped(rhs, paired, beside: tuple) -> tuple:

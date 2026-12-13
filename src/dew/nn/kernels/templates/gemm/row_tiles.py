@@ -124,8 +124,8 @@ class GroupInfo:
                    matrix=jnp.int32(0))
 
 
-def grouped_table(group_sizes: jax.Array, m: int, row_tile: int, first: jax.Array | None,
-                  unit: int = TMA_ROWS) -> jax.Array:
+def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tables.Column | None,
+                  unit: int = TMA_ROWS) -> tables.Column:
     """A grouped call's tile table (`TileGroup`'s columns, int32 `[cdiv(m, row_tile) + groups, 5]`) over its
     `m` padded rows at `row_tile`-row tiles. A group's tiles start at its first row (rounded down to the
     `unit` rows its family's copies start at, `row_unit`), whole tiles after it, so that a group fitting
@@ -137,13 +137,13 @@ def grouped_table(group_sizes: jax.Array, m: int, row_tile: int, first: jax.Arra
     a constant of the launch."""
     sizes = group_sizes.astype(np.int32)
     xp = np if static(sizes) and (first is None or static(first)) else jnp
-    matrix = xp.int32(0) if first is None else xp.asarray(first, np.int32)
+    matrix = xp.asarray(0 if first is None else first, np.int32)
     if m <= row_tile and sizes.shape[0]:
         return _one_tile(sizes, m, matrix, xp)
     return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix, xp)
 
 
-def _one_tile(sizes: jax.Array, m: int, first: jax.Array, xp=jnp) -> jax.Array:
+def _one_tile(sizes: tables.Column, m: int, first: tables.Column, xp=jnp) -> tables.Column:
     """One slot per group plus the tail. Empty group slots stay zero, but the final slot always
     describes the tail, even if the groups cover all rows and its interval is empty."""
     through = np.cumsum(sizes, dtype=np.int32) if xp is np else lax.cumsum(sizes)
@@ -155,8 +155,8 @@ def _one_tile(sizes: jax.Array, m: int, first: jax.Array, xp=jnp) -> jax.Array:
     return xp.where(active[:, None], tables.packed(entries, xp), 0)
 
 
-def _packed(sizes: jax.Array, m: int, tile: int, tiles: int, unit: int, first: jax.Array,
-            xp=jnp) -> jax.Array:
+def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, first: tables.Column,
+            xp=jnp) -> tables.Column:
     """`grouped_table`'s in general, `[tiles, 5]`: the groups' ends one prefix sum (`prefix_sums`); each
     group's tiles' count and the slots it starts and ends at two more over its tiles; each slot's entry its
     owning group's, summed over the groups (none owning it: zeros). The groups past `sizes` one more, the
