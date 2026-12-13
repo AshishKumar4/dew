@@ -154,9 +154,11 @@ class _Copies:
     """A persistent launch's whole tiles copied out while the next tile walks (`VmemRings.persist`, where
     every store is a whole tile): each output's two staging slots (`staging`, `[2, rows, ...]`), each slot's
     copy's DMA semaphore (`semaphores`, by output and slot) and, by output, whether each slot's copy is in
-    flight and the slot its next store takes (`state`, SMEM `[outputs, 3]`). A slot's copy is awaited before
-    the slot is written again and every copy in flight before the launch's program ends (`settle`), so each
-    started copy is awaited once."""
+    flight and the slot its next store takes (`state`, SMEM `[outputs, 3]`). A store's copy is awaited at the
+    next store, after that one's copy starts (`start`): the slot a store takes is never in flight, so its
+    tile is written as computed, no wait between them (one there held the tile once more in VMEM, a
+    compile-only v5e's scoped VMEM bisected), and each copy runs under the next tile's walk. Every copy in
+    flight is awaited before the launch's program ends (`settle`), so each started copy is awaited once."""
 
     def __init__(self, staging: tuple, semaphores, state, zero: jax.Array):
         self.staging, self.semaphores, self.state, self.zero = staging, semaphores, state, zero
@@ -169,25 +171,26 @@ class _Copies:
         return pltpu.make_async_copy(self.staging[output].at[slot], into, self.semaphores.at[output, slot])
 
     def start(self, output: int, value: jax.Array, ref, into) -> None:
-        """Output `output`'s tile `value` staged in its next slot and copied to `into`, a window of `ref`: in
-        flight past the store where a wait can name `ref`'s array (`_origin`), else awaited at once."""
+        """Output `output`'s tile `value` staged in its next slot, which no copy holds, and copied to `into`,
+        a window of `ref`: in flight past the store where a wait can name `ref`'s array (`_origin`), the
+        store before it then awaited (the other slot's, the next store's); else awaited at once."""
         staged = self.staging[output]
         slot = self.state[output, 2]
         origin = _origin(ref, staged.shape[1:], staged.dtype, self.zero)
-
-        @pl.when(self.state[output, slot] == 1)
-        def _():
-            self._copy(output, slot, into).wait()
-
         staged[slot] = value.astype(staged.dtype)
         copy = self._copy(output, slot, into)
         copy.start()
         if origin is None:
             copy.wait()
-            self.state[output, slot] = 0
         else:
             self.origins.setdefault(output, origin)
             self.state[output, slot] = 1
+
+        @pl.when(self.state[output, 1 - slot] == 1)
+        def _():
+            self._copy(output, 1 - slot, into).wait()
+            self.state[output, 1 - slot] = 0
+
         self.state[output, 2] = 1 - slot
 
     def settle(self) -> None:
