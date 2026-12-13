@@ -1096,11 +1096,10 @@ def _prologue_axes(whole, arrays: list, shape: tuple) -> tuple | Refusal:
         return axes
     blocks = [jax.ShapeDtypeStruct(block.block_shape, array.dtype)
               for block, array in zip(specs, arrays, strict=True)]
-    ids = (jnp.int32(0), jnp.int32(0))
     # Read on tiles, which carry no mesh's types (`_on_tiles`).
     with _unchecked(on_tiles=True):
-        closed = jax.make_jaxpr(lambda ids, *blocks: tiled(ids, (), *blocks))(ids, *blocks)
-    if any(var in programs.read_by(closed.jaxpr, closed.jaxpr.outvars) for var in closed.jaxpr.invars[:2]):
+        position = locality.reads_position(locality.tiled_body(tiled, *blocks))
+    if position:
         return Refusal('reads_position', "the producer reads its tile's position")
     return axes
 
