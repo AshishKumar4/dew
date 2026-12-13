@@ -375,6 +375,16 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
                     seeds=SEEDS, truth_fn=projection("xla", jnp.float64))
 
 
+def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():
+    """CUTLASS's eligibility asks the installed wheel how it dispatches a GPU's own compute capability, so a
+    GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
+    family takes (row 16562: a whitelist of the named generations refused it)."""
+    if generation.cutlass_built().get("sm86") is None:
+        pytest.skip("no installed dew-cutlass holds kernels for an 8.x GPU")
+    unnamed = dataclasses.replace(generation.gpu_target("sm86"), generation="sm87")
+    assert generation.cutlass_build(unnamed) == generation.cutlass_built()["sm86"]
+
+
 def cutlass_runs_a_mapped_projection_as_exactly_as_xla_where_chosen(shared):
     """`jax.vmap` over CUTLASS's launches: their FFI calls' sequential batching, each map one launch in turn
     (row 4389)."""
