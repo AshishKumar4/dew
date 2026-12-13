@@ -1914,3 +1914,42 @@ def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
 
     lowered = lowered_for(summed, (), "sm100")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+
+
+@INTERPRETS
+def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
+    """`handoffs.Buffers` opened (`AsyncRef`) hands a role's values to another round a ring of two buffers,
+    each turn's put waiting for the turn two before to be given back, so five turns sum as stored (row
+    16566: Tawa's asynchronous reference between compute roles)."""
+    turns, block = 5, (8, 128)
+    buffers = handoffs.Buffers(2, block, jnp.float32)
+
+    def body(out_gmem):
+        def scoped(slots, full, empty, out_smem):
+            ref = buffers.opened(slots, full, empty)
+            wg = jax.lax.axis_index("wg")
+
+            @pl.when(wg == 0)
+            def _():
+                @pl.loop(0, turns)
+                def _(counter):
+                    ref.put(ref.turn(counter), jnp.full(block, 1.0, jnp.float32) * (counter + 1).astype(
+                        jnp.float32))
+
+            @pl.when(wg == 1)
+            def _():
+                def step(counter, total):
+                    turn = ref.turn(counter)
+                    value = ref.get(turn)[...]
+                    ref.release(turn)
+                    return total + value
+
+                out_smem[...] = jax.lax.fori_loop(0, turns, step, jnp.zeros(block, jnp.float32))
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(out_smem, out_gmem)
+                plgpu.wait_smem_to_gmem(0)
+
+        pl.run_scoped(scoped, *buffers.scratch(), plgpu.SMEM(block, jnp.float32), collective_axes="wg")
+
+    summed = _warp_groups(body, block, INTERPRETED)()
+    np.testing.assert_array_equal(np.asarray(summed), np.full(block, turns * (turns + 1) / 2, np.float32))
