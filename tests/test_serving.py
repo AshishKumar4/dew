@@ -769,6 +769,22 @@ def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
         NativeRolloutServer(Server.from_task(at(None), slots=2, capacity=128))
 
 
+def test_a_rollout_server_serves_its_policys_eos_ids_however_many_criteria_hold_them():
+    """A rollout's draws end on its policy's EOS ids or are cut short: a caller's criterion naming one of
+    them beside the policy's own (`Sampling.criteria`) ends no draw the policy would not, so its server
+    serves; one naming another id is refused (`NativeRolloutServer`)."""
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.sampling.decoding import EndOfSequence
+
+    def served(also: int) -> NativeRolloutServer:
+        sampling = Sampling(eos_token_ids=(1, 2), stopping=(EndOfSequence(jnp.asarray([also], jnp.int32)),))
+        return NativeRolloutServer(Server.from_task(task(sampling), slots=2, capacity=128))
+
+    served(1)
+    with pytest.raises(ValueError):
+        served(3)
+
+
 def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():
     """A host tier asked to keep a digest it holds already (a prefix recomputed after its page left the
     device) hands back the slot that holds it, kept most recently, so its two slots hold two entries:
