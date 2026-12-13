@@ -186,3 +186,20 @@ def test_a_plans_windows_are_laid_into_one_set_of_windows():
             np.testing.assert_array_equal(window[name], own[name])
     base = laid[0][0]["text"].base
     assert base is not None and base.shape[0] == 2 and laid[1][0]["text"].base is base, base
+
+
+def test_a_read_its_source_cannot_take_is_refused_asking_its_source_once(monkeypatch):
+    """A read a source cannot take, with no preparer asked to provision it, is refused naming the source, its
+    support asked once (`_capabilities`): nothing could have changed it since (a missing remote index is not
+    walked twice before the refusal)."""
+    from dew.data import from_iter
+    from dew.data.compile import compile
+    from dew.data.sources.iterator import Iterated
+
+    asked = []
+    supports = Iterated.supports
+    monkeypatch.setattr(Iterated, "supports", lambda self, read: asked.append(read) or supports(self, read))
+    rows = from_iter(lambda: iter([{"x": np.zeros(2, np.float32)}] * 4), identity="rows").batch(2)
+    with pytest.raises(ValueError, match="read='indexed' is unavailable"):
+        compile(rows, read="indexed")
+    assert asked.count("indexed") == 1, asked
