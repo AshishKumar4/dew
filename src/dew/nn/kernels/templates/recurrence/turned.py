@@ -49,22 +49,21 @@ def _wide(x) -> jax.Array:
     return x.astype(at_least_fp32(x.dtype))
 
 
-def frames(turn, starts=None, *, plain: bool = False) -> tuple[jax.Array, jax.Array]:
-    """Each token's frame `[B, T, ..., A]`: its document's turns through it (`turn` `[B, T, ..., A]`; `starts`
-    `[B, T]` each document's first token, where given), each within pi of zero first (`scan.within_pi`), as
-    a double float `(high, low)`. Where `plain` (`plain_frames`), mamba_ssm's prefix (`_plain_frames`), its
-    low half zero; else their compensated prefix (`scan.compensated` walked in chunks of `CHUNK`, its whole
-    turns taken off at every sum, `_wrapped`) within pi of zero, which holds an angle to 2^-48 of pi, its
-    whole turns' 2 pi each to 2^-48 of itself: past 2^20 tokens' turns, their drift below fp32's rounding of
-    a turned key."""
+def frames(turn, starts=None, *, plain: bool = False) -> tuple[jax.Array, ...]:
+    """Each token's frame `[B, T, ..., A]`, its document's turns through it (`turn` `[B, T, ..., A]`; `starts`
+    `[B, T]` each document's first token, where given), as a tuple of its parts. Where `plain`
+    (`plain_frames`), mamba_ssm's prefix of the turns as given (`_plain_frames`), one part. Else a double
+    float `(high, low)`: each turn within pi of zero first (`scan.within_pi`), their compensated prefix
+    (`scan.compensated` walked in chunks of `CHUNK`, its whole turns taken off at every sum, `_wrapped`)
+    within pi of zero, which holds an angle to 2^-48 of pi, its whole turns' 2 pi each to 2^-48 of itself:
+    past 2^20 tokens' turns, their drift below fp32's rounding of a turned key."""
     turn = jnp.asarray(turn)
-    within = scan.within_pi(turn.astype(at_least_fp32(turn.dtype)))
-    starts = jnp.zeros(within.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
+    turn = turn.astype(at_least_fp32(turn.dtype))
+    starts = jnp.zeros(turn.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
     if plain:
-        summed = _plain_frames(within, starts)
-        return summed, jnp.zeros_like(summed)
-    restarts = jnp.reshape(starts, (*starts.shape, *(1,) * (within.ndim - 2)))
-    return scan.compensated(within, axis=1, restarts=restarts, wrap=_wrapped, chunk=CHUNK)
+        return (_plain_frames(turn, starts),)
+    restarts = jnp.reshape(starts, (*starts.shape, *(1,) * (turn.ndim - 2)))
+    return scan.compensated(scan.within_pi(turn), axis=1, restarts=restarts, wrap=_wrapped, chunk=CHUNK)
 
 
 def plain_frames(dtype) -> bool:
@@ -76,17 +75,17 @@ def plain_frames(dtype) -> bool:
     return generation.numerics().forms != 'accurate' and jnp.dtype(dtype).itemsize == 2
 
 
-def _plain_frames(within, starts) -> jax.Array:
-    """mamba_ssm's Mamba-3 angle prefix (its `angle_dt` kernel) of the turns `within` `[B, T, ..., A]`: each
+def _plain_frames(turns, starts) -> jax.Array:
+    """mamba_ssm's Mamba-3 angle prefix (its `angle_dt` kernel) of the `turns` `[B, T, ..., A]`: each
     chunk of `CHUNK` summed in plain fp32 (`within_documents`, restarting at each document's first token,
     `starts` `[B, T]`), the sum carried from the chunks before added to its tokens before its first restart,
     each sum and each carried one less their whole turns (`2 pi floor(x / 2 pi)`). Each array placed as the
     turns' rows are where an Explicit axis splits them (`rows_like`; the chunks' walk seeded from them):
     JAX's scan refuses a carry placed apart from the rows it meets."""
-    batch, length = within.shape[:2]
+    batch, length = turns.shape[:2]
     chunks = -(-length // CHUNK)
     # 2 pi in the turns' own dtype: a float64 truth's turns wrapped by fp32's would drift 1.7e-7 a turn.
-    whole = np.asarray(2 * np.pi, within.dtype)
+    whole = np.asarray(2 * np.pi, turns.dtype)
 
     def wrapped(x):
         return x - whole * jnp.floor(x / whole)
@@ -101,18 +100,18 @@ def _plain_frames(within, starts) -> jax.Array:
         last, restarted = chunk
         return wrapped(last + jnp.where(restarted, 0.0, entering)), entering
 
-    begins = chunked(rows_like(starts, within))
+    begins = chunked(rows_like(starts, turns))
     # `[B, chunks, CHUNK, ...]` each token's sum within its chunk, and whether a document began at or
     # before it there.
-    local = jnp.swapaxes(within_documents(chunked(within), begins), 1, 2)
+    local = jnp.swapaxes(within_documents(chunked(turns), begins), 1, 2)
     begun = jnp.swapaxes(jnp.cumsum(begins, axis=1) > 0, 1, 2)
-    begun = begun.reshape(*begun.shape, *(1,) * (within.ndim - 2))
+    begun = begun.reshape(*begun.shape, *(1,) * (turns.ndim - 2))
     # Each chunk's sum entering it `[chunks, B, ...]`: the chunk before's last, its own entering one's
     # where no document began in it.
     _, entering = jax.lax.scan(carried, jnp.zeros_like(local[:, 0, -1]),
                                (jnp.moveaxis(local[:, :, -1], 1, 0), jnp.moveaxis(begun[:, :, -1], 1, 0)))
     out = wrapped(local + jnp.where(begun, 0.0, jnp.moveaxis(entering, 0, 1)[:, :, None]))
-    return out.reshape(batch, chunks * CHUNK, *within.shape[2:])[:, :length]
+    return out.reshape(batch, chunks * CHUNK, *turns.shape[2:])[:, :length]
 
 
 def call(launch: Callable, query, key, value, g, beta, state, skip, turn, starts, *, scale: float,
@@ -188,7 +187,9 @@ def _in_last_frame(local, starts, documents):
     ends = rows_like(ends, local[0])
     lasts = jax.lax.cummin(jnp.where(ends, place[None], length), axis=1, reverse=True)
     last = tuple(gather_positions(part, lasts) for part in local)
-    relative = compensated_add(local, tuple(-part for part in last))
+    # A plain frame's difference plain, its rotation one angle's (`scan.rotation`); a double float's exact.
+    relative = ((local[0] - last[0],) if len(local) == 1
+                else compensated_add(local, tuple(-part for part in last)))
     if documents is None:
         # The first document's last token, whose frame the memory entering is turned into.
         ending = lasts[:, :1]
@@ -214,20 +215,34 @@ def _framed(query, key, state, entry, turn, starts, documents):
     entry)`; the load rotation a forked call's walk turns each memory it takes up by (`Forked.turning`, None
     for another call); and the frames' `((cos, sin), owned)` its derivative reads."""
     local = frames(turn, starts, plain=plain_frames(jnp.result_type(query, key)))
-    (cos, sin), owned = _in_last_frame(local, starts, documents)
-    turned = [scan.rotated(_wide(x), cos, sin).astype(x.dtype) for x in (query, key)]
+    rotations = _in_last_frame(local, starts, documents)
     turning = None
     if documents is None:
-        if state is not None:
-            # The memory entering, its first document's, in that document's last frame.
-            state = scan.rotated(_wide(state), *_memory_axis(owned, state), axis=-2).astype(state.dtype)
+        # The memory entering, its first document's, in that document's last frame.
+        query, key, state = _in_frames(query, key, state, rotations)
     else:
         # Each document's memory turned in as its walk takes it up, its entry keys with it.
-        turning = owned
+        query, key, _ = _in_frames(query, key, None, rotations)
+        turning = owned = rotations[1]
         if entry is not None:
-            keys = scan.rotated(_wide(entry[0]), *(part[:, :, None] for part in owned))
-            entry = (keys.astype(entry[0].dtype), *entry[1:])
-    return (*turned, state, entry), turning, ((cos, sin), owned)
+            entry = (_turned_in(entry[0], *(part[:, :, None] for part in owned)), *entry[1:])
+    return (query, key, state, entry), turning, rotations
+
+
+def _turned_in(x, cos, sin, *, axis: int = -1):
+    """`x` with its pairs along `axis` turned by `(cos, sin)` in at least fp32 and rounded back to its dtype:
+    an operand in its frame as a launch reads it, or a cotangent in it turned back (`sin` negated)."""
+    return scan.rotated(_wide(x), cos, sin, axis=axis).astype(x.dtype)
+
+
+def _in_frames(query, key, state, rotations):
+    """`(query, key, state)` of a call as its launch reads them (`_turned_in`): its queries and keys in their
+    documents' last frames and its memory entering (None for none) in its first document's, by
+    `_in_last_frame`'s `rotations`; `_framed`'s, and the fast turns' gradient's again
+    (`_frames_turn_gradient`), recomputed rather than kept."""
+    (cos, sin), owned = rotations
+    query, key = (_turned_in(x, cos, sin) for x in (query, key))
+    return query, key, None if state is None else _turned_in(state, *_memory_axis(owned, state), axis=-2)
 
 
 def _turned_forward(launch, scale, group, held, query, key, value, g, beta, state, skip, entry, turn, starts,
@@ -258,16 +273,22 @@ def _turned_backward(launch, scale, group, held, residuals, cotangents):
     # fp32's largest, test_contracts_recurrence).
     d_query, d_key, d_value, d_g, d_beta, d_state, d_skip, d_entry = pullback(
         tuple(d * 0.5 for d in (d_out, d_final)))
-    unturned = [doubled(scan.rotated(_wide(d), cos, -sin).astype(d.dtype)) for d in (d_query, d_key)]
+    unturned = [doubled(_turned_in(d, cos, -sin)) for d in (d_query, d_key)]
+    d_state_framed = d_state
     if d_state is not None and documents is None:
         cos_in, sin_in = _memory_axis(owned, d_state)
-        d_state = scan.rotated(_wide(d_state), cos_in, -sin_in, axis=-2).astype(d_state.dtype)
+        d_state = _turned_in(d_state, cos_in, -sin_in, axis=-2)
     if d_entry is not None:
-        keys = scan.rotated(_wide(d_entry[0]), owned[0][:, :, None], -owned[1][:, :, None])
-        d_entry = tuple(doubled(part) for part in (keys.astype(d_entry[0].dtype), *d_entry[1:]))
-    d_turn = turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, starts,
-                           scale=scale, group=group, pairs=cos.shape[-1], documents=documents, held=held,
-                           entry=entry)
+        keys = _turned_in(d_entry[0], owned[0][:, :, None], -owned[1][:, :, None])
+        d_entry = tuple(doubled(part) for part in (keys, *d_entry[1:]))
+    if documents is None and plain_frames(jnp.result_type(query, key)):
+        *framed, entering = _in_frames(query, key, state, ((cos, sin), owned))
+        d_turn = 2 * _frames_turn_gradient(framed, (d_query, d_key), entering, d_state_framed, starts,
+                                           pairs=cos.shape[-1])
+    else:
+        d_turn = turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, starts,
+                               scale=scale, group=group, pairs=cos.shape[-1], documents=documents, held=held,
+                               entry=entry)
     return (*unturned, *(doubled(d) for d in (d_value, d_g, d_beta, d_state, d_skip)), d_entry,
             d_turn.astype(turn_kind.dtype), None, None)
 
@@ -415,6 +436,35 @@ def _halves(query, key, phi, value, d_out, log, beta, ids, teams, *, scale: floa
         total = total + jnp.reshape(level, (*level.shape[:-4], length, level.shape[-1]))
         size = half
     return total
+
+
+def _frames_turn_gradient(framed, cotangents, entering, d_entering, starts, *, pairs: int) -> jax.Array:
+    """The cotangent `[B, T, H, A]` of each token's turn of a call whose frames are plain (`plain_frames`,
+    no forked table), from its frames' derivatives as mamba_ssm's backward forms it (angle_dt's suffix sum
+    of each token's angle cotangent): its queries and keys `framed` `[B, T, H, K]` as the launch read them,
+    each in its document's last frame, turned by `Phi_t - Phi_last` (`_in_last_frame`), and their
+    cotangents; the memory `entering` `[B, H, K, V]` turned by the first document's `-Phi_last`, and its
+    cotangent (both None for none); the first `pairs` pairs of each turned. A turned pair `y` moved by its
+    angle moves the loss by `(J y) . dy` (`_crossed`), each token's `c_t` its query's and key's; a
+    document's last angle takes every token's back off and the memory entering's, and a token's turn moves
+    the frames of its document's tokens from it on, so a token's cotangent is minus its document's `c`
+    before it, plus the memory's on the first document's. Its terms each a turned key's or query's size,
+    cancelling to the launch's rounding of their gradients, as mamba_ssm's do; the crossing form sums no
+    cancelling term (`turn_gradient`)."""
+    def crossed(x, dx):
+        return _crossed(_wide(x)[..., :2 * pairs], _wide(dx)[..., :2 * pairs])
+
+    queries, keys = (crossed(x, dx) for x, dx in zip(framed, cotangents, strict=True))
+    each = queries + keys
+    begins = rows_like(jnp.zeros(each.shape[:2], bool) if starts is None else jnp.asarray(starts, bool), each)
+    gradient = each - within_documents(each, begins)
+    if entering is not None:
+        # The memory's angle cotangent, its key pairs' summed over its values, on the first document's tokens.
+        moved = -jnp.sum(crossed(jnp.swapaxes(entering, -1, -2), jnp.swapaxes(d_entering, -1, -2)), axis=-2)
+        # A token of the first document: no document begins after the row's first token and by it.
+        first = jnp.cumsum(begins, axis=1) - begins[:, :1] == 0
+        gradient = gradient + jnp.where(first[:, :, None, None], moved[:, None], 0.0)
+    return gradient
 
 
 def turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, starts, *, scale: float,

@@ -12,10 +12,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_forms import dew_path
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import (
     CHUNK,
     DOCUMENTS,
+    LENGTH,
     TURNED,
     chunk_on,
     cotangents,
@@ -23,9 +25,11 @@ from test_recurrence_chunk import (
     draw,
     entered_draw,
     entering_documents,
+    formed,
     narrowed_draw,
 )
 
+from dew.algebra import scan
 from dew.nn.kernels import generation
 from dew.nn.kernels.recurrence_chunk import Chunk
 
@@ -227,6 +231,43 @@ def test_a_16_bit_turned_calls_gradient_traces_on_an_explicit_row_axis(packed):
             jax.jit(with_gradients(lambda given: chunk_on("xla", TURNED, given, chunk_size=CHUNK))), *placed)
     for result in (output, final, gradients.turn, gradients.key):
         assert jax.typeof(result).sharding.spec[0] == "data"
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize("length", [LENGTH, 1], ids=["sequence", "one token"])
+def test_a_16_bit_turned_calls_first_turn_turns_the_memory_it_enters(length):
+    """A bf16 turned call's first token's turn under the run's fast forms (its turns' gradient
+    `turned._frames_turn_gradient`, mamba_ssm's sum of its frames' derivatives) turns its whole first
+    document's frames alike, so of its operands only the memory entering, by minus that turn: its gradient
+    on par from float64 with the gradient of the memory turned back by an angle before the call (check 1,
+    the angle's derivative JAX's, through `scan.rotated`), where the memory's term left out leaves it zero.
+    Each later token's, its frames' derivatives summed, is held to mamba_ssm's (test_mamba3's bf16 sites); a
+    call of one token's, its continuation's, its memory term alone."""
+    def drawn(seed):
+        (operands,) = draw(TURNED, packed=False, seed=seed, length=length)
+        operands = dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
+                                                    for name in ("query", "key", "value")})
+        return (operands, *cotangents(operands, seed))
+
+    def gradient(argument):
+        def run(operands, d_out, d_final):
+            def loss(turn, angle):
+                state = scan.rotated(operands.state, jnp.cos(angle)[:, :, None], -jnp.sin(angle)[:, :, None],
+                                     axis=-2)
+                out, final = chunk_on("xla", TURNED, dataclasses.replace(operands, turn=turn, state=state),
+                                      chunk_size=CHUNK)
+                wide = jnp.promote_types(out.dtype, jnp.float32)
+                return (jnp.vdot(out.astype(wide), d_out.astype(wide))
+                        + jnp.vdot(final.astype(wide), d_final.astype(wide)))
+
+            angle = jnp.zeros_like(operands.turn[:, 0])
+            found = jax.grad(loss, argnums=argument)(operands.turn, angle)
+            return found[:, 0] if argument == 0 else found
+
+        return jax.jit(formed("fast", run))
+
+    assert_as_exact(gradient(0), dew_path(gradient(1)), drawn, f"{TURNED} bf16 first turn of {length}",
+                    seeds=8)
 
 
 def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():

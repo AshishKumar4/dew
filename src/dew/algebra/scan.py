@@ -710,11 +710,15 @@ def within_pi(turns):
     return jnp.where(jnp.abs(turns) <= np.pi, turns, jnp.arctan2(jnp.sin(turns), jnp.cos(turns)))
 
 
-def rotation(high, low) -> tuple[jax.Array, jax.Array]:
+def rotation(high, low=None) -> tuple[jax.Array, jax.Array]:
     """`(cos, sin)` of the angle `high + low` (a double float, a chunk's prefix of turns within pi of zero,
     `within_pi`), the rotation by it composed of its two parts' (`e^{i hi} e^{i lo}`), each unit: read as
-    `cos(high) - low sin(high)`, a low part past a radian left the rotation's magnitude 1.41."""
-    cos, sin, cos_low, sin_low = jnp.cos(high), jnp.sin(high), jnp.cos(low), jnp.sin(low)
+    `cos(high) - low sin(high)`, a low part past a radian left the rotation's magnitude 1.41. An angle of
+    one part (`low` None, a plain prefix's) its own sine and cosine alone."""
+    cos, sin = jnp.cos(high), jnp.sin(high)
+    if low is None:
+        return cos, sin
+    cos_low, sin_low = jnp.cos(low), jnp.sin(low)
     return cos * cos_low - sin * sin_low, sin * cos_low + cos * sin_low
 
 
