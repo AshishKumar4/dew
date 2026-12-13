@@ -24,6 +24,7 @@ from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, pla
 from dew.data.dataset import rows_of
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature
+from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.looping import stream_axes
@@ -66,6 +67,7 @@ from dew.training.distributed import (
     microbatch_shapes,
     resumed_link_figures,
 )
+from dew.training.guided import Trials, guided_compile
 from dew.training.memory import (
     admission,
     ceiling_headroom,
@@ -94,10 +96,7 @@ from dew.training.planning import (
     Restoring,
     Room,
     Rung,
-    Trials,
-    guided_compile,
     held_objects,
-    released,
     settled,
     splits,
 )

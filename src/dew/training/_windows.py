@@ -10,13 +10,13 @@ import jax.numpy as jnp
 
 from dew._cache import holding
 from dew.batch import Batch
+from dew.distributed.host import released
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import GATHERED_COPY
 from dew.state import Accumulation, TrainState, kept_window, paired
 from dew.training.model_flops import TOKENS
 from dew.training.narrow import dict_keys
-from dew.training.planning import released
 from dew.training.transaction import (
     batch_statistics_shapes,
     cleared,

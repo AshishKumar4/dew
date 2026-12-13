@@ -17,7 +17,6 @@ import gc
 import json
 import logging
 import math
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -27,7 +26,6 @@ import jax
 import jax.extend.core as jcore
 import numpy as np
 from flax import linen as nn
-from jax.experimental.profiler import get_profiled_instructions_proto
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import communicators
@@ -37,11 +35,10 @@ from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.host import snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, device_bytes, explicit_axes, placed_bytes
 from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
-from dew.nn.kernels.options import OuterProgram, compiler_options, program_key, running, shapes_of
+from dew.nn.kernels.options import compiler_options, program_key
 from dew.nn.kernels.templates import compiling, report
 from dew.nn.protocols import (
     COPIES_SCOPE,
@@ -55,13 +52,13 @@ from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, Residual
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
-from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window, local_count, together
+from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window
 from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
-from dew.telemetry.profile import Profiler, active_profile
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
 from dew.training.distributed import batch_divisor
+from dew.training.guided import guided_compile
 from dew.training.live_buffers import Fused
 from dew.training.memory import (
     LIMIT_EXIT,
@@ -96,7 +93,6 @@ from dew.training.memory import (
 )
 from dew.training.narrow import dict_keys, stored_root
 from dew.training.policy import Remat
-from dew.training.profiling import PGLE_CAPTURE
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
@@ -558,8 +554,8 @@ class MarksResiduals(Protocol):
     def marked_residuals(self) -> frozenset[str]: ...
 
 
-RECURRENT = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_PROJ, *DELTA_RESIDUALS,
-                       *MEMORY_RESIDUALS})
+RECURRENT: frozenset[str] = frozenset({Residual.SCAN, Residual.CONV, Residual.DELTA_PROJ, *DELTA_RESIDUALS,
+                                       *MEMORY_RESIDUALS})
 """The values a recurrence's layers name for their backward (`dew.nn.residuals`): its scan, short conv, a
 delta rule's projections, decay, inverse and memory, an in-context memory's carry and chunks; recomputed, each
 replays its sequential scan or conv, which reads memory far more than it computes (`FitSearch.lighter`)."""
@@ -571,8 +567,9 @@ def _recurrent_drops(rung: Rung) -> frozenset[str] | None:
     said = _stated(rung)
     if said is None:
         return None
-    marked = RECURRENT & frozenset().union(*(module.marked_residuals() for module in rung.modules
-                                             if isinstance(module, MarksResiduals)))
+    marks: frozenset[str] = frozenset().union(*(module.marked_residuals() for module in rung.modules
+                                                if isinstance(module, MarksResiduals)))
+    marked = RECURRENT & marks
     return marked.intersection(said.recompute) if said.save is None else marked - said.save
 
 
@@ -580,7 +577,7 @@ def roofline(program: jax.stages.Lowered, target: GpuTarget) -> float | None:
     """The seconds one call of `program` takes at most of its FLOPs over `target`'s dense bf16 peak and its
     bytes over its memory's rate, as XLA's cost analysis counts them before it optimizes; None where `target`
     states neither rate or the analysis counts nothing."""
-    peak, rate = target.bf16_peak, target.memory_rate()
+    peak, rate = target.bf16_peak, target.memory_rate
     analysis = program.cost_analysis()
     counted = analysis[0] if isinstance(analysis, list | tuple) else analysis
     if not (peak and rate) or not counted:
@@ -817,148 +814,6 @@ class Planned:
         commit = None if self.commit is None else self.commit._replace(lowered=None)
         return dataclasses.replace(self, candidate=dataclasses.replace(self.candidate, program=None),
                                    sampled=sampled, commit=commit)
-
-
-def released(trees) -> None:
-    """Delete every buffer of `trees`, which nothing reads again: what a step lets go of before the next is
-    planned or built, so the devices hold none of it beside what replaces it. An array already deleted stays
-    so (`Array.delete` returns at once)."""
-    for leaf in jax.tree.leaves(trees):
-        leaf.delete()
-
-
-@dataclasses.dataclass
-class Trials:
-    """Trial runs of a plan's steps on `batch` from `state`, each on a copy of the state as it stood (`run`),
-    used to profile the admitted plan under AutoPGLE (`profiled`). A state the trials own (`owned`, `fit`'s)
-    is stepped by the first trial and deleted, each later trial stepping a fresh copy from the host, so the
-    devices hold one state at a time, and `state` is then a copy as it stood, for the run to go on from. One
-    they borrow (a compile given none, `Trainer.compile`) is never stepped and stays `state`: each trial steps
-    a copy beside it, freed as the trial ends, for which the devices must hold room (`profiled`)."""
-    state: TrainState
-    batch: Batch
-    owned: bool = True
-    restored: Callable[[], TrainState] | None = None
-    """The moving state as it stood, copied to the host at the first trial (`snapshot`)."""
-
-    def run[R](self, trial: Callable[[TrainState], R]) -> R:
-        """`trial` on a copy of the state as it stood, which it may step and donate."""
-        # The frozen tree is no step's to change or donate, and the objective's held tree shares it: it is
-        # kept as it is, and the moving state alone is copied, freed and restored.
-        moving, frozen = apart(self.state)
-        if self.restored is None:
-            self.restored = snapshot(moving)
-        stepped = moving if self.owned else self.restored()
-        outcome = trial(together(stepped, frozen))
-        # What the trial did not donate of the state it stepped is freed too, so nothing holds a reference to
-        # a state handed to a trial, on any backend.
-        released(stepped)
-        if self.owned:
-            self.state = together(self.restored(), frozen)
-        return outcome
-
-    def profiled(self, step: Callable, planned: Planned, mesh: Mesh, runs: int) -> bytes:
-        """Profile the admitted step after its first call builds the window and compute copies.
-        A borrowed trial must fit both the moving copy and the programs that run on it. The trial
-        never samples. An empty backend profile leaves the executable alone."""
-        if active_profile() is not None:
-            raise RuntimeError(PGLE_CAPTURE)
-        if not self.owned:
-            # The copy a borrowed trial steps sits beside the caller's state, which the plan admitted alone.
-            copy = placed_bytes(apart(self.state)[0])
-            room = planned.fits(mesh, planned.candidate.held + copy, sampled=False)
-            if not room.fit:
-                raise RuntimeError(
-                    "AutoPGLE (jax_enable_pgle) profiles a step compiled with no trials on a copy of the "
-                    f"state beside the caller's, which needs {-(room.tightest or 0)} bytes more than "
-                    "its tightest device has; compile it with Trials(state, batch), which steps the state "
-                    "itself as fit does, and step on from trials.state")
-
-        def profile(state: TrainState) -> bytes:
-            stepped, *_ = step(state, self.batch)
-            current, held = apart(stepped)
-            parts = planned.parts(mesh)
-            count = None if planned.commit is None else WindowCount(local_count(stepped.window_size))
-
-            def once() -> None:
-                nonlocal current
-                current = planned.dispatch(current, held, self.batch, parts, count)
-                jax.block_until_ready(current)
-
-            return profile_of(once, runs)
-
-        return self.run(profile)
-
-    def profiled_programs(self, step: Callable, runs: int, platform: Callable[[jax.stages.Compiled], bool]
-                          ) -> tuple[bytes, list[Ran]]:
-        """XLA's profile of `runs` steps of `step` (a host step, whose programs are each an executable of its
-        own run through Dew's compile point) on a trial (`profile_of`), after one untraced, as `profiled`'s;
-        with each executable those steps ran that `platform` takes (an accelerator's), its program and its
-        lowering, traced as the call traced it (`options.running`), which a guided compile reads
-        (`guided_compile`). One profile serves every program: XLA keys each instruction's cost by its module's
-        fingerprint. A trial borrowed on the host holds its copy in host memory, no device's."""
-        if active_profile() is not None:
-            raise RuntimeError(PGLE_CAPTURE)
-        ran: dict[int, Ran] = {}
-
-        @contextlib.contextmanager
-        def recorded(program: OuterProgram, executable: jax.stages.Compiled, args: tuple, kwargs: dict):
-            if id(executable) not in ran and platform(executable):
-                # Over its arguments' shapes, which a later lowering (a spill's) reads after the trial donated
-                # them; lowered here, under the contexts the call traced in.
-                shaped, named = jax.tree.map(
-                    lambda leaf: shapes_of(leaf) if isinstance(leaf, jax.Array) else leaf, (args, kwargs))
-                lower = functools.partial(program.lower, *shaped, **named)
-                ran[id(executable)] = (program, executable, lower(), lower)
-            yield
-
-        def profile(state: TrainState) -> bytes:
-            current, *_ = step(state, self.batch)
-
-            def once() -> None:
-                nonlocal current
-                current, *_ = step(current, self.batch)
-                jax.block_until_ready(current)
-
-            with running(recorded):
-                return profile_of(once, runs)
-
-        return self.run(profile), list(ran.values())
-
-
-type Ran = tuple[OuterProgram, jax.stages.Compiled, jax.stages.Lowered, Callable[[], jax.stages.Lowered]]
-"""An executable a profiled trial ran (`Trials.profiled_programs`): its program, it, its lowering and what
-lowers it again (a spill's relowering, `report.compiled`)."""
-
-
-def profile_of(run: Callable[[], None], runs: int) -> bytes:
-    """XLA's profile of `runs` calls of `run`, each waiting on what it ran, as JAX's AutoPGLE waits on the
-    runs it profiles, in one profiling session of its own (`jax.experimental.profiler
-    .get_profiled_instructions_proto`): empty on a backend XLA profiles none of. The one place Dew reads JAX's
-    profile of a trial (`Trials`)."""
-    with tempfile.TemporaryDirectory() as directory:
-        # XLA reads the trace alone, so the capture writes no XProf reports.
-        with Profiler(directory, reports=False) as profiler:
-            for _ in range(runs):
-                run()
-        (capture,) = profiler.captures
-        (session,) = capture.glob("plugins/profile/*")
-        return get_profiled_instructions_proto(str(session))
-
-
-def guided_compile(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, profile: bytes,
-                   relower: Callable[[], jax.stages.Lowered]) -> jax.stages.Compiled:
-    """`lowered` compiled again under `options` guided by `profile` (`profile_of`), as JAX's jit guides
-    AutoPGLE's (XLA's feedback-directed `fdo_profile`), through the kernel templates' reports
-    (`report.compiled`, `relower` lowering afresh where a kernel spills): a device plan's step
-    (`Planned.guided`) and each program of a host step (`StepCompiler._guided_host`) alike."""
-    from jax._src.interpreters import pxla
-
-    # The lowering may outlive both plans in JAX's trace cache. Its StableHLO module keys the
-    # executable cache in pxla. Retire that entry before building the replacement, leaving other
-    # programs and all live callers' references alone.
-    pxla._cached_compilation.evict_weakref(lowered.compiler_ir("stablehlo"))
-    return report.compiled(lowered, {**(options or {}), "fdo_profile": profile}, relower=relower)
 
 
 class ExecutableKey(NamedTuple):
