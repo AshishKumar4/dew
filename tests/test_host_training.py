@@ -741,6 +741,25 @@ def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+def test_a_fit_whose_held_plan_no_datasheet_prices_keeps_it_starting_no_streamed_step(monkeypatch):
+    """A fresh float32 fit on roomy stand-in H100s holds its device plan, which no datasheet prices: it
+    keeps that plan, its layout choice saying why, and lays out, starts and measures no streamed step (the
+    host-memory probe's two 256 MiB arrays among it), as the plan is its whatever the streamed step would
+    price."""
+    from dew.training import streaming
+    from dew.training.ahead import stand_in_gpus
+
+    monkeypatch.setattr(streaming, "host_memory_rate",
+                        lambda: pytest.fail("the host was measured for a plan the run keeps"))
+    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30):
+        roomy = streaming_decoder(optimizer=STREAMING_ADAM)
+        roomy.fit(streaming_data(), steps=1, log_every=100)
+    choice = roomy.layout_choice
+    assert choice is not None and choice.held and not choice.streams, choice
+    assert choice.refused is not None and "unpriced" in choice.refused, choice
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_fit_that_fails_placing_its_state_keeps_none_of_its_device_plan():
     """A fresh fit that keeps its device plan (`streaming.laid_start`) and fails placing its state, its
     start's program failing on its devices before the run's first compile takes that plan, keeps none of

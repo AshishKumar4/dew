@@ -326,10 +326,11 @@ def laid_start(trainer, run, dataset, known) -> Start:
     # that phase's device steps (`PhasePasses.at`).
     active = trainer.phase_passes.objective_for(trainer.phase_passes.at(first))
     rung = Rung.of(active, xla_defaults=False, narrow=True)
+    refused_given: LayoutRefused | None = None
     try:
         made: Start | None = trainer._started(known=known)
-    except LayoutRefused:
-        made = None
+    except LayoutRefused as refusal:
+        made, refused_given = None, refusal
     start = made
     if start is not None:
         # Its program compiled beside the plan (`Trainer._start_compiling`), which its placement then takes
@@ -345,7 +346,10 @@ def laid_start(trainer, run, dataset, known) -> Start:
     # The given layout's start, which its first compile takes the plan above over (the one its program
     # compiles for, though its devices held no plan); or, its devices holding none, its refusal, as a run
     # that streams nothing refuses.
-    return made if made is not None else trainer._started(known=known)
+    if made is None:
+        assert refused_given is not None
+        raise refused_given
+    return made
 
 
 def _streamed_taken(trainer, run, known, given: Layout, start: Start | None, active, rung: Rung, batch
@@ -357,6 +361,25 @@ def _streamed_taken(trainer, run, known, given: Layout, start: Start | None, act
     holding that plan."""
     phases = trainer.phase_passes
     plan = trainer._compiler.unplaced if start is not None else None
+    held = plan is not None
+    device = unpriced = None
+    if held:
+        assert start is not None
+        # The held plan priced first, by the given start, which computes in the dtype the streamed one
+        # would: a plan priced not at all (its dtype rated by no datasheet) is the run's whatever the
+        # streamed step would compile to, so no streamed start is made, traced or measured for it.
+        try:
+            device = priced(plan, compute_dtype(trainer, start))
+        except Unpriced as rated:
+            unpriced = str(rated)
+        kept = broadcast_from_process_zero(
+            None if device is not None else f"the device plan's step is unpriced, which keeps its plan "
+                                            f"({unpriced})")
+        if kept is not None:
+            trainer.layout_choice = Choice(held, fits=False, device=None, streamed=None, refused=kept,
+                                           streams=False)
+            said(trainer.layout_choice)
+            return None
     # The device plan's search, released wherever the run turns from it: the streamed layout taken, or
     # the choice raising (`StepCompiler.abandoned`).
     devices_compiler = trainer._compiler
@@ -371,24 +394,16 @@ def _streamed_taken(trainer, run, known, given: Layout, start: Start | None, act
         trainer._compiler.unsearched_rung(active)
         laid = trainer._started(known=known)
         dtype = compute_dtype(trainer, laid)
-        unpriced = None
-        try:
-            device = None if plan is None else priced(plan, dtype)
-        except Unpriced as rated:
-            device, unpriced = None, str(rated)
-        held = plan is not None
         # A held device plan gives way to the streamed step only where it is priced dearer (`chosen`), and the
         # streamed step is never priced under its update on the host (`host_update_seconds`): a held plan
-        # priced no dearer than that update, or priced not at all (its dtype rated by no datasheet), is the
-        # run's whatever the streamed step compiles to, so it compiles nothing, not the whole host program
-        # for a device plan priced under the update. Every process decides as the first does, as each takes
-        # the plan it chooses.
+        # priced no dearer than that update is the run's whatever the streamed step compiles to, so it
+        # compiles nothing, not the whole host program for a device plan priced under the update. Every
+        # process decides as the first does, as each takes the plan it chooses.
         update = host_update_seconds(host_updated(laid, companion_mesh(trainer.device_mesh)),
                                      host_memory_rate())
-        kept = None if not held else (
-            f"the device plan's step is unpriced, which keeps its plan ({unpriced})" if device is None
-            else f"the device plan's step is priced no dearer than the streamed step's update on the host "
-                 f"alone ({update:.3g} s)" if device.seconds <= update else None)
+        kept = None if device is None or device.seconds > update else (
+            f"the device plan's step is priced no dearer than the streamed step's update on the host alone "
+            f"({update:.3g} s)")
         # The first process's reason, which every process takes.
         kept = broadcast_from_process_zero(kept)
         if kept is not None:
