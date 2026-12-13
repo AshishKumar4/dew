@@ -261,7 +261,7 @@ def _laid_call(equation: jcore.JaxprEqn, epilogued: set[jcore.Var]
     opened where a region the pass takes replays it (`_opened_where_fused`), each broadcast then a captured
     layout of the region (`CAPTURED`), as a bias's; None for any other equation."""
     if (equation.primitive is not jcore.primitives.jit_p or equation.effects or not _plain(equation)
-            or not _one_mesh(equation)
+            or not forms.one_mesh(equation)
             or not any(not isinstance(var, jcore.Literal) and var in epilogued for var in equation.invars)):
         return None
     body = _called_body(equation)
@@ -741,22 +741,11 @@ def _lays(equation: jcore.JaxprEqn, rows: tuple[int, ...] | None) -> bool:
 
 def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` computes each entry of a value of `shape` from the same entry of its operands, each
-    following its tiles (`_follows`), on one mesh (`_one_mesh`): a member of a product's prologue or
+    following its tiles (`_follows`), on one mesh (`forms.one_mesh`): a member of a product's prologue or
     epilogue."""
-    return (entrywise(equation.primitive) and not equation.effects and _one_mesh(equation)
+    return (entrywise(equation.primitive) and not equation.effects and forms.one_mesh(equation)
             and all(shape_of(var) == shape for var in equation.outvars)
             and all(_follows(shape_of(var), shape) for var in equation.invars))
-
-
-def _one_mesh(equation: jcore.JaxprEqn) -> bool:
-    """Whether every value `equation` reads and makes is typed on one mesh, its axes' types alike: a reshard
-    or mesh cast between an Auto mesh and an Explicit one (a gathered loop's values made Explicit,
-    `sharding.explicit_over`) is a region's boundary, whose replay binds each stage under one context mesh. A
-    value typed on no mesh (an empty one, of no axes: a constant, a value made outside any mesh) binds under
-    every mesh, so it splits no region."""
-    arrays = [var for var in (*equation.invars, *equation.outvars)
-              if not isinstance(var, jcore.Literal) and forms.is_array(var)]
-    return len(forms.meshes_named(arrays)) <= 1
 
 
 def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
@@ -767,7 +756,7 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     its epilogue). A call kept apart past lowering (`Inline.XLA_LATE`) or placed apart is its region's
     boundary."""
     body = _called_body(equation)
-    if body is None or equation.effects or not _plain(equation) or not _one_mesh(equation):
+    if body is None or equation.effects or not _plain(equation) or not forms.one_mesh(equation):
         return False
     return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
             and all(map(forms.is_array, (*body.invars, *body.outvars)))
@@ -873,7 +862,7 @@ def _captured(index: Index, scanned: Sequence[int], members: set[int], claimed: 
         for var in jaxpr.eqns[place].invars:
             source = taken(var, held)
             if (source is not None and jaxpr.eqns[source].primitive in CAPTURED
-                    and _one_mesh(jaxpr.eqns[source]) and _lays(jaxpr.eqns[source], rows)):
+                    and forms.one_mesh(jaxpr.eqns[source]) and _lays(jaxpr.eqns[source], rows)):
                 held.add(source)
                 found.add(source)
     # A taken layout's operand cast from a literal alone (`jnp.where`'s fill) is made in the region too: read
@@ -1009,7 +998,7 @@ def _regions(index: Index) -> list[Region]:
     found: list[Region] = []
     claimed: set[int] = set()
     for start, equation in enumerate(jaxpr.eqns):
-        if (form := product_form(equation)) is None or start in claimed or not _one_mesh(equation):
+        if (form := product_form(equation)) is None or start in claimed or not forms.one_mesh(equation):
             continue
         rows, alone = None, None
         if not form.grouped and len(shape_of(equation.invars[0])) > 2:

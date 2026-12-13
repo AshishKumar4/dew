@@ -600,15 +600,13 @@ def _barriers(index: fusion.Index) -> frozenset[int]:
 
 
 def _moved(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` moves one value between meshes, its result typed on another mesh than its operand
-    (a reshard onto the Explicit mesh a gathered region traces under, from the step's mesh or from none,
-    `sharding.explicit_over`, and its result's placement back): a region holding it, or a call reading its
-    operand, would bind values of two meshes under one, which JAX refuses."""
-    if len(equation.invars) != 1 or len(equation.outvars) != 1:
-        return False
-    (source,), (made,) = equation.invars, equation.outvars
-    return (isinstance(source, jcore.Var) and forms.of_arrays(equation)
-            and aval(source).sharding.mesh != aval(made).sharding.mesh)
+    """Whether `equation` moves one value between meshes, its result typed on another mesh than its operand,
+    none counted as one (`forms.one_mesh`'s `unplaced`): a reshard onto the Explicit mesh a gathered region
+    traces under, from the step's mesh or from none (`sharding.explicit_over`), and its result's placement
+    back. A region holding it, or a call reading its operand, would bind values of two meshes under one,
+    which JAX refuses; an equation of several operands reading an unplaced one beside a placed one (a
+    constant beside an activation) binds under the placed one's mesh and moves nothing."""
+    return len(equation.invars) == len(equation.outvars) == 1 and not forms.one_mesh(equation, unplaced=True)
 
 
 _UNIT_LAYOUTS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p)
