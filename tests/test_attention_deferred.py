@@ -160,13 +160,13 @@ def test_deferred_derivation_and_rewalk_invariants():
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
         cfg = op.derived(ba, target)
         assert isinstance(cfg, attention_mosaic.Tiles) and cfg.ahead is True, cfg
-        # Its anchored training walk defers at width 128, unpinned (`MosaicForward._with_mode`), and not at
+        # Its anchored training walk defers at width 64, unpinned (`MosaicForward._with_mode`), and not at
         # width 256 (`DEFERRED_TRAINING_WIDTH`).
         trained = op.bind(*args, residuals=template.Kept.SPLIT, interpret=False)
         trained_cfg = op.derived(trained, target)
         assert isinstance(trained_cfg, attention_mosaic.Tiles) and trained_cfg.ahead is None, trained_cfg
-        q128, k128 = (jax.ShapeDtypeStruct((1, tokens, heads, 128), jnp.bfloat16) for heads in (16, 4))
-        n_op, n_args = attention_mosaic._forward_call(q128, k128, k128, spans, None, scale=None,
+        q64, k64 = (jax.ShapeDtypeStruct((1, tokens, heads, 64), jnp.bfloat16) for heads in (16, 4))
+        n_op, n_args = attention_mosaic._forward_call(q64, k64, k64, spans, None, scale=None,
                                                       natural=attention_mosaic.NATURAL)
         narrow = n_op.derived(n_op.bind(*n_args, residuals=template.Kept.SPLIT, interpret=False), target)
         assert isinstance(narrow, attention_mosaic.Tiles) and narrow.ahead is True, narrow
