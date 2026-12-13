@@ -44,6 +44,7 @@ from dew.nn.kernels import (
 from dew.nn.kernels.templates.recurrence import turned
 from dew.nn.linear import causal_conv1d
 from dew.nn.mixers.mamba2 import chunk_ssd
+from dew.nn.programs import equations
 from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
@@ -777,6 +778,55 @@ def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, s
         assert_within_roundings(found, truth, roundings=6, dtype=np.float64)
 
 
+def _momentum_walk_contract(real: jax.Array, label: str) -> None:
+    """`recurrence_inner.momentum_walk` over two rows of `real`'s tokens, three entries a token, holding
+    every derivative order against the walk a token at a time in float64 (`assert_contract`)."""
+    length = real.shape[1]
+    mu, a = normal_draw(14203, (2, length), (2, length))
+    update, momentum, weights = normal_draw(14204, (2, length, 3), (2, 3), (2, 3), scale=1.0)
+    d_mu, d_a = normal_draw(14205, (2, length), (2, length))
+    d_update, d_momentum, d_weights = normal_draw(14206, (2, length, 3), (2, 3), (2, 3), scale=1.0)
+    w_ct = normal_draw(14207, (2, length, 3), (2, length, 3))
+
+    def plain_walk(m_gate, a_gate, u_step, m_init, w_init):
+        def step(carry, inputs):
+            s, w = carry
+            m_t, a_t, live_t, u_t = inputs
+            s_next = jnp.where(live_t[:, None], m_t[:, None] * s + u_t, s)
+            w_next = jnp.where(live_t[:, None], a_t[:, None] * w + s_next, w)
+            return (s_next, w_next), (s_next, w_next)
+
+        _, (ss, ws) = jax.lax.scan(
+            step, (m_init, w_init),
+            (jnp.moveaxis(m_gate, 1, 0), jnp.moveaxis(a_gate, 1, 0),
+             jnp.moveaxis(real, 1, 0), jnp.moveaxis(u_step, 1, 0)))
+        return jnp.moveaxis(ss, 0, 1), jnp.moveaxis(ws, 0, 1)
+
+    assert_contract(lambda m_gate, a_gate, u_step, m_init, w_init: recurrence_inner.momentum_walk(
+        m_gate, a_gate, real, u_step, m_init, w_init),
+        (mu, a, update, momentum, weights), (d_mu, d_a, d_update, d_momentum, d_weights), w_ct,
+        label, truth_fn=plain_walk, plain_fn=plain_walk)
+
+
+@pytest.mark.parametrize(("length", "stepped"), [(4, True), (64, False)], ids=["short", "long"])
+def test_a_walk_traced_for_a_gpu_steps_a_short_walks_tokens_in_turn_and_holds_every_order(length, stepped):
+    """`momentum_walk` traced for an sm90 (`generation.assumed`): a walk of an in-context memory's 4-token
+    chunk, within `recurrence_inner.SEQUENTIAL_WALK`, steps its tokens in one scan carrying its states, as
+    a CPU steps every walk, and a 64-token one composes them as an associative tree, no such scan in its
+    program (row 16546: the tree's heights are a step's graph again); each holding every derivative order
+    against the walk a token at a time (the momentum walk seam's contract)."""
+    real = jnp.asarray(np.random.default_rng(16546).random((2, length)) > 0.25)
+    with generation.assumed("sm90"):
+        program = jax.make_jaxpr(lambda update: recurrence_inner.momentum_walk(
+            jnp.full((2, length), 0.5), jnp.full((2, length), 0.9), real, update, jnp.zeros((2, 3)),
+            jnp.zeros((2, 3))))(jnp.ones((2, length, 3)))
+        # The walk's own loop: a scan over its tokens carrying its states, not a map over stacked values.
+        scanned = any(equation.primitive is jax.lax.scan_p and equation.params["length"] == length
+                      and equation.params["num_carry"] > 0 for equation in equations(program.jaxpr))
+        assert scanned == stepped
+        _momentum_walk_contract(real, f"a {length}-token momentum walk as an sm90 walks it")
+
+
 @pytest.mark.parametrize("seam", ("prefix", "momentum walk", "scaled ratio", "layer norm"))
 def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam):
     """`recurrence_inner`'s scaled double-float prefix (`_prefix_added`), lower-triangular momentum walk
@@ -797,31 +847,8 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam):
                         "mini-batched prefix", truth_fn=plain_prefix, plain_fn=plain_prefix)
         return
     if seam == "momentum walk":
-        mu, a = normal_draw(14203, (2, 4), (2, 4))
-        update, momentum, weights = normal_draw(14204, (2, 4, 3), (2, 3), (2, 3), scale=scale)
-        d_mu, d_a = normal_draw(14205, (2, 4), (2, 4))
-        d_update, d_momentum, d_weights = normal_draw(14206, (2, 4, 3), (2, 3), (2, 3), scale=scale)
-        w_ct = normal_draw(14207, (2, 4, 3), (2, 4, 3))
-        real = jnp.asarray([[True, True, False, True], [True, False, True, True]])
-
-        def plain_walk(m_gate, a_gate, u_step, m_init, w_init):
-            def step(carry, inputs):
-                s, w = carry
-                m_t, a_t, live_t, u_t = inputs
-                s_next = jnp.where(live_t[:, None], m_t[:, None] * s + u_t, s)
-                w_next = jnp.where(live_t[:, None], a_t[:, None] * w + s_next, w)
-                return (s_next, w_next), (s_next, w_next)
-
-            _, (ss, ws) = jax.lax.scan(
-                step, (m_init, w_init),
-                (jnp.moveaxis(m_gate, 1, 0), jnp.moveaxis(a_gate, 1, 0),
-                 jnp.moveaxis(real, 1, 0), jnp.moveaxis(u_step, 1, 0)))
-            return jnp.moveaxis(ss, 0, 1), jnp.moveaxis(ws, 0, 1)
-
-        assert_contract(lambda m_gate, a_gate, u_step, m_init, w_init: recurrence_inner.momentum_walk(
-            m_gate, a_gate, real, u_step, m_init, w_init),
-            (mu, a, update, momentum, weights), (d_mu, d_a, d_update, d_momentum, d_weights), w_ct,
-            "mini-batched momentum walk", truth_fn=plain_walk, plain_fn=plain_walk)
+        _momentum_walk_contract(jnp.asarray([[True, True, False, True], [True, False, True, True]]),
+                                "mini-batched momentum walk")
         return
     (weight,) = normal_draw(14209, (3, 4))
     (d_weight,) = normal_draw(14211, (3, 4))

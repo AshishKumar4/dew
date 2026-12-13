@@ -431,6 +431,20 @@ def _align_bands(bands: tuple, anchor: jax.Array, axis: int, extra: int) -> tupl
     return jax.tree.unflatten(tree, aligned)
 
 
+SEQUENTIAL_WALK = 16
+"""The longest walk every backend steps a token at a time (`_sequential`), one compiled step a token in a
+scan, where a longer one composes its tokens' steps as an associative tree: the tree's compensated
+double-float compositions at each height are a step's graph again, which XLA's fusion passes read whole, so
+a walk's compile grows with its height's copies where its run gains little from the tree's depth. An
+in-context memory walks each of its chunks so (`dew.nn.memory`), a few tokens to 16."""
+
+
+def _sequential(length: int) -> bool:
+    """Whether a walk of `length` tokens steps them in turn (`SEQUENTIAL_WALK`): every walk on a CPU, which
+    runs a tree's heights as unrolled graphs, and a short one anywhere."""
+    return generation.backend() == 'cpu' or length <= SEQUENTIAL_WALK
+
+
 def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, init0, init1,
                           *terms) -> tuple[tuple, tuple]:
     """Lower-triangular 2-state affine walk returning unrecombined two-band double-float states."""
@@ -454,9 +468,9 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
         drives[target] = _add_bands(drives[target], part)
     u0_b = _align_bands(drives[0], m00, axis, extra)
     u1_b = _align_bands(drives[1], m00, axis, extra)
-    if generation.backend() == 'cpu':
-        # A CPU walks the token axis in one compiled loop. Unrolling a tree of compensated
-        # affine compositions duplicates the scale/renormalization graphs at each height.
+    if _sequential(m00.shape[axis]):
+        # One compiled loop over the token axis: a tree of compensated affine compositions duplicates the
+        # scale/renormalization graphs at each height.
         gates = (m00, m10, m11)
         leaves, drives_tree = jax.tree.flatten((u0_b, u1_b))
         full = sharding.placed_alike(sharding.varied_alike([*leaves, jnp.expand_dims(init0, axis),
@@ -495,7 +509,7 @@ def _lower_tri_walk_value(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
     `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + sum u1_t` in two-band double-float coordinates (rows 14199,
     14200): `spec` pairs `(target, paired)` for each drive term in `terms` (`vec` or `(gate, vec)`)."""
     x_b, y_b = _lower_tri_walk_bands(spec, m00, m10, m11, init0, init1, *terms)
-    if generation.backend() == 'cpu':
+    if _sequential(m00.shape[-1]):
         states = jax.lax.map(_recombine_bands, jax.tree.map(_stack_alike, x_b, y_b))
         return states[0], states[1]
     return _recombine_bands(x_b), _recombine_bands(y_b)
@@ -549,7 +563,7 @@ def _pullback_slots(spec: tuple[tuple[int, bool], ...], live: tuple[int, ...], r
     ly_0 = jax.tree.map(lambda leaf: jnp.take(leaf, 0, axis=axis), lam_y)
     slot_info = _slot_table(spec, r_terms)
     gate_grad = {}
-    if banded and generation.backend() == 'cpu':
+    if banded and _sequential(r00.shape[axis]):
         contracted = [(slot, xp if slot in (0, 1) else yp, lam_x if slot == 0 else lam_y)
                       for slot in live if slot < 3]
         contracted += [(slot, mate, lam_x if target == 0 else lam_y)
