@@ -190,11 +190,13 @@ def _split_keys(call: Call, tiles: Tiles) -> bool:
     """Whether the states walk takes a key block a program of a gated write under a decay a head: no delta
     rule, its values held as given in one part (a 16-bit call's under the fast forms), and either gated on its
     values (the identity inverse of `algebra.weighted`; each program's corrected values the same, its first
-    key block's program storing them) or on its keys (`Call.gated_keys`, Mamba-2's SSD) where its tiles split
-    them (`Tiles.split_keys`, the derivation's choice: a split's grid regrouped speeds some shapes and slows
-    others); each key block's memory its own, as an ungated write's."""
+    key block's program storing them) or on its keys (`Call.gated_keys`, Mamba-2's SSD) in a forward alone
+    (`Call.alone`), whose tiles the derivation then stages at the split, or where a training call's tiles
+    split them (`Tiles.split_keys`, the derivation's choice: a split's grid regrouped speeds some shapes and
+    slows others); each key block's memory its own, as an ungated write's. A forward alone's walk at its
+    whole key head ran slower than split on an A100 at Nemotron-H's widths."""
     return (not call.delta and not call.per_key and call.held == call.given and call.held.parts == 1
-            and (not call.gated_keys or tiles.split_keys))
+            and (not call.gated_keys or call.alone or tiles.split_keys))
 
 
 def _walked_keys(call: Call, tiles: Tiles, table: Table | None) -> tuple[bool, int, Call]:

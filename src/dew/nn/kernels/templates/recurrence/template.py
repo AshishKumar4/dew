@@ -1132,12 +1132,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         wave or run on a family whose consumers hide their latency by resident warps (mma.sync, no producer:
         `resources.hidden`), and no compile `refused` the split (each `_chunked` round's, which then takes
         the unsplit tiles its derivation allowed). Past one wave on a family with a producer, the
-        unsplit walk holds its loads in flight across its whole head. A forward alone on a family of
-        resident warps keeps the whole key head so its blocks share their value loads."""
+        unsplit walk holds its loads in flight across its whole head. A forward alone's walk splits whatever
+        its tiles say (`states._split_keys`): its tiles keep the flag unset, so one plan keys its launches."""
+        if not training:
+            return tiles
         family = bundle(target, _dtype(ba))
         resident = family is not None and family.warpgroups(1) == 1
-        if resident and not training:
-            return tiles
         split = dataclasses.replace(tiles, split_keys=True)
         if split in refused or (self._programs(ba, split, target, training=training)
                                 <= self._programs(ba, tiles, target, training=training)):
