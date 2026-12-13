@@ -1353,17 +1353,20 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
                 scratch.get("together", {}))
         return resources.tensor_memory_columns(held)
 
+    def _planned(self, name: str, width: int):
+        """The building role's allocations of the `name` plan `width` columns wide (`PADDED` at least) in its
+        program's product scratch (`product_scratch`'s `tmem`, `ahead`), refused where it plans none."""
+        width = max(width, PADDED)
+        if width not in (plan := self._scoped().get(name, {})):
+            raise ValueError(f"{self.name} has no {width}-column {name} accumulator in its program's product "
+                             f"scratch (`product_scratch`'s `{name}`)")
+        return plan[width][mosaic.ROLE.get()]
+
     def _ahead(self, width: int, buffer):
         """The building role's two accumulators `width` columns wide (`PADDED` at least) of a product it
         issues ahead of its read, and accumulator `buffer`'s barrier (`product_scratch`'s `ahead`)."""
-        width = max(width, PADDED)
-        found = self._scoped()
-        if width not in found.get("ahead", {}):
-            raise ValueError(f"{self.name} has no {width}-column product issued ahead in its program's "
-                             "product scratch (`product_scratch`'s `ahead`)")
-        role = mosaic.ROLE.get()
-        tmems = tuple(_addressed_here(tmem, axis=1) for tmem in found["ahead"][width][role])
-        return tmems, found["ahead_done"].at[2 * role + buffer]
+        tmems = tuple(_addressed_here(tmem, axis=1) for tmem in self._planned("ahead", width))
+        return tmems, self._scoped()["ahead_done"].at[2 * mosaic.ROLE.get() + buffer]
 
     def issued_ahead(self, lhs, rhs, shape: tuple[int, int], buffer) -> None:
         # Committed to the accumulator's own barrier, a product pending behind the commit (the commit of row
@@ -1400,13 +1403,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
     def _scratch(self, width: int):
         """The building role's accumulator `width` columns wide (`PADDED` at least) and its barrier
         (`product_scratch`'s)."""
-        width = max(width, PADDED)
-        found = self._scoped()
-        if width not in found["tmem"]:
-            raise ValueError(f"{self.name} has no {width}-column accumulator in its program's product "
-                             f"scratch (`product_scratch`'s widths)")
-        role = mosaic.ROLE.get()
-        return _addressed_here(found["tmem"][width][role], axis=1), found["done"].at[role]
+        return _addressed_here(self._planned("tmem", width), axis=1), self._done()
 
     def _done(self):
         """The building role's barrier of its awaited products (`product_scratch`'s `done`)."""
