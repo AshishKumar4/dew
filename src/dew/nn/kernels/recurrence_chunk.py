@@ -66,7 +66,7 @@ from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_al
 from .chunked_launch import Forked, place_tokens, take_tokens, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
-from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, select, selected
+from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, decided, forced, select, selected
 from .ssd import (
     MIN_CHUNK,
     forked_rotations,
@@ -502,19 +502,29 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     forms = {"max_segments": max_segments, "scale": scale, "rounded": rounded, "values_gated": values_gated,
              "unit_pairs": unit_pairs, "decay_bound": decay_bound}
 
-    def product_kernel(product: str, *, decayed: bool = True, reported: bool = True, **fused) -> str:
+    def case_of(product: str, *, decayed: bool = True, **fused) -> PortCase:
+        return port_case(query, key, value, g, beta, state, starts, **forms,
+                         wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
+                         forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
+                         decay_grad=decayed, unit_write=values_gated, skip=None if hooks.delta else skip,
+                         firsts=firsts, readout=readout, apart=apart, turns=hooks.turns,
+                         turn=given.get('turn'), transition=transition, reads=reads,
+                         chunk_size=chunk_size, **fused)
+
+    def product_kernel(product: str, *, decayed: bool = True, **fused) -> str:
         # A forward's or a training's epilogue in the template's output launch (`fused`: its norm, gate and
         # weight), asked unreported: the call's route is its own product's.
-        return port_kernel(query, key, value, g, beta, state, starts, **forms,
-                           wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
-                           forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
-                           decay_grad=decayed, unit_write=values_gated, skip=None if hooks.delta else skip,
-                           firsts=firsts, readout=readout, apart=apart, turns=hooks.turns,
-                           turn=given.get('turn'), transition=transition, reads=reads,
-                           chunk_size=chunk_size, report=reported and not fused, **fused)
+        case = case_of(product, decayed=decayed, **fused)
+        return selected(GATED_DELTA, case).name if fused else select(GATED_DELTA, case).kernel
 
-    if only is not None and product_kernel('forward', reported=False) != only:
-        raise _Untaken(only)
+    # Asked for one kernel's forward (`only`): decided unreported, published where it takes it, and read again
+    # by the products' choice rather than decided twice.
+    taken: str | None = None
+    if only is not None:
+        route = decided(GATED_DELTA, case_of('forward'))
+        if route.kernel != only:
+            raise _Untaken(only)
+        taken = generation.published(route).kernel
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
             erase_left, *walked, decayed: bool = True, **fused):
@@ -571,8 +581,11 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     walked = () if forked is None else forked.walked
     kernel_of = GATED_DELTA.bound(product_kernel)
     if normed is None:
+        def chosen(product: str, **held) -> str:
+            return taken if taken is not None and product == 'forward' else kernel_of(product, **held)
+
         # The skip's `D` (operand 5) is the call's parameter.
-        return _per_product(kernel_of, run, *operands, *walked, parameters=(5,), decay=3)
+        return _per_product(chosen, run, *operands, *walked, parameters=(5,), decay=3)
     # The norm in the launch where no kernel is named for it: a call naming its gated norm's kernel
     # (`dew.kernels.use(rms_norm=...)`) runs that kernel after the launches.
     fuses = (not hooks.skip and given.get('turn') is None and dtype == operand and narrow
@@ -1478,19 +1491,25 @@ def _template_device() -> tuple[str | None, str | None]:
     return device, None if device is None else targets.family(device)
 
 
-def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
-                scale: float | None = None, wide: bool = False, bound: float | None = None,
-                product: str = 'forward', report: bool = True, delta: bool = True, decayed: bool = True,
-                decay_grad: bool = True, unit_write: bool = False, forked: Forked | None = None, skip=None,
-                rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
-                values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
-                turns: int = 0, turn=None, transition: bool = False, reads=None,
-                normed: norms.OutputNorm | None = None, gate=None, weight=None,
-                chunk_size: int = recurrence.CHUNK_SIZE) -> str:
-    """The kernel `GATED_DELTA` gives a call for `product` ('forward', 'training'), of form `delta`/`decayed`
+def port_kernel(*args, report: bool = True, **kwargs) -> str:
+    """The kernel `GATED_DELTA` gives a call (`port_case`'s), reported unless `not report`. A named kernel
+    insists on it except where the rule's kernels hand off the form to the portable math."""
+    case = port_case(*args, **kwargs)
+    return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
+
+
+def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
+              scale: float | None = None, wide: bool = False, bound: float | None = None,
+              product: str = 'forward', delta: bool = True, decayed: bool = True,
+              decay_grad: bool = True, unit_write: bool = False, forked: Forked | None = None, skip=None,
+              rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
+              values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
+              turns: int = 0, turn=None, transition: bool = False, reads=None,
+              normed: norms.OutputNorm | None = None, gate=None, weight=None,
+              chunk_size: int = recurrence.CHUNK_SIZE) -> PortCase:
+    """The case `GATED_DELTA` reads of a call for `product` ('forward', 'training'), of form `delta`/`decayed`
     with `decay_grad` stating whether a gradient reaches the decay (`mainloop.Call.decayed`), bound to the
-    template's implementations (`template_bind`) on the target (`generation`'s), reported unless `not report`.
-    A named kernel insists on it except where the rule's kernels hand off the form to the portable math."""
+    template's implementations (`template_bind`) on the target (`generation`'s)."""
     dtype = jnp.dtype(jnp.result_type(query, key, value))
     rounded = chunk_rounding(delta, dtype) if rounded is None else rounded
     call, shards = None, (None, key, value)
@@ -1518,7 +1537,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
     tpu_rotations = forked_rotations(forked, turns)
     tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
                                tables=tpu_tables, rotations=tpu_rotations)
-    case = PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
+    return PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     extent=Extent(shard_value.shape[0], shard_value.shape[1],
                                   starts is not None or firsts is not None),
@@ -1526,7 +1545,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
                     decayed=decayed, per_key=g.ndim == 4, forked=forked is not None, readout=readout,
                     apart=apart, turns=turns, transition=transition, reads=reads is not None,
                     tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size)
-    return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
+
 
 def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None) -> tuple:
     """A turned call's operands as its launch binds them, `(query, key, forked)` as shapes: its queries and
