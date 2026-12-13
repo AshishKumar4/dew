@@ -886,15 +886,30 @@ class RmsBackward(_Relieved):
             epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> ReverseConfig:
-        # Four warps a `ROW_ELEMENTS` of a program's row elements, the nearest power of two, from four up to
-        # `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at 255 registers, eight held it in
-        # 165 (row 16057); a 2560-wide one four hold, and four a narrow one's, whose share is a fraction of
-        # four (no shift by a negative count).
+        from dew.nn.kernels.templates import rows as row_engine
+
         rows, width = ba.arguments['x'].shape
         block = _row_block(width)
+        programs = max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS)))
+        if block == 1:
+            # One row a program the row engine's warpgroup walk takes (`rows.whole_programs`: each row of its
+            # sources staged in shared memory and read once, its tile within its registers at any width): its
+            # programs, at the walk's own four warps (eight are the masked launch's spill relief,
+            # `_relieving`); its hook asked last, the costliest question.
+            scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
+            period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+            target = generation.interpreted_target() if interpret else generation.gpu_target()
+            whole = row_engine.whole_programs(target, rows, width, period, programs, mosaic=True)
+            if whole is not None and _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=True,
+                                                       interpret=interpret):
+                return ReverseConfig(1, whole, 4)
+        # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
+        # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
+        # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
+        # whose share is a fraction of four (no shift by a negative count).
         share = 4 * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
-        return ReverseConfig(block, max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS))), warps)
+        return ReverseConfig(block, programs, warps)
 
     def variants(self, ba) -> tuple[ReverseConfig, ...]:
         rows = max(1, 2 * ROW_ELEMENTS // pl.next_power_of_2(ba.arguments['x'].shape[1]))
