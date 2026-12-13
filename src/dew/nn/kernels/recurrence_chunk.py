@@ -69,13 +69,11 @@ from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, 
 from .ssd import (
     forked_rotations,
     forked_tables,
-    rated_tpu_scan as _ssd_tpu,
+    rated_tpu_scan,
     scan_layout,
-    scan_widths as _scan_widths,
+    scan_widths,
     ssd_kernel_platform,
     ssd_kernel_runs,
-    ssd_operands as ssd_operands,
-    ssd_specs as ssd_specs,
     unrated_tpu_scan,
 )
 from .templates import base, copies, report as launch_report, scan as block_scan
@@ -1488,7 +1486,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
         (shard_key,) = shard_shapes((key,), (_shard_specs(value.shape, key.shape[2], g.ndim)[0],))
     device = generation.device_generation() if generation.backend() == 'gpu' else None
     family = None if device is None else targets.family(device)
-    tpu_widths = (_scan_widths(value.shape[-1]), _scan_widths(key.shape[-1]))
+    tpu_widths = (scan_widths(value.shape[-1]), scan_widths(key.shape[-1]))
     tpu_tables = (0 if forked is None or state is None
                   else forked_tables(state.shape[1], forked.held, forked.entry, product))
     tpu_rotations = forked_rotations(forked, turns)
@@ -1984,7 +1982,7 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     kernels clamp each pairwise decay to at most one; a TPU's Pallas scan where its tiling covers the
     geometry; or the portable math, the skip added after. `g` is the log decay the rate and the write gate
     `beta` form (`recurrence.log_gates`), which the port's kernels form themselves. The port and the TPU's
-    scan take head and state widths padded with zero columns to powers of two (`_scan_widths`), which change
+    scan take head and state widths padded with zero columns to powers of two (`scan_widths`), which change
     no real output or gradient, the outputs cut back (an 80-wide head would otherwise take the portable
     math). Returns the output in the operands' dtype where the caller reads it there, else in `work`
     (unrounded where it asks it wide, Mamba-2's mixer for
@@ -2028,9 +2026,9 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                 out, final = _ssd_ported(wide_x, beta, rate, wide_B, wide_C, skip, wide_state, chunk_size,
                                          starts)
             else:
-                out, final = _ssd_tpu(wide_x, beta, rate, wide_B, wide_C, skip, wide_state, chunk_size,
-                                      starts, scan_case(x, B, chunk_size, padded=True).tpu, work, table,
-                                      0 if documents is None else documents.held)
+                out, final = rated_tpu_scan(wide_x, beta, rate, wide_B, wide_C, skip, wide_state, chunk_size,
+                                            starts, scan_case(x, B, chunk_size, padded=True).tpu, work, table,
+                                            0 if documents is None else documents.held)
             return out[..., :head_dim].astype(output_dtype), jnp.swapaxes(
                 final[..., :head_dim, :state_size].astype(work), -1, -2)
         # The values widened once for the mainloop and the skip, their gradients summed before they round.
@@ -2053,13 +2051,12 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
                    decay=None, recurrent=(0, 1, 2, 3, 4, 7))
 
 
-# `ssd_operands`, `_ssd_tpu`, and `ssd_specs` live in `ssd.py` (imported above so callers keep their names).
 
 @dataclasses.dataclass(frozen=True)
 class ScanCase:
     """A rated decay's scan as the scan selector reads it (`SCAN`): whether a caller's `shard_map` that checks
     varying axes holds operands that vary (`varying`), the operands' `dtype`, the port's head width, state
-    width and chunk (`widths`, padded, `_scan_widths`), the platform the TPU's Pallas scan builds for, None
+    width and chunk (`widths`, padded, `scan_widths`), the platform the TPU's Pallas scan builds for, None
     where it does not take the scan (`ssd_kernel_platform`), and as the delta rule's case reads them
     (`PortCase`) the recurrence template's implementations bound to the call (`call`), the device's
     instruction family (`family`), the product (`product`) and whether it is forked (`forked`)."""
@@ -2103,7 +2100,7 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
                 lambda case: "the TPU's Pallas scan takes a float32 scan on a TPU over power-of-two widths "
                              "and a chunk its program holds, not head width {}, state {} and chunk {}"
                              .format(*case.widths), row=INHERENT),
-    # The scan widens its operands first (`_ssd_tpu`'s `work`): its products are fp32's.
+    # The scan widens its operands first (`ssd.rated_tpu_scan`'s `work`): its products are fp32's.
     Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
                 "a dot algorithm the run declares that narrows the scan's fp32 products, which the TPU's "
                 "scan takes whole (`ssd._mm`, HIGHEST)", row=INHERENT, kind='handoff'),
@@ -2117,14 +2114,14 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
               tables: int = 0) -> ScanCase:
     """The `ScanCase` of a scan over values `x` `[B, S, H, P]` and keys `B` `[B, S, G, N]` in
     `chunk_size` chunks, their widths as the port and the TPU's scan take them where `padded`
-    (`_scan_widths`, `_rated_scan`); on a TPU, the platform its Pallas scan builds for
+    (`scan_widths`, `_rated_scan`); on a TPU, the platform its Pallas scan builds for
     (`ssd_kernel_platform`, including any forked `tables` whole `[P, N]` VMEM slices); the template's `call`
     and the `product`; in `dtype`, the operands' common one the scan launches in (`_rated_scan`'s), `x`'s
     where None."""
     dtype = jnp.dtype(x.dtype if dtype is None else dtype)
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
-        widths = (_scan_widths(widths[0]), _scan_widths(widths[1]), chunk_size)
+        widths = (scan_widths(widths[0]), scan_widths(widths[1]), chunk_size)
     device = generation.device_generation() if generation.backend() == 'gpu' else None
     family = None if device is None else targets.family(device)
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)

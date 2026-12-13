@@ -791,7 +791,7 @@ def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
 def _chunk_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,
                 held: int = 0, *, apart: int = 0) -> tuple[jax.Array, ...]:
     """Run the chunked SSD scan on the Pallas kernel for `platform`, reverse mode its own (`_ssd_rule`), every
-    other order its route's (`recurrence_chunk._ssd_tpu` under `_per_product`). Operands arrive as
+    other order its route's (`rated_tpu_scan` under `recurrence_chunk._per_product`). Operands arrive as
     `xla_chunk_scan` takes them, all fp32: `x` `[B, T, H, P]` already scaled by `dt`, `b` and `c` `[B, T, H,
     N]` with the groups expanded, `a` `[B, T, H]` the per-step `A dt`, the length whole chunks of
     `chunk_size`, `state` `[B, H, P, N]` entering the sequence, and `forked` None or a forked call's `(given
