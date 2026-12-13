@@ -1569,17 +1569,12 @@ class LaterPlans:
         (`FitSearch.executables`), are there for the boundary's plan: what drops every one of them but those
         the boundary's plan takes, which the boundary calls once it takes one
         (`FitSearch.released_unplanned`). None where the phase's step was planned by an earlier phase of it,
-        or is not of `key` (its programs dropped), or failed, which is said; the boundary plans it as it
-        would have."""
+        or is not of `key` (its programs dropped). A plan that failed raises its failure here, at the boundary
+        that would have planned it: planning it again there would fail alike or hide why it failed."""
         future = self.futures.pop(phase, None)
         if future is None:
             return None
-        try:
-            made = future.result()
-        except Exception as error:  # the boundary plans the phase as it would have
-            _log.warning("planning data phase %d's step off the loop failed; its boundary plans it: %r",
-                         phase, error)
-            return None
+        made = future.result()
         if made is None:
             return None
         held, release = made
