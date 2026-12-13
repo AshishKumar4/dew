@@ -1,5 +1,7 @@
 """Mosaic attention FLOP and hardware work statements (`emission.costed`, `instrumentation`)."""
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -71,10 +73,33 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
                                      query, key, key).as_text(dialect="hlo"))
     assert blocked is not None and (blocked.model, blocked.hardware) == (
         whole.model, whole.hardware + issued // 2)
+    # A training walk deferring its PV (`Tiles.ahead`, as it derives here) issues at its first step the step
+    # before's product of zero weights (`Slots.previous`'s own slot, unguarded): one more values' product a
+    # walking consumer.
+    deferred = 2 * rows * heads * (padded // block) * block * block * width
+    with _pinned(dataclasses.replace(pins[0], ahead=True), pins[1]):
+        assert _counted(trained, query, key, key) == (forward, issued + issued // 2 + deferred)
     with _pinned(*pins):
-        assert _counted(trained, query, key, key) == (forward, issued + issued // 2)
         assert _counted(backward, query, key, key, query, residuals) == (
             2 * forward, 2 * backward_issued + backward_issued // 2)
+
+
+def test_an_anchored_rows_walk_counts_its_model_flops_once():
+    """A B200's anchored training walk on `tcgen05.rows`, its peaks on its relaunch family's walk
+    (`peaks_tiles`), states the model's attention FLOPs once: its peaks launch the logits' products, its walk
+    the values'."""
+    rows, queries, heads, kv_heads, width = 1, 256, 4, 2, 64
+    query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((rows, queries, kv_heads, width), jnp.bfloat16)
+    spans = template.spans(queries, queries, rows, causal=True)
+    forward = 2 * rows * heads * (queries * (queries + 1) // 2) * (2 * width)
+
+    def trained(q, k, v):
+        return attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT)
+
+    pin = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows")
+    with generation.assumed("sm100"), _pinned(pin):
+        assert _counted(trained, query, key, key, generation_name="sm100")[0] == forward
 
 
 def test_common_persistent_and_fp32_mosaic_flops():

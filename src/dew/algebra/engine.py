@@ -187,8 +187,7 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
     which a reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
     (`rules.least`), each extent's power of two (`rules.log2_of`) and each reduction's length's
     (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
-    if registered:
-        graph.register(*registered)
+    _bind.register(graph, *registered)
     binder = _bind.Binder(graph)
     bound = binder.bind
     holds, sets, shape_vec = _bind.holds, _bind.sets, _bind.shape_vec

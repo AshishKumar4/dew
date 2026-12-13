@@ -241,6 +241,16 @@ def test_every_structure_of_the_recurrence_s_tiles_is_certified(name):
                                                         itertools.product(chunks, chunks)))
 
 
+def test_a_lagging_maximums_walk_is_lawful_up_to_its_anchor():
+    """The forward walked with a lagging maximum (`derive.Reduction.lag`) is certified at a witness tile, its
+    states' laws read by what each finishes to (`algebra_laws.certify`'s `anchored`)."""
+    declaration, shapes = _forward(base2=True, keys_first=False, dtype=jnp.float32, factor=0.125)
+    lagged = dataclasses.replace(declaration, lag=8.0)
+    made, *_ = walks._binding(lagged, accurate=False, saturation=SATURATION)
+    with _greedy():
+        laws.certified(lagged, shapes(2, 3, 2), made)
+
+
 def _biased(start: int):
     """Attention plus a bias wider than the values by one, sliced from `start`: a form over an operand the
     walk does not read, its window's place a parameter."""

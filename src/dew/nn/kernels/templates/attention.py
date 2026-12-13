@@ -34,7 +34,7 @@ from dew.nn.precision import (
     power2,
     two_sum,
 )
-from dew.nn.sharding import row_shards
+from dew.nn.sharding import row_shards, rows_spec
 
 DTYPES = (jnp.float32, jnp.bfloat16, jnp.float16)
 WARPS = 4
@@ -1583,9 +1583,19 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
     start, end = ((spans.start, spans.end) if spans.per_span > 1
                   else (pad(spans.start, padded_q), pad(spans.end, padded_q)))
     padded_query = pad(query, padded_q, padded_d) if pad_query else query
+
+    def rowed(ids: jax.Array | None, count: int) -> jax.Array | None:
+        # One row of ids every row of the call shares, a row apiece: each launch reads a row's by its row,
+        # its rows placed as the call's spans' are (an Explicit axis splitting them splits these alike).
+        if ids is None or ids.shape[0] == spans.start.shape[0]:
+            return None if ids is None else pad(ids, count)
+        shape = (spans.start.shape[0], *ids.shape[1:])
+        broadcast = jax.lax.broadcast_in_dim(ids, shape, tuple(range(ids.ndim)),
+                                             out_sharding=rows_spec(spans.start, len(shape)))
+        return pad(broadcast, count)
+
     return PaddedCall(padded_query, padded_key, padded_value, start, end,
-                   None if spans.query_ids is None else pad(spans.query_ids, padded_q),
-                   None if spans.key_ids is None else pad(spans.key_ids, padded_k),
+                   rowed(spans.query_ids, padded_q), rowed(spans.key_ids, padded_k),
                    tuple(pad_score(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),

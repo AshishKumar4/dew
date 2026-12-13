@@ -465,8 +465,28 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     return family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
                          interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
                          model_flops=model, registers=resources.Counted(registers), shared=shared, tmem=tmem,
-                         reducing_warpgroups=reduced, reduces=reduces, joined=joined)(
+                         reducing_warpgroups=reduced, reduces=reduces, joined=joined,
+                         emulated=emulated_unit(spec, family, query.dtype, parts))(
                              query_in, key, value, *leaves)
+
+
+EMULATED_UNIT = 16
+"""The columns of a step's logits whose exponentials move onto the fp32 lanes together: a whole column group
+of every family's accumulator layout."""
+
+
+def emulated_unit(spec: algebra.Forward, family: mosaic.Family, dtype, parts: int) -> int:
+    """The column group a launch's exponentials split at between the special-function units and the fp32
+    lanes (`exponentials.split_launch`, FlashAttention 4's mix), as many groups as its own step derives: a
+    fast form's base-2 walk over 16-bit operands alone, whose weights its products read in 16 bits, on a
+    family whose sums stay in tensor memory (`scopes_products`, tcgen05's); an accurate form, fp32 operands
+    and their parts, and a family carrying its sums in registers keep the special-function units'
+    exponential (0): an H100's width-256 training walk on three consumers asked ptxas 158 of its 128
+    registers once its lanes took the emulation's polynomial (C7602)."""
+    held = (spec.approximate and spec.base2 and parts == 1 and jnp.dtype(dtype).itemsize == 2
+            and scopes_products(family))
+    return EMULATED_UNIT if held else 0
+
 
 def _persistent_programs(program: _Program, read: fwd._Read, kinds: tuple, layout, *, peaks: bool,
                          training: bool, certified: bool, decides: bool, flags: bool, splits: int,
@@ -518,18 +538,16 @@ def _correction(program: _Program, placed_at: Callable, value_width: int, joined
 
 def _persisted(program: _Program, streams, located: Callable, consumer: Callable, *, heads: int, batch: int,
                queries: int, interpret: bool) -> None:
-    """Persistent-tile forward schedule over `Family.persist` (longest causal tiles first)."""
+    """Persistent-tile forward schedule over `Family.persist`, a causal walk's longest tiles first
+    (`persistent.heaviest_first`)."""
     tiles = program.tiles
     pair = tiles.consumers * tiles.block_q
     count, width = queries // pair, heads * batch
 
     def place(index) -> _Program:
-        (index,) = index if isinstance(index, tuple) else (index,)
-        # Hold the tile index as a warp-uniform scalar (`Family.uniform`) so ptxas keeps the tile coordinates,
-        # addresses, and mask bounds in uniform registers instead of per-lane registers.
-        index = program.family.uniform(index)
-        rank, rest = lax.div(index, width), lax.rem(index, width)
-        tile = count - 1 - rank if program.causal else rank
+        # Hold the tile's coordinates as warp-uniform scalars (`Family.uniform`) so ptxas keeps them, the
+        # addresses and mask bounds in uniform registers instead of per-lane registers.
+        tile, rest = (program.family.uniform(each) for each in index)
         return dataclasses.replace(program, place=(lax.div(rest, heads), lax.rem(rest, heads), tile))
 
     def reach(at: _Program, row):
@@ -538,7 +556,6 @@ def _persisted(program: _Program, streams, located: Callable, consumer: Callable
                           for index in range(tiles.consumers)])
 
     def schedule(index) -> persisting.Scheduled:
-        (index,) = index if isinstance(index, tuple) else (index,)
         at = place(index)
         row, _, _, views = located(at)
         lo, hi = reach(at, row)
@@ -555,8 +572,10 @@ def _persisted(program: _Program, streams, located: Callable, consumer: Callable
     def finish(*_, **__):
         pass
 
-    program.family.persist(streams, (count * width,), schedule, issue, finish, consumers=tiles.consumers,
-                           axis="tiles", outputs=(), interpret=interpret)
+    grid = (count, width)
+    ordered = persisting.heaviest_first(schedule, grid, 0) if program.causal else schedule
+    program.family.persist(streams, grid, ordered, issue, finish, consumers=tiles.consumers, axis="tiles",
+                           outputs=(), interpret=interpret)
 
 
 def persists(program: _Program, *, peaks: bool, training: bool, certified: bool, decides: bool, flags: bool,
