@@ -1,7 +1,8 @@
 """Dew's own environment variables (DEW_), each read through `read` or `required`, which refuse any other
 DEW_ name: every one of them a process's environment can change Dew by is one `VARIABLES` declares, so a
-price kept across processes keys these and no other (`dew.nn.kernels.options.price_context`), where a
-DEW_ variable no code of Dew's reads (a probe's, a process's own) keys none (row 15720). The variables
+trace's key and a price kept across processes key these and no other (`dew.nn.kernels.options.trace_context`,
+`price_context`), but those naming where a store is (`LOCATIONS`); a DEW_ variable no code of Dew's reads (a
+probe's, a process's own) keys none (row 15720). The variables
 of other software Dew reads (XLA's, JAX's, a store's credentials a user names) are not Dew's to declare."""
 
 import os
@@ -27,6 +28,19 @@ VARIABLES = frozenset({
     "DEW_AGREEMENT_WARN_SECONDS",  # dew._coordination.watched_seconds
 })
 """Dew's own environment variables, each beside the reader it serves."""
+
+LOCATIONS = frozenset({
+    "DEW_HUB_ANSWERS", "DEW_XLA_CACHE_ROOT", "DEW_CODE_DIR", "DEW_RUNG_RECORDS", "DEW_DERIVED_DIR",
+    "DEW_DERIVATIONS", "DEW_DATA_CACHE"})
+"""Of `VARIABLES`, those naming where Dew keeps records: stores whose entries are keyed by their own inputs
+(compiled programs, closures, derivations, rung records, a data chain's fills), and the Hub's answers, which
+data loading alone reads. A store's location changes no value a trace or a price computes, so their keys hold
+none of these (`KEYED`): the suite gives each test its own, and every trace, kernel identity and stored
+rewrite keyed by them was each test's alone, written and never read."""
+
+KEYED = VARIABLES - LOCATIONS
+"""Dew's variables that may change what a trace or a price computes, by value: what a trace's key and a
+price's context hold of the environment (`dew.nn.kernels.options.trace_context`, `price_context`)."""
 
 
 def read(name: str, environ: Mapping[str, str] | None = None) -> str | None:

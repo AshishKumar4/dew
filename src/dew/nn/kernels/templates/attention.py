@@ -34,6 +34,7 @@ from dew.nn.precision import (
     power2,
     two_sum,
 )
+from dew.nn.sharding import row_shards
 
 DTYPES = (jnp.float32, jnp.bfloat16, jnp.float16)
 WARPS = 4
@@ -91,7 +92,12 @@ def within(keys: jax.Array, start: jax.Array, end: jax.Array,
 
 
 def dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
-    """Dense `[B, Q, K]` visibility mask for `spans` (or selected `columns`)."""
+    """Dense `[B, Q, K]` visibility mask for `spans` (or selected `columns`), each row by its own
+    (`row_shards`)."""
+    return row_shards(_dense, spans) if columns is None else row_shards(_dense, spans, whole=(columns,))
+
+
+def _dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
     spans = spans.per_query()
     every = columns is None
     if not every and not spans.keys:
@@ -111,7 +117,12 @@ def dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
 
 def reads(spans: KeySpans) -> jax.Array:
     """Whether each query sees a key, `[B, Q]`: one of its intervals holds one, of its document where the
-    call has ids, counted among that document's keys in index order however the documents lie (`_runs`)."""
+    call has ids, counted among that document's keys in index order however the documents lie (`_runs`),
+    each row by its own (`row_shards`)."""
+    return row_shards(_reads, spans)
+
+
+def _reads(spans: KeySpans) -> jax.Array:
     spans = spans.per_query()
     start, end = spans.start, spans.end
     runs = start.ndim == 3
@@ -517,7 +528,12 @@ def _block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
     """The `BlockMap` of `spans` at `block_q` by `block_k` tiles. One interval a query is a call of one
     run: each run's tile envelope over a block's queries and its tiles every query of the block sees whole,
     the envelopes merged into their sorted union where a call has several (`_merged`), the widest run's
-    whole tiles the block's, and each key block read by the query blocks some range of which holds it."""
+    whole tiles the block's, and each key block read by the query blocks some range of which holds it;
+    each row by its own (`row_shards`)."""
+    return row_shards(functools.partial(_row_block_map, block_q=block_q, block_k=block_k), spans)
+
+
+def _row_block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
     spans = spans.per_query()
     runs = spans.start.ndim == 3
     keys = spans.keys

@@ -12,7 +12,7 @@ from test_compile_ahead import gpus, need_ahead
 
 from dew._records import record
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.decoder_block import DECODER_REMAT, REMAT_POLICIES
+from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.objectives.lm import LMObjective
 from dew.training import MeshSpec, Trainer
 
@@ -124,7 +124,17 @@ def read(plan: dict) -> list[tuple[bool, bool]]:
     return [(probe["fits"], probe.get("loop_gathered", False)) for probe in plan["probes"]]
 
 
-@pytest.mark.parametrize("policy", DECODER_REMAT, ids=[str(index) for index in range(len(DECODER_REMAT))])
+PLACES = {"own": None, **{name: REMAT_POLICIES[name] for name in (
+    "all_but_recurrence_memory", "minimal_with_mixer_normed_delta_proj_scan_and_conv",
+    "save_dot_except_mlpwi", "full")}}
+"""The places of the decoder ladder (`dew.nn.backbones.decoder_block.DECODER_REMAT`) whose steps this
+attention decoder tells apart, beside 'minimal''s, which
+test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it searches roomy: the
+ladder's other places differ from these only in a mixer's own norm, a scan, a conv or a delta rule's
+projections, none of which this decoder runs, so each compiles one of these steps."""
+
+
+@pytest.mark.parametrize("policy", PLACES.values(), ids=PLACES)
 def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_path, monkeypatch, policy):
     """Each layer reduces its gradient once when the gathered block fits beside the initial plan."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
@@ -217,9 +227,12 @@ def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gathe
 
 def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it(
         tmp_path, monkeypatch):
-    """A tight initial miss still fits the gathered candidate on its next compile."""
+    """A tight initial miss still fits the gathered candidate on its next compile, which a roomy start at
+    'minimal' asks second (`PLACES`)."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    sharded, gathered = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"]))["probes"]
+    roomy = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"]))
+    assert read(roomy) == [(True, False), (True, True)] and roomy.get("loop_gathered") is True, roomy
+    sharded, gathered = roomy["probes"]
     room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
     plan = planned(*looped_decoder(room))
     assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, plan

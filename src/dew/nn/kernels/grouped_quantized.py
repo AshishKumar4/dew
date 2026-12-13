@@ -304,9 +304,10 @@ class MosaicMxGmm(_ScaledGmm):
     planned on the call it is: FP8 or E2M1 rows times a K-major matrix of theirs, each block of each scaled
     by its scale in the products (`product.block_format`)
     (`mosaic_gpu.gmm`'s `mx_scales`, `mosaic.Issuer.scaled_products`), its block scales streamed beside its
-    rings (`gmm_allocations`' `block_scaled`) on a family whose products take them (tcgen05's), its tiles
-    whole 128s of rows, columns and depth, and no split, swap, prologue, pair or exact sums: an epilogue
-    reads its sums (`gemm.nvfp4_block_finished`'s, its outputs in their forms, row 12721)."""
+    rings (`gmm_allocations`' `block_scaled`) on a family whose products take them (tcgen05's, one CTA's or
+    a pair's, `mosaic_sm100.PairedScaleRing`), its tiles whole 128s of rows, of the columns its accumulators
+    hold (`pricing.tile_columns`) and of depth, and no split, swap, prologue, paired matrix or exact sums: an
+    epilogue reads its sums (`gemm.nvfp4_block_finished`'s, its outputs in their forms, row 12721)."""
 
     BLOCK_SCALED: ClassVar[bool] = True
     SCALES: ClassVar[str] = 'mx_scales'
@@ -320,8 +321,13 @@ class MosaicMxGmm(_ScaledGmm):
                 and ba.arguments.get('paired') is None and not ba.arguments.get('exact_sums'))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        whole = all(extent % 128 == 0 for extent in (config.block_m, config.block_n, config.block_k))
-        return config.splits == 1 and not config.swapped and whole and super().candidate(ba, config, target)
+        from .templates.gemm import pricing
+
+        if (config.splits != 1 or config.swapped or config.block_m % 128 or config.block_k % 128
+                or not super().candidate(ba, config, target)):
+            return False
+        family = pricing.family_of(config, self._operand_dtype(ba), target)
+        return pricing.tile_columns(config, family) % 128 == 0
 
 
 @dataclasses.dataclass(frozen=True)

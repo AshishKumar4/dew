@@ -64,9 +64,10 @@ def operands(rows: int, width: int = 64, hidden: int = 96):
                  zip(keys, _shapes(rows, width, hidden), strict=True))
 
 
-def launches(function, *args) -> dict[str, tuple[tuple[int, ...], int]]:
-    """Each Pallas launch's grid and warps in `function`'s program, by kernel name."""
-    return {name: (tuple(grid), warps) for name, grid, warps in launched(jax.make_jaxpr(function)(*args))}
+def launches(rows: int) -> dict[str, list]:
+    """The grid and warp count by kernel, in the same form as the worker returns."""
+    program = jax.make_jaxpr(step())(*_shapes(rows))
+    return {name: [grid, warps] for name, grid, warps in launched(program)}
 
 
 def launched(program) -> list[list]:
@@ -90,19 +91,15 @@ def stored_here(text: str) -> str:
     return path
 
 
-FOREIGN = "dew.nn.kernels.another_branch:Kernel"
-"""A kernel another checkout stores and this one cannot read."""
-
-
 def with_foreign(text: str) -> str:
-    """A store's JSON with two more launches this checkout cannot read: a kernel it lacks, and one whose
-    stored arguments lack an operand (another checkout's signature), the first last."""
+    """Also offer an unknown kernel and one missing an operand from its current signature."""
     stored = json.loads(text)
-    entry = json.loads(json.dumps(stored["data"][0]))
-    entry["op"]["dataclass"] = FOREIGN
-    unbound = json.loads(json.dumps(stored["data"][0]))
-    del unbound["arguments"][next(iter(unbound["arguments"]))]
-    return json.dumps({**stored, "data": [*stored["data"], unbound, entry]})
+    entry = stored["data"][0]
+    arguments = entry["arguments"].copy()
+    del arguments[next(iter(arguments))]
+    unknown = {**entry["op"], "dataclass": "dew.nn.kernels.another_branch:Kernel"}
+    stored["data"].extend(({**entry, "arguments": arguments}, {**entry, "op": unknown}))
+    return json.dumps(stored)
 
 
 READ = """
@@ -112,11 +109,11 @@ from dew.nn.kernels import tuning
 # The picks argv[1] holds stored first, where given, and the path they are stored at.
 path = stored_here(sys.argv[1]) if len(sys.argv) > 1 else None
 with tuning.reading():
-    found = {rows: launches(step(), *_shapes(rows)) for rows in (13, 15, 40)}
+    found = {rows: launches(rows) for rows in (13, 15, 40)}
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
     with tuning.seen() as traced:
         step().lower(*_shapes(15))
-    settled = tuning._settle(tuning.Reach(tuple(traced), ()), measurer=None) == 0
+    settled = bool(traced) and tuning._settle(tuning.Reach(tuple(traced), ()), measurer=None) == 0
 print(json.dumps([found, settled, path]))
 """
 
@@ -136,7 +133,6 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     with report.refusals():
         for ba in (ops[norm_swiglu.RmsForward], ops[norm_swiglu.RmsBackward]):
             op = ba.op
-            assert isinstance(op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward))
             first = op.remaining(ba)
             report.refuse_launch(op, ba, first, {"kernel"})
             assert op.remaining(ba) == dataclasses.replace(first, warps=2 * first.warps), op
@@ -149,28 +145,29 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert keys[norm_swiglu.SwigluBackward]["gate"].shape == (16, 96)
     assert keys == {type(ba.op): dict(ba.autotuning_cache_key) for ba in thirteen}
 
-    usual = launches(step(), *_shapes(15))
+    heuristics = {str(rows): launches(rows) for rows in (13, 15, 40)}
+    usual = heuristics["15"]
     # A pinned config of the launch's type wins; one of another type raises.
     with tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 1),
                         norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, 256, 2),
                         norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)}):
-        pinned = launches(step(), *_shapes(15))
-    assert pinned["rms_norm_forward"] == ((15,), 1) and pinned["rms_norm_backward"] == ((15,), 2)
-    assert pinned["swiglu_forward"] == ((1, 1), 8) and pinned["swiglu_backward"] == usual["swiglu_backward"]
+        pinned = launches(15)
+    assert pinned["rms_norm_forward"] == [[15], 1] and pinned["rms_norm_backward"] == [[15], 2]
+    assert pinned["swiglu_forward"] == [[1, 1], 8] and pinned["swiglu_backward"] == usual["swiglu_backward"]
     with (tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.BlockConfig(1024, 4)}),
           pytest.raises(tuning.Unpinnable) as refused):
-        launches(step(), *_shapes(15))
+        launches(15)
     assert (refused.value.kernel, refused.value.config) == ("RmsForward", norm_swiglu.BlockConfig(1024, 4))
     # A launch made under a pin it cannot take (`tuning.pinned_where_taken`: a scaled attention forward
     # beside its common one) takes its own config, every other kind's pin kept; one it can take, the pin.
     rms = ops[norm_swiglu.RmsForward]
     for pin, rows in ((norm_swiglu.BlockConfig(1024, 4), usual["rms_norm_forward"]),
-                      (norm_swiglu.RowsConfig(1, 1), ((15,), 1))):
+                      (norm_swiglu.RowsConfig(1, 1), [[15], 1])):
         with (tuning.pinned({norm_swiglu.RmsForward: pin,
                              norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)}),
               tuning.pinned_where_taken(rms.op, rms)):
-            taken = launches(step(), *_shapes(15))
-        assert taken["rms_norm_forward"] == rows and taken["swiglu_forward"] == ((1, 1), 8)
+            taken = launches(15)
+        assert taken["rms_norm_forward"] == rows and taken["swiglu_forward"] == [[1, 1], 8]
     # The op's own config (a measured candidate's) likewise: kept where it can take it, else its own.
     for own, kept in ((norm_swiglu.BlockConfig(1024, 4), None), (norm_swiglu.RowsConfig(1, 1),
                                                                  norm_swiglu.RowsConfig(1, 1))):
@@ -194,8 +191,6 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
     stored, tuned, path = fresh(READ, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
     assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
-    heuristics = {str(rows): launches(step(), *_shapes(rows)) for rows in (13, 15, 40)}
-    heuristics = json.loads(json.dumps(heuristics))
     for rows in ("13", "15"):
         assert stored[rows]["rms_norm_forward"] == [[-(-int(rows) // 8)], 4]
         assert stored[rows]["swiglu_forward"] == [[1, 1], 2]

@@ -152,6 +152,35 @@ def lm(refinement: RefinementLoss | None = None, *, scored=False) -> LMObjective
                        pass_weights="mean" if scored else None)
 
 
+def test_a_walk_of_several_streams_a_token_takes_the_terms_of_its_streams_folded_into_one_width():
+    """A hyper-connected decoder's walk carries several streams a token (`[blocks, rows, S, M, D]`, its
+    anchor `[rows, S, M, D]`): each document's term sums every stream of its own tokens, bit for bit the
+    terms of the same walk with each token's streams folded into one width (`[blocks, rows, S, M * D]`),
+    packed documents and filler alike, and a row a document beside places the forward read as padding
+    (row 16547: a token's streams were read as a second token axis, and refused). Every value a small
+    integer, so each sum is exact whatever its order."""
+    rng = np.random.default_rng(3)
+    rows, length = 2, 5
+    first, moved, error = (rng.integers(-3, 4, (2, rows, length, 3, 2)).astype(np.float32) for _ in range(3))
+    last, estimate = first + moved, first + moved + error
+    segments = np.array([[1, 1, 2, 2, 0], [1, 1, 1, 2, 0]], np.int32)
+    real = jnp.asarray(segments > 0)
+    numbered = {"documents": jnp.asarray(np.stack([halves(4, 7), halves(9, 12)])),
+                "segments": jnp.asarray(segments), "query_times": jnp.zeros((rows, 3))}
+
+    def terms(*, folded: bool, **laid) -> np.ndarray:
+        def shaped(values: np.ndarray) -> jax.Array:
+            return jnp.asarray(values.reshape(*values.shape[:-2], -1) if folded else values)
+
+        walk = Ends(shaped(np.zeros_like(first[0])), shaped(first), shaped(last), estimate=shaped(estimate))
+        return np.asarray(refinement_terms(None, {"": walk}, step(rows), rows=rows, **laid))
+
+    for laid in (numbered, {"real": real, "query_times": jnp.zeros(rows)}):
+        found = terms(folded=False, **laid)
+        np.testing.assert_array_equal(found, terms(folded=True, **laid))
+        assert np.all(np.isfinite(found)) and np.count_nonzero(found) == len(found)
+
+
 def test_the_loss_takes_the_term_at_its_weight_and_the_walks_ends_train_nothing():
     """A refinement term joins the training loss at its weight: the cross entropy's numerator plus the weight
     times the documents' target-weighted term, over the cross entropy's mass, the term's own. It trains the
@@ -599,13 +628,20 @@ def decision_objective(refinement: RefinementLoss | None, *, scored=False, sibli
                              specials=Specials(None, 10, 0, "\x00", 255))
 
 
-@pytest.mark.parametrize("share", [0., 0.25])
-def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(share):
+@pytest.mark.parametrize(("share", "streams"), [(0., 1), (0.25, 1), (0.25, 4)])
+def test_sampled_language_model_endpoints_follow_the_actual_decoder_outputs(share, streams):
+    """A sampled walk's loss is its passes' cross entropies at their weights plus the term of its endpoints,
+    its query deferred to the walk's chord or its shortcut's halves, memory lanes beside: none at one pass.
+    A hyper-connected decoder's four streams a token are walked, chosen and queried as its tokens (row
+    16547)."""
     from dew.batch import LOOP_PASSES
+    from dew.nn.hyper_connections import HyperConnections
 
     loop = Loop(4, horizon=6, step_norm=False, sampler="spread",
                 rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2))
     model = decoder(loop)
+    if streams > 1:
+        model = model.clone(hyper_connections=HyperConnections(hc_mult=streams))
     refining = LMObjective(model, 6, refinement=RefinementLoss(0.5, target="endpoints"),
                            pass_weights={"first": share}, token_accuracy=False)
     variables = moved_reads(refining.init(jax.random.key(0)), 7)

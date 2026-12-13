@@ -42,7 +42,7 @@ def qualify():
             name = assembled.launch_name(binary.kernel, binary.launch, binary.index)
             raise RuntimeError(f'expected one fresh PTX dump for {name}, got {len(matches)}')
     ptx, = matches
-    log, cubin = gate._ptxas_cubin(ptx, 'sm100', gate.RELOCATABLE, assembler)
+    log, cubin = gate._ptxas_cubin(ptx, 'sm100', assembler)
     if not cubin or not gate.REGISTERS.search(log) or not gate.SPILLS.search(log):
         raise RuntimeError(f'no independent ptxas register/spill report: {log}')
     offline = gate.ptxas_read(log)

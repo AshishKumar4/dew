@@ -8,68 +8,57 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13743, 13751, 15242, 15869]
-- One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14493]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 14297, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
+- One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14311, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- P0 findings. [14606]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16511]
 - Cached and block visibility on the template's spans. [245]
-- Low-precision and decode-size GEMMs. [483, 4518, 4519, 5387]
+- Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
-- The template beats FA2 and FA3, its resources the model's. [1299, 13509, 15336, 5284, 5285, 5293]
+- The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 15336, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
-- Attention tests to the testing spec's rules and native qualification. [5250, 15147, 15238, 15239, 15243, 15246, 15265, 15276]
-- P1 findings. [5665, 13064, 15342, 15345, 15667]
-- The recurrence suite's wall: every case within CI's group target. [15232, 15249, 15261]
-- Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
-- Further attention variants. [1461, 1462, 1465, 1317, 1466]
-- Native TPU GEMM dispatch. [1560]
-- The JAX fork, releases and installs. [3569, 4092]
-- P2 findings. [4860, 6267, 6301, 7190, 13508, 14191, 14297, 15127, 15380, 15808]
+- The recurrence suite's wall: every case within CI's group target. [15232, 15261]
+- Model consumers fused through the template's hooks. [1376, 3422, 822, 14084]
+- Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
+- Native TPU GEMM dispatch. [14327, 1560]
+- Exact on every path, every edge and every derivative order. [6267, 2656]
+- Attention tests to the testing spec's rules and native qualification. [5250]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
-- Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
+- Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
+- kernel-templates.md's attention as built. [14191]
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15448, 15464]
-- P3 findings. [6318, 12687, 12692, 12699, 12889]
-- Exact on every path, every edge and every derivative order. [2656, 15315]
 - MoE transport, role-aware low precision and observability. [4515]
-- Other findings. [6216, 6593, 10525, 14327, 15504, 15505, 15507, 15509, 15511, 15512, 15514, 15515, 15527, 15528]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
+- Final post18 native wheels and Python correction. [16149, 16402, 16465]
 
 ## Models and interop
 
-- Every recurrence transition and state family. [1300, 1448, 1450, 1451, 1452, 1454, 1456, 1457, 1459, 1460, 1646]
-- The suite's wall. [5478, 15148, 15245, 15248, 15253, 15254]
-- P1 findings. [15351]
-- P3 findings. [13744]
+- Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
+- The suite's wall. [5478, 15245, 15248, 15253, 15254]
+- Stacks, scans and looped models. [15351]
+- Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
-- Formats read and written. [871, 2548, 2534, 2535]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
 
 ## Training and parallelism
 
-- Time to first step: the compile path's re-derivations. [5556]
-- P0 findings. [12714]
+- Time to first step: the compile path's re-derivations. [5556, 16020]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 12465, 16011, 16107, 16109, 16222, 16230, 16551]
+- The full November-December audit's findings, each fixed at its cause. [16172]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [12465]
-- CI time: every test within 120 seconds. [15125, 15163, 15241, 15252, 15255, 15256, 15268, 15272]
-- P1 findings. [15240, 15257]
-- Distributed and memory training modes. [156, 873, 1306, 617]
+- Distributed and memory training modes. [6638, 6646, 6698, 8792, 156, 873, 1306, 617]
 - The first compile fits. [4090]
-- P2 findings. [6646, 6698]
 - Diffusion solvers on par with their sources under check 1. [13657]
-- P3 findings. [6638, 8527]
-- Other findings. [12300]
 
 ## Data
 
-- P1 findings. [15269]
+- B300 training MFU: one ranked gap list, every lane. [16021, 16500]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
-- P2 findings. [8541]
-- Other findings. [8792]
 
 ## RL and serving
 
@@ -79,22 +68,15 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- P0 findings. [15741]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
-- Dew's CI, test cache and compile-ahead tests. [5670, 14356]
-- P2 findings. [15694]
-- Other findings. [638]
+- algebra.md and the engine agree. [15694]
+- One token layout, and every layout and placement trains and serves. [1903, 14631]
+- Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
-- Reference comparisons held by derived bounds. [1719]
-- One token layout, and every layout and placement trains and serves. [1903]
-- Every model comparison on check 1. [2300, 3722, 5212]
+- Every model comparison on check 1. [2300, 5212]
 - TFDS decoder identity, derived source preparation, cache close cancellation, conventional fields, prepared-dataset concatenation, and export/tokenizer contracts. [5778]
-
-## Decision
-
-- P3 findings. [14631]
 
 ## Tutorials and docs
 
@@ -102,10 +84,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- P0 findings. [15335]
-- dew-ops: the land queue, the GPU fleet and its tier. [15400, 15403, 15404, 15406]
-- P1 findings. [15343, 15346, 15436]
-- Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15628, 15633]
-- P2 findings. [15773]
-- P3 findings. [6421, 11756]
-- Other findings. [12352, 14456]
+- The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16557, 16558, 16559]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 16547, 16549]
+- XLA:CPU edges. [14456, 14606]
+- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
+- Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
+- Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]

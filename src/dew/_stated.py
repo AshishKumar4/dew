@@ -21,6 +21,7 @@ import logging
 import os
 import sys
 import types
+import weakref
 from collections.abc import Callable, Hashable, Mapping
 from pathlib import Path
 
@@ -141,16 +142,25 @@ def _named(value, at: str) -> list | None:
     return None
 
 
+_CODES: weakref.WeakKeyDictionary[types.CodeType, str] = weakref.WeakKeyDictionary()
+"""Each code object's digest (`_code`), held while the code lives: a run's statements read the same functions
+again at every program they key (each candidate of a step's fit search states its closures)."""
+
+
 def _code(code: types.CodeType) -> str:
     """A function's code as its digest: its instructions with the constants, names and nested code they
-    read, so two functions written on one line that differ in a constant are two."""
+    read, so two functions written on one line that differ in a constant are two. Code is immutable, and
+    two code objects Python holds equal hold every field read here alike, so each digest is read once."""
+    if (digest := _CODES.get(code)) is not None:
+        return digest
     constants = [_code(constant) if isinstance(constant, types.CodeType)
                  else sorted(map(repr, constant)) if isinstance(constant, frozenset) else repr(constant)
                  for constant in code.co_consts]
     read = (code.co_code.hex(), constants, code.co_names, code.co_varnames, code.co_freevars,
             code.co_cellvars, code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
             code.co_flags)
-    return hashlib.sha256(repr(read).encode()).hexdigest()
+    digest = _CODES[code] = hashlib.sha256(repr(read).encode()).hexdigest()
+    return digest
 
 
 _NONE_KNOWN: Mapping[int, JSON] = types.MappingProxyType({})

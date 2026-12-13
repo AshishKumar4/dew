@@ -246,11 +246,19 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     _kinds(model, kinds)
     _ranged_streams(model)
     messages = None if model.loop is None else model.loop.messages
+    # A residual-read loop norms nothing between its passes: each evaluation starts from the block's input
+    # and the offsets, hyper-connections' streams whole over the whole stack, so every state of the block
+    # holds them (an array, not Single-Pass's carried collapse beside them); a range of layers enters and
+    # leaves them at its ends, which `_plain_between_passes` admits within a phase.
+    hc = model.hyper_connections
+    streamed = (model.loop is not None and isinstance(model.loop.rule, ResidualReads)
+                and hc is not None and hc.hc_layers is None and not hc.single_pass)
     carried = [name for name in ("altup", "hyper_connections", "attention_residuals", "dspark")
                if getattr(model, name) is not None and not _plain_between_passes(model, name)
                # A loop passing messages enters every pass at the block's input, so its passes refill the
                # depth state's slots alike (`_messaged_blocks`).
-               and not (messages is not None and name == "attention_residuals")]
+               and not (messages is not None and name == "attention_residuals")
+               and not (streamed and name == "hyper_connections")]
     if model.loop is not None and carried:
         raise ValueError(f"a loop norms the one residual between its passes, and {carried} carry "
                          "others beside it; a model with them runs its stack once (loop=None)")

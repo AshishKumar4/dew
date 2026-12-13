@@ -47,7 +47,7 @@ def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpr
         raise ValueError(f"{name} requires a GPU family for {target.generation}")
     # A vector occupies its thread's share of the width. Allow for one live set
     # of operands and results, and cap residency at the number of programs issued.
-    words = resources.CONTROL_REGISTERS + pl.cdiv(width * vectors, scan.THREADS)
+    words = resources.peak_registers(width * vectors, overhead=resources.CONTROL_REGISTERS)
     reduction = scan.THREADS * jnp.dtype(jnp.float32).itemsize
     with generation.as_target(target):
         blocks = resources.thread_programs(target, scan.THREADS, words)

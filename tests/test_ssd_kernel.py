@@ -55,8 +55,7 @@ from ssd_support import ssd_orbit, stepwise_scan
 
 from dew.algebra.scan import RESET_DECAY
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
-from dew.nn.kernels.recurrence_chunk import ssd_operands
-from dew.nn.kernels.ssd import _chunk_scan
+from dew.nn.kernels.ssd import _chunk_scan, ssd_operands
 
 pytestmark = pytest.mark.kernel
 
@@ -281,7 +280,7 @@ def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool =
     """The kernel over a forked call, its documents walked in place, each taking its table slot's memory up
     at its first token, where `added` its `ADDS` slot's too (`Chunk.adds`), with its entry write added
     (`ssd.tpu_documents`), launched per shard of rows and heads as the rated scan launches it
-    (`recurrence_chunk.ssd_specs`), so it runs under any mesh: the output and the row's last memory."""
+    (`ssd.ssd_specs`), so it runs under any mesh: the output and the row's last memory."""
     from dew.nn.kernels.chunked_launch import Forked
     from dew.nn.kernels.ssd import ssd_specs, tpu_documents
     from dew.nn.sharding import manual_map

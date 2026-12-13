@@ -245,7 +245,9 @@ def answered(cell: Mapping, run: str) -> np.ndarray:
 def test_a_cell_of_the_workflow_holds_the_conservation_contract(cell, backbone, tmp_path):
     prepared = recorded(cell, backbone, tmp_path)
     if cell == ONCE:
-        run = assert_resumes_onto_its_uninterrupted_run(prepared, tmp_path)
+        # Resumed from the checkpoint its uninterrupted run keeps at the pause's step: the workflow's share
+        # cells stop at a share of their run (`Pause`), the stop a paused process would take.
+        run = assert_resumes_onto_its_uninterrupted_run(prepared, tmp_path, pauses=False)
         assert_samples_from_its_cached_programs("test_decision_workflow", "answered",
                                                 dataclasses.asdict(cell), str(run), root=tmp_path)
     else:

@@ -724,14 +724,8 @@ def backward_registers(positions: int, *, forked: bool = False) -> int:
 
 
 def backward_programs(registers: int, target: targets.GpuTarget) -> int:
-    """The programs of the backward, one warpgroup and no producer, a multiprocessor of `target` holds at once
-    at `registers` a thread: the shared planner's residency (`resources.RegisterModel.resident`) within its
-    resident threads."""
-    held = target.multiprocessor
-    threads = held.resident_threads // block_scan.THREADS
-    model = resources.RegisterModel(registers, held.thread_registers, 1, min(held.resident_blocks, threads),
-                                    held.register_step, 0, target=target)
-    return model.resident(registers)
+    """The backward's resident programs at one warpgroup, with no producer."""
+    return resources.thread_programs(target, block_scan.THREADS, registers)
 
 
 def backward_plan(target: targets.GpuTarget, *, forked: bool = False) -> tuple[int, int]:
