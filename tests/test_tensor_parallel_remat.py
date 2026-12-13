@@ -59,10 +59,17 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     H100's, `GpuTarget.dot_merger`, row 15446). A step over several GPUs whose mesh splits experts runs its
     collectives one at a time, another's two at once, and a run stating its own limit keeps it
     (`OVERLAP_LIMIT`, row 16534: an expert exchange inside a loop's conditional overlapped an outer one on
-    their communicator's one barrier)."""
+    their communicator's one barrier). Its all-gathers combine up to its largest layer's split parameters
+    (`gathered_layer_bytes`) but a table the layer reads rows of (an engram's n-gram table, its first axis
+    the vocabulary's), never gathered whole: grown a hundredfold, it gathers what it gathered (row 16550: a
+    layer's lookup table raised the threshold past every layer's gathers)."""
     from jax.sharding import AbstractMesh
 
-    from dew.training.memory import step_compiler_options, step_options
+    from dew.nn.engram import Engram
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.sharding import boxed
+    from dew.training import Layout
+    from dew.training.memory import gathered_layer_bytes, step_compiler_options, step_options
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
                               max_seq_len=16)
@@ -85,39 +92,26 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
         return dict(options or {}).get(limit)
 
     assert (overlap(fsdp=8), overlap(expert=4, fsdp=2)) == (2, 1)
-    monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3")
-    assert overlap(expert=4, fsdp=2) is None
-
-
-def test_a_layers_lookup_table_however_large_sets_none_of_the_gathers_its_step_combines():
-    """A step combines its all-gathers up to its largest layer's split parameters (`gathered_layer_bytes`),
-    but a table its layer reads rows of (an engram's n-gram table, its first axis the vocabulary's) is never
-    gathered whole, frozen or trained: a layer whose table grows a hundredfold gathers what it gathered
-    (row 16550: a layer's lookup table raised the combine threshold to more than every layer's gathers)."""
-    from dew.nn.engram import Engram
-    from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.sharding import boxed
-    from dew.training import Layout
-    from dew.training.memory import gathered_layer_bytes
 
     mesh = MeshSpec(fsdp=2).build(list(compile_only_gpus("sm90", 2, 2 ** 36)))
 
     def gathered(buckets: int) -> tuple[int | None, int]:
         lookup = Engram(layer_ids=(1,), num_embeddings=(), max_ngram_size=3, vocab_size=buckets, n_heads=2,
                         head_dim=4, compressed_vocab_size=64)
-        model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
-                                  max_seq_len=16, engram=lookup,
-                                  hyper_connections=HyperConnections(hc_mult=2, head="weighted"))
-        objective = LMObjective(model, 16)
-        shapes = jax.eval_shape(objective.init, jax.random.key(0))
-        with boxed(objective.parameter_axes):
+        engrammed = LMObjective(model.clone(num_layers=2, engram=lookup, hyper_connections=HyperConnections(
+            hc_mult=2, head="weighted")), 16)
+        shapes = jax.eval_shape(engrammed.init, jax.random.key(0))
+        with boxed(engrammed.parameter_axes):
             placement = Layout(min_shard=1).shardings(mesh, shapes)
         placed = jax.tree.map(lambda leaf, laid: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=laid),
                               shapes, placement)
         table = sum(leaf.size for path, leaf in jax.tree_util.tree_flatten_with_path(shapes)[0]
                     if jax.tree_util.keystr(path).endswith("['engram']['embed']['embedding']"))
-        return gathered_layer_bytes(objective, placed), table
+        return gathered_layer_bytes(engrammed, placed), table
 
     (small, rows), (large, more) = gathered(16), gathered(4096)
-    assert more > 100 * rows and small is not None
-    assert large == small
+    assert more > 100 * rows and small is not None and large == small
+
+    monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3")
+    assert overlap(expert=4, fsdp=2) is None
+
