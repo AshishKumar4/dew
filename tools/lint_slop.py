@@ -102,6 +102,12 @@ Scope is per rule, because the rules are not all about the same thing:
   derives to a literal (CONTRIBUTING's banned assertion 2).
 - SLOP034 (tools/lint_precisions.py): no contraction in `src/<package>`
   names its precision outright outside its precision policy.
+- SLOP035 (tools/lint_owned.py): no module of `src/<package>` but
+  `telemetry/hlo.py` reads an executable's `hlo_modules()`, which raises past
+  2 GiB; every caller reads them through `compiled_modules`.
+- SLOP036 (tools/lint_owned.py): no module of `src/<package>` parses JAX's
+  checkpoint names by their "checkpoint_name/" prefix; JAX's own
+  `checkpoint_names` reads them.
 - SLOP029 is about `tests`: no test's every assertion is that a process
   failed, read from its exit status alone (a `returncode`, `subprocess.call`
   or `os.system` unequal to 0, equal to 1, an uncaught error's, or tested for
@@ -159,6 +165,7 @@ from pathlib import Path
 from tools import (
     lint_assertions as assertion_rules,
     lint_derivatives as derivative_rules,
+    lint_owned as owned_rules,
     lint_precisions as precision_rules,
     lint_promotions as promotion_rules,
     lint_scopes as scopes,
@@ -1964,72 +1971,11 @@ def pallas_launches(module: Module) -> Iterator[Finding]:
                           f"`dew.nn.kernels.launches.{launch}`, which holds the launch per shard")
 
 
-DERIVATIVE_OWNER = "nn/derivatives.py"
-"""The module of `src/<package>` that applies JAX's custom derivatives (SLOP026); every other declares one
-through its functions (`declared_derivative`, `declared_tangent`, each with its kind, and `surrogate`), each
-one marked call of its kind."""
-
-CUSTOM_DERIVATIVES = frozenset({"jax.custom_vjp", "jax.custom_jvp", "jax.custom_derivatives.custom_vjp",
-                                "jax.custom_derivatives.custom_jvp"})
-"""JAX's custom derivatives, by their public paths, which SLOP026 reports outside `DERIVATIVE_OWNER`."""
-
-
-SOFTPLUS_OWNER = "nn/precision.py"
-"""The module of `src/<package>` that forms softplus (SLOP030), by its own series, past a backend's log1p."""
-
-SOFTPLUS = frozenset({"jax.nn.softplus", "flax.linen.softplus", "flax.linen.activation.softplus",
-                      "jax._src.nn.functions.softplus", "jax.nn.log_sigmoid", "flax.linen.log_sigmoid",
-                      "flax.linen.activation.log_sigmoid", "jax._src.nn.functions.log_sigmoid"})
-"""JAX's and Flax's softplus and log-sigmoid (`-softplus(-x)`), by their public paths, which SLOP030 reports
-outside `SOFTPLUS_OWNER`."""
-
-SILU_OWNER = "nn/activations.py"
-"""The module of `src/<package>` that forms silu and the logistic (SLOP031): Dew's one logistic and `x` times
-it; a kernel's body takes the logistic's arithmetic (`precision.logistic_value`)."""
-
-SILU = frozenset({"jax.nn.silu", "jax.nn.swish", "flax.linen.silu", "flax.linen.swish",
-                  "flax.linen.activation.silu", "flax.linen.activation.swish", "jax._src.nn.functions.silu",
-                  "jax._src.nn.functions.swish", "jax.nn.sigmoid", "flax.linen.sigmoid",
-                  "flax.linen.activation.sigmoid", "jax._src.nn.functions.sigmoid", "jax.lax.logistic",
-                  "jax._src.lax.lax.logistic", "jax.scipy.special.expit", "jax._src.scipy.special.expit"})
-"""JAX's and Flax's silu (and its name swish) and logistic (sigmoid, expit), by their public paths, which
-SLOP031 reports outside `SILU_OWNER`."""
-
-OWNED = (
-    ("SLOP026", DERIVATIVE_OWNER, CUSTOM_DERIVATIVES,
-     "applies {named} itself; declare it with its kind through `dew.nn.derivatives` (`declared_derivative`, "
-     "`declared_tangent` or `surrogate`)"),
-    ("SLOP030", SOFTPLUS_OWNER, SOFTPLUS,
-     "calls {named}, its log1p the backend's; call `dew.nn.precision.softplus` (a log-sigmoid its "
-     "`-softplus(-x)`), its series past it"),
-    ("SLOP031", SILU_OWNER, SILU,
-     "calls {named}, its logistic the backend's; call `dew.nn.activations.silu` or `logistic`, Dew's one "
-     "logistic (a kernel's body `dew.nn.precision.logistic_value`)"),
-)
-"""The constructs one module of `src/<package>` owns, each its rule, its owner, its names and its finding:
-JAX's custom derivatives (SLOP026: applied by a site, its derivative is a call the algebra pass cannot tell a
-kernel's glue from a rule its numerics need as written), softplus (SLOP030: JAX's and Flax's log1p is the
-backend's, on a v5e 1.4e-4 from float64, row 7062) and silu (SLOP031: a v5e's logistic is approximate even
-at HIGHEST, which held Mamba-2's layer at 3.5 times its CPU float32, row 7062)."""
-
-
 def owned_constructs(module: Module) -> Iterator[Finding]:
-    """SLOP026, SLOP030 and SLOP031 (`OWNED`): a construct one module owns, its name read through the imports
-    of its scope, anywhere in `src/<package>` but its owner."""
-    prefix = f"src/{module.package}/"
-    if not module.relative.startswith(prefix):
-        return
-    within = module.relative.removeprefix(prefix)
-    rules = [(code, names, finding) for code, owner, names, finding in OWNED if within != owner]
-    for node, table in module.scoped:
-        if not isinstance(node, ast.Name | ast.Attribute):
-            continue
-        named = scopes.resolved(node, table)
-        for code, names, finding in rules:
-            if named in names:
-                yield Finding(module.relative, node.lineno, node.col_offset + 1, code,
-                              finding.format(named=named))
-
+    """SLOP026, SLOP030, SLOP031, SLOP035 and SLOP036: a construct one module of `src/<package>` owns, used
+    outside it (tools/lint_owned.py)."""
+    for line, col, code, message in owned_rules.owned(module.relative, module.package, module.scoped):
+        yield Finding(module.relative, line, col, code, message)
 
 GATE = frozenset({"tests/reference_error.py", "src/dew/parity.py", "tests/op_certificates.py",
                   "tests/certified.py",
