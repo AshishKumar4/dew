@@ -34,7 +34,7 @@ from dew._records import JSON, integer, integers, json_value, listed, record
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
-from dew.mesh import batch_axes, mesh_axes
+from dew.mesh import EXPERT_AXIS, batch_axes, mesh_axes
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
@@ -51,9 +51,15 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
+OVERLAP_LIMIT = 'xla_gpu_experimental_parallel_collective_overlap_limit'
+"""How many collectives XLA's scheduler runs at once (`COLLECTIVES`: two). An expert-parallel step runs them
+one at a time (`step_compiler_options`): at two, a ragged all-to-all inside a while loop's conditional
+overlapped an outer one still in flight, with no edge between them, on the one barrier counter their
+communicator holds, which neither orders."""
+
 COLLECTIVES = {
     'xla_gpu_enable_latency_hiding_scheduler': True,
-    'xla_gpu_experimental_parallel_collective_overlap_limit': 2,
+    OVERLAP_LIMIT: 2,
     'xla_gpu_all_reduce_combine_threshold_bytes': 1 << 30,
     'xla_gpu_all_gather_combine_threshold_bytes': 1 << 30,
     'xla_gpu_reduce_scatter_combine_threshold_bytes': 1 << 27,
@@ -137,7 +143,8 @@ def collects(devices: int) -> bool:
 
 
 def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, *,
-                          gathered: int | None = None) -> jax.stages.CompilerOptions | None:
+                          gathered: int | None = None, experts: bool = False
+                          ) -> jax.stages.CompilerOptions | None:
     """Return the XLA options for this objective's training step on this device.
 
     Each option applies unless the run set that flag itself. `tokens` is the
@@ -145,7 +152,9 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     whether the step trains next to frozen weights, and `devices` is how
     many the step spans: over several GPUs it takes `COLLECTIVES`, its
     all-gathers combined up to the `gathered` bytes of its largest layer in
-    whole MiB where it gathers its layers (`layer_gathers`, the plan's).
+    whole MiB where it gathers its layers (`layer_gathers`, the plan's), its
+    collectives one at a time where its mesh splits experts (`experts`,
+    `OVERLAP_LIMIT`).
 
     On a GPU generation whose steps measured faster without XLA's dot merger, or that none measured
     (`GpuTarget.dot_merger`: sm80 and sm90 keep it, an A100's and a GH200's steps on par either way), dots
@@ -181,6 +190,8 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     options: dict[str, Option] = {}
     if collects(devices):
         options.update({name: value for name, value in COLLECTIVES.items() if xla_flag(name) is None})
+        if experts and xla_flag(OVERLAP_LIMIT) is None:
+            options[OVERLAP_LIMIT] = 1
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
             options[GATHER_THRESHOLD] = -(-gathered // 2 ** 20) * 2 ** 20
     small = tokens <= 128
@@ -292,7 +303,8 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
     `gathered` bytes (`layer_gathers`)."""
     shards = math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
     return step_compiler_options(objective, device_tokens(objective, micro, shards), FROZEN in variables,
-                                 mesh.size, gathered=gathered)
+                                 mesh.size, gathered=gathered,
+                                 experts=mesh.shape.get(EXPERT_AXIS, 1) > 1)
 
 
 def device_tokens[LossT, EffectsT](objective: Objective[LossT, EffectsT], batch: Batch, shards: int) -> float:

@@ -51,12 +51,18 @@ def test_a_tensor_parallel_step_at_its_rooms_edge_gathers_what_it_gathers_with_r
     assert transfers(dumped) == gathered
 
 
-def test_a_gpu_steps_dots_run_apart_where_measured_faster_or_unmeasured():
+def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_expert_collectives_alone(
+        monkeypatch):
     """A full training step's options on a GPU (`step_compiler_options`) turn XLA's dot merger off, its dots
     that share an input run apart, where a step measured faster so or none measured (an RTX 4080's, sm89; a
     B200's, sm100), and leave XLA's default where its steps measured on par either way (an A100's and an
-    H100's, `GpuTarget.dot_merger`, row 15446)."""
-    from dew.training.memory import step_compiler_options
+    H100's, `GpuTarget.dot_merger`, row 15446). A step over several GPUs whose mesh splits experts runs its
+    collectives one at a time, another's two at once, and a run stating its own limit keeps it
+    (`OVERLAP_LIMIT`, row 16534: an expert exchange inside a loop's conditional overlapped an outer one on
+    their communicator's one barrier)."""
+    from jax.sharding import AbstractMesh
+
+    from dew.training.memory import step_compiler_options, step_options
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
                               max_seq_len=16)
@@ -69,3 +75,15 @@ def test_a_gpu_steps_dots_run_apart_where_measured_faster_or_unmeasured():
 
     assert {target: merger(target) for target in ("sm80", "sm89", "sm90", "sm100")} == {
         "sm80": None, "sm89": 0, "sm90": None, "sm100": 0}
+
+    limit = "xla_gpu_experimental_parallel_collective_overlap_limit"
+
+    def overlap(**axes: int) -> object:
+        with generation.assumed("sm90"):
+            options = step_options(objective, {"text": np.zeros((8, 17), np.int32)}, {},
+                                   AbstractMesh(tuple(axes.values()), tuple(axes)))
+        return dict(options or {}).get(limit)
+
+    assert (overlap(fsdp=8), overlap(expert=4, fsdp=2)) == (2, 1)
+    monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3")
+    assert overlap(expert=4, fsdp=2) is None
