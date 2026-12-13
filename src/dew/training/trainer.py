@@ -1416,8 +1416,9 @@ class Trainer(Generic[Loss, Effects]):
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
         run.replayable()
-        noted = (lambda rows=None: None) if self.checkpoints is None else (
-            lambda rows=None: run.placed(interval, position, self.accumulation, rows))
+        noted = (lambda batch=None: None) if self.checkpoints is None else (
+            lambda batch=None: run.placed(interval, position, self.accumulation,
+                                          None if batch is None else rows_of(batch)))
         noted()
         while not plan.ended(run.current, run.clock.read, interval.consumed):
             # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
@@ -1482,7 +1483,7 @@ class Trainer(Generic[Loss, Effects]):
                 self._display.step(run.current)
                 counted_step(interval, run, self.objective.row_tokens, batch, device, flops, loss,
                              finite, committed, aux)
-                noted(rows_of(batch))
+                noted(batch)
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
