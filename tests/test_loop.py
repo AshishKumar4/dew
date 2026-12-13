@@ -1209,9 +1209,13 @@ def test_a_cut_of_no_pass_runs_where_a_loop_cuts_none(loop):
     cut = plain.clone(loop=loop(plain.loop.steps))
     variables, ids = drawn(plain)(0)
 
+    def summed(variables, model):
+        logits = model.apply(variables, ids)
+        assert isinstance(logits, jax.Array)
+        return logits.sum()
+
     def gradients(variables):
-        return [jax.grad(lambda v, model=model: model.apply(v, ids).sum())(variables)
-                for model in (plain, cut)]
+        return [jax.grad(summed)(variables, model) for model in (plain, cut)]
 
     held, taken = jax.jit(gradients)(variables)
     assert any(jnp.any(leaf != 0) for leaf in jax.tree.leaves(held))
