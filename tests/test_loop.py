@@ -1312,11 +1312,11 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     router = {dtype for name, shape, dtype in traced if name == "all_gather" and shape == (32, experts)}
     assert router == {jnp.dtype(jnp.float32)}, traced
     # Every other matrix the block reads, its layers' attention kernels and the dense layer's feed-forward
-    # (`[32, 64]` gate and up, `[64, 32]` down), in bf16.
-    dense = {(shape, dtype) for name, shape, dtype in traced
-             if name == "all_gather" and len(shape) == 2 and shape != (32, experts)}
-    assert {(32, 64), (64, 32)} <= {shape for shape, _ in dense}, dense
-    assert {dtype for _, dtype in dense} == {jnp.dtype(jnp.bfloat16)}, dense
+    # (`[32, 64]` gate and up, `[64, 32]` down), in bf16; the layer before the block, which the step reads
+    # where it lies, the partitioner's to gather.
+    narrow = {shape for name, shape, dtype in traced
+              if name == "all_gather" and len(shape) == 2 and dtype == jnp.bfloat16}
+    assert {(32, 64), (64, 32), (32, 32)} <= narrow and (32, experts) not in narrow, traced
     # What the compiled step runs, each collective with its calls a step: none in a pass's loop.
     ran = banks([(kind, shape, element, op.runs) for op in between_devices(stepping.executable)
                  if (kind := collective(op.op)) and not op.op.endswith("-start")
