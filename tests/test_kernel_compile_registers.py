@@ -160,18 +160,23 @@ def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     assert report.spilled([original, moved]) == {"cell": (sass.CONSUMERS, sass.PRODUCER)}
 
 
-@COMPILES_ON_CPU
-def test_a_judged_projection_reuses_the_certified_lowering_in_its_program():
-    """The assembler still checks each build. The program should reuse its selected tile's module."""
-    from test_certified_capture import lowering_events
-
+def _grouped_product() -> tuple:
+    """A grouped matmul's Mosaic launch over four groups of 256-wide bf16 matrices and its operands."""
     from dew.nn.kernels import grouped_matmul
 
     op = grouped_matmul.MosaicGmm()
     args = op.bind(jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16),
                    jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32),
                    out_dtype="bfloat16", trans_rhs=False, interpret=False)
-    launch, operands = op.lowering(args, None)
+    return op.lowering(args, None)
+
+
+@COMPILES_ON_CPU
+def test_a_judged_projection_reuses_the_certified_lowering_in_its_program():
+    """The assembler still checks each build. The program should reuse its selected tile's module."""
+    from test_certified_capture import lowering_events
+
+    launch, operands = _grouped_product()
     case = KernelCase("projection", lambda: (launch, operands))
     with lowering_events() as (_, reused, events):
         records = kc.compile_mosaic_kernels([case], "sm90")
@@ -342,14 +347,9 @@ def _lowered_twice(*contexts) -> list[list[str]]:
     from jax._src.pallas.mosaic_gpu import lowering_provider
     from test_certified_capture import lowering_events
 
-    from dew.nn.kernels import grouped_matmul
     from dew.nn.kernels.templates import kept_lowerings
 
-    op = grouped_matmul.MosaicGmm()
-    args = op.bind(jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16),
-                   jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32),
-                   out_dtype="bfloat16", trans_rhs=False, interpret=False)
-    launch, operands = op.lowering(args, None)
+    launch, operands = _grouped_product()
     previous = lowering_provider.set_provider(kept_lowerings.MosaicLowerings(None, report.kernel_identity))
     events = []
     try:
