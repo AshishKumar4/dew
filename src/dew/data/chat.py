@@ -535,9 +535,11 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     for one, has no message of its own and counts as the first message's
     span.
 
-    The whole render is tokenized once; a prefix's render is tokenized only from the last special
-    token it shares with the whole (`_Tokenized.ids_of`), its ids the same as its own tokenization's,
-    so a conversation of many turns costs its length, not its turns times its length.
+    Through a fast tokenizer's own Jinja template (`_templated`), the whole render is tokenized once
+    and a prefix's render only from the last special token it shares with the whole
+    (`_Tokenized.ids_of`), its ids the same as its own tokenization's, so a conversation of many
+    turns costs its length, not its turns times its length; any other renderer tokenizes each
+    prefix's render itself.
 
     `where` names the tokenizer and the row for those refusals, and `thinking`
     is `_token_ids`'s. The arrays are int32 ids and int8 roles.
@@ -553,12 +555,18 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
                              f"{type(rendered).__name__}, not text")
         return rendered
 
-    whole = _Tokenized(tokenizer, text(len(rows), prompt=False))
-    full = whole.ids
+    def ids_of(count: int, *, prompt: bool) -> _Ids:
+        if whole is None:
+            return _Ids(0, _token_ids(tokenizer, rows[:count], tools, generation_prompt=prompt, where=where,
+                                      thinking=thinking))
+        return whole.ids_of(text(count, prompt=prompt))
+
+    whole = _Tokenized(tokenizer, text(len(rows), prompt=False)) if _templated(tokenizer) else None
+    full = ids_of(len(rows), prompt=False).tail if whole is None else whole.ids
     roles = np.zeros(len(full), np.int8)
     agreed = 0
     for index, message in enumerate(conversation.messages):
-        following = whole.ids_of(text(index + 1, prompt=False))
+        following = ids_of(index + 1, prompt=False)
         if message.role is Role.ASSISTANT:
             if index == 0:
                 raise ValueError(
@@ -566,7 +574,7 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
                     "opening header cannot be separated from its completion "
                     "through the template; start the conversation with a system "
                     "or user message")
-            start, end = _completion_span(full, whole.ids_of(text(index, prompt=True)), following, agreed,
+            start, end = _completion_span(full, ids_of(index, prompt=True), following, agreed,
                                           index, where)
         else:
             start = agreed
@@ -603,16 +611,15 @@ class _Tokenized:
     each piece between them on its own. So a render that agrees with `text` through one of those tokens
     tokenizes as `ids` up to it, then as the rest of its own text from that token on (`ids_of`), where
     the token is matched whole, unstripped and unnormalized, and no other added token holds its text:
-    then no match the render's later text makes reaches back over it. A tokenizer without offsets
-    anchors nothing, and each render is tokenized whole."""
+    then no match the render's later text makes reaches back over it. A tokenizer that splits its
+    special tokens as text anchors nothing, and each render is tokenized whole."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, text: str):
         self.tokenizer, self.text = tokenizer, text
-        fast = tokenizer.is_fast
-        encoded = _encoding(tokenizer, text, offsets=fast)
+        encoded = _encoding(tokenizer, text, offsets=True)
         self.ids: list[int] = list(encoded["input_ids"])
         self.anchors: list[tuple[int, int, int]] = []
-        if fast and not tokenizer.split_special_tokens:
+        if not tokenizer.split_special_tokens:
             added, seen = tokenizer.added_tokens_decoder, set(self.ids)
             contents = [token.content for token in added.values()]
             # Matched as written (unstripped, unnormalized, not held to word boundaries), in no other
@@ -640,6 +647,17 @@ class _Tokenized:
 
     def encoded(self, text: str) -> list[int]:
         return list(_encoding(self.tokenizer, text)["input_ids"])
+
+
+def _templated(tokenizer: PreTrainedTokenizerBase) -> bool:
+    """Whether `tokenizer` renders a conversation through transformers' own Jinja template and
+    tokenizes that text as `_encoding` does, with each id's characters: a fast tokenizer whose class
+    keeps `apply_chat_template` as transformers writes it. A renderer of its own (Mistral's common
+    backend encodes a chat natively) tokenizes each render itself."""
+    from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
+
+    return (isinstance(tokenizer, PreTrainedTokenizerFast)
+            and type(tokenizer).apply_chat_template is PreTrainedTokenizerBase.apply_chat_template)
 
 
 def _encoding(tokenizer: PreTrainedTokenizerBase, text: str, *, offsets: bool = False) -> BatchEncoding:

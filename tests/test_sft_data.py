@@ -140,11 +140,20 @@ TURN_TEMPLATE = (
 its leading space marker."""
 
 
-def turned():
+def turned(native: bool = False):
     """A tokenizer of Metaspace pieces, the first of a text marked (`prepend_scheme="first"`), over
-    characters with a few merges and byte fallback, its turns between special tokens (`TURN_TEMPLATE`)."""
+    characters with a few merges and byte fallback, its turns between special tokens (`TURN_TEMPLATE`);
+    where `native`, one whose own chat encoding is not its rendered text's (as Mistral's common backend
+    encodes a chat natively): an unknown token before the text's ids."""
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
+
+    class Native(PreTrainedTokenizerFast):
+        def apply_chat_template(self, conversation, *arguments, tokenize=True, **keywords):
+            text = super().apply_chat_template(conversation, *arguments, tokenize=False, **keywords)
+            if not tokenize:
+                return text
+            return [self.unk_token_id, *self(text, add_special_tokens=False)["input_ids"]]
 
     special = ["<unk>", "<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>"]
     spellings = [*special, *(f"<0x{byte:02X}>" for byte in range(256)), "\u2581",
@@ -154,9 +163,9 @@ def turned():
     backend = Tokenizer(models.BPE({spelling: at for at, spelling in enumerate(spellings)}, merges,
                                    byte_fallback=True, unk_token="<unk>"))
     backend.pre_tokenizer = pre_tokenizers.Metaspace(replacement="\u2581", prepend_scheme="first")
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token="<bos>", eos_token="<eos>",
-                                        unk_token="<unk>",
-                                        additional_special_tokens=["<start_of_turn>", "<end_of_turn>"])
+    tokenizer = (Native if native else PreTrainedTokenizerFast)(
+        tokenizer_object=backend, bos_token="<bos>", eos_token="<eos>", unk_token="<unk>",
+        additional_special_tokens=["<start_of_turn>", "<end_of_turn>"])
     tokenizer.chat_template = TURN_TEMPLATE
     return tokenizer
 
@@ -193,7 +202,7 @@ def prefix_rendered(tokenizer, conversation, tools, thinking):
 
 CASES = [*(pytest.param("tiny-chat", thinking, id=f"tiny-chat-{thinking}")
            for thinking in (None, True, False)),
-         pytest.param("tiny-tools", None, id="tiny-tools"), pytest.param("turned", None, id="turned")]
+         *(pytest.param(name, None, id=name) for name in ("tiny-tools", "turned", "native"))]
 
 
 @pytest.mark.parametrize(("name", "thinking"), CASES)
@@ -201,8 +210,10 @@ def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(n
     """Rendered once (`render_conversation`), a conversation's ids and speakers are those each prefix's
     whole tokenization gives, bit for bit, or it is refused where that tokenization refuses it: over
     ChatML templates and a turn-delimited one over SentencePiece-style pieces, a reasoning template
-    with thinking on, off or its default, and a tool loop whose tool responses one template joins."""
-    tokenizer = turned() if name == "turned" else AutoTokenizer.from_pretrained(TOKENIZERS / name)
+    with thinking on, off or its default, a tool loop whose tool responses one template joins, and a
+    tokenizer that encodes a chat its own way, not as its rendered text."""
+    tokenizer = (turned(native=name == "native") if name in ("turned", "native")
+                 else AutoTokenizer.from_pretrained(TOKENIZERS / name))
     for conversation, tools in ((SHORT, None), (MEDIUM, None), (LONG, None), (AGENTIC, [ADD])):
         expected = prefix_rendered(tokenizer, conversation, tools, thinking)
         parsed = Conversation.parse(conversation, tools)
