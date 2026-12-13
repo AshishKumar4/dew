@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from transformers import AutoTokenizer
 
+from dew.batch import DOCUMENTS_FIELD
 from dew.data import Files, Loading, presets
 from dew.data.chat import ROLES_KEY, Conversation, render_conversation
 from dew.data.compile import compile
@@ -88,7 +89,7 @@ def packed(path, *, window, bins, batch, read="memory", loading=None, records=No
 def test_a_packed_sft_batch_keeps_ids_roles_and_documents_aligned(tmp_path, tokenizer, read):
     """Ids, roles, segment ids and positions pack together, by the memory read's planner or
     Grain's packer as rows stream; the bins hold whole conversations first-fit, padding
-    reads segment 0 and role 0."""
+    reads segment 0 and role 0; a numbered pack names each row's conversations."""
     window = 96
     path = write_parquet(tmp_path, [SHORT, MEDIUM, LONG])
     rendered = [render(tokenizer, conversation) for conversation in (SHORT, MEDIUM, LONG)]
@@ -119,3 +120,12 @@ def test_a_packed_sft_batch_keeps_ids_roles_and_documents_aligned(tmp_path, toke
     np.testing.assert_array_equal(batch[ROLES_KEY][1], np.concatenate([c_roles, np.zeros(24)]))
     np.testing.assert_array_equal(batch["text_coordinates"].segments[1], [1] * 72 + [0] * 24)
     np.testing.assert_array_equal(batch["text_coordinates"].positions[1], list(range(72)) + [0] * 24)
+
+    # Numbered (a refinement term's packing), each row names its conversations by their place in the
+    # source, a truncating read's as a chunking one's, its rows packed alike.
+    named = packed(path, window=window, bins=2, batch=2, read=read, records=8, long="truncate", numbered=True)
+    assert named.val is not None
+    row_ids = next(iter(named.val(DataPartition())))
+    np.testing.assert_array_equal(row_ids["text"], batch["text"])
+    assert [[(int(high) << 32) | int(low) for high, low in row if high >= 0]
+            for row in np.asarray(row_ids[DOCUMENTS_FIELD])] == [[0, 1], [2]]
