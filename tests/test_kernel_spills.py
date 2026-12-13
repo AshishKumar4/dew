@@ -1192,6 +1192,27 @@ def test_a_launch_is_certified_on_the_compile_only_gpu_its_trace_is_placed_on(pl
     assert certified.kernels and certified.device == devices.devices.flat[0], certified
 
 
+def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
+    """A launch whose operands are placed on an `Explicit` mesh replays on `Explicit` axes, though another
+    operand of the same shape is placed on an `Auto` mesh, or the run targets one, whose devices it then
+    takes (row 16549: a captured launch of an Explicit-mesh step replayed on its run's Auto mesh)."""
+    from jax.sharding import AxisType
+
+    from dew.nn.kernels.templates.replay import replay_mesh
+
+    explicit, auto = (jax.make_mesh((1,), ("data",), axis_types=(kind,)) for kind in (AxisType.Explicit,
+                                                                                      AxisType.Auto))
+    placed = [jax.ShapeDtypeStruct((8,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+              for mesh in (explicit, auto)]
+    beside = jax.make_jaxpr(lambda *operands: operands)(*placed)
+    alone = jax.make_jaxpr(lambda operand: operand)(placed[0])
+    device = jax.devices()[0]
+    assert replay_mesh(beside, device).axis_types == (AxisType.Explicit,)
+    with report.targeting(auto):
+        replayed = replay_mesh(alone, device)
+    assert replayed.axis_types == (AxisType.Explicit,) and replayed.devices.tolist() == auto.devices.tolist()
+
+
 def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_path):
     """Outside any mesh and target, each process of a two-process run certifies on its own first local device,
     never process 0's, which another process cannot address (rows 7211, 7224)."""
@@ -1457,6 +1478,42 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     (found,) = kc.reports({}, [unread])
     assert "machine code" in found.unread
     assert found.failure(232448, 0) is not None
+
+
+def test_an_older_disassembler_is_passed_over_and_reads_no_newer_cubin(tmp_path, monkeypatch):
+    """The SASS rules read machine code through the newest nvdisasm installed, JAX's CUDA directory's over a
+    host's older one on the PATH; where the only one predates a kernel's architecture (CUDA 12.8's of an
+    sm_103a cubin) its machine code is unread, as with no disassembler, while a cubin no nvdisasm reads (no
+    ELF) still fails (row 16549: an older host nvdisasm failed a Blackwell Ultra compile)."""
+    import importlib.util
+
+    import jax._src.lib
+
+    def tool(directory, release, refusal=""):
+        directory.mkdir(parents=True)
+        (found := directory / "nvdisasm").write_text(
+            f"#!/bin/sh\n[ \"$1\" = --version ] && echo 'Cuda compilation tools, V{release}.0' && exit 0\n"
+            f"{refusal}\n")
+        found.chmod(0o755)
+        return found
+
+    refusal = "echo \"nvdisasm fatal   : Cannot decode architecture 'SM103'\" >&2; exit 1"
+    older, newer = tool(tmp_path / "bin", "12.8", refusal), tool(tmp_path / "cuda" / "bin", "13.4")
+    elf = b"\x7fELF" + os.urandom(60)
+    try:
+        with monkeypatch.context() as hidden:
+            hidden.setenv("PATH", str(older.parent))
+            hidden.setattr(importlib.util, "find_spec", lambda name: None)
+            hidden.setattr(jax._src.lib, "cuda_path", str(newer.parent.parent))
+            sass.disassembler.cache_clear()
+            assert sass.disassembler() == newer.resolve()
+            hidden.setattr(jax._src.lib, "cuda_path", None)
+            sass.disassembler.cache_clear()
+            assert sass.sass_listing(elf) is None
+    finally:
+        sass.disassembler.cache_clear()
+    with pytest.raises(subprocess.CalledProcessError):
+        sass.sass_listing(elf)
 
 
 RECONFIGURING_PTX = """

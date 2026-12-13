@@ -22,10 +22,14 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import pytest
 from jax import ad_checkpoint
 from live_buffers_support import empty_assignment, module_bytes
 
 from dew._cache import uncached
+from dew.nn.kernels import generation
+from dew.nn.kernels.templates import compiling
+from dew.telemetry.instrumentation import hlo_module
 from dew.training.live_buffers import live_intervals, peak_live
 from dew.training.memory import LiveSet
 
@@ -58,6 +62,43 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
 
     assert peak_live(Stopped()) is None
     assert live_intervals(Stopped()) is None
+
+
+def test_a_program_beyond_what_xla_serializes_holds_no_module_to_read(monkeypatch):
+    """A compiled program past the 2 GiB protobuf serializes, which a PJRT plugin's client copies its module
+    through (a large model's step on a GPU), states no module to any reader: no live set, no module, an
+    engine's settled reads refused, and a convolution left to run time read off its StableHLO where Dew
+    compiled it for a compile-only GPU, else assumed of any compile with no GPU. Any other failure to fetch
+    its module still raises (row 16549: compile-ahead of a large model's step crashed reading it)."""
+    said = ["RESOURCE_EXHAUSTED: HLO program serialization would require more than the max supported "
+            "protobuff size of 2 GiB."]
+
+    class Unserialized:
+        def __init__(self, runtime):
+            self.runtime = runtime
+
+        def __getattr__(self, name):
+            return getattr(self.runtime, name)
+
+        def hlo_modules(self):
+            raise jax.errors.JaxRuntimeError(said[-1])
+
+    def lowered(device):
+        on = jax.sharding.make_single_device_sharding(device)
+        return jax.jit(lambda x: x * 2).trace(jax.ShapeDtypeStruct((4,), jnp.float32, sharding=on)).lower()
+
+    [gpu] = generation.compile_only_gpus("sm90")
+    here, ahead, dews = (lowered(jax.devices()[0]).compile(), lowered(gpu).compile(),
+                         compiling.xla_compiled(lowered(gpu), None))
+    runtime = jax.stages.Compiled.runtime_executable
+    monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", lambda self: Unserialized(runtime(self)))
+    assert peak_live(here) is None and hlo_module(here) is None
+    with pytest.raises(compiling.SettledWritten):
+        compiling.settled_reads(here)
+    assert [compiling.left_at_run(each) for each in (here, ahead, dews)] == [False, True, False]
+    said.append("INTERNAL: the executable's module could not be fetched")
+    with pytest.raises(jax.errors.JaxRuntimeError):
+        hlo_module(here)
 
 
 
