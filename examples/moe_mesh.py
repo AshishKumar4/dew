@@ -48,6 +48,7 @@ from dew.inference import RunProcessor, TextGeneration
 from dew.inference.serving import Server
 from dew.mesh import logical_spec
 from dew.nn.backbones import CausalTransformer, Mixture
+from dew.nn.moe import exchange_share
 from dew.nn.sharding import RESIDUAL
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
@@ -181,12 +182,12 @@ def routing_record(selections, tokens: np.ndarray, where: Placement, experts: in
 def exchange_rounds(sent: np.ndarray, shards: int, dispatch: str) -> int:
     """The most all-to-all rounds any expert group runs in one MoE layer's
     forward, predicted by the rule in `dew.nn.moe._exchange_shard`: a first
-    round sends every peer a bucket of ceil(slots / shards) rows, and the
-    overflow of the fullest bucket in an expert group takes further rounds of
-    the same size. Each group runs its own count; 0 under `global`."""
+    round sends every peer a bucket of `exchange_share` rows, and the overflow
+    of the fullest bucket in an expert group takes further rounds of the same
+    size. Each group runs its own count; 0 under `global`."""
     if dispatch != "exchange":
         return 0
-    first = -(-sent.sum(axis=1, keepdims=True) // shards)
+    first = np.array([[exchange_share(int(slots), shards)] for slots in sent.sum(axis=1)])
     overflow = -(-np.maximum(sent - first, 0) // np.maximum(first, 1))
     return 1 + int(overflow.max())
 
