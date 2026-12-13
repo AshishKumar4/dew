@@ -84,6 +84,24 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
             2 * forward, 2 * backward_issued + backward_issued // 2)
 
 
+def test_an_anchored_rows_walk_counts_its_model_flops_once():
+    """A B200's anchored training walk on `tcgen05.rows`, its peaks on its relaunch family's walk
+    (`peaks_tiles`), states the model's attention FLOPs once: its peaks launch the logits' products, its walk
+    the values'."""
+    rows, queries, heads, kv_heads, width = 1, 256, 4, 2, 64
+    query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((rows, queries, kv_heads, width), jnp.bfloat16)
+    spans = template.spans(queries, queries, rows, causal=True)
+    forward = 2 * rows * heads * (queries * (queries + 1) // 2) * (2 * width)
+
+    def trained(q, k, v):
+        return attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT)
+
+    pin = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows")
+    with generation.assumed("sm100"), _pinned(pin):
+        assert _counted(trained, query, key, key, generation_name="sm100")[0] == forward
+
+
 def test_common_persistent_and_fp32_mosaic_flops():
     """Common-walk `wgmma.fed` backward, persistent visit counts, and fp32 bf16-part hardware FLOPs."""
     block, width = 64, 64

@@ -76,6 +76,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     output_stage_swizzle,
     padding_for,
     params_read,
+    peaks_tiles,
     powered_in_kernel,
     query_swizzle,
     ref_width,
@@ -376,7 +377,9 @@ def _walk_plan(query: jax.Array | jax.ShapeDtypeStruct, key: jax.Array | jax.Sha
         units=sums_units(hooks.drop, headroom=algebra.headroom(weights),
                          initial=hooks.initial is not None),
         largest=algebra.largest_of(weights, hooks))
-    geometry = tiles if spec.reaches else tiles.main_walk()
+    # Every launch's tiles a call walks pads it to: a role-placed family's relaunch beside its walk wherever
+    # it runs (its rewalk, a training walk's peaks, `peaks_tiles`).
+    geometry = tiles if spec.reaches or family.places_on_role else tiles.main_walk()
     padded_q = _padded(query.shape[1], key.shape[1], geometry)[0]
     return _WalkPlan(spec, taken, geometry, padded_q, _width(value.shape[3], family, query.dtype))
 
@@ -485,16 +488,28 @@ def forward_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeyS
     paged = (None if call.table is None or call.page is None
              else paged_reads(call.table, call.page, tiles.block_k))
 
+    def run_at(form, at):
+        # A launch of `form` at tiles `at`: its query in its family's prescale, its work counted and its
+        # registers stated as every launch of the call's are.
+        layout = bundle_of(at, raw.dtype)
+        q, launched = _rewalked(spec, form, raw, taken, hooks, layout, parts=parts)
+        return layout, q, launched, functools.partial(
+            mosaic_launch._launch, q, k, spec=launched, tiles=at, family=layout, parts=parts,
+            interpret=interpret, counted=counts and launched.natural == spec.natural, registered=registered,
+            tmem_columns=tmem_columns)
+
     def launch(form, live, into=None, active=None):
         at, at_spans = _form_tiles(spec, call, form, tiles, spans_of)
-        layout = bundle_of(at, raw.dtype)
-        q, form = _rewalked(spec, form, raw, taken, hooks, layout, parts=parts)
-        run = functools.partial(mosaic_launch._launch, q, k, spec=form, tiles=at, family=layout, parts=parts,
-                                interpret=interpret, counted=counts and form.natural == spec.natural,
-                                registered=registered, tmem_columns=tmem_columns)
+        layout, q, walked, run = run_at(form, at)
         if training:
-            return _trained_launches(run, v, at_spans, hooked, hooks, form, at, query.shape[2],
-                                     out_dtype or query.dtype)
+            peaked = (run, at_spans)
+            if (over := peaks_tiles(layout, at)) is not at:
+                # Its peaks found on another family's walk at its own tiles and spans' map.
+                peaked = (run_at(form, over)[3], _spans_of(spec, call, over.block_q, over.block_k,
+                                                           pair=over.consumers * over.block_q))
+            return _trained_launches(run, v, at_spans, hooked, hooks, walked, at, query.shape[2],
+                                     out_dtype or query.dtype, peaked=peaked)
+        form = walked
         # A rewalk's flags: those the plain launch stated of its rows (`flagged`), else its live rows'.
         flags = (None if live is None else live if isinstance(live, _Flags)
                  else _Flags.of(live.reshape(*live.shape[:2], -1), at.block_q))
@@ -644,10 +659,12 @@ def _output_hooked(out: jax.Array, hooks: Hooks, hooked: _Hooked) -> jax.Array:
     return output_hooked_rows(out, hooks.output.fn, params)
 
 
-def _trained_launches(run, v, at_spans, hooked, hooks, form, at, heads, out_dtype):
-    """Find the anchors once and reuse them across every value slice."""
+def _trained_launches(run, v, at_spans, hooked, hooks, form, at, heads, out_dtype, *, peaked: tuple):
+    """Find the anchors once (`peaked`'s launch over its spans' map, `peaks_tiles`) and reuse them across
+    every value slice."""
     run = functools.partial(run, hooks=hooks)
-    found = run(v, at_spans, hooked, training=False, peaks=True)
+    peaks, peak_spans = peaked
+    found = peaks(v, peak_spans, hooked, hooks=hooks, training=False, peaks=True)
     launched = [run(values, at_spans, held._replace(magnitudes=_magnitudes(values, 1))
                     if form.headroom else held, training=True, anchors=found, columns=first)
                 for first, values, held in _column_blocks(v, hooked, at.columns)]

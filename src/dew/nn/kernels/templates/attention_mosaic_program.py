@@ -337,6 +337,13 @@ class Tiles:
         return _tiles_relaunch(self)
 
 
+def peaks_tiles(family: mosaic.Family, tiles: "Tiles") -> "Tiles":
+    """The tiles a training walk's peaks launch (its rows' maxima and anchor keys) takes: its walk's own, or
+    a role-placed family's relaunch's in the walk's form, whose issuer walks no row's peaks alone (a step's
+    weights its consumer's hand-off, `placed.py`)."""
+    return dataclasses.replace(tiles.relaunch, natural_form=False) if family.places_on_role else tiles
+
+
 @functools.lru_cache(maxsize=4096)
 def _tiles_relaunch(tiles: "Tiles") -> "Tiles":
     return dataclasses.replace(

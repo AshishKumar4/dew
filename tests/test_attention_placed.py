@@ -295,7 +295,8 @@ def test_the_forward_on_tcgen05s_rows_streams_values_its_keys_columns_as_handed_
 @INTERPRETS
 def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interpreted():
     """A training forward under a softcap keeping its output rows (`Kept.OUTPUT`), the gated models' training
-    walk whose gate the route applies past it, an inference forward storing an fp32 output, one under an
+    walk whose gate the route applies past it, and its anchored training walk (`Kept.SPLIT`, its peaks found
+    on its relaunch family's walk), an inference forward storing an fp32 output, one under an
     output gate taking each block of columns as it leaves tensor memory, and one starting from its sinks'
     valueless state, over keys and where a consumer's rows see none (its sums no product's, zeros), each
     on `tcgen05.rows`, hold Check 1 against the reference under the interpreter."""
@@ -318,7 +319,9 @@ def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interp
             trained = attention_mosaic.forward(q, k, v, spans, capped, residuals=template.Kept.OUTPUT,
                                                interpret=True)[0]
             wide = attention_mosaic.forward(q, k, v, spans, None, interpret=True, out_dtype="float32")
-            walked = {"trained": trained, "wide": wide,
+            anchored = attention_mosaic.forward(q, k, v, spans, capped, residuals=template.Kept.SPLIT,
+                                                interpret=True)[0]
+            walked = {"trained": trained, "wide": wide, "anchored": anchored,
                       "gated": attention_mosaic.forward(q, k, v, spans, _gated_output(gate), interpret=True),
                       "sunk": attention_mosaic.forward(q, k, v, spans, sunk, interpret=True)}
         # Its first consumer's rows see no key: its walk of no step stores its sink's zeros.
@@ -329,6 +332,7 @@ def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interp
     def reference(q, k, v, gate):
         # The fp32 output's truth the reference's own at the inputs' width (float64 for the truth's).
         return {"trained": template.reference(q, k, v, spans, capped),
+                "anchored": template.reference(q, k, v, spans, capped),
                 "wide": template.reference(q, k, v, spans),
                 "gated": template.reference(q, k, v, spans, _gated_output(gate)),
                 "sunk": template.reference(q, k, v, spans, sunk),
@@ -336,6 +340,34 @@ def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interp
 
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows hooked and sunk forwards",
                     seeds=SEEDS)
+
+
+@INTERPRETS
+def test_a_ragged_training_walk_on_tcgen05s_rows_finds_a_maximum_in_its_last_keys_interpreted():
+    """A capped anchored training walk on `tcgen05.rows` over 192 keys, its walk on 64-key tiles and its peaks
+    on a 128-key relaunch tile (a completed config's own, kept), finds each row's maximum in its last 64 keys:
+    the call padded to both tiles' multiple, Check 1 against the reference."""
+    shape, kv = (1, 128, 2, 64), (1, 192, 1, 64)
+    spans = template.spans(shape[1], kv[1], shape[0])
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    pin = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows", relaunch_family="tcgen05.chunks",
+                                 relaunch_q=64, relaunch_k=128, relaunch_consumers=1)
+
+    def draw(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 3)
+        q, k, v = (jax.random.normal(stream, size, jnp.float32)
+                   for stream, size in zip(streams, (shape, kv, kv), strict=True))
+        # Each row's largest logits in the keys past the relaunch's first tile.
+        k = k.at[:, 160:].multiply(4.0)
+        return tuple(array.astype(jnp.bfloat16) for array in (q, k, v))
+
+    def ours(q, k, v):
+        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: pin}):
+            return attention_mosaic.forward(q, k, v, spans, capped, residuals=template.Kept.SPLIT,
+                                            interpret=True)[0]
+
+    assert_as_exact(jax.jit(ours), jax.jit(lambda q, k, v: template.reference(q, k, v, spans, capped)), draw,
+                    "tcgen05.rows ragged anchored walk", seeds=SEEDS)
 
 
 def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
@@ -435,9 +467,10 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
 
 
 @COMPILES_ON_CPU
-def test_a_gated_or_sunk_forward_on_tcgen05s_rows_compiles_spill_free_on_a_b200():
+def test_a_gated_sunk_or_anchored_forward_on_tcgen05s_rows_compiles_spill_free_on_a_b200():
     """`tcgen05.rows` forwards under an output gate, its sides read in the layout its sums leave tensor memory
-    in, and from sinks' valueless state compile spill-free on a B200."""
+    in, from sinks' valueless state, and its anchored training walk, its peaks on its relaunch family's walk,
+    compile spill-free on a B200."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -451,8 +484,12 @@ def test_a_gated_or_sunk_forward_on_tcgen05s_rows_compiles_spill_free_on_a_b200(
     def sunken(q, k, v):
         return attention_mosaic.forward(q, k, v, spans, sunk)
 
+    def anchored(q, k, v):
+        return attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.SPLIT)
+
     cases = [KernelCase("gated", lambda: (gated, (query, key, key, query))),
-             KernelCase("sunk", lambda: (sunken, (query, key, key)))]
+             KernelCase("sunk", lambda: (sunken, (query, key, key))),
+             KernelCase("anchored", lambda: (anchored, (query, key, key)))]
     with generation.assumed("sm100"), _pinned(forward=ROWS_TILES):
         found = compile_mosaic_kernels(cases, "sm100")
     assert not (failed := mosaic_failures(found)), "\n".join(failed)

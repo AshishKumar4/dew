@@ -130,6 +130,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     mixed_operands,
     most_consumers,
     named_layouts,
+    peaks_tiles,
     placed_scratch,
     reducing,
     refused,
@@ -546,7 +547,12 @@ class MosaicForward(_Mainloop[Tiles]):
             return config  # Let pinnable diagnose an unavailable family.
         config = self._with_mode(ba, config, target)
         if config != config.main_walk():
-            return config.main_walk() if config.natural_form or self._unrewalked(ba) else config
+            # A role-placed family's anchored training walk keeps the relaunch it names for its peaks
+            # (`peaks_tiles`), which no rewalk of an unrewalked call needs.
+            peaked = (ba.arguments.get("residuals") is Kept.SPLIT
+                      and bundle_of(config, query.dtype, target=target).places_on_role)
+            unneeded = config.natural_form or (self._unrewalked(ba) and not peaked)
+            return config.main_walk() if unneeded else config
         if config.natural_form:
             return config
         return self._relaunched(ba, config, target) or config
@@ -629,6 +635,14 @@ class MosaicForward(_Mainloop[Tiles]):
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         """Check main launch legality, natural rewalk compatibility, and in-place `into_raw` fit."""
         if not self._launch_legal(ba, config, target):
+            return False
+        # A training walk's peaks launch on its own tiles where they are not the walk's (`peaks_tiles`): a
+        # family's that walks a row's peaks alone.
+        dtype = ba.arguments["query"].dtype
+        if (ba.arguments.get("residuals") is Kept.SPLIT
+                and (peaks := peaks_tiles(bundle_of(config, dtype, target=target), config)) is not config
+                and (bundle_of(peaks, dtype, target=target).places_on_role
+                     or not self._launch_legal(ba, peaks, target))):
             return False
         if not (config.natural_form or self._unrewalked(ba)):
             decides = self.deciding(ba, config, target=target)
@@ -1013,9 +1027,13 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def held(self, ba: tokamax.BoundArguments, config: Tiles, *, decides: bool | None = None,
              masked: bool = False) -> bool:
-        return (self.within(self.registers(ba, config, decides=decides, masked=masked), config)
-                and (ba.arguments.get("residuals") is not Kept.SPLIT
-                     or self.within(self.registers(ba, config, peaks=True, decides=decides), config)))
+        if not self.within(self.registers(ba, config, decides=decides, masked=masked), config):
+            return False
+        if ba.arguments.get("residuals") is not Kept.SPLIT:
+            return True
+        # Its peaks launch's at that launch's tiles (`peaks_tiles`).
+        peaks = peaks_tiles(bundle_of(config, ba.arguments["query"].dtype), config)
+        return self.within(self.registers(ba, peaks, peaks=True, decides=decides), peaks)
 
     def _rewalk_admitted(self, ba: tokamax.BoundArguments, launched: Tiles,
                          target: targets.GpuTarget) -> bool:
@@ -1023,12 +1041,17 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _relaunched(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
-        """Attach the largest legal natural rewalk dividing `config` (or fallback family rewalk)."""
-        config = config.main_walk()
-        if self._unrewalked(ba):
-            return config
+        """Attach the largest legal natural rewalk dividing `config` (or fallback family rewalk); a
+        role-placed family's anchored training walk, which rewalks none, its fallback family's for its peaks
+        launch (`peaks_tiles`), the one a completed config names kept."""
         query, value = ba.arguments["query"], ba.arguments["value"]
         family = bundle_of(config, query.dtype, target=target)
+        peaked = family.places_on_role and ba.arguments.get("residuals") is Kept.SPLIT
+        if peaked and config.relaunch_family is not None:
+            return config
+        config = config.main_walk()
+        if self._unrewalked(ba):
+            return self._rewalked_apart(ba, config, family, target, priced=priced) if peaked else config
         if not family.rewalks:
             return self._rewalked_apart(ba, config, family, target, priced=priced)
         decides = self.deciding(ba, config, target=target)
@@ -1309,19 +1332,20 @@ class MosaicForward(_Mainloop[Tiles]):
                         ) -> Refusal | None:
         """Refusal reason for role-placed (`tcgen05.rows`) forwards: its consumer hands its issuer a step's
         weights alone, the values' tiles the issuer's, so no walk whose weights read a value tile (a dropping,
-        scaled, bounded or rounded one) or split sums, and its sums start empty in tensor memory, so no
+        scaled, bounded or rounded one) or splits its keys, and its sums start empty in tensor memory, so no
         initial state holding values (sinks' valueless one its walk starts from); a score hook, an output hook
-        (entry by entry, its launch's legality), kept output rows and an fp32 output its own."""
+        (entry by entry, its launch's legality), kept output rows, an anchored training walk (its peaks
+        another family's, `peaks_tiles`) and an fp32 output its own."""
         arguments = ba.arguments
         value, initial = arguments["value"], arguments.get("initial")
         given = (None if initial is None or initial.valueless else initial, hooks.drop,
                  arguments.get("table"), arguments.get("sources"), arguments.get("scales"), self.query_mod)
         walked = (self.scaled or self.bounded or self.masked or self.subtracted or self.splits > 1
-                  or self.rounds is not None or arguments.get("residuals") is Kept.SPLIT)
+                  or self.rounds is not None)
         if any(each is not None for each in given) or walked or self.parts > 1:
             return Refusal('hooks', f"{family.name}'s consumer gives its issuer a step's weights alone, its "
                            "sums in tensor memory: no initial state holding values, query prologue, dropout, "
-                           "cache, scaled, bounded, rounded or split walk")
+                           "cache, scaled, bounded, rounded or key-split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
         held = (arguments.get("residuals") not in (None, Kept.NONE) or hooks.output.fn is not None
