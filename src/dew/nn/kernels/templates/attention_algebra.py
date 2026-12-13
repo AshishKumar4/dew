@@ -224,12 +224,20 @@ class RunStream(NamedTuple):
     read: Callable[[jax.Array], tuple[jax.Array, jax.Array]]
 
 
+class KeyBits(NamedTuple):
+    """A tile's keys each query sees, as bits (`attention.key_bits`): `words[j]` a query vector whose bit b
+    holds key `32 (first + j) + b`, the tile's keys from its `first` word on."""
+
+    first: jax.Array
+    words: tuple[jax.Array, ...]
+
+
 class Coords(NamedTuple):
     """Per-tile coordinates, optional span intervals, document IDs, and dropout draw."""
 
     q_pos: jax.Array
     k_pos: jax.Array
-    spans: tuple[tuple[jax.Array, jax.Array], ...] | RunStream | None = None
+    spans: tuple[tuple[jax.Array, jax.Array], ...] | RunStream | KeyBits | None = None
     ids: tuple[jax.Array, jax.Array] | None = None
     drop: Draw | None = None
     keys_first: bool = False
@@ -696,7 +704,10 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
             start, end = bounds
             return within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
 
-        if isinstance(coords.spans, RunStream):
+        if isinstance(coords.spans, KeyBits):
+            visible = _bits_seen(coords, coords.spans, like)
+            visible = visible if ids is None else visible & (ids[0] == ids[1])
+        elif isinstance(coords.spans, RunStream):
             count, read = coords.spans
             visible = jax.lax.fori_loop(1, count, lambda i, seen: seen | matches(read(i)),
                                         matches(read(jnp.int32(0))))
@@ -713,6 +724,17 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
         rows = coords.q_pos < queries
         visible = rows if visible is None else visible & rows
     return visible
+
+
+def _bits_seen(coords: Coords, bits: KeyBits, like: jax.Array) -> jax.Array:
+    """Whether each place's key is set in its query's words (`KeyBits`): the word its offset past the tile's
+    first word's key falls in, a select a word past the first, then its bit (the lowest after a shift, which
+    an arithmetic one leaves as a logical one does)."""
+    offset = coords.k_pos - 32 * bits.first
+    word = coords.queries(bits.words[0], like)
+    for index, later in enumerate(bits.words[1:], 1):
+        word = jnp.where(offset >= 32 * index, coords.queries(later, like), word)
+    return (jnp.right_shift(word, offset & 31) & 1) != 0
 
 
 def _keys_before(coords: Coords, bound) -> jax.Array:

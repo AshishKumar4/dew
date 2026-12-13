@@ -110,7 +110,7 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                      approx_math, score_places(hooks), drop is not None, hook_reduces(hooks), rounded,
                      registered, query_only=query_only)
     padded = PaddedCall(query, key, value, start, end, query_ids, key_ids, (), (), query.shape[1], spec.keys)
-    spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, readers=not query_only,
+    spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, family, readers=not query_only,
                       pair=tiles.consumers * tiles.block_q)
     # The queries taken by the call's power: the logits' operand of the two launches (`_dkv_step`).
     scaled = by_power(query, prescale)
@@ -121,7 +121,8 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
         key_walk = dataclasses.replace(walk, program=dataclasses.replace(program, family=layout, tiles=dkv),
                                        consumers=dkv.consumers)
         same = (dkv.block_q, dkv.block_k) == (tiles.block_q, tiles.block_k)
-        return (spans if same else _spans_of(spec, padded, dkv.block_q, dkv.block_k, readers=True)), key_walk
+        return (spans if same else _spans_of(spec, padded, dkv.block_q, dkv.block_k, layout, readers=True)
+                ), key_walk
     if walk.fused:
         if tiles.dkv_apart:
             dkv_spans, dkv_walk = key_gradient_walk()

@@ -577,6 +577,62 @@ def _row_block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
 block_map = nested(_block_map, static_argnames=("block_q", "block_k"))
 
 
+def _key_bits(spans: KeySpans, words: int) -> jax.Array:
+    """Each query's visible keys over its runs (`KeySpans` `[B, Q, R]`) as bits, `[B, words, Q]` int32: bit b
+    of word w whether key `32 w + b` lies in one of its runs; what a walk reads a tile's words of where a run
+    list outgrows its registers (`attention_mosaic_program.reads_bits`), the runs read once here rather than
+    each step; each row by its own (`row_shards`). In word space, `O(B Q (R + words))`: the words a run
+    covers whole from a difference over the words and its sum, then each run's first and last word's own
+    bits added in by a bitwise-or scatter (`_ored`), runs that overlap or share a word alike."""
+    return row_shards(functools.partial(_row_key_bits, words=words), spans)
+
+
+_EVERY_BIT = np.uint32(0xFFFFFFFF)
+
+
+def _row_key_bits(spans: KeySpans, words: int) -> jax.Array:
+    spans = spans.per_query()
+    start, end = (bound if bound.ndim == 3 else bound[..., None] for bound in (spans.start, spans.end))
+    held = end > start
+    start, last = jnp.maximum(start, 0), end - 1
+    first_word, last_word = start >> 5, last >> 5
+    # A run's first word from its start's bit on, its last word to its last key's bit, one word both.
+    from_start = jnp.left_shift(_EVERY_BIT, (start & 31).astype(jnp.uint32))
+    through_last = jnp.right_shift(_EVERY_BIT, (31 - (last & 31)).astype(jnp.uint32))
+    alone = first_word == last_word
+    first_bits = jnp.where(alone, from_start & through_last, from_start)
+    # The words between a run's first and last whole: +1 past its first, -1 at its last (`words` none's).
+    spanning = held & (last_word > first_word + 1)
+    rows, queries = (jax.lax.broadcasted_iota(jnp.int32, start.shape, axis) for axis in (0, 1))
+    edges = jnp.zeros((*start.shape[:2], words + 1), jnp.int32)
+    edges = edges.at[rows, queries, jnp.where(spanning, first_word + 1, words)].add(1)
+    edges = edges.at[rows, queries, jnp.where(spanning, last_word, words)].add(-1)
+    whole = jnp.where(jnp.cumsum(edges, axis=-1)[..., :words] > 0, _EVERY_BIT, np.uint32(0))
+    # Each run's first and last word's own bits, a run of none or one word's last none (past the words).
+    at = jnp.stack([jnp.where(held, first_word, words), jnp.where(held & ~alone, last_word, words)])
+    bits = _ored(whole, (jnp.broadcast_to(rows, at.shape), jnp.broadcast_to(queries, at.shape), at),
+                 jnp.stack([first_bits, through_last]))
+    return jax.lax.bitcast_convert_type(jnp.moveaxis(bits, 2, 1), jnp.int32)
+
+
+def _ored(operand: jax.Array, places: tuple[jax.Array, ...], values: jax.Array) -> jax.Array:
+    """`operand` with each of `values` or-ed in at its `places` (one index array an axis), those past its
+    bounds dropped: XLA's scatter under a bitwise-or (`lax.scatter_p` with its update program), which no
+    `.at[]` update states."""
+    update = jax.make_jaxpr(jax.lax.bitwise_or)(np.uint32(0), np.uint32(0))
+    indices = jnp.stack([jnp.ravel(place) for place in places], axis=-1)
+    axes = tuple(range(len(places)))
+    dimensions = jax.lax.ScatterDimensionNumbers(update_window_dims=(), inserted_window_dims=axes,
+                                                 scatter_dims_to_operand_dims=axes)
+    return jax.lax.scatter_p.bind(operand, indices, jnp.ravel(values), update_jaxpr=update.jaxpr,
+                                  update_consts=tuple(update.consts), dimension_numbers=dimensions,
+                                  indices_are_sorted=False, unique_indices=False,
+                                  mode=jax.lax.GatherScatterMode.FILL_OR_DROP, out_sharding=None)
+
+
+key_bits = nested(_key_bits, static_argnames=("words",))
+
+
 def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:
     """Each key block's first query block and one past its last whose ranges `[B, Qb, R, 2]` hold it, `(0, 0)`
     where none does (`BlockMap.q_lo`, `q_hi`): each range an update of the key blocks it holds, never a query

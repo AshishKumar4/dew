@@ -506,8 +506,9 @@ def forward_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeyS
             peaked = (run, at_spans)
             if (over := peaks_tiles(layout, at)) is not at:
                 # Its peaks found on another family's walk at its own tiles and spans' map.
-                peaked = (run_at(form, over)[3], _spans_of(spec, call, over.block_q, over.block_k,
-                                                           pair=over.consumers * over.block_q))
+                over_family, *_, over_run = run_at(form, over)
+                peaked = (over_run, _spans_of(spec, call, over.block_q, over.block_k, over_family,
+                                              pair=over.consumers * over.block_q))
             return _trained_launches(run, v, at_spans, hooked, hooks, walked, at, query.shape[2],
                                      out_dtype or query.dtype, peaked=peaked)
         form = walked
@@ -651,7 +652,8 @@ def _form_tiles(spec: algebra.Forward, call, form: algebra.Forward, tiles: Tiles
     at = tiles.relaunch
     if (at.block_q, at.block_k, at.consumers) == (tiles.block_q, tiles.block_k, tiles.consumers):
         return at, spans_of
-    return at, _spans_of(spec, call, at.block_q, at.block_k, pair=at.consumers * at.block_q)
+    return at, _spans_of(spec, call, at.block_q, at.block_k, bundle_of(at, call.query.dtype),
+                         pair=at.consumers * at.block_q)
 
 
 def _output_hooked(out: jax.Array, hooks: Hooks, hooked: _Hooked) -> jax.Array:
@@ -764,7 +766,8 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         hooked = hooked._replace(scales=tuple(
             jnp.pad(array.astype(jnp.float32), ((0, 0), (0, 0), (0, keys - array.shape[-1])))
             for array in scales))
-    read = (_spans_of(spec, call, tiles.block_q, tiles.block_k, pair=tiles.consumers * tiles.block_q), hooked)
+    read = (_spans_of(spec, call, tiles.block_q, tiles.block_k, family, pair=tiles.consumers * tiles.block_q),
+            hooked)
     return call, spec, operands, read, taken, hooks
 
 

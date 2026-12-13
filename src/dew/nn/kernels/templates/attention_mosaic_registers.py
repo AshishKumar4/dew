@@ -96,10 +96,11 @@ def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
     return [] if family.folds_indices(block_k) else [(block_q, block_k, jnp.int32)] * 3
 
 
-def _runs_bounds(family: mosaic.Family, block_q: int, runs: int) -> int:
-    """Streamed lists keep only the current interval's two vectors live."""
-    held = 1 if streamed_runs(family, runs) else runs
-    return 2 * held * family.row_registers(block_q, jnp.int32)
+def _runs_bounds(family: mosaic.Family, block_q: int, block_k: int, runs: int) -> int:
+    """Streamed lists keep only the current interval's two vectors live, or a tile's words of the keys' bits
+    (`attention_mosaic_program.reads_bits`), one vector to 32 keys."""
+    held = max(2, -(-block_k // 32)) if streamed_runs(family, runs) else 2 * runs
+    return held * family.row_registers(block_q, jnp.int32)
 
 
 def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, value_width: int, dtype, *,
@@ -146,7 +147,7 @@ def _placed_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         phases.append([logits] * 2 + [(block_q, block_k, jnp.int32)])
     held = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
             + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
-            + _runs_bounds(family, block_q, runs))
+            + _runs_bounds(family, block_q, block_k, runs))
     return resources.live_registers(family, [(block_q, 1, jnp.float32)] * 2, *phases) + held + vectors
 
 
@@ -245,7 +246,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         held_regs = (_held_registers(family, block_q, params, residuals=residuals,
                                      natural=natural and (residuals or not scoped or raw))
                      + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
-                     + _runs_bounds(family, block_q, runs))
+                     + _runs_bounds(family, block_q, block_k, runs))
         walked = max(max(resources.live_registers(family, carried, *phases, *products), scored) + held_regs,
                      epilogue)
     if not positions:
