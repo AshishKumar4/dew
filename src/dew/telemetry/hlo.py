@@ -32,7 +32,7 @@ import itertools
 import logging
 import re
 import weakref
-from collections.abc import Iterator, Set as AbstractSet
+from collections.abc import Callable, Iterator, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
@@ -282,31 +282,33 @@ def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule] | None
     None where its program is beyond the 2 GiB protobuf serializes, which a PJRT plugin's client (a GPU's,
     a TPU's) copies each module through: a large model's step, which no reader of its module reads."""
     executable = compiled.runtime_executable()
-    if executable is None:
-        return []
-    if compiled in _UNSERIALIZED:
-        return None
-    try:
-        return executable.hlo_modules()
-    except jax.errors.JaxRuntimeError as error:
-        if error.error_code_string != "RESOURCE_EXHAUSTED" or _BEYOND_SERIALIZATION not in str(error):
-            raise
-        _unread_module()
-        _UNSERIALIZED.add(compiled)
-        return None
+    return [] if executable is None else _serialized(compiled, executable.hlo_modules)
 
 
 def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:
     """For each entry parameter of `compiled`'s module, by its number, the flat index among the call's
     arguments of the one it holds, None for one holding none (an effect's token, a constant JAX hoisted, a
-    mutable array's state): JAX's `Compiled.entry_arguments`. None where the executable states no such map,
-    its module goes unread (`compiled_modules`), or its entry takes its arguments as one tuple (a TPU's
-    call of many), which the map does not count."""
-    if compiled_modules(compiled) is None:
+    mutable array's state): JAX's `Compiled.entry_arguments`, which reads its module. None where the
+    executable states no such map, its module goes unread (`compiled_modules`), or its entry takes its
+    arguments as one tuple (a TPU's call of many), which the map does not count."""
+    try:
+        return _serialized(compiled, compiled.entry_arguments)
+    except ValueError:  # Its entry parameters are not its tokens, kept arguments and mutable arrays.
+        return None
+
+
+def _serialized[T](compiled: jax.stages.Compiled, read: Callable[[], T]) -> T | None:
+    """`read()`, a read of `compiled`'s module; None where its program is beyond what XLA serializes, each
+    tried once (`_UNSERIALIZED`)."""
+    if compiled in _UNSERIALIZED:
         return None
     try:
-        return compiled.entry_arguments()
-    except ValueError:  # Its entry parameters are not its tokens, kept arguments and mutable arrays.
+        return read()
+    except jax.errors.JaxRuntimeError as error:
+        if error.error_code_string != "RESOURCE_EXHAUSTED" or _BEYOND_SERIALIZATION not in str(error):
+            raise
+        _unread_module()
+        _UNSERIALIZED.add(compiled)
         return None
 
 

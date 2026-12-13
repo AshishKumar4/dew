@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, dataset
+from affine_run import Counting, dataset, val_batches
 from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
@@ -108,9 +108,13 @@ def test_a_save_its_cadence_falls_on_inside_an_update_waits_for_the_update_to_cl
 
 def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_path):
     """A run resumed from a step its local tier alone holds (a local copy every second step, a persistent one
-    every tenth), whose data then ends at once, saves that step to the persistent store as it ends: a local
-    copy is its host's disk's, which a replaced host loses, and the run read the step it resumed as saved
-    there, writing nothing."""
+    every tenth), whose data then ends at once, saves that step to the persistent store as it ends, its local
+    copy written again with it as one save: a local copy is its host's disk's, which a replaced host loses,
+    and the run read the step it resumed as saved there, writing nothing; and the scores its end's
+    validation publishes for the persistent save (a plateau's count) are the local copy's too, so a resume
+    continues alike with its disk or without it."""
+    from dew.training.budget import Plateau
+
     class Two(Counting):
         def __next__(self):
             if self.index == 2:
@@ -120,5 +124,8 @@ def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_
     first = local_trainer(tmp_path)
     first.fit(dataset(), steps=2, log_every=100, checkpoint_every=10, checkpoint_final=False)
     assert first.checkpoints.latest == 2 and first.checkpoints.committed() == []
-    local_trainer(tmp_path).fit(dataset(Two), steps=4, log_every=100, checkpoint_every=10)
-    assert Checkpoints(str(tmp_path / "run")).committed() == [2]
+    local_trainer(tmp_path).fit(dataset(Two, val_batches()), steps=4, log_every=100, checkpoint_every=10,
+                                stop=Plateau("val/loss", evals=1))
+    durable = Checkpoints(str(tmp_path / "run"))
+    assert durable.committed() == [2]
+    assert local_trainer(tmp_path).checkpoints.control(2) == durable.control(2)

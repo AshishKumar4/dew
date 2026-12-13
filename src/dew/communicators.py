@@ -512,9 +512,9 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
     partitioner writes along them, beside those its StableHLO states itself (`lowered`), each placed as
     its device assignment (its mesh's devices) orders them, its permutes' pairs on a clique of every device
     of the program, as a module's reader takes them (`collectives_of`). A program whose lowering Dew did not
-    read (one its compilation cache loaded) has each group taken as an all-to-all's too and every directed
-    pair along each axis as a permute's (a scan's shift may pass its neighbours), what its manual regions
-    may make."""
+    read (one its compilation cache loaded) has a group along each axis of its mesh too (one no argument
+    splits over, a manual region's), each group taken as an all-to-all's too and every directed pair along
+    each axis as a permute's (a scan's shift may pass its neighbours), what its manual regions may make."""
     from dew.mesh import mesh_axes
 
     shardings = [sharding for sharding in jax.tree.leaves((program.input_shardings, program.output_shardings))
@@ -528,7 +528,9 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
         for entry in sharding.spec.partitions:
             named = () if entry is PartitionSpec.UNCONSTRAINED else mesh_axes(entry)
             axes.update({named, *((axis,) for axis in named)})
-    sizes = dict(mesh.shape)
+    sizes, stated = dict(mesh.shape), _EXPLICIT.get(program)
+    if stated is None:
+        axes |= {(axis,) for axis in mesh.axis_names}  # A manual region's, along any axis split or not.
     groups: set[tuple[int, ...]] = set()
     pairs: set[tuple[int, int]] = set()
     for along in axes:
@@ -537,9 +539,8 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
         for row in _along(sizes, along) or ():
             group = tuple(gpus[position] for position in row)
             groups.add(group)
-            if len(along) == 1:
+            if stated is None and len(along) == 1:
                 pairs.update((source, sink) for source in group for sink in group if source != sink)
-    stated = _EXPLICIT.get(program)
     if stated is None:
         exchanges = frozenset(groups)
     else:

@@ -1487,7 +1487,8 @@ class Trainer(Generic[Loss, Effects]):
         saved = durable = None
         if checkpoints is not None and self._continued(run, checkpoints) is not None:
             # A step read from the local tier alone is not yet the persistent store's: its end saves it there.
-            saved, durable = current, current if current in checkpoints.committed() else None
+            persisted = agreed_same("persisted checkpoint", lambda: current in checkpoints.committed())
+            saved, durable = current, current if persisted else None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
                                  kept_paths=leaf_paths(checked(abstract)), skips_nonfinite=skip,
@@ -2167,9 +2168,13 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        local = run.local_due and run.last_local_saved != current
         persistent = interval.last_saved != current and (
             run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
+        # A step resumed from its local copy alone saved persistently writes that copy again as one save with
+        # it, the scores published for it either tier's.
+        local = run.last_local_saved != current and (
+            run.local_due or (persistent and interval.resumable == current and interval.last_saved != current
+                              and checkpoints.local_directory is not None))
         if not persistent and scores and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
                                run.stop_control)
