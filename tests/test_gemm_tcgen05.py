@@ -349,6 +349,41 @@ def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
                     truth_fn=functools.partial(plain, wide=jnp.float64))
 
 
+def mxfp8_pair_holds_check_1_on_blackwell():
+    """An MXFP8 product pinned on the pair (each CTA 128 rows and 64 of the pair's 128 columns) against its
+    decoded operands' product (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes
+    that differ between the pair's two CTAs, and the matrix's columns at magnitudes that differ between the
+    halves each CTA stages, so every CTA's own rows' scales and the matrix's scales it holds whole each count
+    (`mosaic_sm100.PairedScaleRing`, row 16506)."""
+    from dew.nn.kernels import formats, grouped_quantized
+
+    rows, depth, width = 1024, 512, 512
+    blocks = jnp.asarray([rows // 128], jnp.int32)
+    tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        row_scale = 2.0 ** (3 * (np.arange(rows) // 128 % 4) - 4)[:, None]
+        column_scale = 2.0 ** (2 * (np.arange(width) // 64 % 4) - 3)[None, :]
+        return ((rng.normal(size=(rows, depth)) * row_scale).astype(jnp.bfloat16),
+                (rng.normal(size=(depth, width)) * column_scale / np.sqrt(depth)).astype(jnp.bfloat16))
+
+    def quantized(x, w):
+        return formats.MxFp8.quantized(x), formats.MxFp8.quantized(w[None], transpose=True)
+
+    def paired(x, w):
+        with generation.chosen(mxfp8="mosaic"), tuning.pinned({grouped_quantized.MosaicMxGmm: tile}):
+            return gemm.mxfp8_product(*quantized(x, w), blocks, out_dtype=jnp.bfloat16)
+
+    def decoded(x, w, wide=jnp.float32):
+        lhs, matrix = quantized(x, w)
+        product = jnp.dot(lhs.decoded(wide), matrix.decoded(wide)[0].T, precision=jax.lax.Precision.HIGHEST)
+        return product if wide == jnp.float64 else product.astype(jnp.bfloat16)
+
+    assert_as_exact(jax.jit(paired), jax.jit(decoded), draw, "the pair's MXFP8 product on Blackwell",
+                    seeds=SEEDS, truth_fn=functools.partial(decoded, wide=jnp.float64))
+
+
 PARTIALS = ((1024, 488, 512, False), (1024, 488, 512, True), (1000, 488, 488, True))
 """Dense products (rows, depth, width, the matrix lying `[width, depth]`) no pair's tile divides: a depth
 past whole steps, and rows and a width past whole tiles, each row whole 16 bytes, so they run partial."""
