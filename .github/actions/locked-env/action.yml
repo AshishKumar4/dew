@@ -1,0 +1,40 @@
+name: Locked CPU environment
+description: >-
+  tools/armada/install.sh for the given Pythons, offline from the lock's exact uv cache where the caller restored it:
+  many runners revalidating the cached wheels' URLs at once drew GitHub 403s on its release downloads, failing
+  whichever shard drew one. Online again only where the offline install lacked a uv input (a wheel or an
+  interpreter the cache does not hold); any other failure stands.
+inputs:
+  pythons:
+    description: The Pythons to install (ARMADA_INSTALL_PYTHONS).
+    required: true
+  fixtures:
+    description: ARMADA_FIXTURES (fetch, absent or skip).
+    required: true
+  cache-hit:
+    description: actions/cache's cache-hit for the uv cache and interpreters.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PYTHONS: ${{ inputs.pythons }}
+        FIXTURES: ${{ inputs.fixtures }}
+        CACHE_HIT: ${{ inputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        install() { ARMADA_INSTALL_PYTHONS="$PYTHONS" ARMADA_FIXTURES="$FIXTURES" sh tools/armada/install.sh; }
+        if [ "$CACHE_HIT" != true ]; then
+          install
+          exit 0
+        fi
+        log="$RUNNER_TEMP/locked-env-offline.log"
+        if UV_OFFLINE=1 install 2>&1 | tee "$log"; then
+          exit 0
+        fi
+        grep -qE "offline mode|Network connectivity is disabled" "$log" || exit 1
+        echo "::notice::the uv cache lacked an input offline; installing online"
+        rm -rf .venv .venv-*
+        install
