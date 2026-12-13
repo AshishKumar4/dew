@@ -391,7 +391,10 @@ class Walk:
     facts: GpuTarget
 
     def pieces(self, done: Work) -> tuple[float, ...]:
-        return tuple(kernel_cost.units(done, kernel_cost.rates(self.facts, device=False))[0])
+        # Its units as they issue apart (`templates.cost.grouped`: a TPU core's vector and transcendental
+        # work one sequencer's), so the longest is the walk's price as `walked` takes it.
+        on_units = kernel_cost.units(done, kernel_cost.rates(self.facts, device=False))[0]
+        return tuple(kernel_cost.grouped(on_units, self.facts))
 
     def spanned(self, done: Work) -> float:
         # The walk's longest dependent path, the peak its greedy price reads too (`templates.cost.path`).

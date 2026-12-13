@@ -650,12 +650,45 @@ def waited_whole(work: Work, target: targets.GpuTarget) -> float:
                 for chain in work.chains), default=0.0)
 
 
+TPU_OVERLAP = 1.6
+"""How far a TPU core's copies from its HBM overlap its compute (`overlapped`): its seconds the
+`TPU_OVERLAP`-norm of the two, between their sum (1) and the longer of them (infinity). A core's DMA engines
+copy beside its compute, which reads and writes the same VMEM, so each slows the other: fit on a v5e's
+attention forward over its tiles (block_q from 128 to 1024 rows, block_k from 256 to 2048 columns), whose
+order the longer of its units inverted."""
+
+
+def grouped(on_units: UnitSeconds, target: targets.GpuTarget) -> UnitSeconds:
+    """`on_units` as the units that issue apart take them (`overlapped`, an algebra walk's pieces): each its
+    own on a GPU; on a TPU core its vector and transcendental units' together (one VLIW sequencer issuing
+    both), stated as the vector unit's."""
+    if not targets.tpu(target):
+        return on_units
+    return on_units._replace(cuda=on_units.cuda + on_units.special, special=0.0)
+
+
+def overlapped(on_units: UnitSeconds, target: targets.GpuTarget) -> float:
+    """A program's seconds over its units (`units`, at one multiprocessor's rates or the device's): the
+    longest unit's on a GPU, whose units issue apart; on a TPU core, its compute's (its MXU's, or its VPU's
+    and transcendental unit's together, `grouped`, the MXU's pushes hidden under them) and its HBM copies'
+    combined at `TPU_OVERLAP`, or another unit's where longer: the longest of its groups where it copies
+    nothing from its HBM (a walk's program, whose copies are the launch's)."""
+    issued = grouped(on_units, target)
+    if not targets.tpu(target):
+        return max(issued)
+    computed = max(issued.tensor, issued.cuda)
+    # Its compute's alone, exactly, where it copies nothing (a walk's program, the longest of its groups).
+    combined = (computed if not issued.device else
+                (computed ** TPU_OVERLAP + issued.device ** TPU_OVERLAP) ** (1 / TPU_OVERLAP))
+    return max(combined, *issued._replace(tensor=0.0, cuda=0.0, device=0.0))
+
+
 def walked(work: Work, target: targets.GpuTarget) -> float:
     """The seconds a program of a template's tile walk spends on `work` by the work-span model: its units'
-    work overlapped, each at its rate on one multiprocessor, the longest unit's time (`units`), or its span
-    at an in-kernel step's latency where longer (`spanned`); its device bytes the launch's, which a form of
-    its algebra does not change; or its longest dependent path where longer (`path`)."""
-    return max(*units(work, rates(target, device=False))[0], path(work, target))
+    work overlapped, each at its rate on one multiprocessor (`units`, `overlapped`), or its span at an
+    in-kernel step's latency where longer (`spanned`); its device bytes the launch's, which a form of its
+    algebra does not change; or its longest dependent path where longer (`path`)."""
+    return max(overlapped(units(work, rates(target, device=False))[0], target), path(work, target))
 
 
 def seconds(work: Work, target: targets.GpuTarget) -> float:
@@ -665,7 +698,7 @@ def seconds(work: Work, target: targets.GpuTarget) -> float:
     where unmeasured): a server's price of a step (`attention_decode.priced_step`), where `walked` is one
     program's."""
     launch = target.launch_seconds or 0.0
-    worked = max(*units(work, rates(target, device=True))[0], path(work, target))
+    worked = max(overlapped(units(work, rates(target, device=True))[0], target), path(work, target))
     return worked + work.kernels * launch
 
 
@@ -748,7 +781,8 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     on_units = units(per_program, at)[0]
     turns = serial and target.clocks.copy is not None
     exposed = waited_whole(per_program, target) if turns else 0.0
-    throughput = max(max(on_units), on_units.tensor + on_units.issue if serial else 0.0)
+    taken = overlapped(on_units, target)
+    throughput = max(taken, on_units.tensor + on_units.issue if serial else 0.0)
 
     multiprocessor = target.architecture.multiprocessor
     share = 1.0 if multiprocessor is None else multiprocessor.resident_issue_share
@@ -765,8 +799,8 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
         bound = latency_bound(per_program, at, target, held=(1 + share * (held - 1)) * warps)
         if not turns:
             return held * max(throughput, bound)
-        overlapped = held * max(max(on_units), bound)
-        return max(overlapped, on_units.tensor + on_units.issue + (exposed if held == 1 else 0.0))
+        alone = on_units.tensor + on_units.issue + (exposed if held == 1 else 0.0)
+        return max(held * max(taken, bound), alone)
 
     # Its full waves at the residency it holds, then its last at the programs left (the review of
     # lane/toolkit 61dd3c7d2: three programs at two resident are a wave of two and one of one).

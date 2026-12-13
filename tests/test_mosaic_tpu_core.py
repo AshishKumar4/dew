@@ -226,3 +226,42 @@ def test_a_tpu_walk_counts_hbm_rereads_and_holds_accumulators():
             np.testing.assert_array_equal(np.asarray(got), expected)
 
     assert not mosaic_tpu.MXU.atomic_adds and mosaic_sm90.WGMMA.atomic_adds
+
+
+def test_a_tpu_cores_copies_cost_it_beneath_its_compute_where_a_gpus_hide():
+    """A TPU core's copies from its HBM overlap its compute only in part (`cost.overlapped`): of two programs
+    of one vector work, the one copying more costs a v5e and a v6e more though its copies take less time than
+    its compute, where an H100's hide beneath it; and a TPU core's vector and transcendental work add, one
+    sequencer issuing both (an attention forward's query tiles that reread its keys less were priced alike,
+    and a shallower one taken)."""
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import cost
+
+    def priced(target, **work) -> float:
+        return cost.launch_seconds(cost.Work(operations=1 << 30, **work), 1, target)
+
+    for name in ("v5e", "v6e", "sm90"):
+        target = targets.TARGETS[name]
+        at = cost.rates(target, device=True)
+        # Copies and transcendentals taking half the whole device's vector work's time, and a twentieth.
+        computed = (1 << 30) / at.cuda
+        lean, rich = (priced(target, device_bytes=int(share * computed * at.device)) for share in (0.05, 0.5))
+        tpu = targets.tpu(target)
+        assert lean < rich if tpu else lean == rich, (name, lean, rich)
+        if tpu:
+            alone, beside = priced(target), priced(target, exponentials=int(0.5 * computed * at.special))
+            assert alone < beside, (name, alone, beside)
+
+
+def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():
+    """An algebra walk's pieces on a TPU core (`algebra.cost.Walk.pieces`), whose longest the exact extraction
+    and its oracle minimize, are its tile's units as `cost.walked` prices them: its vector and transcendental
+    work one piece, which a softmax tile takes both of, so both extractions read the greedy one's price."""
+    from dew.algebra import cost as algebra_cost
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import cost
+
+    work = cost.Work(operations=1 << 24, exponentials=1 << 22)
+    for name in ("v5e", "v6e", "sm90"):
+        target = targets.TARGETS[name]
+        assert max(algebra_cost.Walk(target).pieces(work)) == cost.walked(work, target), name
