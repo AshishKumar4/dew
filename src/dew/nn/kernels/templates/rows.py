@@ -137,10 +137,11 @@ def _warps():
     return scan.THREADS // _target().multiprocessor.warp_threads
 
 
-def _warpgroups(target, mosaic: bool) -> bool:
+def warpgroups(target, mosaic: bool) -> bool:
     """Whether a whole tile may launch on `target`'s Mosaic warpgroups (`_warpgroup`): the caller's hooks
     lower there (`mosaic`, the caller's own admission of them) and the target has a Mosaic family. Else the
-    masked Triton launch takes it."""
+    masked Triton launch takes it, at the warps its caller asks (a one-row program's warpgroup launch at
+    the default warps alone: `reduce_rows`)."""
     return mosaic and bundles.of(target.generation, jnp.bfloat16, scoped=True) is not None
 
 
@@ -244,7 +245,7 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[i
     grid = (pl.cdiv(rows, height), pl.cdiv(width, columns))
     # A whole contiguous tile needs no masks. For a tail both reads and writes
     # need masking, including the last column of every packed range.
-    direct = (_warpgroups(target, mosaic) and not (rows % height or width % columns) and height == 1
+    direct = (warpgroups(target, mosaic) and not (rows % height or width % columns) and height == 1
               and columns % scan.THREADS == 0 and threads == _warps())
     m, n = outputs.axis(inputs[0], 0), outputs.axis(inputs[0], 1)
     out_type = tuple(outputs.output(dtype, m, n.sized(width * count))
@@ -312,7 +313,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     trips = pl.cdiv(size, count * height)
     # A warpgroup's launch, where it holds the rows (one a program, whole programs) at the warps a caller
     # asks (another count a masked launch's: a spill's relief).
-    warpgroup = (_warpgroups(target, mosaic) and height == 1 and size % count == 0
+    warpgroup = (warpgroups(target, mosaic) and height == 1 and size % count == 0
                  and threads == _warps())
     if warpgroup and width % columns:
         # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
