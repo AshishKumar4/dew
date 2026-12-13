@@ -146,7 +146,7 @@ def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tabl
 def _one_tile(sizes: tables.Column, m: int, first: tables.Column, xp=jnp) -> tables.Column:
     """One slot per group plus the tail. Empty group slots stay zero, but the final slot always
     describes the tail, even if the groups cover all rows and its interval is empty."""
-    through = np.cumsum(sizes, dtype=np.int32) if xp is np else lax.cumsum(sizes)
+    through = np.cumsum(sizes, dtype=np.int32) if xp is np else lax.cumsum(jnp.asarray(sizes))
     starts = xp.concatenate((xp.zeros((1,), sizes.dtype), through))
     ends = xp.concatenate((through, xp.asarray([m], sizes.dtype)))
     slots = xp.arange(sizes.shape[0] + 1, dtype=np.int32)
