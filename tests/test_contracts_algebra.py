@@ -94,11 +94,13 @@ def _merged(outputs, totals, anchors):
     return means.merged_state(outputs, totals, anchors, windows.Units(), 0)[0]
 
 
-@pytest.mark.parametrize("taken", ORDER_SETS)
+@pytest.mark.parametrize("taken", ["first orders", "jvp of grad", "second jvp", "grad of grad"])
 def test_the_convex_mean_holds_every_order(taken):
-    """The merge of finished states (`means.merged_state`, JAX's derivative of its relative masses' sums)
-    holds every order of `taken` at every edge, under a nested jit and a scan, finite wherever its float64 run
-    and the plain mean are, at each scale (`SCALES`); one cell an order set (row 11720)."""
+    """The merge of finished states (`means.merged_state`: no rule of its own, JAX's derivative of its
+    relative masses' sums and its one-chunk gaps) holds every order of `taken`, each mode's program its own,
+    finite wherever its float64 run and the plain mean are, at each scale (`SCALES`); one cell an order set
+    (row 11720). A nested jit, a rematerialization and a scan of it are JAX's own over the same plain
+    operations, which name no residual."""
     outputs, totals, anchors = normal_draw(6096, (3, 4, 8), (3, 4), (3, 4))
     along = normal_draw(6097, (3, 4, 8), (3, 4), (3, 4))
     (cotangent,) = normal_draw(6098, (4, 8))
@@ -344,6 +346,25 @@ def test_a_decayed_pair_holds_its_derivatives():
         return scan._paired(rows, keys, decay)[1, 0]
 
     assert jax.jit(jax.grad(jax.grad(lambda x: jnp.square(paired(x)))))(jnp.float32(3)) == 2
+
+
+@pytest.mark.parametrize("factored", [False, True], ids=["diagonal", "factored"])
+def test_a_reset_key_keeps_a_nan_factor_out_of_its_pair_and_its_derivatives(factored):
+    """A key reset between a pair's tokens (a `-0.0` decay) keeps the other factor's NaN out of the pair's
+    value and its derivatives, its live key read as written: `1 * 2 = 2`, the reset key's direction 0."""
+    right = jnp.asarray([[[np.nan, 2.0]]], jnp.float32)
+    reset = jnp.asarray([-0.0, 1.0], jnp.float32)
+
+    def pair(left):
+        group = ((left, right, reset.reshape(1, 1, 2), jnp.ones((1, 1, 2), jnp.float32)) if factored
+                 else (left, right, reset.reshape(1, 1, 1, 2), None))
+        (found,) = scan._portable_pairs(group)
+        return found[0, 0, 0]
+
+    left = jnp.ones((1, 1, 2), jnp.float32)
+    value, tangent = jax.jvp(pair, (left,), (jnp.asarray([[[1.0, 0.0]]], jnp.float32),))
+    assert float(value) == 2.0 and float(tangent) == 0.0
+    np.testing.assert_array_equal(np.asarray(jax.grad(pair)(left)), [[[0.0, 2.0]]])
 
 
 def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():

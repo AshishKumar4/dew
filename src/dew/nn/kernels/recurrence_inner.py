@@ -35,8 +35,8 @@ under a rate of 2^-20 write 2^119), their composition apart from the entering st
 carried in common-scaled double-float coordinates through its application to the entering state so
 neither pairwise grouping nor large offsets overflow where the token recurrence stays finite (row 14200)
 and steps below the entering state's last place survive (79g's review: four steps of 0.98 into a memory of
-2^25 left it as it was). The inner LayerNorm's scaled quotient (`_scaled_ratio`) stays in range at every
-derivative order, including cotangent products whose unscaled intermediate would overflow (row 14200).
+2^25 left it as it was). The inner LayerNorm's scaled quotient (`_scaled_ratio`) keeps its value in range
+where its unscaled intermediate would overflow (row 14200); its derivatives are the written quotient's.
 Documents are not packed: a mini-batch is the sequence's `mini_batch` tokens, which a document starting
 within one would split (fla's references take none either). A partial last mini-batch's absent tokens write
 nothing and leave the state its last real token does, as the token recurrence (fla's Titans reference pads it
@@ -797,19 +797,11 @@ def _scaled_ratio_value(power: int, root: jax.Array, *factors: jax.Array) -> jax
 
 
 def _scaled_ratio_meaning(power: int, root, *factors):
-    """`(prod factors) / root^power` as a ratio (`ratios.Ratio`): each operand laid over one more leading
-    axis of extent one, the quotient's sums over it (`reduced`), its derivatives the ratio engine's at every
-    order (the same quotient at `power + 1`), a broadcast factor's cotangent summed over the axes it is
-    broadcast along before it lands."""
-    from dew.algebra import ratios, windows
-
+    """`(prod factors) / root^power` as written, its derivatives JAX's: the scaled quotient's meaning
+    (`_scaled_ratio_value` its value, bit by bit in range)."""
     dtype = jnp.result_type(jnp.float32, root, *factors)
-    operands = (root, *factors)
-    rank = max(jnp.ndim(x) for x in operands)
-    laid = [jnp.asarray(x, dtype).reshape((1,) * (rank + 1 - jnp.ndim(x)) + jnp.shape(x)) for x in operands]
-    form = ratios.Ratio(((1.0, tuple(("v", i) for i in range(1, len(laid)))),), ((1.0, (("v", 0),)),), 0,
-                        reduced=True, units=windows.Units(), power=power)
-    return ratios.ratio(laid, form)
+    product = functools.reduce(jnp.multiply, (jnp.asarray(factor, dtype) for factor in factors))
+    return product / jnp.asarray(root, dtype) ** power
 
 
 _scaled_ratio = bind(Statement("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order",
@@ -822,10 +814,10 @@ def layer_normed(x, weight, bias, eps: float, live=None):
     eps) w + b`: its rows less their shift first (`norms.row_shift`, Dew's layer norm's own, which the
     memory's general path reads: `[2^24, 2^24 + 2]` normalized unshifted to `[0, 1.15]`
     where it is `[-1, 1] / 1.41` at an epsilon of one), then the scaled quotient `_scaled_ratio` over the
-    centered rows, weight and root so neither the forward nor any derivative order overflows or underflows an
-    intermediate product where the value stays in range (79g's review, row 14200: `g = 2^110` over centered
-    `2^32` and root `2^50` reads `2^92`, `w = 2^-101` over root `2^50` reads `2^-119`, centered `2^-100`
-    under `w = 2^100` reads `2^-50`). A row `live` (`[..., 1]`, where given) marks absent takes a root of
+    centered rows, weight and root so the forward overflows or underflows no intermediate product where the
+    value stays in range (row 14200: `g = 2^110` over centered `2^32` and root `2^50` reads `2^92`,
+    `w = 2^-101` over root `2^50` reads `2^-119`, centered `2^-100` under `w = 2^100` reads `2^-50`), its
+    derivatives the written quotient's. A row `live` (`[..., 1]`, where given) marks absent takes a root of
     one: its zero row's root, `sqrt(eps)`, is zero or NaN at an epsilon of zero or below (the layer's own,
     `ResidualMemory(epsilon=...)`), which its caller's masked result's zero cotangent met as NaN."""
     shifted = x - row_shift(x, -1)

@@ -44,14 +44,14 @@ def test_a_terms_constructor_read_once_answers_as_egglog_deconstructing_it():
     through a derivation's method and function, under every constructor (row 14214)."""
     from egglog import get_callable_args, i64
 
-    from dew.algebra.derive_moments import moment_anchor
+    from dew.algebra.derive import summand
 
     closed = jax.make_jaxpr(lambda x, w: (jnp.sum(x * w, -1), jnp.max(x, -1) + 2.0,
                                           (x @ w.T).astype(jnp.bfloat16)))(*rows(1, (4, 8), (4, 8)))
     region = terms.region(closed)
     found = [term for term, _ in region.shapes]
-    readings = [read for term in found for read in (term.stepped(), moment_anchor(term))]
-    constructors = (*terms.LANGUAGE, terms.Term.leaf, terms.Term.literal, terms.Term.stepped, moment_anchor)
+    readings = [read for term in found for read in (term.stepped(), summand(term))]
+    constructors = (*terms.LANGUAGE, terms.Term.leaf, terms.Term.literal, terms.Term.stepped, summand)
 
     def keys(args):
         return None if args is None else tuple(map(terms.key, args))

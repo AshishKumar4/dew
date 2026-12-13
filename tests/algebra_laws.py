@@ -131,7 +131,7 @@ def skeletons(declaration, shapes: Mapping, at=None) -> tuple:
     captured constants stay in the key because they can change the computation.
     """
     if at is None:
-        _, at = walks._binding(declaration, accurate=False, saturation=SATURATION)
+        _, at, *_ = walks._binding(declaration, accurate=False, saturation=SATURATION)
     made = at(shapes)
     region = made.region
 
