@@ -142,12 +142,13 @@ def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
 @pytest.mark.parametrize("biased", [False, True], ids=["plain", "biased"])
 def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
     """`chunked_cross_entropy`'s gradients of a bf16 head on its fused loss (`linear_ce='mosaic'`, an sm90's
-    launches interpreted): a plain head's a vocabulary tile at a time on the template's products
+    launches interpreted, its grouped products' too): a plain head's tiles on the template's products
     (`linear_ce.head_tile_gradients`, its logits' cotangent formed in the first's epilogue), a biased one's
-    on the token-tiled body, each on par with the whole head's logits over drawn heads (check 1) against the
-    float64 head whose logits round to bf16 (`rounded_to`, its cotangent rounding with them). Which ran is
-    the loss's routes': the plain head's backward takes the fused choice its forward takes, the biased one's
-    its forward alone. Operands of eighths, so every product's sum is exact in any order."""
+    on XLA's token-tiled body, each on par with the whole head's logits over drawn heads (check 1) against
+    the float64 head whose logits round to bf16 (`rounded_to`, its cotangent rounding with them). Which ran
+    is the loss's routes': the plain head's backward takes the fused choice its forward takes and launches
+    its products on the template, the biased one's takes its forward's alone and launches none. Operands of
+    eighths, so every product's sum is exact in any order."""
     tokens, features, vocab = 96, 64, 97
 
     def draw(seed):
@@ -167,7 +168,7 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
             return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=(64, 64),
                                                  predict=False)[0]
 
-        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
+        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic", grouped_matmul="mosaic"):
             return with_gradients(loss)(hidden, table, cotangent)
 
     def whole(hidden, table, bias, targets, cotangent):
@@ -191,5 +192,7 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
         jax.eval_shape(fused, *draw(0))
     taken = [route.kernel for route in routes if route.choice == "linear_ce"]
     assert taken == ["mosaic"] * (1 if biased else 2), taken
+    products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
+    assert products == (set() if biased else {"mosaic"}), products
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, f"bf16 head{' biased' if biased else ''} fused",
                     seeds=32, truth_fn=as_given(truth))

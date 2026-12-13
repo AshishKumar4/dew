@@ -50,9 +50,9 @@ from dew import _cache
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 from dew.nn.categorical import (
     kl_divergence,
-    label_entry,
     label_logit,
     label_terms,
+    logits_cotangent,
     rescaled,
     segment_partition,
     supported_likelihoods,
@@ -637,8 +637,10 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
     d_loss = loss_cotangent.reshape(-1)
     d_partition = partition_cotangent.reshape(-1)
     count = labels.shape[0]
-    fused = _fused_gradients(flat.astype(operands), table.astype(operands), labels, excluded, softcap,
-                             columns, precision, temperature, picked, group)
+    fused = _fused_gradients(flat, table, labels, operands, excluded, softcap, columns, precision,
+                             temperature, picked, group)
+    # The states as the template's products read them, once (`_fused_gradients`' tiles).
+    held = flat.astype(operands) if fused else None
 
     def vocabulary(first, gradients, width):
         d_states, d_table, d_cap, d_columns = gradients
@@ -648,40 +650,38 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
         # rather than once per token tile: the same values, as `matrix` is
         # exact in bf16 under the bf16 algorithm.
         product_matrix = stored.astype(jnp.bfloat16) if precision is BF16 else matrix
-        if fused:
-            from dew.nn.kernels.templates.gemm import linear_ce
-
-            # Every token at once, the template's products (`linear_ce.head_tile_gradients`): the states'
-            # share and the tile's own summed over the tokens in the kernels' order, not the paired token
-            # tiles' (`_token_sum`); the tile's fp32 gradient rounded once to the head's dtype.
-            states_tile, matrix_tile = linear_ce.head_tile_gradients(
-                flat.astype(operands), product_matrix, labels - first, peaks, masses, rests, d_loss,
-                d_partition)
-            d_table = jax.lax.dynamic_update_slice_in_dim(d_table, matrix_tile.astype(table.dtype), first,
-                                                          axis=0)
-            return added_to(d_states, states_tile), d_table, d_cap, d_columns
         columns_tile = columns.sliced(first, width)
 
         def tokens(start, carry, size):
             d_states, d_matrix, d_cap, d_tile = carry
-            states = rounded_operand(jax.lax.dynamic_slice_in_dim(
-                flat, start, size).astype(work), operands)
             token_peak = jax.lax.dynamic_slice_in_dim(peaks, start, size)
             token_mass = jax.lax.dynamic_slice_in_dim(masses, start, size)
             token_rest = jax.lax.dynamic_slice_in_dim(rests, start, size)
             token_loss = jax.lax.dynamic_slice_in_dim(d_loss, start, size)
             token_partition = jax.lax.dynamic_slice_in_dim(d_partition, start, size)
+            if fused:
+                from dew.nn.kernels.templates.gemm import linear_ce
 
-            logits, pullback = _capped(_tile_logits(states, matrix, precision), softcap, columns_tile,
-                                       temperature)
-            # The scale and the bias act after the bf16 product rounds. Their
-            # cotangents stay fp32; only the product's two backward operands round.
-            states_tile, matrix_tile, cap_tile, terms_tile = _head_backward(
-                pullback, _softmax_cotangent(logits, first, excluded, token_peak, token_mass, token_rest,
-                                             jax.lax.dynamic_slice_in_dim(labels, start, size), token_loss,
-                                             token_partition, picked),
-                product_matrix, jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), precision,
-                work)
+                # The tile's product with its logits' cotangent formed in its epilogue, then its two backward
+                # products, on the template (`linear_ce.head_tile_gradients`): no fp32 logits held.
+                states_tile, matrix_tile = linear_ce.head_tile_gradients(
+                    jax.lax.dynamic_slice_in_dim(held, start, size), product_matrix,
+                    jax.lax.dynamic_slice_in_dim(labels, start, size) - first, token_peak, token_mass,
+                    token_rest, token_loss, token_partition)
+                cap_tile, terms_tile = None, d_tile
+            else:
+                states = rounded_operand(jax.lax.dynamic_slice_in_dim(
+                    flat, start, size).astype(work), operands)
+                logits, pullback = _capped(_tile_logits(states, matrix, precision), softcap, columns_tile,
+                                           temperature)
+                # The scale and the bias act after the bf16 product rounds. Their
+                # cotangents stay fp32; only the product's two backward operands round.
+                cotangent = _softmax_cotangent(logits, first, excluded, token_peak, token_mass, token_rest,
+                                               jax.lax.dynamic_slice_in_dim(labels, start, size), token_loss,
+                                               token_partition, picked)
+                states_tile, matrix_tile, cap_tile, terms_tile = _head_backward(
+                    pullback, cotangent, product_matrix,
+                    jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), precision, work)
             d_tile = jax.tree.map(added_to, d_tile, terms_tile)
             # The state and head gradients run over the vocabulary and token tiles as the whole
             # head's products sum them (`running_sum`; the forms' axis comes first).
@@ -721,7 +721,7 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                  live)
 
 
-def _fused_gradients(states, table, labels, excluded, softcap, columns: _Columns, precision,
+def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
                      temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
     """Whether a head's gradients take the template's products a vocabulary tile at a time
     (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): a plain bf16 head's (no cap, exclusion,
@@ -732,7 +732,7 @@ def _fused_gradients(states, table, labels, excluded, softcap, columns: _Columns
         return False
     from dew.nn.kernels.templates.gemm import linear_ce
 
-    return linear_ce.takes_head_gradients(states, table, labels, precision=precision)
+    return linear_ce.takes_head_gradients(states, table, labels, dtype=operands, precision=precision)
 
 
 def _live(cotangents, live: tuple[int, ...]) -> tuple:
@@ -775,11 +775,7 @@ def _softmax_cotangent(logits, first, excluded, peaks, masses, rests, labels, d_
     # A target at the excluded column scores a constant +inf, which no logit moves.
     selected = _without(jax.nn.one_hot(labels - first, logits.shape[-1], dtype=bool), first,
                         excluded, value=False)
-    coefficient = d_partition if picked else d_first + d_partition
-    share = exponentials * (coefficient / masses)[:, None]
-    entry = label_entry(exponentials / masses[:, None], (rests / masses)[:, None])
-    target = (exponentials * ((d_first + d_partition) / masses)[:, None] - d_first[:, None] * entry if picked
-              else exponentials * (d_partition / masses)[:, None] + d_first[:, None] * entry)
+    share, target = logits_cotangent(exponentials, masses, rests, d_first, d_partition, picked=picked)
     return jnp.where(selected, target, share)
 
 

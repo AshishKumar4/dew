@@ -369,6 +369,24 @@ def label_entry(share: jax.Array, others: jax.Array) -> jax.Array:
     return jnp.where(share > 0.5, -others, share - 1)
 
 
+def logits_cotangent(exponentials: jax.Array, masses: jax.Array, rests: jax.Array, d_first: jax.Array,
+                     d_partition: jax.Array, *, picked: bool = False) -> tuple[jax.Array, jax.Array]:
+    """A row tile's logits' cotangent, `(share, target)`: each column's, its share of the row times the
+    loss's and the partition's cotangents (`d_first`, `d_partition`, a row each), and the target's column's,
+    from the tile's `exponentials` scaled to the whole row's maximum, the row's sum of them (`masses`) and
+    the rest of its row (`rests`, the target's column left out). The target's loss part is its label entry
+    (`label_entry`) of its share and the rest's; its partition's part its own share. With `picked`, the
+    first output is the target's logit: the share takes the partition's cotangent alone and the target's
+    `(d_first + d_partition) * p_t - d_first * label_entry`. Every head schedule's one rule: the chunked
+    head's (`chunked._softmax_cotangent`) and a template's product epilogue (`linear_ce`)."""
+    coefficient = d_partition if picked else d_first + d_partition
+    share = exponentials * (coefficient / masses)[:, None]
+    entry = label_entry(exponentials / masses[:, None], (rests / masses)[:, None])
+    target = (exponentials * ((d_first + d_partition) / masses)[:, None] - d_first[:, None] * entry if picked
+              else exponentials * (d_partition / masses)[:, None] + d_first[:, None] * entry)
+    return share, target
+
+
 def label_derivative(probability: jax.Array, labels: jax.Array) -> jax.Array:
     """The derivative of `-log p[labels]` in its row's logits, from the row's `probability` over the
     last axis: each other class's probability, and at the label `label_entry`'s. A label outside the
