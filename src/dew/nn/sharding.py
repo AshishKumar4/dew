@@ -571,10 +571,16 @@ def mapped_part(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.
     """`spec` as a map holding `axes` manual takes the operand it places: its partitions over those axes
     (`kept_axes`) and its sums still to take over them alone (`reduced`, `unreduced`), as JAX's partially
     manual map reads an Explicit operand's type."""
-    kept = kept_axes(spec, set(axes).__contains__)
-    unreduced = kept.unreduced & frozenset(axes)
-    return kept.update(reduced=kept.reduced & frozenset(axes), unreduced=unreduced,
-                       unreduced_kind=kept.unreduced_kind if unreduced else None)
+    return _summed_over(kept_axes(spec, set(axes).__contains__), axes)
+
+
+def _summed_over(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.sharding.PartitionSpec:
+    """`spec` with its sums still to take (`reduced`, `unreduced`) over `axes` alone, a sum's kind with its
+    axes: none left, none stated."""
+    held = frozenset(axes)
+    unreduced = spec.unreduced & held
+    return spec.update(reduced=spec.reduced & held, unreduced=unreduced,
+                       unreduced_kind=spec.unreduced_kind if unreduced else None)
 
 
 def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
@@ -926,12 +932,6 @@ def typed_on[T](tree: T, mesh: jax.sharding.AbstractMesh) -> T:
     takes; every other leaf as it is."""
     explicit = frozenset(mesh.explicit_axes)
 
-    def taken(spec: jax.sharding.PartitionSpec) -> jax.sharding.PartitionSpec:
-        # Its sums over `mesh`'s Explicit axes alone, a sum's kind with its axes: none left, none stated.
-        unreduced = spec.unreduced & explicit
-        return spec.update(reduced=spec.reduced & explicit, unreduced=unreduced,
-                           unreduced_kind=spec.unreduced_kind if unreduced else None)
-
     def back(value):
         if not isinstance(value, jax.Array) or jax.typeof(value).sharding.mesh == mesh:
             return value
@@ -939,10 +939,10 @@ def typed_on[T](tree: T, mesh: jax.sharding.AbstractMesh) -> T:
         if (sharding.spec.reduced | sharding.spec.unreduced) - explicit:
             # On the mesh it is typed on, whichever mesh the context holds.
             with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
-                value = jax.sharding.reshard(value, taken(sharding.spec))
+                value = jax.sharding.reshard(value, _summed_over(sharding.spec, explicit))
+        # Over `mesh`'s Explicit axes alone, as a map holding them reads it (`mapped_part`).
         with jax.sharding.use_abstract_mesh(mesh):
-            return jax.sharding.reshard(value, taken(kept_axes(jax.typeof(value).sharding.spec,
-                                                               explicit.__contains__)))
+            return jax.sharding.reshard(value, mapped_part(jax.typeof(value).sharding.spec, explicit))
     return jax.tree.map(back, tree)
 def placed_axes(mesh: jax.sharding.AbstractMesh) -> list[str]:
     """The axes of `mesh` a constraint traced here places (`automatic_axes`, those above one device no

@@ -302,3 +302,29 @@ def test_decision_heads_match_every_forward_product_including_pooling(kind):
     # over its 2 option slots.
     scalar_cosine = 2 * (2 * 8 * 2) if kind == "joint" else 0
     assert count == forward_products(model.apply, variables, states, inputs, table) + scalar_cosine
+
+
+def test_a_residual_read_loops_counted_work_moves_with_its_streams_as_its_program_does():
+    """A residual-read loop beside hyper-connections over the whole stack runs each read (its scores,
+    adapters and gates) on every stream (`pass_rules.over_streams`) and collapses the streams by a learned
+    head at each exit: its counted work moves between two streams and four as its traced program's
+    products do (`traced_flops`), its attention and its head the same in both."""
+    from model_support import TINY_DECODER
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.flops import traced_flops
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    ids, lengths = jnp.ones((2, 8), jnp.int32), np.array([8, 8])
+
+    def work(streams: int) -> tuple[float, float]:
+        model = CausalTransformer(vocab_size=37, **TINY_DECODER,
+                                  hyper_connections=HyperConnections(hc_mult=streams, head="weighted"),
+                                  loop=Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+        variables = jax.eval_shape(model.init, jax.random.key(0), ids)
+        return model.model_flops(lengths), traced_flops(model.apply, variables, ids)
+
+    (counted_two, traced_two), (counted_four, traced_four) = work(2), work(4)
+    assert counted_four - counted_two == traced_four - traced_two

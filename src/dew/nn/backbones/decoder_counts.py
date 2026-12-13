@@ -40,11 +40,13 @@ def trained_flops(decoder: CausalTransformer, lengths) -> float:
             + _message_flops(decoder, lengths, trained=True) + _walked_reads(decoder, lengths, trained=True))
 
 
-def read_flops(model, lengths, evaluations: int, features: int | None = None, *, trained=False) -> float:
+def read_flops(model, lengths, evaluations: int, features: int | None = None, *, trained=False,
+               streams: int = 1) -> float:
     """`evaluations` later evaluations' residual reads (`pass_rules.ResidualReads`) of a looped `model` (a
     decoder, a DiT, a U-Net's middle stage): each layer's scores of its sources against its query, a
     `features`-wide product a source (the model's `emb_features` where None), as a depth read's are counted
-    (`DepthAttention.depth_parameter_flops`); their weighted sums are elementwise. Zero for any other loop."""
+    (`DepthAttention.depth_parameter_flops`); their weighted sums are elementwise. Each of the block's
+    `streams` residual streams reads alike (`block_streams`). Zero for any other loop."""
     loop = model.loop
     if loop is None or not isinstance(loop.rule, ResidualReads) or evaluations < 1:
         return 0.0
@@ -58,7 +60,21 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     columns += 2 * reads.step_gate + lanes * (2 + lanes)
     if not trained:
         columns += lanes * (1 + lanes)  # read and mix values using the computed weights
-    return evaluations * projection_flops(lengths, width, columns)
+    return evaluations * streams * projection_flops(lengths, width, columns)
+
+
+def block_streams(decoder: CausalTransformer) -> int:
+    """The residual streams a decoder's loop reads over: hyper-connections' every one where they span the
+    whole stack (`hc_layers` None, which residual reads take beside them), each read's products run on each
+    (`pass_rules.over_streams`); one otherwise."""
+    hc = decoder.hyper_connections
+    return hc.hc_mult if hc is not None and hc.hc_layers is None else 1
+
+
+def stack_exits(decoder: CausalTransformer) -> int:
+    """How many times a call leaves its stack for the head (`CausalTransformer.exit_states`): its last pass,
+    and in a loop each earlier pass that exits through the coda (`Loop.exiting_passes`)."""
+    return 1 + (0 if decoder.loop is None else decoder.loop.exiting_passes)
 
 
 def refined_flops(decoder: CausalTransformer, lengths) -> float:
@@ -67,13 +83,13 @@ def refined_flops(decoder: CausalTransformer, lengths) -> float:
     assert decoder.loop is not None
     first, end = decoder.loop.span(decoder.num_layers)
     return sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end]) + read_flops(
-        decoder, lengths, 1)
+        decoder, lengths, 1, streams=block_streams(decoder))
 
 
 def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> float:
     """A residual-read loop's later evaluations' reads in its walk, every evaluation past the first pass."""
-    return (0.0 if decoder.loop is None else
-            read_flops(decoder, lengths, decoder.loop.steps - 1, trained=trained))
+    return (0.0 if decoder.loop is None else read_flops(
+        decoder, lengths, decoder.loop.steps - 1, trained=trained, streams=block_streams(decoder)))
 
 
 def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> float:
@@ -90,14 +106,15 @@ def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> flo
 
 
 def _root_flops(decoder: CausalTransformer, lengths, depth_counter) -> float:
-    """The work of the maps around the layers: AltUp's and the input projection, mHC's weighted head,
-    and the depth mixture's."""
+    """The work of the maps around the layers: AltUp's and the input projection, mHC's weighted head at
+    each exit from the stack (`stack_exits`), and the depth mixture's."""
     maps = decoder.projections()
     count = sum(projection_flops(lengths, *shape) for name, shape in maps.items()
                 if name.startswith(('altup_projections_', 'altup_unembed_projections_', 'project_in')))
     hc = decoder.hyper_connections
     if hc is not None and decoder.streams_end_stack and hc.head in ('weighted', 'gated'):
-        count += stream_head(hc, decoder.emb_features, decoder.norm_eps, parent=None).model_flops(lengths)
+        count += stack_exits(decoder) * stream_head(hc, decoder.emb_features, decoder.norm_eps,
+                                                    parent=None).model_flops(lengths)
     if decoder.attention_residuals is not None:
         read = decoder.attention_residuals.output_read(decoder.emb_features, decoder.norm_eps,
                                                        decoder.num_layers, parent=None)
