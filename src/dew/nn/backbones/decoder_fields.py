@@ -241,8 +241,9 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     _kinds(model, kinds)
     _ranged_streams(model)
     messages = None if model.loop is None else model.loop.messages
-    # A residual-read loop norms nothing between its passes: each evaluation starts from the block's input and
-    # the offsets, hyper-connections' streams whole (an array, not Single-Pass's carried collapse beside them).
+    # A residual-read loop norms nothing between its passes: each evaluation starts from the block's input
+    # and the offsets, hyper-connections' streams whole (an array, not Single-Pass's carried collapse beside
+    # them).
     streamed = (model.loop is not None and isinstance(model.loop.rule, ResidualReads)
                 and model.hyper_connections is not None and not model.hyper_connections.single_pass)
     carried = [name for name in ("altup", "hyper_connections", "attention_residuals", "dspark")
