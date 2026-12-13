@@ -140,7 +140,7 @@ def _stored_dtype(operand) -> jnp.dtype:
 FP8_CODES = gemm.word_packed_op("the template's FP8-converting stages", "XLA's widened product",
                                 FP8_CODES_ROW)
 """An FP8 codes product's selector on a GPU of no FP8 products (`fp8_codes_product`): the template's
-converting launch where a receipt found it faster and its tile holds, else XLA's widened product."""
+converting launch wherever its tile holds, else XLA's widened product."""
 
 
 def fp8_codes_product(lhs: jax.Array, rhs: jax.Array, *, out_dtype, interpret_on_cpu: bool = False
