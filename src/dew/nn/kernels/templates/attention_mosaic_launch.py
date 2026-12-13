@@ -533,18 +533,16 @@ def _correction(program: _Program, placed_at: Callable, value_width: int, joined
 
 def _persisted(program: _Program, streams, located: Callable, consumer: Callable, *, heads: int, batch: int,
                queries: int, interpret: bool) -> None:
-    """Persistent-tile forward schedule over `Family.persist` (longest causal tiles first)."""
+    """Persistent-tile forward schedule over `Family.persist`, a causal walk's longest tiles first
+    (`persistent.heaviest_first`)."""
     tiles = program.tiles
     pair = tiles.consumers * tiles.block_q
     count, width = queries // pair, heads * batch
 
     def place(index) -> _Program:
-        (index,) = index if isinstance(index, tuple) else (index,)
-        # Hold the tile index as a warp-uniform scalar (`Family.uniform`) so ptxas keeps the tile coordinates,
-        # addresses, and mask bounds in uniform registers instead of per-lane registers.
-        index = program.family.uniform(index)
-        rank, rest = lax.div(index, width), lax.rem(index, width)
-        tile = count - 1 - rank if program.causal else rank
+        # Hold the tile's coordinates as warp-uniform scalars (`Family.uniform`) so ptxas keeps them, the
+        # addresses and mask bounds in uniform registers instead of per-lane registers.
+        tile, rest = (program.family.uniform(each) for each in index)
         return dataclasses.replace(program, place=(lax.div(rest, heads), lax.rem(rest, heads), tile))
 
     def reach(at: _Program, row):
@@ -553,7 +551,6 @@ def _persisted(program: _Program, streams, located: Callable, consumer: Callable
                           for index in range(tiles.consumers)])
 
     def schedule(index) -> persisting.Scheduled:
-        (index,) = index if isinstance(index, tuple) else (index,)
         at = place(index)
         row, _, _, views = located(at)
         lo, hi = reach(at, row)
@@ -570,8 +567,10 @@ def _persisted(program: _Program, streams, located: Callable, consumer: Callable
     def finish(*_, **__):
         pass
 
-    program.family.persist(streams, (count * width,), schedule, issue, finish, consumers=tiles.consumers,
-                           axis="tiles", outputs=(), interpret=interpret)
+    grid = (count, width)
+    ordered = persisting.heaviest_first(schedule, grid, 0) if program.causal else schedule
+    program.family.persist(streams, grid, ordered, issue, finish, consumers=tiles.consumers, axis="tiles",
+                           outputs=(), interpret=interpret)
 
 
 def persists(program: _Program, *, peaks: bool, training: bool, certified: bool, decides: bool, flags: bool,
