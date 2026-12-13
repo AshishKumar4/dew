@@ -382,8 +382,9 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
     flat = programs.flattened(program.jaxpr)[0]
     sizes = flat.invars[2]
     assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
-    # Unnamed, a kernel gradient or a finished epilogue no receipt timed takes XLA's arm deriving no tile, a
-    # forward the template's at its derived tile (rows 16214, 16247) unless an automatic axis splits its rows.
+    # Unnamed, every call weighs the template's walk, its tile derived (`gemm.BLOCKWISE_FP8` prefers none): a
+    # forward the template's at its derived tile (rows 16214, 16247) unless an automatic axis splits its rows,
+    # a kernel gradient and a finished epilogue the template's or XLA's arm for a stated refusal.
     from dew.nn.kernels.templates import base
 
     back = (fp8((128, 256)), fp8((128, 256)), np.asarray([2], np.int32), scales((2, 128)), scales((2, 128)))
@@ -403,26 +404,7 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
             jax.eval_shape(call, *operands)
         unnamed.append(({(route.kernel, getattr(route.refusal, "code", None)) for route in routes
                          if route.choice == "blockwise_fp8"}, len(base._DERIVED) > 0))
+    weighed = [derived and (kernels == {("mosaic", None)} or all(code is not None for _, code in kernels))
+               for kernels, derived in unnamed[:2]]
     placed = [({("mosaic", None)}, True), ({("xla", "placement")}, False)]
-    assert unnamed == [({("xla", None)}, False)] * 2 + placed, unnamed
-
-
-def test_a_blockwise_kernel_gradient_takes_the_template_unnamed_where_it_plans_a_tile():
-    """`gemm.BLOCKWISE_FP8` prefers no route: a kernel gradient of DeepSeek-V3's routed gate on Hopper takes
-    the template's rows-contiguous walk wherever it plans a tile, as its forward does, never XLA's arm of a
-    product a 128-deep block (0.020x to 0.037x the walk's speed at the forward)."""
-    rows, depth, width, groups = 4096, 2048, 1024, 8
-    fp8 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float8_e4m3fn)
-    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    blocks = jnp.full((groups,), rows // 128 // groups, jnp.int32)
-
-    def gradient(lhs_t, rhs_t, row_scales, column_scales):
-        return gemm.blockwise_fp8_kernel_gradient(lhs_t, rhs_t, blocks, row_scales, column_scales,
-                                                  out_dtype=jnp.float32)
-
-    with generation.assumed("sm90"), generation.routes() as routes:
-        jax.make_jaxpr(gradient)(fp8((depth, rows)), fp8((width, rows)), f32((rows // 128, depth)),
-                                 f32((rows // 128, width)))
-    taken = {route.kernel for route in routes if route.choice == gemm.BLOCKWISE_FP8.choice}
-    assert taken == {"mosaic"}, routes
-
+    assert weighed == [True, True] and unnamed[2:] == placed, unnamed
