@@ -93,7 +93,7 @@ from dew.nn.flops import (
 )
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import EXACT_FLOAT32, accumulated, at_least_fp32, biased, float32_dot_general
+from dew.nn.precision import accumulated, at_least_fp32, biased, exact_float32, float32_dot_general
 from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
 from dew.nn.protocols import (
     Adapted,
@@ -784,10 +784,10 @@ def _merged(kernel, a, b, scale: float) -> jax.Array | Deferred:
 
 
 def _updated(kernel: jax.Array, a: jax.Array, b: jax.Array, scale: float) -> jax.Array:
-    """`kernel` plus `scale` times the factors' product, summed in at least fp32 at full precision
-    and stored in the kernel's dtype, as PEFT's `merge_and_unload` does."""
+    """`kernel` plus `scale` times the factors' product, summed in at least fp32 at the run's precision
+    for one (`exact_float32`) and stored in the kernel's dtype, as PEFT's `merge_and_unload` does."""
     dtype = at_least_fp32(kernel.dtype)
-    delta = accumulated(functools.partial(jnp.tensordot, axes=1, precision=EXACT_FLOAT32),
+    delta = accumulated(functools.partial(jnp.tensordot, axes=1, precision=exact_float32(None)),
                         a.astype(dtype), b.astype(dtype))
     return (kernel.astype(dtype) + scale * delta).astype(kernel.dtype)
 

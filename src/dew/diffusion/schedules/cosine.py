@@ -6,7 +6,7 @@ import math
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.precision import divided
+from dew.nn.precision import correctly_rounded_divide
 
 from .common import ContinuousNoiseScheduler, GeneralizedNoiseScheduler, times
 from .discrete import BetaTable
@@ -82,8 +82,8 @@ class CosineGeneralNoiseScheduler(GeneralizedNoiseScheduler):
     arctangent, atan(a) - atan(b) = atan((a - b) / (1 + a b)) for a b > 0, where the formula's
     difference of two angles cancels near the bottom (1.6 times as far from float64 as the formula
     with each operation rounded to float32 at a kappa of 0.5, 1.25 times as one arctangent), and
-    divides as IEEE division does (`divided`), not as XLA's product with the reciprocal of the
-    constant."""
+    divides as IEEE division does (`correctly_rounded_divide`, free on a row's times), not as XLA's product
+    with the reciprocal of the constant."""
 
     def __init__(self, sigma_min: float = 0.02, sigma_max: float = 80.0, kappa: float = 1.0,
                  sigma_data: float = 1.0):
@@ -103,11 +103,11 @@ class CosineGeneralNoiseScheduler(GeneralizedNoiseScheduler):
 
     def t_of_sigma(self, sigma):
         tangent, bottom = times(sigma) * self.kappa, math.tan(self.theta_min)
-        angle = jnp.arctan(divided(tangent - bottom, 1 + tangent * bottom))
-        return divided(angle, self.theta_max - self.theta_min)
+        angle = jnp.arctan(correctly_rounded_divide(tangent - bottom, 1 + tangent * bottom))
+        return correctly_rounded_divide(angle, self.theta_max - self.theta_min)
 
     def weight(self, t):
-        return 1 + divided(jnp.square(self.sigmas(t)), self.sigma_max ** 2)
+        return 1 + jnp.square(self.sigmas(t)) / (self.sigma_max ** 2)
 
     def model_time(self, t):
         # FlaxDiff's `transform_inputs`: the progress in whole thousandths, truncated as its int32 cast is.

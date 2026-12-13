@@ -26,7 +26,7 @@ from dew.batch import SEGMENTS_FIELD, Variables, loop_passes_given, real_slots, 
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.inputs import Field, InputSpec
 from dew.nn.inputs import rotate_rows
-from dew.nn.precision import at_least_fp32, compensated_sum, weighted_total
+from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress
 from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
 from dew.objectives.lm.chunked import final_read
@@ -413,8 +413,8 @@ class GRPOObjective(TokenScorer):
         if importance is not None:
             per_token = per_token * importance
         weights = self._weights(terms, effective, keep)
-        # Summed once rounded (`compensated_sum`): the session weights' sum is their count.
-        mass = jax.lax.stop_gradient(compensated_sum(weights, tuple(range(weights.ndim))))
+        # The session weights' sum is their count.
+        mass = jax.lax.stop_gradient(fp32_sum(weights, tuple(range(weights.ndim))))
         if self.aggregation_tokens is not None:
             # The constant aggregation: each session's sum over the constant, averaged over the sessions
             # (their session weights sum to their count), a kept token weighing one over the constant.

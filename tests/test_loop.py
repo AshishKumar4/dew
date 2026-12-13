@@ -755,6 +755,54 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
 
 
+@pytest.mark.parametrize("train", [False, True], ids=["unrolled", "scanned"])
+def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
+    """A loop whose `exits` names some earlier passes (a loss's nonzero weights) gives those alone their exit,
+    each the one every pass exiting gives it, and runs no coda for the rest: its output the every-pass
+    loop's, bitwise, one exit state sown where that sows two, and fewer products by the skipped codas."""
+    every = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exits=True), dtype="float32")
+    scored = every.clone(loop=Loop(3, layers=(1, 3), exits=(0,)))
+    assert Loop(3, exits=(0, 1)).exits_at(1) and not Loop(3, exits=(0,)).exits_at(1)
+    with pytest.raises(ValueError):
+        Loop(3, exits=(2,))
+    ids = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, 8)), jnp.int32)
+    variables = every.init(jax.random.key(0), ids)
+
+    def run(model):
+        return jax.jit(lambda tree: model.apply(tree, ids, train=train, mutable=["exits"]))(variables)
+
+    (out_every, sown_every), (out_scored, sown_scored) = run(every), run(scored)
+    np.testing.assert_array_equal(np.asarray(out_scored), np.asarray(out_every))
+    states_every, states_scored = sown_every["exits"]["states"], sown_scored["exits"]["states"]
+    assert len(states_every) == 2 and len(states_scored) == 1
+    np.testing.assert_array_equal(np.asarray(states_scored[0]), np.asarray(states_every[0]))
+
+    def products(graph, times: int = 1) -> int:
+        # The dot products a run executes: a scan's body's as many times as it steps.
+        total = 0
+        for equation in graph.eqns:
+            total += times * (equation.primitive.name == "dot_general")
+            steps = times * equation.params.get("length", 1) if equation.primitive.name == "scan" else times
+            for value in equation.params.values():
+                for held in (value if isinstance(value, (tuple, list)) else (value,)):
+                    inner = getattr(held, "jaxpr", held)
+                    if hasattr(inner, "eqns"):
+                        total += products(inner, steps)
+        return total
+
+    def dots(model) -> int:
+        return products(jax.make_jaxpr(lambda tree: model.apply(tree, ids, train=train,
+                                                                mutable=["exits"]))(variables).jaxpr)
+
+    assert dots(scored) < dots(every)
+    # The counts read the same: the coda runs at each scored exit and at the last pass, the final norm at
+    # each scored exit.
+    from dew.nn.backbones.decoder_counts import final_norm_runs, layer_passes
+
+    assert [layer_passes(model, 3) for model in (every, scored)] == [3, 2]
+    assert final_norm_runs(every) - final_norm_runs(scored) == int(every.normed_output)
+
+
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
     """Only eligible loop layers gather. Scoring every pass adds the coda and shared embedding."""
     from dew.nn.backbones.looping import gatherable
