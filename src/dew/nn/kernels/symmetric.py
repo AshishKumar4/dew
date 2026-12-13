@@ -29,12 +29,12 @@ class SyrkCase:
     """A symmetric Gram or polynomial product as `SYRK` reads it: operand/output dtypes, trace flags
     (`no_x64`, `no_auto`, `precision_ok`), and its launch's two questions over one derived tile, each asked
     only once the requirements before it take the call: whether the measured rule admits it (`measured`,
-    `syrk.measured`) and whether the launch certifies it (`launched`, `MosaicSyrk.holding`)."""
+    `syrk.measured`) and whether the launch certifies it (`certified`, `MosaicSyrk.holding`)."""
 
     dtype: jnp.dtype
     out_dtype: jnp.dtype
     measured: Callable[[], bool]
-    launched: Callable[[], bool]
+    certified: Callable[[], bool]
     no_x64: bool = True
     no_auto: bool = True
     precision_ok: bool = True
@@ -61,7 +61,7 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
             "this product's generation, dtype and shape class (`syrk.measured`: whole-tile "
             "bf16 Grams and polynomials on sm80 and sm90)", SYRK_ROW, kind='measured'),
         selection.Requirement(
-            'launch', lambda case: case.launched(),
+            'launch', lambda case: case.certified(),
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
     selection.Kernel('xla', (), generic=True)))
 """Symmetric Gram/polynomial selector (`symmetric_gram`, `symmetric_polynomial`), its own choice (`syrk`, row
@@ -170,10 +170,10 @@ def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpo
                     and syrk_mod.measured(target, flat.shape, op_dtype, plan, transpose=transpose,
                                           out_dtype=out_dtype))
 
-        def launched() -> bool:
+        def certified() -> bool:
             return syrk_mod.MOSAIC_SYRK.holding(bound, target, plan()) is not None
 
-        case = SyrkCase(op_dtype, out_dtype, measured, launched, no_x64=not jax.config.jax_enable_x64,
+        case = SyrkCase(op_dtype, out_dtype, measured, certified, no_x64=not jax.config.jax_enable_x64,
                         no_auto=launched_whole(*launched), precision_ok=exact_products(precision, op_dtype))
         return selection.select(SYRK, case).kernel == 'mosaic'
 

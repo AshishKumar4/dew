@@ -169,7 +169,8 @@ def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage(
     for fn, recipe, block in ((formats.MxFp8.quantized, "mxfp8", 32), (supplied, "nvfp4", 16)):
         taken = stage(fn)
         assert taken is not None and (taken.recipe, taken.block) == (recipe, block), taken
-        assert quantized.forms_refusal((None, *taken.forms), tile, dense=True) is None, taken
+        forms = (None, *taken.forms)
+        assert quantized.forms_refusal(forms, quantized.formed(tile, forms), dense=True) is None, taken
         assert stage(fn, (128, 64)) is None
         assert stage(functools.partial(fn, transpose=True)) is None
         assert stage(functools.partial(fn, live=jnp.int32(32))) is None
