@@ -1717,13 +1717,10 @@ class Transport[Allocated, Opened](abc.ABC):
         where None: a launch states more where its producer's issue loop holds more)."""
         self.takes_consumers(consumers)
         consumer = handoffs.Role("consumer", consumers)
-        if self.loads_on_role and self.places_on_role:
-            roles = (consumer, handoffs.Role("producer", warp=True, weight=0),
-                     handoffs.Role("issuer", warp=True, weight=0))
-        elif self.loads_on_role:
-            roles = (consumer, handoffs.Role("producer", weight=0))
-        else:
-            roles = (consumer,)
+        warp = self.places_on_role
+        loads = (handoffs.Role("producer", warp=warp, weight=0),) if self.loads_on_role else ()
+        issues = (handoffs.Role("issuer", warp=True, weight=0),) if self.loads_on_role and warp else ()
+        roles = (consumer, *loads, *issues)
         axis = "wg" if consumers > 1 or self.names_lone_consumer else None
         return handoffs.Schedule(roles, axis=axis, floor=producer if self.loads_on_role else None)
 
@@ -2256,6 +2253,10 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     turns = 1
     """The accumulator turns its tiles take: one, its consumers store a tile once its products are done;
     two, a tile's epilogue reads one turn while the next tile's products fill the other (`Tcgen05Rings`)."""
+
+    def turned(self, turns: int) -> "Family | None":
+        """It taking `turns` accumulator turns (a tile's `turns`): itself at its own, else None."""
+        return self if turns == self.turns else None
 
     @property
     def register_step(self) -> int:
