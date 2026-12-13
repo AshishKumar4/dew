@@ -1463,13 +1463,14 @@ def roofline(program: jax.stages.Lowered, target: "GpuTarget") -> float | None:
     counts none) and counts every target's program alike by its shapes; None where `target` states neither
     rate, the process holds no CPU client (a run restricted to its GPUs) or the analysis counts nothing."""
     from jax._src import xla_bridge
-    from jaxlib import xla_client
 
     peak, rate, client = target.bf16_peak, target.memory_rate, xla_bridge.backends().get("cpu")
     module = program.compiler_ir("hlo")
     if not (peak and rate) or client is None or module is None:
         return None
-    counted = xla_client._xla.hlo_module_cost_analysis(client, module.as_hlo_module())
+    # XLA's bindings, whose cost analysis JAX's own Lowered.cost_analysis calls: jaxlib ships no stub of them.
+    bindings = importlib.import_module("jaxlib._jax")
+    counted = bindings.hlo_module_cost_analysis(client, module.as_hlo_module())
     if not counted:
         return None
     return max(float(counted.get("flops", 0.0)) / peak, float(counted.get("bytes accessed", 0.0)) / rate)
