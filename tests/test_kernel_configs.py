@@ -41,30 +41,6 @@ from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, tili
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 
 
-def rule_launches(module) -> list:
-    """The launches the rule of `module` (`fla_gdn`, `fla_kda`) makes forward and backward, as its trace
-    records them (`tuning.seen`)."""
-    per_key = module is fla_kda
-    q = jax.ShapeDtypeStruct((1, 64, 1, 64), jnp.bfloat16)
-    v = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.bfloat16)
-    g = jax.ShapeDtypeStruct((1, 64, 2, *(64,) * per_key), jnp.float32)
-    h0 = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
-    port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
-
-    def rule(*args):
-        return port(*args, None, 0.125, 64, interpret=True)
-
-    def both(q, k, v, g, beta, h0, do):
-        # The output returned, so the forward's every launch is live: a dead one is DCE'd (jax 0.12).
-        (out, final), pull = jax.vjp(rule, q, k, v, g, beta, h0)
-        return out, pull((do, jnp.zeros_like(final)))
-
-    beta = g.update(shape=g.shape[:3], dtype=jnp.bfloat16)
-    with tuning.seen() as found:
-        jax.make_jaxpr(both)(q, q, v, g, beta, h0, v)
-    return [observed.keyed for observed in found]
-
-
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
 def test_a_trace_finds_each_of_the_rules_launches(module):
     """The rule's forward and backward, traced (`tuning.seen`): each of its kernels is a launch; the
@@ -72,7 +48,7 @@ def test_a_trace_finds_each_of_the_rules_launches(module):
     seven with the prefix and the memory kernels it shares."""
     shared = {chunked_launch.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda
                                              else ())}
-    assert {type(ba.op) for ba in rule_launches(module)} == shared | {
+    assert {type(ba.op) for ba in support.rule_launches(module)} == shared | {
         type(op) for op in vars(module).values() if isinstance(op, chunked_launch._Launch)}
 
 

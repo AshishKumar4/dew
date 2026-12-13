@@ -1026,6 +1026,28 @@ class KernelOp(tokamax.Op):
                 else jnp.zeros(spec.shape, spec.dtype) for key, spec in zip(keys, specs, strict=True)]
 
 
+@dataclasses.dataclass(frozen=True)
+class Relieved[C: Hashable](KernelOp):
+    """A launch whose derivation, from its operands' shapes alone, steps past its refusals (`report.refused`:
+    a compile found a kernel of it spilling): its heuristic, else the first config its relief (`relief`) steps
+    it to that no compile refused, else the relief's last again, kept (`keeps`), so no program is relowered
+    for a refusal it cannot take. A launch reading none relowered its whole program each compile and
+    launched the spilling config again (row 16594)."""
+
+    def relief(self, ba: tokamax.BoundArguments, config: C) -> tuple[C, ...]:
+        """`config`, then each config a spill steps it to in turn, read from `ba`'s shapes alone."""
+        raise NotImplementedError(f"{type(self).__name__} states no relief")
+
+    def remaining(self, ba: tokamax.BoundArguments) -> C:
+        walk = self.relief(ba, self._get_heuristics_config(ba))
+        target = generation.gpu_target()
+        return next((config for config in walk if not report.refused(self, ba, config, target)), walk[-1])
+
+    def keeps(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+        # Its relief derived from its operands' shapes and refusals alone, read past their trace as within it.
+        return self.offered_again(ba, config)
+
+
 _Structure = tuple[jax.tree_util.PyTreeDef]
 """A tree's structure in a one-element tuple: JAX declares `PyTreeDef` as a value, which a type admits only
 inside another (`dew.nn.kernels.options._Structure`)."""
