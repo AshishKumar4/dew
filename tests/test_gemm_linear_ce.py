@@ -211,7 +211,8 @@ def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
 
     def loss(hidden, table):
         head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
-        return chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(32, 48), predict=False)[0].sum()
+        losses = chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(32, 48), predict=False)[0]
+        return losses.sum()
 
     with generation.chosen(linear_ce="mosaic"), generation.routes() as routes:
         d_hidden, d_table = jax.grad(loss, argnums=(0, 1))(hidden, table)
