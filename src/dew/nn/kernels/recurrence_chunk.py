@@ -1053,12 +1053,12 @@ def _unrated(case: PortCase) -> bool:
 
 MOSAIC_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     TRANSITION, VARYING,
-    # On a TPU the Pallas scan keeps the unrated scans it takes: the template on a TPU core is timed against
-    # the portable math on the gated delta rule, not against the scan.
-    Requirement('tpu scan', lambda case: not (case.tpu_device and _unrated(case) and case.tpu_geometry),
-                "an unrated scalar-decay scan on a TPU (Mamba-3's) whose geometry the TPU's Pallas scan "
-                "takes: the template on a TPU core is unmeasured against it", row='ledger 7940',
-                kind='measured'),
+    # On a TPU the Pallas scan keeps the unrated scans it takes, each of its requirements read (its chunk's
+    # too, row 16596): the template on a TPU core is timed against the portable math on the gated delta rule,
+    # not against the scan.
+    Requirement('tpu scan', lambda case: TPU_PORT.refused(case) is not None,
+                "an unrated scalar-decay scan on a TPU (Mamba-3's) the TPU's Pallas scan takes (`TPU_PORT`): "
+                "the template on a TPU core is unmeasured against it", row='ledger 7940', kind='measured'),
     *TEMPLATE_SUPPORTS)
 """What the recurrence template needs of a delta rule's call: the port's placement (a Pallas call's results),
 and `TEMPLATE_SUPPORTS`, a forked call's (`Chunk.loads`) as another's, its walk keeping the call's table, in
@@ -1097,9 +1097,11 @@ TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
 """What the TPU Pallas scan (`ssd.unrated_tpu_scan`, row 7940) needs of a non-delta scalar-decay call
 (Mamba-3 turned calls, packed or forked, and unrated scans)."""
 
+TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
+"""The TPU Pallas scan of a non-delta scalar-decay call (`TPU_PORT_SUPPORTS`)."""
+
 GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
-                               (MOSAIC, FLA_PORT, Kernel('tpu', TPU_PORT_SUPPORTS),
-                                Kernel('xla', (), generic=True)),
+                               (MOSAIC, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True)),
                                declared=PORT_CELLS)
 """The delta rule's selector: on a declared port cell (`PORT_CELLS`) the port where it takes the call;
 otherwise the first of its kernels that takes the call, by what each takes (no table of GPUs): the
@@ -2190,13 +2192,17 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
 (`ssd_kernel_runs`), a declaration its whole fp32 products compute (`exact_products`), and a gradient
 (a forward alone the portable math's, faster on a TPU)."""
 
+TPU_SCAN = Kernel('tpu', TPU_SCAN_SUPPORTS)
+"""The TPU's Pallas scan of a rated scan (`TPU_SCAN_SUPPORTS`)."""
+
 TPU_RATED: Requirement[ScanCase] = Requirement(
-    'tpu', lambda case: case.family != 'tpu' or (case.tpu is None and case.product != 'forward'),
-    "a rated scan on a TPU whose geometry the TPU's Pallas scan takes, or a forward alone: on a v6e the scan "
-    "trains faster than the template and the portable math runs a forward fastest", row='ledger 16586',
-    kind='measured')
-"""The template's rated scan on a TPU core: a training call the TPU's Pallas scan cannot tile alone, where
-it still trains an order of magnitude faster than the portable math."""
+    'tpu', lambda case: case.family != 'tpu' or (case.product != 'forward'
+                                                  and TPU_SCAN.refused(case) is not None),
+    "a rated scan on a TPU the TPU's Pallas scan trains, or a forward alone: on a v6e the scan trains faster "
+    "than the template and the portable math runs a forward fastest", row='ledger 16586', kind='measured')
+"""The template's rated scan on a TPU core: a training call the TPU's Pallas scan does not take, each of its
+requirements read (its geometry, and its chunk, row 16596), where the template still trains an order of
+magnitude faster than the portable math."""
 
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
@@ -2285,7 +2291,7 @@ SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
 SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (SCAN_VARYING, TPU_RATED, *TEMPLATE_SUPPORTS)),
-                               SSD_PORT, Kernel('tpu', TPU_SCAN_SUPPORTS),
+                               SSD_PORT, TPU_SCAN,
                                Kernel('xla', (), generic=True)))
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
 GPUs or cells): the recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`: its own dtypes, widths

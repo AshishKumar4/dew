@@ -896,22 +896,24 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
 
 
 def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
-    """A rated scan whose chunk is shorter than `ssd.MIN_CHUNK` on a v5e: the automatic route XLA's, the TPU
-    scan's chunk a measured preference (`recurrence_chunk.SCAN`'s 'chunk'), a call naming the TPU scan its
-    launch."""
+    """A rated scan whose chunk is shorter than `ssd.MIN_CHUNK` on a v5e, the TPU scan's chunk a measured
+    preference (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'chunk'): the automatic route trains it on the
+    template, which takes the training calls the TPU scan does not (`TPU_RATED`, each of the scan's
+    requirements read: row 16596, its geometry's alone sent it to XLA), and runs its forward alone on XLA; a
+    call naming the TPU scan its launch."""
     from dew.nn.kernels.recurrence_chunk import scan_kernel
     from dew.nn.kernels.ssd import MIN_CHUNK
 
-    length, width = 2 * MIN_CHUNK, 16
+    length, width = 2 * MIN_CHUNK, 128
     shapes = (*(jax.ShapeDtypeStruct((1, length, 1, width), jnp.float32),) * 3,
               *(jax.ShapeDtypeStruct((1, length, 1), jnp.float32),) * 2)
 
-    def route(**named) -> str:
+    def route(product: str = "forward", **named) -> str:
         routed = []
 
         def probe(q, k, v, g, beta):
             with generation.chosen(**named):
-                routed.append(scan_kernel(q, k, v, g, beta, chunk_size=MIN_CHUNK // 2))
+                routed.append(scan_kernel(q, k, v, g, beta, chunk_size=MIN_CHUNK // 2, product=product))
             return jnp.zeros(())
 
         with generation.assumed("v5e"):
@@ -919,6 +921,7 @@ def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
         return routed[0]
 
     assert route() == "xla"
+    assert route("training") == "mosaic_gpu"
     assert route(ssd="tpu") == "tpu"
 
 
