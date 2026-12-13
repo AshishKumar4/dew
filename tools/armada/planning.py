@@ -339,13 +339,29 @@ def _valid_green(record, place: str, key: str, epoch: str | None, *, placed: boo
                  inline: bool, lookup: "tuple[str, str, Reading | None] | None" = None) -> TypeGuard[dict]:
     """Whether `record` is a standing, admitted green for `place` at `key` on `epoch`: recorded in it,
     or, where `lookup` (its class, the cache's token, the reading) is given, in an earlier one every red
-    since outlasts.
+    since outlasts; its draws its class's where verdicts are isolated by class (`drawn_on`).
     """
     return (isinstance(record, dict) and isinstance(record.get("row"), dict)
             and usable_record(record, placed=placed, inline=inline) and record.get("key") == key
             and record["row"].get("name") == place and record["row"].get("exitCode") == 0
+            and drawn_on(record, place, None if lookup is None else lookup[0])
             and (ci.standing(record, epoch)
                  or (lookup is not None and outlasts(record, epoch, place, *lookup, placed=placed))))
+
+
+def drawn_on(record: dict, place: str, held: str | None) -> bool:
+    """Whether green `record` of row `place` holds class `held`'s draws alone where verdicts are isolated by
+    host class (`CPU_CLASSES`): a check-1 site judge's pools draws of whichever class its map tasks ran on,
+    while its record is kept under its own host's (running.py's `judging`), so the classes its draws ran
+    on (`draw_classes`) must be `held` alone, none named a miss. A site run inline (its row `inline`) drew
+    on its own host; it, any other row, or any green where verdicts are not isolated, stands as it is."""
+    if os.environ.get(CPU_CLASSES) is None:
+        return True
+    site = ci.invocation.SITE.fullmatch(ci.parsed_row(place)[2])
+    if site is None or site["start"] is not None or record["row"].get("inline"):
+        return True
+    classes = record["row"].get("draw_classes")
+    return held is not None and isinstance(classes, list) and bool(classes) and set(classes) <= {held}
 
 
 def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,

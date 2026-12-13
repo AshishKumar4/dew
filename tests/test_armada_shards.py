@@ -1376,6 +1376,20 @@ FLAKY = SITE.replace('.split(":"))\n',
 """The same file, its draws failing where SITE_FLAKES is set, on the same inputs: a flaky draw."""
 
 
+def kept_rows(ci) -> set[tuple[str, str]]:
+    """The rows the 3.12 plan keeps, each its file and group (`kept_of`)."""
+    return {key for entry in planned(ci).values() for key in ci.kept_of(entry["tests"].split())[1]}
+
+
+def other_class(ci, tmp_path: Path, monkeypatch) -> None:
+    """The site checkout's tasks pinned to its Intel class and an AMD one, this host the AMD one: a judge's
+    green kept under the Intel class looked up beside it."""
+    config = json.loads((tmp_path / ".armada.json").read_text())
+    config["task"]["cpu"] = [config["task"]["cpu"], {"vendor": "AuthenticAMD", "family": 25, "model": 1}]
+    (tmp_path / ".armada.json").write_text(json.dumps(config))
+    monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: "AuthenticAMD-25-1")
+
+
 def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_draws_and_judges_it_again(
         ci, tmp_path, monkeypatch, cache_worker):
     """A check-1 site kept whole on its green verdict, then one of its map tasks red on those same inputs (a
@@ -1387,15 +1401,9 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
     run_cached(ci, tmp_path, monkeypatch, cache_worker, FLAKY, later=True, target=30,
                timings={"rows": {first: 35.0}})
 
-    def kept() -> set[tuple[str, str]]:
-        return {key for entry in planned(ci).values() for key in ci.kept_of(entry["tests"].split())[1]}
-
-    assert ("tests/test_site.py", "test_site") in kept()
-    config = json.loads((tmp_path / ".armada.json").read_text())
-    config["task"]["cpu"] = [config["task"]["cpu"], {"vendor": "AuthenticAMD", "family": 25, "model": 1}]
-    (tmp_path / ".armada.json").write_text(json.dumps(config))
-    assert ("tests/test_site.py", "test_site") in kept()
-    monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: "AuthenticAMD-25-1")
+    assert ("tests/test_site.py", "test_site") in kept_rows(ci)
+    other_class(ci, tmp_path, monkeypatch)
+    assert ("tests/test_site.py", "test_site") in kept_rows(ci)
     read, dropped = ci.run_keys.records.epoch, []
 
     def dropping(python: str, row_name: str, *rest, **named):
@@ -1414,12 +1422,72 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
     monkeypatch.setattr(ci.run_keys.records, "epoch", read)
     monkeypatch.delenv("SITE_FLAKES")
     monkeypatch.delenv("DEW_TEST_CACHE")
-    assert kept() == {("tests/test_site.py", "")}
+    assert kept_rows(ci) == {("tests/test_site.py", "")}
     assert [entry for entry in planned(ci).values() if ".draws-" in entry["split"]]
     monkeypatch.setenv("SITE_FLAKES", "1")
     monkeypatch.setattr(ci.run_keys.records, "begun", lambda *args, **named: ci.run_keys.UNREAD)
     with pytest.raises(ci.run_keys.Unread):
         entry_task(ci, monkeypatch, draw, out, artifacts=tmp_path / ".verdict/unrevoked")
+
+
+def test_a_sites_judge_red_on_another_class_revokes_its_green_on_every_class(ci, tmp_path, monkeypatch,
+                                                                             cache_worker):
+    """A check-1 site kept whole on its judge's green on one class, then its judge red on another, its maps
+    green (a cache-off run whose pooled verdict failed): the judge's red revokes the site's verdict on every
+    class a lookup reads, not its own alone, and the next plan draws and judges the site again."""
+    first = site_task(ci, span=(0, 4))
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30,
+               timings={"rows": {first: 35.0}})
+
+    other_class(ci, tmp_path, monkeypatch)
+    assert ("tests/test_site.py", "test_site") in kept_rows(ci)
+    monkeypatch.setenv("DEW_TEST_CACHE", "off")
+    [judge] = [entry for entry in planned(ci).values() if entry.get("after")]
+    empty = tmp_path / ".verdict/empty"
+    empty.mkdir()
+    out = tmp_path / ".verdict/judged.json"
+    entry_task(ci, monkeypatch, judge, out, inputs=empty)
+    assert row_of(out)["exitCode"] != 0 and not row_of(out).get("more")
+    monkeypatch.delenv("DEW_TEST_CACHE")
+    assert kept_rows(ci) == {("tests/test_site.py", "")}
+
+
+def test_a_sites_green_isolated_by_class_is_kept_only_where_its_draws_ran_on_that_class(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """Where verdicts are isolated by host class (DEW_CPU_CLASSES), a check-1 site's green, kept under its
+    judge's class, is kept only where every draw it pooled ran on that class (`draw_classes`): one pooling
+    another class's draws, or naming none, is a miss; unisolated, it stands as it is."""
+    _, stored, _ = cache_worker
+    first = site_task(ci, span=(0, 4))
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30,
+               timings={"rows": {first: 35.0}})
+    judge = ci.row("3.12", "tests/test_site.py", "test_site")
+
+    def drawn(classes: list[str] | None, inline: bool = False) -> None:
+        for key, body in list(stored.items()):
+            try:
+                record = json.loads(body)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(record, dict) and isinstance(record.get("row"), dict) and record["row"].get(
+                    "name") == judge:
+                row = {word: value for word, value in record["row"].items()
+                       if word not in ("draw_classes", "inline")}
+                said = {**({"draw_classes": classes} if classes else {}),
+                        **({"inline": True} if inline else {})}
+                stored[key] = json.dumps({**record, "row": {**row, **said}}).encode()
+
+    drawn(None)
+    assert ("tests/test_site.py", "test_site") in kept_rows(ci)
+    monkeypatch.setenv("DEW_CPU_CLASSES", "GenuineIntel-6-143")
+    assert ("tests/test_site.py", "test_site") not in kept_rows(ci)
+    drawn(["AuthenticAMD-25-1"])
+    assert ("tests/test_site.py", "test_site") not in kept_rows(ci)
+    drawn(["GenuineIntel-6-143"])
+    assert ("tests/test_site.py", "test_site") in kept_rows(ci)
+    # A site run inline drew on its own host: its green, naming no draws' classes, stands isolated.
+    drawn(None, inline=True)
+    assert ("tests/test_site.py", "test_site") in kept_rows(ci)
 
 
 def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_them(

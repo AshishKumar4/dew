@@ -827,24 +827,20 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         if ran_in is None:
             continue
         current, revoker = ran_in
+        revokers = revokers_of(python, row_, held, revoker, classes, common, token)
+        unrevoked += [f"{row_['name']} on {each}" for each, began in revokers.items() if began == UNREAD]
         if revoker == UNREAD:
-            unrevoked.append(row_["name"])
             continue
         if parts is None and ran["depends"] is not None:
             parts = key_parts(name, split, ran["depends"])
-        if revoker is not None and parts is not None:
-            # What the red that began this epoch ran on, on its own tree: a later lookup lets an earlier
-            # green stand past it only where some of it differs there (planning.py's `outlasts`); none
-            # kept, it revokes.
-            evidence = {"depends": ran["depends"], "parts": part_digests(parts)}
-            written(red_key(python, row_["name"], held, revoker), token, json.dumps(evidence).encode(),
-                    until=until)
+        digests = None if parts is None else part_digests(parts)
+        kept_evidence(python, row_["name"], revokers, ran["depends"], digests, token, until)
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
         # A pending publication belongs to this execution, not to a reusable stored row.
         kept_row = {k: v for k, v in row_.items() if k != "prepare_publication"} if due(row_) else row_
         body = json.dumps({"key": key, "why": stated,
                            "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
-                           "parts": None if parts is None else part_digests(parts),
+                           "parts": digests,
                            **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
                               else {}),
                            "shared": SHARED_PARTS.get(common),
@@ -869,6 +865,34 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         # its run is tried again, never taken for one whose revocation stands.
         raise Unread(f"no epoch revoked for {', '.join(unrevoked)}: an earlier green of each may stand")
     return unnamed
+
+
+def revokers_of(python: str, row_: dict, held: str, revoker: str | None, classes: Iterable[str], common: str,
+                token: str) -> dict[str, str]:
+    """The epochs red run `row_` began, by class: `revoker` on its own class `held` (`epoch_ran_in`), and a
+    check-1 site judge's final red (its pooled verdict failed, no ask for its later map tasks: `more`) its
+    site's verdict revoked on every class beside a lookup reads (`classes`), as a judge on any of them pools
+    draws its own did (`records.revoked`; `UNREAD` where the Worker took none). Nothing for a green run."""
+    if revoker is None:
+        return {}
+    site = None if row_.get("inline") else invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
+    if row_.get("more") or site is None or site["start"] is not None:
+        return {held: revoker}
+    return {held: revoker, **{each: revoked(python, row_["name"], each, common, token)
+                              for each in dict.fromkeys(classes) if each != held}}
+
+
+def kept_evidence(python: str, row_name: str, revokers: Mapping[str, str], depends: list[str] | None,
+                  digests: Mapping[str, str] | None, token: str, until: float | None) -> None:
+    """What the red that began each of `revokers` (an epoch by its class) ran on, on its own tree: a later
+    lookup lets an earlier green stand past it only where some of it differs there (planning.py's
+    `outlasts`); none kept, it revokes. Its parts' `digests` (`part_digests`), as its record keeps them."""
+    if not revokers or digests is None:
+        return
+    evidence = json.dumps({"depends": depends, "parts": digests}).encode()
+    for each, began in revokers.items():
+        if began != UNREAD:
+            written(red_key(python, row_name, each, began), token, evidence, until=until)
 
 
 def epoch_ran_in(python: str, row_: dict, held: str, common: str, token: str,
