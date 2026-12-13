@@ -988,9 +988,9 @@ def _trains(call: base.Call | None) -> bool:
 class Templated(Protocol):
     """A case the recurrence template's requirements read (`TEMPLATE_SUPPORTS`): the template's
     implementations bound to the call (`call`), the instruction family of the device it runs on (`family`,
-    None off a GPU or TPU), the product it is selected for (`product`), the operands' `dtype`, whether the
+    None off a GPU or TPU), the product it is selected for (`product`), the operands' `dtype`, and whether the
     readout reads the state after its token's update alone (`readout`) or after it less its own write
-    (`apart`), and whether it is forked (`forked`, `Chunk.loads`)."""
+    (`apart`)."""
 
     @property
     def call(self) -> base.Call | None: ...
@@ -1013,9 +1013,6 @@ class Templated(Protocol):
     @property
     def turns(self) -> int: ...
 
-    @property
-    def forked(self) -> bool: ...
-
 
 TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
     # The measured device first: off a GPU or TPU the automatic route refuses here, before the launch's
@@ -1025,10 +1022,6 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
                 "no GPU or TPU of an instruction family the template's bundles cover (a CPU, or a GPU of "
                 "none, a Turing's): off them the mainloop runs interpreted where a call names it",
                 row=INHERENT, kind='measured'),
-    Requirement('forked', lambda case: not (case.forked and case.family == 'tpu'),
-                "a forked call on a TPU core, whose table walk reads its entries and slots from global "
-                "memory, which Mosaic TPU loads from scalar and vector memory alone", row='ledger 16585',
-                kind='handoff'),
     Requirement('launch', lambda case: case.call is not None and case.call.eligible('mosaic_gpu'),
                 "the recurrence template's launches take no call of these dtypes or widths, or no config "
                 "fits this device or holds in its compiles (each spilling, the start's misses name them), "

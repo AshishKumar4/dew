@@ -709,18 +709,19 @@ def test_the_recurrence_matrix_holds_on_this_tpu():
 
 
 def _compile_v5e(fn, args, *, expect_tpu: bool = True):
-    """Lower and compile `fn` on compile-only libtpu v5e, asserting SSD Mosaic TPU kernel calls."""
+    """Lower and compile `fn` on compile-only libtpu v5e, asserting the TPU's Pallas scan's kernel calls
+    (`ssd_forward`, `ssd_backward`), or where not `expect_tpu` none of them (a call routed off the scan)."""
     from kernel_compile import lower_tpu_case
 
     from dew.nn.kernels.lowered import kernel_calls
 
     lowered = lower_tpu_case(fn, args, "v5e")
     calls = [call for call in kernel_calls(lowered) if call.kind == "mosaic_tpu"]
+    scanned = {call.name for call in calls} & {"ssd_forward", "ssd_backward"}
     if expect_tpu:
-        assert {"ssd_forward", "ssd_backward"} <= {call.name for call in calls}, [
-            call.name for call in calls]
+        assert scanned == {"ssd_forward", "ssd_backward"}, [call.name for call in calls]
     else:
-        assert not calls, [call.name for call in calls]
+        assert not scanned, [call.name for call in calls]
     lowered.compile()
     return calls
 
@@ -806,7 +807,8 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
     (1) a turned forked call with entry writes (`entries=True`) and load rotations lowers and compiles both
     `ssd_forward` and `ssd_backward` within v5e's 16 MiB scoped VMEM;
     (2) a 3,000-document turned forked call (`C=64, P=N=16`, 1 given slot, no held/entries) whose rotation
-    tables alone exceed physical `(8, 128)` VMEM tiles routes off TPU to XLA and compiles cleanly on v5e."""
+    tables alone exceed physical `(8, 128)` VMEM tiles routes off the TPU's scan (to the template, whose
+    table walk reads its slots from HBM) and compiles cleanly on v5e."""
     from test_recurrence_chunk import TURNED, entering_documents
 
     turned_op, turned_cot = _narrowed_entries(TURNED, 0)
