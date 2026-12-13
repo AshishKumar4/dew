@@ -47,6 +47,7 @@ from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training._candidates import (
     RunShape,
+    StepSettings,
     Stepping,
     _shaped,
     candidate_for,
@@ -950,8 +951,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                 coverage = [None if probe["fits"] is not False
                             or not isinstance(missed := probe["headroom"], int) or missed >= 0
                             else more is not None and -missed <= more for probe in probes]
-                _log.info("placement freed %s bytes beside the step, earlier shortfalls were %s", more,
-                          [-probe["headroom"] for probe, covers in zip(probes, coverage, strict=True)
+                _log.info("placement freed %s bytes beside the step, the probes short here by %s", more,
+                          [probe["headroom"] for probe, covers in zip(probes, coverage, strict=True)
                            if covers is not None])
                 # A probe is searched again where some process fell short at it and placement covered every
                 # such process's shortfall; all processes enter the search together, including ranks without
@@ -1280,6 +1281,30 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         return dataclasses.replace(stepping, loss_shape=loss_shape)
 
+    def _search_start(self, state: TrainState, batch: Batch, candidates: Sequence[int], mesh: Mesh,
+                      settings: StepSettings) -> tuple[Path | None, dict[str, JSON], JSON]:
+        """Where the step's search starts: the plan compiled ahead, else this process's own search of the
+        step, else the rung record its key keeps (`recorded_rung`, read only where neither is held), each a
+        measured split reused only under the policy that measured it; with where that record is kept and its
+        key, which the search's rung is kept under (`keep_rung`)."""
+        policy = search_policy()
+        ahead = None if self.ahead is None else self.ahead.plan
+        searched = self._plan_of(batch) if ahead is None else None
+        own = searched is not None and searched.policy == policy
+        record_path, key, recorded = recorded_rung(self.objective.program_key(), (state, batch), candidates,
+                                                   mesh, settings.step, self.remat, settings=settings,
+                                                   policy=policy, device=self.phase_passes.device,
+                                                   consult=ahead is None and not own)
+        source: Path | str | None = record_path
+        if ahead is not None:
+            recorded, source = ahead, "the ahead step"
+        elif own:
+            assert searched is not None
+            recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
+            source = "this process's search of the step"
+        _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
+        return record_path, key, recorded
+
     def _planned(self, stepping: Stepping, state: TrainState, batch: Batch,
                  mesh: Mesh, schedule: Schedule, resumed: JSON, trials: Trials | None,
                  frontier: bool, unplaced: int | Restoring | None, provisional: bool,
@@ -1300,23 +1325,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 stepping.settings, ns_group=ns_group, gathered=gathered, loop_gathered=loop_gathered))
             return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
 
-        # Reuse a measured split only under the policy that measured it.
-        policy = search_policy()
-        ahead = None if self.ahead is None else self.ahead.plan
-        searched = self._plan_of(batch) if ahead is None else None
-        own = searched is not None and searched.policy == policy
-        record_path, key, recorded = recorded_rung(self.objective.program_key(), (state, batch), candidates,
-                                                   mesh, settings.step, self.remat, settings=settings,
-                                                   policy=policy, device=self.phase_passes.device,
-                                                   consult=ahead is None and not own)
-        source = record_path
-        if ahead is not None:
-            recorded, source = ahead, "the ahead step"
-        elif own:
-            assert searched is not None
-            recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
-            source = "this process's search of the step"
-        _log.info("the step's search starts %s", searched_from(recorded, source, record_path))
+        record_path, key, recorded = self._search_start(state, batch, candidates, mesh, settings)
         before = self.current()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a

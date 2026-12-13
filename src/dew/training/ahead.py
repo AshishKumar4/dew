@@ -1356,15 +1356,15 @@ def _first_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Load
         with bound_rules(trainer.layout.axis_rules):
             if checkpoints is None or resumed is None:
                 return first_batch(loader, partition)
+            held, step = checkpoints, resumed
 
             def placed(position: bytes) -> bytes:
                 # Its phases its checkpoint's commits reached ended, as the run's resume ends them.
-                return committed_place(loader, partition, position,
-                                       committed_tokens(checkpoints.control(resumed)))
+                return committed_place(loader, partition, position, committed_tokens(held.control(step)))
 
             saved = DataPartition.of(trainer.device_mesh)
-            return resumed_first(loader, partition, lambda: checkpoints.position(resumed, saved),
-                                 resume=trainer.data_resume, step=resumed, placed=placed)
+            return resumed_first(loader, partition, lambda: held.position(step, saved),
+                                 resume=trainer.data_resume, step=step, placed=placed)
 
     trainer._declare_input(first)
     trainer._horizon(None if steps is None else steps // trainer.accumulation)

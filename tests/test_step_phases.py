@@ -1640,9 +1640,11 @@ def test_a_later_phases_plan_that_failed_off_the_loop_raises_its_failure_at_its_
         future.set_result(planned)
         return LaterPlans({1: future}, threading.Event(), concurrent.futures.ThreadPoolExecutor(1))
 
-    failed = later(("its key", RuntimeError("the phase's own failure")))
-    with pytest.raises(RuntimeError, match="the phase's own failure"):
+    failure = RuntimeError("the phase's own failure")
+    failed = later(("its key", failure))
+    with pytest.raises(RuntimeError) as raised:
         failed.waited(1, "its key")
+    assert raised.value is failure
     failed.stopped()
     guessed = later((None, KeyError("a field the phase alone supplies")))
     assert guessed.waited(1, "its key") is None

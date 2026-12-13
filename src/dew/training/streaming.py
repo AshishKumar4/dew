@@ -329,8 +329,8 @@ def laid_start(trainer, run, dataset, known) -> Start:
     refused_given: LayoutRefused | None = None
     try:
         made: Start | None = trainer._started(known=known)
-    except LayoutRefused as refusal:
-        made, refused_given = None, refusal
+    except LayoutRefused as refused_start:
+        made, refused_given = None, refused_start
     start = made
     if start is not None:
         # Its program compiled beside the plan (`Trainer._start_compiling`), which its placement then takes
