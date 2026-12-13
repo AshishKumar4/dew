@@ -99,8 +99,7 @@ def dew_form(chunked: Callable, arrays: dict, leaves: tuple[str, ...] = LEAVES) 
 def chunked_on(kernel: str | None, x, dt, A, B, C, lam, theta, starts):
     """`chunk_mamba3`'s output from a zero state at the kernel's chunk, on `kernel` (`generation.chosen`'s
     name for the chunked op's) or, None, on each product's selected kernel, as a layer runs it (a bf16
-    call's forward on the template, its gradient on the portable math until the template's backward takes
-    it, row 2076)."""
+    call's forward and gradient on the template on a GPU, row 16681; off one, the portable math's)."""
     import contextlib
 
     from dew.nn.kernels import generation

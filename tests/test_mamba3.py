@@ -136,14 +136,54 @@ def test_the_chunked_form_is_as_exact_as_the_recurrence(packed, rank):
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
+@pytest.mark.parametrize("kernel", [None, "mosaic_gpu"], ids=["selected", "template"])
 @pytest.mark.parametrize("site", list(mamba3_sites.sites()))
-def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site):
-    """Mamba-3's chunked form on a bf16 layer's operands, as a layer runs it (each product's selected kernel:
-    the template's forward, the portable math's gradient), on par from float64 with mamba_ssm's own
-    `mamba3_siso_combined` recorded (`mamba3_sites`, tools/mamba3_reference.py): its output and every
-    operand's gradient, its parametrization's own (raw angles, trapezoid logits, `ADT` and `DT`), the truth
-    the recurrence a token at a time in float64 (check 1, docs/design/testing.md's upstream; row 7923)."""
-    mamba3_sites.the_chunked_form_is_as_exact_as_mamba_ssm(None, site)
+def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site, kernel):
+    """Mamba-3's chunked form on a bf16 layer's operands, as a layer runs it (each product's selected
+    kernel) and on the recurrence template (interpreted off a GPU: its forward and its fast backward, which a
+    bf16 layer trains on, row 16681), on par from float64 with mamba_ssm's own `mamba3_siso_combined`
+    recorded (`mamba3_sites`, tools/mamba3_reference.py): its output and every operand's gradient, its
+    parametrization's own (raw angles, trapezoid logits, `ADT` and `DT`), the truth the recurrence a token
+    at a time in float64 (check 1, docs/design/testing.md's upstream; row 7923)."""
+    mamba3_sites.the_chunked_form_is_as_exact_as_mamba_ssm(kernel, site)
+
+
+def test_a_bf16_layer_trains_on_the_template():
+    """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward and its gradient each on the recurrence
+    template (`generation.routes`), its op's output in bf16 as mamba_ssm's `y`, which the template's fast
+    backward takes. Asked in fp32, its gradient fell to the portable math (row 16681)."""
+    from dew.nn.kernels import generation
+
+    sites, tokens = mamba3_sites, (1, 256)
+    heads, keys = (*tokens, sites.HEADS), (*tokens, 1, sites.GROUPS, sites.STATE)
+    operands = (jax.ShapeDtypeStruct((*tokens, 1, sites.HEADS, sites.WIDTH), jnp.bfloat16),
+                *(jax.ShapeDtypeStruct(heads, jnp.float32) for _ in range(2)),
+                *(jax.ShapeDtypeStruct(keys, jnp.bfloat16) for _ in range(2)),
+                jax.ShapeDtypeStruct(heads, jnp.float32),
+                jax.ShapeDtypeStruct((*tokens, sites.GROUPS, sites.PAIRS), jnp.float32))
+
+    def loss(*operands):
+        out, carried = chunk_mamba3(*operands, chunk_size=sites.CHUNK)
+        return out.astype(jnp.float32).sum() + carried.state.sum()
+
+    for product in (loss, jax.grad(loss, argnums=tuple(range(len(operands))))):
+        with generation.assumed("sm90"), generation.routes() as found:
+            jax.eval_shape(product, *operands)
+        kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
+        assert kernels == {"mosaic_gpu"}, found
+
+
+def test_an_fp16_calls_reads_past_fp16s_range_stay_finite():
+    """An fp16 call whose reads grow past fp16's largest value (a repeated token, values of 8 and unit keys,
+    every write weighted one, a decay of exp(-0.001) a token: its last read about 120,000): its output
+    finite, the op's output in fp32, which an fp16 call keeps (no template form trains it), its rank terms
+    added there."""
+    length, ones = 128, functools.partial(jnp.ones, dtype=jnp.float32)
+    x = jnp.full((1, length, 1, 1, 64), 8, jnp.float16)
+    keys = jnp.ones((1, length, 1, 1, 128), jnp.float16)
+    out, _ = chunk_mamba3(x, ones((1, length, 1)), -0.001 * ones((1, length, 1)), keys, keys,
+                          0.5 * ones((1, length, 1)), jnp.zeros((1, length, 1, 32), jnp.float32))
+    assert bool(jnp.all(jnp.isfinite(out))), float(jnp.max(jnp.abs(out)))
 
 
 @pytest.mark.parametrize('rank', RANKS)
