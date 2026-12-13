@@ -1997,10 +1997,7 @@ def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
 
         pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_summing(shape))
 
-    # One cluster of two programs: the grid counts clusters.
-    summed = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(1,),
-                          grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
-                          compiler_params=mosaic.compiler_params())
+    summed = _one_pair(body, jax.ShapeDtypeStruct(shape, jnp.float32))
 
     _lowers_alone(summed, "sm100")
     # The partner's part crosses the cluster as shared-memory bytes the count prices, its role's alone.
@@ -2060,6 +2057,13 @@ def _stored(value, smem, gmem) -> None:
     plgpu.commit_smem()
     plgpu.copy_smem_to_gmem(smem, gmem)
     plgpu.wait_smem_to_gmem(0)
+
+
+def _one_pair(body, out_type):
+    """A kernel of `body` on one cluster of two CTAs (a pair, along `rings.CLUSTER`; the grid counts
+    clusters), its output `out_type`."""
+    return plgpu.kernel(body, out_type=out_type, grid=(1,), grid_names=("x",), cluster=(2,),
+                        cluster_names=(rings.CLUSTER,), compiler_params=mosaic.compiler_params())
 
 
 def _lowers_alone(kernel, target: str) -> None:
@@ -2171,9 +2175,7 @@ def test_a_pairs_parts_total_on_both_of_its_ctas():
 
         pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_totaling(shape))
 
-    totaled = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, *shape), jnp.float32), grid=(1,),
-                           grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
-                           compiler_params=mosaic.compiler_params())
+    totaled = _one_pair(body, jax.ShapeDtypeStruct((2, *shape), jnp.float32))
     _lowers_alone(totaled, "sm100")
     leader, partner = _counted(totaled, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2}).roles
     tile = 64 * 128 * 4
@@ -2202,9 +2204,7 @@ def test_a_signal_over_a_pair_completes_once_both_ctas_arrive():
 
         pl.run_scoped(scoped, signals.scratch(), plgpu.SMEM(row, jnp.float32))
 
-    signaled = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(row, jnp.float32), grid=(1,),
-                            grid_names=("x",), cluster=(2,), cluster_names=("cluster",),
-                            compiler_params=mosaic.compiler_params())
+    signaled = _one_pair(body, jax.ShapeDtypeStruct(row, jnp.float32))
     _lowers_alone(signaled, "sm100")
 
 
