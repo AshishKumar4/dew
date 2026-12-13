@@ -406,10 +406,10 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     call's balanced last wave (`tail`) walks a tile by several programs, the last to arrive adding their fp32
     partials and storing it; interpreted, one program walks every program's tiles, a balanced tail's ordered
     (`tail.ordered`). `operands` are padded, then each one's gather table (or None); `groups` the groups'
-    tables at `origin`, stacked (`_stacked_groups`); `shape` its unpadded rows' and output's extents; `stated`,
-    the steps every tile walks, stated to its schedule (`tgmm_stated`: a dense call's, or its split's alike
-    runs'); `beside`, cotangents side by side, `beside_operands` past `rhs`; `mx_scales`, block scales its
-    products read (`tgmm`'s)."""
+    tables at `origin`, stacked (`_stacked_groups`); `shape` its unpadded rows' and output's extents;
+    `stated`, the steps every tile walks, stated to its schedule (`tgmm_stated`: a dense call's, or its split's
+    alike runs'); `beside`, cotangents side by side, `beside_operands` past `rhs`; `mx_scales`, block scales
+    its products read (`tgmm`'s)."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = family_of(tiles, lhs.dtype)
     rewritten = rewrites(family, k_major, unstaged)
