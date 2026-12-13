@@ -668,7 +668,7 @@ class DrawingStep:
         none) its `step`'s, said; and the call's FLOPs, the cap's program's, a bound on its counts'."""
         if interval.microbatches is None:
             interval.microbatches = step * self.split
-            if interval.last_saved is not None:
+            if interval.resumable is not None:
                 _log.info("the run's checkpoint counted none of its dispatched microbatches: its pass counts "
                           "draw on from step %d's, microbatch %d", step, interval.microbatches)
         self.position = interval.microbatches

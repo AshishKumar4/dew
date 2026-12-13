@@ -482,10 +482,12 @@ def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_hol
 def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     """A step's arguments a weight, an input it gathers whole before its product, and an argument it never
     reads (JAX prunes it, the entry's parameters numbered past it), its loss and gradients taken under a remat
-    that saves nothing: the weight's 128 bytes gathered in its forward and again in its backward's
-    recompute; the input's gathers, of an argument as directly as the weight's, are a batch's and count in
-    neither (every argument was read as a weight before). Read with the arguments' origins
-    unknown, the weight's gathers are unread, never none."""
+    that saves nothing, and a constant past what JAX embeds, which it hoists to an entry parameter ahead of
+    the arguments: the weight's 128 bytes gathered in its forward and again in its backward's recompute; the
+    input's gathers, of an argument as directly as the weight's, are a batch's and count in neither (every
+    argument was read as a weight before; the constant shifted every argument's parameter past the one it
+    held, read through JAX's private kept indices). Read with the arguments' origins unknown, the weight's
+    gathers are unread, never none."""
     from dew.telemetry.instrumentation import entry_weights, weight_gathers
 
     mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
@@ -501,9 +503,12 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     layer = jax.checkpoint(jax.shard_map(local, mesh=mesh, in_specs=(rows, rows), out_specs=P(),
                                          check_vma=False), policy=jax.checkpoint_policies.nothing_saveable)
 
+    table = np.linspace(0.0, 1.0, 512, dtype=np.float32)  # 2 KiB
+
     def step(unread, weight, inputs):
         del unread
-        return jax.value_and_grad(layer, argnums=(0, 1))(weight, inputs)
+        loss, grads = jax.value_and_grad(layer, argnums=(0, 1))(weight, inputs)
+        return loss * jnp.sum(jnp.asarray(table)), grads
 
     compiled = jax.jit(step).trace(unread, weight, inputs).lower().compile()
     assert weight_gathers(compiled, entry_weights(compiled, [False, True, False])) == {

@@ -510,9 +510,11 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
     along each set of its mesh's axes one of its arguments' or results' shardings splits a dimension over,
     each of those axes alone and every device together (a loss's reduction), the collectives XLA's
     partitioner writes along them, beside those its StableHLO states itself (`lowered`), each placed as
-    its device assignment (its mesh's devices) orders them. A program whose lowering Dew did not read (one
-    its compilation cache loaded) has each group taken as an all-to-all's too and each axis's ring as a
-    permute's, what its manual regions may make."""
+    its device assignment (its mesh's devices) orders them, its permutes' pairs on a clique of every device
+    of the program, as a module's reader takes them (`collectives_of`). A program whose lowering Dew did not
+    read (one its compilation cache loaded) has each group taken as an all-to-all's too and every directed
+    pair along each axis as a permute's (a scan's shift may pass its neighbours), what its manual regions
+    may make."""
     from dew.mesh import mesh_axes
 
     shardings = [sharding for sharding in jax.tree.leaves((program.input_shardings, program.output_shardings))
@@ -520,32 +522,32 @@ def split_over(program: jax.stages.Compiled, gpus: tuple[int, ...]) -> Collectiv
     mesh = shardings[0].mesh if shardings else None
     if not isinstance(mesh, Mesh):
         return Collectives(frozenset({gpus}) if len(gpus) > 1 else frozenset(), estimated=True)
-    place = {device: position for position, device in enumerate(mesh.devices.flat)}
     axes: set[tuple[str, ...]] = {tuple(mesh.axis_names)}
     for sharding in shardings:
         # Its placement's axes (`partitions`), a sum it still carries (`reduced`) none of a placement's.
         for entry in sharding.spec.partitions:
             named = () if entry is PartitionSpec.UNCONSTRAINED else mesh_axes(entry)
             axes.update({named, *((axis,) for axis in named)})
+    sizes = dict(mesh.shape)
     groups: set[tuple[int, ...]] = set()
-    rings: set[tuple[int, int]] = set()
+    pairs: set[tuple[int, int]] = set()
     for along in axes:
-        size = math.prod(mesh.shape[axis] for axis in along)
-        if size < 2:
+        if math.prod(sizes[axis] for axis in along) < 2:
             continue
-        moved = [mesh.axis_names.index(axis) for axis in along]
-        for row in np.moveaxis(mesh.devices, moved, range(-len(moved), 0)).reshape(-1, size):
-            group = tuple(gpus[place[device]] for device in row)
+        for row in _along(sizes, along) or ():
+            group = tuple(gpus[position] for position in row)
             groups.add(group)
             if len(along) == 1:
-                rings.update(pair for index in range(size) for step in (1, -1)
-                             if (pair := (group[index], group[(index + step) % size]))[0] != pair[1])
+                pairs.update((source, sink) for source in group for sink in group if source != sink)
     stated = _EXPLICIT.get(program)
     if stated is None:
-        made = Collectives(frozenset(groups), frozenset(groups), {gpus: frozenset(rings)} if rings else {})
+        exchanges = frozenset(groups)
     else:
-        made = Collectives(frozenset(groups)) | Collectives.of(stated.to_json(), gpus)
-    return dataclasses.replace(made, estimated=True)
+        read = Collectives.of(stated.to_json(), gpus)
+        groups, exchanges = groups | read.groups, read.exchanges
+        pairs = {pair for sent in read.permutes.values() for pair in sent}
+    permutes = {gpus: frozenset(pairs)} if pairs else {}
+    return Collectives(frozenset(groups), exchanges, permutes, estimated=True)
 
 
 PROGRAM_FLOOR = 8 << 20

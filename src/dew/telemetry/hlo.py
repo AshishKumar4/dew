@@ -296,6 +296,20 @@ def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule] | None
         return None
 
 
+def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:
+    """For each entry parameter of `compiled`'s module, by its number, the flat index among the call's
+    arguments of the one it holds, None for one holding none (an effect's token, a constant JAX hoisted, a
+    mutable array's state): JAX's `Compiled.entry_arguments`. None where the executable states no such map,
+    its module goes unread (`compiled_modules`), or its entry takes its arguments as one tuple (a TPU's
+    call of many), which the map does not count."""
+    if compiled_modules(compiled) is None:
+        return None
+    try:
+        return compiled.entry_arguments()
+    except ValueError:  # Its entry parameters are not its tokens, kept arguments and mutable arrays.
+        return None
+
+
 _UNSERIALIZED: weakref.WeakSet[jax.stages.Compiled] = weakref.WeakSet()
 """The programs whose module is beyond what XLA serializes, each tried once (`compiled_modules`): a try
 serializes it whole before it is refused."""

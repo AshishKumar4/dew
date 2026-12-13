@@ -104,3 +104,21 @@ def test_a_save_its_cadence_falls_on_inside_an_update_waits_for_the_update_to_cl
     make_trainer(tmp_path, accumulation=3).fit(eight, steps=12, log_every=100, checkpoint_every=4,
                                                checkpoint_final=False)
     assert [kept.step for kept in Checkpoints(str(tmp_path / "run")).kept()] == [6, 8]
+
+
+def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_path):
+    """A run resumed from a step its local tier alone holds (a local copy every second step, a persistent one
+    every tenth), whose data then ends at once, saves that step to the persistent store as it ends: a local
+    copy is its host's disk's, which a replaced host loses, and the run read the step it resumed as saved
+    there, writing nothing."""
+    class Two(Counting):
+        def __next__(self):
+            if self.index == 2:
+                raise StopIteration
+            return super().__next__()
+
+    first = local_trainer(tmp_path)
+    first.fit(dataset(), steps=2, log_every=100, checkpoint_every=10, checkpoint_final=False)
+    assert first.checkpoints.latest == 2 and first.checkpoints.committed() == []
+    local_trainer(tmp_path).fit(dataset(Two), steps=4, log_every=100, checkpoint_every=10)
+    assert Checkpoints(str(tmp_path / "run")).committed() == [2]

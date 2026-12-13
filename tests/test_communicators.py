@@ -404,6 +404,22 @@ def a_program_loaded_from_the_compilation_cache_is_admitted_from_its_kept_commun
 
 
 
+def stated_of(program: jax.stages.Lowered) -> communicators.Stated:
+    """What a GPU compile reads of `program`'s collectives, an operation at a time
+    (`compiling._requirements`)."""
+    from jax.extend.mlir import ir
+
+    read = communicators.Stated()
+
+    def visit(op):
+        if op.name in communicators.STATED:
+            read.read(op)
+        return ir.WalkResult.ADVANCE
+
+    program.compiler_ir("stablehlo").operation.walk(visit)
+    return read
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_program_whose_module_goes_unread_is_admitted_by_its_shardings_and_its_own_collectives():
     """A compiled step whose module is beyond what XLA serializes (a large model's) is admitted by what it is
@@ -411,7 +427,6 @@ def test_a_program_whose_module_goes_unread_is_admitted_by_its_shardings_and_its
     device together, the collectives its partitioner writes, which hold those its module states; and the
     all-to-all its manual region states (an expert exchange's), read off the lowering Dew compiled it from.
     One whose lowering went unread (a compilation cache's) has each group taken as an exchange's too."""
-    from jax.extend.mlir import ir
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"))
@@ -435,18 +450,35 @@ def test_a_program_whose_module_goes_unread_is_admitted_by_its_shardings_and_its
     unread = communicators.split_over(compiled, devices)
     assert unread.estimated and {tuple(sorted(group)) for group in unread.groups} == along
     assert {tuple(sorted(group)) for group in unread.exchanges} == along
-    # As a GPU compile reads its lowering, an operation at a time (`compiling._requirements`).
-    read = communicators.Stated()
-
-    def visit(op):
-        if op.name in communicators.STATED:
-            read.read(op)
-        return ir.WalkResult.ADVANCE
-
-    program.compiler_ir("stablehlo").operation.walk(visit)
+    read = stated_of(program)
     assert read.collectives() is not None, read
     communicators.lowered(compiled, read)
     stated = communicators.split_over(compiled, devices)
     assert {tuple(sorted(group)) for group in stated.exchanges} == fsdp, stated
     made = communicators.collectives_of(compiled, devices)
     assert {tuple(sorted(group)) for group in made.groups | made.exchanges} <= along, (made, stated)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_program_whose_module_goes_unread_is_charged_its_permutes_past_neighbours_on_every_device():
+    """A program whose module goes unread that sends along its one axis past a neighbour (a scan's shift of
+    two, its first device's to its third alone) is charged that pair: where its lowering went unread, every
+    directed pair along the axis (its neighbours' alone were); where it was read, its pair on a clique of
+    every device of the program, as a module's reader charges a permute (`collectives_of`), the one past the
+    highest it names among them (that one was left out, its connections charged on no GPU)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]), ("sequence",))
+    devices = tuple(range(4))
+
+    def step(rows):
+        return jax.shard_map(lambda rows: jax.lax.ppermute(rows, "sequence", [(0, 2)]), mesh=mesh,
+                             in_specs=PartitionSpec("sequence"), out_specs=PartitionSpec("sequence"))(rows)
+
+    rows = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("sequence")))
+    program = jax.jit(step).lower(rows)
+    compiled = program.compile()
+    unread = communicators.split_over(compiled, devices)
+    assert unread.estimated and (0, 2) in unread.permutes[devices], unread
+    communicators.lowered(compiled, stated_of(program))
+    assert communicators.split_over(compiled, devices).permutes == {devices: frozenset({(0, 2)})}

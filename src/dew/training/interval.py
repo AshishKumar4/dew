@@ -241,8 +241,8 @@ class Interval:
     last_saved: int | None
     tokens_before_log: int = 0
     resumable: int | None = None
-    """The step of the last checkpoint a resume can read, its whole state (`Checkpoints.latest`), where
-    `last_saved` may be a save of weights alone."""
+    """The step of the last checkpoint a resume can read, its whole state (`Checkpoints.latest`, a local
+    copy's too), where `last_saved`, the persistent store's last, may be a save of weights alone."""
     logged_tokens: jax.Array | None = None
     book: Book | None = None
     fresh: Book | None = None
@@ -420,16 +420,17 @@ class Interval:
         return Interval(time.time(), None, tokens_before_log=self.real_tokens, microbatches=self.microbatches)
 
     @classmethod
-    def resumed(cls, control: dict, *, last_saved: int | None, skips_nonfinite: bool = False,
-                kept_paths: tuple[str, ...] = (), window: int = 1) -> Interval:
-        """Take the saved clocks, leaving the stop rule's state in `control`."""
+    def resumed(cls, control: dict, *, last_saved: int | None, resumable: int | None,
+                skips_nonfinite: bool = False, kept_paths: tuple[str, ...] = (), window: int = 1) -> Interval:
+        """Take the saved clocks, leaving the stop rule's state in `control`: `resumable` the step the run
+        continues, `last_saved` it where the persistent store holds it (a local copy alone, None)."""
         tokens = committed_tokens(control)
         control.pop(COMMITTED_TOKENS, None)
         consumed = int(control.pop(CONSUMED_EXAMPLES, 0))
         committed = int(control.pop(CONSUMED_COMMITTED, consumed))
         dispatched = control.pop(DISPATCHED_MICROBATCHES, None)
         return cls(time.time(), last_saved=last_saved, tokens_before_log=tokens,
-                   resumable=last_saved, consumed=consumed, consumed_before=consumed,
+                   resumable=resumable, consumed=consumed, consumed_before=consumed,
                    consumed_committed=committed, skips_nonfinite=skips_nonfinite, kept_paths=kept_paths,
                    microbatches=None if dispatched is None else int(dispatched), window=window)
 

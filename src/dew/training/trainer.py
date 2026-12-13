@@ -1367,7 +1367,7 @@ class Trainer(Generic[Loss, Effects]):
             interval = self._interval(run, current, self.checkpoints, abstract)
             placed_state = self._opened(
                 plan, run, interval, current, position, placed, abstract,
-                resumed=initial is None and interval.last_saved is not None, fresh=fresh)
+                resumed=initial is None and interval.resumable is not None, fresh=fresh)
         return interval, position, placed_state
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
@@ -1484,10 +1484,14 @@ class Trainer(Generic[Loss, Effects]):
         drops a step not finite whole, a scaled one as its scale backs off or one whose optimizer holds
         updates back (`holds_back`, its groups' inner one under DiLoCo), stops at no single such step."""
         from dew.held_updates import holds_back
-        saved = current if checkpoints is not None and self._continued(run, checkpoints) is not None else None
+        saved = durable = None
+        if checkpoints is not None and self._continued(run, checkpoints) is not None:
+            # A step read from the local tier alone is not yet the persistent store's: its end saves it there.
+            saved, durable = current, current if current in checkpoints.committed() else None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
-        first = Interval.resumed(run.stop_control, last_saved=saved, kept_paths=leaf_paths(checked(abstract)),
-                                 skips_nonfinite=skip, window=(self._shape.split or 1) * self.accumulation)
+        first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
+                                 kept_paths=leaf_paths(checked(abstract)), skips_nonfinite=skip,
+                                 window=(self._shape.split or 1) * self.accumulation)
         live = self._compiler.counting(first, host=self.host_master)  # its host steps' misses counted in it
         live.watching = functools.partial(run.writer.watch, noted=live.noted)  # `LogWriter.watch`
         return live
